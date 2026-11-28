@@ -365,7 +365,21 @@ export class LibraryRescanError extends ApiError {
  * honest re-read verdict; a 502 means the command itself was never accepted.
  */
 export async function rescanLibraryItem(id: number): Promise<LibraryRescanResponse> {
-  const response = await fetch(`/api/library/items/${id}/rescan`, {
+  return postRescan(`/api/library/items/${id}/rescan`)
+}
+
+/**
+ * Asks Sonarr to rescan one series and re-read its episodes. `id` is the Sonarr
+ * series id the TV tab shows, not an arr_library_cache id — the item route
+ * cannot serve a series row.
+ */
+export async function rescanLibrarySeries(seriesId: number): Promise<LibraryRescanResponse> {
+  return postRescan(`/api/library/series/${seriesId}/rescan`)
+}
+
+/** The shared POST + error decode both rescan routes answer with. */
+async function postRescan(path: string): Promise<LibraryRescanResponse> {
+  const response = await fetch(path, {
     method: 'POST',
     credentials: 'include',
   })

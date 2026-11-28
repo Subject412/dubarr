@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Alert, Badge, Button, Card, Input, Select, Spinner } from '../ui'
 import { queryKeys, useDebouncedValue } from '../../lib/hooks'
 import { api, type LibraryMovieResource } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
+import { useRowRescan } from './useRowRescan'
 import {
   basename,
   firstSyncError,
   libraryEligibilityOptions,
   libraryEmptyState,
   LIBRARY_PAGE_SIZE,
-  LibraryRescanError,
   rescanLibraryItem,
   type LibraryEligibility,
   type LibraryEmptyState,
@@ -270,62 +270,14 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
     staleTime: 5_000,
   })
 
-  const queryClient = useQueryClient()
-  const mountedRef = useRef(true)
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
+  const {
+    inFlight: rescanning,
+    notes: rescanNotes,
+    start: startRescan,
+  } = useRowRescan([queryKeys.libraryHealth, ['library', 'movies']])
 
-  // Per-row rescan: which rows are in flight, and the inline verdict per row.
-  // Rows are independent — one slow instance must not block rescanning another.
-  const [rescanning, setRescanning] = useState<ReadonlySet<number>>(() => new Set())
-  const [rescanNotes, setRescanNotes] = useState<Record<number, string>>({})
-
-  const startRescan = async (movie: MovieRow) => {
-    if (rescanning.has(movie.id)) return
-    setRescanning((prev) => new Set(prev).add(movie.id))
-    setRescanNotes((prev) => {
-      if (!(movie.id in prev)) return prev
-      const next = { ...prev }
-      delete next[movie.id]
-      return next
-    })
-    try {
-      const result = await rescanLibraryItem(movie.id)
-      // Accepted or not, what the page shows may now be stale: arr was asked to
-      // look at the movie again, so re-read both queries either way.
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.libraryHealth }),
-        queryClient.invalidateQueries({ queryKey: ['library', 'movies'] }),
-      ])
-      if (!mountedRef.current) return
-      if (result.reread === 'failed') {
-        const cause = result.reread_error || 'unknown error'
-        setRescanNotes((prev) => ({
-          ...prev,
-          [movie.id]: `The rescan was accepted, but re-reading the item failed: ${cause}`,
-        }))
-      }
-    } catch (error) {
-      if (!mountedRef.current) return
-      const message =
-        error instanceof LibraryRescanError || error instanceof Error
-          ? error.message
-          : 'unknown error'
-      setRescanNotes((prev) => ({ ...prev, [movie.id]: `Could not rescan: ${message}` }))
-    } finally {
-      if (mountedRef.current) {
-        setRescanning((prev) => {
-          const next = new Set(prev)
-          next.delete(movie.id)
-          return next
-        })
-      }
-    }
-  }
+  const rescanMovie = (movie: MovieRow) =>
+    void startRescan(movie.id, () => rescanLibraryItem(movie.id))
 
   const pageRows = (movies.data?.items ?? []).map(movieRow)
   // The movie route filters on q / instanceId / page / pageSize / sort / dir —
@@ -461,7 +413,7 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
                     movie={movie}
                     rescanning={rescanning.has(movie.id)}
                     note={rescanNotes[movie.id]}
-                    onRescan={() => void startRescan(movie)}
+                    onRescan={() => rescanMovie(movie)}
                   />
                 ))}
               </tbody>

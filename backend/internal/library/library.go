@@ -68,6 +68,7 @@ type Service struct {
 //	GET  /api/library/health                                  per-instance arr sync health + cache size
 //	POST /api/library/refresh                                 start one manual sync pass for one kind or all
 //	POST /api/library/items/{id}/rescan                       rescan one arr item and re-read it
+//	POST /api/library/series/{id}/rescan                      rescan one Sonarr series and re-read its episodes
 //	GET  /api/library/movies                                  paged Radarr movie list
 //	GET  /api/library/series                                  paged Sonarr series aggregate
 //	GET  /api/library/series/{id}                             one series header
@@ -94,6 +95,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/library/health", admin(svc.handleHealth))
 	mux.Handle("POST /api/library/refresh", admin(svc.handleRefresh))
 	mux.Handle("POST /api/library/items/{id}/rescan", admin(svc.handleRescan))
+	mux.Handle("POST /api/library/series/{id}/rescan", admin(svc.handleSeriesRescan))
 
 	// #56 hierarchy routes: Radarr is flat, Sonarr is series -> seasons ->
 	// episodes. Each level has its own read; none of them writes the mirror.

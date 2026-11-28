@@ -64,6 +64,8 @@ export type LibraryHealthResponse = {
    */
   cache_movies: number
   cache_series: number
+  /** True while a scheduled or manual arrsync pass is running. */
+  syncing: boolean
 }
 
 export type LibraryItemsQuery = {
@@ -140,9 +142,18 @@ export function relativeTime(text: string | null | undefined, now = Date.now()):
   return label
 }
 
-/** Badge for an instance's last sync result; a disabled instance wins. */
-export function healthState(instance: LibraryHealthInstance): { label: string; tone: BadgeTone } {
+/**
+ * Badge for an instance's last sync result. A live pass beats the stored
+ * result, including "never attempted": during the first sync the card must say
+ * "Syncing…", not "Never synced". A disabled instance still wins, because a
+ * pass skips it.
+ */
+export function healthState(
+  instance: LibraryHealthInstance,
+  syncing = false,
+): { label: string; tone: BadgeTone } {
   if (!instance.enabled) return { label: 'Disabled', tone: 'neutral' }
+  if (syncing) return { label: 'Syncing…', tone: 'accent' }
   if (instance.last_ok === null) return { label: 'Never synced', tone: 'neutral' }
   if (instance.last_ok) return { label: 'Up to date', tone: 'success' }
   return { label: 'Sync failed', tone: 'danger' }
@@ -151,6 +162,17 @@ export function healthState(instance: LibraryHealthInstance): { label: string; t
 /** First non-empty sync error, used by the `sync_failed` empty state. */
 export function firstSyncError(instances: LibraryHealthInstance[]): string {
   return instances.find((instance) => instance.last_ok === false && instance.last_error)?.last_error ?? ''
+}
+
+/**
+ * Poll cadence for the live sync flag. Idle is `false` (stop); a running pass
+ * polls every 1.5 s for its first ten reads, then backs off to 5 s so a
+ * genuinely long pass over a big library keeps being followed without a hard
+ * stop. Kept pure so the policy is testable without a query or a timer.
+ */
+export function librarySyncPollInterval(syncing: boolean, reads: number): number | false {
+  if (!syncing) return false
+  return reads < 10 ? 1_500 : 5_000
 }
 
 export type LibraryEmptyState = 'never_synced' | 'sync_failed' | 'empty_library' | 'filtered_nothing'

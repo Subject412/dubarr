@@ -946,6 +946,17 @@ func (p *Poller) endPass() {
 	p.mu.Unlock()
 }
 
+// Syncing reports whether a scheduled or manual pass currently owns the single
+// pass slot. The library health endpoint reads it so the screen can show
+// "Syncing" instead of a stale "Never synced" while a pass is still running.
+// It takes the same mutex beginPass/endPass/Trigger use, so the answer cannot
+// race the slot.
+func (p *Poller) Syncing() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inFlight
+}
+
 // Trigger starts one manual pass over a single instance kind ("" = every
 // enabled connection) and returns immediately; the pass runs in a detached
 // goroutine on the poller's own context, so Stop cancels it and Wait drains it.

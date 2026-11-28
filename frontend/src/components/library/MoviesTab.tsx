@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, Badge, Button, Card, Input, Select, Spinner } from '../ui'
-import { useDebouncedValue } from '../../lib/hooks'
+import { queryKeys, useDebouncedValue } from '../../lib/hooks'
 import { api, type LibraryMovieResource } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
 import {
@@ -291,7 +291,7 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
       // Accepted or not, what the page shows may now be stale: arr was asked to
       // look at the movie again, so re-read both queries either way.
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['library', 'health'] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.libraryHealth }),
         queryClient.invalidateQueries({ queryKey: ['library', 'movies'] }),
       ])
       if (!mountedRef.current) return

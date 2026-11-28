@@ -116,7 +116,7 @@ Each archive unpacks to a single top-level directory named like the archive
 (`dubarr_<version>_linux_amd64/`). Checksums:
 
 ```sh
-sha256sum -c dubarr_<version>_checksums.txt   # Linux (from the directory holding the archives)
+sha256sum -c --ignore-missing dubarr_<version>_checksums.txt   # Linux (from the directory holding the archives)
 ```
 
 The release does **not** contain ffmpeg, ffprobe or mkvmerge; install those from
@@ -136,6 +136,7 @@ Install on Linux (system-wide):
 ```sh
 tar -xzf dubarr_<version>_linux_amd64.tar.gz
 sudo install -m 0755 dubarr_<version>_linux_amd64/dubarr /usr/local/bin/
+sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /var/lib/dubarr
 dubarr --data-dir /var/lib/dubarr --listen 127.0.0.1:8080
 ```
 

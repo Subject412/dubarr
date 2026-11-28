@@ -1,7 +1,7 @@
 # docker/
 
-Container packaging for the Dubarr appliance. For the project overview and
-source-build instructions, start at the [root README](../README.md).
+Container packaging for the Dubarr appliance. For the project overview, start at the [root README](../README.md);
+for a source build see `AGENTS.md` (Commands) and `docs/RELEASING.md`.
 
 - `Dockerfile` — multi-stage build: Vite/TypeScript frontend → static Go server
   (`CGO_ENABLED=0`, SPA embedded via `go:embed`) → Debian slim runtime with

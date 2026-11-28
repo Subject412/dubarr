@@ -385,11 +385,6 @@ export function SetupPage() {
                     checked={tagFilter.tag_case_sensitive}
                     onChange={(tag_case_sensitive) => setTagFilter({ ...tagFilter, tag_case_sensitive })}
                   />
-                  <Toggle
-                    label="Enforce tag filter"
-                    checked={tagFilter.enforce_tag_filter}
-                    onChange={(enforce_tag_filter) => setTagFilter({ ...tagFilter, enforce_tag_filter })}
-                  />
                 </div>
               </div>
               <div className="flex justify-between">

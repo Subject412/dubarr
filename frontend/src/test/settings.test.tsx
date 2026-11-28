@@ -220,10 +220,10 @@ describe('watch restart notice', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
     await user.click(screen.getByRole('switch', { name: 'Case sensitive' }))
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
 
     expect(await screen.findByText('saved')).toBeInTheDocument()
     // The gate re-reads target.tag_filter on every classification, so an edit
@@ -506,13 +506,13 @@ describe('tag match mode (ADR-0005)', () => {
     const user = userEvent.setup()
     const fetchMock = mockSettingsFetch('ANY')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
-    expect(await screen.findByRole('heading', { name: 'Process only files tagged as …' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
 
     const select = screen.getByLabelText('Tag match mode') as HTMLSelectElement
     expect(Array.from(select.options).map((option) => option.value)).toEqual(['ANY', 'ALL', 'REGEX'])
 
     await user.selectOptions(select, 'REGEX')
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -523,12 +523,12 @@ describe('tag match mode (ADR-0005)', () => {
     const user = userEvent.setup()
     const fetchMock = mockSettingsFetch('REGEX')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
-    expect(await screen.findByRole('heading', { name: 'Process only files tagged as …' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
 
     const select = screen.getByLabelText('Tag match mode') as HTMLSelectElement
     expect(select).toHaveValue('REGEX')
 
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -545,7 +545,7 @@ describe('tag match mode (ADR-0005)', () => {
     mockSettingsFetch('REGEX')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     // The rendered placeholder is the shared example itself, not a copy of it.
@@ -903,12 +903,12 @@ describe('processing filter (issue #9)', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
     const card = filterCard()
     expect(
       within(card).getByText(
-        'Which files the Processing Gate admits: tags in the Target filename, Radarr/Sonarr tags and root folders, or both. Donor ingestion is never gated.',
+        'Which files the Processing Gate admits: tags in the Target filename, Radarr/Sonarr tags and root folders, or both. Tag criteria are always enforced when any are set. Donor ingestion is never gated.',
       ),
     ).toBeInTheDocument()
     expect(within(card).queryByText(/Tdarr/i)).toBeNull()
@@ -938,12 +938,54 @@ describe('processing filter (issue #9)', () => {
     })
   })
 
+  it('always enforces: the Enforce toggle is gone and the copy says so', async () => {
+    mockFilterFetch({ ...storedFilter, source_mode: 'arr' })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(
+      await screen.findByRole('heading', { name: 'Target selection' }),
+    ).toBeInTheDocument()
+    const card = filterCard()
+    // ADR-0012: enforcement is always on, so there is no switch to turn it off.
+    expect(screen.queryByLabelText('Enforce tag filter')).toBeNull()
+    expect(screen.queryByRole('switch', { name: /enforce/i })).toBeNull()
+    expect(
+      within(card).getByText(/Tag criteria are always enforced when any are set/i),
+    ).toBeInTheDocument()
+    expect(
+      within(card).getByText(/has not matched to a Radarr\/Sonarr title are rejected/i),
+    ).toBeInTheDocument()
+    // Targets only: donor ingestion stays ungated.
+    expect(within(card).getByText(/Donor ingestion is never gated/i)).toBeInTheDocument()
+  })
+
+  it('keeps a stored enforce_tag_filter=false in the payload and offers no Enforce control', async () => {
+    const user = userEvent.setup()
+    const stored = { ...storedFilter, enforce_tag_filter: false }
+    const fetchMock = mockFilterFetch(stored)
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(
+      await screen.findByRole('heading', { name: 'Target selection' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByLabelText('Enforce tag filter')).toBeNull()
+    expect(screen.queryByRole('switch', { name: /enforce/i })).toBeNull()
+
+    await user.click(screen.getByLabelText('Save Target selection'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+    // The gate ignores the flag on read; the payload preserves it so the stored
+    // JSON shape does not drift (ADR-0012).
+    expect(savedFilter(fetchMock).enforce_tag_filter).toBe(false)
+  })
+
   it('TestTagSourceCanBeChosen: the select offers filename, arr and both and each choice is saved', async () => {
     const user = userEvent.setup()
     const fetchMock = mockSavingFilterFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     const card = filterCard()
@@ -963,7 +1005,7 @@ describe('processing filter (issue #9)', () => {
     // Filename mode shows only the filename criteria.
     expect(within(card).queryByLabelText('Add required *arr tag')).toBeNull()
 
-    const save = screen.getByLabelText('Save Process only files tagged as …')
+    const save = screen.getByLabelText('Save Target selection')
     for (const mode of ['arr', 'both', 'filename']) {
       // Let the previous save settle before touching the draft again.
       await waitFor(() => expect(save).toBeEnabled())
@@ -985,14 +1027,14 @@ describe('processing filter (issue #9)', () => {
     const fetchMock = mockSavingFilterFetch()
     const view = renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     await user.selectOptions(screen.getByLabelText('Tag source'), 'both')
     await user.type(screen.getByLabelText('Add required *arr tag'), 'Polish Dubbing{Enter}')
     await user.type(screen.getByLabelText('Add excluded *arr tag'), 'cam{Enter}')
     await user.type(screen.getByLabelText('Add root folder'), '/media/movies{Enter}')
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => expect(putCount(fetchMock)).toBe(1))
 
     expect(savedFilter(fetchMock)).toEqual({
@@ -1007,7 +1049,7 @@ describe('processing filter (issue #9)', () => {
     view.unmount()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
     const card = filterCard()
     expect(within(card).getByLabelText('Tag source')).toHaveValue('both')
@@ -1028,7 +1070,7 @@ describe('processing filter (issue #9)', () => {
     const fetchMock = mockSavingFilterFetch(stored)
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     const card = filterCard()
@@ -1040,7 +1082,7 @@ describe('processing filter (issue #9)', () => {
     // Hidden, not cleared: the arr editors disappear but their values stay in the draft.
     expect(within(card).queryByLabelText('Add required *arr tag')).toBeNull()
 
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => expect(putCount(fetchMock)).toBe(1))
     expect(savedFilter(fetchMock)).toEqual({ ...stored, source_mode: 'filename' })
     await waitFor(() => expect(screen.getByText('saved')).toBeInTheDocument())
@@ -1056,7 +1098,7 @@ describe('processing filter (issue #9)', () => {
     mockSavingFilterFetch({ ...storedFilter, source_mode: 'arr' })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     const card = filterCard()
@@ -1078,11 +1120,11 @@ describe('processing filter (issue #9)', () => {
     const fetchMock = mockFilterFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     await user.selectOptions(screen.getByLabelText('Tag match mode'), 'REGEX')
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })

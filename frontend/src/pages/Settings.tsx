@@ -83,12 +83,9 @@ const TAG_SOURCE_HINTS: Record<TagSourceMode, string> = {
 function TagSourceFields({
   filter,
   onChange,
-  enforce,
 }: {
   filter: TargetTagFilter
   onChange: (next: TargetTagFilter) => void
-  /** A missing *arr row only blocks a file while the gate is enforced. */
-  enforce: boolean
 }) {
   const mode = filter.source_mode ?? 'filename'
   const arrActive = mode !== 'filename'
@@ -123,24 +120,18 @@ function TagSourceFields({
         <>
           {/* D-TAGS: arr/both with no stored criteria is a legitimate choice,
               not a broken form — an empty list matches every title the gate has
-              arr metadata for. Say so; never invent default tags. */}
-          {(noCriteria || enforce) && (
-            <div className="space-y-1.5 rounded-lg border border-ink-700 bg-ink-800/50 px-3 py-2 text-sm text-zinc-400">
-              {noCriteria && (
-                <p role="note" aria-label="Empty *arr criteria">
-                  No *arr criteria are stored, so this source matches every title Dubarr has
-                  matched to a Radarr/Sonarr entry. Add a required tag, an excluded tag or a root
-                  folder to narrow it — Dubarr does not fill in default tags.
-                </p>
-              )}
-              {enforce && (
-                <p>
-                  Files Dubarr has not matched to a Radarr/Sonarr title are rejected while
-                  enforcement is on.
-                </p>
-              )}
-            </div>
-          )}
+              arr metadata for. Say so; never invent default tags. Enforcement
+              is always on (ADR-0012), only a criterion can narrow it. */}
+          <div className="space-y-1.5 rounded-lg border border-ink-700 bg-ink-800/50 px-3 py-2 text-sm text-zinc-400">
+            {noCriteria && (
+              <p role="note" aria-label="Empty *arr criteria">
+                No *arr criteria are stored, so this source matches every title Dubarr has
+                matched to a Radarr/Sonarr entry. Add a required tag, an excluded tag or a root
+                folder to narrow it — Dubarr does not fill in default tags.
+              </p>
+            )}
+            <p>Files Dubarr has not matched to a Radarr/Sonarr title are rejected.</p>
+          </div>
           <StringListEditor
             label="Required *arr tags"
             inputLabel="Add required *arr tag"
@@ -746,7 +737,6 @@ export function SettingsPage() {
                 <TagSourceFields
                   filter={draft}
                   onChange={(next) => update(next)}
-                  enforce={draft.enforce_tag_filter}
                 />
                 <StringListEditor
                   label="Required filename tags"
@@ -790,12 +780,6 @@ export function SettingsPage() {
                       help={settingsHelp('target.tag_filter', 'tag_case_sensitive')}
                       checked={draft.tag_case_sensitive}
                       onChange={(tag_case_sensitive) => update({ tag_case_sensitive })}
-                    />
-                    <Toggle
-                      label="Enforce tag filter"
-                      help={settingsHelp('target.tag_filter', 'enforce_tag_filter')}
-                      checked={draft.enforce_tag_filter}
-                      onChange={(enforce_tag_filter) => update({ enforce_tag_filter })}
                     />
                   </div>
                 </div>

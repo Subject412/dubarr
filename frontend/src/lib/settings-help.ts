@@ -45,7 +45,7 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
   },
   'target.tag_filter': {
     source_mode:
-      'Where the gate reads tags from. Filename tags are matched in the Target filename; *arr metadata is the Radarr/Sonarr tag labels and root folders the sync worker hands to every job; Both requires the filename tags AND the *arr criteria. An empty *arr list matches everything: with no criteria stored, every title Dubarr has matched to a Radarr/Sonarr entry passes that source and no default tag is filled in. Titles with no *arr match are rejected while enforcement is on.',
+      'Where the gate reads tags from. Filename tags are matched in the Target filename; *arr metadata is the Radarr/Sonarr tag labels and root folders the sync worker hands to every job; Both requires the filename tags AND the *arr criteria. An empty *arr list matches everything: with no criteria stored, every title Dubarr has matched to a Radarr/Sonarr entry passes that source and no default tag is filled in. Titles with no *arr match are rejected.',
     required_filename_tags:
       'Tags in the Target filename that make it eligible. The match mode decides how many of them must be present.',
     excluded_filename_tags:
@@ -59,8 +59,6 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
     tag_match_mode:
       "ANY: at least one required tag is present; ALL: every required tag is present; REGEX: each entry is compiled as a Go regular expression (RE2) and matched against the filename, not the folder path. Applies to the required tags of whichever sources are active. REGEX is RE2, not PCRE: backreferences (\\1) and lookaround ((?=…), (?<=…)) do not compile, so such an entry is refused when you save; a pattern stored before this check can never match, and the queue says why.",
     tag_case_sensitive: 'Match tags with exact letter case; off ignores case.',
-    enforce_tag_filter:
-      'Reject Targets that do not satisfy the filter. Donor ingestion into the Audio Vault is never gated.',
   },
   'security.options': {
     allow_force_tag_override:

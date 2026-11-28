@@ -120,9 +120,9 @@ describe('watch scanner restart notice', () => {
     })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
-    expect(await screen.findByRole('heading', { name: 'Process only files tagged as …' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
     await user.click(screen.getByRole('switch', { name: 'Case sensitive' }))
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
 
     await waitFor(() => {
       expect(screen.getByText('saved')).toBeInTheDocument()

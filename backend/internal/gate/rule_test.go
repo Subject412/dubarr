@@ -194,6 +194,32 @@ func TestRuleFromTagFilter(t *testing.T) {
 	}
 }
 
+// TestRuleFromTagFilterIgnoresStoredEnforceOff pins ADR-0012's settled position:
+// the settings path is always enforcing, so a legacy enforce_tag_filter=false
+// cannot let a target through that lacks a required tag, while a filter with no
+// criterion still admits every target.
+func TestRuleFromTagFilterIgnoresStoredEnforceOff(t *testing.T) {
+	r := RuleFromTagFilter(settings.TargetTagFilter{
+		RequiredFilenameTags: []string{"[ArcA310]"},
+		TagMatchMode:         "ANY",
+		EnforceTagFilter:     false,
+	})
+	if !r.Enforce {
+		t.Fatalf("rule.Enforce = false, want always enforced")
+	}
+	if got := r.Classify("Shrek (2001).mkv"); got.Status != StatusWaitingForTags {
+		t.Errorf("untagged target: status = %q, want waiting_for_tags", got.Status)
+	}
+	if got := r.Classify("Shrek (2001) [ArcA310].mkv"); got.Status != StatusEligible {
+		t.Errorf("tagged target: status = %q, want eligible", got.Status)
+	}
+
+	empty := RuleFromTagFilter(settings.TargetTagFilter{EnforceTagFilter: false})
+	if got := empty.Classify("Shrek (2001).mkv"); got.Status != StatusEligible {
+		t.Errorf("no criteria: status = %q, want eligible", got.Status)
+	}
+}
+
 // TestRuleArrSource pins ADR-0009: with source_mode=arr the arr criterion is
 // the gate, tags match by label and a target without a library row fails
 // closed while the filter is enforced.

@@ -321,6 +321,22 @@ describe('languages policy reference tokens', () => {
     })
     expect(savedPolicy(fetchMock).prefer_original_language).toBe(false)
   })
+
+  // U6: the arr original is always used, so the switch and its tip are gone
+  // while the stored key remains in the payload for old clients.
+  it('offers no original-language-from-*arr switch', async () => {
+    mockLanguagesFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
+
+    expect(screen.queryByRole('switch', { name: /original language from/i })).toBeNull()
+    expect(screen.queryByLabelText(/about original language from/i)).toBeNull()
+    // The neighbouring switch is still there, so absence is a removal, not a
+    // card that failed to render.
+    expect(
+      screen.getByRole('switch', { name: 'Prefer original language as reference' }),
+    ).toBeInTheDocument()
+  })
 })
 
 describe('mux options (retired keep_bak switch)', () => {
@@ -1450,6 +1466,7 @@ describe('setup wizard language help', () => {
   // under test.
   function mockWizardFetch(
     onSave: (settings: Record<string, unknown>) => Response = () => jsonResponse({ settings: {} }),
+    stored: Record<string, unknown> = {},
   ): ReturnType<typeof vi.fn> {
     let statusCalls = 0
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1471,7 +1488,7 @@ describe('setup wizard language help', () => {
         if (!('languages.policy' in settings)) return jsonResponse({ settings })
         return onSave(settings)
       }
-      if (url.includes('/api/settings')) return jsonResponse({ settings: {} })
+      if (url.includes('/api/settings')) return jsonResponse({ settings: stored })
       return jsonResponse({ error: `unexpected ${url}` }, 404)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -1492,13 +1509,17 @@ describe('setup wizard language help', () => {
     return user
   }
 
-  it('shows the reference presets and the same help as Settings on both lists', async () => {
+  it('hides the org preset once the default reference policy contains it', async () => {
     mockWizardFetch()
     renderWithProviders(<SetupPage />, { route: '/setup' })
     const user = await reachLanguagesStep()
 
-    // Presets: the two reserved tokens, with Settings' friendly labels.
-    expect(screen.getByRole('button', { name: 'org — original language from *arr' })).toBeInTheDocument()
+    // The shipped default already lists org, so offering it as a chip would be
+    // dead weight; the other token stays one click away.
+    expect(
+      screen.queryByRole('button', { name: 'org — original language from *arr' }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'all — any shared language' })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'About Target import languages' }))
@@ -1512,6 +1533,27 @@ describe('setup wizard language help', () => {
     expect(await screen.findByRole('tooltip')).toHaveTextContent(
       SETTINGS_HELP['languages.policy'].extra_reference_languages,
     )
+  })
+
+  it('adds org from the preset when the stored policy does not contain it', async () => {
+    mockWizardFetch(undefined, {
+      'languages.policy': {
+        target_import_languages: ['pl'],
+        extra_reference_languages: ['en'],
+        original_language_from_arr: true,
+        prefer_original_language: true,
+        exclude_commentary: true,
+        export_mode: 'rule_based',
+      },
+    })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachLanguagesStep()
+
+    await user.click(screen.getByRole('button', { name: 'org — original language from *arr' }))
+    expect(screen.getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'org — original language from *arr' }),
+    ).not.toBeInTheDocument()
   })
 
   it('shows the server error naming the rejected language next to the fields', async () => {

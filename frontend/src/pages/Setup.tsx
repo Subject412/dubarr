@@ -340,20 +340,12 @@ export function SetupPage() {
                 help={settingsHelp('languages.policy', 'extra_reference_languages')}
                 presets={REFERENCE_TOKEN_PRESETS}
               />
-              <div className="grid gap-3 md:grid-cols-2">
-                <Toggle
-                  label="Original language from *arr"
-                  checked={languages.original_language_from_arr}
-                  onChange={(original_language_from_arr) =>
-                    setLanguages({ ...languages, original_language_from_arr })
-                  }
-                />
-                <Toggle
-                  label="Exclude commentary"
-                  checked={languages.exclude_commentary}
-                  onChange={(exclude_commentary) => setLanguages({ ...languages, exclude_commentary })}
-                />
-              </div>
+              <Toggle
+                label="Exclude commentary"
+                help={settingsHelp('languages.policy', 'exclude_commentary')}
+                checked={languages.exclude_commentary}
+                onChange={(exclude_commentary) => setLanguages({ ...languages, exclude_commentary })}
+              />
 
               <div className="border-t border-ink-800 pt-4">
                 <StringListEditor

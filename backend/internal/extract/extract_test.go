@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -129,12 +130,13 @@ func buildTracksDonor(t *testing.T, dir, name string, withVideo bool, tracks ...
 }
 
 type harness struct {
-	t      *testing.T
-	ctx    context.Context
-	db     *store.Store
-	data   string
-	work   string
-	worker *Worker
+	t        *testing.T
+	ctx      context.Context
+	db       *store.Store
+	settings *settings.Store
+	data     string
+	work     string
+	worker   *Worker
 }
 
 func newHarness(t *testing.T) *harness {
@@ -164,7 +166,33 @@ func newHarness(t *testing.T) *harness {
 	// Seed writes the settled default WORK_DIR (<DATA_DIR>/temp); read it back
 	// from the same Defaults table so this fixture cannot drift from it again.
 	paths, _ := settings.Defaults(dir)[settings.KeyStoragePaths].(settings.StoragePaths)
-	return &harness{t: t, ctx: context.Background(), db: st, data: dir, work: paths.WorkDir, worker: w}
+	return &harness{
+		t: t, ctx: context.Background(), db: st, settings: settingsStore,
+		data: dir, work: paths.WorkDir, worker: w,
+	}
+}
+
+// useEnglishReference pins the language policy these extraction tests exercise:
+// the shipped default now holds the org token, which selects no reference
+// without arr original-language metadata. Making en explicit keeps the tests
+// proving that a policy-selected reference track is staged.
+func (h *harness) useEnglishReference() {
+	h.t.Helper()
+	policy := settings.LanguagesPolicy{
+		TargetImportLanguages:   []string{"pl"},
+		ExtraReferenceLanguages: []string{"en"},
+		OriginalLanguageFromArr: true,
+		PreferOriginalLanguage:  true,
+		ExcludeCommentary:       true,
+		ExportMode:              "rule_based",
+	}
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		h.t.Fatalf("marshal languages policy: %v", err)
+	}
+	if err := h.settings.Set(h.ctx, settings.KeyLanguagesPolicy, raw); err != nil {
+		h.t.Fatalf("set languages policy: %v", err)
+	}
 }
 
 // seedExtracting registers a donor, pairs it with itself and moves it to the
@@ -216,6 +244,7 @@ func (h *harness) stagingDir(id int64) string {
 
 func TestExtractionSucceedsAndStagesLosslessTrack(t *testing.T) {
 	h := newHarness(t)
+	h.useEnglishReference()
 	donor := buildDonor(t, t.TempDir(), "Movie 2021 PL.DUB.mkv", "pol", "eng")
 	id := h.seedExtracting(donor)
 
@@ -368,6 +397,7 @@ func TestMeasureDonorTrackReportsOwnDuration(t *testing.T) {
 // id list by the ffprobe stream index panicked.
 func TestExtractionPairsAudioTracksPositionallyWithVideoStream(t *testing.T) {
 	h := newHarness(t)
+	h.useEnglishReference()
 	donor := buildVideoDonor(t, t.TempDir(), "Video Donor.mkv",
 		testDonorTrack{lang: "pol", seconds: 1, channels: 1},
 		testDonorTrack{lang: "eng", seconds: 1, channels: 2},
@@ -392,6 +422,7 @@ func TestExtractionPairsAudioTracksPositionallyWithVideoStream(t *testing.T) {
 // duration (here 10s) and falsely failed.
 func TestExtractionValidatesPerTrackDonorDuration(t *testing.T) {
 	h := newHarness(t)
+	h.useEnglishReference()
 	donor := buildAudioDonor(t, t.TempDir(), "Unequal Donor.mkv",
 		testDonorTrack{lang: "pol", seconds: 3, channels: 1},
 		testDonorTrack{lang: "eng", seconds: 10, channels: 1},
@@ -467,6 +498,7 @@ func TestExtractionFailsOnMissingDonor(t *testing.T) {
 
 func TestExtractionUsesPersistedDonor(t *testing.T) {
 	h := newHarness(t)
+	h.useEnglishReference()
 	donor := buildDonor(t, t.TempDir(), "Approved Donor PL.DUB.mkv", "pol", "eng")
 	// The queue's source_file_path is an unrelated drop; only the persisted
 	// donor may be probed and extracted.

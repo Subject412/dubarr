@@ -9,8 +9,8 @@
 // Priority order:
 //
 //  1. Priority 1 (same_lang_reference): the media's original language exists
-//     in both the donor group and the target (e.g. ja <-> ja). Active only when
-//     the policy trusts arr metadata and prefers the original (see Languages).
+//     in both the donor group and the target (e.g. ja <-> ja). The arr original
+//     is always trusted; the preference toggle only decides whether it leads.
 //  2. Priority 2 (same_lang_reference): any other shared, non-target language
 //     (e.g. en <-> en), configured reference languages first, then the rest
 //     in lexical order. The reserved tokens org/all expand here through
@@ -52,9 +52,9 @@ type Languages struct {
 	// PreferOriginalLanguage makes the arr-reported original language the
 	// first-choice reference (Priority 1). settings.PreferOriginalLanguage.
 	PreferOriginalLanguage bool
-	// OriginalLanguageFromArr gates arr metadata: when false, Priority 1 is
-	// disabled and the org token expands to nothing.
-	// settings.OriginalLanguageFromArr.
+	// OriginalLanguageFromArr is retained for callers that still copy the
+	// settings field; it is ignored. The arr original is always available to
+	// Priority 1 and the org token.
 	OriginalLanguageFromArr bool
 }
 
@@ -108,13 +108,9 @@ func Resolve(targetTracks []probe.AudioTrack, vaultTracks []probe.AudioTrack, po
 	}
 
 	original := probe.ISO639_1(originalLanguage)
-	// The arr original is only consulted for Priority 1 and the org token when
-	// the operator trusts arr metadata. Priority 3 keeps using the metadata as
-	// a target preference, which is independent of reference-language policy.
-	arrOriginal := ""
-	if policy.OriginalLanguageFromArr {
-		arrOriginal = original
-	}
+	// The arr original always feeds Priority 1 and the org token. A stored
+	// original_language_from_arr=false is accepted but ignored.
+	arrOriginal := original
 	targets := langSet(policy.Targets)
 	seen := make(map[string]bool, len(policy.Targets)+len(policy.References)+1)
 

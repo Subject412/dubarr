@@ -390,16 +390,28 @@ func TestResolveReferenceTokens(t *testing.T) {
 		}
 	})
 
-	t.Run("original_language_from_arr off disables Priority 1 and the org token", func(t *testing.T) {
+	t.Run("original_language_from_arr false is ignored", func(t *testing.T) {
 		vault := []probe.AudioTrack{track(1, 2, "jpn"), track(2, 2, "eng")}
 		target := []probe.AudioTrack{track(1, 2, "jpn"), track(2, 2, "eng")}
 		policy := base
 		policy.References = []string{"org"}
 		policy.OriginalLanguageFromArr = false
 		got := Resolve(target, vault, policy, "jpn")
-		want := []string{"en", "ja"} // no Priority 1, no org; implicit shared lexical
+		want := []string{"ja", "en"} // Priority 1 and org stay available
 		if !equal(gotLangs(got), want) {
 			t.Fatalf("pairs = %v, want %v", gotLangs(got), want)
+		}
+	})
+
+	t.Run("org plus the always-on original does not double count", func(t *testing.T) {
+		vault := []probe.AudioTrack{track(1, 2, "jpn")}
+		target := []probe.AudioTrack{track(1, 2, "jpn")}
+		policy := base
+		policy.References = []string{"org", "ja", "org"}
+		policy.OriginalLanguageFromArr = false
+		got := Resolve(target, vault, policy, "jpn")
+		if len(got.Pairs) != 1 || got.Pairs[0].Vault.LanguageISO1 != "ja" {
+			t.Fatalf("pairs = %v, want exactly one ja pair", gotLangs(got))
 		}
 	})
 }

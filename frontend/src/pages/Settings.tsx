@@ -721,12 +721,6 @@ export function SettingsPage() {
                   </Select>
                 </Field>
                 <Toggle
-                  label="Original language from *arr"
-                  help={settingsHelp('languages.policy', 'original_language_from_arr')}
-                  checked={draft.original_language_from_arr}
-                  onChange={(original_language_from_arr) => update({ original_language_from_arr })}
-                />
-                <Toggle
                   label="Prefer original language as reference"
                   help={settingsHelp('languages.policy', 'prefer_original_language')}
                   checked={draft.prefer_original_language}

@@ -38,12 +38,10 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Reference Language candidates tried after the Original Language. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code. Use org for the arr-reported original or all for every shared language.',
     export_mode:
       'Rule based keeps the tracks the Export Policy selects; All tracks keeps every donor track, with beyond-policy tracks still needing explicit approval.',
-    original_language_from_arr:
-      'Use Radarr/Sonarr metadata to identify the Original Language, which becomes the first-choice Reference Language.',
     prefer_original_language:
       'Make the arr-reported Original Language the first-choice Reference Language unless it is a Target Language (the dub being synchronized).',
     exclude_commentary:
-      'Commentary tracks never become the Reference Track or the Target track.',
+      'A track counts as commentary when the file marks it as commentary (Disposition.Comment) or its title contains "commentary". Commentary tracks are never imported as policy tracks and never used as a Reference Track; with this off they are offered only as opt-in extras.',
   },
   'target.tag_filter': {
     source_mode:

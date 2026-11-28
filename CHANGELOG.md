@@ -11,6 +11,68 @@ change.
 
 _Nothing yet._
 
+## [0.7.0] - 2026-11-28
+
+A release about the library saying what it means at a glance, and about the
+queue picking the obvious match itself.
+
+### Upgrade notes — read these three
+
+- **The Processing Gate is always enforced now.** `enforce_tag_filter` is still
+  stored and still defaults to `true`, but it is no longer read, so an install
+  that saved `false` starts enforcing its criteria. Clear the tag lists to admit
+  everything, or use the per-approval force override (`Allow force tag
+  override`).
+- **The arr original language is always used.** The "Original language from
+  *arr" setting is accepted, still stored, and ignored. New installs also
+  default Extra reference languages to `org` instead of `en`.
+- **A donor can be matched automatically**, but only when exactly one candidate
+  is exact: a movie's title and year, or an episode's title and season/episode.
+  Ties and near matches stay unmatched, approval is still required, and an
+  automatic match can be replaced with **Change match**.
+
+### Setup and connections
+
+- **Save refuses an unreachable instance.** Saving a Radarr/Sonarr connection
+  runs the draft test first, in the setup wizard and in Settings, and nothing is
+  persisted when the test fails. Flipping `enabled` with an unchanged URL and a
+  blank key still saves without a network call.
+- The Sonarr card no longer suggests Radarr's address and port.
+
+### Library
+
+- **Half-ready series read Partial** instead of `Missing target` when some of
+  their episodes are eligible.
+- **Sync status replaces Eligibility**: Ready, Partial, Waiting for tag and No
+  file, on the column, the badges and the filter chips.
+- **The TV tab rescans**: every series and episode row has a button. A series
+  rescan re-reads all its episodes in one pass rather than one request per
+  episode, and a failed re-read is reported instead of claimed as success.
+- **Refresh is disabled while a pass runs**, says so on hover, and the page
+  follows the pass to its end. A finished Sonarr sync no longer reads `Never
+  synced` until you reload the page.
+- A missing movie no longer shows `No file` twice.
+
+### Queue
+
+- **Automatic exact match**, at ingest and again after every library sync. It
+  records `parse_confidence = exact`, never overwrites a manual match, and never
+  picks a tie. The card names how it was matched and offers Change match.
+- Retries rotate through unmatched rows, so one permanently unmatchable card
+  cannot starve the rest.
+
+### Settings
+
+- The tag section is now **Target selection**, and the Enforce toggle is gone.
+- The mux output folder sits next to Output mode and appears only when that mode
+  is saved as `separate`; saving it no longer touches unrelated storage paths.
+- "Exclude commentary tracks" now explains how a commentary track is detected.
+
+### Documentation
+
+- `GLOSSARY.md` records the library vocabulary, the series **Partial** state and
+  **Automatic Match**; ADR-0005 and ADR-0012 note the retired enforce toggle.
+
 ## [0.6.1] - 2026-11-28
 
 A patch about paths you could not reach, names that dropped their ids, and two refusals that named the wrong thing.

@@ -400,6 +400,129 @@ func TestQueueReclassifiesAStaleGateReason(t *testing.T) {
 	}
 }
 
+// TestQueueProjectsMissingTargetOverAStaleReason pins #160: a verdict is written
+// once, at discovery, so a row can carry a reason (or no reason at all) for a
+// target that has since vanished. That verdict describes a file the list can no
+// longer see, so the row is projected as missing_target with no tags and no
+// reason — visible, but no longer claiming a wait that nothing can end — and the
+// stored row is left exactly as it was.
+func TestQueueProjectsMissingTargetOverAStaleReason(t *testing.T) {
+	t.Run("stale reason and matched tags", func(t *testing.T) {
+		h := newHarness(t)
+		const targetName = "Shrek (2001) [ArcA310].mkv"
+		id := h.seedCandidate(t, targetName, "waiting_for_tags", `["en"]`)
+		targetPath := filepath.Join(h.media, targetName)
+
+		// What discovery stored: one required tag matched and another entry did
+		// not compile. Classify only reports a reason when nothing can become
+		// eligible, so the row is assembled the way a legacy verdict can exist:
+		// the match from an ALL rule, the reason from the broken REGEX one.
+		broken := gate.Rule{Required: []string{`\d+\1`}, Mode: gate.MatchRegex, Enforce: true}
+		stale := broken.Classify(targetPath)
+		if stale.Status != gate.StatusWaitingForTags || stale.Reason == "" {
+			t.Fatalf("stale classification = %+v, want waiting_for_tags carrying a reason", stale)
+		}
+		stale.Matched = gate.Rule{
+			Required: []string{`[ArcA310]`},
+			Mode:     gate.MatchAll,
+			Enforce:  true,
+		}.Classify(targetPath).Matched
+		if len(stale.Matched) == 0 {
+			t.Fatalf("stale matched tags = %v, want the tag the filename carries", stale.Matched)
+		}
+		h.applyGate(t, id, targetPath, stale)
+
+		// The target vanishes after discovery; the stored row is not touched.
+		if err := os.Remove(targetPath); err != nil {
+			t.Fatalf("remove target: %v", err)
+		}
+
+		rec := h.request(http.MethodGet, "/api/queue")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/queue = %d, body %s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Items []struct {
+				Eligibility string   `json:"eligibility"`
+				MatchedTags []string `json:"matched_tags"`
+				MissingTags []string `json:"missing_tags"`
+				GateReason  string   `json:"gate_reason"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Items) != 1 {
+			t.Fatalf("items = %+v", body.Items)
+		}
+		item := body.Items[0]
+		if item.Eligibility != "missing_target" {
+			t.Errorf("eligibility = %q, want missing_target: the target is gone", item.Eligibility)
+		}
+		if item.GateReason != "" {
+			t.Errorf("gate_reason = %q, want it gone with the target", item.GateReason)
+		}
+		if len(item.MatchedTags) != 0 {
+			t.Errorf("matched_tags = %v, want none: the file that carried them is gone", item.MatchedTags)
+		}
+		if len(item.MissingTags) != 0 {
+			t.Errorf("missing_tags = %v, want none: no pattern can be satisfied by a vanished file", item.MissingTags)
+		}
+
+		// The listing only projected: the store still holds the verdict and the
+		// reason discovery wrote.
+		stored, ok, err := (&store.Store{DB: h.db}).ImportCandidateSummaryByID(context.Background(), id)
+		if err != nil || !ok {
+			t.Fatalf("read stored gate verdict: ok=%v err=%v", ok, err)
+		}
+		if stored.Gate.Status != "waiting_for_tags" || stored.Gate.Reason != stale.Reason {
+			t.Errorf("stored gate = %+v, want the unchanged waiting_for_tags verdict with its reason", stored.Gate)
+		}
+		if len(stored.Gate.MatchedTags) == 0 {
+			t.Errorf("stored matched_tags = %v, want the verdict left as discovery wrote it", stored.Gate.MatchedTags)
+		}
+	})
+
+	// Pins the ordering: the stat runs before the "carries a reason" guard, so a
+	// gated row with a clean verdict and a vanished target is missing_target too
+	// rather than keeping the eligibility it was classified with.
+	t.Run("no stored reason", func(t *testing.T) {
+		h := newHarness(t)
+		const targetName = "Shrek (2001) [ArcA310].mkv"
+		id := h.seedCandidate(t, targetName, "eligible", `["en"]`)
+		targetPath := filepath.Join(h.media, targetName)
+
+		clean := gate.Rule{Required: []string{`[ArcA310]`}, Mode: gate.MatchAll, Enforce: true}.Classify(targetPath)
+		if clean.Status != gate.StatusEligible || clean.Reason != "" {
+			t.Fatalf("clean classification = %+v, want eligible without a reason", clean)
+		}
+		h.applyGate(t, id, targetPath, clean)
+
+		if err := os.Remove(targetPath); err != nil {
+			t.Fatalf("remove target: %v", err)
+		}
+
+		rec := h.request(http.MethodGet, "/api/queue")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/queue = %d, body %s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Items []struct {
+				Eligibility string `json:"eligibility"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Items) != 1 {
+			t.Fatalf("items = %+v", body.Items)
+		}
+		if got := body.Items[0].Eligibility; got != "missing_target" {
+			t.Errorf("eligibility = %q, want missing_target: the target is gone, reason or not", got)
+		}
+	})
+}
+
 func TestApproveAndRejectTransitions(t *testing.T) {
 	h := newHarness(t)
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)

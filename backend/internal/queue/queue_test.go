@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Subject412/dubarr/backend/internal/gate"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -144,12 +143,6 @@ func (h *harness) seedCandidate(t *testing.T, targetName, gateStatus string, aud
 		instanceID, cacheID, source); err != nil {
 		t.Fatalf("link candidate: %v", err)
 	}
-	if err := st.SetImportCandidateGate(ctx, source, store.ImportGateStatus{
-		Status:     gateStatus,
-		TargetPath: targetPath,
-	}); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
-	}
 
 	var id int64
 	if err := h.db.QueryRowContext(ctx, `SELECT id FROM import_queue WHERE source_file_path = ?`, source).Scan(&id); err != nil {
@@ -158,26 +151,62 @@ func (h *harness) seedCandidate(t *testing.T, targetName, gateStatus string, aud
 	return id
 }
 
-// applyGate persists a gate classification for the seeded candidate the way the
-// gate service does, so the queue reads a real verdict instead of the bare
-// status seedCandidate writes.
-func (h *harness) applyGate(t *testing.T, id int64, targetPath string, res gate.Result) {
+// seedCandidatesForTarget inserts one arr library row (with eligibility status)
+// whose target file exists in h.media, then links one pending candidate per
+// source filename to it. All candidates share the same matched target, which is
+// how two donor drops for one movie look.
+func (h *harness) seedCandidatesForTarget(t *testing.T, targetName, eligibility string, sourceNames ...string) (targetPath string, ids []int64) {
 	t.Helper()
-	var source string
-	if err := h.db.QueryRow(
-		`SELECT source_file_path FROM import_queue WHERE id = ?`, id).Scan(&source); err != nil {
-		t.Fatalf("gate row: %v", err)
+	ctx := context.Background()
+	targetPath = filepath.Join(h.media, targetName)
+	if err := os.WriteFile(targetPath, []byte("target"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
 	}
+
+	res, err := h.db.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		 VALUES ('main', 'radarr', 'http://radarr.invalid', x'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("instance id: %v", err)
+	}
+	res, err = h.db.ExecContext(ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, original_language_iso2, year,
+		  target_file_path, audio_languages_json, eligibility_status)
+		 VALUES (?, 'movie', 1, 'Minions and Monsters', 'en', 2026, ?, '["en"]', ?)`,
+		instanceID, targetPath, eligibility)
+	if err != nil {
+		t.Fatalf("insert library cache: %v", err)
+	}
+	cacheID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("cache id: %v", err)
+	}
+
 	st := &store.Store{DB: h.db}
-	if err := st.SetImportCandidateGate(context.Background(), source, store.ImportGateStatus{
-		Status:      string(res.Status),
-		TargetPath:  targetPath,
-		MatchedTags: res.Matched,
-		MissingTags: res.Missing,
-		Reason:      res.Reason,
-	}); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
+	for _, name := range sourceNames {
+		source := filepath.Join(t.TempDir(), name)
+		created, err := st.RecordImportCandidate(ctx, source, filepath.Base(source), 42)
+		if err != nil || !created {
+			t.Fatalf("RecordImportCandidate(%q): created=%v err=%v", name, created, err)
+		}
+		if _, err := h.db.ExecContext(ctx,
+			`UPDATE import_queue SET matched_arr_instance_id = ?, matched_library_cache_id = ? WHERE source_file_path = ?`,
+			instanceID, cacheID, source); err != nil {
+			t.Fatalf("link candidate %q: %v", name, err)
+		}
+		var id int64
+		if err := h.db.QueryRowContext(ctx,
+			`SELECT id FROM import_queue WHERE source_file_path = ?`, source).Scan(&id); err != nil {
+			t.Fatalf("candidate id %q: %v", name, err)
+		}
+		ids = append(ids, id)
 	}
+	return targetPath, ids
 }
 
 // writeTagFilterRow writes target.tag_filter straight into the settings table,
@@ -192,16 +221,6 @@ func (h *harness) writeTagFilterRow(t *testing.T, section string) {
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		settings.KeyTargetTagFilter, section, "2026-01-01 00:00:00"); err != nil {
 		t.Fatalf("write target.tag_filter row: %v", err)
-	}
-}
-
-// clearGateVerdict drops the stored gate record while leaving the arr library
-// row's eligibility_status in place: the shape arrsync writes for a target it
-// classified without the gate service.
-func (h *harness) clearGateVerdict(t *testing.T, id int64) {
-	t.Helper()
-	if _, err := h.db.Exec(`UPDATE import_queue SET parsed_raw_json = '{}' WHERE id = ?`, id); err != nil {
-		t.Fatalf("clear gate verdict: %v", err)
 	}
 }
 
@@ -284,27 +303,122 @@ func TestListQueueShowsWaitingForTags(t *testing.T) {
 	}
 }
 
-// TestQueueExposesGateReason pins #155 end to end for the API: a target the
-// gate classified as waiting on a pattern that does not compile carries the
-// reason on its row, next to the missing tags, so the card can say why the
-// wait cannot end. The status is unchanged — the target still waits.
+// TestQueueEligibilityIsTargetProjectedAndDonorBlind drops two donors for the
+// same movie — one whose filename carries the required tag and one that does
+// not — and pins that both cards read the matched target: same eligibility, same
+// target path, and the filename tags come from the target basename, never from
+// the donor (ADR-0005).
+func TestQueueEligibilityIsTargetProjectedAndDonorBlind(t *testing.T) {
+	h := newHarness(t)
+	raw, err := json.Marshal(settings.TargetTagFilter{
+		RequiredFilenameTags: []string{"[ArcA310]"},
+		TagMatchMode:         "ANY",
+		EnforceTagFilter:     true,
+	})
+	if err != nil {
+		t.Fatalf("marshal target.tag_filter: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyTargetTagFilter, raw); err != nil {
+		t.Fatalf("save target.tag_filter: %v", err)
+	}
+
+	targetPath, ids := h.seedCandidatesForTarget(t, "Shrek (2001) [ArcA310].mkv", "eligible",
+		"Shrek (2001) [ArcA310].mkv", "Shrek (2001) PL.DUB.mkv")
+	h.writeDonor(t)
+
+	items := h.listMatchItems(t)
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2", len(items))
+	}
+	seen := map[int64]bool{}
+	for _, item := range items {
+		seen[item.ID] = true
+		if item.MatchState != MatchStateReady {
+			t.Errorf("item %d: match_state = %q, want ready", item.ID, item.MatchState)
+		}
+		if item.Eligibility != "eligible" {
+			t.Errorf("item %d: eligibility = %q, want the target's eligible", item.ID, item.Eligibility)
+		}
+		if item.TargetPath != targetPath {
+			t.Errorf("item %d: target_path = %q, want the matched target %q", item.ID, item.TargetPath, targetPath)
+		}
+		if len(item.MatchedTags) != 1 || item.MatchedTags[0] != "[ArcA310]" {
+			t.Errorf("item %d: matched_tags = %v, want the target's [[ArcA310]]", item.ID, item.MatchedTags)
+		}
+		if len(item.MissingTags) != 0 {
+			t.Errorf("item %d: missing_tags = %v, want none from the target", item.ID, item.MissingTags)
+		}
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			t.Errorf("candidate %d is not on the list", id)
+		}
+	}
+}
+
+// TestQueueNeverGatesApprovalOnDonorTags pins the other half of ADR-0005: the
+// target's waiting_for_tags verdict is not an approval blocker, and the donor's
+// own filename tags never decide it. Both donor variants are approvable.
+func TestQueueNeverGatesApprovalOnDonorTags(t *testing.T) {
+	h := newHarness(t)
+	h.writeTagFilterRow(t, `{"required_filename_tags":["[ArcA310]"],"tag_match_mode":"ANY","enforce_tag_filter":true}`)
+	_, ids := h.seedCandidatesForTarget(t, "Shrek (2001).mkv", "waiting_for_tags",
+		"Shrek (2001) [ArcA310].mkv", "Shrek (2001) PL.DUB.mkv")
+	h.writeDonor(t)
+
+	items := h.listMatchItems(t)
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2", len(items))
+	}
+	for _, item := range items {
+		if item.MatchState != MatchStateReady {
+			t.Errorf("item %d: match_state = %q, want ready whatever the gate says", item.ID, item.MatchState)
+		}
+	}
+
+	for _, id := range ids {
+		rec := h.request(http.MethodPost, "/api/queue/"+itoa(id)+"/approve")
+		if rec.Code != http.StatusOK {
+			t.Errorf("approve %d = %d, want 200, body %s", id, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestQueueUnmatchedRowIsMissingTargetWithNoTags pins the unmatched projection:
+// no arr target means no eligibility and no tag lists, never a donor-derived
+// guess.
+func TestQueueUnmatchedRowIsMissingTargetWithNoTags(t *testing.T) {
+	h := newHarness(t)
+	h.seedUnmatchedCandidate(t)
+
+	item := onlyMatchItem(t, h.listMatchItems(t))
+	if item.Matched || item.MatchState != MatchStateUnmatched {
+		t.Errorf("matched = %v match_state = %q, want an unmatched row", item.Matched, item.MatchState)
+	}
+	if item.TargetPath != "" {
+		t.Errorf("target_path = %q, want empty: no target is matched", item.TargetPath)
+	}
+	if item.Eligibility != "missing_target" {
+		t.Errorf("eligibility = %q, want missing_target", item.Eligibility)
+	}
+	if len(item.MatchedTags) != 0 || len(item.MissingTags) != 0 {
+		t.Errorf("matched_tags = %v missing_tags = %v, want both empty", item.MatchedTags, item.MissingTags)
+	}
+}
+
+// TestQueueExposesGateReason pins #155 end to end for the API: a matched target
+// waiting on a pattern that does not compile carries the reason on its card,
+// next to the missing tags, so the card can say why the wait cannot end. The
+// status comes from the cache and is unchanged — the target still waits.
 func TestQueueExposesGateReason(t *testing.T) {
 	h := newHarness(t)
 	const targetName = "Shrek (2001) [ArcA310].mkv"
-	id := h.seedCandidate(t, targetName, "waiting_for_tags", `["en"]`)
+	h.seedCandidate(t, targetName, "waiting_for_tags", `["en"]`)
 
-	targetPath := filepath.Join(h.media, targetName)
 	// A pattern the engine refuses can only be in the store as a hand-written or
 	// legacy row: saving one is refused now (#155). The card still has to explain
-	// that row, so it is written the way it can exist — and the listing must keep
-	// reporting it, because re-proving a still-broken pattern changes nothing.
+	// that row, so it is written the way it can exist.
 	h.writeTagFilterRow(t, `{"required_filename_tags":["\\d+\\1"],"tag_match_mode":"REGEX","enforce_tag_filter":true}`)
-	rule := gate.Rule{Required: []string{`\d+\1`}, Mode: gate.MatchRegex, Enforce: true}
-	res := rule.Classify(targetPath)
-	if res.Status != gate.StatusWaitingForTags || res.Reason == "" {
-		t.Fatalf("classification = %+v, want waiting_for_tags carrying a reason", res)
-	}
-	h.applyGate(t, id, targetPath, res)
 
 	rec := h.request(http.MethodGet, "/api/queue")
 	if rec.Code != http.StatusOK {
@@ -335,30 +449,26 @@ func TestQueueExposesGateReason(t *testing.T) {
 	}
 }
 
-// TestQueueReclassifiesAStaleGateReason pins #155's other half: the gate verdict
-// and its reason are written once, at discovery, and nothing reclassified an
-// existing row — so an operator who fixed the pattern kept reading "Cannot
-// become eligible" for a target that is fine now. Listing the queue re-proves
-// the verdict with the rule as it stands, so the reason is gone and the status
-// is the fixed pattern's verdict, not the typo's.
-func TestQueueReclassifiesAStaleGateReason(t *testing.T) {
+// TestQueueProjectsTheLiveGateReason pins #155's other half: the reason is
+// derived live from the matched target, so an operator who fixed a pattern stops
+// reading "Cannot become eligible" immediately. Eligibility stays the cache's
+// waiting_for_tags until the arr sync writes a new status; once it does, the card
+// reads that.
+func TestQueueProjectsTheLiveGateReason(t *testing.T) {
 	h := newHarness(t)
 	const targetName = "Shrek (2001) [ArcA310].mkv"
 	id := h.seedCandidate(t, targetName, "waiting_for_tags", `["en"]`)
-	targetPath := filepath.Join(h.media, targetName)
 
-	// What discovery stored: the configured pattern did not compile, so the row
-	// waits with a reason no tag can answer.
-	broken := gate.Rule{Required: []string{`\d+\1`}, Mode: gate.MatchRegex, Enforce: true}
-	stale := broken.Classify(targetPath)
-	if stale.Status != gate.StatusWaitingForTags || stale.Reason == "" {
-		t.Fatalf("stale classification = %+v, want waiting_for_tags carrying a reason", stale)
+	// The configured pattern does not compile, so the card explains a wait no
+	// tag can answer (#155).
+	h.writeTagFilterRow(t, `{"required_filename_tags":["\\d+\\1"],"tag_match_mode":"REGEX","enforce_tag_filter":true}`)
+	if broken := onlyMatchItem(t, h.listMatchItems(t)); broken.GateReason == "" {
+		t.Fatal("gate_reason before the fix is empty, want the broken pattern explained")
 	}
-	h.applyGate(t, id, targetPath, stale)
 
 	// The operator fixes the typo and saves: the section now carries a pattern
 	// that compiles and matches the target's tag, which the settings form
-	// accepts. The stored row is not touched by the save.
+	// accepts.
 	raw, err := json.Marshal(settings.TargetTagFilter{
 		RequiredFilenameTags: []string{`\[ArcA310\]`},
 		TagMatchMode:         "REGEX",
@@ -392,20 +502,29 @@ func TestQueueReclassifiesAStaleGateReason(t *testing.T) {
 	if item.GateReason != "" {
 		t.Errorf("gate_reason = %q, want it gone after the pattern was fixed", item.GateReason)
 	}
-	if item.Eligibility != "eligible" {
-		t.Errorf("eligibility = %q, want eligible: the target carries the tag", item.Eligibility)
+	if item.Eligibility != "waiting_for_tags" {
+		t.Errorf("eligibility = %q, want the cache's waiting_for_tags until the arr sync updates it", item.Eligibility)
 	}
 	if len(item.MissingTags) != 0 {
 		t.Errorf("missing_tags = %v, want none: the pattern that produced them is fixed", item.MissingTags)
 	}
+
+	// The status follows the arr sync, not the settings save: once the cache
+	// records eligible, the card reads that.
+	if _, err := h.db.Exec(`UPDATE arr_library_cache SET eligibility_status = 'eligible'
+		WHERE id = (SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`, id); err != nil {
+		t.Fatalf("update cache status: %v", err)
+	}
+	if got := onlyMatchItem(t, h.listMatchItems(t)).Eligibility; got != "eligible" {
+		t.Errorf("eligibility after the cache update = %q, want eligible", got)
+	}
 }
 
-// TestQueueProjectsMissingTargetOverAStaleReason pins #160: a verdict is written
-// once, at discovery, so a row can carry a reason (or no reason at all) for a
-// target that has since vanished. That verdict describes a file the list can no
-// longer see, so the row is projected as missing_target with no tags and no
-// reason — visible, but no longer claiming a wait that nothing can end — and the
-// stored row is left exactly as it was.
+// TestQueueProjectsMissingTargetOverAStaleReason pins #160: a card can carry a
+// reason (or no reason at all) for a target that has since vanished. That
+// projection describes a file the list can no longer see, so the row is
+// missing_target with no tags and no reason — visible, but no longer claiming a
+// wait that nothing can end — and the stored row is left exactly as it was.
 func TestQueueProjectsMissingTargetOverAStaleReason(t *testing.T) {
 	t.Run("stale reason and matched tags", func(t *testing.T) {
 		h := newHarness(t)
@@ -413,26 +532,14 @@ func TestQueueProjectsMissingTargetOverAStaleReason(t *testing.T) {
 		id := h.seedCandidate(t, targetName, "waiting_for_tags", `["en"]`)
 		targetPath := filepath.Join(h.media, targetName)
 
-		// What discovery stored: one required tag matched and another entry did
-		// not compile. Classify only reports a reason when nothing can become
-		// eligible, so the row is assembled the way a legacy verdict can exist:
-		// the match from an ALL rule, the reason from the broken REGEX one.
-		broken := gate.Rule{Required: []string{`\d+\1`}, Mode: gate.MatchRegex, Enforce: true}
-		stale := broken.Classify(targetPath)
-		if stale.Status != gate.StatusWaitingForTags || stale.Reason == "" {
-			t.Fatalf("stale classification = %+v, want waiting_for_tags carrying a reason", stale)
+		// A broken pattern gives the card a live reason and missing tag before
+		// the target vanishes.
+		h.writeTagFilterRow(t, `{"required_filename_tags":["\\d+\\1"],"tag_match_mode":"REGEX","enforce_tag_filter":true}`)
+		if before := onlyMatchItem(t, h.listMatchItems(t)); before.GateReason == "" || len(before.MissingTags) == 0 {
+			t.Fatalf("before removal: reason=%q missing=%v, want the broken pattern on the card", before.GateReason, before.MissingTags)
 		}
-		stale.Matched = gate.Rule{
-			Required: []string{`[ArcA310]`},
-			Mode:     gate.MatchAll,
-			Enforce:  true,
-		}.Classify(targetPath).Matched
-		if len(stale.Matched) == 0 {
-			t.Fatalf("stale matched tags = %v, want the tag the filename carries", stale.Matched)
-		}
-		h.applyGate(t, id, targetPath, stale)
 
-		// The target vanishes after discovery; the stored row is not touched.
+		// The target vanishes after the match; the stored row is not touched.
 		if err := os.Remove(targetPath); err != nil {
 			t.Fatalf("remove target: %v", err)
 		}
@@ -469,34 +576,28 @@ func TestQueueProjectsMissingTargetOverAStaleReason(t *testing.T) {
 			t.Errorf("missing_tags = %v, want none: no pattern can be satisfied by a vanished file", item.MissingTags)
 		}
 
-		// The listing only projected: the store still holds the verdict and the
-		// reason discovery wrote.
+		// The listing only projected: the store still holds the row unchanged,
+		// and its summary reports the cache status.
 		stored, ok, err := (&store.Store{DB: h.db}).ImportCandidateSummaryByID(context.Background(), id)
 		if err != nil || !ok {
-			t.Fatalf("read stored gate verdict: ok=%v err=%v", ok, err)
+			t.Fatalf("read stored summary: ok=%v err=%v", ok, err)
 		}
-		if stored.Gate.Status != "waiting_for_tags" || stored.Gate.Reason != stale.Reason {
-			t.Errorf("stored gate = %+v, want the unchanged waiting_for_tags verdict with its reason", stored.Gate)
+		if stored.TargetPath != targetPath {
+			t.Errorf("stored TargetPath = %q, want the cache target %q", stored.TargetPath, targetPath)
 		}
-		if len(stored.Gate.MatchedTags) == 0 {
-			t.Errorf("stored matched_tags = %v, want the verdict left as discovery wrote it", stored.Gate.MatchedTags)
+		if stored.Eligibility != "waiting_for_tags" {
+			t.Errorf("stored Eligibility = %q, want the cache status waiting_for_tags", stored.Eligibility)
 		}
 	})
 
-	// Pins the ordering: the stat runs before the "carries a reason" guard, so a
-	// gated row with a clean verdict and a vanished target is missing_target too
-	// rather than keeping the eligibility it was classified with.
+	// Pins the ordering: the stat runs before any tag derivation, so a row with
+	// a clean cache verdict and a vanished target is missing_target too rather
+	// than keeping the eligibility it was classified with.
 	t.Run("no stored reason", func(t *testing.T) {
 		h := newHarness(t)
 		const targetName = "Shrek (2001) [ArcA310].mkv"
-		id := h.seedCandidate(t, targetName, "eligible", `["en"]`)
+		h.seedCandidate(t, targetName, "eligible", `["en"]`)
 		targetPath := filepath.Join(h.media, targetName)
-
-		clean := gate.Rule{Required: []string{`[ArcA310]`}, Mode: gate.MatchAll, Enforce: true}.Classify(targetPath)
-		if clean.Status != gate.StatusEligible || clean.Reason != "" {
-			t.Fatalf("clean classification = %+v, want eligible without a reason", clean)
-		}
-		h.applyGate(t, id, targetPath, clean)
 
 		if err := os.Remove(targetPath); err != nil {
 			t.Fatalf("remove target: %v", err)
@@ -817,50 +918,24 @@ func TestQueueMatchStateIneligibleTargetIsReady(t *testing.T) {
 	}
 }
 
-// TestQueueMatchStateGateVerdictIsNotABlocker covers the three verdict shapes the
+// TestQueueMatchStateGateVerdictIsNotABlocker covers the verdict shapes the
 // derivation used to blame — an excluded tag, a missing required tag and a
-// waiting verdict with no gate record — and pins that none of them is a blocker:
-// with a donor the row is ready, and without one the only blocker left is the
-// donor.
+// waiting verdict — and pins that none of them is a blocker: with a donor the
+// row is ready, and without one the only blocker left is the donor.
 func TestQueueMatchStateGateVerdictIsNotABlocker(t *testing.T) {
-	verdicts := []struct {
-		name      string
-		target    string
-		hasRecord bool
-		gate      gate.Result
+	targets := []struct {
+		name string
+		file string
 	}{
-		{
-			name:      "excluded tag",
-			target:    "Shrek (2001) [ArcA310] [X].mkv",
-			hasRecord: true,
-			gate: gate.Rule{Required: []string{"[ArcA310]"}, Excluded: []string{"[X]"}, Mode: gate.MatchAny, Enforce: true}.
-				Classify("Shrek (2001) [ArcA310] [X].mkv"),
-		},
-		{
-			name:      "missing required tag",
-			target:    "Shrek (2001) [Remux].mkv",
-			hasRecord: true,
-			gate: gate.Rule{Required: []string{"[ArcA310]"}, Mode: gate.MatchAny, Enforce: true}.
-				Classify("Shrek (2001) [Remux].mkv"),
-		},
-		{
-			name:   "no gate record at all",
-			target: "Shrek (2001) [Remux].mkv",
-		},
+		{name: "excluded tag", file: "Shrek (2001) [ArcA310] [X].mkv"},
+		{name: "missing required tag", file: "Shrek (2001) [Remux].mkv"},
+		{name: "waiting with no reason", file: "Shrek (2001) [Remux].mkv"},
 	}
 
-	for _, tc := range verdicts {
+	for _, tc := range targets {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.hasRecord && tc.gate.Status != gate.StatusWaitingForTags {
-				t.Fatalf("gate verdict = %+v, want %q", tc.gate, gate.StatusWaitingForTags)
-			}
 			h := newHarness(t)
-			id := h.seedCandidate(t, tc.target, "waiting_for_tags", `["en"]`)
-			if tc.hasRecord {
-				h.applyGate(t, id, filepath.Join(h.media, tc.target), tc.gate)
-			} else {
-				h.clearGateVerdict(t, id)
-			}
+			h.seedCandidate(t, tc.file, "waiting_for_tags", `["en"]`)
 
 			// Without a donor the row is matched but not actionable, and the
 			// only cause left to name is the missing donor.
@@ -1347,12 +1422,7 @@ func TestQueueMatchBlockerConsistentWithState(t *testing.T) {
 		},
 		{
 			name: "missing required tag",
-			seed: func(h *harness) {
-				target := "Shrek (2001) [Remux].mkv"
-				id := h.seedCandidate(h.t, target, "waiting_for_tags", `["en"]`)
-				rule := gate.Rule{Required: []string{"[ArcA310]"}, Mode: gate.MatchAny, Enforce: true}
-				h.applyGate(h.t, id, filepath.Join(h.media, target), rule.Classify(target))
-			},
+			seed: func(h *harness) { h.seedCandidate(h.t, "Shrek (2001) [Remux].mkv", "waiting_for_tags", `["en"]`) },
 		},
 		{
 			name: "unreadable target folder",
@@ -1383,11 +1453,17 @@ func TestQueueMatchBlockerConsistentWithState(t *testing.T) {
 
 // queueMatchItem is the match-state slice of one GET /api/queue item.
 type queueMatchItem struct {
-	ID           int64  `json:"id"`
-	Filename     string `json:"filename"`
-	Matched      bool   `json:"matched"`
-	MatchState   string `json:"match_state"`
-	MatchReason  string `json:"match_reason"`
+	ID          int64    `json:"id"`
+	Filename    string   `json:"filename"`
+	Matched     bool     `json:"matched"`
+	TargetPath  string   `json:"target_path"`
+	Eligibility string   `json:"eligibility"`
+	MatchedTags []string `json:"matched_tags"`
+	MissingTags []string `json:"missing_tags"`
+	GateReason  string   `json:"gate_reason"`
+	MatchState  string   `json:"match_state"`
+	MatchReason string   `json:"match_reason"`
+	// MatchBlocker is the machine-readable cause behind MatchReason.
 	MatchBlocker string `json:"match_blocker"`
 	// DonorPatterns is the per-item report of the markers that were searched
 	// for. The item field stays (clients branch on it); only the *setting* is
@@ -1758,10 +1834,6 @@ func TestApproveIneligibleTargetRecordsIntent(t *testing.T) {
 	h := newHarness(t)
 	target := "Shrek (2001) [ArcA310] [X].mkv"
 	id := h.seedCandidate(t, target, "waiting_for_tags", `["en"]`)
-	// A real gate verdict: required tag present, excluded tag carried, so the
-	// row proves an exclusion rather than a missing tag.
-	rule := gate.Rule{Required: []string{"[ArcA310]"}, Excluded: []string{"[X]"}, Mode: gate.MatchAny, Enforce: true}
-	h.applyGate(t, id, filepath.Join(h.media, target), rule.Classify(target))
 	h.writeDonor(t)
 
 	rec := h.request(http.MethodPost, "/api/queue/"+itoa(id)+"/approve")
@@ -1845,12 +1917,11 @@ func TestApproveRefusesWithoutTargetFile(t *testing.T) {
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
 	h.writeDonor(t)
 	// The match survives, its target file does not: the target is read from the
-	// cache row and the stored gate verdict, so both have to go.
+	// cache row only.
 	if _, err := h.db.Exec(`UPDATE arr_library_cache SET target_file_path = NULL
 		WHERE id = (SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`, id); err != nil {
 		t.Fatalf("clear cache target: %v", err)
 	}
-	h.clearGateVerdict(t, id)
 
 	rec := h.request(http.MethodPost, "/api/queue/"+itoa(id)+"/approve")
 	if rec.Code != http.StatusConflict {
@@ -2072,10 +2143,7 @@ func TestRejectLeavesCompletedJobAlone(t *testing.T) {
 // born after the extraction starts immediately or waits.
 func TestQueueMatchStateReadyWhateverTheForceOverride(t *testing.T) {
 	h := newHarness(t)
-	target := "Shrek (2001) [ArcA310] [X].mkv"
-	id := h.seedCandidate(t, target, "waiting_for_tags", `["en"]`)
-	rule := gate.Rule{Required: []string{"[ArcA310]"}, Excluded: []string{"[X]"}, Mode: gate.MatchAny, Enforce: true}
-	h.applyGate(t, id, filepath.Join(h.media, target), rule.Classify(target))
+	h.seedCandidate(t, "Shrek (2001) [ArcA310] [X].mkv", "waiting_for_tags", `["en"]`)
 	h.writeDonor(t)
 
 	// Override OFF: the row is approvable, and the override is simply not

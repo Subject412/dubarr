@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"testing"
@@ -89,23 +90,38 @@ func TestSetImportCandidateDonor(t *testing.T) {
 	}
 }
 
-// TestSetImportCandidateDonorPreservesGate pins the additive JSON contract: the
-// donor member is written next to the existing gate verdict.
-func TestSetImportCandidateDonorPreservesGate(t *testing.T) {
+// TestSetImportCandidateDonorPreservesParsePayload pins the additive JSON
+// contract: the donor member is written next to whatever an existing payload
+// already holds, and no unrelated member is lost.
+func TestSetImportCandidateDonorPreservesParsePayload(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
-	if err := s.SetImportCandidateGate(ctx, "/w/candidate.mkv", ImportGateStatus{Status: "eligible", TargetPath: "/media/target.mkv"}); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`, `{"release":"x"}`, id); err != nil {
+		t.Fatalf("seed parsed_raw_json: %v", err)
 	}
 	if err := s.SetImportCandidateDonor(ctx, id, "/w/donor PL.DUB.mkv"); err != nil {
 		t.Fatalf("SetImportCandidateDonor: %v", err)
 	}
-	gate, ok, err := s.ImportCandidateGate(ctx, "/w/candidate.mkv")
-	if err != nil || !ok {
-		t.Fatalf("ImportCandidateGate = (ok=%v, err=%v), want the preserved verdict", ok, err)
+
+	var raw string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
 	}
-	if gate.Status != "eligible" || gate.TargetPath != "/media/target.mkv" {
-		t.Errorf("gate = %+v, want eligible for /media/target.mkv", gate)
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("parsed_raw_json is not an object: %v (%s)", err, raw)
+	}
+	if got := string(doc["release"]); got != `"x"` {
+		t.Errorf("release member = %s, want it preserved", got)
+	}
+	var donor string
+	if err := json.Unmarshal(doc["donor"], &donor); err != nil {
+		t.Fatalf("donor member missing: %v (%s)", err, raw)
+	}
+	if donor != "/w/donor PL.DUB.mkv" {
+		t.Errorf("donor = %q, want the approved donor", donor)
 	}
 }
 

@@ -28,11 +28,13 @@ import (
 // taking longer to reach the assertion is not a defect.
 const testPollDeadline = 60 * time.Second
 
-// TestWireScannerClassifiesTaggedMKV is the M2 acceptance path at the
-// composition root: a tagged MKV dropped into the configured watch folder is
-// recorded by the scanner, classified by the gate and surfaced by GET
-// /api/queue with the eligible badge.
-func TestWireScannerClassifiesTaggedMKV(t *testing.T) {
+// TestWireScannerIngestsDonorsUngated is the M2 acceptance path at the
+// composition root: discovery records dropped files as donors, never tag-gating
+// them (ADR-0005). A tagged and an untagged MKV dropped into the configured
+// watch folder are both ingested; neither carries a stored gate verdict and GET
+// /api/queue reports the unmatched shape (missing_target, no tags, no donor path
+// posing as a target).
+func TestWireScannerIngestsDonorsUngated(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -99,31 +101,57 @@ func TestWireScannerClassifiesTaggedMKV(t *testing.T) {
 	sc.Start(ctx)
 	defer sc.Stop()
 
-	// Drop a freshly muxed MKV whose filename carries the ADR-0005 marker.
-	target := buildWiringMKV(t, watchDir, "Shrek (2001) [ArcA310].mkv")
+	// One donor carries the marker, one does not: both are donors and neither
+	// is gated at discovery.
+	tagged := buildWiringMKV(t, watchDir, "Shrek (2001) [ArcA310].mkv")
+	untagged := buildWiringMKV(t, watchDir, "Shrek (2001) PL.DUB.mkv")
 
-	var summary store.ImportCandidateSummary
+	var rows []store.ImportCandidateSummary
 	deadline := time.Now().Add(testPollDeadline)
 	for time.Now().Before(deadline) {
-		rows, err := st.ListPendingImportCandidates(ctx)
+		rows, err = st.ListPendingImportCandidates(ctx)
 		if err != nil {
 			t.Fatalf("list candidates: %v", err)
 		}
-		if len(rows) == 1 && rows[0].HasGate {
-			summary = rows[0]
+		if len(rows) == 2 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if summary.SourceFilePath == "" {
-		t.Fatal("scanner did not record the dropped MKV with a gate verdict")
+	if len(rows) != 2 {
+		t.Fatalf("recorded rows = %d, want both dropped MKVs", len(rows))
 	}
-	if summary.Eligibility != "eligible" {
-		t.Errorf("eligibility = %q, want eligible (matched=%v missing=%v)",
-			summary.Eligibility, summary.Gate.MatchedTags, summary.Gate.MissingTags)
+	recorded := map[string]bool{}
+	for _, row := range rows {
+		recorded[row.SourceFilePath] = true
+		if row.Matched {
+			t.Errorf("%s: matched = true, want an unmatched donor drop", row.SourceFilePath)
+		}
+		if row.Eligibility != "missing_target" {
+			t.Errorf("%s: eligibility = %q, want missing_target (no arr target yet)", row.SourceFilePath, row.Eligibility)
+		}
 	}
-	if len(summary.Gate.MatchedTags) != 1 || summary.Gate.MatchedTags[0] != "[ArcA310]" {
-		t.Errorf("matched tags = %v, want [[ArcA310]]", summary.Gate.MatchedTags)
+	if !recorded[tagged] || !recorded[untagged] {
+		t.Fatalf("recorded paths = %v, want %s and %s", recorded, tagged, untagged)
+	}
+
+	// Discovery stored no gate verdict on either row.
+	for _, source := range []string{tagged, untagged} {
+		var raw string
+		if err := st.DB.QueryRowContext(ctx,
+			`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE source_file_path = ?`, source).Scan(&raw); err != nil {
+			t.Fatalf("read parsed_raw_json for %s: %v", source, err)
+		}
+		if raw == "" {
+			continue
+		}
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("parsed_raw_json for %s is not an object: %v (%s)", source, err, raw)
+		}
+		if _, ok := doc["gate"]; ok {
+			t.Errorf("%s carries a stored gate verdict: %s", source, raw)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -142,21 +170,27 @@ func TestWireScannerClassifiesTaggedMKV(t *testing.T) {
 			Filename    string   `json:"filename"`
 			Eligibility string   `json:"eligibility"`
 			SourceFile  string   `json:"source_file_path"`
+			TargetPath  string   `json:"target_path"`
 			MatchedTags []string `json:"matched_tags"`
+			MissingTags []string `json:"missing_tags"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode queue: %v", err)
 	}
-	if len(body.Items) != 1 {
-		t.Fatalf("queue items = %d, want 1", len(body.Items))
+	if len(body.Items) != 2 {
+		t.Fatalf("queue items = %d, want 2", len(body.Items))
 	}
-	item := body.Items[0]
-	if item.SourceFile != target || item.Eligibility != "eligible" {
-		t.Errorf("queue item = %+v, want eligible candidate for %s", item, target)
-	}
-	if len(item.MatchedTags) != 1 || item.MatchedTags[0] != "[ArcA310]" {
-		t.Errorf("queue matched tags = %v, want [[ArcA310]]", item.MatchedTags)
+	for _, item := range body.Items {
+		if item.Eligibility != "missing_target" {
+			t.Errorf("%s: eligibility = %q, want missing_target", item.SourceFile, item.Eligibility)
+		}
+		if item.TargetPath != "" {
+			t.Errorf("%s: target_path = %q, want empty: no donor is a target", item.SourceFile, item.TargetPath)
+		}
+		if len(item.MatchedTags) != 0 || len(item.MissingTags) != 0 {
+			t.Errorf("%s: matched_tags = %v missing_tags = %v, want both empty", item.SourceFile, item.MatchedTags, item.MissingTags)
+		}
 	}
 }
 

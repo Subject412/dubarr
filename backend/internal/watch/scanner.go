@@ -96,10 +96,10 @@ type CandidateStore interface {
 }
 
 // CandidateHook is invoked once for every newly recorded candidate. It lets
-// the composition root classify the file (Processing Gate) or match it
-// automatically without making the scanner depend on the gate, the store's gate
-// columns or the queue. Several concerns can be installed side by side with
-// AddCandidateHook; SetCandidateHook replaces the whole list.
+// the composition root handle auto-match and future concerns without making the
+// scanner depend on the gate, the store's gate columns or the queue. Discovery
+// itself never tag-gates a donor (ADR-0005). Several concerns can be installed
+// side by side with AddCandidateHook; SetCandidateHook replaces the whole list.
 //
 // The hook runs after the row is committed, so a hook failure never drops the
 // candidate; the error is collected in Result.Errors and returned aggregated
@@ -148,8 +148,8 @@ type Scanner struct {
 	// Entries are pruned for paths that disappear from the roots.
 	observations map[string]observation
 	// hooks are the optional post-record callbacks, in installation order and
-	// guarded by mu. Several concerns (gate classification, auto-match) get
-	// one slot each, so neither can clobber the other.
+	// guarded by mu. Several concerns (auto-match and future ones) get one slot
+	// each, so none can clobber another.
 	hooks []CandidateHook
 	// logf/debugf are the optional log seams, guarded by mu: info for the one
 	// line per scan, debug for the per-path detail. Nil keeps the scanner
@@ -279,10 +279,10 @@ func (s *Scanner) setStabilityWindow(d time.Duration) {
 
 // SetCandidateHook installs fn as the post-record callback, replacing any
 // previously installed hooks. Passing nil clears the list. Use it for the one
-// concern that owns the slot (the Processing Gate); another concern installs
-// itself with AddCandidateHook instead of replacing this one. Set hooks before
-// Start; a hook installed later takes effect on the next recorded candidate.
-// Existing behaviour without a hook is unchanged.
+// concern that owns the slot; another concern installs itself with
+// AddCandidateHook instead of replacing this one. Set hooks before Start; a
+// hook installed later takes effect on the next recorded candidate. Existing
+// behaviour without a hook is unchanged.
 func (s *Scanner) SetCandidateHook(fn CandidateHook) {
 	s.mu.Lock()
 	if fn == nil {
@@ -294,7 +294,7 @@ func (s *Scanner) SetCandidateHook(fn CandidateHook) {
 }
 
 // AddCandidateHook appends fn to the post-record callbacks, leaving every hook
-// already installed (notably the Processing Gate's) in place. Nil is ignored.
+// already installed in place. Nil is ignored.
 // Hooks run in installation order; their errors are joined into the per-file
 // error the scan reports.
 func (s *Scanner) AddCandidateHook(fn CandidateHook) {

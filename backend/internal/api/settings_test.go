@@ -475,6 +475,102 @@ func TestBrowseConfiguredRootsDoNotRestrict(t *testing.T) {
 	}
 }
 
+// TestBrowseCorruptStorageSettingsOnlyBreaksTheDefaultStart pins the settings read
+// policy (ADR-0024): an explicit ?path= is answered without reading
+// storage.paths, so a corrupt row cannot block it. The no-path request needs that
+// row for its default start and fails with a generic 500 that names no path.
+func TestBrowseCorruptStorageSettingsOnlyBreaksTheDefaultStart(t *testing.T) {
+	h := newHarness(t) // one harness per test, so the corrupt row needs no restore
+	h.setupAdmin()
+	if _, err := h.db.Exec(`UPDATE settings SET value = '{' WHERE key = ?`, settings.KeyStoragePaths); err != nil {
+		t.Fatalf("corrupt storage.paths: %v", err)
+	}
+
+	explicit := t.TempDir()
+	code, body := h.do(http.MethodGet, "/api/system/browse?path="+explicit, nil)
+	if code != http.StatusOK {
+		t.Fatalf("browse explicit path with corrupt storage.paths = %d: %s", code, body)
+	}
+
+	code, body = h.do(http.MethodGet, "/api/system/browse", nil)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("browse default start with corrupt storage.paths = %d, want 500: %s", code, body)
+	}
+	for _, leak := range []string{h.dataDir, explicit} {
+		if bytes.Contains(body, []byte(leak)) {
+			t.Errorf("500 body leaked a server path %q: %s", leak, body)
+		}
+	}
+}
+
+// TestBrowseStartSkipsMissingRoots pins the default start (ADR-0024): configured
+// roots are tried in order, a root that does not exist is skipped, and the first
+// usable one wins. When none exists the picker starts at "/", which has no parent.
+func TestBrowseStartSkipsMissingRoots(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	base := t.TempDir()
+	vault := filepath.Join(base, "vault")
+	if err := os.MkdirAll(vault, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	put := func(paths map[string]any) {
+		t.Helper()
+		code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{settings.KeyStoragePaths: paths},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("configure storage = %d: %s", code, body)
+		}
+	}
+	start := func() (string, *string) {
+		t.Helper()
+		code, body := h.do(http.MethodGet, "/api/system/browse", nil)
+		if code != http.StatusOK {
+			t.Fatalf("browse default start = %d: %s", code, body)
+		}
+		var res struct {
+			Path   string  `json:"path"`
+			Parent *string `json:"parent"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			t.Fatalf("decode browse: %v (%s)", err, body)
+		}
+		return res.Path, res.Parent
+	}
+
+	// watch_dir is missing on disk while vault_dir exists: the second root starts.
+	put(map[string]any{
+		"watch_dir": filepath.Join(base, "missing-watch"),
+		"vault_dir": vault,
+		"work_dir":  "", "output_dir": "", "media_roots": []string{},
+	})
+	want, err := filepath.EvalSymlinks(vault)
+	if err != nil {
+		t.Fatalf("resolve vault: %v", err)
+	}
+	if got, _ := start(); got != want {
+		t.Errorf("default start = %q, want the existing vault %q", got, want)
+	}
+
+	// Every configured root is missing: fall back to the filesystem root.
+	put(map[string]any{
+		"watch_dir":   filepath.Join(base, "gone-watch"),
+		"vault_dir":   filepath.Join(base, "gone-vault"),
+		"work_dir":    filepath.Join(base, "gone-work"),
+		"output_dir":  filepath.Join(base, "gone-output"),
+		"media_roots": []string{filepath.Join(base, "gone-media")},
+	})
+	got, parent := start()
+	if got != string(filepath.Separator) {
+		t.Errorf("default start with no usable root = %q, want %q", got, string(filepath.Separator))
+	}
+	if parent != nil {
+		t.Errorf("parent at the filesystem root = %q, want null", *parent)
+	}
+}
+
 // A null section decodes into a no-op struct, which would silently zero the
 // safety switches (and, for storage.paths, clear every configured path).
 func TestSettingsPutRejectsNullSections(t *testing.T) {

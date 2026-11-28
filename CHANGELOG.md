@@ -11,6 +11,24 @@ change.
 
 _Nothing yet._
 
+## [0.6.1] - 2026-11-28
+
+A patch about paths you could not reach, names that dropped their ids, and two refusals that named the wrong thing.
+
+### Setup
+
+- **The first-run picker no longer refuses every folder.** A fresh install seeds its temp folder under the data directory and creates it at boot, so that folder counted as the only storage root and the Browse button answered "path is outside the configured storage roots" for everything else, including `/media`. The picker is now an admin-only root chooser: it lists any absolute directory, and the configured paths only decide where it opens. Processing paths stay confined to the configured roots (ADR-0024).
+- README rewritten for operators: what Dubarr is, Docker and Linux-binary installs, and links to the detail instead of the build essay.
+
+### Settings
+
+- **Naming style** gains **Full (all metadata and IDs)**. Movies render `Title (Year) [Variant Codec Channels] [tmdb imdb]`; episodes use the TVDB id. An absent id takes its bracket group with it, so a name never ends in a dangling `[tmdb]`.
+- **An unused arr tag no longer blocks a save.** In REGEX mode the arr criteria are compiled only when the tag source includes arr; the filename criterion is always compiled, because the watch path always runs it. Closes #162.
+
+### Queue
+
+- **A queue row whose target file has vanished reports `missing_target`** and drops the stale reason, instead of telling you to fix a pattern for a file that is gone. The list projects the new status and never writes it back. Closes #160.
+
 ## [0.6.0] - 2026-11-28
 
 Mostly a release about **telling the truth**: about what the arrs report, about

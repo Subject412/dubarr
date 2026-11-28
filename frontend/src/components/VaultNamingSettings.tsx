@@ -28,6 +28,7 @@ import { Alert, Field, Input, Select } from './ui'
 const PRESET_LABELS: Record<keyof typeof VAULT_NAMING_PRESETS, string> = {
   arr: 'Arr style (recommended)',
   title_year: 'Title and year only',
+  full: 'Full (all metadata and IDs)',
 }
 
 const FIELD_NAMES = ['movie_template', 'episode_template', 'season_folder'] as const
@@ -86,7 +87,7 @@ export function VaultNamingSettings({
       <Field
         label="Naming style"
         htmlFor="vault-naming-preset"
-        hint="Arr style fills both patterns; you can edit either one afterwards."
+        hint="Pick a starting point; you can edit any pattern afterwards."
         help={settingsHelp('vault.naming', 'preset')}
       >
         <Select

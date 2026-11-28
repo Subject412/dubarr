@@ -200,8 +200,11 @@ type seriesResource struct {
 	SeasonCount      int    `json:"season_count"`
 	EpisodeCount     int    `json:"episode_count"`
 	EpisodeFileCount int    `json:"episode_file_count"`
-	Eligibility      string `json:"eligibility"`
-	UpdatedAt        string `json:"updated_at"`
+	// EligibleCount is how many episodes carry the eligible verdict; with
+	// EpisodeCount it is what makes a series `partial`.
+	EligibleCount int    `json:"eligible_count"`
+	Eligibility   string `json:"eligibility"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 // seasonResource is one season with its statistics nested, mirroring Sonarr's
@@ -556,6 +559,7 @@ func seriesResourceOf(row store.SeriesRow) seriesResource {
 		SeasonCount:      row.SeasonCount,
 		EpisodeCount:     row.EpisodeCount,
 		EpisodeFileCount: row.EpisodeFileCount,
+		EligibleCount:    row.EligibleCount,
 		Eligibility:      row.Eligibility,
 		UpdatedAt:        row.UpdatedAt,
 	}

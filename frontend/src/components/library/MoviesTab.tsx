@@ -91,7 +91,7 @@ function EmptyState({
           No titles on this page match these filters
         </p>
         <p className="mt-1 text-sm text-zinc-500">
-          Eligibility narrows the titles loaded on this page only, so matches can sit on another
+          Sync status narrows the titles loaded on this page only, so matches can sit on another
           page. Try the next page or clear the filter.
         </p>
         <div className="mt-4 flex justify-center">
@@ -175,6 +175,11 @@ function MovieTableRow({
   const target = basename(movie.targetFilePath)
   const audioTitle =
     movie.audioLanguages.length > 3 ? movie.audioLanguages.join(', ') : undefined
+  // The Sync status column owns "No file"; the availability badge would say it
+  // a second time. Keyed on the verdict alone: even a contradictory row (a
+  // target path the gate calls missing) must not print "No file" next to
+  // "Available". Every other verdict keeps the badge.
+  const hideAvailability = movie.eligibility === 'missing_target'
 
   return (
     <tr className="border-b border-ink-800/70 last:border-0">
@@ -186,11 +191,13 @@ function MovieTableRow({
               {movie.monitored ? 'Monitored' : 'Unmonitored'}
             </Badge>
           </span>
-          <span title="Whether the mirror holds a file for this movie.">
-            <Badge tone={movie.available ? 'success' : 'neutral'}>
-              {movie.available ? 'Available' : 'No file'}
-            </Badge>
-          </span>
+          {!hideAvailability && (
+            <span title="Whether the mirror holds a file for this movie.">
+              <Badge tone={movie.available ? 'success' : 'neutral'}>
+                {movie.available ? 'Available' : 'No file'}
+              </Badge>
+            </span>
+          )}
         </div>
       </td>
       <td className="px-4 py-3 text-sm text-zinc-400">{movie.year || '—'}</td>
@@ -370,14 +377,14 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
         </div>
         <div className="w-48">
           <label htmlFor="library-eligibility" className="block text-xs font-medium text-zinc-400">
-            Eligibility
+            Sync status
           </label>
           <Select
             id="library-eligibility"
             className="mt-1"
             value={eligibility}
             onChange={(event) => setEligibility(event.target.value as LibraryEligibility | '')}
-            title="Narrows the titles on this page by their Processing Gate verdict. Searching and paging stay server-side."
+            title="Narrows the titles on this page by their sync status. Searching and paging stay server-side."
           >
             {libraryEligibilityOptions.map((option) => (
               <option key={option.value} value={option.value}>
@@ -434,7 +441,7 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
                     Audio languages
                   </th>
                   <th scope="col" className="px-4 pb-2 font-medium">
-                    Eligibility
+                    Sync status
                   </th>
                   <th scope="col" className="px-4 pb-2 font-medium">
                     Target file
@@ -470,7 +477,7 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
             {eligibility !== '' && pageRows.length > 0 && (
               <span>
                 {' '}
-                · Eligibility matches {rows.length} of these {pageRows.length} titles on this page
+                · Sync status matches {rows.length} of these {pageRows.length} titles on this page
               </span>
             )}
           </p>

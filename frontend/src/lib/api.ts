@@ -490,7 +490,13 @@ export type LibrarySeriesResource = {
   season_count?: number
   episode_count?: number
   episode_file_count?: number
-  /** The worst verdict across the series' episodes. */
+  /**
+   * Episodes whose own verdict is eligible. Together with `episode_count` this
+   * derives the series verdict: all eligible is `eligible`, some but not all is
+   * `partial`.
+   */
+  eligible_count?: number
+  /** The series verdict: `eligible`, `partial`, `waiting_for_tags` or `missing_target`. */
   eligibility?: string
   updated_at?: string
 }

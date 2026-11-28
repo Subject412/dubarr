@@ -75,7 +75,7 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
                   File
                 </th>
                 <th scope="col" className="px-3 pb-1 font-medium">
-                  Eligibility
+                  Sync status
                 </th>
               </tr>
             </thead>
@@ -324,7 +324,7 @@ export function SeriesTab() {
                     Episodes with a file
                   </th>
                   <th scope="col" className="px-4 pb-2 font-medium">
-                    Eligibility
+                    Sync status
                   </th>
                   <th scope="col" className="px-4 pb-2 font-medium">
                     Instance
@@ -355,7 +355,10 @@ export function SeriesTab() {
                           {row.episode_file_count ?? 0} of {row.episode_count ?? 0}
                         </td>
                         <td className="px-4 py-3">
-                          <EligibilityBadge status={row.eligibility} />
+                          <EligibilityBadge
+                            status={row.eligibility}
+                            title={`${row.eligible_count ?? 0} of ${row.episode_count ?? 0} episodes ready`}
+                          />
                         </td>
                         <td className="px-4 py-3 text-xs text-zinc-400">{row.instance || '—'}</td>
                       </tr>

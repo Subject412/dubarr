@@ -309,17 +309,18 @@ describe('approval queue page', () => {
 
     const eligible = await screen.findByTestId('queue-item-1')
     expect(within(eligible).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
-    expect(within(eligible).getByText('eligible')).toBeInTheDocument()
+    // The match-state badge already says Ready; the gate badge is suppressed.
+    expect(within(eligible).getAllByText('Ready')).toHaveLength(1)
     expect(within(eligible).getByText('pl')).toBeInTheDocument()
     expect(within(eligible).getByText('pre-selected donor')).toBeInTheDocument()
     expect(within(eligible).getByText(/ArcA310/)).toBeInTheDocument()
 
     const noDonor = screen.getByTestId('queue-item-2')
-    expect(within(noDonor).getByText('eligible')).toBeInTheDocument()
+    expect(within(noDonor).getByText('Ready')).toBeInTheDocument()
     expect(within(noDonor).getByText(/No donor paired/)).toBeInTheDocument()
 
     const blocked = screen.getByTestId('queue-item-4')
-    expect(within(blocked).getByText('waiting for tags')).toBeInTheDocument()
+    expect(within(blocked).getByText('Waiting for tag')).toBeInTheDocument()
     expect(within(blocked).getByText(/Missing filename tags/)).toBeInTheDocument()
   })
 
@@ -376,7 +377,8 @@ describe('approval queue page', () => {
     renderWithProviders(<QueuePage />, { route: '/queue' })
 
     const card = await screen.findByTestId('queue-item-1')
-    expect(within(card).getByText('Ready')).toBeInTheDocument()
+    // The match-state badge already says Ready; the gate badge is suppressed.
+    expect(within(card).getAllByText('Ready')).toHaveLength(1)
     expect(within(card).queryByText('Not matched')).not.toBeInTheDocument()
     expect(within(card).queryByText('Matched, not ready')).not.toBeInTheDocument()
     expect(within(card).queryByText(/No donor paired/)).not.toBeInTheDocument()
@@ -400,7 +402,7 @@ describe('approval queue page', () => {
     // formable, so approve accepts it and the job is born held.
     expect(within(card).getByText('Ready')).toBeInTheDocument()
     expect(within(card).queryByText('Matched, not ready')).not.toBeInTheDocument()
-    expect(within(card).getByText('waiting for tags')).toBeInTheDocument()
+    expect(within(card).getByText('Waiting for tag')).toBeInTheDocument()
     expect(within(card).getByRole('button', { name: /approve/i })).toBeEnabled()
     expect(within(card).queryByTestId('approve-blocked')).not.toBeInTheDocument()
     // The card says what approving will do, in plain language.

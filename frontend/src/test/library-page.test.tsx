@@ -231,7 +231,7 @@ describe('library page empty states (#29)', () => {
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
-    await user.selectOptions(screen.getByLabelText('Eligibility'), 'waiting_for_tags')
+    await user.selectOptions(screen.getByLabelText('Sync status'), 'waiting_for_tags')
 
     expect(
       await screen.findByText('No titles on this page match these filters'),
@@ -239,7 +239,7 @@ describe('library page empty states (#29)', () => {
     expect(screen.queryByText('Nothing in the library yet')).not.toBeInTheDocument()
     expect(screen.getByText(/Showing 1-2 of 2/)).toBeInTheDocument()
     expect(
-      screen.getByText(/Eligibility matches 0 of these 2 titles on this page/),
+      screen.getByText(/Sync status matches 0 of these 2 titles on this page/),
     ).toBeInTheDocument()
   })
 
@@ -363,17 +363,18 @@ describe('library page table (#29)', () => {
       within(table).getByRole('columnheader', { name: 'Audio languages' }),
     ).toBeInTheDocument()
     expect(within(table).getByRole('columnheader', { name: 'Target file' })).toBeInTheDocument()
+    expect(within(table).getByRole('columnheader', { name: 'Sync status' })).toBeInTheDocument()
     expect(within(table).getAllByRole('row')).toHaveLength(3)
 
     expect(within(table).getByText('Arrival')).toBeInTheDocument()
     expect(within(table).getByText('2016')).toBeInTheDocument()
-    expect(within(table).getByText('Eligible')).toBeInTheDocument()
+    expect(within(table).getByText('Ready')).toBeInTheDocument()
     expect(within(table).getByText('Monitored')).toBeInTheDocument()
     expect(within(table).getByText('Available')).toBeInTheDocument()
 
     const dune = within(table).getByText('Dune').closest('tr') as HTMLElement
     expect(within(dune).getByText('en, da')).toBeInTheDocument()
-    expect(within(dune).getByText('Waiting for tags')).toBeInTheDocument()
+    expect(within(dune).getByText('Waiting for tag')).toBeInTheDocument()
     // Unmonitored and file-less read as their own words, and a movie the mirror
     // has no file for shows a dash in the target cell.
     expect(within(dune).getByText('Unmonitored')).toBeInTheDocument()
@@ -383,6 +384,52 @@ describe('library page table (#29)', () => {
     const target = within(table).getByText('Arrival.2016.mkv')
     expect(target).toHaveAttribute('title', '/media/movies/Arrival (2016)/Arrival.2016.mkv')
     expect(within(table).getAllByText('Radarr')).toHaveLength(2)
+  })
+
+  it('hides the availability badge when Sync status already says No file', async () => {
+    mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheMovies: 1,
+      // Contradictory on purpose: a target path the gate still calls missing.
+      movies: (url) =>
+        pageOf(
+          [movieResource({ id: 2, title: 'Dune', available: true, eligibility: 'missing_target' })],
+          url,
+        ),
+    })
+    renderWithProviders(<LibraryPage />, { route: '/library' })
+
+    const table = await screen.findByRole('table', { name: 'Library titles' })
+    const row = within(table).getByText('Dune').closest('tr') as HTMLElement
+    expect(within(row).queryByText('Available')).not.toBeInTheDocument()
+    expect(within(row).getAllByText('No file')).toHaveLength(1)
+  })
+
+  it('keeps the availability badge for a waiting movie with no file', async () => {
+    mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheMovies: 1,
+      movies: (url) =>
+        pageOf(
+          [
+            movieResource({
+              id: 3,
+              title: 'Dune',
+              available: false,
+              eligibility: 'waiting_for_tags',
+              target_file_path: '',
+              has_file: false,
+            }),
+          ],
+          url,
+        ),
+    })
+    renderWithProviders(<LibraryPage />, { route: '/library' })
+
+    const table = await screen.findByRole('table', { name: 'Library titles' })
+    const row = within(table).getByText('Dune').closest('tr') as HTMLElement
+    expect(within(row).getByText('No file')).toBeInTheDocument()
+    expect(within(row).getByText('Waiting for tag')).toBeInTheDocument()
   })
 })
 

@@ -14,7 +14,20 @@ export type LibraryKind = ArrConnectionKind
 /** Processing Gate verdicts, exactly as stored (migration 0004). */
 export type LibraryEligibility = 'eligible' | 'waiting_for_tags' | 'missing_target'
 
-export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
+/**
+ * The one vocabulary every surface shows for these states. `partial` is derived
+ * by the series aggregate (some but not all episodes are eligible); it is never
+ * stored, never sent by the movie or queue routes, and never a filter option.
+ * The internal values stay as the gate defines them.
+ */
+const eligibilityLabels: Record<string, string> = {
+  eligible: 'Ready',
+  partial: 'Partial',
+  waiting_for_tags: 'Waiting for tag',
+  missing_target: 'No file',
+}
+
+export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
 
 export type LibraryItem = {
   id: number
@@ -78,19 +91,21 @@ export type LibraryItemsQuery = {
 
 export const libraryEligibilityOptions: { value: LibraryEligibility | ''; label: string }[] = [
   { value: '', label: 'All' },
-  { value: 'eligible', label: 'Eligible' },
-  { value: 'waiting_for_tags', label: 'Waiting for tags' },
-  { value: 'missing_target', label: 'Missing target' },
+  { value: 'eligible', label: eligibilityLabels.eligible },
+  { value: 'waiting_for_tags', label: eligibilityLabels.waiting_for_tags },
+  { value: 'missing_target', label: eligibilityLabels.missing_target },
 ]
 
 export function eligibilityLabel(status: string): string {
-  return libraryEligibilityOptions.find((option) => option.value === status)?.label ?? status
+  return eligibilityLabels[status] ?? status
 }
 
 export function eligibilityTone(status: string): BadgeTone {
   switch (status) {
     case 'eligible':
       return 'success'
+    case 'partial':
+      return 'violet'
     case 'waiting_for_tags':
       return 'warning'
     case 'missing_target':

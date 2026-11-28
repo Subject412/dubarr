@@ -396,7 +396,7 @@ describe('library series drill-down (#56)', () => {
     const table = await screen.findByRole('table', { name: 'Episodes of season 2' })
     expect(within(table).getByText('S02E03')).toBeInTheDocument()
     expect(within(table).getByText('Office Olympics')).toBeInTheDocument()
-    expect(within(table).getByText('Eligible')).toBeInTheDocument()
+    expect(within(table).getByText('Ready')).toBeInTheDocument()
     expect(episodeCalls(fetchMock)).toHaveLength(1)
   })
 
@@ -538,18 +538,20 @@ describe('library series drill-down (#56)', () => {
 })
 
 describe('eligibility badge (#56)', () => {
-  it('uses the three verdicts the queue page already uses', () => {
+  it('uses the shared Ready / Partial / Waiting for tag / No file vocabulary', () => {
     render(
       <div>
         <EligibilityBadge status="eligible" />
+        <EligibilityBadge status="partial" />
         <EligibilityBadge status="waiting_for_tags" />
         <EligibilityBadge status="missing_target" />
       </div>,
     )
 
-    expect(screen.getByText('Eligible')).toBeInTheDocument()
-    expect(screen.getByText('Waiting for tags')).toBeInTheDocument()
-    expect(screen.getByText('Missing target')).toBeInTheDocument()
+    expect(screen.getByText('Ready')).toBeInTheDocument()
+    expect(screen.getByText('Partial')).toBeInTheDocument()
+    expect(screen.getByText('Waiting for tag')).toBeInTheDocument()
+    expect(screen.getByText('No file')).toBeInTheDocument()
   })
 
   it('shows a dash when the server sent no verdict instead of guessing one', () => {

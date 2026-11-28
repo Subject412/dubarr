@@ -29,9 +29,9 @@ const eligibilityView: Record<
   QueueEligibility,
   { tone: 'success' | 'warning' | 'danger'; label: string }
 > = {
-  eligible: { tone: 'success', label: 'eligible' },
-  waiting_for_tags: { tone: 'warning', label: 'waiting for tags' },
-  missing_target: { tone: 'danger', label: 'missing target' },
+  eligible: { tone: 'success', label: 'Ready' },
+  waiting_for_tags: { tone: 'warning', label: 'Waiting for tag' },
+  missing_target: { tone: 'danger', label: 'No file' },
 }
 
 /** Distinct treatment per match state so a matched-but-blocked row never looks approvable. */
@@ -500,6 +500,10 @@ function QueueCard({
   // `unmatched` to.
   const state = matchStateOf(item)
   const match = matchStateView[state]
+  // A ready match and an eligible target are the same green fact: printing both
+  // badges would read "Ready" twice. Every other pairing keeps both, because
+  // the gate and the match answer different questions.
+  const showGateBadge = !(state === 'ready' && item.eligibility === 'eligible')
   const instruction = instructionFor(item)
   const episode = episodeLabel(item)
   const busy = approving || rejecting
@@ -562,7 +566,7 @@ function QueueCard({
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Badge tone={match.tone}>{match.label}</Badge>
-          <Badge tone={view.tone}>{view.label}</Badge>
+          {showGateBadge && <Badge tone={view.tone}>{view.label}</Badge>}
           <Badge tone="neutral">{item.status}</Badge>
           {/* Visible prose, not a title: a tooltip is neither keyboard nor
               screen-reader reachable. The ready row already says it in the

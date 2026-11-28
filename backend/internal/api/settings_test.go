@@ -302,7 +302,11 @@ func TestExportSanitized(t *testing.T) {
 	}
 }
 
-func TestBrowseListAndRejections(t *testing.T) {
+// TestBrowseListsAnyAbsoluteDirectory pins the picker policy (ADR-0024): it is
+// an admin root chooser, so any existing absolute directory is listed, whether
+// or not it is inside a configured storage root. Validation, canonicalisation
+// and the error shape are unchanged.
+func TestBrowseListsAnyAbsoluteDirectory(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()
 
@@ -345,7 +349,7 @@ func TestBrowseListAndRejections(t *testing.T) {
 	if res.Path != root {
 		t.Errorf("path = %q, want %q", res.Path, root)
 	}
-	var sawDir, sawFile bool
+	var sawDir, sawFile, sawEscape bool
 	for _, e := range res.Entries {
 		if e.Name == "movies" && e.IsDir {
 			sawDir = true
@@ -353,11 +357,12 @@ func TestBrowseListAndRejections(t *testing.T) {
 		if e.Name == "note.txt" && !e.IsDir {
 			sawFile = true
 		}
-		if e.Name == "escape" {
-			t.Errorf("symlink escape entry listed")
+		// A symlink to a directory is listed; only dangling links are skipped.
+		if e.Name == "escape" && e.IsDir {
+			sawEscape = true
 		}
 	}
-	if !sawDir || !sawFile {
+	if !sawDir || !sawFile || !sawEscape {
 		t.Errorf("missing entries: %+v", res.Entries)
 	}
 
@@ -367,9 +372,9 @@ func TestBrowseListAndRejections(t *testing.T) {
 		want int
 	}{
 		{"relative", "movies", http.StatusBadRequest},
-		{"traversal", root + "/../" + filepath.Base(outside), http.StatusForbidden},
-		{"parent-dir", filepath.Dir(root), http.StatusForbidden},
-		{"symlink-escape", filepath.Join(root, "escape"), http.StatusForbidden},
+		{"traversal", root + "/../" + filepath.Base(outside), http.StatusOK},
+		{"parent-dir", filepath.Dir(root), http.StatusOK},
+		{"symlink-escape", filepath.Join(root, "escape"), http.StatusOK},
 		{"missing", filepath.Join(root, "nope"), http.StatusNotFound},
 		{"file-not-dir", filepath.Join(root, "note.txt"), http.StatusBadRequest},
 	}
@@ -384,23 +389,94 @@ func TestBrowseListAndRejections(t *testing.T) {
 	}
 }
 
-func TestBrowseSetupModeAllowsAbsolutePaths(t *testing.T) {
+// The picker is not a setup-mode exception: browsing any absolute directory is
+// the general rule, while a relative path stays a 400.
+func TestBrowseAllowsAnyAbsoluteDirectory(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()
 	dir := t.TempDir()
 	code, body := h.do(http.MethodGet, "/api/system/browse?path="+dir, nil)
 	if code != http.StatusOK {
-		t.Fatalf("setup-mode browse = %d: %s", code, body)
+		t.Fatalf("browse absolute directory = %d: %s", code, body)
 	}
 	code, body = h.do(http.MethodGet, "/api/system/browse?path=relative/path", nil)
 	if code != http.StatusBadRequest {
-		t.Fatalf("setup-mode relative browse = %d, want 400: %s", code, body)
+		t.Fatalf("relative browse = %d, want 400: %s", code, body)
+	}
+}
+
+// TestBrowseSeededDefaultsDoNotRestrict: a fresh install seeds work_dir only,
+// <DATA_DIR>/temp. That root is the default start, not a fence: any other
+// absolute directory is browsable, and omitting ?path= starts at the seeded temp
+// folder rather than "/".
+func TestBrowseSeededDefaultsDoNotRestrict(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	seeded := filepath.Join(h.dataDir, "temp")
+	if err := os.MkdirAll(seeded, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := t.TempDir()
+	if code, body := h.do(http.MethodGet, "/api/system/browse?path="+unrelated, nil); code != http.StatusOK {
+		t.Fatalf("browse unrelated directory = %d: %s", code, body)
+	}
+
+	code, body := h.do(http.MethodGet, "/api/system/browse", nil)
+	if code != http.StatusOK {
+		t.Fatalf("browse default start = %d: %s", code, body)
+	}
+	var res struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode browse: %v (%s)", err, body)
+	}
+	want, err := filepath.EvalSymlinks(seeded)
+	if err != nil {
+		t.Fatalf("resolve seeded work dir: %v", err)
+	}
+	if res.Path != want {
+		t.Errorf("default start = %q, want the seeded work dir %q", res.Path, want)
+	}
+}
+
+// TestBrowseConfiguredRootsDoNotRestrict: configured roots still do not fence the
+// picker. An unrelated directory and the parent of a configured root both list,
+// because the roots only seed the default start.
+func TestBrowseConfiguredRootsDoNotRestrict(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	base := t.TempDir()
+	for _, name := range []string{"watch", "vault", "work", "output", "media"} {
+		if err := os.MkdirAll(filepath.Join(base, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeyStoragePaths: map[string]any{
+			"watch_dir":   filepath.Join(base, "watch"),
+			"vault_dir":   filepath.Join(base, "vault"),
+			"work_dir":    filepath.Join(base, "work"),
+			"output_dir":  filepath.Join(base, "output"),
+			"media_roots": []string{filepath.Join(base, "media")},
+		}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("configure storage = %d: %s", code, body)
+	}
+
+	for _, path := range []string{t.TempDir(), filepath.Dir(base)} {
+		code, body := h.do(http.MethodGet, "/api/system/browse?path="+path, nil)
+		if code != http.StatusOK {
+			t.Errorf("browse %q with configured roots = %d: %s", path, code, body)
+		}
 	}
 }
 
 // A null section decodes into a no-op struct, which would silently zero the
-// safety switches (and, for storage.paths, clear every root so /api/system/browse
-// falls back to unrestricted setup mode).
+// safety switches (and, for storage.paths, clear every configured path).
 func TestSettingsPutRejectsNullSections(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()
@@ -669,7 +745,8 @@ func TestBrowseRejectsNULAndUnreadableDirs(t *testing.T) {
 }
 
 // TOCTOU guard: the directory is re-resolved after the open, so a path swapped
-// for a symlink pointing outside the roots is refused rather than listed.
+// for a symlink is refused as no longer canonical rather than listed. The swap is
+// refused whatever the link targets -- there are no roots to check any more.
 func TestListDirRejectsSymlinkSwap(t *testing.T) {
 	svc := &Service{}
 	root := t.TempDir()
@@ -681,17 +758,18 @@ func TestListDirRejectsSymlinkSwap(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.listDir(link, []string{root}); err == nil {
-		t.Fatal("listDir listed a directory reached through a symlink outside the roots")
+	if _, err := svc.listDir(link); err == nil {
+		t.Fatal("listDir listed a directory reached through a symlink")
 	}
-	if _, err := svc.listDir(root, []string{root}); err != nil {
-		t.Fatalf("listDir on a real root: %v", err)
+	if _, err := svc.listDir(root); err != nil {
+		t.Fatalf("listDir on a real directory: %v", err)
 	}
 }
 
 // TestMuxOutputDirIsBrowsableAndGuarded: the Settings path picker browses
-// through /api/system/browse, so storage.paths.output_dir must be a browse root
-// (ADR-0011); a folder inside the vault is rejected at save time (ADR-0002).
+// through /api/system/browse. The picker is not root-confined (ADR-0024), so an
+// output folder is always browsable; a folder inside the vault is still rejected
+// at save time (ADR-0002).
 func TestMuxOutputDirIsBrowsableAndGuarded(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()

@@ -60,7 +60,7 @@ What 0.x does **not** promise:
 - Annotated tag on `main`: `vX.Y.Z` (for example `v0.2.0`).
 - The tag must match `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`; the release
   workflow rejects anything else before building.
-- Tags are cut by a maintainer only, after CI on `main` is green. Never delete
+- Tags are cut by a maintainer or the release orchestrator, after CI on `main` is green. Never delete
   or move a published tag; publish a new patch release instead.
 
 ## What a tag triggers
@@ -167,7 +167,7 @@ available; those are the only external tools dubarr needs.
    and the upgrade steps if any. A `MAJOR` entry must state the migration step
    explicitly.
 3. Confirm the working tree is clean and commit with a conventional message.
-4. Create the annotated tag and push it (maintainer, from `main`):
+4. Create the annotated tag and push it (maintainer or release orchestrator, from `main`):
    ```sh
    git tag -a v0.3.0 -m "dubarr v0.3.0"
    git push origin v0.3.0

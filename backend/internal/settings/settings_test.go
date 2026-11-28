@@ -1222,6 +1222,110 @@ func TestSettingsAcceptsLookaroundInLiteralMode(t *testing.T) {
 	}
 }
 
+// TestTagFilterValidatesOnlyTheActiveSource pins #162: arr criteria are inert
+// on a filename-only filter — the gate never evaluates them — so an arr label
+// that is not a Go pattern must not refuse the save. The filename criterion is
+// never inert, though: the watch path and the queue classify with
+// FilenameOnly(), which forces the filename source, so filename patterns are
+// compiled whatever source_mode says. Arr entries stay validated as labels
+// (non-empty, not a reference-language token) either way.
+func TestTagFilterValidatesOnlyTheActiveSource(t *testing.T) {
+	ctx := context.Background()
+	// A backreference: PCRE, not RE2 — the typo an operator actually makes.
+	const badFilename = `\d+\1`
+	// Also not RE2 (nested repetition), yet a perfectly legal tag label.
+	const badArrLabel = `C++`
+	// An unclosed group: not RE2 either, and still a legal (if odd) label.
+	const badExcludedArr = `(`
+
+	refused := func(t *testing.T, s *Store, body, criterion, pattern string) {
+		t.Helper()
+		err := s.Set(ctx, KeyTargetTagFilter, json.RawMessage(body))
+		if err == nil {
+			t.Fatalf("Set accepted %s: the %s source runs %q", body, criterion, pattern)
+		}
+		if !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("error %v is not ErrInvalidValue", err)
+		}
+		for _, want := range []string{criterion + " tag pattern", fmt.Sprintf("%q", pattern)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not mention %q", err, want)
+			}
+		}
+	}
+
+	t.Run("filename mode stores an inert arr entry", func(t *testing.T) {
+		s := openStore(t)
+		body := `{"source_mode":"filename","tag_match_mode":"REGEX","tag_case_sensitive":false,"enforce_tag_filter":true,"required_arr_tags":["` + badArrLabel + `"]}`
+		if err := s.Set(ctx, KeyTargetTagFilter, json.RawMessage(body)); err != nil {
+			t.Fatalf("Set(filename mode, inert arr entry %q) = %v, want accepted", badArrLabel, err)
+		}
+		tf := decode[TargetTagFilter](t, mustGet(t, s, ctx, KeyTargetTagFilter))
+		if tf.SourceMode != SourceModeFilename {
+			t.Errorf("source_mode = %q, want filename", tf.SourceMode)
+		}
+		if len(tf.RequiredArrTags) != 1 || tf.RequiredArrTags[0] != badArrLabel {
+			t.Errorf("required arr tags = %v, want [%s] stored unchanged", tf.RequiredArrTags, badArrLabel)
+		}
+	})
+
+	t.Run("filename mode refuses an active filename pattern", func(t *testing.T) {
+		refused(t, openStore(t),
+			`{"source_mode":"filename","tag_match_mode":"REGEX","enforce_tag_filter":true,"required_filename_tags":["\\d+\\1"]}`,
+			"filename", badFilename)
+	})
+
+	t.Run("filename mode stores an inert excluded arr entry", func(t *testing.T) {
+		s := openStore(t)
+		body := `{"source_mode":"filename","tag_match_mode":"REGEX","tag_case_sensitive":false,"enforce_tag_filter":true,"excluded_arr_tags":["` + badExcludedArr + `"]}`
+		if err := s.Set(ctx, KeyTargetTagFilter, json.RawMessage(body)); err != nil {
+			t.Fatalf("Set(filename mode, inert excluded arr entry %q) = %v, want accepted", badExcludedArr, err)
+		}
+		tf := decode[TargetTagFilter](t, mustGet(t, s, ctx, KeyTargetTagFilter))
+		if len(tf.ExcludedArrTags) != 1 || tf.ExcludedArrTags[0] != badExcludedArr {
+			t.Errorf("excluded arr tags = %v, want [%s] stored unchanged", tf.ExcludedArrTags, badExcludedArr)
+		}
+	})
+
+	t.Run("filename mode still validates an inert arr entry as a label", func(t *testing.T) {
+		err := openStore(t).Set(ctx, KeyTargetTagFilter,
+			json.RawMessage(`{"source_mode":"filename","tag_match_mode":"REGEX","enforce_tag_filter":true,"required_arr_tags":[""]}`))
+		if err == nil {
+			t.Fatal("Set(filename mode, empty arr label) accepted it")
+		}
+		if !strings.Contains(err.Error(), "entries must not be empty") {
+			t.Errorf("error %q does not mention the empty-label check", err)
+		}
+	})
+
+	t.Run("arr mode refuses a filename pattern the watch path runs", func(t *testing.T) {
+		refused(t, openStore(t),
+			`{"source_mode":"arr","tag_match_mode":"REGEX","enforce_tag_filter":true,"required_filename_tags":["\\d+\\1"]}`,
+			"filename", badFilename)
+	})
+
+	t.Run("arr mode refuses an active arr pattern", func(t *testing.T) {
+		refused(t, openStore(t),
+			`{"source_mode":"arr","tag_match_mode":"REGEX","enforce_tag_filter":true,"required_arr_tags":["C++"]}`,
+			"arr", badArrLabel)
+	})
+
+	t.Run("arr mode refuses an active excluded arr entry", func(t *testing.T) {
+		refused(t, openStore(t),
+			`{"source_mode":"arr","tag_match_mode":"REGEX","enforce_tag_filter":true,"excluded_arr_tags":["("]}`,
+			"arr", badExcludedArr)
+	})
+
+	t.Run("both mode compiles both lists", func(t *testing.T) {
+		refused(t, openStore(t),
+			`{"source_mode":"both","tag_match_mode":"REGEX","enforce_tag_filter":true,"required_arr_tags":["C++"]}`,
+			"arr", badArrLabel)
+		refused(t, openStore(t),
+			`{"source_mode":"both","tag_match_mode":"REGEX","enforce_tag_filter":true,"required_filename_tags":["\\d+\\1"]}`,
+			"filename", badFilename)
+	})
+}
+
 func TestSeedAudioOptionsIsEmpty(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)

@@ -20,6 +20,18 @@ Self-hosted **arr for audio**: a curated vault of extracted audio tracks for the
 ## Route registration contract (avoid main.go conflicts)
 Each `internal/<pkg>` exposes `RegisterRoutes(mux *http.ServeMux, deps Dependencies)` (or an `http.Handler`). Only `cmd/dubarr` wires packages into the root router. Feature packages MUST NOT edit `cmd/dubarr/main.go` or another package's files.
 
+## State modelling
+Anything with phases — a sync job, an import queue row, a vault organise run — has one named set of states and one transition function. Legality lives there, not in whichever caller remembered to check.
+
+- States are typed values. One lifecycle has exactly one owner of its constants; no package re-declares a status string it already imports.
+- Every status write goes through the transition function, and its SQL guard (`WHERE status IN (...)`) derives from that table rather than being retyped per method. A setter that writes any status into any row is a bug — `HoldSyncJob` and `CancelSyncJob` show the guarded shape; `SetSyncJobStatus` does not have it yet.
+- A field that only means something in one state lives inside that state. Held carries its reason; queued cannot have one. No second column shadowing the first, which is what `held_reason` does today.
+- The transition function returns what to do; the caller does the I/O. Never act first and work out the status afterwards.
+- Terminal is terminal, and the guard proves it: `completed`, `failed` and `cancelled` cannot be re-entered. This is the same guarantee ADR-0005 leans on when it makes release a projection of eligibility rather than a timer.
+- Requeue is a transition like any other, not an exception hole (ADR-0018).
+- The table gets a table test — every legal move and a sample of illegal ones.
+- Applies to new code and to any lifecycle you touch. Does not apply to DSP maths or pure functions; they have no phases.
+
 ## Rules
 - Conventional commits. Work on a branch and land changes through a PR — never commit straight to `main`. Never commit media (`testfiles/`), `data/`, or secrets.
 - The orchestrator owns the GitHub lifecycle: it may push branches, open and update PRs, merge them once CI is green, cut annotated release tags, publish releases, delete merged branches, and close issues the change actually fixes. It consults the owner when scope, intent, or an irreversible action is in doubt.

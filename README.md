@@ -53,7 +53,13 @@ docker compose up -d
 
 Open <http://localhost:8080> and finish the wizard.
 
-`/media` must be writable: a replace mux writes the finished file beside the target, so mount it read-write and let `PUID`/`PGID` own the tree. Every Compose variable is documented in [docker/README.md](docker/README.md).
+`/media` must be writable: a replace mux writes the finished file beside the target, so mount it read-write and give it to `PUID`/`PGID` first:
+
+```sh
+sudo mkdir -p /srv/media && sudo chown -R 1000:1000 /srv/media
+```
+
+Every Compose variable is documented in [docker/README.md](docker/README.md).
 
 `/config` holds the database and the keyfile. Back it up, because losing it loses your encrypted secrets. Startup problems show in `docker compose logs -f dubarr`.
 
@@ -62,9 +68,10 @@ Open <http://localhost:8080> and finish the wizard.
 Download the archive for your architecture from [the releases page](https://github.com/Subject412/dubarr/releases), verify it, then install:
 
 ```sh
-tar -xzf dubarr_<version>_linux_amd64.tar.gz
 sha256sum -c --ignore-missing dubarr_<version>_checksums.txt
+tar -xzf dubarr_<version>_linux_amd64.tar.gz
 sudo install -m 0755 dubarr_<version>_linux_amd64/dubarr /usr/local/bin/
+sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /var/lib/dubarr
 dubarr --data-dir /var/lib/dubarr --listen 127.0.0.1:8080
 ```
 
@@ -74,11 +81,11 @@ Check `GET /api/health` after start; it reports whether the three external tools
 
 No service unit is installed with the archive; run the binary under your own supervisor or as a systemd unit.
 
-Dubarr is pre-1.0: pin an exact tag for production and read the release notes before upgrading.
+Dubarr is pre-1.0: pin an exact tag for production (Docker: set `image: subject928/dubarr:<version>`) and read the release notes before upgrading.
 
 ## First run
 
-The wizard creates the admin account. It then asks for the watch folder, the vault, your media roots, and the Radarr/Sonarr connections. Keep the temp folder outside the vault.
+The wizard creates the admin account. It then asks for the watch folder, the vault, a temp folder, your media roots, and the Radarr/Sonarr connections. In Docker, enter paths as the container sees them (`/media/...`). The temp folder may not be the vault or inside it.
 
 Settings and secrets live in the data directory, never in environment variables. Radarr/Sonarr URLs and API keys are encrypted there.
 

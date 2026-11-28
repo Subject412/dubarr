@@ -1261,16 +1261,29 @@ func validateTagFilter(p *TargetTagFilter) error {
 	// could never match anything: allowing it would store a filter that waits
 	// forever with no explanation (#155). ANY/ALL entries are literal substrings
 	// and are never compiled.
+	//
+	// The filename criterion always runs: the watch path and the queue classify
+	// with FilenameOnly, which forces the filename source whatever source_mode
+	// says. Hence the filename lists are always compiled. Arr criteria only run
+	// when source_mode includes arr, so an inert arr entry on a filename-only
+	// filter is a label and refusing an unrelated save over it would be wrong
+	// (#162).
 	if p.TagMatchMode == "REGEX" {
-		for _, list := range []struct {
+		type criterionList struct {
 			criterion string
 			items     []string
-		}{
+		}
+		lists := []criterionList{
 			{"filename", p.RequiredFilenameTags},
 			{"filename", p.ExcludedFilenameTags},
-			{"arr", p.RequiredArrTags},
-			{"arr", p.ExcludedArrTags},
-		} {
+		}
+		if p.SourceMode != SourceModeFilename {
+			lists = append(lists,
+				criterionList{"arr", p.RequiredArrTags},
+				criterionList{"arr", p.ExcludedArrTags},
+			)
+		}
+		for _, list := range lists {
 			for _, pattern := range list.items {
 				if strings.TrimSpace(pattern) == "" {
 					continue

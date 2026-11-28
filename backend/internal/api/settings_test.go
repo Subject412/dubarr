@@ -302,7 +302,11 @@ func TestExportSanitized(t *testing.T) {
 	}
 }
 
-func TestBrowseListAndRejections(t *testing.T) {
+// TestBrowseListsAnyAbsoluteDirectory pins the picker policy (ADR-0024): it is
+// an admin root chooser, so any existing absolute directory is listed, whether
+// or not it is inside a configured storage root. Validation, canonicalisation
+// and the error shape are unchanged.
+func TestBrowseListsAnyAbsoluteDirectory(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()
 
@@ -345,7 +349,7 @@ func TestBrowseListAndRejections(t *testing.T) {
 	if res.Path != root {
 		t.Errorf("path = %q, want %q", res.Path, root)
 	}
-	var sawDir, sawFile bool
+	var sawDir, sawFile, sawEscape bool
 	for _, e := range res.Entries {
 		if e.Name == "movies" && e.IsDir {
 			sawDir = true
@@ -353,11 +357,12 @@ func TestBrowseListAndRejections(t *testing.T) {
 		if e.Name == "note.txt" && !e.IsDir {
 			sawFile = true
 		}
-		if e.Name == "escape" {
-			t.Errorf("symlink escape entry listed")
+		// A symlink to a directory is listed; only dangling links are skipped.
+		if e.Name == "escape" && e.IsDir {
+			sawEscape = true
 		}
 	}
-	if !sawDir || !sawFile {
+	if !sawDir || !sawFile || !sawEscape {
 		t.Errorf("missing entries: %+v", res.Entries)
 	}
 
@@ -367,9 +372,9 @@ func TestBrowseListAndRejections(t *testing.T) {
 		want int
 	}{
 		{"relative", "movies", http.StatusBadRequest},
-		{"traversal", root + "/../" + filepath.Base(outside), http.StatusForbidden},
-		{"parent-dir", filepath.Dir(root), http.StatusForbidden},
-		{"symlink-escape", filepath.Join(root, "escape"), http.StatusForbidden},
+		{"traversal", root + "/../" + filepath.Base(outside), http.StatusOK},
+		{"parent-dir", filepath.Dir(root), http.StatusOK},
+		{"symlink-escape", filepath.Join(root, "escape"), http.StatusOK},
 		{"missing", filepath.Join(root, "nope"), http.StatusNotFound},
 		{"file-not-dir", filepath.Join(root, "note.txt"), http.StatusBadRequest},
 	}
@@ -384,23 +389,287 @@ func TestBrowseListAndRejections(t *testing.T) {
 	}
 }
 
-func TestBrowseSetupModeAllowsAbsolutePaths(t *testing.T) {
+// The picker is not a setup-mode exception: browsing any absolute directory is
+// the general rule, while a relative path stays a 400.
+func TestBrowseAllowsAnyAbsoluteDirectory(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()
 	dir := t.TempDir()
 	code, body := h.do(http.MethodGet, "/api/system/browse?path="+dir, nil)
 	if code != http.StatusOK {
-		t.Fatalf("setup-mode browse = %d: %s", code, body)
+		t.Fatalf("browse absolute directory = %d: %s", code, body)
 	}
 	code, body = h.do(http.MethodGet, "/api/system/browse?path=relative/path", nil)
 	if code != http.StatusBadRequest {
-		t.Fatalf("setup-mode relative browse = %d, want 400: %s", code, body)
+		t.Fatalf("relative browse = %d, want 400: %s", code, body)
+	}
+}
+
+// TestBrowseSeededDefaultsDoNotRestrict: a fresh install seeds work_dir only,
+// <DATA_DIR>/temp. That root is the default start, not a fence: any other
+// absolute directory is browsable, and omitting ?path= starts at the seeded temp
+// folder rather than "/".
+func TestBrowseSeededDefaultsDoNotRestrict(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	seeded := filepath.Join(h.dataDir, "temp")
+	if err := os.MkdirAll(seeded, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := t.TempDir()
+	if code, body := h.do(http.MethodGet, "/api/system/browse?path="+unrelated, nil); code != http.StatusOK {
+		t.Fatalf("browse unrelated directory = %d: %s", code, body)
+	}
+
+	code, body := h.do(http.MethodGet, "/api/system/browse", nil)
+	if code != http.StatusOK {
+		t.Fatalf("browse default start = %d: %s", code, body)
+	}
+	var res struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode browse: %v (%s)", err, body)
+	}
+	want, err := filepath.EvalSymlinks(seeded)
+	if err != nil {
+		t.Fatalf("resolve seeded work dir: %v", err)
+	}
+	if res.Path != want {
+		t.Errorf("default start = %q, want the seeded work dir %q", res.Path, want)
+	}
+}
+
+// TestBrowseConfiguredRootsDoNotRestrict: configured roots still do not fence the
+// picker. An unrelated directory and the parent of a configured root both list,
+// because the roots only seed the default start.
+func TestBrowseConfiguredRootsDoNotRestrict(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	base := t.TempDir()
+	for _, name := range []string{"watch", "vault", "work", "output", "media"} {
+		if err := os.MkdirAll(filepath.Join(base, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeyStoragePaths: map[string]any{
+			"watch_dir":   filepath.Join(base, "watch"),
+			"vault_dir":   filepath.Join(base, "vault"),
+			"work_dir":    filepath.Join(base, "work"),
+			"output_dir":  filepath.Join(base, "output"),
+			"media_roots": []string{filepath.Join(base, "media")},
+		}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("configure storage = %d: %s", code, body)
+	}
+
+	for _, path := range []string{t.TempDir(), filepath.Dir(base)} {
+		code, body := h.do(http.MethodGet, "/api/system/browse?path="+path, nil)
+		if code != http.StatusOK {
+			t.Errorf("browse %q with configured roots = %d: %s", path, code, body)
+		}
+	}
+}
+
+// TestBrowseCorruptStorageSettingsOnlyBreaksTheDefaultStart pins the settings read
+// policy (ADR-0024): an explicit ?path= is answered without reading
+// storage.paths, so a corrupt row cannot block it. The no-path request needs that
+// row for its default start and fails with a generic 500 that names no path.
+func TestBrowseCorruptStorageSettingsOnlyBreaksTheDefaultStart(t *testing.T) {
+	h := newHarness(t) // one harness per test, so the corrupt row needs no restore
+	h.setupAdmin()
+	if _, err := h.db.Exec(`UPDATE settings SET value = '{' WHERE key = ?`, settings.KeyStoragePaths); err != nil {
+		t.Fatalf("corrupt storage.paths: %v", err)
+	}
+
+	explicit := t.TempDir()
+	code, body := h.do(http.MethodGet, "/api/system/browse?path="+explicit, nil)
+	if code != http.StatusOK {
+		t.Fatalf("browse explicit path with corrupt storage.paths = %d: %s", code, body)
+	}
+
+	code, body = h.do(http.MethodGet, "/api/system/browse", nil)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("browse default start with corrupt storage.paths = %d, want 500: %s", code, body)
+	}
+	for _, leak := range []string{h.dataDir, explicit} {
+		if bytes.Contains(body, []byte(leak)) {
+			t.Errorf("500 body leaked a server path %q: %s", leak, body)
+		}
+	}
+}
+
+// TestBrowseStartSkipsMissingRoots pins the default start (ADR-0024): configured
+// roots are tried in order, a root that does not exist is skipped, and the first
+// usable one wins. When none exists the picker starts at "/", which has no parent.
+func TestBrowseStartSkipsMissingRoots(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	base := t.TempDir()
+	vault := filepath.Join(base, "vault")
+	if err := os.MkdirAll(vault, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	put := func(paths map[string]any) {
+		t.Helper()
+		code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{settings.KeyStoragePaths: paths},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("configure storage = %d: %s", code, body)
+		}
+	}
+	start := func() (string, *string) {
+		t.Helper()
+		code, body := h.do(http.MethodGet, "/api/system/browse", nil)
+		if code != http.StatusOK {
+			t.Fatalf("browse default start = %d: %s", code, body)
+		}
+		var res struct {
+			Path   string  `json:"path"`
+			Parent *string `json:"parent"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			t.Fatalf("decode browse: %v (%s)", err, body)
+		}
+		return res.Path, res.Parent
+	}
+
+	// watch_dir is missing on disk while vault_dir exists: the second root starts.
+	put(map[string]any{
+		"watch_dir": filepath.Join(base, "missing-watch"),
+		"vault_dir": vault,
+		"work_dir":  "", "output_dir": "", "media_roots": []string{},
+	})
+	want, err := filepath.EvalSymlinks(vault)
+	if err != nil {
+		t.Fatalf("resolve vault: %v", err)
+	}
+	if got, _ := start(); got != want {
+		t.Errorf("default start = %q, want the existing vault %q", got, want)
+	}
+
+	// Every configured root is missing: fall back to the filesystem root.
+	put(map[string]any{
+		"watch_dir":   filepath.Join(base, "gone-watch"),
+		"vault_dir":   filepath.Join(base, "gone-vault"),
+		"work_dir":    filepath.Join(base, "gone-work"),
+		"output_dir":  filepath.Join(base, "gone-output"),
+		"media_roots": []string{filepath.Join(base, "gone-media")},
+	})
+	got, parent := start()
+	if got != string(filepath.Separator) {
+		t.Errorf("default start with no usable root = %q, want %q", got, string(filepath.Separator))
+	}
+	if parent != nil {
+		t.Errorf("parent at the filesystem root = %q, want null", *parent)
+	}
+}
+
+// TestBrowseStartOrderAndSkippedEntries pins the documented candidate order
+// (watch_dir, vault_dir, work_dir, output_dir, media_roots) when more than one
+// root exists, and that empty or relative entries are skipped rather than used.
+func TestBrowseStartOrderAndSkippedEntries(t *testing.T) {
+	existing := func(t *testing.T, base, name string) string {
+		t.Helper()
+		dir := filepath.Join(base, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		return dir
+	}
+	missing := func(base, name string) string { return filepath.Join(base, name) }
+	resolve := func(t *testing.T, dir string) string {
+		t.Helper()
+		want, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", dir, err)
+		}
+		return want
+	}
+
+	cases := []struct {
+		name  string
+		paths func(t *testing.T, base string) (settings.StoragePaths, string)
+	}{
+		{
+			name: "watch_dir wins over an existing media root",
+			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
+				watch := existing(t, base, "watch")
+				return settings.StoragePaths{
+					WatchDir:   watch,
+					MediaRoots: []string{existing(t, base, "media")},
+				}, watch
+			},
+		},
+		{
+			name: "the media root is used after the single roots are missing",
+			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
+				media := existing(t, base, "media")
+				return settings.StoragePaths{
+					WatchDir:   missing(base, "gone-watch"),
+					VaultDir:   missing(base, "gone-vault"),
+					WorkDir:    missing(base, "gone-work"),
+					OutputDir:  missing(base, "gone-output"),
+					MediaRoots: []string{media},
+				}, media
+			},
+		},
+		{
+			name: "empty and relative entries are skipped",
+			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
+				work := existing(t, base, "work")
+				return settings.StoragePaths{
+					WatchDir: "",
+					VaultDir: "relative/vault",
+					WorkDir:  work,
+				}, work
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			paths, want := tc.paths(t, base)
+			want = resolve(t, want)
+
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			raw, err := json.Marshal(paths)
+			if err != nil {
+				t.Fatalf("marshal storage.paths: %v", err)
+			}
+			// Written directly: the relative entry in the last case is deliberately
+			// not API-valid, and browseStart must still skip it defensively.
+			if _, err := st.DB.Exec(
+				`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
+				settings.KeyStoragePaths, string(raw)); err != nil {
+				t.Fatalf("seed storage.paths: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/system/browse", nil)
+			got, err := (&Service{store: settings.New(st.DB)}).browseStart(req)
+			if err != nil {
+				t.Fatalf("browseStart: %v", err)
+			}
+			if got != want {
+				t.Errorf("browseStart = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
 // A null section decodes into a no-op struct, which would silently zero the
-// safety switches (and, for storage.paths, clear every root so /api/system/browse
-// falls back to unrestricted setup mode).
+// safety switches (and, for storage.paths, clear every configured path).
 func TestSettingsPutRejectsNullSections(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()
@@ -669,7 +938,8 @@ func TestBrowseRejectsNULAndUnreadableDirs(t *testing.T) {
 }
 
 // TOCTOU guard: the directory is re-resolved after the open, so a path swapped
-// for a symlink pointing outside the roots is refused rather than listed.
+// for a symlink is refused as no longer canonical rather than listed. The swap is
+// refused whatever the link targets -- there are no roots to check any more.
 func TestListDirRejectsSymlinkSwap(t *testing.T) {
 	svc := &Service{}
 	root := t.TempDir()
@@ -681,17 +951,18 @@ func TestListDirRejectsSymlinkSwap(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.listDir(link, []string{root}); err == nil {
-		t.Fatal("listDir listed a directory reached through a symlink outside the roots")
+	if _, err := svc.listDir(link); err == nil {
+		t.Fatal("listDir listed a directory reached through a symlink")
 	}
-	if _, err := svc.listDir(root, []string{root}); err != nil {
-		t.Fatalf("listDir on a real root: %v", err)
+	if _, err := svc.listDir(root); err != nil {
+		t.Fatalf("listDir on a real directory: %v", err)
 	}
 }
 
 // TestMuxOutputDirIsBrowsableAndGuarded: the Settings path picker browses
-// through /api/system/browse, so storage.paths.output_dir must be a browse root
-// (ADR-0011); a folder inside the vault is rejected at save time (ADR-0002).
+// through /api/system/browse. The picker is not root-confined (ADR-0024), so an
+// output folder is always browsable; a folder inside the vault is still rejected
+// at save time (ADR-0002).
 func TestMuxOutputDirIsBrowsableAndGuarded(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()

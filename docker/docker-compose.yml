@@ -4,8 +4,8 @@
 #
 # This file pulls the published image (subject928/dubarr:latest, also available
 # as ghcr.io/subject412/dubarr:latest) instead of building locally. Tags are
-# published as X.Y.Z, X.Y and latest. To build from source instead, see the
-# Development section of the root README.
+# published as X.Y.Z, X.Y and latest. To build from source, see `AGENTS.md`
+# (Commands) and `docs/RELEASING.md`.
 #
 # Every value below has an all-defaults `${VAR:-…}` fallback, so this file runs
 # as-is. To adapt it, put overrides in docker/.env (Compose loads it from this

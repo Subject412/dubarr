@@ -378,12 +378,21 @@ export function previewEpisodeFile(value: VaultNaming): string | null {
   return season.folder === '' ? file : `${season.folder}/${file}`
 }
 
-/** The two starting points the "Naming style" select offers, by name. */
-export const VAULT_NAMING_PRESETS: Record<'arr' | 'title_year', VaultNaming> = {
+/** The starting points the "Naming style" select offers, by name. */
+export const VAULT_NAMING_PRESETS: Record<'arr' | 'title_year' | 'full', VaultNaming> = {
   arr: VAULT_NAMING_DEFAULTS,
   title_year: {
     movie_template: '{Title} ({Year})',
     episode_template: '{Title} - S{Season:00}E{Episode:00}',
+    season_folder: 'Season {Season:00}',
+  },
+  // Every mirrored field. The id tokens render bare, so `{TmdbId} {ImdbId}`
+  // with one id known collapses to `[129]`, and with neither known the whole
+  // bracket group disappears.
+  full: {
+    movie_template: '{Title} ({Year}) [{Variant} {Codec} {Channels}] [{TmdbId} {ImdbId}]',
+    episode_template:
+      '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}] [{TvdbId} {ImdbId}]',
     season_folder: 'Season {Season:00}',
   },
 }

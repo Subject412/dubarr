@@ -21,7 +21,8 @@ Self-hosted **arr for audio**: a curated vault of extracted audio tracks for the
 Each `internal/<pkg>` exposes `RegisterRoutes(mux *http.ServeMux, deps Dependencies)` (or an `http.Handler`). Only `cmd/dubarr` wires packages into the root router. Feature packages MUST NOT edit `cmd/dubarr/main.go` or another package's files.
 
 ## Rules
-- Conventional commits. Work on a branch and merge via PR — never commit straight to `main`. Never commit media (`testfiles/`), `data/`, or secrets.
+- Conventional commits. Work on a branch and land changes through a PR — never commit straight to `main`. Never commit media (`testfiles/`), `data/`, or secrets.
+- The orchestrator owns the GitHub lifecycle: it may push branches, open and update PRs, merge them once CI is green, cut annotated release tags, publish releases, delete merged branches, and close issues the change actually fixes. It consults the owner when scope, intent, or an irreversible action is in doubt.
 - Protected (orchestrator-only writes): `AGENTS.md`, `PLAN.md`, `GLOSSARY.md`, `docs/adr/**`, `LICENSE`, applied migrations.
 - Applied migrations are frozen once shipped, and `backend/schema.sql` must stay byte-identical to `0001_initial.sql`. A few comments in `schema.sql`, `0001_initial.sql` and `0002_auth.sql` therefore still cite the deleted `IDEA.md`. That is a historical artefact of the freeze, not a live reference — do not "fix" it by editing an applied migration.
 - Metadata is delegated: dubarr mirrors Radarr/Sonarr and has no TMDB/TVDB client, so a working media manager is a prerequisite (ADR-0014). The mirror is read-only; dubarr never writes it.
@@ -31,7 +32,7 @@ Each `internal/<pkg>` exposes `RegisterRoutes(mux *http.ServeMux, deps Dependenc
 - Target video never transcoded. Mux only tag-eligible targets (Processing Gate, ADR-0005 as amended by ADR-0009 — a user-configured filename-tag criterion with an optional arr criterion; donors are never tag-gated) unless the settings force override is allowed.
 - Opt-in Transcode Rules (`audio.options`, ADR-0010): shipped empty; conditions match PRE-TEMPO vault metadata and the first matching enabled rule wins. When a rule matches, re-encode only the temp-folder copy (never VAULT_DIR) in ONE ffmpeg pass that also applies any required tempo factor; ffprobe must confirm codec/channels/duration or the job fails clearly, and the encoder is checked before the job starts. Atomic mux publication and language tags are unchanged; the appended track is named for its language (`Polish`), derived from the target it already has — the `mux.options.track_title_in_mkv` setting was retired in 0.6.0 (ADR-0004).
 - Secrets AES-256-GCM (12-byte nonce || ciphertext || tag); master key OS keyring (native) / 0600 keyfile (Docker). Dubarr's own HTTP API authenticates with `Authorization: Bearer <api key>`; `X-Api-Key` is how dubarr authenticates to the arrs, not how clients authenticate to dubarr. Scrub secrets from logs/errors. Never print secrets.
-- Paths canonicalized + `filepath.EvalSymlinks`, confined to configured roots. DATA_DIR 0700; db/keyfile 0600.
+- Processing paths canonicalized + `filepath.EvalSymlinks`, confined to configured roots; the admin-only directory picker may list any absolute path (ADR-0024). DATA_DIR 0700; db/keyfile 0600.
 - Fixture tests run on COPIES in scratch; originals read-only. `go test ./...` green before any milestone gate.
 - TDD: failing test → minimal implementation → green → commit. Report diff + command evidence, not claims.
 - Subagents: no system installs, no destructive commands, no `git push`, no protected-file edits.

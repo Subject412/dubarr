@@ -15,4 +15,4 @@ assets, so run `npm run build` before `go build ./cmd/dubarr`. `emptyOutDir` is
 deliberately off so the embed stub (`backend/web/doc.go`) survives. Set
 `DUBARR_WEB_OUT` to redirect the build elsewhere for experiments.
 
-See the [root README](../README.md) for the full project and build order.
+See `AGENTS.md` (Commands) for the full project and build order.

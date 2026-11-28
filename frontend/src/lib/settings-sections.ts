@@ -38,9 +38,9 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   },
   {
     key: 'target.tag_filter',
-    title: 'Process only files tagged as …',
+    title: 'Target selection',
     description:
-      'Which files the Processing Gate admits: tags in the Target filename, Radarr/Sonarr tags and root folders, or both. Donor ingestion is never gated.',
+      'Which files the Processing Gate admits: tags in the Target filename, Radarr/Sonarr tags and root folders, or both. Tag criteria are always enforced when any are set. Donor ingestion is never gated.',
   },
   {
     key: 'security.options',

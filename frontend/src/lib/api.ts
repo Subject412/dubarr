@@ -330,6 +330,12 @@ export type QueueItem = {
   /** Whether the row carries an arr library identity; when false the operator must match it manually. */
   matched: boolean
   library_title: string
+  /**
+   * How the match was made: `exact` for the automatic single-exact-candidate
+   * match, `manual` for an operator's pick. Absent for an unmatched row and on
+   * older payloads. Provenance only — `match_state` is unchanged by it.
+   */
+  parse_confidence?: string
   /** Tri-state match outcome; `unmatched` exactly when `matched` is false. */
   match_state: QueueMatchState
   /** Short human sentence explaining `match_state`, shown on the card. */
@@ -490,7 +496,13 @@ export type LibrarySeriesResource = {
   season_count?: number
   episode_count?: number
   episode_file_count?: number
-  /** The worst verdict across the series' episodes. */
+  /**
+   * Episodes whose own verdict is eligible. Together with `episode_count` this
+   * derives the series verdict: all eligible is `eligible`, some but not all is
+   * `partial`.
+   */
+  eligible_count?: number
+  /** The series verdict: `eligible`, `partial`, `waiting_for_tags` or `missing_target`. */
   eligibility?: string
   updated_at?: string
 }

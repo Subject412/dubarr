@@ -1,9 +1,10 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { LibraryPage } from '../pages/Library'
 import type { LibraryMovieResource } from '../lib/api'
-import type { LibraryHealthInstance } from '../lib/library'
+import { queryKeys } from '../lib/hooks'
+import type { LibraryHealthInstance, LibraryHealthResponse } from '../lib/library'
 import { jsonResponse, renderWithProviders } from './helpers'
 
 function instance(overrides: Partial<LibraryHealthInstance> = {}): LibraryHealthInstance {
@@ -78,6 +79,7 @@ function mockLibrary({
   cacheItems = 0,
   cacheMovies = 0,
   cacheSeries = 0,
+  syncing,
   movies,
   refresh,
   rescan,
@@ -87,6 +89,8 @@ function mockLibrary({
   /** Films and shows in the library; the header reads these, not cacheItems. */
   cacheMovies?: number
   cacheSeries?: number
+  /** The health payload's live pass flag; a function lets a test flip it. */
+  syncing?: boolean | (() => boolean)
   /** The Radarr list the Movies tab reads; `cacheMovies` is its total. */
   movies: MovieHandler
   /** POST /api/library/refresh response; defaults to an accepted pass. */
@@ -102,6 +106,7 @@ function mockLibrary({
         cache_items: cacheItems,
         cache_movies: cacheMovies,
         cache_series: cacheSeries,
+        syncing: typeof syncing === 'function' ? syncing() : (syncing ?? false),
       })
     }
     if (url.pathname === '/api/library/movies') {
@@ -226,7 +231,7 @@ describe('library page empty states (#29)', () => {
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
-    await user.selectOptions(screen.getByLabelText('Eligibility'), 'waiting_for_tags')
+    await user.selectOptions(screen.getByLabelText('Sync status'), 'waiting_for_tags')
 
     expect(
       await screen.findByText('No titles on this page match these filters'),
@@ -234,7 +239,7 @@ describe('library page empty states (#29)', () => {
     expect(screen.queryByText('Nothing in the library yet')).not.toBeInTheDocument()
     expect(screen.getByText(/Showing 1-2 of 2/)).toBeInTheDocument()
     expect(
-      screen.getByText(/Eligibility matches 0 of these 2 titles on this page/),
+      screen.getByText(/Sync status matches 0 of these 2 titles on this page/),
     ).toBeInTheDocument()
   })
 
@@ -358,17 +363,18 @@ describe('library page table (#29)', () => {
       within(table).getByRole('columnheader', { name: 'Audio languages' }),
     ).toBeInTheDocument()
     expect(within(table).getByRole('columnheader', { name: 'Target file' })).toBeInTheDocument()
+    expect(within(table).getByRole('columnheader', { name: 'Sync status' })).toBeInTheDocument()
     expect(within(table).getAllByRole('row')).toHaveLength(3)
 
     expect(within(table).getByText('Arrival')).toBeInTheDocument()
     expect(within(table).getByText('2016')).toBeInTheDocument()
-    expect(within(table).getByText('Eligible')).toBeInTheDocument()
+    expect(within(table).getByText('Ready')).toBeInTheDocument()
     expect(within(table).getByText('Monitored')).toBeInTheDocument()
     expect(within(table).getByText('Available')).toBeInTheDocument()
 
     const dune = within(table).getByText('Dune').closest('tr') as HTMLElement
     expect(within(dune).getByText('en, da')).toBeInTheDocument()
-    expect(within(dune).getByText('Waiting for tags')).toBeInTheDocument()
+    expect(within(dune).getByText('Waiting for tag')).toBeInTheDocument()
     // Unmonitored and file-less read as their own words, and a movie the mirror
     // has no file for shows a dash in the target cell.
     expect(within(dune).getByText('Unmonitored')).toBeInTheDocument()
@@ -378,6 +384,52 @@ describe('library page table (#29)', () => {
     const target = within(table).getByText('Arrival.2016.mkv')
     expect(target).toHaveAttribute('title', '/media/movies/Arrival (2016)/Arrival.2016.mkv')
     expect(within(table).getAllByText('Radarr')).toHaveLength(2)
+  })
+
+  it('hides the availability badge when Sync status already says No file', async () => {
+    mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheMovies: 1,
+      // Contradictory on purpose: a target path the gate still calls missing.
+      movies: (url) =>
+        pageOf(
+          [movieResource({ id: 2, title: 'Dune', available: true, eligibility: 'missing_target' })],
+          url,
+        ),
+    })
+    renderWithProviders(<LibraryPage />, { route: '/library' })
+
+    const table = await screen.findByRole('table', { name: 'Library titles' })
+    const row = within(table).getByText('Dune').closest('tr') as HTMLElement
+    expect(within(row).queryByText('Available')).not.toBeInTheDocument()
+    expect(within(row).getAllByText('No file')).toHaveLength(1)
+  })
+
+  it('keeps the availability badge for a waiting movie with no file', async () => {
+    mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheMovies: 1,
+      movies: (url) =>
+        pageOf(
+          [
+            movieResource({
+              id: 3,
+              title: 'Dune',
+              available: false,
+              eligibility: 'waiting_for_tags',
+              target_file_path: '',
+              has_file: false,
+            }),
+          ],
+          url,
+        ),
+    })
+    renderWithProviders(<LibraryPage />, { route: '/library' })
+
+    const table = await screen.findByRole('table', { name: 'Library titles' })
+    const row = within(table).getByText('Dune').closest('tr') as HTMLElement
+    expect(within(row).getByText('No file')).toBeInTheDocument()
+    expect(within(row).getByText('Waiting for tag')).toBeInTheDocument()
   })
 })
 
@@ -500,33 +552,119 @@ describe('library page manual refresh (#29)', () => {
     await waitFor(() => expect(healthReads()).toBeGreaterThan(readsBefore))
   })
 
-  it('surfaces a busy conflict without breaking the page', async () => {
+  it('joins a busy pass instead of showing an error banner', async () => {
     const user = userEvent.setup()
+    // The pass is running, so the health read after the 409 reports it true.
+    let syncing = false
     mockLibrary({
       instances: [instance()],
       movies: (url) => pageOf([movieResource()], url),
-      refresh: () => jsonResponse({ error: 'a sync pass is already running', code: 'busy' }, 409),
+      syncing: () => syncing,
+      refresh: () => {
+        syncing = true
+        return jsonResponse({ error: 'a sync pass is already running', code: 'busy' }, 409)
+      },
     })
     renderWithProviders(<LibraryPage />, { route: '/library' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
+
     await user.click(screen.getByRole('button', { name: 'Refresh all' }))
 
-    expect(await screen.findByText('A sync pass is already running.')).toBeInTheDocument()
-    // Still usable: the operator can retry once the running pass lands.
-    expect(screen.getByRole('button', { name: 'Refresh all' })).toBeEnabled()
-    expect(screen.getByText('Arrival')).toBeInTheDocument()
+    // The conflict is not an error: the re-read reports the running pass and
+    // that single fact drives the disabled control and its tooltip.
+    await waitFor(() => {
+      const button = screen.getByRole('button', { name: 'Refresh all' })
+      expect(button).toBeDisabled()
+      expect(button.closest('[title="Sync in progress"]')).not.toBeNull()
+    })
+    expect(screen.queryByText(/a sync pass is already running/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Could not start a sync/)).not.toBeInTheDocument()
   })
 
-  it('keeps the refresh controls usable with a healthy payload', async () => {
+  it('disables every refresh control while the server reports a pass', async () => {
+    mockLibrary({
+      instances: [instance(), instance({ kind: 'sonarr', name: 'Sonarr' })],
+      syncing: true,
+      movies: (url) => pageOf([movieResource()], url),
+    })
+    renderWithProviders(<LibraryPage />, { route: '/library' })
+
+    const refreshAll = await screen.findByRole('button', { name: 'Refresh all' })
+    expect(refreshAll).toBeDisabled()
+    expect(refreshAll.closest('[title="Sync in progress"]')).not.toBeNull()
+
+    const perInstance = screen.getAllByRole('button', { name: 'Refresh now' })
+    expect(perInstance).toHaveLength(2)
+    for (const button of perInstance) {
+      expect(button).toBeDisabled()
+      expect(button.closest('[title="Sync in progress"]')).not.toBeNull()
+    }
+
+    // The live pass wins over the stored result: neither card may claim the
+    // library was never synced while its first pass is running.
+    expect(screen.getAllByText('Syncing…')).toHaveLength(2)
+    expect(screen.queryByText('Never synced')).not.toBeInTheDocument()
+    expect(screen.queryByText('Never')).not.toBeInTheDocument()
+  })
+
+  it('leaves the refresh controls enabled and untitled when the server is idle', async () => {
     mockLibrary({
       instances: [instance()],
       movies: (url) => pageOf([], url),
     })
     renderWithProviders(<LibraryPage />, { route: '/library' })
 
-    expect(await screen.findByRole('button', { name: 'Refresh now' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: 'Refresh all' })).toBeEnabled()
+    const refreshAll = await screen.findByRole('button', { name: 'Refresh all' })
+    const refreshNow = screen.getByRole('button', { name: 'Refresh now' })
+    expect(refreshAll).toBeEnabled()
+    expect(refreshNow).toBeEnabled()
+    expect(refreshAll.closest('[title="Sync in progress"]')).toBeNull()
+    expect(refreshNow.closest('[title="Sync in progress"]')).toBeNull()
+  })
+
+  it('re-reads health, items and tv once when a running pass ends', async () => {
+    let syncing = true
+    mockLibrary({
+      instances: [instance()],
+      syncing: () => syncing,
+      movies: (url) => pageOf([], url),
+    })
+    const { client } = renderWithProviders(<LibraryPage />, { route: '/library' })
+
+    // Mid-pass the card speaks the live state, not "Never synced".
+    expect(await screen.findByText('Syncing…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Refresh all' })).toBeDisabled()
+
+    const invalidate = vi.spyOn(client, 'invalidateQueries')
+
+    // Flip the mock first, so any refetch the invalidation triggers also
+    // reports idle, then push the idle payload into the cache deterministically
+    // instead of waiting out the poll interval.
+    syncing = false
+    await act(async () => {
+      client.setQueryData<LibraryHealthResponse>(queryKeys.libraryHealth, (previous) =>
+        previous ? { ...previous, syncing: false } : previous,
+      )
+    })
+
+    await waitFor(() => expect(screen.queryByText('Syncing…')).not.toBeInTheDocument())
+    // The wrapper stays mounted, so the same control simply re-enables.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Refresh all' })).toBeEnabled(),
+    )
+
+    const invalidatedKeys = () =>
+      invalidate.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey))
+    for (const key of [
+      ['library', 'health'],
+      ['library', 'items'],
+      ['library', 'tv'],
+    ]) {
+      expect(
+        invalidatedKeys().filter((candidate) => candidate === JSON.stringify(key)),
+      ).toHaveLength(1)
+    }
   })
 })
 

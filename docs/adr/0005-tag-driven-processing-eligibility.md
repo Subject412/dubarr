@@ -29,3 +29,5 @@ so the mux goes with it. The gate is therefore enforced for policy and for a san
 sequence rather than to prevent data loss (ADR-0017).
 
 Supersedes: ADR-0005's original title and framing ("Tdarr eligibility via filename tags, not a Tdarr API", "the marker must be something Tdarr actually writes"). Amended by ADR-0009.
+
+**0.7 update.** The enforce toggle is retired: enforcement is unconditional, which is what the stored default already meant once a criterion exists (ADR-0012). The setting key and any stored value are preserved and ignored rather than migrated, and every settings-sourced rule is built through `RuleFromTagFilter`, so no read path can produce a non-enforcing rule. The section that configures the criterion is now called **Target selection**.

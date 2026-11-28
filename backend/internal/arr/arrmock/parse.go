@@ -25,6 +25,10 @@ type ParseResponse struct {
 	// SeriesTitle and SeriesYear feed Sonarr's parsedEpisodeInfo/series.
 	SeriesTitle string `json:"series_title,omitempty"`
 	SeriesYear  int    `json:"series_year,omitempty"`
+	// SeasonNumber and EpisodeNumber feed Sonarr's parsedEpisodeInfo
+	// coordinates (season 0 is a real season: specials).
+	SeasonNumber  int `json:"season_number,omitempty"`
+	EpisodeNumber int `json:"episode_number,omitempty"`
 }
 
 // serveParse answers GET {base}/parse?title=... in the shape of the given
@@ -69,8 +73,10 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 		}
 		if resp.SeriesTitle != "" {
 			body["parsedEpisodeInfo"] = map[string]any{
-				"seriesTitle": resp.SeriesTitle,
-				"year":        resp.SeriesYear,
+				"seriesTitle":   resp.SeriesTitle,
+				"year":          resp.SeriesYear,
+				"seasonNumber":  resp.SeasonNumber,
+				"episodeNumber": resp.EpisodeNumber,
 			}
 			body["series"] = map[string]any{"title": resp.SeriesTitle, "year": resp.SeriesYear}
 		}

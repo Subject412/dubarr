@@ -106,8 +106,11 @@ type MovieRow struct {
 // SeriesRow is one Sonarr series, aggregated from its episode rows.
 //
 // SeriesID is arr_library_cache.series_id (the Sonarr seriesId). Title is the
-// series title, identical on every episode row. Eligibility is the worst
-// verdict across the series: waiting_for_tags > missing_target > eligible.
+// series title, identical on every episode row. Eligibility is derived from
+// the counts: every episode eligible -> eligible, some but not all -> partial,
+// otherwise the worst verdict across the series (waiting_for_tags >
+// missing_target > eligible). EligibleCount is the number of episodes whose own
+// verdict is eligible.
 //
 // OriginalLanguageISO2 is the series' own language (Sonarr repeats it on every
 // episode row, so the aggregate is stable). AudioLanguages are deliberately
@@ -125,6 +128,7 @@ type SeriesRow struct {
 	SeasonCount          int
 	EpisodeCount         int
 	EpisodeFileCount     int
+	EligibleCount        int
 	Available            bool
 	Eligibility          string
 	UpdatedAt            string
@@ -433,10 +437,11 @@ func hierarchyMovieOrder(f HierarchyFilter) string {
 }
 
 // hierarchySeriesAggregate is the series projection: one row per series_id,
-// with the season count, episode count, file count and worst eligibility
-// verdict computed by SQLite. MIN(title) is deliberate — the cache repeats the
-// series title on every episode row, and the aggregate must not depend on
-// which row the planner visits first.
+// with the season count, episode count, file count, eligible count and worst
+// eligibility verdict computed by SQLite. MIN(title) is deliberate — the cache
+// repeats the series title on every episode row, and the aggregate must not
+// depend on which row the planner visits first. The Go side derives the final
+// series verdict from EligibleCount against EpisodeCount (seriesEligibility).
 const hierarchySeriesAggregate = `
 	SELECT c.series_id,
 	       MIN(c.arr_instance_id), MIN(i.name),
@@ -446,6 +451,7 @@ const hierarchySeriesAggregate = `
 	       COUNT(*),
 	       SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''
 	                THEN 1 ELSE 0 END),
+	       SUM(CASE WHEN c.eligibility_status = 'eligible' THEN 1 ELSE 0 END) AS eligible_count,
 	       CASE MIN(CASE c.eligibility_status
 	                 WHEN 'waiting_for_tags' THEN 1
 	                 WHEN 'missing_target' THEN 2
@@ -495,13 +501,38 @@ func hierarchySeriesOrder(f HierarchyFilter) string {
 
 // hierarchySeriesScan reads the hierarchySeriesAggregate projection from
 // either *sql.Rows or *sql.Row. Available is derived from the file count: a
-// series is available once any of its episodes has a target path.
+// series is available once any of its episodes has a target path. Eligibility
+// is derived from EligibleCount/EpisodeCount with the SQL worst verdict as the
+// fallback, because partial is a series fact, not a stored gate verdict.
 func hierarchySeriesScan(scan func(...any) error) (SeriesRow, error) {
-	var row SeriesRow
+	var (
+		row   SeriesRow
+		worst string
+	)
 	err := scan(&row.SeriesID, &row.ArrInstanceID, &row.InstanceName, &row.Title,
 		&row.Year, &row.MediaFolderPath, &row.OriginalLanguageISO2, &row.Monitored,
 		&row.SeasonCount, &row.EpisodeCount,
-		&row.EpisodeFileCount, &row.Eligibility, &row.UpdatedAt)
+		&row.EpisodeFileCount, &row.EligibleCount, &worst, &row.UpdatedAt)
 	row.Available = row.EpisodeFileCount > 0
+	row.Eligibility = seriesEligibility(row.EligibleCount, row.EpisodeCount, worst)
 	return row, err
+}
+
+// seriesEligibility derives the series-level verdict. Every episode eligible
+// stays eligible; some but not all eligible is partial (a series-only state,
+// never stored on a row or offered as a filter); a series with no eligible
+// episode keeps the worst per-episode verdict SQLite already ranked
+// (waiting_for_tags > missing_target). A series with no episodes is never
+// partial.
+func seriesEligibility(eligibleCount, episodeCount int, worst string) string {
+	if episodeCount <= 0 {
+		return worst
+	}
+	if eligibleCount >= episodeCount {
+		return "eligible"
+	}
+	if eligibleCount > 0 {
+		return "partial"
+	}
+	return worst
 }

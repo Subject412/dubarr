@@ -14,7 +14,20 @@ export type LibraryKind = ArrConnectionKind
 /** Processing Gate verdicts, exactly as stored (migration 0004). */
 export type LibraryEligibility = 'eligible' | 'waiting_for_tags' | 'missing_target'
 
-export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
+/**
+ * The one vocabulary every surface shows for these states. `partial` is derived
+ * by the series aggregate (some but not all episodes are eligible); it is never
+ * stored, never sent by the movie or queue routes, and never a filter option.
+ * The internal values stay as the gate defines them.
+ */
+const eligibilityLabels: Record<string, string> = {
+  eligible: 'Ready',
+  partial: 'Partial',
+  waiting_for_tags: 'Waiting for tag',
+  missing_target: 'No file',
+}
+
+export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
 
 export type LibraryItem = {
   id: number
@@ -64,6 +77,8 @@ export type LibraryHealthResponse = {
    */
   cache_movies: number
   cache_series: number
+  /** True while a scheduled or manual arrsync pass is running. */
+  syncing: boolean
 }
 
 export type LibraryItemsQuery = {
@@ -76,19 +91,21 @@ export type LibraryItemsQuery = {
 
 export const libraryEligibilityOptions: { value: LibraryEligibility | ''; label: string }[] = [
   { value: '', label: 'All' },
-  { value: 'eligible', label: 'Eligible' },
-  { value: 'waiting_for_tags', label: 'Waiting for tags' },
-  { value: 'missing_target', label: 'Missing target' },
+  { value: 'eligible', label: eligibilityLabels.eligible },
+  { value: 'waiting_for_tags', label: eligibilityLabels.waiting_for_tags },
+  { value: 'missing_target', label: eligibilityLabels.missing_target },
 ]
 
 export function eligibilityLabel(status: string): string {
-  return libraryEligibilityOptions.find((option) => option.value === status)?.label ?? status
+  return eligibilityLabels[status] ?? status
 }
 
 export function eligibilityTone(status: string): BadgeTone {
   switch (status) {
     case 'eligible':
       return 'success'
+    case 'partial':
+      return 'violet'
     case 'waiting_for_tags':
       return 'warning'
     case 'missing_target':
@@ -140,9 +157,18 @@ export function relativeTime(text: string | null | undefined, now = Date.now()):
   return label
 }
 
-/** Badge for an instance's last sync result; a disabled instance wins. */
-export function healthState(instance: LibraryHealthInstance): { label: string; tone: BadgeTone } {
+/**
+ * Badge for an instance's last sync result. A live pass beats the stored
+ * result, including "never attempted": during the first sync the card must say
+ * "Syncing…", not "Never synced". A disabled instance still wins, because a
+ * pass skips it.
+ */
+export function healthState(
+  instance: LibraryHealthInstance,
+  syncing = false,
+): { label: string; tone: BadgeTone } {
   if (!instance.enabled) return { label: 'Disabled', tone: 'neutral' }
+  if (syncing) return { label: 'Syncing…', tone: 'accent' }
   if (instance.last_ok === null) return { label: 'Never synced', tone: 'neutral' }
   if (instance.last_ok) return { label: 'Up to date', tone: 'success' }
   return { label: 'Sync failed', tone: 'danger' }
@@ -151,6 +177,17 @@ export function healthState(instance: LibraryHealthInstance): { label: string; t
 /** First non-empty sync error, used by the `sync_failed` empty state. */
 export function firstSyncError(instances: LibraryHealthInstance[]): string {
   return instances.find((instance) => instance.last_ok === false && instance.last_error)?.last_error ?? ''
+}
+
+/**
+ * Poll cadence for the live sync flag. Idle is `false` (stop); a running pass
+ * polls every 1.5 s for its first ten reads, then backs off to 5 s so a
+ * genuinely long pass over a big library keeps being followed without a hard
+ * stop. Kept pure so the policy is testable without a query or a timer.
+ */
+export function librarySyncPollInterval(syncing: boolean, reads: number): number | false {
+  if (!syncing) return false
+  return reads < 10 ? 1_500 : 5_000
 }
 
 export type LibraryEmptyState = 'never_synced' | 'sync_failed' | 'empty_library' | 'filtered_nothing'
@@ -328,7 +365,21 @@ export class LibraryRescanError extends ApiError {
  * honest re-read verdict; a 502 means the command itself was never accepted.
  */
 export async function rescanLibraryItem(id: number): Promise<LibraryRescanResponse> {
-  const response = await fetch(`/api/library/items/${id}/rescan`, {
+  return postRescan(`/api/library/items/${id}/rescan`)
+}
+
+/**
+ * Asks Sonarr to rescan one series and re-read its episodes. `id` is the Sonarr
+ * series id the TV tab shows, not an arr_library_cache id — the item route
+ * cannot serve a series row.
+ */
+export async function rescanLibrarySeries(seriesId: number): Promise<LibraryRescanResponse> {
+  return postRescan(`/api/library/series/${seriesId}/rescan`)
+}
+
+/** The shared POST + error decode both rescan routes answer with. */
+async function postRescan(path: string): Promise<LibraryRescanResponse> {
+  const response = await fetch(path, {
     method: 'POST',
     credentials: 'include',
   })

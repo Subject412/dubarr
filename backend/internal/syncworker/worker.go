@@ -929,7 +929,10 @@ func (w *Worker) gateRule(ctx context.Context) (gate.Rule, error) {
 		return gate.Rule{}, fmt.Errorf("syncworker: read target.tag_filter: %w", err)
 	}
 	if !ok {
-		return gate.Rule{}, nil
+		// Mirror the other settings readers: an absent section means the seeded
+		// default filter, never a zero Rule that silently admits everything.
+		tf, _ := settings.Defaults("")[settings.KeyTargetTagFilter].(settings.TargetTagFilter)
+		return gate.RuleFromTagFilter(tf), nil
 	}
 	var tf settings.TargetTagFilter
 	if err := json.Unmarshal(raw, &tf); err != nil {

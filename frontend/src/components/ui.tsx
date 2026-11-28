@@ -258,7 +258,7 @@ export function Card({
   )
 }
 
-type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
+type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
 
 const badgeTones: Record<Tone, string> = {
   neutral: 'border-ink-600 bg-ink-800 text-zinc-300',
@@ -266,6 +266,7 @@ const badgeTones: Record<Tone, string> = {
   warning: 'border-amber-700/60 bg-amber-900/40 text-amber-300',
   danger: 'border-red-700/60 bg-red-900/40 text-red-300',
   accent: 'border-accent-500/40 bg-accent-500/10 text-accent-400',
+  violet: 'border-violet-700/60 bg-violet-900/40 text-violet-300',
 }
 
 export function Badge({ tone = 'neutral', children }: { tone?: Tone; children: ReactNode }) {

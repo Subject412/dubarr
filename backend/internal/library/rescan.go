@@ -12,12 +12,19 @@
 // observed row only. The snapshot semantics of SyncLibraryCache (delete the
 // rows a pass did not see) must never apply here: this route observed one item,
 // not the instance's library.
+//
+// POST /api/library/series/{id}/rescan is the series-level twin: a series row's
+// {id} is the Sonarr seriesId, not an arr_library_cache.id, so it cannot use the
+// item route. It issues one RescanSeries command and then re-reads the whole
+// series in two calls (SeriesByID + Episodes), upserting one row per episode —
+// never one rereadEpisode call per episode.
 package library
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -126,6 +133,85 @@ func (s *Service) handleRescan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, resp)
 }
 
+// handleSeriesRescan is the series-level twin of handleRescan: {id} is the
+// Sonarr seriesId (a series row's id), not an arr_library_cache.id.
+//
+// It relies on the hierarchy aggregate's assumption that a series id is unique
+// per instance: the aggregate groups by series_id and takes MIN(arr_instance_id),
+// so two Sonarr instances sharing a series id merge into one tree row and only
+// the MIN instance is the one refreshed here.
+//
+//	202 {"accepted": true, "reread": "ok"}
+//	202 {"accepted": true, "reread": "failed", "reread_error": "..."}
+//	404 the id names no cached Sonarr series
+//	409 code "not_configured"   no secret store, no enabled instance, no key
+//	502 code "rescan_failed"    Sonarr refused the command or could not be reached
+func (s *Service) handleSeriesRescan(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "library store is not configured")
+		return
+	}
+	ctx := r.Context()
+	seriesID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || seriesID < 1 {
+		// The hierarchy routes answer 404 for a malformed id too: no such
+		// series exists, and this route says nothing else about it.
+		writeSeriesNotFound(w)
+		return
+	}
+
+	series, found, err := s.store.SeriesByID(ctx, seriesID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the series")
+		return
+	}
+	if !found {
+		writeErrorCode(w, http.StatusNotFound, "the series is not in the Sonarr library", "not_found")
+		return
+	}
+
+	target, reason, err := s.resolveRescanTarget(ctx, series.ArrInstanceID, "the series'")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the arr instance")
+		return
+	}
+	if reason != "" {
+		writeRescanNotConfigured(w, reason)
+		return
+	}
+	if target.sonarr == nil {
+		writeRescanNotConfigured(w, "the series' arr instance is not Sonarr")
+		return
+	}
+	client := target.sonarr
+	rule := s.rescanGateRule(ctx)
+
+	// 1. The command. Its failure is the only 502: nothing was accepted.
+	if err := client.RescanSeries(ctx, int(seriesID)); err != nil {
+		writeJSON(w, http.StatusBadGateway, errorBody{
+			Error: rescanFailureMessage(err),
+			Code:  "rescan_failed",
+		})
+		return
+	}
+
+	// 2. The re-read, best effort: one SeriesByID plus one Episodes call,
+	// upserting every episode row. A cache that lags Sonarr is reported, not a
+	// failed rescan.
+	resp := rescanResponse{Accepted: true, Reread: "ok"}
+	n, err := s.rereadSeries(ctx, client, target.instance.ID, seriesID, rule)
+	if err != nil {
+		resp.Reread = "failed"
+		resp.RereadError = truncateRereadError(logs.Redact(err.Error()))
+	} else {
+		log.Printf("library: rescanned series %d and re-read %d episode(s)", seriesID, n)
+		// The episode rows' tags and target paths are fresh now, so this is an
+		// epoch for the eligibility projection, exactly as for one item.
+		s.releaseHeld(ctx)
+	}
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
 // releaseHeld promotes every held sync job whose target passes the gate now,
 // after a rescan refreshed the row it waits on. Failures are logged and
 // swallowed: the rescan itself succeeded, and the next epoch retries.
@@ -162,63 +248,93 @@ type rescanStep struct {
 	reread  func(context.Context) error
 }
 
-// planRescan resolves the row's instance and secret and builds the two calls. A
-// non-empty reason means the row cannot be rescanned as configured, and the
+// rescanTarget is the resolved arr side of one rescan: the instance row, its
+// decrypted key handed only to the client, and the client for its product.
+// Exactly one client is set, chosen by the instance kind.
+type rescanTarget struct {
+	instance store.ArrInstanceSyncRow
+	radarr   *arr.RadarrClient
+	sonarr   *arr.SonarrClient
+}
+
+// resolveRescanTarget resolves the instance behind a cache row and builds its
+// client, so the item and series rescans share one instance/secret/client path.
+// A non-empty reason means the row cannot be rescanned as configured, and the
 // caller answers 409 not_configured with it; a returned error is a store fault.
+// owner is the possessive phrase ("the item's" / "the series'") that qualifies
+// the instance reasons, so the item route keeps the wording it shipped with.
 //
-// The client is built exactly like the poller's: the instance row the cache
-// points at supplies the base URL and the encrypted key, and the key is only
-// ever handed to the arr client.
-func (s *Service) planRescan(ctx context.Context, item store.LibraryListItem) (rescanStep, string, error) {
+// The client is built exactly like the poller's: the instance row supplies the
+// base URL and the encrypted key, and the key is only ever handed to the arr
+// client.
+func (s *Service) resolveRescanTarget(ctx context.Context, instanceID int64, owner string) (rescanTarget, string, error) {
 	if s.secrets == nil {
-		return rescanStep{}, "no arr secret store is configured", nil
+		return rescanTarget{}, "no arr secret store is configured", nil
 	}
-	instance, ok, err := s.store.ArrInstanceByID(ctx, item.ArrInstanceID)
+	instance, ok, err := s.store.ArrInstanceByID(ctx, instanceID)
 	if err != nil {
-		return rescanStep{}, "", err
+		return rescanTarget{}, "", err
 	}
 	if !ok {
-		return rescanStep{}, "the item's arr instance is not configured", nil
+		return rescanTarget{}, owner + " arr instance is not configured", nil
 	}
 	if !instance.Enabled {
-		return rescanStep{}, "the item's arr instance is disabled", nil
+		return rescanTarget{}, owner + " arr instance is disabled", nil
 	}
 	if len(instance.APIKeyEnc) == 0 {
-		return rescanStep{}, "the arr instance has no API key", nil
+		return rescanTarget{}, "the arr instance has no API key", nil
 	}
 	apiKey, err := s.secrets.DecryptString(instance.APIKeyEnc)
 	if err != nil {
-		return rescanStep{}, "the arr API key could not be read", nil
-	}
-	rule, err := s.gateRule(ctx)
-	if err != nil {
-		// A broken settings row must not stop the rescan command; the re-read
-		// then reports its own failure instead.
-		log.Printf("library: read tag filter for rescan: %v", err)
+		return rescanTarget{}, "the arr API key could not be read", nil
 	}
 
+	target := rescanTarget{instance: instance}
+	switch instance.Kind {
+	case string(arr.KindRadarr):
+		client, err := arr.NewRadarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
+		if err != nil {
+			return rescanTarget{}, "the arr connection is not usable", nil
+		}
+		target.radarr = client
+	case string(arr.KindSonarr):
+		client, err := arr.NewSonarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
+		if err != nil {
+			return rescanTarget{}, "the arr connection is not usable", nil
+		}
+		target.sonarr = client
+	default:
+		return rescanTarget{}, "the arr instance is not a supported product", nil
+	}
+	return target, "", nil
+}
+
+// planRescan resolves the row's instance and secret and builds the two calls. A
+// non-empty reason means the row cannot be rescanned as configured, and the
+// caller answers 409 not_configured with it; a returned error is a store fault.
+func (s *Service) planRescan(ctx context.Context, item store.LibraryListItem) (rescanStep, string, error) {
+	target, reason, err := s.resolveRescanTarget(ctx, item.ArrInstanceID, "the item's")
+	if reason != "" || err != nil {
+		return rescanStep{}, reason, err
+	}
+	rule := s.rescanGateRule(ctx)
+
 	switch {
-	case instance.Kind == string(arr.KindRadarr) && item.MediaType == "movie":
+	case target.radarr != nil && item.MediaType == "movie":
 		if item.ExternalItemID <= 0 {
 			return rescanStep{}, "the item has no arr movie id", nil
 		}
-		client, err := arr.NewRadarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
-		if err != nil {
-			return rescanStep{}, "the arr connection is not usable", nil
-		}
+		client := target.radarr
 		movieID := int(item.ExternalItemID)
 		return rescanStep{
 			command: func(ctx context.Context) error { return client.RescanMovie(ctx, movieID) },
 			reread:  func(ctx context.Context) error { return s.rereadMovie(ctx, client, item, rule) },
 		}, "", nil
-	case instance.Kind == string(arr.KindSonarr) && item.MediaType == "episode":
+	case target.sonarr != nil && item.MediaType == "episode":
 		if item.SeriesID <= 0 {
 			return rescanStep{}, "the item has no arr series id", nil
 		}
-		client, err := arr.NewSonarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
-		if err != nil {
-			return rescanStep{}, "the arr connection is not usable", nil
-		}
+		client := target.sonarr
 		seriesID := int(item.SeriesID)
 		return rescanStep{
 			command: func(ctx context.Context) error { return client.RescanSeries(ctx, seriesID) },
@@ -299,6 +415,50 @@ func (s *Service) rereadEpisode(ctx context.Context, client *arr.SonarrClient, i
 	if err != nil {
 		return err
 	}
+	return s.store.UpdateLibraryCacheItem(ctx, item.ArrInstanceID,
+		episodeCacheItem(show, episode, labels, roots, rule))
+}
+
+// rereadSeries re-reads a whole series with two arr calls — one SeriesByID and
+// one Episodes — and upserts every episode row. It deliberately does not call
+// rereadEpisode per episode: that would repeat both calls once per episode.
+//
+// The upsert never deletes: an episode Sonarr no longer reports keeps its cache
+// row until the next full SyncLibraryCache pass prunes it, so the aggregate may
+// briefly count one stale episode. Deleting here would be worse: the series
+// re-read only saw this series, not the instance's library.
+//
+// The series-level aggregate the TV tab shows is derived from these episode
+// rows, so refreshing every row is what refreshes the series header, seasons
+// and counts; no separate aggregate row exists to write.
+func (s *Service) rereadSeries(ctx context.Context, client *arr.SonarrClient, instanceID, seriesID int64, rule gate.Rule) (int, error) {
+	show, err := client.SeriesByID(ctx, int(seriesID))
+	if err != nil {
+		return 0, rereadReadError(err)
+	}
+	episodes, err := client.Episodes(ctx, int(seriesID))
+	if err != nil {
+		return 0, rereadReadError(err)
+	}
+	labels, roots, err := arrMetadata(ctx, client)
+	if err != nil {
+		return 0, err
+	}
+	for i := range episodes {
+		episode := &episodes[i]
+		if err := s.store.UpdateLibraryCacheItem(ctx, instanceID,
+			episodeCacheItem(show, episode, labels, roots, rule)); err != nil {
+			return i, fmt.Errorf("store: rescan series %d: %w", seriesID, err)
+		}
+	}
+	return len(episodes), nil
+}
+
+// episodeCacheItem maps one Sonarr episode (under its series) onto the cache row
+// the poller and both re-reads write. One mapping serves the single-episode and
+// the series re-read so their field sets cannot drift; a drift would make the
+// next sync pass report a change nobody asked for.
+func episodeCacheItem(show arr.Series, episode *arr.Episode, labels map[int]string, roots []arr.RootFolder, rule gate.Rule) store.LibraryCacheItem {
 	target := ""
 	languages := []string{}
 	if episode.HasFile && episode.EpisodeFile != nil {
@@ -313,7 +473,7 @@ func (s *Service) rereadEpisode(ctx context.Context, client *arr.SonarrClient, i
 		RootFolder: root,
 	})
 	season, number := episode.SeasonNumber, episode.EpisodeNumber
-	return s.store.UpdateLibraryCacheItem(ctx, item.ArrInstanceID, store.LibraryCacheItem{
+	return store.LibraryCacheItem{
 		MediaType:            "episode",
 		ExternalItemID:       int64(episode.ID),
 		SeriesID:             int64(show.ID),
@@ -337,7 +497,7 @@ func (s *Service) rereadEpisode(ctx context.Context, client *arr.SonarrClient, i
 		TargetFilePath:    target,
 		MatchesTargetTags: matches,
 		EligibilityStatus: status,
-	})
+	}
 }
 
 // errItemGoneFromArr is what a re-read reports when arr answers 404: the item
@@ -355,6 +515,16 @@ func rereadReadError(err error) error {
 		return errItemGoneFromArr
 	}
 	return err
+}
+
+// rescanGateRule reads the tag filter for a re-read. A broken settings row must
+// not stop the rescan command; the re-read then reports its own failure instead.
+func (s *Service) rescanGateRule(ctx context.Context) gate.Rule {
+	rule, err := s.gateRule(ctx)
+	if err != nil {
+		log.Printf("library: read tag filter for rescan: %v", err)
+	}
+	return rule
 }
 
 // gateRule reads settings target.tag_filter the way the poller does: the section

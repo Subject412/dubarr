@@ -352,8 +352,8 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		t.Fatalf("series items = %d, want 1", len(seriesItems))
 	}
 	assertKeys(t, "series resource", seriesItems[0], []string{
-		"available", "eligibility", "episode_count", "episode_file_count", "id", "instance",
-		"instance_id", "monitored", "original_language", "path", "season_count", "title",
+		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
+		"instance", "instance_id", "monitored", "original_language", "path", "season_count", "title",
 		"updated_at", "year",
 	})
 
@@ -367,6 +367,7 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		SeasonCount      int    `json:"season_count"`
 		EpisodeCount     int    `json:"episode_count"`
 		EpisodeFileCount int    `json:"episode_file_count"`
+		EligibleCount    int    `json:"eligible_count"`
 		Eligibility      string `json:"eligibility"`
 		UpdatedAt        string `json:"updated_at"`
 	}
@@ -384,8 +385,11 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		t.Errorf("series counts = %d seasons / %d episodes / %d files, want 1/3/2",
 			series.SeasonCount, series.EpisodeCount, series.EpisodeFileCount)
 	}
-	if series.Eligibility != "waiting_for_tags" {
-		t.Errorf("series eligibility = %q, want waiting_for_tags", series.Eligibility)
+	if series.EligibleCount != 2 {
+		t.Errorf("series eligible_count = %d, want 2", series.EligibleCount)
+	}
+	if series.Eligibility != "partial" {
+		t.Errorf("series eligibility = %q, want partial", series.Eligibility)
 	}
 
 	// Header route: the same SeriesResource, not an envelope.
@@ -394,8 +398,8 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		t.Fatalf("GET /api/library/series/7 = %d, body %s", headerRec.Code, headerRec.Body.String())
 	}
 	assertKeys(t, "series header", decodeObject(t, headerRec.Body.Bytes()), []string{
-		"available", "eligibility", "episode_count", "episode_file_count", "id", "instance",
-		"instance_id", "monitored", "original_language", "path", "season_count", "title",
+		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
+		"instance", "instance_id", "monitored", "original_language", "path", "season_count", "title",
 		"updated_at", "year",
 	})
 

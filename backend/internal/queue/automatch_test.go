@@ -1,0 +1,375 @@
+package queue
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
+	"github.com/Subject412/dubarr/backend/internal/settings"
+	"github.com/Subject412/dubarr/backend/internal/store"
+)
+
+// seedEpisodeCacheRow inserts one Sonarr episode row with coordinates and a
+// real (empty) target file, so the exact predicate can compare season/episode.
+func (h *identifyHarness) seedEpisodeCacheRow(t *testing.T, title string, year, season, episode int) int64 {
+	t.Helper()
+	target := filepath.Join(h.media, fmt.Sprintf("%s-S%02dE%02d.mkv", title, season, episode))
+	if err := os.WriteFile(target, []byte("target"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	res, err := h.db.ExecContext(context.Background(),
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, original_language_iso2, year,
+		  season_number, episode_number, target_file_path, audio_languages_json, eligibility_status)
+		 VALUES (?, 'episode', 1, ?, 'en', ?, ?, ?, ?, '["en"]', 'eligible')`,
+		h.sonarrID, title, year, season, episode, target)
+	if err != nil {
+		t.Fatalf("insert episode row %q: %v", title, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("episode row id: %v", err)
+	}
+	return id
+}
+
+// queueSummary reads the card-shaped row the list would serve.
+func (h *identifyHarness) queueSummary(t *testing.T, id int64) store.ImportCandidateSummary {
+	t.Helper()
+	summary, found, err := (&store.Store{DB: h.db}).ImportCandidateSummaryByID(context.Background(), id)
+	if err != nil || !found {
+		t.Fatalf("ImportCandidateSummaryByID: found=%v err=%v", found, err)
+	}
+	return summary
+}
+
+func (h *identifyHarness) enableKind(t *testing.T, kinds ...string) {
+	t.Helper()
+	conns := make([]settings.ArrConnection, 0, len(kinds))
+	for _, kind := range kinds {
+		base := h.srv.URL
+		if kind == "sonarr" {
+			base = h.sonarr.URL
+		}
+		conns = append(conns, settings.ArrConnection{Kind: kind, BaseURL: base, Enabled: true})
+	}
+	h.enableArrConnections(t, conns...)
+}
+
+// TestAutoMatchMatchesSingleExactMovie is the acceptance case: one exact
+// candidate is matched, recorded as exact, and left pending approval.
+func TestAutoMatchMatchesSingleExactMovie(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+	var source string
+	if err := h.db.QueryRow(`SELECT source_file_path FROM import_queue WHERE id = ?`, queueID).Scan(&source); err != nil {
+		t.Fatalf("read source path: %v", err)
+	}
+
+	if err := h.svc.AutoMatchPath(context.Background(), source); err != nil {
+		t.Fatalf("AutoMatchPath: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want matched exact", got.Matched, got.ParseConfidence)
+	}
+	if got.Status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", got.Status)
+	}
+	var stored int64
+	if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+		t.Fatalf("read match: %v", err)
+	}
+	if stored != cacheID {
+		t.Errorf("matched cache id = %d, want %d", stored, cacheID)
+	}
+}
+
+// TestAutoMatchLeavesTiesAndNonExactAlone is the table of cases that must stay
+// manual: zero candidates, two exact candidates, a year mismatch and a fuzzy
+// lower-scoring candidate next to an exact one.
+func TestAutoMatchLeavesTiesAndNonExactAlone(t *testing.T) {
+	tests := []struct {
+		name  string
+		parse arrmock.ParseResponse
+		seed  func(t *testing.T, h *identifyHarness) (wantMatch bool)
+	}{
+		{
+			name:  "zero candidates",
+			parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+			seed:  func(*testing.T, *identifyHarness) bool { return false },
+		},
+		{
+			name:  "two exact candidates are a tie",
+			parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+			seed: func(t *testing.T, h *identifyHarness) bool {
+				h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+				h.seedCacheRow(t, "movie", "Shrek", 2001, 2)
+				return false
+			},
+		},
+		{
+			name:  "movie year mismatch",
+			parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+			seed: func(t *testing.T, h *identifyHarness) bool {
+				h.seedCacheRow(t, "movie", "Shrek", 1999, 1)
+				return false
+			},
+		},
+		{
+			name:  "one exact plus a lower-scoring candidate",
+			parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+			seed: func(t *testing.T, h *identifyHarness) bool {
+				h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+				h.seedCacheRow(t, "movie", "Shrek 2", 2004, 2)
+				return true
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIdentifyHarness(t, arrmock.Fixtures{Parse: tc.parse}, time.Second)
+			h.enableKind(t, "radarr")
+			wantMatch := tc.seed(t, h)
+			queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+			if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+				t.Fatalf("AutoMatch: %v", err)
+			}
+			got := h.queueSummary(t, queueID)
+			if got.Matched != wantMatch {
+				t.Fatalf("matched = %v, want %v (confidence %q)", got.Matched, wantMatch, got.ParseConfidence)
+			}
+			if wantMatch && got.ParseConfidence != "exact" {
+				t.Errorf("confidence = %q, want exact", got.ParseConfidence)
+			}
+			if !wantMatch && got.ParseConfidence != "" {
+				t.Errorf("unmatched row claims confidence %q", got.ParseConfidence)
+			}
+		})
+	}
+}
+
+// TestAutoMatchNeverOverwritesManualMatch proves a row that a person matched is
+// left exactly as it was, even when the parse would also find a candidate.
+func TestAutoMatchNeverOverwritesManualMatch(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	manualID := h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	autoID := h.seedCacheRow(t, "movie", "Shrek", 2001, 2)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET matched_library_cache_id = ?, parse_confidence = 'manual' WHERE id = ?`,
+		manualID, queueID); err != nil {
+		t.Fatalf("seed manual match: %v", err)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.ParseConfidence != "manual" {
+		t.Errorf("confidence = %q, want manual", got.ParseConfidence)
+	}
+	var stored int64
+	if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+		t.Fatalf("read match: %v", err)
+	}
+	if stored != manualID {
+		t.Errorf("matched cache id = %d, want the manual %d (auto candidate was %d)", stored, manualID, autoID)
+	}
+}
+
+// TestAutoMatchEpisodeExactness covers the TV half of the extended rule: title
+// and coordinates must agree, and an absent parsed year is not a mismatch.
+func TestAutoMatchEpisodeExactness(t *testing.T) {
+	tests := []struct {
+		name      string
+		seriesYr  int
+		rowYear   int
+		rowSeason int
+		rowEp     int
+		want      bool
+	}{
+		{name: "coordinates match and the year is absent", seriesYr: 0, rowYear: 2020, rowSeason: 1, rowEp: 2, want: true},
+		{name: "coordinates match and the series year agrees", seriesYr: 2020, rowYear: 2020, rowSeason: 1, rowEp: 2, want: true},
+		{name: "series year differs", seriesYr: 2019, rowYear: 2020, rowSeason: 1, rowEp: 2, want: false},
+		{name: "episode differs", seriesYr: 2020, rowYear: 2020, rowSeason: 1, rowEp: 3, want: false},
+		{name: "season differs", seriesYr: 2020, rowYear: 2020, rowSeason: 2, rowEp: 2, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIdentifyHarness(t, arrmock.Fixtures{
+				Parse: arrmock.ParseResponse{
+					SeriesTitle:   "The Show",
+					SeriesYear:    tc.seriesYr,
+					SeasonNumber:  1,
+					EpisodeNumber: 2,
+				},
+			}, time.Second)
+			h.enableKind(t, "sonarr")
+			h.seedEpisodeCacheRow(t, "The Show", tc.rowYear, tc.rowSeason, tc.rowEp)
+			queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
+
+			if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+				t.Fatalf("AutoMatch: %v", err)
+			}
+			got := h.queueSummary(t, queueID)
+			if got.Matched != tc.want {
+				t.Fatalf("matched = %v, want %v (confidence %q)", got.Matched, tc.want, got.ParseConfidence)
+			}
+			if tc.want && got.ParseConfidence != "exact" {
+				t.Errorf("confidence = %q, want exact", got.ParseConfidence)
+			}
+		})
+	}
+}
+
+// TestAutoMatchBothKindsTie proves one exact hit in each configured kind is a
+// tie, never an arbitrary winner.
+func TestAutoMatchBothKindsTie(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:         "Shrek",
+			Year:          2001,
+			SeriesTitle:   "Shrek",
+			SeriesYear:    2001,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+		},
+	}, time.Second)
+	h.enableKind(t, "radarr", "sonarr")
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	h.seedEpisodeCacheRow(t, "Shrek", 2001, 1, 2)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.S01E02.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if got := h.queueSummary(t, queueID); got.Matched {
+		t.Fatalf("both-kinds tie matched a row (confidence %q)", got.ParseConfidence)
+	}
+}
+
+// TestEnqueueAutoMatchRunsOffTheScanLoop pins the ingest contract: the hook
+// returns at once and the match happens in the background. The wait is bounded
+// by a deadline, not a guessed sleep.
+func TestEnqueueAutoMatchRunsOffTheScanLoop(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+	var source string
+	if err := h.db.QueryRow(`SELECT source_file_path FROM import_queue WHERE id = ?`, queueID).Scan(&source); err != nil {
+		t.Fatalf("read source path: %v", err)
+	}
+
+	h.svc.EnqueueAutoMatch(context.Background(), source)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := h.queueSummary(t, queueID)
+		if got.Matched {
+			if got.ParseConfidence != "exact" {
+				t.Fatalf("confidence = %q, want exact", got.ParseConfidence)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the background auto-match did not match within the deadline")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRetryUnmatchedIsBoundedAndIdempotent proves the post-pass retry visits
+// unmatched pending rows, leaves a row it cannot prove alone, and is a no-op on
+// the second run.
+func TestRetryUnmatchedIsBoundedAndIdempotent(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	matchable := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+	// This row proves the Sonarr kind through its instance, and the library
+	// holds no episode row: the parse is a clean series title with no
+	// coordinates, so there is nothing exact to match and the row must stay.
+	unmatchable := h.seedUnmatchedCandidate(t, "Kraina.Lodu.2013.PL.mkv")
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET matched_arr_instance_id = ? WHERE id = ?`,
+		h.sonarrID, unmatchable); err != nil {
+		t.Fatalf("link unmatchable row to sonarr: %v", err)
+	}
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched: %v", err)
+	}
+	if got := h.queueSummary(t, matchable); !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("matchable row = matched:%v confidence:%q", got.Matched, got.ParseConfidence)
+	}
+	if got := h.queueSummary(t, unmatchable); got.Matched {
+		t.Fatal("a non-exact row was matched")
+	}
+
+	// The matched row is no longer selected, so the rerun changes nothing and
+	// reports no error.
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("second RetryUnmatched: %v", err)
+	}
+	if got := h.queueSummary(t, matchable); got.ParseConfidence != "exact" {
+		t.Errorf("rerun rewrote confidence to %q", got.ParseConfidence)
+	}
+}
+
+// TestRetryUnmatchedRotatesThroughWindows pins the retry cursor: with more rows
+// than one window, the second pass continues after the first window instead of
+// re-examining the same oldest rows, and once the tail is exhausted the third
+// pass wraps back to the oldest row. The parse-request count is the observable
+// "which rows were attempted" fact; there is no sleep-based timing here.
+func TestRetryUnmatchedRotatesThroughWindows(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	// Year mismatch keeps every attempted row unmatched, so each one stays in
+	// the retry set and the next pass must visit a different window.
+	h.seedCacheRow(t, "movie", "Shrek", 1999, 1)
+	total := autoMatchRowCap + 5
+	for i := 0; i < total; i++ {
+		h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+	}
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched first window: %v", err)
+	}
+	if got := len(h.srv.ParseRequests()); got != autoMatchRowCap {
+		t.Fatalf("first pass attempted %d row(s), want the full cap %d", got, autoMatchRowCap)
+	}
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched tail window: %v", err)
+	}
+	if got := len(h.srv.ParseRequests()); got != total {
+		t.Fatalf("second pass attempted up to %d row(s), want the remaining %d", got, total-autoMatchRowCap)
+	}
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched wrapped window: %v", err)
+	}
+	if got := len(h.srv.ParseRequests()); got != total+autoMatchRowCap {
+		t.Fatalf("third pass attempted %d row(s) in total, want it to wrap to the oldest window", got)
+	}
+}

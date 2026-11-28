@@ -62,6 +62,8 @@ type healthPayload struct {
 	// empty-state and queue diagnostics.
 	CacheMovies int64 `json:"cache_movies"`
 	CacheSeries int64 `json:"cache_series"`
+	// Syncing is the live pass flag (true while an arrsync pass runs).
+	Syncing bool `json:"syncing"`
 }
 
 // healthRaw decodes the health payload and also returns the raw body so a test
@@ -363,4 +365,58 @@ func TestLibraryHealthToleratesSettingsError(t *testing.T) {
 	if body.Instances[0].LastOK == nil || !*body.Instances[0].LastOK {
 		t.Errorf("last_ok = %v, want true from the store", body.Instances[0].LastOK)
 	}
+}
+
+// syncingRefresher is a Refresher that also reports a live pass state, the
+// optional SyncState shape *arrsync.Poller provides.
+type syncingRefresher struct {
+	pass bool
+}
+
+func (s *syncingRefresher) Trigger(context.Context, string) error { return nil }
+func (s *syncingRefresher) Syncing() bool                         { return s.pass }
+
+// TestLibraryHealthReportsSyncing pins the additive flag: false with no poller
+// or an idle one, true while a pass runs, and present in the JSON either way so
+// the payload shape does not change with the value.
+func TestLibraryHealthReportsSyncing(t *testing.T) {
+	t.Run("no poller", func(t *testing.T) {
+		h := newHarness(t)
+		body, raw := h.healthRaw(t)
+		if body.Syncing {
+			t.Error("syncing = true, want false with no poller")
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("decode raw health: %v", err)
+		}
+		value, ok := fields["syncing"]
+		if !ok {
+			t.Fatalf("raw health has no syncing key: %s", raw)
+		}
+		if string(value) != "false" {
+			t.Errorf("raw syncing = %s, want false", value)
+		}
+	})
+
+	t.Run("pass running", func(t *testing.T) {
+		h := newRefreshHarness(t, &syncingRefresher{pass: true})
+		if body := h.health(t); !body.Syncing {
+			t.Error("syncing = false, want true during a pass")
+		}
+	})
+
+	t.Run("idle poller", func(t *testing.T) {
+		h := newRefreshHarness(t, &syncingRefresher{})
+		if body := h.health(t); body.Syncing {
+			t.Error("syncing = true, want false on an idle poller")
+		}
+	})
+
+	t.Run("refresher without the extension", func(t *testing.T) {
+		h := newRefreshHarness(t, &fakeRefresher{})
+		if body := h.health(t); body.Syncing {
+			t.Error("syncing = true, want false when the refresher cannot report it")
+		}
+	})
 }

@@ -266,13 +266,40 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 	//
 	// Built before the routes so POST /api/library/refresh shares this one
 	// poller (and therefore its single pass slot) with the scheduled loop.
+	// U5: the queue's automatic matcher is registered later (with the routes),
+	// but the arr poller here needs its post-pass retry and the watch scanner
+	// below needs its ingest hook. The closure reads this variable when a pass
+	// finishes, by which time the service is assigned; the poller is only
+	// started after the routes are mounted.
+	var queueSvc *queue.Service
+	// The two hooks below are wired at boot and again by the post-boot
+	// supervisor; both read queueSvc when they fire, never at construction.
+	afterPass := func(ctx context.Context) {
+		if queueSvc == nil {
+			return
+		}
+		if err := queueSvc.RetryUnmatched(ctx); err != nil {
+			logger.Logger().Warn("queue auto-match retry", "component", "queue", "error", err)
+		}
+	}
+	autoMatch := func(ctx context.Context, sourcePath string) error {
+		if queueSvc == nil {
+			return nil
+		}
+		// Fire and forget: the ingest hook must not block the scan loop on a
+		// parse. Single-flight, bounded by the queue's own row cap and retry.
+		queueSvc.EnqueueAutoMatch(ctx, sourcePath)
+		return nil
+	}
+
 	libraryCtx, libraryCancel := context.WithCancel(context.Background())
 	libraryPoller, libraryErr := wireArrSync(libraryCtx, arrSyncWiring{
-		Settings: settingsStore,
-		Store:    st,
-		Secrets:  sec,
-		Logf:     logger.Logf("arrsync"),
-		Debugf:   logger.Debugf("arrsync"),
+		Settings:  settingsStore,
+		Store:     st,
+		Secrets:   sec,
+		Logf:      logger.Logf("arrsync"),
+		Debugf:    logger.Debugf("arrsync"),
+		AfterPass: afterPass,
 	})
 	if libraryErr != nil {
 		logger.Logger().Warn("arr library sync disabled", "component", "arrsync", "error", libraryErr)
@@ -305,7 +332,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		RequireAdmin: authSvc.RequireAdmin,
 	})
 
-	queue.RegisterRoutes(mux, queue.Dependencies{
+	queueSvc = queue.RegisterRoutes(mux, queue.Dependencies{
 		DB:           st.DB,
 		Settings:     settingsStore,
 		Secrets:      sec,
@@ -358,10 +385,11 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 
 	scanCtx, scanCancel := context.WithCancel(context.Background())
 	watchScanner, scanErr := wireScanner(scanCtx, scannerWiring{
-		Settings: settingsStore,
-		Store:    st,
-		Logf:     logger.Logf("watch"),
-		Debugf:   logger.Debugf("watch"),
+		Settings:  settingsStore,
+		Store:     st,
+		Logf:      logger.Logf("watch"),
+		Debugf:    logger.Debugf("watch"),
+		AutoMatch: autoMatch,
 	})
 	if scanErr != nil {
 		// A broken watch path must not take the HTTP API down: the operator
@@ -441,6 +469,8 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		DataDir:       cfg.DataDir,
 		Logger:        logger,
 		AttachLibrary: libraryService.SetRefresher,
+		AutoMatch:     autoMatch,
+		AfterPass:     afterPass,
 	})
 	sup.adoptBoot(context.Background(), bootSubsystems{
 		Scanner:     watchScanner,
@@ -485,6 +515,10 @@ type scannerWiring struct {
 	Logf func(format string, args ...any)
 	// Debugf carries the per-path scan detail. Nil keeps it silent.
 	Debugf func(format string, args ...any)
+	// AutoMatch runs for each newly recorded candidate, after the gate hook.
+	// The queue uses it to match an exact library candidate at ingest; nil
+	// disables it.
+	AutoMatch func(ctx context.Context, sourcePath string) error
 }
 
 // wireScanner builds the M2 ingest pipeline: watch scanner over the configured
@@ -545,6 +579,14 @@ func wireScanner(ctx context.Context, deps scannerWiring) (*watch.Scanner, error
 		}
 		return nil
 	})
+	// U5: a second concern on the same event. It is appended, never installed
+	// over the gate hook, so gate classification keeps running exactly as
+	// before and a failed auto-match never replaces its verdict.
+	if deps.AutoMatch != nil {
+		scanner.AddCandidateHook(func(ctx context.Context, sourcePath, _ string, _ int64) error {
+			return deps.AutoMatch(ctx, sourcePath)
+		})
+	}
 	return scanner, nil
 }
 
@@ -743,6 +785,10 @@ type arrSyncWiring struct {
 	Logf func(format string, args ...any)
 	// Debugf carries the per-cache-row detail. Nil keeps it silent.
 	Debugf func(format string, args ...any)
+	// AfterPass runs after each completed pass (scheduled or manual). The
+	// queue uses it to retry its unmatched rows against the refreshed cache;
+	// nil disables the hook.
+	AfterPass func(context.Context)
 }
 
 // wireArrSync builds the M6-1 poller over the enabled arr.connections.
@@ -791,12 +837,13 @@ func wireArrSync(ctx context.Context, deps arrSyncWiring) (*arrsync.Poller, erro
 	}
 
 	poller, err := arrsync.New(arrsync.Deps{
-		Store:    deps.Store,
-		Settings: deps.Settings,
-		Secrets:  deps.Secrets,
-		Interval: interval,
-		Logf:     logf,
-		Debugf:   deps.Debugf,
+		Store:     deps.Store,
+		Settings:  deps.Settings,
+		Secrets:   deps.Secrets,
+		Interval:  interval,
+		Logf:      logf,
+		Debugf:    deps.Debugf,
+		AfterPass: deps.AfterPass,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("arr library sync: %w", err)

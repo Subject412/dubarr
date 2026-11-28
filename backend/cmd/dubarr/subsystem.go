@@ -49,6 +49,12 @@ type supervisorWiring struct {
 	// which captured its Refresher when the routes were registered. Nil is
 	// allowed (the refresh route then keeps reporting "not configured").
 	AttachLibrary func(library.Refresher)
+	// AutoMatch and AfterPass are the queue's hooks (U5). A subsystem built
+	// after a settings save must carry the same hooks boot wired, or ingest
+	// matching and the post-sync retry would silently disappear for it. Both
+	// may be nil.
+	AutoMatch func(ctx context.Context, sourcePath string) error
+	AfterPass func(context.Context)
 }
 
 // bootSubsystems is what boot managed to build. A nil member (and its nil
@@ -74,6 +80,8 @@ type subsystemSupervisor struct {
 	logger   *logs.Logger
 
 	attachLibrary func(library.Refresher)
+	autoMatch     func(ctx context.Context, sourcePath string) error
+	afterPass     func(context.Context)
 
 	mu      sync.Mutex
 	stopped bool
@@ -107,6 +115,8 @@ func newSubsystemSupervisor(deps supervisorWiring) *subsystemSupervisor {
 		dataDir:       deps.DataDir,
 		logger:        deps.Logger,
 		attachLibrary: deps.AttachLibrary,
+		autoMatch:     deps.AutoMatch,
+		afterPass:     deps.AfterPass,
 	}
 }
 
@@ -230,10 +240,11 @@ func (s *subsystemSupervisor) startScanner(paths settings.StoragePaths) {
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	scanner, err := wireScanner(runCtx, scannerWiring{
-		Settings: s.settings,
-		Store:    s.store,
-		Logf:     s.logger.Logf("watch"),
-		Debugf:   s.logger.Debugf("watch"),
+		Settings:  s.settings,
+		Store:     s.store,
+		Logf:      s.logger.Logf("watch"),
+		Debugf:    s.logger.Debugf("watch"),
+		AutoMatch: s.autoMatch,
 	})
 	if err != nil {
 		cancel()
@@ -326,11 +337,12 @@ func (s *subsystemSupervisor) startLibrary() {
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	poller, err := wireArrSync(runCtx, arrSyncWiring{
-		Settings: s.settings,
-		Store:    s.store,
-		Secrets:  s.secrets,
-		Logf:     s.logger.Logf("arrsync"),
-		Debugf:   s.logger.Debugf("arrsync"),
+		Settings:  s.settings,
+		Store:     s.store,
+		Secrets:   s.secrets,
+		Logf:      s.logger.Logf("arrsync"),
+		Debugf:    s.logger.Debugf("arrsync"),
+		AfterPass: s.afterPass,
 	})
 	if err != nil {
 		cancel()

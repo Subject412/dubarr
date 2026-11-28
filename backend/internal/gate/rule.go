@@ -15,7 +15,7 @@ const (
 	// StatusEligible means every required processed-tag is present.
 	StatusEligible Status = "eligible"
 	// StatusWaitingForTags means the target exists but lacks required tags, or
-	// carries an excluded tag; muxing is blocked while the filter is enforced.
+	// carries an excluded tag; muxing is blocked.
 	StatusWaitingForTags Status = "waiting_for_tags"
 	// StatusMissingTarget means no target file could be resolved on disk.
 	StatusMissingTarget Status = "missing_target"
@@ -85,8 +85,10 @@ type Result struct {
 // tags, match mode, case sensitivity, enforce switch and — since ADR-0009 — the
 // source mode plus the optional arr criterion.
 //
-// Enforce=false disables the gate entirely (every target is eligible); it is
-// the "warn only" mode. Force override is not modelled: M2 keeps
+// Enforce=false disables the gate entirely (every target is eligible). The
+// settings path never builds such a rule: RuleFromTagFilter always enforces
+// (ADR-0012), and a stored enforce_tag_filter=false is ignored on read.
+// Force override is not modelled: M2 keeps
 // settings.security.allow_force_tag_override false and never bypasses a
 // waiting_for_tags verdict.
 type Rule struct {
@@ -110,6 +112,12 @@ type Rule struct {
 // RuleFromTagFilter converts the persisted target.tag_filter settings section
 // into a Rule. Unknown match modes fall back to ANY, the settled default, and a
 // legacy/empty source mode falls back to filename (ADR-0005 behaviour).
+//
+// The rule is always enforcing: a stored enforce_tag_filter=false is ignored on
+// read (ADR-0012). The field is kept in the stored JSON for compatibility, but
+// it must never admit a target that lacks a configured criterion. Enforcement
+// still means nothing when no criterion is stored — an empty filter admits
+// every target, as ADR-0012 settles.
 func RuleFromTagFilter(tf settings.TargetTagFilter) Rule {
 	mode := MatchMode(strings.ToUpper(strings.TrimSpace(tf.TagMatchMode)))
 	switch mode {
@@ -122,7 +130,7 @@ func RuleFromTagFilter(tf settings.TargetTagFilter) Rule {
 		Excluded:        trimAll(tf.ExcludedFilenameTags),
 		Mode:            mode,
 		CaseSensitive:   tf.TagCaseSensitive,
-		Enforce:         tf.EnforceTagFilter,
+		Enforce:         true,
 		SourceMode:      normalizeSourceMode(tf.SourceMode),
 		RequiredArrTags: trimAll(tf.RequiredArrTags),
 		ExcludedArrTags: trimAll(tf.ExcludedArrTags),
@@ -216,7 +224,7 @@ func (res *Result) noteCompileFailure(criterion, pattern string, err error) {
 // mux and the queue already enforce.
 //
 // A missing arr row fails closed exactly as Classify does (ADR-0009), and the
-// neutral rule (Enforce=false, ADR-0012) is eligible for every target. Force
+// zero-value rule admits every target (ADR-0012: no criteria, no gate). Force
 // override is deliberately not modelled here: the caller owns the operator's
 // escape hatch and skips the projection for a forced job.
 func (r Rule) EligiblePath(path string, meta ArrMetadata) bool {

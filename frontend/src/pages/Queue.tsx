@@ -29,9 +29,9 @@ const eligibilityView: Record<
   QueueEligibility,
   { tone: 'success' | 'warning' | 'danger'; label: string }
 > = {
-  eligible: { tone: 'success', label: 'eligible' },
-  waiting_for_tags: { tone: 'warning', label: 'waiting for tags' },
-  missing_target: { tone: 'danger', label: 'missing target' },
+  eligible: { tone: 'success', label: 'Ready' },
+  waiting_for_tags: { tone: 'warning', label: 'Waiting for tag' },
+  missing_target: { tone: 'danger', label: 'No file' },
 }
 
 /** Distinct treatment per match state so a matched-but-blocked row never looks approvable. */
@@ -469,6 +469,25 @@ function IdentifyResult({
   )
 }
 
+/**
+ * How the row's match was made, as one line under the target. `exact` is the
+ * automatic match (U5): exactly one library candidate proved the release's
+ * identity. `manual` is the operator's pick, the pre-existing path. A match
+ * without provenance (an older payload) claims nothing, so the card never
+ * guesses which one it was.
+ */
+function matchProvenance(item: QueueItem): string | null {
+  if (!item.matched) return null
+  switch (item.parse_confidence) {
+    case 'exact':
+      return 'Matched automatically — exactly one library candidate matched this release.'
+    case 'manual':
+      return 'Matched manually.'
+    default:
+      return null
+  }
+}
+
 function QueueCard({
   item,
   onApprove,
@@ -485,7 +504,7 @@ function QueueCard({
   onApprove: (id: number, libraryCacheId?: number, forceIgnoreTagFilter?: boolean) => void
   onReject: (id: number) => void
   onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
-  onMatch: (id: number, candidate: QueueIdentifyCandidate) => Promise<unknown>
+  onMatch: (id: number, libraryCacheId: number) => Promise<unknown>
   approving: boolean
   rejecting: boolean
   identifying: boolean
@@ -500,10 +519,20 @@ function QueueCard({
   // `unmatched` to.
   const state = matchStateOf(item)
   const match = matchStateView[state]
+  // A ready match and an eligible target are the same green fact: printing both
+  // badges would read "Ready" twice. Every other pairing keeps both, because
+  // the gate and the match answer different questions.
+  const showGateBadge = !(state === 'ready' && item.eligibility === 'eligible')
   const instruction = instructionFor(item)
+  const provenance = matchProvenance(item)
+  // An automatic match is correctable: the operator can open the same
+  // identify/pick flow and replace it, because only a person can tell a wrong
+  // exact hit from a right one. A manual match earns no such action.
+  const canChangeMatch = item.matched && item.parse_confidence === 'exact'
   const episode = episodeLabel(item)
   const busy = approving || rejecting
   const [manualMatch, setManualMatch] = useState<LibrarySearchItem | null>(null)
+  const [replacing, setReplacing] = useState(false)
   const [identified, setIdentified] = useState<QueueIdentifyResponse | null>(null)
   const [identifyError, setIdentifyError] = useState<Error | null>(null)
   const [pickingId, setPickingId] = useState<number | null>(null)
@@ -542,7 +571,27 @@ function QueueCard({
   const pickCandidate = (candidate: QueueIdentifyCandidate) => {
     setPickError(null)
     setPickingId(candidate.library_cache_id)
-    onMatch(item.id, candidate)
+    onMatch(item.id, candidate.library_cache_id)
+      // A successful pick is the correction: close the replacement panel. The
+      // invalidated list refetches, and the card's provenance becomes manual.
+      .then(() => setReplacing(false))
+      .catch(setPickError)
+      .finally(() => setPickingId(null))
+  }
+
+  // A search pick while replacing is persisted immediately through the same
+  // pick route, never carried to approve: an approval only accepts a library id
+  // that agrees with the row's stored match, and carrying a different one there
+  // would be a 409 instead of the replacement the operator asked for.
+  const selectSearchMatch = (entry: LibrarySearchItem) => {
+    if (!replacing) {
+      setManualMatch(entry)
+      return
+    }
+    setPickError(null)
+    setPickingId(entry.id)
+    onMatch(item.id, entry.id)
+      .then(() => setReplacing(false))
       .catch(setPickError)
       .finally(() => setPickingId(null))
   }
@@ -562,7 +611,7 @@ function QueueCard({
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Badge tone={match.tone}>{match.label}</Badge>
-          <Badge tone={view.tone}>{view.label}</Badge>
+          {showGateBadge && <Badge tone={view.tone}>{view.label}</Badge>}
           <Badge tone="neutral">{item.status}</Badge>
           {/* Visible prose, not a title: a tooltip is neither keyboard nor
               screen-reader reachable. The ready row already says it in the
@@ -579,10 +628,20 @@ function QueueCard({
           <dd className="mt-1 truncate font-mono text-xs text-zinc-300" title={item.target_path}>
             {item.target_path || 'No matched target file'}
           </dd>
-          {state === 'unmatched' && (
+          {provenance && (
+            <p className="mt-1 text-xs text-zinc-500" data-testid="queue-match-source">
+              {provenance}
+            </p>
+          )}
+          {(state === 'unmatched' || replacing) && (
             <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-              <p className="text-xs font-medium text-amber-300/90" data-testid="queue-instruction">
-                {instruction.text}
+              <p
+                className="text-xs font-medium text-amber-300/90"
+                data-testid={state === 'unmatched' ? 'queue-instruction' : 'queue-replace-instruction'}
+              >
+                {state === 'unmatched'
+                  ? instruction.text
+                  : 'The automatic match can be replaced: identify this release, then pick the right library item.'}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
@@ -614,7 +673,7 @@ function QueueCard({
                   </Button>
                 </div>
               ) : (
-                <LibrarySearchBox onSelect={setManualMatch} />
+                <LibrarySearchBox onSelect={selectSearchMatch} />
               )}
             </div>
           )}
@@ -720,6 +779,15 @@ function QueueCard({
           <p data-testid="approve-outcome" className="mr-auto text-xs text-zinc-500">
             {approveOutcomeFor(item)}
           </p>
+        )}
+        {canChangeMatch && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setReplacing((open) => !open)}
+          >
+            {replacing ? 'Keep automatic match' : 'Change match'}
+          </Button>
         )}
         <Button
           variant="secondary"
@@ -958,13 +1026,7 @@ export function QueuePage() {
             }
             onReject={(id) => reject.mutate(id)}
             onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
-            onMatch={(id, candidate) =>
-              match.mutateAsync({
-                id,
-                libraryCacheId: candidate.library_cache_id,
-                confidence: candidate.confidence,
-              })
-            }
+            onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}
             approving={approve.isPending && approve.variables?.id === item.id}
             rejecting={reject.isPending && reject.variables === item.id}
             // The mutation's variables are an object now: the id must be read

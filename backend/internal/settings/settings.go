@@ -100,7 +100,9 @@ type StoragePaths struct {
 type LanguagesPolicy struct {
 	TargetImportLanguages   []string `json:"target_import_languages"`
 	ExtraReferenceLanguages []string `json:"extra_reference_languages"`
-	OriginalLanguageFromArr bool     `json:"original_language_from_arr"`
+	// OriginalLanguageFromArr is kept in the payload for compatibility and is
+	// accepted but ignored: the arr original is always used.
+	OriginalLanguageFromArr bool `json:"original_language_from_arr"`
 	// PreferOriginalLanguage makes the arr original the first-choice reference.
 	// Off keeps it available as an ordinary reference candidate.
 	PreferOriginalLanguage bool `json:"prefer_original_language"`
@@ -503,7 +505,7 @@ func Defaults(dataDir string) map[string]any {
 		},
 		KeyLanguagesPolicy: LanguagesPolicy{
 			TargetImportLanguages:   []string{"pl"},
-			ExtraReferenceLanguages: []string{"en"},
+			ExtraReferenceLanguages: []string{"org"},
 			OriginalLanguageFromArr: true,
 			PreferOriginalLanguage:  true,
 			ExcludeCommentary:       true,

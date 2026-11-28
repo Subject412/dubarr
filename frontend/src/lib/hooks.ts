@@ -5,7 +5,7 @@ import {
   type UseMutationResult,
   type UseQueryResult,
 } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   api,
   type ApiTokenCreated,
@@ -40,6 +40,7 @@ import {
   type VaultPlanResponse,
   type VaultResponse,
 } from './api'
+import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
 
 export const queryKeys = {
   authStatus: ['auth', 'status'] as const,
@@ -58,6 +59,8 @@ export const queryKeys = {
   syncJob: (id: number) => ['sync', 'jobs', id] as const,
   browse: (path: string) => ['browse', path] as const,
   librarySearch: (q: string) => ['library', 'search', q] as const,
+  /** Prefix `['library','health']`; the Library page invalidates it as one key. */
+  libraryHealth: ['library', 'health'] as const,
   tokens: ['auth', 'tokens'] as const,
   arrConnections: ['settings', 'arr'] as const,
   logs: (query: LogsQuery = {}) => ['logs', query] as const,
@@ -156,6 +159,41 @@ export function useHealth(): UseQueryResult<Health> {
     queryFn: api.health,
     staleTime: 10_000,
   })
+}
+
+/**
+ * Library sync health, polled while a pass runs so the strip flips to the
+ * finished state without a reload. The page invalidates the lists on the
+ * true -> false transition; a type without `syncing` (an older payload) reads
+ * as idle. The cadence itself is [librarySyncPollInterval].
+ */
+export function useLibraryHealth(): UseQueryResult<LibraryHealthResponse> {
+  // dataUpdateCount when the current pass was first observed, so the backoff
+  // counts real fetches rather than interval-callback re-evaluations.
+  const syncBaseline = useRef<number | null>(null)
+  const query = useQuery({
+    queryKey: queryKeys.libraryHealth,
+    queryFn: fetchLibraryHealth,
+    retry: false,
+    staleTime: 10_000,
+    refetchInterval: (current) => {
+      const syncing = current.state.data?.syncing === true
+      if (!syncing) {
+        syncBaseline.current = null
+        return librarySyncPollInterval(false, 0)
+      }
+      syncBaseline.current ??= current.state.dataUpdateCount
+      const reads = current.state.dataUpdateCount - syncBaseline.current
+      return librarySyncPollInterval(true, reads)
+    },
+  })
+  // End the backoff window on a false read even if the interval callback is
+  // not re-evaluated after the last update.
+  const syncing = query.data?.syncing === true
+  useEffect(() => {
+    if (!syncing) syncBaseline.current = null
+  }, [syncing])
+  return query
 }
 
 export function useQueue(): UseQueryResult<QueueResponse> {

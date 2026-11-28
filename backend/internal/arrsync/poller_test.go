@@ -1303,6 +1303,28 @@ func TestStopDrainsManualPass(t *testing.T) {
 	}
 }
 
+// TestSyncingTracksInFlightPass pins the optional SyncState accessor the
+// library health endpoint reads: an idle poller is false, the held pass slot
+// is true, and endPass clears it again.
+func TestSyncingTracksInFlightPass(t *testing.T) {
+	r := newRig(t)
+	p := r.newPoller(time.Minute)
+
+	if p.Syncing() {
+		t.Fatal("Syncing = true before any pass")
+	}
+	if !p.beginPass() {
+		t.Fatal("beginPass on an idle poller = false")
+	}
+	if !p.Syncing() {
+		t.Fatal("Syncing = false while the pass slot is held")
+	}
+	p.endPass()
+	if p.Syncing() {
+		t.Fatal("Syncing = true after endPass")
+	}
+}
+
 // TestTriggerRejectsConcurrentPass pins the single pass slot: a manual pass in
 // flight makes a second Trigger report ErrSyncBusy instead of queueing.
 func TestTriggerRejectsConcurrentPass(t *testing.T) {

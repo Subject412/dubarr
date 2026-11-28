@@ -86,7 +86,6 @@ func TestPolicyFromLanguages(t *testing.T) {
 	pol := PolicyFromLanguages(settings.LanguagesPolicy{
 		TargetImportLanguages:   []string{"pl"},
 		ExtraReferenceLanguages: []string{"en"},
-		OriginalLanguageFromArr: true,
 		ExcludeCommentary:       true,
 	}, "eng")
 	if len(pol.TargetLanguages) != 1 || pol.TargetLanguages[0] != "pl" {
@@ -162,7 +161,7 @@ func TestSplitExportTracksReferenceTokens(t *testing.T) {
 	})
 }
 
-func TestPolicyFromLanguagesHonoursOriginalLanguageFromArr(t *testing.T) {
+func TestPolicyFromLanguagesIgnoresOriginalLanguageFromArr(t *testing.T) {
 	tracks := []probe.AudioTrack{
 		track(1, "pol", "", false),
 		track(2, "jpn", "", false),
@@ -175,17 +174,28 @@ func TestPolicyFromLanguagesHonoursOriginalLanguageFromArr(t *testing.T) {
 		ExcludeCommentary:       true,
 	}
 	pol := PolicyFromLanguages(lp, "jpn")
-	if pol.OriginalLanguage != "" {
-		t.Fatalf("original language = %q, want empty when arr metadata is disabled", pol.OriginalLanguage)
+	if pol.OriginalLanguage != "ja" {
+		t.Fatalf("original language = %q, want ja even with original_language_from_arr=false", pol.OriginalLanguage)
 	}
-	if got := SplitExportTracks(tracks, pol); len(got.Policy) != 1 || got.Policy[0].Index != 1 {
-		t.Errorf("policy = %v, want track 1 only (no arr original, no org)", indexes(got.Policy))
+	got := SplitExportTracks(tracks, pol)
+	if len(got.Policy) != 2 || got.Policy[0].Index != 1 || got.Policy[1].Index != 2 {
+		t.Fatalf("policy = %v, want tracks 1 and 2", indexes(got.Policy))
 	}
 
-	lp.OriginalLanguageFromArr = true
+	// org in the reference list and the always-on original resolve to the same
+	// language: the split must still list each track exactly once.
+	lp.ExtraReferenceLanguages = []string{"org", "ja"}
 	pol = PolicyFromLanguages(lp, "jpn")
-	if got := SplitExportTracks(tracks, pol); len(got.Policy) != 2 {
-		t.Errorf("policy = %v, want both tracks once arr metadata is enabled", indexes(got.Policy))
+	got = SplitExportTracks(tracks, pol)
+	seen := make(map[int]bool, len(got.Policy))
+	for _, tr := range got.Policy {
+		if seen[tr.Index] {
+			t.Errorf("track %d appears twice in the policy split: %v", tr.Index, indexes(got.Policy))
+		}
+		seen[tr.Index] = true
+	}
+	if len(got.Policy) != 2 {
+		t.Errorf("policy = %v, want tracks 1 and 2 exactly once", indexes(got.Policy))
 	}
 }
 

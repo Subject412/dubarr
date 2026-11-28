@@ -6,7 +6,7 @@ Self-hosted audio vault and dub muxer for a Radarr/Sonarr library.
 
 ## What Dubarr is
 
-Dubarr owns one library, the Audio Vault. It keeps a read-only mirror of your Radarr/Sonarr library, extracts donor audio into the vault losslessly, measures the offset against the target's own track, and muxes the two together. Metadata comes from the media manager, so a working Radarr and/or Sonarr is a prerequisite.
+Dubarr owns one library, the Audio Vault. It keeps a read-only mirror of your Radarr/Sonarr library, extracts donor audio into the vault losslessly, measures the offset against the target's own track, and muxes that audio into the target. Metadata comes from the media manager, so a working Radarr and/or Sonarr is a prerequisite.
 
 ## What it does
 
@@ -63,12 +63,12 @@ Download the archive for your architecture from [the releases page](https://gith
 
 ```sh
 tar -xzf dubarr_<version>_linux_amd64.tar.gz
-sha256sum -c dubarr_<version>_checksums.txt
+sha256sum -c --ignore-missing dubarr_<version>_checksums.txt
 sudo install -m 0755 dubarr_<version>_linux_amd64/dubarr /usr/local/bin/
 dubarr --data-dir /var/lib/dubarr --listen 127.0.0.1:8080
 ```
 
-Use `dubarr_<version>_linux_arm64.tar.gz` on arm64. Each archive also contains `README.txt` and `LICENSE`. The binary bundles the DSP engine, but not `ffmpeg`, `ffprobe` or `mkvmerge`.
+Use `dubarr_<version>_linux_arm64.tar.gz` on arm64. Each archive also contains `README.txt` and `LICENSE`. The binary contains everything Dubarr itself needs, but not `ffmpeg`, `ffprobe` or `mkvmerge`.
 
 Check `GET /api/health` after start; it reports whether the three external tools were found.
 
@@ -78,7 +78,7 @@ Dubarr is pre-1.0: pin an exact tag for production and read the release notes be
 
 ## First run
 
-The wizard creates the admin account. It then asks for the watch folder, the vault, your media roots, and the Radarr/Sonarr connections. Use a separate directory for each storage root.
+The wizard creates the admin account. It then asks for the watch folder, the vault, your media roots, and the Radarr/Sonarr connections. Keep the temp folder outside the vault.
 
 Settings and secrets live in the data directory, never in environment variables. Radarr/Sonarr URLs and API keys are encrypted there.
 

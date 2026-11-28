@@ -36,3 +36,10 @@ Each `internal/<pkg>` exposes `RegisterRoutes(mux *http.ServeMux, deps Dependenc
 - Fixture tests run on COPIES in scratch; originals read-only. `go test ./...` green before any milestone gate.
 - TDD: failing test → minimal implementation → green → commit. Report diff + command evidence, not claims.
 - Subagents: no system installs, no destructive commands, no `git push`, no protected-file edits.
+
+## Subagent tooling
+A subagent's allowed edit paths, shell commands and child agents are its `permissions:` block in `.opencode/agents/<agent>.md` (for `explore`, `.opencode/opencode.json`). `.opencode/TOOLBOX.md` lists what is installed, not what is permitted — read both before briefing a command.
+
+- The orchestrator reads the target agent's permission block before writing a brief, and names the tools the slice actually needs.
+- A refused command is reported back as `BLOCKED: <command> — <error>`, with the rule that refused it; never retried as a variant, never worked around, never delegated to another agent.
+- No agent is asked to run a command its role forbids: the tester does not restore or discard files, the reviewer does not build or test, the coder does not run the gates.

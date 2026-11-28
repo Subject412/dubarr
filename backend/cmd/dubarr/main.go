@@ -515,15 +515,18 @@ type scannerWiring struct {
 	Logf func(format string, args ...any)
 	// Debugf carries the per-path scan detail. Nil keeps it silent.
 	Debugf func(format string, args ...any)
-	// AutoMatch runs for each newly recorded candidate, after the gate hook.
-	// The queue uses it to match an exact library candidate at ingest; nil
-	// disables it.
+	// AutoMatch runs for each newly recorded candidate. The queue uses it to
+	// match an exact library candidate at ingest; nil disables it.
 	AutoMatch func(ctx context.Context, sourcePath string) error
 }
 
 // wireScanner builds the M2 ingest pipeline: watch scanner over the configured
-// watch folder, with a post-record hook that classifies each new candidate via
-// the Processing Gate and persists the verdict for GET /api/queue.
+// watch folder, with a post-record hook that auto-matches each new candidate
+// against the arr library.
+//
+// Discovery records the donor ungated: the Processing Gate is a target concern
+// (ADR-0005) and is consulted only at sync-job birth and mux, never against a
+// dropped file's own filename.
 //
 // The scanner watches storage.paths.watch_dir, the dropzone for
 // incoming donor media; media_roots are the target libraries and are not
@@ -531,10 +534,9 @@ type scannerWiring struct {
 // logging once, so a fresh install can serve the setup wizard.
 //
 // watch_dir and the stability window are read at boot; watch_dir still needs a
-// restart to change. tag_filter is re-read from the settings store on every
-// classification through the gate's rule source, and scan_interval_sec and
-// stability_check_interval_sec are re-read every scan iteration through
-// watchSettingsProvider, so edits to those apply live.
+// restart to change. scan_interval_sec and stability_check_interval_sec are
+// re-read every scan iteration through watchSettingsProvider, so edits to those
+// apply live.
 func wireScanner(ctx context.Context, deps scannerWiring) (*watch.Scanner, error) {
 	logf := deps.Logf
 	if logf == nil {
@@ -554,36 +556,16 @@ func wireScanner(ctx context.Context, deps scannerWiring) (*watch.Scanner, error
 		return nil, nil
 	}
 
-	// Surface an unreadable target.tag_filter at boot instead of failing every
-	// later classification. The service still re-reads it per candidate, so an
-	// edit made after startup takes effect on the next classification.
-	if _, err := loadGateRule(ctx, deps.Settings); err != nil {
-		return nil, err
-	}
-
 	scanner, err := watch.New(deps.Store, []string{watchDir}, watchSettingsProvider{settings: deps.Settings})
 	if err != nil {
 		return nil, fmt.Errorf("watch scanner: %w", err)
 	}
 	scanner.SetLogging(logf, deps.Debugf)
 
-	gateSvc := gate.NewService(func(ctx context.Context) (gate.Rule, error) {
-		return loadGateRule(ctx, deps.Settings)
-	}, deps.Store)
-	scanner.SetCandidateHook(func(ctx context.Context, sourcePath, _ string, _ int64) error {
-		// M2 has no arr target resolution on the watch path yet, so the
-		// dropped file is classified by its own filename — exactly what
-		// ADR-0005 makes authoritative for eligibility.
-		if _, err := gateSvc.ClassifyCandidate(ctx, sourcePath, sourcePath); err != nil {
-			return fmt.Errorf("gate classify %s: %w", sourcePath, err)
-		}
-		return nil
-	})
-	// U5: a second concern on the same event. It is appended, never installed
-	// over the gate hook, so gate classification keeps running exactly as
-	// before and a failed auto-match never replaces its verdict.
+	// Discovery records the donor; the Processing Gate is a target concern and
+	// is consulted only at sync-job birth and mux (ADR-0005).
 	if deps.AutoMatch != nil {
-		scanner.AddCandidateHook(func(ctx context.Context, sourcePath, _ string, _ int64) error {
+		scanner.SetCandidateHook(func(ctx context.Context, sourcePath, _ string, _ int64) error {
 			return deps.AutoMatch(ctx, sourcePath)
 		})
 	}

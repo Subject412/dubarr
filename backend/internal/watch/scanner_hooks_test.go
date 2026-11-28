@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// TestAddCandidateHookKeepsTheGateHook is the U5 wiring contract: the gate's
-// single-slot SetCandidateHook must keep running when a second concern is
-// appended with AddCandidateHook, in installation order.
-func TestAddCandidateHookKeepsTheGateHook(t *testing.T) {
+// TestAddCandidateHookRunsInInstallationOrder is the U5 wiring contract: the
+// single-slot SetCandidateHook keeps running when a second concern is appended
+// with AddCandidateHook, in installation order.
+func TestAddCandidateHookRunsInInstallationOrder(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "tagged [ArcA310].mkv"))
 
@@ -21,11 +21,11 @@ func TestAddCandidateHookKeepsTheGateHook(t *testing.T) {
 	}
 	var calls []string
 	sc.SetCandidateHook(func(context.Context, string, string, int64) error {
-		calls = append(calls, "gate")
+		calls = append(calls, "first")
 		return nil
 	})
 	sc.AddCandidateHook(func(context.Context, string, string, int64) error {
-		calls = append(calls, "auto-match")
+		calls = append(calls, "second")
 		return nil
 	})
 
@@ -36,13 +36,12 @@ func TestAddCandidateHookKeepsTheGateHook(t *testing.T) {
 	if res.Added != 1 {
 		t.Fatalf("Added = %d, want 1", res.Added)
 	}
-	if len(calls) != 2 || calls[0] != "gate" || calls[1] != "auto-match" {
-		t.Fatalf("hook calls = %v, want [gate auto-match]", calls)
+	if len(calls) != 2 || calls[0] != "first" || calls[1] != "second" {
+		t.Fatalf("hook calls = %v, want [first second]", calls)
 	}
 
-	// SetCandidateHook still replaces the whole list: the gate installation
-	// itself is unchanged, and a later replacement must not leave the appended
-	// concern attached to the old gate hook.
+	// SetCandidateHook still replaces the whole list, and a later replacement
+	// must not leave the appended concern attached to the old hook.
 	writeFile(t, filepath.Join(root, "second.mkv"))
 	calls = nil
 	sc.SetCandidateHook(func(context.Context, string, string, int64) error {

@@ -2,10 +2,7 @@ package store
 
 import (
 	"context"
-	"encoding/json"
-	"strings"
 	"testing"
-	"time"
 )
 
 func TestRecordImportCandidateDedupes(t *testing.T) {
@@ -58,218 +55,111 @@ func TestRecordImportCandidateDedupes(t *testing.T) {
 	}
 }
 
-func TestImportCandidateGateRoundTrip(t *testing.T) {
+// legacyDonorGateFixture seeds one pending candidate matched to an arr target,
+// then writes a legacy "gate" member naming the donor itself: the shape the
+// deleted discovery hook used to produce. Every reader must ignore that member
+// and resolve the target from arr_library_cache.
+func legacyDonorGateFixture(t *testing.T) (s *Store, ctx context.Context, id, cacheID int64, source, targetPath string) {
+	t.Helper()
 	s, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer s.Close()
+	t.Cleanup(func() { _ = s.Close() })
 
-	ctx := context.Background()
-	const source = "/media/watch/Movie (2021).mkv"
-	if _, err := s.RecordImportCandidate(ctx, source, "Movie (2021).mkv", 1234); err != nil {
-		t.Fatalf("RecordImportCandidate: %v", err)
-	}
-
-	checked := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
-	want := ImportGateStatus{
-		Status:      "waiting_for_tags",
-		TargetPath:  "/media/movies/Movie (2021)/Movie (2021).mkv",
-		MatchedTags: []string{},
-		MissingTags: []string{"[ArcA310]"},
-		CheckedAt:   checked,
-	}
-	if err := s.SetImportCandidateGate(ctx, source, want); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
+	ctx = context.Background()
+	source = "/w/donor.mkv"
+	if created, err := s.RecordImportCandidate(ctx, source, "donor.mkv", 10); err != nil || !created {
+		t.Fatalf("RecordImportCandidate: created=%v err=%v", created, err)
 	}
 
-	got, ok, err := s.ImportCandidateGate(ctx, source)
-	if err != nil {
-		t.Fatalf("ImportCandidateGate: %v", err)
+	cacheID = libraryFixture(t, s, ctx, "Shrek")[0]
+	targetPath = "/media/Shrek.mkv"
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET target_file_path = ?, eligibility_status = 'waiting_for_tags' WHERE id = ?`,
+		targetPath, cacheID); err != nil {
+		t.Fatalf("seed cache target: %v", err)
 	}
-	if !ok {
-		t.Fatal("ImportCandidateGate: ok = false, want true")
-	}
-	if got.Status != want.Status || got.TargetPath != want.TargetPath || !got.CheckedAt.Equal(checked) {
-		t.Errorf("gate = %+v, want %+v", got, want)
-	}
-	if len(got.MissingTags) != 1 || got.MissingTags[0] != "[ArcA310]" {
-		t.Errorf("missing tags = %v, want [[ArcA310]]", got.MissingTags)
-	}
-}
-
-func TestImportCandidateGateMergesParsedJSON(t *testing.T) {
-	s, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
-
-	ctx := context.Background()
-	const source = "/media/watch/Shrek.mkv"
-	if _, err := s.RecordImportCandidate(ctx, source, "Shrek.mkv", 10); err != nil {
-		t.Fatalf("RecordImportCandidate: %v", err)
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = ? WHERE source_file_path = ?`,
+		cacheID, source); err != nil {
+		t.Fatalf("link candidate: %v", err)
 	}
 	if _, err := s.DB.ExecContext(ctx,
 		`UPDATE import_queue SET parsed_raw_json = ? WHERE source_file_path = ?`,
-		`{"title":"Shrek","year":2001}`, source); err != nil {
-		t.Fatalf("seed parsed_raw_json: %v", err)
+		`{"gate":{"status":"eligible","target_path":"/w/donor.mkv"}}`, source); err != nil {
+		t.Fatalf("seed legacy gate member: %v", err)
 	}
-
-	if err := s.SetImportCandidateGate(ctx, source, ImportGateStatus{Status: "eligible", TargetPath: "/media/Shrek.mkv"}); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
-	}
-
-	var raw string
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT parsed_raw_json FROM import_queue WHERE source_file_path = ?`, source).Scan(&raw); err != nil {
-		t.Fatalf("select parsed_raw_json: %v", err)
+		`SELECT id FROM import_queue WHERE source_file_path = ?`, source).Scan(&id); err != nil {
+		t.Fatalf("read candidate id: %v", err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		t.Fatalf("parsed_raw_json is not an object: %v (%s)", err, raw)
-	}
-	if doc["title"] != "Shrek" {
-		t.Errorf("parse data lost: %v", doc)
-	}
-	if _, ok := doc["gate"]; !ok {
-		t.Errorf("gate key missing: %v", doc)
-	}
+	return s, ctx, id, cacheID, source, targetPath
 }
 
-func TestImportCandidateGateUnknownCandidate(t *testing.T) {
-	s, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
+// TestSummaryIgnoresLegacyDonorGateVerdict pins the list/GET truth source: the
+// matched target and its cache status win over any stored donor verdict.
+func TestSummaryIgnoresLegacyDonorGateVerdict(t *testing.T) {
+	s, ctx, id, _, _, targetPath := legacyDonorGateFixture(t)
 
-	ctx := context.Background()
-	if err := s.SetImportCandidateGate(ctx, "/nope.mkv", ImportGateStatus{Status: "eligible"}); err == nil {
-		t.Fatal("SetImportCandidateGate for an unknown candidate returned no error")
-	}
-	if _, ok, err := s.ImportCandidateGate(ctx, "/nope.mkv"); err != nil {
-		t.Fatalf("ImportCandidateGate: %v", err)
-	} else if ok {
-		t.Fatal("ImportCandidateGate: ok = true for an unknown candidate")
-	}
-}
-
-func TestImportCandidateGateNullParsedJSON(t *testing.T) {
-	s, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
-
-	ctx := context.Background()
-	const source = "/media/watch/Null.mkv"
-	if _, err := s.RecordImportCandidate(ctx, source, "Null.mkv", 10); err != nil {
-		t.Fatalf("RecordImportCandidate: %v", err)
-	}
-	if _, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET parsed_raw_json = 'null' WHERE source_file_path = ?`, source); err != nil {
-		t.Fatalf("seed parsed_raw_json: %v", err)
-	}
-
-	if err := s.SetImportCandidateGate(ctx, source, ImportGateStatus{Status: "eligible"}); err != nil {
-		t.Fatalf("SetImportCandidateGate on null payload: %v", err)
-	}
-	got, ok, err := s.ImportCandidateGate(ctx, source)
+	summary, ok, err := s.ImportCandidateSummaryByID(ctx, id)
 	if err != nil || !ok {
-		t.Fatalf("ImportCandidateGate: %v ok=%v", err, ok)
+		t.Fatalf("ImportCandidateSummaryByID = (ok=%v, err=%v)", ok, err)
 	}
-	if got.Status != "eligible" {
-		t.Errorf("status = %q, want eligible", got.Status)
+	if summary.TargetPath != targetPath {
+		t.Errorf("TargetPath = %q, want the cache target %q", summary.TargetPath, targetPath)
+	}
+	if summary.Eligibility != "waiting_for_tags" {
+		t.Errorf("Eligibility = %q, want the cache status waiting_for_tags", summary.Eligibility)
+	}
+	if !summary.Matched {
+		t.Error("Matched = false, want true: the row is linked to a cache row")
+	}
+
+	list, err := s.ListPendingImportCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListPendingImportCandidates: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("rows = %d, want 1", len(list))
+	}
+	if list[0].TargetPath != targetPath || list[0].Eligibility != "waiting_for_tags" {
+		t.Errorf("list row = %+v, want the cache target and status", list[0])
 	}
 }
 
-func TestImportCandidateGatePreservesLargeIntegers(t *testing.T) {
-	s, err := Open(t.TempDir())
+// TestImportCandidateMatchTargetIgnoresLegacyDonorGateVerdict pins approve's
+// pairing source: the donor path stored on the row must never become the target.
+func TestImportCandidateMatchTargetIgnoresLegacyDonorGateVerdict(t *testing.T) {
+	s, ctx, id, cacheID, _, targetPath := legacyDonorGateFixture(t)
+
+	target, matchedID, err := s.ImportCandidateMatchTarget(ctx, id)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("ImportCandidateMatchTarget: %v", err)
 	}
-	defer s.Close()
-
-	ctx := context.Background()
-	const source = "/media/watch/Big.mkv"
-	if _, err := s.RecordImportCandidate(ctx, source, "Big.mkv", 10); err != nil {
-		t.Fatalf("RecordImportCandidate: %v", err)
+	if target != targetPath {
+		t.Errorf("target = %q, want %q", target, targetPath)
 	}
-	// 2^53+1 and an int64 near the maximum: float64 cannot round-trip either.
-	const seeded = `{"title":"Big","media_id":9007199254740993,"ids":[9223372036854775807,1]}`
-	if _, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET parsed_raw_json = ? WHERE source_file_path = ?`, seeded, source); err != nil {
-		t.Fatalf("seed parsed_raw_json: %v", err)
-	}
-
-	if err := s.SetImportCandidateGate(ctx, source, ImportGateStatus{Status: "eligible"}); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
-	}
-
-	var raw string
-	if err := s.DB.QueryRowContext(ctx,
-		`SELECT parsed_raw_json FROM import_queue WHERE source_file_path = ?`, source).Scan(&raw); err != nil {
-		t.Fatalf("select parsed_raw_json: %v", err)
-	}
-	for _, want := range []string{
-		`"media_id":9007199254740993`,
-		`"ids":[9223372036854775807,1]`,
-		`"title":"Big"`,
-	} {
-		if !strings.Contains(raw, want) {
-			t.Errorf("parsed_raw_json = %s, want member %s preserved byte-exact", raw, want)
-		}
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		t.Fatalf("parsed_raw_json is not an object: %v (%s)", err, raw)
-	}
-	if _, ok := doc[gateJSONKey]; !ok {
-		t.Errorf("gate key missing: %s", raw)
+	if matchedID != cacheID {
+		t.Errorf("matched library id = %d, want %d", matchedID, cacheID)
 	}
 }
 
-func TestImportCandidateGateConcurrentSets(t *testing.T) {
-	s, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer s.Close()
-
-	ctx := context.Background()
-	const source = "/media/watch/Race.mkv"
-	if _, err := s.RecordImportCandidate(ctx, source, "Race.mkv", 10); err != nil {
-		t.Fatalf("RecordImportCandidate: %v", err)
-	}
+// TestNextImportExtractionIgnoresLegacyDonorGateVerdict pins the extraction
+// target: the worker must write toward the cache target, not the donor path a
+// legacy verdict named.
+func TestNextImportExtractionIgnoresLegacyDonorGateVerdict(t *testing.T) {
+	s, ctx, id, _, _, targetPath := legacyDonorGateFixture(t)
 	if _, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET parsed_raw_json = ? WHERE source_file_path = ?`,
-		`{"title":"Race","media_id":9007199254740993}`, source); err != nil {
-		t.Fatalf("seed parsed_raw_json: %v", err)
+		`UPDATE import_queue SET status = 'extracting' WHERE id = ?`, id); err != nil {
+		t.Fatalf("move row to extracting: %v", err)
 	}
 
-	const workers = 8
-	errs := make(chan error, workers)
-	for i := 0; i < workers; i++ {
-		go func(i int) {
-			errs <- s.SetImportCandidateGate(ctx, source, ImportGateStatus{Status: "eligible"})
-		}(i)
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
 	}
-	for i := 0; i < workers; i++ {
-		if err := <-errs; err != nil {
-			t.Errorf("concurrent SetImportCandidateGate: %v", err)
-		}
-	}
-
-	var raw string
-	if err := s.DB.QueryRowContext(ctx,
-		`SELECT parsed_raw_json FROM import_queue WHERE source_file_path = ?`, source).Scan(&raw); err != nil {
-		t.Fatalf("select parsed_raw_json: %v", err)
-	}
-	if !strings.Contains(raw, `"media_id":9007199254740993`) {
-		t.Errorf("concurrent writes lost parse payload: %s", raw)
-	}
-	if !strings.Contains(raw, `"gate"`) {
-		t.Errorf("concurrent writes lost gate member: %s", raw)
+	if job.TargetVideoPath != targetPath {
+		t.Errorf("TargetVideoPath = %q, want %q", job.TargetVideoPath, targetPath)
 	}
 }

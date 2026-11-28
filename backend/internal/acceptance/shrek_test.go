@@ -381,24 +381,12 @@ func (h *harness) assertUntaggedGateBlocksMux(t *testing.T, tagged string) {
 		t.Fatalf("link untagged control: %v", err)
 	}
 	controlSHA := sha256File(t, control)
-	if created, err := h.st.RecordImportCandidate(ctx, control, filepath.Base(control), fileSize(t, control)); err != nil || !created {
-		t.Fatalf("RecordImportCandidate(control) = %v/%v, want created", created, err)
-	}
 
-	svc := gate.NewServiceWithRule(rule, h.st)
-	res, err := svc.ClassifyCandidate(ctx, control, control)
-	if err != nil {
-		t.Fatalf("ClassifyCandidate(control): %v", err)
-	}
-	if res.Status != gate.StatusWaitingForTags {
-		t.Fatalf("untagged control gate = %s, want waiting_for_tags", res.Status)
-	}
-	persisted, ok, err := h.st.ImportCandidateGate(ctx, control)
-	if err != nil || !ok {
-		t.Fatalf("ImportCandidateGate(control) = %v/%v", ok, err)
-	}
-	if persisted.Status != string(gate.StatusWaitingForTags) {
-		t.Fatalf("persisted control gate = %s, want waiting_for_tags", persisted.Status)
+	// The gate applies to the target itself: classifying the untagged control
+	// by its own basename must report waiting_for_tags. Discovery never gated
+	// the donor; mux is where that verdict is enforced.
+	if got := rule.Classify(filepath.Base(control)); got.Status != gate.StatusWaitingForTags {
+		t.Fatalf("untagged control gate = %s, want waiting_for_tags", got.Status)
 	}
 
 	_, err = mux.New(mux.Dependencies{}).Mux(ctx, mux.Job{

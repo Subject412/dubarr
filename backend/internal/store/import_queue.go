@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // Errors reported by the approval-queue transitions.
@@ -61,148 +60,19 @@ func (s *Store) RecordImportCandidate(ctx context.Context, sourcePath, filename 
 	return n == 1, nil
 }
 
-// ImportGateStatus is the Processing Gate classification recorded for one import
-// candidate (PLAN.md M2-5).
-//
-// import_queue has no dedicated gate column, and M2-5 is deliberately additive
-// (no migration), so the classification is stored as a "gate" member inside the
-// candidate's parsed_raw_json text column. A dedicated gate_status /
-// target_file_path column pair is the proper shape once a migration is in
-// scope; until then the JSON blob keeps the row self-describing without
-// inventing a schema.
-type ImportGateStatus struct {
-	// Status is one of eligible, waiting_for_tags or missing_target.
-	Status string `json:"status"`
-	// TargetPath is the target file the gate inspected ("" when unknown).
-	TargetPath string `json:"target_path"`
-	// MatchedTags lists the required tags found on the target.
-	MatchedTags []string `json:"matched_tags"`
-	// MissingTags lists the required tags not found (waiting_for_tags).
-	MissingTags []string `json:"missing_tags"`
-	// Reason names a required pattern the engine could not compile, so a row
-	// stuck on a typo reads differently from one waiting for a tag (#155).
-	// Empty when every pattern compiled; additive, the status is unchanged.
-	Reason string `json:"reason,omitempty"`
-	// CheckedAt is when the classification was made (UTC).
-	CheckedAt time.Time `json:"checked_at"`
-}
-
-// gateJSONKey is the parsed_raw_json member holding ImportGateStatus. The
-// underscore-free name keeps it distinct from arr /api/v3/parse payload keys.
-const gateJSONKey = "gate"
-
 // donorJSONKey is the parsed_raw_json member holding the donor file path
-// selected at approval time. Like gateJSONKey it needs no migration.
+// selected at approval time. import_queue has no column for it and M2 is
+// deliberately additive (no migration), so the member needs no schema.
 const donorJSONKey = "donor"
 
 // forceJSONKey is the parsed_raw_json member holding the approval's "approve
 // without waiting for tags" intent. import_queue has no column for it and its
-// status CHECK is frozen, so the intent rides in the same document as the gate
-// verdict and the donor: it belongs to one approval, not to the queue state.
+// status CHECK is frozen, so the intent rides in the same document as the
+// donor: it belongs to one approval, not to the queue state.
 const forceJSONKey = "force_ignore_tag_filter"
 
-// SetImportCandidateGate records the gate classification for sourcePath,
-// preserving any arr parse payload already stored in parsed_raw_json.
-//
-// The payload is decoded as raw JSON members and the gate member is replaced by
-// its raw encoding, so every other member — including integers beyond 2^53 that
-// float64 would round — is preserved byte-exact. A JSON null payload is treated
-// as an empty object.
-//
-// The read and the write run in one transaction so a concurrent classification
-// cannot overwrite a gate decision made between the two statements.
-//
-// It reports an error when the candidate is unknown rather than silently doing
-// nothing: a classification that does not reach the queue is a wiring bug.
-func (s *Store) SetImportCandidateGate(ctx context.Context, sourcePath string, status ImportGateStatus) error {
-	gateRaw, err := json.Marshal(status)
-	if err != nil {
-		return fmt.Errorf("store: encode import candidate gate: %w", err)
-	}
-
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("store: begin import candidate gate: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-
-	var raw sql.NullString
-	err = tx.QueryRowContext(ctx,
-		`SELECT parsed_raw_json FROM import_queue WHERE source_file_path = ?`, sourcePath).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("store: import candidate %s not found", sourcePath)
-	}
-	if err != nil {
-		return fmt.Errorf("store: read import candidate %s: %w", sourcePath, err)
-	}
-
-	doc := map[string]json.RawMessage{}
-	if payload := strings.TrimSpace(raw.String); raw.Valid && payload != "" && payload != "null" {
-		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
-			return fmt.Errorf("store: import candidate %s: parsed_raw_json is not a JSON object: %w", sourcePath, err)
-		}
-		if doc == nil {
-			doc = map[string]json.RawMessage{}
-		}
-	}
-	doc[gateJSONKey] = gateRaw
-	encoded, err := json.Marshal(doc)
-	if err != nil {
-		return fmt.Errorf("store: encode import candidate gate: %w", err)
-	}
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE import_queue SET parsed_raw_json = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE source_file_path = ?`, string(encoded), sourcePath)
-	if err != nil {
-		return fmt.Errorf("store: record import candidate gate: %w", err)
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("store: record import candidate gate rows affected: %w", err)
-	} else if n != 1 {
-		return fmt.Errorf("store: import candidate %s not found", sourcePath)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: commit import candidate gate: %w", err)
-	}
-	return nil
-}
-
-// ImportCandidateGate returns the stored gate classification for sourcePath.
-// ok is false when the candidate exists but has never been classified; an
-// unknown candidate is also reported as ok=false with no error.
-func (s *Store) ImportCandidateGate(ctx context.Context, sourcePath string) (ImportGateStatus, bool, error) {
-	var raw sql.NullString
-	err := s.DB.QueryRowContext(ctx,
-		`SELECT parsed_raw_json FROM import_queue WHERE source_file_path = ?`, sourcePath).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ImportGateStatus{}, false, nil
-	}
-	if err != nil {
-		return ImportGateStatus{}, false, fmt.Errorf("store: read import candidate %s: %w", sourcePath, err)
-	}
-	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
-		return ImportGateStatus{}, false, nil
-	}
-
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw.String), &doc); err != nil {
-		return ImportGateStatus{}, false, fmt.Errorf("store: import candidate %s: parsed_raw_json is not a JSON object: %w", sourcePath, err)
-	}
-	blob, ok := doc[gateJSONKey]
-	if !ok {
-		return ImportGateStatus{}, false, nil
-	}
-	var status ImportGateStatus
-	if err := json.Unmarshal(blob, &status); err != nil {
-		return ImportGateStatus{}, false, fmt.Errorf("store: decode import candidate gate: %w", err)
-	}
-	return status, true, nil
-}
-
 // ImportCandidateTarget returns the target path paired with a pending_approval
-// candidate: the gate verdict's target when one was recorded, otherwise the
-// matched arr library row's target. An unknown id reports
+// candidate: the matched arr library row's target. An unknown id reports
 // ErrImportCandidateNotFound and a row that already left pending_approval
 // reports ErrImportCandidateState, so approve cannot pair against a stale row.
 func (s *Store) ImportCandidateTarget(ctx context.Context, id int64) (string, error) {
@@ -217,15 +87,14 @@ func (s *Store) ImportCandidateTarget(ctx context.Context, id int64) (string, er
 func (s *Store) ImportCandidateMatchTarget(ctx context.Context, id int64) (string, int64, error) {
 	var (
 		status      string
-		raw         sql.NullString
 		cacheTarget sql.NullString
 		cacheID     sql.NullInt64
 	)
 	err := s.DB.QueryRowContext(ctx, `
-		SELECT iq.status, iq.parsed_raw_json, alc.target_file_path, iq.matched_library_cache_id
+		SELECT iq.status, alc.target_file_path, iq.matched_library_cache_id
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
-		WHERE iq.id = ?`, id).Scan(&status, &raw, &cacheTarget, &cacheID)
+		WHERE iq.id = ?`, id).Scan(&status, &cacheTarget, &cacheID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", 0, ErrImportCandidateNotFound
 	}
@@ -235,30 +104,14 @@ func (s *Store) ImportCandidateMatchTarget(ctx context.Context, id int64) (strin
 	if status != "pending_approval" {
 		return "", 0, ErrImportCandidateState
 	}
-	target := cacheTarget.String
-	if payload := strings.TrimSpace(raw.String); raw.Valid && payload != "" && payload != "null" {
-		var doc map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
-			return "", 0, fmt.Errorf("store: import candidate %d: parsed_raw_json is not a JSON object: %w", id, err)
-		}
-		if blob, ok := doc[gateJSONKey]; ok {
-			var gate ImportGateStatus
-			if err := json.Unmarshal(blob, &gate); err != nil {
-				return "", 0, fmt.Errorf("store: decode import candidate %d gate: %w", id, err)
-			}
-			if gate.TargetPath != "" {
-				target = gate.TargetPath
-			}
-		}
-	}
-	return target, cacheID.Int64, nil
+	return cacheTarget.String, cacheID.Int64, nil
 }
 
 // SetImportCandidateDonor persists the donor selection and moves the candidate
 // from pending_approval to extracting in one transaction.
 //
 // The donor path is stored as a "donor" member inside parsed_raw_json (see
-// gateJSONKey for why no migration is involved), so the extraction worker reads
+// donorJSONKey for why no migration is involved), so the extraction worker reads
 // exactly the donor the approval card showed instead of falling back to the
 // candidate file. The conditional status guard means a racing approve/reject
 // cannot attach a donor to a row that already left pending_approval.
@@ -401,8 +254,10 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 }
 
 // ImportCandidateSummary is one pending approval-queue row joined with the
-// matched arr library target and the stored gate verdict. String fields are
-// empty when the candidate has no match or classification yet.
+// matched arr library target. Eligibility and TargetPath come from that target
+// (arr_library_cache), never from the donor. The tag fields are filled by the
+// queue's live filename projection of the matched target, not by the store, so
+// a legacy donor self-classification cannot surface through them.
 type ImportCandidateSummary struct {
 	ID               int64
 	SourceFilePath   string
@@ -418,8 +273,11 @@ type ImportCandidateSummary struct {
 	OriginalLanguage string
 	AudioLanguages   string
 	Eligibility      string
-	Gate             ImportGateStatus
-	HasGate          bool
+	// MatchedTags/MissingTags/GateReason are the live filename projection of
+	// the matched target, populated by the queue (queue.projectTargetEligibility).
+	MatchedTags []string
+	MissingTags []string
+	GateReason  string
 	// DonorPath is the donor persisted at approval time (empty for rows that
 	// never stored a selection).
 	DonorPath string
@@ -450,8 +308,9 @@ const importCandidateSummarySelect = `
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
 
-// scanImportCandidateSummary decodes one summary row, resolving the gate and
-// donor members the row keeps inside parsed_raw_json.
+// scanImportCandidateSummary decodes one summary row. Target and eligibility
+// are read from the arr_library_cache join; the donor member is the only part
+// of parsed_raw_json this reader still resolves.
 func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) {
 	var (
 		c                  ImportCandidateSummary
@@ -492,18 +351,6 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		if err := json.Unmarshal([]byte(raw.String), &doc); err != nil {
 			return ImportCandidateSummary{}, fmt.Errorf("import candidate %d: parsed_raw_json is not an object: %w", c.ID, err)
 		}
-		if blob, ok := doc[gateJSONKey]; ok {
-			if err := json.Unmarshal(blob, &c.Gate); err != nil {
-				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d gate: %w", c.ID, err)
-			}
-			c.HasGate = true
-			if c.Gate.TargetPath != "" {
-				c.TargetPath = c.Gate.TargetPath
-			}
-			if c.Gate.Status != "" {
-				c.Eligibility = c.Gate.Status
-			}
-		}
 		if blob, ok := doc[donorJSONKey]; ok {
 			if err := json.Unmarshal(blob, &c.DonorPath); err != nil {
 				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d donor: %w", c.ID, err)
@@ -533,11 +380,13 @@ func (s *Store) ImportCandidateSummaryByID(ctx context.Context, id int64) (Impor
 }
 
 // ListPendingImportCandidates returns every donor awaiting approval, newest
-// queue id last, with the matched target and gate verdict attached.
+// queue id last, with the matched target attached.
 //
-// The gate verdict lives in parsed_raw_json (see SetImportCandidateGate); when a
-// candidate was never classified, Eligibility falls back to the arr library
-// row's eligibility_status, and finally to "missing_target".
+// TargetPath and Eligibility come from the matched arr_library_cache row;
+// Eligibility falls back to "missing_target" when the row has no cache match.
+// A legacy "gate" member inside parsed_raw_json is ignored: donor ingestion is
+// never tag-gated (ADR-0005), so a serialized donor verdict is not evidence
+// about the target.
 func (s *Store) ListPendingImportCandidates(ctx context.Context) ([]ImportCandidateSummary, error) {
 	rows, err := s.DB.QueryContext(ctx, importCandidateSummarySelect+`
 		WHERE iq.status = 'pending_approval'
@@ -615,8 +464,8 @@ type ImportExtractionJob struct {
 	// (0 when the row has no match). The extraction→sync-job step needs it: the
 	// job is keyed by the target track and the library identity together.
 	MatchedLibraryCacheID int64
-	// TargetVideoPath is the file the extracted dub is destined for: the gate
-	// verdict's target when one was recorded, else the matched cache row's.
+	// TargetVideoPath is the file the extracted dub is destined for: the
+	// matched arr_library_cache row's target.
 	TargetVideoPath string
 	// ForceIgnoreTagFilter is the operator's "approve without waiting for tags"
 	// intent, recorded on the queue row at approval. It wins over the gate where
@@ -678,15 +527,6 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		if blob, ok := doc[forceJSONKey]; ok {
 			if err := json.Unmarshal(blob, &job.ForceIgnoreTagFilter); err != nil {
 				return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction %d: decode force override: %w", job.ID, err)
-			}
-		}
-		if blob, ok := doc[gateJSONKey]; ok {
-			var verdict ImportGateStatus
-			if err := json.Unmarshal(blob, &verdict); err != nil {
-				return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction %d: decode gate: %w", job.ID, err)
-			}
-			if verdict.TargetPath != "" {
-				job.TargetVideoPath = verdict.TargetPath
 			}
 		}
 	}

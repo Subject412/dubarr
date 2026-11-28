@@ -257,6 +257,7 @@ function identifyFetch(
               match_state: 'matched_no_donor',
               match_reason: 'No sibling release carries the dubbing marker (PL.DUB).',
               match_blocker: 'no_donor',
+              parse_confidence: 'manual',
             }
           : item,
       )
@@ -322,6 +323,41 @@ describe('approval queue page', () => {
     const blocked = screen.getByTestId('queue-item-4')
     expect(within(blocked).getByText('Waiting for tag')).toBeInTheDocument()
     expect(within(blocked).getByText(/Missing filename tags/)).toBeInTheDocument()
+  })
+
+  it('says whether a match was automatic or an operator pick', async () => {
+    // U5: parse_confidence is provenance, not a match state: both rows are
+    // matched, and the card only says which path produced the match.
+    const provenanceItems = [
+      { ...items[0], id: 10, parse_confidence: 'exact' },
+      { ...items[1], id: 11, parse_confidence: 'manual' },
+    ]
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/queue')) {
+          return jsonResponse({ items: provenanceItems })
+        }
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<QueuePage />, { route: '/queue' })
+
+    const automatic = await screen.findByTestId('queue-item-10')
+    expect(within(automatic).getByTestId('queue-match-source')).toHaveTextContent(
+      'Matched automatically',
+    )
+    const manual = screen.getByTestId('queue-item-11')
+    expect(within(manual).getByTestId('queue-match-source')).toHaveTextContent('Matched manually.')
+
+    // An automatic match is correctable: Change match opens the identify/pick
+    // flow on the same card. A manual match is locked and offers no action.
+    expect(within(manual).queryByRole('button', { name: 'Change match' })).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(within(automatic).getByRole('button', { name: 'Change match' }))
+    expect(within(automatic).getByTestId('queue-replace-instruction')).toBeInTheDocument()
+    expect(within(automatic).getByRole('button', { name: 'Identify with arr' })).toBeInTheDocument()
   })
 
   it('names a pattern the regex engine refused instead of only a missing tag', async () => {
@@ -689,14 +725,22 @@ describe('approval queue page', () => {
         ([url, init]) => String(url).includes('/api/queue/3/match') && isMethod(init, 'POST'),
       )
       expect(call).toBeTruthy()
-      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ library_cache_id: 7, confidence: 1 })
+      // The pick persists through the match route on its own; the identify
+      // score is not a parse and is no longer carried.
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ library_cache_id: 7 })
     })
 
-    // The queue query is invalidated, so the card flips to the matched state.
+    // The queue query is invalidated, so the card flips to the matched state
+    // and reports the pick as manual provenance.
     await waitFor(() => {
       expect(within(card).getByText('Matched, not ready')).toBeInTheDocument()
+      expect(within(card).getByTestId('queue-match-source')).toHaveTextContent('Matched manually.')
     })
     expect(within(card).queryByTestId('identify-result')).not.toBeInTheDocument()
+    // Nothing is deferred to approve: no approval request carries the id.
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes('/api/queue/3/approve')),
+    ).toBe(false)
   })
 
   it('surfaces an identify failure with its diagnostic', async () => {

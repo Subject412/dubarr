@@ -428,6 +428,13 @@ type ImportCandidateSummary struct {
 	// before approve can hand media identity to extraction.
 	Matched      bool
 	LibraryTitle string
+	// ParseConfidence is how the current match was made: "exact" when the
+	// automatic matcher proved a single exact candidate, "manual" when an
+	// operator picked it. It is empty for an unmatched row (and for a row whose
+	// match predates the vocabulary). It is derived from the column, never
+	// inferred from the presence of a match, because a manual pick and an
+	// automatic one are the same persistence but different provenance.
+	ParseConfidence string
 }
 
 // importCandidateSummarySelect is the column list and joins both summary reads
@@ -438,7 +445,8 @@ const importCandidateSummarySelect = `
 		       iq.parsed_raw_json, iq.matched_library_cache_id,
 		       alc.title, alc.media_type, alc.year, alc.season_number, alc.episode_number,
 		       alc.target_file_path, alc.original_language_iso2,
-		       alc.audio_languages_json, alc.eligibility_status
+		       alc.audio_languages_json, alc.eligibility_status,
+		       COALESCE(iq.parse_confidence, '')
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
 
@@ -454,12 +462,14 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		season, episode    sql.NullInt64
 		target, origLang   sql.NullString
 		audioLangs, eligib sql.NullString
+		parseConfidence    string
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
-		&target, &origLang, &audioLangs, &eligib); err != nil {
+		&target, &origLang, &audioLangs, &eligib, &parseConfidence); err != nil {
 		return ImportCandidateSummary{}, err
 	}
+	c.ParseConfidence = parseConfidence
 	c.Matched = matchedID.Valid
 	c.LibraryTitle = title.String
 	c.Title = title.String

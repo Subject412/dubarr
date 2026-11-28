@@ -663,9 +663,11 @@ func scoreCandidate(parsedTitle string, parsedYear int, item store.LibraryCandid
 
 // normaliseTitle lowercases and collapses whitespace so punctuation-free release
 // titles compare with cache titles. It deliberately does not strip punctuation:
-// "Kraina Lodu: The Series" must stay distinct from "Kraina Lodu".
+// "Kraina Lodu: The Series" must stay distinct from "Kraina Lodu". The one
+// implementation lives in the store so the exact-match predicate uses the same
+// equality this ranking scores with.
 func normaliseTitle(title string) string {
-	return strings.ToLower(strings.Join(strings.Fields(title), " "))
+	return store.NormaliseTitle(title)
 }
 
 // poolTerm narrows the candidate pool to one word of the parsed title, so the

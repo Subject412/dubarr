@@ -79,7 +79,13 @@ func newIdentifyHarness(t *testing.T, fx arrmock.Fixtures, timeout time.Duration
 		sonarrYear = fx.Parse.Year
 	}
 	sonarrSrv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
-		Parse: arrmock.ParseResponse{SeriesTitle: sonarrTitle, SeriesYear: sonarrYear, Quality: fx.Parse.Quality},
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   sonarrTitle,
+			SeriesYear:    sonarrYear,
+			Quality:       fx.Parse.Quality,
+			SeasonNumber:  fx.Parse.SeasonNumber,
+			EpisodeNumber: fx.Parse.EpisodeNumber,
+		},
 	})
 	t.Cleanup(sonarrSrv.Close)
 

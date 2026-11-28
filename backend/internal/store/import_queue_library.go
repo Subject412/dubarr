@@ -134,7 +134,8 @@ func (s *Store) LibraryCacheTarget(ctx context.Context, id int64) (string, bool,
 // the row's matched_arr_instance_id points at, empty when the row was never
 // linked to an instance. InstanceID is that same matched_arr_instance_id, 0
 // when the row has no resolved instance; the candidate pool and the match write
-// both narrow on it.
+// both narrow on it. Status is the row's current queue status, so the automatic
+// matcher can prove it is still pending_approval without a second read.
 type IdentifyCandidate struct {
 	ID                    int64
 	Filename              string
@@ -142,6 +143,7 @@ type IdentifyCandidate struct {
 	Kind                  string
 	InstanceID            int64
 	MatchedLibraryCacheID int64
+	Status                string
 }
 
 // ImportCandidateIdentify reads the identify inputs of one queue row. An
@@ -155,11 +157,12 @@ func (s *Store) ImportCandidateIdentify(ctx context.Context, id int64) (Identify
 		instance sql.NullInt64
 	)
 	err := s.DB.QueryRowContext(ctx, `
-		SELECT iq.id, iq.filename, alc.media_type, ai.type, iq.matched_arr_instance_id, iq.matched_library_cache_id
+		SELECT iq.id, iq.filename, alc.media_type, ai.type, iq.matched_arr_instance_id,
+		       iq.matched_library_cache_id, iq.status
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
 		LEFT JOIN arr_instances ai ON ai.id = iq.matched_arr_instance_id
-		WHERE iq.id = ?`, id).Scan(&row.ID, &row.Filename, &media, &kind, &instance, &cacheID)
+		WHERE iq.id = ?`, id).Scan(&row.ID, &row.Filename, &media, &kind, &instance, &cacheID, &row.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IdentifyCandidate{}, ErrImportCandidateNotFound
 	}
@@ -171,6 +174,16 @@ func (s *Store) ImportCandidateIdentify(ctx context.Context, id int64) (Identify
 	row.InstanceID = instance.Int64
 	row.MatchedLibraryCacheID = cacheID.Int64
 	return row, nil
+}
+
+// NormaliseTitle lowercases and collapses whitespace so a punctuation-free
+// release title compares with a cache title. It deliberately does not strip
+// punctuation: "Kraina Lodu: The Series" must stay distinct from
+// "Kraina Lodu". The ranking (queue.normaliseTitle) and the exact-match
+// predicate (ExactLibraryMatches) both call this one implementation, so the
+// manual search and the automatic match cannot disagree about equality.
+func NormaliseTitle(title string) string {
+	return strings.ToLower(strings.Join(strings.Fields(title), " "))
 }
 
 // IdentifyPoolLimit caps how many arr_library_cache rows one identify pass
@@ -230,6 +243,186 @@ func (s *Store) IdentifyCandidatePool(ctx context.Context, instanceID int64, med
 	return out, nil
 }
 
+// ExactLibraryMatches returns the arr_library_cache rows that are an exact
+// identity match for one parsed release — the set the automatic matcher may
+// consider before it knows whether the answer is unique.
+//
+// It is deliberately NOT IdentifyCandidatePool: that pool is ordered by title
+// and capped at IdentifyPoolLimit, so a second exact candidate (a tie) can be
+// truncated out and a lone match invented from a partial view. This query has
+// no cap; its only bound is the SQL exact-title prefilter below, and the Go
+// predicate is the authority.
+//
+// The prefilter compares the title case-insensitively so the common case is
+// answered by the database, then the predicate re-checks with NormaliseTitle
+// (the same normaliser the ranking scores with). A candidate whose title only
+// differs by internal whitespace or non-ASCII case folding is a conservative
+// miss, never a false match: unmatched rows stay manual.
+//
+// Exactness is the extended rule the queue needs:
+//
+//	movie:   normalised title equal AND year equal (a parsed year of 0 cannot
+//	         be exact, exactly like scoreCandidate).
+//	episode: normalised title equal AND coordinates present (season or episode
+//	         > 0) AND season+episode equal AND (parsed year absent OR equal to
+//	         the series year). Season 0 is a real season (specials), so an
+//	         S00E07 matches; a coordinate-less 0/0 parse never does, whatever
+//	         the row happens to store.
+//
+// instanceID narrows to one arr instance when nonzero; mediaType narrows to
+// "movie" or "episode" ("", both when the caller wants no kind narrowing).
+func (s *Store) ExactLibraryMatches(ctx context.Context, instanceID int64, mediaType, title string, year, season, episode int) ([]LibraryCandidate, error) {
+	term := strings.TrimSpace(title)
+	if term == "" {
+		return []LibraryCandidate{}, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT id, title, COALESCE(year, 0), media_type, external_item_id,
+		       season_number, episode_number
+		FROM arr_library_cache
+		WHERE title = ? COLLATE NOCASE
+		  AND (? = '' OR media_type = ?)
+		  AND (? = 0 OR arr_instance_id = ?)
+		ORDER BY id`, term, mediaType, mediaType, instanceID, instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("store: exact library matches: %w", err)
+	}
+	defer rows.Close()
+
+	want := NormaliseTitle(term)
+	out := []LibraryCandidate{}
+	for rows.Next() {
+		var (
+			item       LibraryCandidate
+			seasonNum  sql.NullInt64
+			episodeNum sql.NullInt64
+		)
+		if err := rows.Scan(&item.ID, &item.Title, &item.Year, &item.MediaType,
+			&item.ExternalItemID, &seasonNum, &episodeNum); err != nil {
+			return nil, fmt.Errorf("store: scan exact library match: %w", err)
+		}
+		if NormaliseTitle(item.Title) != want {
+			continue
+		}
+		if !exactIdentity(item.MediaType, item.Year, seasonNum, episodeNum, year, season, episode) {
+			continue
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate exact library matches: %w", err)
+	}
+	return out, nil
+}
+
+// exactIdentity applies the extended exactness predicate to one cache row.
+func exactIdentity(itemType string, itemYear int, seasonNum, episodeNum sql.NullInt64, year, season, episode int) bool {
+	switch itemType {
+	case "movie":
+		return year > 0 && itemYear == year
+	case "episode":
+		if !seasonNum.Valid || !episodeNum.Valid {
+			return false
+		}
+		// Presence is part of the predicate, not an accident of what the sync
+		// stored: a parse that named no coordinates cannot identify an
+		// episode, so a 0/0 parse can never equal a 0/0-looking row. Season 0
+		// stays legitimate as long as the episode number is real (specials).
+		if season <= 0 && episode <= 0 {
+			return false
+		}
+		if int(seasonNum.Int64) != season || int(episodeNum.Int64) != episode {
+			return false
+		}
+		return year == 0 || itemYear == year
+	default:
+		return false
+	}
+}
+
+// SetImportCandidateExactMatch records an automatic match: the conditional
+// UPDATE only applies while the row is still pending_approval and still
+// unmatched, so it can never overwrite an operator's manual pick and can never
+// move a row that already left the queue. Confidence is written as "exact" —
+// the reserved value for a parse-verified identity — while a human pick stays
+// "manual" (SetImportCandidateLibraryMatch). applied is false when the guard no
+// longer holds, which is the idempotent no-op case rather than an error.
+//
+// The row stays pending_approval: approval remains the gate, so matching a row
+// never implies approving it.
+func (s *Store) SetImportCandidateExactMatch(ctx context.Context, queueID, cacheID int64) (bool, error) {
+	if cacheID <= 0 {
+		return false, fmt.Errorf("store: import candidate %d: library cache id must be positive", queueID)
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue
+		 SET matched_library_cache_id = ?, parse_confidence = 'exact', updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND status = 'pending_approval' AND matched_library_cache_id IS NULL`,
+		cacheID, queueID)
+	if err != nil {
+		return false, fmt.Errorf("store: record import candidate %d exact match: %w", queueID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: record import candidate %d exact match rows: %w", queueID, err)
+	}
+	return n == 1, nil
+}
+
+// ListUnmatchedPendingImportIDsAfter returns up to limit pending_approval rows
+// with no arr match whose id is greater than afterID, ordered by id. Only these
+// rows are safe for the automatic matcher: a row with a match may be an
+// operator's manual pick, which auto-match must never touch.
+//
+// afterID is an exclusive cursor the caller owns, not store state: the retry
+// rotates through a large backlog instead of re-examining the same oldest
+// window on every pass, and a restart resets it to the oldest row. A limit is
+// still a cap — one pass never visits the whole backlog.
+func (s *Store) ListUnmatchedPendingImportIDsAfter(ctx context.Context, afterID int64, limit int) ([]int64, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT id FROM import_queue
+		WHERE status = 'pending_approval' AND matched_library_cache_id IS NULL
+		  AND id > ?
+		ORDER BY id
+		LIMIT ?`, afterID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list unmatched pending import candidates: %w", err)
+	}
+	defer rows.Close()
+
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: scan unmatched pending import candidate: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate unmatched pending import candidates: %w", err)
+	}
+	return ids, nil
+}
+
+// ImportCandidateIDBySourcePath resolves the queue row a newly recorded donor
+// became, so the ingest hook can hand the id to the automatic matcher. found is
+// false when no row carries that source path.
+func (s *Store) ImportCandidateIDBySourcePath(ctx context.Context, sourcePath string) (int64, bool, error) {
+	var id int64
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM import_queue WHERE source_file_path = ?`, sourcePath).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("store: read import candidate for %s: %w", sourcePath, err)
+	}
+	return id, true, nil
+}
+
 // mediaTypeForArrKind maps an arr instance type to the arr_library_cache media
 // type it serves.
 func mediaTypeForArrKind(kind string) string {
@@ -261,6 +454,14 @@ func mediaTypeForArrKind(kind string) string {
 // still be pending_approval and still unmatched-or-matched-to-this-id, so two
 // concurrent picks of different ids cannot both succeed with the later one
 // silently winning. A zero row count is classified by re-reading the row.
+//
+// One exception: a match the automatic matcher wrote (parse_confidence =
+// 'exact') may be replaced. An automatic match must be correctable from the
+// card — otherwise a wrong one could only be fixed by rejecting and re-dropping
+// the release — so the UPDATE also accepts a row whose stored confidence is
+// 'exact'. A manual pick is never replaced: two operators picking different ids
+// still collide, and that zero-row write remains
+// ErrImportCandidateMatchMismatch.
 //
 // Re-picking the id the row is already matched to is idempotent (it rewrites the
 // same values), so a retried identify does not have to fail.
@@ -342,7 +543,9 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 		`UPDATE import_queue
 		 SET matched_library_cache_id = ?, parse_confidence = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND status = 'pending_approval'
-		   AND (matched_library_cache_id IS NULL OR matched_library_cache_id = ?)`,
+		   AND (matched_library_cache_id IS NULL
+		        OR matched_library_cache_id = ?
+		        OR parse_confidence = 'exact')`,
 		cacheID, label, queueID, cacheID)
 	if err != nil {
 		return fmt.Errorf("store: record import candidate %d match: %w", queueID, err)
@@ -361,9 +564,11 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 }
 
 // classifyMatchWriteMiss turns a zero-row conditional UPDATE into the sentinel
-// the route maps: the row left pending_approval (422) or another pick won the
-// race (409). The re-read happens inside the same transaction that owns the
-// failed write, so it sees the row as the UPDATE saw it.
+// the route maps: the row left pending_approval (422) or an existing MANUAL
+// pick won the race (409). An automatic ('exact') match would have been
+// replaceable, so it never reaches this path. The re-read happens inside the
+// same transaction that owns the failed write, so it sees the row as the UPDATE
+// saw it.
 func classifyMatchWriteMiss(ctx context.Context, tx *sql.Tx, queueID int64) error {
 	var (
 		status    string

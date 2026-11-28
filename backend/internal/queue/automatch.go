@@ -1,0 +1,269 @@
+// Automatic matching of a donor drop when the release has exactly one exact
+// library candidate.
+//
+// This is deliberately narrower than identify: identify offers ranked
+// candidates and a human picks, while auto-match only acts when the parse
+// proves one identity and no other candidate ties it. A tie, a fuzzy hit or a
+// missing parse stays unmatched for the operator, and a manual pick is never
+// overwritten.
+//
+// The exactness rule lives in store.ExactLibraryMatches (movie: title+year;
+// episode: title+season/episode and the parsed year absent or the series year).
+// It never uses the capped identify pool, so a competing exact row cannot be
+// truncated away and read as uniqueness.
+package queue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+
+	"github.com/Subject412/dubarr/backend/internal/arr"
+	"github.com/Subject412/dubarr/backend/internal/store"
+)
+
+// autoMatchRowCap bounds how many unmatched rows one retry pass visits. A
+// library pass can leave a long backlog, and each row may cost one parse per
+// configured kind, so the retry is deliberately a slice: the rest is visited by
+// the next pass, and the skipped count is logged rather than silently dropped.
+const autoMatchRowCap = 25
+
+// AutoMatch tries to match one queue row automatically and does nothing when it
+// cannot prove a single exact candidate.
+//
+// Preconditions, all re-checked from the row itself so the ingest hook and the
+// retry share one rule:
+//
+//	unknown row                     -> ErrImportCandidateNotFound
+//	not pending_approval            -> no-op (approval is the gate)
+//	already matched (manual)        -> no-op, never overwritten
+//	no release name                 -> no-op
+//	no usable arr kind              -> no-op, logged
+//	parse/identity not exact        -> no-op
+//	two or more exact hits (a tie)  -> no-op, logged
+//	exactly one exact hit           -> persist it with parse_confidence = exact
+//
+// A kind whose parser could not be asked (disabled instance, missing key,
+// network/auth failure) aborts the attempt with no match: uniqueness across the
+// configured kinds cannot be claimed from a partial view. A store failure is
+// returned so the caller can surface a real fault.
+func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
+	if s.store == nil || s.store.DB == nil {
+		return errors.New("queue: auto-match needs the queue store")
+	}
+	row, err := s.store.ImportCandidateIdentify(ctx, queueRowID)
+	if err != nil {
+		return err
+	}
+	if row.Status != "pending_approval" || row.MatchedLibraryCacheID != 0 {
+		return nil
+	}
+	title := strings.TrimSpace(strings.TrimSuffix(row.Filename, filepath.Ext(row.Filename)))
+	if title == "" {
+		return nil
+	}
+
+	kinds, err := s.autoMatchKinds(ctx, row)
+	if err != nil {
+		return err
+	}
+	if len(kinds) == 0 {
+		slog.Default().Debug("queue auto-match: no usable arr kind",
+			"component", "queue", "queue_id", queueRowID)
+		return nil
+	}
+
+	hits := make([]store.LibraryCandidate, 0, 2)
+	seen := make(map[int64]struct{}, 2)
+	for _, kind := range kinds {
+		parser, reason, err := s.identifyParser(ctx, kind)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			slog.Default().Info("queue auto-match: kind not usable, leaving the row unmatched",
+				"component", "queue", "queue_id", queueRowID, "kind", kind, "reason", reason)
+			return nil
+		}
+
+		parseCtx, cancel := context.WithTimeout(ctx, s.identifyDeadline())
+		parsed, parseErr := parser.Parse(parseCtx, title)
+		cancel()
+		if parseErr != nil {
+			// The verdict is unknown, not empty, so no uniqueness can be
+			// proven. Logged, never returned: auto-match is best-effort and a
+			// down arr must not make ingest or the retry fail.
+			slog.Default().Warn("queue auto-match: parse failed, leaving the row unmatched",
+				"component", "queue", "queue_id", queueRowID, "kind", kind, "error", parseErr)
+			return nil
+		}
+		if !parsed.Parsed {
+			continue
+		}
+
+		matches, err := s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaTypeForKind(kind),
+			parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
+		if err != nil {
+			return err
+		}
+		for _, match := range matches {
+			if _, ok := seen[match.ID]; ok {
+				continue
+			}
+			seen[match.ID] = struct{}{}
+			hits = append(hits, match)
+		}
+	}
+
+	switch len(hits) {
+	case 0:
+		return nil
+	case 1:
+		applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, hits[0].ID)
+		if err != nil {
+			return err
+		}
+		if applied {
+			slog.Default().Info("queue auto-match: matched exactly one library candidate",
+				"component", "queue", "queue_id", queueRowID, "library_cache_id", hits[0].ID,
+				"title", hits[0].Title)
+		}
+		return nil
+	default:
+		// A tie is a decision the operator owns: two exact rows, or one exact
+		// row in each configured kind. Nothing is written.
+		slog.Default().Info("queue auto-match: tie, leaving the row unmatched",
+			"component", "queue", "queue_id", queueRowID, "candidates", len(hits))
+		return nil
+	}
+}
+
+// AutoMatchPath resolves a newly recorded donor's queue row and auto-matches it.
+// It is the shape the watch scanner's post-record hook needs: the hook has the
+// source path, not the queue id.
+func (s *Service) AutoMatchPath(ctx context.Context, sourcePath string) error {
+	if s.store == nil || s.store.DB == nil {
+		return errors.New("queue: auto-match needs the queue store")
+	}
+	id, found, err := s.store.ImportCandidateIDBySourcePath(ctx, sourcePath)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	return s.AutoMatch(ctx, id)
+}
+
+// EnqueueAutoMatch runs AutoMatchPath as a single-flight background task and
+// returns immediately, so the ingest hook (the watch scan loop) never waits on
+// an arr parse: a slow instance would otherwise delay recording the next
+// dropped file.
+//
+// At most one match runs at a time. A trigger that arrives while one is running
+// is dropped, not queued: the next library pass retries every unmatched pending
+// row anyway (RetryUnmatched), so a dropped ingest is covered without an
+// unbounded goroutine fan-out. Errors and panics are logged; they never reach
+// the scanner.
+//
+// The task runs on ctx as passed: the scan loop's context cancels it at
+// shutdown, which is the desired lifetime for this best-effort work.
+func (s *Service) EnqueueAutoMatch(ctx context.Context, sourcePath string) {
+	if !s.autoMatchRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.autoMatchRunning.Store(false)
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Default().Warn("queue auto-match: background task panicked",
+					"component", "queue", "source_path", sourcePath, "panic", r)
+			}
+		}()
+		if err := s.AutoMatchPath(ctx, sourcePath); err != nil {
+			slog.Default().Warn("queue auto-match: background task failed",
+				"component", "queue", "source_path", sourcePath, "error", err)
+		}
+	}()
+}
+
+// RetryUnmatched re-runs AutoMatch over one bounded window of pending rows that
+// still have no match. It is called after a library pass (the moment the cache
+// an earlier ingest could not match against may have gained the title) and is
+// idempotent: a matched row is no longer selected, and AutoMatch no-ops on a
+// row that gained a match meanwhile.
+//
+// The window rotates. A process-local cursor remembers the last id visited, so
+// a permanently unmatchable old row (or a slow arr) cannot monopolise the cap
+// while later rows are never reached: the next pass continues after the cursor
+// and wraps to the oldest row once the tail is exhausted. The cursor is not
+// persisted — a restart starts from the oldest row again — and the cap remains,
+// so one pass still visits at most autoMatchRowCap rows.
+//
+// Per-row failures are logged and joined: one bad row must not stop the retry,
+// and the caller (the arr pass) logs the aggregate without failing the pass.
+func (s *Service) RetryUnmatched(ctx context.Context) error {
+	if s.store == nil || s.store.DB == nil {
+		return errors.New("queue: auto-match needs the queue store")
+	}
+	after := s.retryCursor.Load()
+	ids, err := s.store.ListUnmatchedPendingImportIDsAfter(ctx, after, autoMatchRowCap)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 && after > 0 {
+		// The tail is done: wrap to the oldest rows so the retry never stalls
+		// just because the cursor reached the end of the backlog.
+		ids, err = s.store.ListUnmatchedPendingImportIDsAfter(ctx, 0, autoMatchRowCap)
+		if err != nil {
+			return err
+		}
+	}
+	if len(ids) == autoMatchRowCap {
+		slog.Default().Info("queue auto-match: row window full, continuing after the last row next pass",
+			"component", "queue", "cap", autoMatchRowCap, "after_id", ids[len(ids)-1])
+	}
+	var errs []error
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if err := s.AutoMatch(ctx, id); err != nil {
+			slog.Default().Warn("queue auto-match: retry failed",
+				"component", "queue", "queue_id", id, "error", err)
+			errs = append(errs, fmt.Errorf("auto-match %d: %w", id, err))
+		}
+		// Advance even when the row failed: the next pass must not retry a
+		// broken row forever while the rest of the backlog waits.
+		s.retryCursor.Store(id)
+	}
+	return errors.Join(errs...)
+}
+
+// autoMatchKinds lists the arr kinds auto-match may ask, strongest evidence
+// first. A row that already proves a kind (a linked library row or instance) is
+// asked on that kind alone; an unmatched release that proves nothing is asked
+// on every enabled connection, because the release name is the only evidence
+// and both libraries are legitimate.
+func (s *Service) autoMatchKinds(ctx context.Context, row store.IdentifyCandidate) ([]string, error) {
+	if proven := provenIdentifyKind(row); proven != "" {
+		return []string{proven}, nil
+	}
+	conns, err := arr.ConfiguredConnections(ctx, s.settings)
+	if err != nil {
+		return nil, err
+	}
+	kinds := make([]string, 0, len(identifyKindOrder))
+	for _, kind := range identifyKindOrder {
+		for _, conn := range conns {
+			if conn.Enabled && strings.TrimSpace(conn.BaseURL) != "" && conn.Kind == kind {
+				kinds = append(kinds, kind)
+				break
+			}
+		}
+	}
+	return kinds, nil
+}

@@ -330,6 +330,12 @@ export type QueueItem = {
   /** Whether the row carries an arr library identity; when false the operator must match it manually. */
   matched: boolean
   library_title: string
+  /**
+   * How the match was made: `exact` for the automatic single-exact-candidate
+   * match, `manual` for an operator's pick. Absent for an unmatched row and on
+   * older payloads. Provenance only — `match_state` is unchanged by it.
+   */
+  parse_confidence?: string
   /** Tri-state match outcome; `unmatched` exactly when `matched` is false. */
   match_state: QueueMatchState
   /** Short human sentence explaining `match_state`, shown on the card. */

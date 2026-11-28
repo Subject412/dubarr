@@ -137,6 +137,11 @@ type Deps struct {
 	// NewRadarr/NewSonarr build the clients; nil uses the M2 arr clients.
 	NewRadarr func(baseURL, apiKey string) (RadarrSource, error)
 	NewSonarr func(baseURL, apiKey string) (SonarrSource, error)
+	// AfterPass runs once after a completed pass (scheduled or manual). It is
+	// where the queue retries its unmatched rows against the cache the pass
+	// just refreshed. It returns nothing: a failure is the hook's to log and
+	// must never fail the pass. Nil disables the hook.
+	AfterPass func(context.Context)
 }
 
 // Stats summarises one pass. LibrarySyncStats is embedded so callers can add
@@ -164,6 +169,8 @@ type Poller struct {
 	debugf   func(format string, args ...any)
 	radarr   func(baseURL, apiKey string) (RadarrSource, error)
 	sonarr   func(baseURL, apiKey string) (SonarrSource, error)
+	// afterPass is the post-pass hook (Deps.AfterPass), nil when disabled.
+	afterPass func(context.Context)
 	// newTicker builds the loop's ticker (newRealTicker in production). A test
 	// replaces it before Start to drive the cadence by hand.
 	newTicker func(time.Duration) pollTicker
@@ -219,6 +226,7 @@ func New(deps Deps) (*Poller, error) {
 		debugf:    debugf,
 		radarr:    deps.NewRadarr,
 		sonarr:    deps.NewSonarr,
+		afterPass: deps.AfterPass,
 		newTicker: newRealTicker,
 	}
 	if p.radarr == nil {
@@ -867,15 +875,26 @@ func (p *Poller) run(ctx context.Context) {
 // waiting the full interval, so one busy kind cannot starve the others, and
 // the two passes can never race on the same cache rows. The return value
 // reports whether the pass actually ran.
+//
+// The after-pass hook runs AFTER the slot is released. It can spend a bounded
+// couple of minutes retrying queue matches, and the slot is what the Library
+// screen reads as "Syncing" and what POST /api/library/refresh answers 409
+// busy on: the operator must be able to start a pass while the retry runs.
 func (p *Poller) syncPass(ctx context.Context) bool {
 	if !p.beginPass() {
 		p.logf("arrsync: debug: skipping scheduled pass, a sync pass is already running")
 		return false
 	}
-	defer p.endPass()
+	// released records that the slot was handed back explicitly below. A
+	// panic before that point still has to release it, or every later pass
+	// would skip as busy for the life of the process.
+	released := false
 	defer func() {
 		if r := recover(); r != nil {
 			p.logf("arrsync: pass panic: %v", r)
+		}
+		if !released {
+			p.endPass()
 		}
 	}()
 	_, _ = p.Sync(ctx)
@@ -884,6 +903,9 @@ func (p *Poller) syncPass(ctx context.Context) bool {
 	// what the pass wrote. Release is idempotent and cheap; the projection never
 	// promotes a forced job and never re-holds a queued one.
 	p.releaseHeld(ctx)
+	p.endPass()
+	released = true
+	p.runAfterPass(ctx)
 	return true
 }
 
@@ -908,6 +930,32 @@ func (p *Poller) releaseHeld(ctx context.Context) {
 	if n > 0 {
 		p.logf("arrsync: released %d held sync job(s) whose target is now eligible", n)
 	}
+}
+
+// afterPassTimeout bounds the post-pass hook. The hook may call arr once per
+// configured kind for up to the queue's row cap. The pass slot is released
+// before it runs, so a slow instance no longer makes a later pass skip as busy,
+// but a bound still keeps shutdown short: the manual pass goroutine waits for
+// the hook and Stop drains that goroutine. Exceeding it is not a failure: the
+// queue retries the remaining rows on the next pass.
+const afterPassTimeout = 2 * time.Minute
+
+// runAfterPass invokes Deps.AfterPass after a completed pass, guarded so a
+// panicking or slow hook can neither kill the loop nor hang the pass goroutine
+// indefinitely. The hook returns no error by design, so this only logs; it
+// never contributes to the pass result.
+func (p *Poller) runAfterPass(ctx context.Context) {
+	if p.afterPass == nil || ctx.Err() != nil {
+		return
+	}
+	hookCtx, cancel := context.WithTimeout(ctx, afterPassTimeout)
+	defer cancel()
+	defer func() {
+		if r := recover(); r != nil {
+			p.logf("arrsync: after-pass hook panic: %v", r)
+		}
+	}()
+	p.afterPass(hookCtx)
 }
 
 // HeldEligible is the eligibility projection every release point passes to
@@ -991,10 +1039,13 @@ func (p *Poller) Trigger(ctx context.Context, kind string) error {
 
 	go func() {
 		defer p.wg.Done()
-		defer p.endPass()
+		released := false
 		defer func() {
 			if r := recover(); r != nil {
 				p.logf("arrsync: manual pass panic: %v", r)
+			}
+			if !released {
+				p.endPass()
 			}
 		}()
 		if _, err := p.syncKind(runCtx, kind); err != nil {
@@ -1003,6 +1054,13 @@ func (p *Poller) Trigger(ctx context.Context, kind string) error {
 		// A manual pass is an epoch too: the operator just refreshed a library
 		// (or fixed its tags) and expects the jobs waiting on it to start.
 		p.releaseHeld(runCtx)
+		// Release the slot before the queue retry, exactly like the scheduled
+		// pass: the operator's next refresh must not answer 409 while it runs.
+		p.endPass()
+		released = true
+		// The same epoch is when unmatched queue rows get their match retried:
+		// the title an earlier ingest could not find may be cached now.
+		p.runAfterPass(runCtx)
 	}()
 	return nil
 }

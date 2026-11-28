@@ -96,8 +96,10 @@ type CandidateStore interface {
 }
 
 // CandidateHook is invoked once for every newly recorded candidate. It lets
-// the composition root classify the file (Processing Gate) without making the
-// scanner depend on the gate or the store's gate columns.
+// the composition root classify the file (Processing Gate) or match it
+// automatically without making the scanner depend on the gate, the store's gate
+// columns or the queue. Several concerns can be installed side by side with
+// AddCandidateHook; SetCandidateHook replaces the whole list.
 //
 // The hook runs after the row is committed, so a hook failure never drops the
 // candidate; the error is collected in Result.Errors and returned aggregated
@@ -145,8 +147,10 @@ type Scanner struct {
 	// observations holds the in-flight stability readings, guarded by obsMu.
 	// Entries are pruned for paths that disappear from the roots.
 	observations map[string]observation
-	// hook is the optional post-record callback, guarded by mu.
-	hook CandidateHook
+	// hooks are the optional post-record callbacks, in installation order and
+	// guarded by mu. Several concerns (gate classification, auto-match) get
+	// one slot each, so neither can clobber the other.
+	hooks []CandidateHook
 	// logf/debugf are the optional log seams, guarded by mu: info for the one
 	// line per scan, debug for the per-path detail. Nil keeps the scanner
 	// silent, which is the pre-U1.6 behaviour of a bare New.
@@ -273,12 +277,32 @@ func (s *Scanner) setStabilityWindow(d time.Duration) {
 	s.mu.Unlock()
 }
 
-// SetCandidateHook installs fn as the post-record callback. Passing nil clears
-// it. Set it before Start; a hook installed later takes effect on the next
-// recorded candidate. Existing behaviour without a hook is unchanged.
+// SetCandidateHook installs fn as the post-record callback, replacing any
+// previously installed hooks. Passing nil clears the list. Use it for the one
+// concern that owns the slot (the Processing Gate); another concern installs
+// itself with AddCandidateHook instead of replacing this one. Set hooks before
+// Start; a hook installed later takes effect on the next recorded candidate.
+// Existing behaviour without a hook is unchanged.
 func (s *Scanner) SetCandidateHook(fn CandidateHook) {
 	s.mu.Lock()
-	s.hook = fn
+	if fn == nil {
+		s.hooks = nil
+	} else {
+		s.hooks = []CandidateHook{fn}
+	}
+	s.mu.Unlock()
+}
+
+// AddCandidateHook appends fn to the post-record callbacks, leaving every hook
+// already installed (notably the Processing Gate's) in place. Nil is ignored.
+// Hooks run in installation order; their errors are joined into the per-file
+// error the scan reports.
+func (s *Scanner) AddCandidateHook(fn CandidateHook) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hooks = append(s.hooks, fn)
 	s.mu.Unlock()
 }
 
@@ -313,16 +337,29 @@ func (s *Scanner) debug(format string, args ...any) {
 	}
 }
 
-// invokeHook runs the configured post-record callback, if any. A panic in the
-// hook is recovered and returned as an error: the hook runs in the scan loop
-// goroutine, so letting it unwind would kill the loop permanently.
-func (s *Scanner) invokeHook(ctx context.Context, sourcePath, filename string, size int64) (err error) {
+// invokeHook runs every configured post-record callback, in installation order.
+// A panic in one hook is recovered and returned as an error, and the remaining
+// hooks still run: the hooks share the scan loop goroutine, so letting one
+// unwind would kill the loop permanently, and one broken concern must not stop
+// the others (gate classification vs auto-match).
+func (s *Scanner) invokeHook(ctx context.Context, sourcePath, filename string, size int64) error {
 	s.mu.Lock()
-	hook := s.hook
+	hooks := append([]CandidateHook(nil), s.hooks...)
 	s.mu.Unlock()
-	if hook == nil {
+	if len(hooks) == 0 {
 		return nil
 	}
+	errs := make([]error, 0, len(hooks))
+	for _, hook := range hooks {
+		if err := runCandidateHook(hook, ctx, sourcePath, filename, size); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// runCandidateHook calls one hook with panic containment.
+func runCandidateHook(hook CandidateHook, ctx context.Context, sourcePath, filename string, size int64) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("watch: candidate hook panic: %v", r)

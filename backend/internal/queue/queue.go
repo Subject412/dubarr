@@ -734,18 +734,28 @@ func (s *Service) currentGateRule(ctx context.Context) *gate.Rule {
 // snapshot: the two cannot disagree, and the status shown is the verdict of this
 // moment rather than the one of discovery.
 //
-// Only a row that carries a reason is touched: a row without one has nothing
-// that can have gone stale, and re-deriving every row would turn a projection
-// into a rewrite of verdicts nobody asked about. A target that is no longer a
-// regular file is left as stored, because Classify cannot report a missing
-// target and answering "eligible" for a vanished file would be a new lie. The
-// table is never written from here: a GET does not persist, and Eligibility has
-// always been a projection of the last classification.
+// Every gated row that names a target is stat'd first, whatever its stored
+// reason: a target that is no longer a regular file is projected as
+// missing_target with no tags and no reason, because the stored verdict is not
+// evidence about a file that is gone. A row whose target is a regular file and
+// that carries no reason is then left alone: it has nothing that can have gone
+// stale, and re-deriving it would turn a projection into a rewrite of verdicts
+// nobody asked about. The table is never written from here: a GET does not
+// persist, and Eligibility has always been a projection of the last
+// classification.
 func (s *Service) refreshGateVerdict(rule *gate.Rule, row store.ImportCandidateSummary) store.ImportCandidateSummary {
-	if rule == nil || !row.HasGate || row.Gate.Reason == "" || strings.TrimSpace(row.TargetPath) == "" {
+	if rule == nil || !row.HasGate || strings.TrimSpace(row.TargetPath) == "" {
 		return row
 	}
-	if info, err := os.Stat(row.TargetPath); err != nil || info.IsDir() {
+	if info, err := os.Stat(row.TargetPath); err != nil || !info.Mode().IsRegular() {
+		row.Gate.Status = string(gate.StatusMissingTarget)
+		row.Gate.MatchedTags = []string{}
+		row.Gate.MissingTags = []string{}
+		row.Gate.Reason = ""
+		row.Eligibility = string(gate.StatusMissingTarget)
+		return row
+	}
+	if row.Gate.Reason == "" {
 		return row
 	}
 	fresh := rule.Classify(row.TargetPath)

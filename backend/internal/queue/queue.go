@@ -502,7 +502,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 	gateRule := s.currentGateRule(r.Context())
 	items := make([]QueueItem, 0, len(rows))
 	for _, row := range rows {
-		row = s.refreshGateVerdict(gateRule, row)
+		row = s.projectTargetEligibility(gateRule, row)
 		donors, donorErr := pairDonors(row.TargetPath, patterns)
 		matchState, matchReason, matchBlocker := deriveMatchState(row, donors, donorErr, patterns)
 		item := QueueItem{
@@ -520,9 +520,9 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			OriginalLanguage: row.OriginalLanguage,
 			AudioLanguages:   decodeLanguages(row.AudioLanguages),
 			Eligibility:      row.Eligibility,
-			MatchedTags:      row.Gate.MatchedTags,
-			MissingTags:      row.Gate.MissingTags,
-			GateReason:       row.Gate.Reason,
+			MatchedTags:      row.MatchedTags,
+			MissingTags:      row.MissingTags,
+			GateReason:       row.GateReason,
 			DonorCandidates:  donors,
 			Matched:          row.Matched,
 			LibraryTitle:     row.LibraryTitle,
@@ -709,12 +709,13 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, approvedResponse{Approved: true})
 }
 
-// currentGateRule reads target.tag_filter as a filename-only gate rule, the
-// shape the gate service classified queue rows with (donor drops are never
-// gated by arr metadata, ADR-0005). It returns nil when the section cannot be
-// read or decoded: a listing must never fail because an operator's settings row
-// is unreadable, and a verdict this handler cannot re-prove is worse than the
-// stored one.
+// currentGateRule reads target.tag_filter as the live rule for the matched
+// target. It is not a donor classifier: discovery records donors ungated
+// (ADR-0005) and only sync-job birth and the muxer enforce the gate. The rule's
+// source_mode is kept as persisted, so the projection can tell a filename
+// source from an arr-only one. It returns nil when the section cannot be read
+// or decoded: a listing must never fail because an operator's settings row is
+// unreadable, and a reason this handler cannot re-derive is worse than none.
 func (s *Service) currentGateRule(ctx context.Context) *gate.Rule {
 	if s.settings == nil {
 		return nil
@@ -734,52 +735,46 @@ func (s *Service) currentGateRule(ctx context.Context) *gate.Rule {
 			"component", "queue", "error", err)
 		return nil
 	}
-	rule := gate.RuleFromTagFilter(tf).FilenameOnly()
+	rule := gate.RuleFromTagFilter(tf)
 	return &rule
 }
 
-// refreshGateVerdict re-proves a stale gate snapshot against the rule as it
-// stands now (#155).
+// projectTargetEligibility projects a queue row's gate card from its matched
+// target, never from the donor (ADR-0005: targets are gated, donors are not).
 //
-// The verdict — including the reason a required pattern does not compile — is
-// written once, at discovery (the watch scanner's candidate hook). Nothing
-// reclassifies an existing row afterwards, so an operator who fixed the typo
-// kept reading "Cannot become eligible: …" until that target was dropped again.
-// The list is exactly where the operator looks after saving the fix, so the row
-// is reclassified here with the same FilenameOnly evaluation that wrote the
-// snapshot: the two cannot disagree, and the status shown is the verdict of this
-// moment rather than the one of discovery.
+// Eligibility is the arr_library_cache status the store already joined; this
+// function only degrades it to missing_target when there is no target to be
+// eligible, and derives the filename tag lists live so a broken pattern (#155)
+// explains itself on the card without a stored verdict. A target that is no
+// longer a regular file is missing_target with no tags and no reason, because
+// no verdict is evidence about a file that is gone.
 //
-// Every gated row that names a target is stat'd first, whatever its stored
-// reason: a target that is no longer a regular file is projected as
-// missing_target with no tags and no reason, because the stored verdict is not
-// evidence about a file that is gone. A row whose target is a regular file and
-// that carries no reason is then left alone: it has nothing that can have gone
-// stale, and re-deriving it would turn a projection into a rewrite of verdicts
-// nobody asked about. The table is never written from here: a GET does not
-// persist, and Eligibility has always been a projection of the last
-// classification.
-func (s *Service) refreshGateVerdict(rule *gate.Rule, row store.ImportCandidateSummary) store.ImportCandidateSummary {
-	if rule == nil || !row.HasGate || strings.TrimSpace(row.TargetPath) == "" {
-		return row
-	}
-	if info, err := os.Stat(row.TargetPath); err != nil || !info.Mode().IsRegular() {
-		row.Gate.Status = string(gate.StatusMissingTarget)
-		row.Gate.MatchedTags = []string{}
-		row.Gate.MissingTags = []string{}
-		row.Gate.Reason = ""
+// When the rule's source includes the filename, the tags and reason come from
+// classifying the matched target's basename. For source_mode=arr they are left
+// empty: the filename source is inactive, and a false "missing filename tag"
+// would misstate why the target waits. A nil rule (unreadable settings) leaves
+// the cache status in place and the tag lists empty.
+//
+// The table is never written from here: a GET does not persist.
+func (s *Service) projectTargetEligibility(rule *gate.Rule, row store.ImportCandidateSummary) store.ImportCandidateSummary {
+	row.MatchedTags = []string{}
+	row.MissingTags = []string{}
+	row.GateReason = ""
+	if !row.Matched || strings.TrimSpace(row.TargetPath) == "" {
 		row.Eligibility = string(gate.StatusMissingTarget)
 		return row
 	}
-	if row.Gate.Reason == "" {
+	if info, err := os.Stat(row.TargetPath); err != nil || !info.Mode().IsRegular() {
+		row.Eligibility = string(gate.StatusMissingTarget)
 		return row
 	}
-	fresh := rule.Classify(row.TargetPath)
-	row.Gate.Status = string(fresh.Status)
-	row.Gate.MatchedTags = fresh.Matched
-	row.Gate.MissingTags = fresh.Missing
-	row.Gate.Reason = fresh.Reason
-	row.Eligibility = string(fresh.Status)
+	if rule == nil || rule.SourceMode == gate.SourceArr {
+		return row
+	}
+	fresh := rule.FilenameOnly().Classify(filepath.Base(row.TargetPath))
+	row.MatchedTags = fresh.Matched
+	row.MissingTags = fresh.Missing
+	row.GateReason = fresh.Reason
 	return row
 }
 

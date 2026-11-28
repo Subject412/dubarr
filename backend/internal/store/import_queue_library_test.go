@@ -126,11 +126,6 @@ func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
 	libraryID := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
-	if err := s.SetImportCandidateGate(ctx, "/w/candidate.mkv", ImportGateStatus{
-		Status: "eligible", TargetPath: "/media/1.mkv",
-	}); err != nil {
-		t.Fatalf("SetImportCandidateGate: %v", err)
-	}
 
 	if err := s.SetImportCandidateApproval(ctx, id, "/w/donor PL.DUB.mkv", libraryID); err != nil {
 		t.Fatalf("SetImportCandidateApproval: %v", err)

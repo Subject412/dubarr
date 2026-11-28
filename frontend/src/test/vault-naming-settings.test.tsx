@@ -235,5 +235,25 @@ describe('vault naming settings (#47)', () => {
       'Spirited Away (2001).pl.mka',
     )
     expect(within(screen.getByTestId('vault-naming-movie')).queryByRole('alert')).toBeNull()
+
+    // Two ids in one group: the absent TVDB id collapses to a single id, with
+    // no empty brackets, no doubled space and no dangling separator. That is
+    // why the full preset can spell its groups as bare tokens.
+    fireEvent.change(screen.getByLabelText('Movie file name'), {
+      target: { value: '{Title} ({Year}) [{TmdbId} {TvdbId}]' },
+    })
+    expect(screen.getByTestId('vault-naming-preview-movie').textContent).toBe(
+      'Spirited Away (2001) [129].pl.mka',
+    )
+
+    // The episode sample has no TMDB id, so the same group keeps only TVDB.
+    fireEvent.change(screen.getByLabelText('Episode file name'), {
+      target: { value: '{Title} - S{Season:00}E{Episode:00} [{TmdbId} {TvdbId}]' },
+    })
+    const episodePreview = screen.getByTestId('vault-naming-preview-episode')
+    expect(episodePreview).toHaveTextContent('The Office - S02E03 [81189].pl.mka')
+    expect(episodePreview.textContent).not.toContain('[]')
+    expect(episodePreview.textContent).not.toContain('[ ')
+    expect(episodePreview.textContent).not.toContain('  ')
   })
 })

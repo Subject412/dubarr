@@ -68,7 +68,7 @@ func TestSeedDefaults(t *testing.T) {
 	if len(lp.TargetImportLanguages) != 1 || lp.TargetImportLanguages[0] != "pl" {
 		t.Errorf("target languages = %v", lp.TargetImportLanguages)
 	}
-	if len(lp.ExtraReferenceLanguages) != 1 || lp.ExtraReferenceLanguages[0] != "en" {
+	if len(lp.ExtraReferenceLanguages) != 1 || lp.ExtraReferenceLanguages[0] != "org" {
 		t.Errorf("reference languages = %v", lp.ExtraReferenceLanguages)
 	}
 	if !lp.ExcludeCommentary || !lp.OriginalLanguageFromArr || !lp.PreferOriginalLanguage || lp.ExportMode != "rule_based" {
@@ -616,6 +616,42 @@ func TestLegacyLanguagesPolicyDefaultsPreferOriginalLanguage(t *testing.T) {
 	if got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy)); !got.PreferOriginalLanguage {
 		t.Error("Set/Get: PreferOriginalLanguage = false after a keyless write, want true")
 	}
+}
+
+// The retained field exists so old clients keep working: the response payload
+// must carry the key even though behaviour now ignores it. Decoding into
+// LanguagesPolicy cannot prove this (the struct field always round-trips), so
+// assert on the raw JSON of every read path.
+func TestLanguagesPolicyRetainsOriginalLanguageFromArrInResponses(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	in := `{"target_import_languages":["pl"],"extra_reference_languages":["org"],"original_language_from_arr":false,"prefer_original_language":true,"exclude_commentary":true,"export_mode":"rule_based"}`
+	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	assertKey := func(label string, raw json.RawMessage) {
+		t.Helper()
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("%s: decode languages payload: %v", label, err)
+		}
+		if _, ok := payload["original_language_from_arr"]; !ok {
+			t.Errorf("%s: languages payload dropped original_language_from_arr", label)
+		}
+	}
+
+	assertKey("Get", mustGet(t, s, ctx, KeyLanguagesPolicy))
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	assertKey("All", all[KeyLanguagesPolicy])
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	assertKey("Export", exp.Settings[KeyLanguagesPolicy])
 }
 
 func TestLanguagesPolicyExplicitFalseSurvivesRoundTrip(t *testing.T) {

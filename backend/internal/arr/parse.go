@@ -25,6 +25,12 @@ const parsePath = "/parse"
 // nothing. Year is 0 when the release name carried none. Quality is arr's
 // quality name ("Bluray-1080p"), also 0-value when unparsed.
 //
+// SeasonNumber and EpisodeNumber are the episode coordinates Sonarr's
+// parsedEpisodeInfo reports; both are 0 for a movie and for an episode parse
+// that named no coordinates. Season 0 is a real season (specials), so callers
+// must treat a parsed episode as "coordinates present" from the product kind,
+// not from the numbers being nonzero.
+//
 // Confidence is a deterministic hint derived from what was parsed (see
 // parseConfidence); it is never random and never an arr-reported score.
 //
@@ -34,11 +40,13 @@ const parsePath = "/parse"
 // read it instead of inferring "nothing matched" from an empty Title, and must
 // never substitute a title of their own: there is no fake title here.
 type ParseResult struct {
-	Title      string
-	Year       int
-	Quality    string
-	Confidence float64
-	Parsed     bool
+	Title         string
+	Year          int
+	Quality       string
+	SeasonNumber  int
+	EpisodeNumber int
+	Confidence    float64
+	Parsed        bool
 	// Raw is the untouched response body, so a diagnostic can show exactly
 	// what arr thought without a second request.
 	Raw json.RawMessage
@@ -60,8 +68,10 @@ type parseWire struct {
 		Year        int      `json:"year"`
 	} `json:"parsedMovieInfo"`
 	ParsedEpisodeInfo *struct {
-		SeriesTitle string `json:"seriesTitle"`
-		Year        int    `json:"year"`
+		SeriesTitle   string `json:"seriesTitle"`
+		Year          int    `json:"year"`
+		SeasonNumber  int    `json:"seasonNumber"`
+		EpisodeNumber int    `json:"episodeNumber"`
 	} `json:"parsedEpisodeInfo"`
 	Movie *struct {
 		Title string `json:"title"`
@@ -128,6 +138,8 @@ func normaliseParse(kind Kind, wire parseWire, raw json.RawMessage) ParseResult 
 		if info := wire.ParsedEpisodeInfo; info != nil && info.SeriesTitle != "" {
 			out.Title = strings.TrimSpace(info.SeriesTitle)
 			out.Year = info.Year
+			out.SeasonNumber = info.SeasonNumber
+			out.EpisodeNumber = info.EpisodeNumber
 		}
 		if out.Title == "" && wire.Series != nil {
 			out.Title = strings.TrimSpace(wire.Series.Title)

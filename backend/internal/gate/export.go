@@ -36,14 +36,11 @@ type ExportSplit struct {
 // PolicyFromLanguages builds an ExportPolicy from the persisted
 // languages.policy section plus the original language reported by the arr.
 //
-// original_language_from_arr=false disables the arr original entirely: it is
-// neither kept as a reference nor available to the org token, matching the
-// resolver's Priority 1 behaviour.
+// The arr original is always available: original_language_from_arr is kept in
+// the payload for compatibility but ignored, so it is neither consulted here
+// nor able to disable the original as a reference or the org token.
 func PolicyFromLanguages(lp settings.LanguagesPolicy, originalLanguage string) ExportPolicy {
 	original := probe.ISO639_1(originalLanguage)
-	if !lp.OriginalLanguageFromArr {
-		original = ""
-	}
 	return ExportPolicy{
 		TargetLanguages:    append([]string(nil), lp.TargetImportLanguages...),
 		ReferenceLanguages: append([]string(nil), lp.ExtraReferenceLanguages...),

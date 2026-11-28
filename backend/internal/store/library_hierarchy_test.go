@@ -415,20 +415,22 @@ func TestListSeriesAggregatesEpisodeFileCount(t *testing.T) {
 	}
 }
 
-// TestListSeriesEligibilityIsWorstVerdict pins the rank: waiting_for_tags beats
-// missing_target beats eligible, whatever the row order.
+// TestListSeriesEligibilityIsWorstVerdict pins the non-eligible tie-break:
+// waiting_for_tags beats missing_target, whatever the row order. Every series
+// here has no eligible episode: one eligible episode would make the series
+// partial, which TestSeriesEligibilityDerivation covers.
 func TestListSeriesEligibilityIsWorstVerdict(t *testing.T) {
 	s, ctx, sonarr := hierarchyStore(t)
 
 	hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Tags Beat All", 2005,
 		hierarchyEpisodeOpts{Eligibility: "missing_target"})
 	hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 2, "Tags Beat All", 2005,
-		hierarchyEpisodeOpts{Eligibility: "eligible"})
+		hierarchyEpisodeOpts{Eligibility: "missing_target"})
 	hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 3, "Tags Beat All", 2005,
 		hierarchyEpisodeOpts{Eligibility: "waiting_for_tags"})
 
 	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 1, "Missing Target", 2005,
-		hierarchyEpisodeOpts{Eligibility: "eligible"})
+		hierarchyEpisodeOpts{Eligibility: "missing_target"})
 	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 2, "Missing Target", 2005,
 		hierarchyEpisodeOpts{Eligibility: "missing_target"})
 
@@ -452,6 +454,71 @@ func TestListSeriesEligibilityIsWorstVerdict(t *testing.T) {
 	for _, row := range rows {
 		if row.Eligibility != want[row.Title] {
 			t.Errorf("%s eligibility = %q, want %q", row.Title, row.Eligibility, want[row.Title])
+		}
+	}
+}
+
+// TestSeriesEligibilityDerivation is the rule table: every episode eligible is
+// eligible (the UI's Ready), a mix with at least one eligible is partial, and
+// a series with no eligible episode keeps the worst non-eligible verdict. Zero
+// episodes is never partial. Removing the partial branch fails the mixed case.
+func TestSeriesEligibilityDerivation(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+
+	cases := []struct {
+		name       string
+		verdicts   []string
+		wantStatus string
+		wantCount  int
+	}{
+		{"all ready", []string{"eligible", "eligible", "eligible"}, "eligible", 3},
+		{"mixed is partial", []string{"eligible", "missing_target", "waiting_for_tags"}, "partial", 1},
+		{"all waiting", []string{"waiting_for_tags", "waiting_for_tags"}, "waiting_for_tags", 0},
+		{"all missing", []string{"missing_target", "missing_target"}, "missing_target", 0},
+		{"waiting beats missing with no eligible", []string{"missing_target", "waiting_for_tags"}, "waiting_for_tags", 0},
+	}
+	for i, tc := range cases {
+		seriesID := int64(i + 1)
+		for episode, verdict := range tc.verdicts {
+			hierarchyEpisode(t, s, ctx, sonarr, seriesID, 1, episode+1, tc.name, 2005,
+				hierarchyEpisodeOpts{Eligibility: verdict})
+		}
+	}
+	_, rows, err := s.ListSeries(ctx, HierarchyFilter{PageSize: 50})
+	if err != nil {
+		t.Fatalf("ListSeries: %v", err)
+	}
+	if len(rows) != len(cases) {
+		t.Fatalf("rows = %d, want %d", len(rows), len(cases))
+	}
+	byTitle := make(map[string]SeriesRow, len(rows))
+	for _, row := range rows {
+		byTitle[row.Title] = row
+	}
+	for _, tc := range cases {
+		row, ok := byTitle[tc.name]
+		if !ok {
+			t.Fatalf("series %q missing from the aggregate", tc.name)
+		}
+		if row.Eligibility != tc.wantStatus {
+			t.Errorf("%s eligibility = %q, want %q", tc.name, row.Eligibility, tc.wantStatus)
+		}
+		if row.EligibleCount != tc.wantCount {
+			t.Errorf("%s eligible_count = %d, want %d", tc.name, row.EligibleCount, tc.wantCount)
+		}
+		if row.EpisodeCount != len(tc.verdicts) {
+			t.Errorf("%s episode_count = %d, want %d", tc.name, row.EpisodeCount, len(tc.verdicts))
+		}
+	}
+}
+
+// TestSeriesEligibilityNeverPartialWithoutEpisodes covers the row the grouped
+// query cannot produce: a series with no episode rows must fall back to the
+// verdict it was given, never to partial.
+func TestSeriesEligibilityNeverPartialWithoutEpisodes(t *testing.T) {
+	for _, worst := range []string{"eligible", "waiting_for_tags", "missing_target"} {
+		if got := seriesEligibility(0, 0, worst); got != worst {
+			t.Errorf("seriesEligibility(0, 0, %q) = %q, want %q", worst, got, worst)
 		}
 	}
 }

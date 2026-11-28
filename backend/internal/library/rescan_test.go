@@ -877,3 +877,288 @@ func TestLibraryRescanReleasesHeldJobForItem(t *testing.T) {
 			status, reason, store.SyncJobQueued)
 	}
 }
+
+// TestLibraryRescanSeriesRereadsEveryEpisode is the series-level happy path: the
+// route takes the Sonarr series id, issues exactly one RescanSeries command and
+// re-reads the series with one SeriesByID plus one Episodes call, upserting a
+// row per episode. Nothing is deleted, and the series aggregate the TV tab shows
+// follows from the upserted rows.
+func TestLibraryRescanSeriesRereadsEveryEpisode(t *testing.T) {
+	env := newRescanEnv(t, true)
+	srv := sonarrFixture(t, "sonarr-series-rescan-key") // series 3 holds episodes 42 and 43
+	instanceID := env.instance("sonarr", srv.URL, srv.APIKey(), true)
+
+	env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea (stale)")
+	env.episodeRow(instanceID, 5, 51, "Dark", "Secrets")
+	env.freezeCacheTimestamps()
+	before := env.cacheStates()
+
+	rec := env.post("/api/library/series/3/rescan")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST series rescan = %d, want 202 (body %s)", rec.Code, rec.Body.String())
+	}
+	body := decodeRescan(t, rec)
+	if !body.Accepted || body.Reread != "ok" {
+		t.Fatalf("body = %+v, want accepted + reread ok", body)
+	}
+
+	cmds := srv.Commands()
+	if len(cmds) != 1 || cmds[0].Name != "RescanSeries" || cmds[0].SeriesID != 3 {
+		t.Fatalf("commands = %+v, want one RescanSeries for series 3", cmds)
+	}
+
+	// No N+1: the series header is read once and the episode list once, not once
+	// per episode.
+	var seriesReads, episodeLists int
+	for _, req := range srv.Requests() {
+		switch {
+		case req.Path == "/api/v5/series/3":
+			seriesReads++
+		case req.Path == "/api/v5/episode":
+			episodeLists++
+		}
+	}
+	if seriesReads != 1 || episodeLists != 1 {
+		t.Errorf("series reads = %d, episode lists = %d, want 1 and 1 (no per-episode re-read)",
+			seriesReads, episodeLists)
+	}
+
+	after := env.cacheStates()
+	// Episode 43 was not cached before: the re-read inserts it (upsert count 2
+	// for the series) and deletes nothing, so Dark's row survives untouched.
+	if len(after) != 3 {
+		t.Fatalf("rows = %d, want 3 (two upserted, one unrelated untouched)", len(after))
+	}
+	for _, id := range []int64{42, 43} {
+		if after[id].Target == "" {
+			t.Errorf("episode %d target is empty, want the file arr reports", id)
+		}
+		if after[id].UpdatedAt == before[id].UpdatedAt {
+			t.Errorf("episode %d updated_at did not move: the re-read wrote nothing", id)
+		}
+	}
+	if after[42].Title != "The Expanse" || after[42].EpisodeTitle != "Dulcinea" {
+		t.Errorf("episode 42 = %+v, want the re-read title/episode title", after[42])
+	}
+	if after[42].Target != "/media/tv/The Expanse/Season 01/S01E01.mkv" {
+		t.Errorf("episode 42 target = %q", after[42].Target)
+	}
+	if after[43].Target != "/media/tv/The Expanse/Season 01/S01E02.mkv" {
+		t.Errorf("episode 43 target = %q", after[43].Target)
+	}
+	if after[51] != before[51] {
+		t.Errorf("Dark's episode changed by a rescan of series 3: %+v -> %+v", before[51], after[51])
+	}
+
+	aggregate, found, err := env.db.SeriesByID(context.Background(), 3)
+	if err != nil || !found {
+		t.Fatalf("SeriesByID(3) = (found=%v, err=%v)", found, err)
+	}
+	if aggregate.EpisodeCount != 2 || aggregate.EpisodeFileCount != 2 {
+		t.Errorf("series aggregate = %d episodes / %d files, want 2 / 2",
+			aggregate.EpisodeCount, aggregate.EpisodeFileCount)
+	}
+}
+
+// TestLibraryRescanSeriesUnknownIsNotFound covers both id problems: a series
+// the cache does not hold is a 404 that names Sonarr, and a non-numeric id is
+// the same 404 (no such series exists).
+func TestLibraryRescanSeriesUnknownIsNotFound(t *testing.T) {
+	env := newRescanEnv(t, true)
+
+	for _, path := range []string{
+		"/api/library/series/999/rescan",
+		"/api/library/series/abc/rescan",
+		"/api/library/series/0/rescan",
+	} {
+		rec := env.post(path)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("POST %s = %d, want 404 (body %s)", path, rec.Code, rec.Body.String())
+		}
+		if path == "/api/library/series/999/rescan" {
+			if body := decodeRescan(t, rec); !strings.Contains(body.Error, "Sonarr") {
+				t.Errorf("error = %q, want a product-named message", body.Error)
+			}
+		}
+	}
+}
+
+// TestLibraryRescanSeriesNotConfiguredIsConflict covers the series that exists
+// but cannot be rescanned: a disabled instance, and an API with no secret store.
+func TestLibraryRescanSeriesNotConfiguredIsConflict(t *testing.T) {
+	t.Run("disabled instance", func(t *testing.T) {
+		env := newRescanEnv(t, true)
+		instanceID := env.instance("sonarr", "http://sonarr.invalid", "key", false)
+		env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea")
+
+		rec := env.post("/api/library/series/3/rescan")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("disabled instance = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+		}
+		if body := decodeRescan(t, rec); body.Code != "not_configured" {
+			t.Errorf("code = %q, want not_configured", body.Code)
+		}
+	})
+
+	t.Run("no secret store", func(t *testing.T) {
+		env := newRescanEnv(t, false)
+		instanceID := env.instance("sonarr", "http://sonarr.invalid", "key", true)
+		env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea")
+
+		rec := env.post("/api/library/series/3/rescan")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("no secret store = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+		}
+		if body := decodeRescan(t, rec); body.Code != "not_configured" {
+			t.Errorf("code = %q, want not_configured", body.Code)
+		}
+	})
+}
+
+// TestLibraryRescanSeriesCommandFailureIsBadGateway keeps a refused Sonarr
+// command a 502 with the rescan_failed code, proves the re-read is not attempted
+// after it, and proves the API key never reaches the body.
+func TestLibraryRescanSeriesCommandFailureIsBadGateway(t *testing.T) {
+	env := newRescanEnv(t, true)
+	const apiKey = "super-secret-series-key"
+	var reads int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v5/series") || r.URL.Path == "/api/v5/episode" {
+			reads++
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	instanceID := env.instance("sonarr", srv.URL, apiKey, true)
+	env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea")
+
+	rec := env.post("/api/library/series/3/rescan")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("POST series rescan = %d, want 502 (body %s)", rec.Code, rec.Body.String())
+	}
+	body := decodeRescan(t, rec)
+	if body.Code != "rescan_failed" {
+		t.Errorf("code = %q, want rescan_failed", body.Code)
+	}
+	if body.Error == "" {
+		t.Error("error is empty, want an operator-facing message")
+	}
+	if strings.Contains(rec.Body.String(), apiKey) {
+		t.Fatalf("response body %q leaks the API key", rec.Body.String())
+	}
+	if reads != 0 {
+		t.Errorf("the re-read was attempted after a failed command (%d reads)", reads)
+	}
+}
+
+// TestLibraryRescanSeriesRereadFailureStillAccepted pins the honest-answer rule
+// for a series: the command was queued, so the route still answers 202 and
+// reports the re-read failure, leaving every cache row exactly as it was.
+func TestLibraryRescanSeriesRereadFailureStillAccepted(t *testing.T) {
+	env := newRescanEnv(t, true)
+	var episodeLists int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v5/command" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusCreated)
+		case r.URL.Path == "/api/v5/series/3":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":3,"title":"The Expanse","year":2015,"path":"/media/tv/The Expanse"}`))
+		case r.URL.Path == "/api/v5/episode":
+			episodeLists++
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	instanceID := env.instance("sonarr", srv.URL, "sonarr-series-rescan-key", true)
+	rowID := env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea (stale)")
+	env.freezeCacheTimestamps()
+	before := env.cacheStates()
+
+	rec := env.post("/api/library/series/3/rescan")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST series rescan = %d, want 202 even when the re-read fails (body %s)",
+			rec.Code, rec.Body.String())
+	}
+	body := decodeRescan(t, rec)
+	if !body.Accepted {
+		t.Error("accepted = false, want true: the command was queued")
+	}
+	if body.Reread != "failed" {
+		t.Fatalf("reread = %q, want failed", body.Reread)
+	}
+	if body.RereadError == "" {
+		t.Fatal("reread_error is empty, want the scrubbed cause")
+	}
+	if strings.Contains(body.RereadError, "sonarr-series-rescan-key") {
+		t.Fatalf("reread_error %q echoes the API key", body.RereadError)
+	}
+	if !strings.Contains(body.RereadError, "500") {
+		t.Errorf("reread_error = %q, want the HTTP status in the message", body.RereadError)
+	}
+	if episodeLists != 1 {
+		t.Errorf("episode list calls = %d, want 1 (the series is read once, not per episode)", episodeLists)
+	}
+
+	after := env.cacheStates()
+	if len(after) != len(before) {
+		t.Fatalf("rows = %d, want %d left untouched", len(after), len(before))
+	}
+	if after[42] != before[42] {
+		t.Errorf("episode 42 changed on a failed re-read: %+v -> %+v", before[42], after[42])
+	}
+	item, err := env.db.LibraryItemByID(context.Background(), rowID)
+	if err != nil {
+		t.Fatalf("LibraryItemByID: %v", err)
+	}
+	if item.Title != "The Expanse" || item.EpisodeTitle != "Dulcinea (stale)" {
+		t.Errorf("row changed on a failed re-read: %+v", item)
+	}
+}
+
+// TestLibraryRescanSeriesReleasesHeldJob mirrors the item release point: a
+// successful series re-read refreshes the tag snapshot the held job waits on,
+// so the same accepted request promotes it to queued.
+func TestLibraryRescanSeriesReleasesHeldJob(t *testing.T) {
+	env := newRescanEnv(t, true)
+	srv := sonarrFixture(t, "sonarr-series-rescan-key")
+	instanceID := env.instance("sonarr", srv.URL, srv.APIKey(), true)
+	rowID := env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea (stale)")
+
+	ctx := context.Background()
+	raw, err := json.Marshal(settings.TargetTagFilter{
+		RequiredArrTags:  []string{"PL.DUB"},
+		TagMatchMode:     "ANY",
+		SourceMode:       settings.SourceModeArr,
+		EnforceTagFilter: true,
+	})
+	if err != nil {
+		t.Fatalf("marshal tag filter: %v", err)
+	}
+	if err := env.settings.Set(ctx, settings.KeyTargetTagFilter, raw); err != nil {
+		t.Fatalf("set tag filter: %v", err)
+	}
+
+	target := "/media/tv/The Expanse/Season 01/S01E01.mkv"
+	jobID := seedHeldRescanJob(t, env.db, rowID, target)
+	if status, _ := rescanJobStatus(t, env.db, jobID); status != store.SyncJobHeld {
+		t.Fatalf("job before the rescan = %q, want %q", status, store.SyncJobHeld)
+	}
+
+	rec := env.post("/api/library/series/3/rescan")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST series rescan = %d, want 202 (body %s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeRescan(t, rec); body.Reread != "ok" {
+		t.Fatalf("reread = %q (%s), want ok", body.Reread, body.RereadError)
+	}
+
+	if status, reason := rescanJobStatus(t, env.db, jobID); status != store.SyncJobQueued {
+		t.Errorf("job after the rescan = %q (%s), want %q: the re-read made its target eligible",
+			status, reason, store.SyncJobQueued)
+	}
+}

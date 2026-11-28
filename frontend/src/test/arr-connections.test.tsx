@@ -386,7 +386,173 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     expect(card.getByRole('button', { name: 'Test entered connection' })).toBeInTheDocument()
-    expect(card.getByText('Tests the values above; saving is separate.')).toBeInTheDocument()
+    expect(
+      card.getByText('Testing checks the values above without saving; Save tests first, then stores.'),
+    ).toBeInTheDocument()
+  })
+
+  it('suggests a kind-appropriate base URL on each card', async () => {
+    mockArrFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const radarr = await radarrCard()
+    expect(radarr.getByLabelText('Base URL')).toHaveAttribute(
+      'placeholder',
+      'http://radarr.local:7878',
+    )
+    expect(radarr.getByText(/e\.g\. http:\/\/192\.168\.1\.10:7878\./)).toBeInTheDocument()
+
+    const sonarr = await sonarrCard()
+    expect(sonarr.getByLabelText('Base URL')).toHaveAttribute(
+      'placeholder',
+      'http://sonarr.local:8989',
+    )
+    expect(sonarr.getByText(/e\.g\. http:\/\/192\.168\.1\.10:8989\./)).toBeInTheDocument()
+  })
+
+  it('does not PUT when the save-time draft test fails', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch({
+      instances: [
+        {
+          kind: 'radarr',
+          base_url: 'http://192.168.1.5:7878',
+          enabled: true,
+          api_key: '********abcd',
+        },
+      ],
+      testStatus: 502,
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByText('••••abcd')).toBeInTheDocument()
+
+    const card = await radarrCard()
+    const baseUrl = card.getByLabelText('Base URL')
+    await waitFor(() => expect(baseUrl).toHaveValue('http://192.168.1.5:7878'))
+    await user.clear(baseUrl)
+    await user.type(baseUrl, 'http://192.168.1.99:7878')
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(1),
+    )
+    expect(await card.findByRole('alert')).toHaveTextContent('arr settings are not configured')
+    // A failed ping is never followed by a write.
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+    expect(card.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('saves an unchanged base URL with a blank key without running a test', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch({
+      instances: [
+        {
+          kind: 'radarr',
+          base_url: 'http://192.168.1.5:7878',
+          enabled: true,
+          api_key: '********abcd',
+        },
+      ],
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByText('••••abcd')).toBeInTheDocument()
+
+    const card = await radarrCard()
+    await waitFor(() =>
+      expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878'),
+    )
+    await user.click(card.getByRole('switch', { name: 'Enabled' }))
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
+    // The stored key is reused server-side, so there is nothing to ping.
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    const body = JSON.parse(String(putsTo(fetchMock, '/api/settings/arr/radarr')[0][1]?.body)) as {
+      enabled: boolean
+      api_key?: string
+    }
+    expect(body.enabled).toBe(false)
+    expect(body.api_key).toBeUndefined()
+  })
+
+  it('refuses a blank base URL without testing or saving', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const card = await radarrCard()
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    // The blank URL is refused by validation before the save path is reached,
+    // so there is nothing to ping and nothing to persist.
+    expect(
+      await card.findByText(/Base URL must start with http:\/\/ or https:\/\//),
+    ).toBeInTheDocument()
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+  })
+
+  it('tests the draft before rotating a key on an unchanged base URL', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch({
+      instances: [
+        {
+          kind: 'radarr',
+          base_url: 'http://192.168.1.5:7878',
+          enabled: true,
+          api_key: '********abcd',
+        },
+      ],
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByText('••••abcd')).toBeInTheDocument()
+
+    const card = await radarrCard()
+    await waitFor(() =>
+      expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878'),
+    )
+    await user.type(card.getByLabelText('API key'), 'rotated-key-5678')
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
+    // A key in the field means a real change, so it is pinged before the write.
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(1)
+    const calls = fetchMock.mock.calls
+    const testIndex = calls.findIndex(
+      ([input, init]) =>
+        String(input) === '/api/settings/arr/radarr/test' && isMethod(init, 'POST'),
+    )
+    const saveIndex = calls.findIndex(
+      ([input, init]) => String(input) === '/api/settings/arr/radarr' && isMethod(init, 'PUT'),
+    )
+    expect(testIndex).toBeGreaterThanOrEqual(0)
+    expect(saveIndex).toBeGreaterThan(testIndex)
+    const putBody = JSON.parse(String(putsTo(fetchMock, '/api/settings/arr/radarr')[0][1]?.body))
+    expect(putBody.api_key).toBe('rotated-key-5678')
+  })
+
+  it('tests the draft before persisting it on a successful save', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const card = await radarrCard()
+    await user.type(await card.findByLabelText('Base URL'), 'http://192.168.1.10:7878')
+    await user.type(card.getByLabelText('API key'), 'abcd1234-secret')
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
+    const calls = fetchMock.mock.calls
+    const testIndex = calls.findIndex(
+      ([input, init]) =>
+        String(input) === '/api/settings/arr/radarr/test' && isMethod(init, 'POST'),
+    )
+    const saveIndex = calls.findIndex(
+      ([input, init]) => String(input) === '/api/settings/arr/radarr' && isMethod(init, 'PUT'),
+    )
+    expect(testIndex).toBeGreaterThanOrEqual(0)
+    expect(saveIndex).toBeGreaterThan(testIndex)
+    expect(await screen.findByText(/Saved Radarr connection/)).toBeInTheDocument()
   })
 
   it('names the product in the test success message', async () => {

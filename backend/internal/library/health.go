@@ -45,6 +45,32 @@ type healthResponse struct {
 	// the operator thinks in: films and shows (distinct series_id), not files.
 	CacheMovies int64 `json:"cache_movies"`
 	CacheSeries int64 `json:"cache_series"`
+	// Syncing is true while a scheduled or manual sync pass is running. It is
+	// additive: an old client ignores it, and a build without a poller reports
+	// false instead of omitting the key.
+	Syncing bool `json:"syncing"`
+}
+
+// SyncState is an optional Refresher extension: it reports whether a pass is
+// currently running. *arrsync.Poller implements it, so the health strip sees a
+// live pass without this package knowing the poller's wiring. A Refresher that
+// does not implement it degrades to false.
+type SyncState interface {
+	Syncing() bool
+}
+
+// syncing reports whether the wired refresher is mid-pass. No refresher (fresh
+// install, desktop build) or one that cannot report it is idle by definition.
+func (s *Service) syncing() bool {
+	refresher := s.refresherRef()
+	if refresher == nil {
+		return false
+	}
+	state, ok := refresher.(SyncState)
+	if !ok {
+		return false
+	}
+	return state.Syncing()
 }
 
 // handleHealth merges two sources into one list keyed by kind:
@@ -130,6 +156,7 @@ func (s *Service) handleHealth(w http.ResponseWriter, r *http.Request) {
 		CacheItems:  cacheItems,
 		CacheMovies: movies,
 		CacheSeries: series,
+		Syncing:     s.syncing(),
 	})
 }
 

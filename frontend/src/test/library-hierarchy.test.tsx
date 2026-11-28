@@ -134,6 +134,7 @@ type Fixtures = {
 const SERIES_SEASONS = /^\/api\/library\/series\/(\d+)\/seasons$/
 const SEASON_EPISODES = /^\/api\/library\/series\/(\d+)\/seasons\/(\d+)\/episodes$/
 const ITEM_RESCAN = /^\/api\/library\/items\/(\d+)\/rescan$/
+const SERIES_RESCAN = /^\/api\/library\/series\/(\d+)\/rescan$/
 
 function mockLibrary(fixtures: Fixtures) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -157,6 +158,10 @@ function mockLibrary(fixtures: Fixtures) {
     }
     const rescanMatch = ITEM_RESCAN.exec(url.pathname)
     if (rescanMatch && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+      return jsonResponse({ accepted: true, reread: 'ok' }, 202)
+    }
+    const seriesRescanMatch = SERIES_RESCAN.exec(url.pathname)
+    if (seriesRescanMatch && (init?.method ?? 'GET').toUpperCase() === 'POST') {
       return jsonResponse({ accepted: true, reread: 'ok' }, 202)
     }
     if (url.pathname === '/api/library/series') {
@@ -396,7 +401,7 @@ describe('library series drill-down (#56)', () => {
     const table = await screen.findByRole('table', { name: 'Episodes of season 2' })
     expect(within(table).getByText('S02E03')).toBeInTheDocument()
     expect(within(table).getByText('Office Olympics')).toBeInTheDocument()
-    expect(within(table).getByText('Eligible')).toBeInTheDocument()
+    expect(within(table).getByText('Ready')).toBeInTheDocument()
     expect(episodeCalls(fetchMock)).toHaveLength(1)
   })
 
@@ -537,19 +542,106 @@ describe('library series drill-down (#56)', () => {
   })
 })
 
+describe('library TV rescans (U4)', () => {
+  it('SeriesRescanPostsTheSeriesIdAndInvalidatesTheTree', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheSeries: 1,
+      series: () => ({ page: 1, pageSize: 50, total: 1, items: [series()] }),
+      seasons: { '7': [season(2, 22, 20)] },
+    })
+    await openTvShows(user)
+
+    const row = (await screen.findByText('The Office')).closest('tr') as HTMLElement
+    await user.click(within(row).getByRole('button', { name: 'Rescan' }))
+
+    await waitFor(() =>
+      expect(callsTo(fetchMock, '/api/library/series/7/rescan')).toHaveLength(1),
+    )
+    const posts = (
+      fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit | undefined]>
+    ).filter(
+      ([input, init]) =>
+        new URL(String(input), 'http://localhost').pathname === '/api/library/series/7/rescan' &&
+        (init?.method ?? 'GET').toUpperCase() === 'POST',
+    )
+    // 7 is the Sonarr series id the series row shows — not a cache row id.
+    expect(posts).toHaveLength(1)
+
+    // The rescan invalidates ['library','tv'] and ['library','health'], so both
+    // are read again without a manual reload.
+    await waitFor(() => {
+      expect(callsTo(fetchMock, '/api/library/series').length).toBeGreaterThanOrEqual(2)
+      expect(callsTo(fetchMock, '/api/library/health').length).toBeGreaterThanOrEqual(2)
+    })
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Rescan' })).toBeEnabled(),
+    )
+  })
+
+  it('EpisodeRescanPostsTheCacheIdAndInvalidatesTheTree', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheSeries: 1,
+      series: () => ({ page: 1, pageSize: 50, total: 1, items: [series()] }),
+      seasons: { '7': [season(2, 22, 20)] },
+      episodes: () => ({
+        seasonNumber: 2,
+        total: 22,
+        truncated: false,
+        items: [episode({ id: 913 })],
+      }),
+    })
+    await openTvShows(user)
+
+    await user.click(await screen.findByRole('button', { name: /The Office/ }))
+    await user.click(await screen.findByRole('button', { name: /Season 2/ }))
+
+    const row = (await screen.findByText('Office Olympics')).closest('tr') as HTMLElement
+    await user.click(within(row).getByRole('button', { name: 'Rescan' }))
+
+    await waitFor(() =>
+      expect(callsTo(fetchMock, '/api/library/items/913/rescan')).toHaveLength(1),
+    )
+    const posts = (
+      fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit | undefined]>
+    ).filter(
+      ([input, init]) =>
+        new URL(String(input), 'http://localhost').pathname === '/api/library/items/913/rescan' &&
+        (init?.method ?? 'GET').toUpperCase() === 'POST',
+    )
+    // 913 is the episode row's arr_library_cache.id, the id the item route takes.
+    expect(posts).toHaveLength(1)
+
+    await waitFor(() => expect(episodeCalls(fetchMock).length).toBeGreaterThanOrEqual(2))
+    await waitFor(() =>
+      expect(
+        within(screen.getByText('Office Olympics').closest('tr') as HTMLElement).getByRole(
+          'button',
+          { name: 'Rescan' },
+        ),
+      ).toBeEnabled(),
+    )
+  })
+})
+
 describe('eligibility badge (#56)', () => {
-  it('uses the three verdicts the queue page already uses', () => {
+  it('uses the shared Ready / Partial / Waiting for tag / No file vocabulary', () => {
     render(
       <div>
         <EligibilityBadge status="eligible" />
+        <EligibilityBadge status="partial" />
         <EligibilityBadge status="waiting_for_tags" />
         <EligibilityBadge status="missing_target" />
       </div>,
     )
 
-    expect(screen.getByText('Eligible')).toBeInTheDocument()
-    expect(screen.getByText('Waiting for tags')).toBeInTheDocument()
-    expect(screen.getByText('Missing target')).toBeInTheDocument()
+    expect(screen.getByText('Ready')).toBeInTheDocument()
+    expect(screen.getByText('Partial')).toBeInTheDocument()
+    expect(screen.getByText('Waiting for tag')).toBeInTheDocument()
+    expect(screen.getByText('No file')).toBeInTheDocument()
   })
 
   it('shows a dash when the server sent no verdict instead of guessing one', () => {

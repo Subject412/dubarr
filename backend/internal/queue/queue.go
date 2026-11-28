@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
@@ -81,6 +82,15 @@ type Service struct {
 	// with. Nil means the store; a test injects a counter to observe the
 	// mirror ladder's bound.
 	identifyPool identifyPoolFunc
+	// autoMatchRunning is the single-flight latch of EnqueueAutoMatch: at most
+	// one background ingest match runs at a time, so a scan pass never piles up
+	// goroutines behind a slow arr.
+	autoMatchRunning atomic.Bool
+	// retryCursor is the last unmatched row id RetryUnmatched visited, so the
+	// post-pass retry rotates through a large backlog instead of re-examining
+	// the same oldest window. Process-local by design (no migration): a restart
+	// resets it to the oldest row, which is the correct "start over" answer.
+	retryCursor atomic.Int64
 }
 
 // RegisterRoutes mounts:
@@ -154,6 +164,11 @@ type QueueItem struct {
 	// false the UI must ask the operator to pick one via search-library.
 	Matched      bool   `json:"matched"`
 	LibraryTitle string `json:"library_title"`
+	// ParseConfidence is how the match was made: "exact" for the automatic
+	// single-exact-candidate match, "manual" for an operator's pick. Empty for
+	// an unmatched row. It is provenance, not a match state: the match state
+	// above stays exactly the same for both.
+	ParseConfidence string `json:"parse_confidence,omitempty"`
 	// MatchState is the operator-facing split of Matched: unmatched (no arr
 	// target), matched_no_donor (a target exists but the row is not actionable)
 	// or ready (approvable right now). Invariant: MatchState is
@@ -511,6 +526,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			DonorCandidates:  donors,
 			Matched:          row.Matched,
 			LibraryTitle:     row.LibraryTitle,
+			ParseConfidence:  row.ParseConfidence,
 			MatchState:       matchState,
 			MatchReason:      matchReason,
 			MatchBlocker:     matchBlocker,

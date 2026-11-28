@@ -220,10 +220,10 @@ describe('watch restart notice', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
     await user.click(screen.getByRole('switch', { name: 'Case sensitive' }))
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
 
     expect(await screen.findByText('saved')).toBeInTheDocument()
     // The gate re-reads target.tag_filter on every classification, so an edit
@@ -321,19 +321,48 @@ describe('languages policy reference tokens', () => {
     })
     expect(savedPolicy(fetchMock).prefer_original_language).toBe(false)
   })
+
+  // U6: the arr original is always used, so the switch and its tip are gone
+  // while the stored key remains in the payload for old clients.
+  it('offers no original-language-from-*arr switch', async () => {
+    mockLanguagesFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
+
+    expect(screen.queryByRole('switch', { name: /original language from/i })).toBeNull()
+    expect(screen.queryByLabelText(/about original language from/i)).toBeNull()
+    // The neighbouring switch is still there, so absence is a removal, not a
+    // card that failed to render.
+    expect(
+      screen.getByRole('switch', { name: 'Prefer original language as reference' }),
+    ).toBeInTheDocument()
+  })
 })
 
 describe('mux options (retired keep_bak switch)', () => {
+  // The Mux card posts the whole `storage.paths` row beside `mux.options`, so
+  // this fixture holds a real one: an omitted section would let a regression
+  // that blanks a section the Mux card never rendered pass unnoticed.
+  const STORED_PATHS = {
+    watch_dir: '/watch',
+    vault_dir: '/vault',
+    work_dir: '/work',
+    output_dir: '',
+    media_roots: ['/media/movies'],
+  }
+  const STORED = {
+    'storage.paths': STORED_PATHS,
+    'mux.options': { output_mode: 'replace' as const },
+  }
+
   function mockMuxFetch(): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
-        return jsonResponse({ settings: {} })
+        return jsonResponse({ settings: STORED })
       }
       if (url.includes('/api/settings')) {
-        return jsonResponse({
-          settings: { 'mux.options': { output_mode: 'replace' } },
-        })
+        return jsonResponse({ settings: STORED })
       }
       return jsonResponse({ error: 'unexpected' }, 404)
     })
@@ -358,10 +387,14 @@ describe('mux options (retired keep_bak switch)', () => {
 
     const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
     const body = JSON.parse(String(put?.[1]?.body)) as {
-      settings: { 'mux.options': Record<string, unknown> }
+      settings: Record<string, unknown>
     }
-    expect(body.settings['mux.options']).not.toHaveProperty('keep_bak')
-    expect(body.settings['mux.options']).toEqual({ output_mode: 'replace' })
+    // The whole map is asserted: `mux.options` survives without `keep_bak` and
+    // the storage row the card never rendered comes back untouched.
+    expect(body.settings).toEqual({
+      'mux.options': { output_mode: 'replace' },
+      'storage.paths': STORED_PATHS,
+    })
   })
 
   // U10: the Matroska track title is derived from the language, so the operator
@@ -490,13 +523,13 @@ describe('tag match mode (ADR-0005)', () => {
     const user = userEvent.setup()
     const fetchMock = mockSettingsFetch('ANY')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
-    expect(await screen.findByRole('heading', { name: 'Process only files tagged as …' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
 
     const select = screen.getByLabelText('Tag match mode') as HTMLSelectElement
     expect(Array.from(select.options).map((option) => option.value)).toEqual(['ANY', 'ALL', 'REGEX'])
 
     await user.selectOptions(select, 'REGEX')
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -507,12 +540,12 @@ describe('tag match mode (ADR-0005)', () => {
     const user = userEvent.setup()
     const fetchMock = mockSettingsFetch('REGEX')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
-    expect(await screen.findByRole('heading', { name: 'Process only files tagged as …' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
 
     const select = screen.getByLabelText('Tag match mode') as HTMLSelectElement
     expect(select).toHaveValue('REGEX')
 
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -529,7 +562,7 @@ describe('tag match mode (ADR-0005)', () => {
     mockSettingsFetch('REGEX')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     // The rendered placeholder is the shared example itself, not a copy of it.
@@ -629,6 +662,7 @@ describe('setup wizard tag filter step', () => {
 
 describe('mux output destination', () => {
   type OutputMode = 'replace' | 'separate'
+  const OUTPUT_DIR = '/deliver'
 
   function muxSettings(outputMode: OutputMode) {
     return {
@@ -636,7 +670,7 @@ describe('mux output destination', () => {
         watch_dir: '/watch',
         vault_dir: '/vault',
         work_dir: '/work',
-        output_dir: '/deliver',
+        output_dir: OUTPUT_DIR,
         media_roots: [],
       },
       'mux.options': {
@@ -646,8 +680,8 @@ describe('mux output destination', () => {
   }
 
   /**
-   * `current` is echoed back on PUT, the way the real endpoint replaces the
-   * whole envelope, so a save re-seeds every card from the new settings.
+   * `current` is echoed back on PUT, the way the real endpoint applies the map
+   * and replaces the whole envelope, so a save re-seeds every card.
    */
   function mockMuxFetch(outputMode: OutputMode = 'replace'): ReturnType<typeof vi.fn> {
     let current: Record<string, unknown> = muxSettings(outputMode)
@@ -667,17 +701,25 @@ describe('mux output destination', () => {
     return fetchMock
   }
 
-  function savedSection(fetchMock: ReturnType<typeof vi.fn>, key: string) {
-    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
-    expect(put).toBeDefined()
-    const body = JSON.parse(String(put?.[1]?.body)) as {
-      settings: Record<string, Record<string, unknown>>
-    }
-    return body.settings[key]
+  function savedSections(fetchMock: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
+    const puts = fetchMock.mock.calls.filter(([, init]) => isMethod(init, 'PUT'))
+    expect(puts.length).toBeGreaterThan(0)
+    return puts.map(([, init]) => {
+      const body = JSON.parse(String(init?.body)) as { settings: Record<string, unknown> }
+      return body.settings
+    })
   }
 
-  function storageCard(): HTMLElement {
-    const element = document.getElementById(settingsSectionId('storage.paths'))
+  function lastSections(fetchMock: ReturnType<typeof vi.fn>) {
+    return savedSections(fetchMock).at(-1) as Record<string, Record<string, unknown>>
+  }
+
+  function putCount(fetchMock: ReturnType<typeof vi.fn>): number {
+    return fetchMock.mock.calls.filter(([, init]) => isMethod(init, 'PUT')).length
+  }
+
+  function card(sectionKey: 'mux.options' | 'storage.paths'): HTMLElement {
+    const element = document.getElementById(settingsSectionId(sectionKey))
     expect(element).not.toBeNull()
     return element as HTMLElement
   }
@@ -695,60 +737,103 @@ describe('mux output destination', () => {
     await user.selectOptions(mode, 'separate')
     await user.click(screen.getByLabelText('Save Mux options'))
 
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true))
-    expect(savedSection(fetchMock, 'mux.options')).toMatchObject({
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    expect(lastSections(fetchMock)['mux.options']).toMatchObject({
       output_mode: 'separate',
     })
   })
 
-  it('saves the mux output folder with the section', async () => {
-    const user = userEvent.setup()
-    const fetchMock = mockMuxFetch('separate')
-    renderWithProviders(<SettingsPage />, { route: '/settings' })
-
-    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
-    const field = screen.getByLabelText('Mux output folder')
-    expect(field).toHaveValue('/deliver')
-    await user.clear(field)
-    await user.type(field, '/deliver/new')
-    await user.click(screen.getByLabelText('Save Storage paths'))
-
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true))
-    expect(savedSection(fetchMock, 'storage.paths')).toMatchObject({
-      watch_dir: '/watch',
-      vault_dir: '/vault',
-      work_dir: '/work',
-      output_dir: '/deliver/new',
-      media_roots: [],
-    })
-  })
-
-  it('omits the mux output folder entirely when the saved mode is replace', async () => {
+  it('leaves Storage paths and omits the folder from Mux options under replace', async () => {
     mockMuxFetch('replace')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
 
-    const card = storageCard()
-    // A control that does not apply must be absent, not greyed out: no label,
-    // no input, no disabled placeholder and no help trigger.
-    expect(within(card).queryByLabelText('Mux output folder')).toBeNull()
+    // The control moved out of Storage paths ...
+    expect(within(card('storage.paths')).queryByLabelText('Mux output folder')).toBeNull()
+    // ... and a mode that does not write to it renders nothing at all: no
+    // label, no input, no disabled placeholder and no help trigger.
+    expect(within(card('mux.options')).queryByLabelText('Mux output folder')).toBeNull()
     expect(document.getElementById('path-mux-output-folder')).toBeNull()
     expect(screen.queryByRole('button', { name: 'About Mux output folder' })).toBeNull()
-    // Only the three unconditional path fields render, so the folder is gone
-    // rather than present-and-disabled.
-    expect(card.querySelectorAll('input[id^="path-"]')).toHaveLength(3)
-    const textboxes = within(card).getAllByRole('textbox') as HTMLInputElement[]
-    expect(textboxes.some((input) => input.disabled)).toBe(false)
   })
 
-  it('shows the mux output folder with its stored value when the saved mode is separate', async () => {
+  it('reveals the folder only once separate is saved, not on the draft', async () => {
+    const user = userEvent.setup()
+    mockMuxFetch('replace')
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
+
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
+    // Visibility keys off the SAVED mode only: picking separate in the draft
+    // must not reveal a control for a mode that is not persisted yet.
+    expect(within(card('mux.options')).queryByLabelText('Mux output folder')).toBeNull()
+    expect(document.getElementById('path-mux-output-folder')).toBeNull()
+  })
+
+  it('shows the folder beside Output mode with its stored value under separate', async () => {
     mockMuxFetch('separate')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
-    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
 
-    const field = within(storageCard()).getByLabelText('Mux output folder')
-    expect(field).toHaveValue('/deliver')
+    const field = within(card('mux.options')).getByLabelText('Mux output folder')
+    expect(field).toHaveValue(OUTPUT_DIR)
     expect(field).toBeEnabled()
+    expect(within(card('storage.paths')).queryByLabelText('Mux output folder')).toBeNull()
+  })
+
+  it('saves storage.paths and mux.options together from the Mux card', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockMuxFetch('separate')
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
+
+    const field = within(card('mux.options')).getByLabelText('Mux output folder')
+    await user.clear(field)
+    await user.type(field, '/deliver/new')
+    await user.click(screen.getByLabelText('Save Mux options'))
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    // One request, one map: the folder and the mode that uses it cannot land
+    // apart, and every unrelated storage path is carried unchanged.
+    expect(putCount(fetchMock)).toBe(1)
+    expect(lastSections(fetchMock)).toEqual({
+      'storage.paths': {
+        watch_dir: '/watch',
+        vault_dir: '/vault',
+        work_dir: '/work',
+        output_dir: '/deliver/new',
+        media_roots: [],
+      },
+      'mux.options': { output_mode: 'separate' },
+    })
+  })
+
+  it('hides the folder on replace and keeps the stored value for the way back', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockMuxFetch('separate')
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
+
+    expect(within(card('mux.options')).getByLabelText('Mux output folder')).toHaveValue(OUTPUT_DIR)
+
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'replace')
+    // Visibility follows the saved mode, so the unsaved draft does not hide it.
+    expect(screen.getByLabelText('Mux output folder')).toBeInTheDocument()
+    await user.click(screen.getByLabelText('Save Mux options'))
+
+    await waitFor(() => expect(screen.queryByLabelText('Mux output folder')).toBeNull())
+    // Hidden, not cleared: the value still rides along in storage.paths.
+    expect(lastSections(fetchMock)['storage.paths']).toMatchObject({
+      output_dir: OUTPUT_DIR,
+    })
+
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
+    await user.click(screen.getByLabelText('Save Mux options'))
+    expect(await screen.findByLabelText('Mux output folder')).toHaveValue(OUTPUT_DIR)
   })
 
   it('still saves the stored output_dir while the field is hidden', async () => {
@@ -763,32 +848,15 @@ describe('mux output destination', () => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )
 
-    // The draft keeps the value; hiding the control only drops it from the DOM.
-    expect(savedSection(fetchMock, 'storage.paths')).toMatchObject({
+    // The Storage card keeps the row whole; hiding the Mux control only drops
+    // it from the DOM.
+    expect(lastSections(fetchMock)['storage.paths']).toMatchObject({
       watch_dir: '/watch',
       vault_dir: '/vault',
       work_dir: '/work',
-      output_dir: '/deliver',
+      output_dir: OUTPUT_DIR,
       media_roots: [],
     })
-  })
-
-  it('reveals the folder only once separate is saved, keeping the stored value', async () => {
-    const user = userEvent.setup()
-    const fetchMock = mockMuxFetch('replace')
-    renderWithProviders(<SettingsPage />, { route: '/settings' })
-    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
-
-    // The unsaved draft does not move the control: it follows the saved mode.
-    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
-    expect(screen.queryByLabelText('Mux output folder')).toBeNull()
-
-    await user.click(screen.getByLabelText('Save Mux options'))
-    await waitFor(() =>
-      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
-    )
-
-    expect(await screen.findByLabelText('Mux output folder')).toHaveValue('/deliver')
   })
 })
 
@@ -887,12 +955,12 @@ describe('processing filter (issue #9)', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
     const card = filterCard()
     expect(
       within(card).getByText(
-        'Which files the Processing Gate admits: tags in the Target filename, Radarr/Sonarr tags and root folders, or both. Donor ingestion is never gated.',
+        'Which files the Processing Gate admits: tags in the Target filename, Radarr/Sonarr tags and root folders, or both. Tag criteria are always enforced when any are set. Donor ingestion is never gated.',
       ),
     ).toBeInTheDocument()
     expect(within(card).queryByText(/Tdarr/i)).toBeNull()
@@ -922,12 +990,54 @@ describe('processing filter (issue #9)', () => {
     })
   })
 
+  it('always enforces: the Enforce toggle is gone and the copy says so', async () => {
+    mockFilterFetch({ ...storedFilter, source_mode: 'arr' })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(
+      await screen.findByRole('heading', { name: 'Target selection' }),
+    ).toBeInTheDocument()
+    const card = filterCard()
+    // ADR-0012: enforcement is always on, so there is no switch to turn it off.
+    expect(screen.queryByLabelText('Enforce tag filter')).toBeNull()
+    expect(screen.queryByRole('switch', { name: /enforce/i })).toBeNull()
+    expect(
+      within(card).getByText(/Tag criteria are always enforced when any are set/i),
+    ).toBeInTheDocument()
+    expect(
+      within(card).getByText(/has not matched to a Radarr\/Sonarr title are rejected/i),
+    ).toBeInTheDocument()
+    // Targets only: donor ingestion stays ungated.
+    expect(within(card).getByText(/Donor ingestion is never gated/i)).toBeInTheDocument()
+  })
+
+  it('keeps a stored enforce_tag_filter=false in the payload and offers no Enforce control', async () => {
+    const user = userEvent.setup()
+    const stored = { ...storedFilter, enforce_tag_filter: false }
+    const fetchMock = mockFilterFetch(stored)
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(
+      await screen.findByRole('heading', { name: 'Target selection' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByLabelText('Enforce tag filter')).toBeNull()
+    expect(screen.queryByRole('switch', { name: /enforce/i })).toBeNull()
+
+    await user.click(screen.getByLabelText('Save Target selection'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+    // The gate ignores the flag on read; the payload preserves it so the stored
+    // JSON shape does not drift (ADR-0012).
+    expect(savedFilter(fetchMock).enforce_tag_filter).toBe(false)
+  })
+
   it('TestTagSourceCanBeChosen: the select offers filename, arr and both and each choice is saved', async () => {
     const user = userEvent.setup()
     const fetchMock = mockSavingFilterFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     const card = filterCard()
@@ -947,7 +1057,7 @@ describe('processing filter (issue #9)', () => {
     // Filename mode shows only the filename criteria.
     expect(within(card).queryByLabelText('Add required *arr tag')).toBeNull()
 
-    const save = screen.getByLabelText('Save Process only files tagged as …')
+    const save = screen.getByLabelText('Save Target selection')
     for (const mode of ['arr', 'both', 'filename']) {
       // Let the previous save settle before touching the draft again.
       await waitFor(() => expect(save).toBeEnabled())
@@ -969,14 +1079,14 @@ describe('processing filter (issue #9)', () => {
     const fetchMock = mockSavingFilterFetch()
     const view = renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     await user.selectOptions(screen.getByLabelText('Tag source'), 'both')
     await user.type(screen.getByLabelText('Add required *arr tag'), 'Polish Dubbing{Enter}')
     await user.type(screen.getByLabelText('Add excluded *arr tag'), 'cam{Enter}')
     await user.type(screen.getByLabelText('Add root folder'), '/media/movies{Enter}')
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => expect(putCount(fetchMock)).toBe(1))
 
     expect(savedFilter(fetchMock)).toEqual({
@@ -991,7 +1101,7 @@ describe('processing filter (issue #9)', () => {
     view.unmount()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
     const card = filterCard()
     expect(within(card).getByLabelText('Tag source')).toHaveValue('both')
@@ -1012,7 +1122,7 @@ describe('processing filter (issue #9)', () => {
     const fetchMock = mockSavingFilterFetch(stored)
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     const card = filterCard()
@@ -1024,7 +1134,7 @@ describe('processing filter (issue #9)', () => {
     // Hidden, not cleared: the arr editors disappear but their values stay in the draft.
     expect(within(card).queryByLabelText('Add required *arr tag')).toBeNull()
 
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => expect(putCount(fetchMock)).toBe(1))
     expect(savedFilter(fetchMock)).toEqual({ ...stored, source_mode: 'filename' })
     await waitFor(() => expect(screen.getByText('saved')).toBeInTheDocument())
@@ -1040,7 +1150,7 @@ describe('processing filter (issue #9)', () => {
     mockSavingFilterFetch({ ...storedFilter, source_mode: 'arr' })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     const card = filterCard()
@@ -1062,11 +1172,11 @@ describe('processing filter (issue #9)', () => {
     const fetchMock = mockFilterFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(
-      await screen.findByRole('heading', { name: 'Process only files tagged as …' }),
+      await screen.findByRole('heading', { name: 'Target selection' }),
     ).toBeInTheDocument()
 
     await user.selectOptions(screen.getByLabelText('Tag match mode'), 'REGEX')
-    await user.click(screen.getByLabelText('Save Process only files tagged as …'))
+    await user.click(screen.getByLabelText('Save Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -1450,6 +1560,7 @@ describe('setup wizard language help', () => {
   // under test.
   function mockWizardFetch(
     onSave: (settings: Record<string, unknown>) => Response = () => jsonResponse({ settings: {} }),
+    stored: Record<string, unknown> = {},
   ): ReturnType<typeof vi.fn> {
     let statusCalls = 0
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1471,7 +1582,7 @@ describe('setup wizard language help', () => {
         if (!('languages.policy' in settings)) return jsonResponse({ settings })
         return onSave(settings)
       }
-      if (url.includes('/api/settings')) return jsonResponse({ settings: {} })
+      if (url.includes('/api/settings')) return jsonResponse({ settings: stored })
       return jsonResponse({ error: `unexpected ${url}` }, 404)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -1492,13 +1603,17 @@ describe('setup wizard language help', () => {
     return user
   }
 
-  it('shows the reference presets and the same help as Settings on both lists', async () => {
+  it('hides the org preset once the default reference policy contains it', async () => {
     mockWizardFetch()
     renderWithProviders(<SetupPage />, { route: '/setup' })
     const user = await reachLanguagesStep()
 
-    // Presets: the two reserved tokens, with Settings' friendly labels.
-    expect(screen.getByRole('button', { name: 'org — original language from *arr' })).toBeInTheDocument()
+    // The shipped default already lists org, so offering it as a chip would be
+    // dead weight; the other token stays one click away.
+    expect(
+      screen.queryByRole('button', { name: 'org — original language from *arr' }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'all — any shared language' })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'About Target import languages' }))
@@ -1512,6 +1627,27 @@ describe('setup wizard language help', () => {
     expect(await screen.findByRole('tooltip')).toHaveTextContent(
       SETTINGS_HELP['languages.policy'].extra_reference_languages,
     )
+  })
+
+  it('adds org from the preset when the stored policy does not contain it', async () => {
+    mockWizardFetch(undefined, {
+      'languages.policy': {
+        target_import_languages: ['pl'],
+        extra_reference_languages: ['en'],
+        original_language_from_arr: true,
+        prefer_original_language: true,
+        exclude_commentary: true,
+        export_mode: 'rule_based',
+      },
+    })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachLanguagesStep()
+
+    await user.click(screen.getByRole('button', { name: 'org — original language from *arr' }))
+    expect(screen.getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'org — original language from *arr' }),
+    ).not.toBeInTheDocument()
   })
 
   it('shows the server error naming the rejected language next to the fields', async () => {

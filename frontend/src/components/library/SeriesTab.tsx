@@ -2,16 +2,49 @@ import { Fragment, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Alert, Button, Card, Input, Select, Spinner } from '../ui'
 import { cn } from '../../lib/cn'
-import { useDebouncedValue } from '../../lib/hooks'
-import { basename } from '../../lib/library'
+import { useDebouncedValue, queryKeys } from '../../lib/hooks'
+import { basename, rescanLibraryItem, rescanLibrarySeries } from '../../lib/library'
 import { api } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
+import { useRowRescan } from './useRowRescan'
 
 /** Page sizes the TV shows tab offers; the route clamps to the same maximum. */
 const PAGE_SIZES = [25, 50, 100, 200]
 const SERIES_PAGE_SIZE = 50
 /** The episode endpoint's own default page size. */
 const EPISODE_PAGE_SIZE = 200
+
+/** Rescan state is keyed by kind so a series and an episode id cannot collide. */
+const seriesKey = (id: number) => `series:${id}`
+const episodeKey = (id: number) => `episode:${id}`
+
+/** One row's Rescan button plus its inline verdict. */
+function RescanCell({
+  rescanning,
+  note,
+  title,
+  cellClassName = 'px-3 py-2',
+  onClick,
+}: {
+  rescanning: boolean
+  note?: string
+  title: string
+  cellClassName?: string
+  onClick: () => void
+}) {
+  return (
+    <td className={cellClassName}>
+      <Button variant="secondary" size="sm" disabled={rescanning} onClick={onClick} title={title}>
+        {rescanning ? 'Rescanning...' : 'Rescan'}
+      </Button>
+      {note && (
+        <p role="status" className="mt-1 max-w-64 text-xs text-amber-300">
+          {note}
+        </p>
+      )}
+    </td>
+  )
+}
 
 /** `S02E03`, the same code the Films tab shows for an episode row. */
 function episodeCode(season: number, episode: number): string {
@@ -26,6 +59,7 @@ function episodeCode(season: number, episode: number): string {
  */
 function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNumber: number }) {
   const [page, setPage] = useState(1)
+  const rescan = useRowRescan([queryKeys.libraryHealth, ['library', 'tv']])
 
   const episodes = useQuery({
     queryKey: ['library', 'tv', 'episodes', seriesId, seasonNumber, page],
@@ -75,7 +109,10 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
                   File
                 </th>
                 <th scope="col" className="px-3 pb-1 font-medium">
-                  Eligibility
+                  Sync status
+                </th>
+                <th scope="col" className="px-3 pb-1 font-medium">
+                  <span className="sr-only">Actions</span>
                 </th>
               </tr>
             </thead>
@@ -104,6 +141,14 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
                   <td className="px-3 py-2">
                     <EligibilityBadge status={episode.eligibility} />
                   </td>
+                  <RescanCell
+                    rescanning={rescan.inFlight.has(episodeKey(episode.id))}
+                    note={rescan.notes[episodeKey(episode.id)]}
+                    title="Asks Sonarr to rescan this episode's series and re-read the episode."
+                    onClick={() =>
+                      void rescan.start(episodeKey(episode.id), () => rescanLibraryItem(episode.id))
+                    }
+                  />
                 </tr>
               ))}
             </tbody>
@@ -206,6 +251,7 @@ export function SeriesTab() {
   const [pageSize, setPageSize] = useState(SERIES_PAGE_SIZE)
   const [page, setPage] = useState(1)
   const [openSeries, setOpenSeries] = useState<number | null>(null)
+  const rescan = useRowRescan([queryKeys.libraryHealth, ['library', 'tv']])
 
   const query = debouncedSearch.trim()
 
@@ -324,10 +370,13 @@ export function SeriesTab() {
                     Episodes with a file
                   </th>
                   <th scope="col" className="px-4 pb-2 font-medium">
-                    Eligibility
+                    Sync status
                   </th>
                   <th scope="col" className="px-4 pb-2 font-medium">
                     Instance
+                  </th>
+                  <th scope="col" className="px-4 pb-2 font-medium">
+                    <span className="sr-only">Actions</span>
                   </th>
                 </tr>
               </thead>
@@ -355,13 +404,27 @@ export function SeriesTab() {
                           {row.episode_file_count ?? 0} of {row.episode_count ?? 0}
                         </td>
                         <td className="px-4 py-3">
-                          <EligibilityBadge status={row.eligibility} />
+                          <EligibilityBadge
+                            status={row.eligibility}
+                            title={`${row.eligible_count ?? 0} of ${row.episode_count ?? 0} episodes ready`}
+                          />
                         </td>
                         <td className="px-4 py-3 text-xs text-zinc-400">{row.instance || '—'}</td>
+                        <RescanCell
+                          rescanning={rescan.inFlight.has(seriesKey(row.id))}
+                          note={rescan.notes[seriesKey(row.id)]}
+                          title="Asks Sonarr to rescan this series and re-read all of its episodes."
+                          cellClassName="px-4 py-3"
+                          onClick={() =>
+                            void rescan.start(seriesKey(row.id), () =>
+                              rescanLibrarySeries(row.id),
+                            )
+                          }
+                        />
                       </tr>
                       {open && (
                         <tr className="border-b border-ink-800/70 bg-ink-950/40">
-                          <td colSpan={6} className="px-4 py-3">
+                          <td colSpan={7} className="px-4 py-3">
                             <SeasonsPanel seriesId={row.id} />
                           </td>
                         </tr>

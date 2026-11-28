@@ -83,12 +83,9 @@ const TAG_SOURCE_HINTS: Record<TagSourceMode, string> = {
 function TagSourceFields({
   filter,
   onChange,
-  enforce,
 }: {
   filter: TargetTagFilter
   onChange: (next: TargetTagFilter) => void
-  /** A missing *arr row only blocks a file while the gate is enforced. */
-  enforce: boolean
 }) {
   const mode = filter.source_mode ?? 'filename'
   const arrActive = mode !== 'filename'
@@ -123,24 +120,18 @@ function TagSourceFields({
         <>
           {/* D-TAGS: arr/both with no stored criteria is a legitimate choice,
               not a broken form — an empty list matches every title the gate has
-              arr metadata for. Say so; never invent default tags. */}
-          {(noCriteria || enforce) && (
-            <div className="space-y-1.5 rounded-lg border border-ink-700 bg-ink-800/50 px-3 py-2 text-sm text-zinc-400">
-              {noCriteria && (
-                <p role="note" aria-label="Empty *arr criteria">
-                  No *arr criteria are stored, so this source matches every title Dubarr has
-                  matched to a Radarr/Sonarr entry. Add a required tag, an excluded tag or a root
-                  folder to narrow it — Dubarr does not fill in default tags.
-                </p>
-              )}
-              {enforce && (
-                <p>
-                  Files Dubarr has not matched to a Radarr/Sonarr title are rejected while
-                  enforcement is on.
-                </p>
-              )}
-            </div>
-          )}
+              arr metadata for. Say so; never invent default tags. Enforcement
+              is always on (ADR-0012), only a criterion can narrow it. */}
+          <div className="space-y-1.5 rounded-lg border border-ink-700 bg-ink-800/50 px-3 py-2 text-sm text-zinc-400">
+            {noCriteria && (
+              <p role="note" aria-label="Empty *arr criteria">
+                No *arr criteria are stored, so this source matches every title Dubarr has
+                matched to a Radarr/Sonarr entry. Add a required tag, an excluded tag or a root
+                folder to narrow it — Dubarr does not fill in default tags.
+              </p>
+            )}
+            <p>Files Dubarr has not matched to a Radarr/Sonarr title are rejected.</p>
+          </div>
           <StringListEditor
             label="Required *arr tags"
             inputLabel="Add required *arr tag"
@@ -174,6 +165,17 @@ function TagSourceFields({
       )}
     </>
   )
+}
+
+/**
+ * The Mux options card also owns the `storage.paths.output_dir` control — the
+ * folder `separate` writes to. Carrying both sections in the draft lets one
+ * save post them in a single map, so `settings.Apply` stores the folder and its
+ * mode in one transaction.
+ */
+type MuxSectionDraft = {
+  mux: MuxOptions
+  paths: StoragePaths
 }
 
 function Section<T extends object>({
@@ -475,12 +477,23 @@ export function SettingsPage() {
     [syncDefaultsBase, presetPress],
   )
 
-  // The Mux output folder is a `storage.paths` setting, so its control stays in
-  // the Storage card, but it only applies when the SAVED mux options write to a
-  // separate folder. The mode is read from the page data (what every card is
-  // seeded from), never from the mux card's unsaved draft: switching the mode
-  // hides or reveals the folder only after the Mux options card is saved.
+  // The Mux output folder is a `storage.paths` setting, but it only applies
+  // when the SAVED mux options write to a separate folder, so its control sits
+  // in the Mux card beside Output mode. The mode is read from the page data
+  // (what every card is seeded from), never from the mux card's unsaved draft:
+  // switching the mode hides or reveals the folder only after the Mux options
+  // card is saved, and hiding it never clears the stored value.
   const savedOutputMode = (data?.['mux.options'] as MuxOptions | undefined)?.output_mode ?? 'replace'
+
+  // Both sections the Mux card writes. The memo keeps the object identity
+  // stable: Section re-seeds its draft whenever the value prop changes.
+  const muxSection = useMemo<MuxSectionDraft>(
+    () => ({
+      mux: (data?.['mux.options'] as MuxOptions | undefined) ?? DEFAULTS['mux.options'],
+      paths: (data?.['storage.paths'] as StoragePaths | undefined) ?? DEFAULTS['storage.paths'],
+    }),
+    [data],
+  )
 
   // Category navigation lives in the URL (`/settings?section=<key>`) so the
   // location is shareable and browser back/forward keeps working. Cards are
@@ -537,6 +550,23 @@ export function SettingsPage() {
   }, [sectionsReady, setSearchParams])
 
   const save = (key: SettingsKey, value: object) => saveSettings.mutateAsync({ [key]: value })
+
+  /**
+   * The Mux card edits `mux.options` and one `storage.paths` field, so its save
+   * posts both sections in one map: one PUT, one server transaction. The rest
+   * of `storage.paths` comes from the current envelope, not from the card's
+   * page-load snapshot — a Storage save in between is not reverted. Only the
+   * field this card renders (`output_dir`) is taken from its draft.
+   */
+  const saveMuxSection = (_key: SettingsKey, value: MuxSectionDraft) =>
+    saveSettings.mutateAsync({
+      'mux.options': value.mux,
+      'storage.paths': {
+        ...((data?.['storage.paths'] as StoragePaths | undefined) ??
+          DEFAULTS['storage.paths']),
+        output_dir: value.paths.output_dir,
+      },
+    })
 
   /**
    * The two cards a preset press can touch. With a press staged the save carries
@@ -651,13 +681,6 @@ export function SettingsPage() {
                     value={draft.work_dir}
                     onChange={(work_dir) => update({ work_dir })}
                   />
-                  <PathField
-                    label="Mux output folder"
-                    help={settingsHelp('storage.paths', 'output_dir')}
-                    hidden={savedOutputMode === 'replace'}
-                    value={draft.output_dir ?? ''}
-                    onChange={(output_dir) => update({ output_dir })}
-                  />
                 </div>
                 <PathListEditor
                   label="Media roots"
@@ -721,12 +744,6 @@ export function SettingsPage() {
                   </Select>
                 </Field>
                 <Toggle
-                  label="Original language from *arr"
-                  help={settingsHelp('languages.policy', 'original_language_from_arr')}
-                  checked={draft.original_language_from_arr}
-                  onChange={(original_language_from_arr) => update({ original_language_from_arr })}
-                />
-                <Toggle
                   label="Prefer original language as reference"
                   help={settingsHelp('languages.policy', 'prefer_original_language')}
                   checked={draft.prefer_original_language}
@@ -752,7 +769,6 @@ export function SettingsPage() {
                 <TagSourceFields
                   filter={draft}
                   onChange={(next) => update(next)}
-                  enforce={draft.enforce_tag_filter}
                 />
                 <StringListEditor
                   label="Required filename tags"
@@ -796,12 +812,6 @@ export function SettingsPage() {
                       help={settingsHelp('target.tag_filter', 'tag_case_sensitive')}
                       checked={draft.tag_case_sensitive}
                       onChange={(tag_case_sensitive) => update({ tag_case_sensitive })}
-                    />
-                    <Toggle
-                      label="Enforce tag filter"
-                      help={settingsHelp('target.tag_filter', 'enforce_tag_filter')}
-                      checked={draft.enforce_tag_filter}
-                      onChange={(enforce_tag_filter) => update({ enforce_tag_filter })}
                     />
                   </div>
                 </div>
@@ -914,10 +924,10 @@ export function SettingsPage() {
             )}
           </Section>
 
-          <Section<MuxOptions>
+          <Section<MuxSectionDraft>
             sectionKey="mux.options"
-            value={(data['mux.options'] as MuxOptions) ?? DEFAULTS['mux.options']}
-            save={save}
+            value={muxSection}
+            save={saveMuxSection}
           >
             {(draft, update) => (
               <>
@@ -928,15 +938,31 @@ export function SettingsPage() {
                 >
                   <Select
                     id="mux-output-mode"
-                    value={draft.output_mode ?? 'replace'}
+                    value={draft.mux.output_mode ?? 'replace'}
                     onChange={(event) =>
-                      update({ output_mode: event.target.value === 'separate' ? 'separate' : 'replace' })
+                      update({
+                        mux: {
+                          ...draft.mux,
+                          output_mode:
+                            event.target.value === 'separate' ? 'separate' : 'replace',
+                        },
+                      })
                     }
                   >
                     <option value="replace">Replace the target in place</option>
                     <option value="separate">Write to the mux output folder</option>
                   </Select>
                 </Field>
+                {/* Keyed off the SAVED mode, so the control only appears once
+                    `separate` is persisted. It is part of storage.paths and its
+                    draft value survives being hidden. */}
+                <PathField
+                  label="Mux output folder"
+                  help={settingsHelp('storage.paths', 'output_dir')}
+                  hidden={savedOutputMode !== 'separate'}
+                  value={draft.paths.output_dir ?? ''}
+                  onChange={(output_dir) => update({ paths: { ...draft.paths, output_dir } })}
+                />
                 {/* U10: the track title is not a setting. Nothing to configure. */}
                 <p className="text-xs text-zinc-500">
                   The new track is named after its language (Polish, French …) and tagged{' '}

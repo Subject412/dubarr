@@ -22,7 +22,7 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
   'storage.paths': { watch_dir: '', vault_dir: '', work_dir: '', output_dir: '', media_roots: [] },
   'languages.policy': {
     target_import_languages: ['pl'],
-    extra_reference_languages: ['en'],
+    extra_reference_languages: ['org'],
     original_language_from_arr: true,
     prefer_original_language: true,
     exclude_commentary: true,

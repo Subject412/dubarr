@@ -146,8 +146,8 @@ The origin of a Processing Gate criterion: `filename` (tags in the Target's base
 _Avoid_: gate mode
 
 **Eligibility Status**:
-A target's state: eligible (all required criteria present), waiting_for_tags (criteria missing, blocked while enforced), or missing_target (no file found).
-_Avoid_: tag status
+A target's state, shown in the library as **Sync status**: **Ready** (`eligible` — all required criteria present), **Waiting for tag** (`waiting_for_tags` — criteria missing, blocked while enforced), or **No file** (`missing_target` — no target file found). A series row is an aggregate of its episodes and may also read **Partial** when at least one episode is eligible and at least one is not.
+_Avoid_: tag status, eligibility
 
 ### Arr connections & library
 
@@ -157,7 +157,7 @@ _Avoid_: test connection, ping
 
 **Library Health**:
 The per-instance sync state shown to the operator: never synced, failed (the last attempt did not succeed), or up to date. It answers whether the cached arr library can be trusted, separately from whether any donors are waiting.
-_Avoid_: sync status, arr status
+_Avoid_: arr status, library status (the per-title column owns "Sync status")
 
 **Last Seen At**:
 The time an arr library item was last present in a completed sync pass; an item missing from the cache has not been observed, which is distinct from having been deleted in arr.
@@ -179,14 +179,18 @@ _Avoid_: reason, error code
 
 **Identify**:
 An operator-initiated lookup that returns ranked candidates for a queue card: first what the card's own arr instance parses from the release name, then what dubarr's own mirror matches by name. Identify only suggests; a separate explicit pick persists the match, and the server never chooses on the operator's behalf. A name the parser cannot read still yields mirror candidates — a release-name convention the parser rejects must not leave the operator with an empty screen.
-_Avoid_: auto-match, guess
+_Avoid_: guess
+
+**Automatic Match**:
+A match written without the operator, only when exactly one candidate is exact: movie title and year, or episode title and season/episode (with the parsed year absent or equal to the series year). It is recorded as `exact`, never overwrites a manual match, never picks a tie, and an operator pick may replace it — approval stays explicit.
+_Avoid_: auto-identify, fuzzy match
 
 **Mirror Match**:
 An identify candidate found in dubarr's own mirrored library instead of derived from the arr parser, recorded as `matched_by: mirror` and scored no higher than 0.5 so a parsed hit always outranks it. It exists for the names a parser refuses: a narrow-release dub with no year, an unknown group tag, a title in another language. A transport failure still offers mirror matches; only a failed parse *and* an empty mirror is an error.
 _Avoid_: fallback, fuzzy match
 
 **Parse Confidence**:
-How a queue row's library match was established. The only value recorded today is `manual` — an operator chose the item by hand — and that is deliberately distinct from a parser-derived match. The other values the schema reserves (`exact`, `ambiguous`, `unmatched`) name parser outcomes and no code path writes them yet.
+How a queue row's library match was established: `manual` (an operator chose the item by hand) or `exact` (the Automatic Match found exactly one exact candidate). The schema also reserves `ambiguous` and `unmatched`; no code path writes them yet.
 _Avoid_: score, match percent
 
 ### Output and processing

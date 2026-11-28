@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Alert, Badge, Button, PageHeader, Spinner } from '../components/ui'
 import { cn } from '../lib/cn'
 import {
-  fetchLibraryHealth,
   healthState,
   LibraryRefreshError,
   refreshLibrary,
@@ -12,21 +11,46 @@ import {
   type LibraryHealthResponse,
   type LibraryKind,
 } from '../lib/library'
+import { queryKeys, useLibraryHealth } from '../lib/hooks'
 import { MoviesTab } from '../components/library/MoviesTab'
 import { SeriesTab } from '../components/library/SeriesTab'
+
+/**
+ * Hover affordance for a control the server has disabled mid-pass. A `title`
+ * on a disabled button never fires a tooltip, so the wrapper carries it; the
+ * wrapper exists only while a pass runs, and the button keeps its own
+ * accessible name from its text.
+ */
+function SyncTooltip({ syncing, children }: { syncing: boolean; children: ReactNode }) {
+  // Always mounted, so the button keeps its DOM node and keyboard focus when a
+  // pass ends; only the tooltip text is conditional.
+  return (
+    <span className="inline-flex" title={syncing ? 'Sync in progress' : undefined}>
+      {children}
+    </span>
+  )
+}
 
 /** One instance's last-sync state; a disabled connection stays visible but muted. */
 function HealthCard({
   instance,
   onRefresh,
+  pending,
   syncing,
 }: {
   instance: LibraryHealthInstance
   onRefresh: () => void
+  /** This instance's own refresh request is in flight. */
+  pending: boolean
+  /** The server reports a sync pass is running (any kind). */
   syncing: boolean
 }) {
-  const state = healthState(instance)
+  // The live pass wins over the stored result: an instance that has never
+  // synced yet must read "Syncing…" while its first pass runs, not "Never
+  // synced". A disabled instance still reports Disabled (a pass skips it).
+  const state = healthState(instance, syncing)
   const failed = instance.last_ok === false
+  const inProgress = syncing && !instance.last_attempt_at
 
   return (
     <div
@@ -44,8 +68,11 @@ function HealthCard({
       <dl className="mt-2 space-y-1 text-xs text-zinc-500">
         <div className="flex items-center justify-between gap-2">
           <dt>Last attempt</dt>
-          <dd className="text-zinc-300" title={instance.last_attempt_at ?? 'Never attempted'}>
-            {relativeTime(instance.last_attempt_at)}
+          <dd
+            className="text-zinc-300"
+            title={instance.last_attempt_at ?? (syncing ? 'Sync in progress' : 'Never attempted')}
+          >
+            {inProgress ? 'In progress' : relativeTime(instance.last_attempt_at)}
           </dd>
         </div>
         <div className="flex items-center justify-between gap-2">
@@ -58,15 +85,17 @@ function HealthCard({
           {instance.last_error}
         </p>
       )}
-      <Button
-        variant="secondary"
-        size="sm"
-        className="mt-3"
-        disabled={syncing}
-        onClick={onRefresh}
-      >
-        {syncing ? 'Syncing...' : 'Refresh now'}
-      </Button>
+      <SyncTooltip syncing={syncing}>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="mt-3"
+          disabled={pending || syncing}
+          onClick={onRefresh}
+        >
+          {pending ? 'Syncing...' : 'Refresh now'}
+        </Button>
+      </SyncTooltip>
     </div>
   )
 }
@@ -77,6 +106,7 @@ function HealthStrip({
   onRefresh,
   pendingKind,
   note,
+  syncing,
 }: {
   health: LibraryHealthResponse | undefined
   error: Error | null
@@ -84,6 +114,8 @@ function HealthStrip({
   /** The kind whose refresh is in flight; '' = all, null = nothing pending. */
   pendingKind: LibraryKind | '' | null
   note: string | null
+  /** The server reports a sync pass is running (scheduled or manual). */
+  syncing: boolean
 }) {
   if (error) return <Alert>Could not read arr sync health: {error.message}</Alert>
   if (!health) return <Spinner label="Loading sync health" />
@@ -99,14 +131,16 @@ function HealthStrip({
             {health.cache_movies} {health.cache_movies === 1 ? 'movie' : 'movies'} ·{' '}
             {health.cache_series} series
           </p>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={pendingKind !== null}
-            onClick={() => onRefresh('')}
-          >
-            {pendingKind === '' ? 'Syncing...' : 'Refresh all'}
-          </Button>
+          <SyncTooltip syncing={syncing}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={pendingKind !== null || syncing}
+              onClick={() => onRefresh('')}
+            >
+              {pendingKind === '' ? 'Syncing...' : 'Refresh all'}
+            </Button>
+          </SyncTooltip>
         </div>
       </div>
       {note && (
@@ -124,7 +158,8 @@ function HealthStrip({
             <HealthCard
               key={`${instance.kind}-${instance.name}`}
               instance={instance}
-              syncing={pendingKind === instance.kind}
+              pending={pendingKind === instance.kind}
+              syncing={syncing}
               onRefresh={() => onRefresh(instance.kind)}
             />
           ))}
@@ -150,42 +185,48 @@ type LibraryTabId = (typeof libraryTabs)[number]['id']
 export function LibraryPage() {
   const [activeTab, setActiveTab] = useState<LibraryTabId>('movies')
 
-  const health = useQuery<LibraryHealthResponse, Error>({
-    queryKey: ['library', 'health'],
-    queryFn: fetchLibraryHealth,
-    retry: false,
-    staleTime: 10_000,
-  })
-
+  const health = useLibraryHealth()
   const queryClient = useQueryClient()
   const [pendingRefresh, setPendingRefresh] = useState<LibraryKind | '' | null>(null)
   const [refreshNote, setRefreshNote] = useState<string | null>(null)
-  const pollTimers = useRef<number[]>([])
-  // A 202 can land after unmount; scheduling a poll then would outlive the
-  // cleanup that already ran, so the effect below gates every new timer.
-  const mountedRef = useRef(true)
+  // The server's live pass flag. It disables every refresh button, not just
+  // the kind whose request is in flight: a scheduled pass or another tab's
+  // pass answers 409 `busy`, so the buttons must look unavailable too.
+  const syncing = health.data?.syncing === true
+  const wasSyncing = useRef(false)
 
-  // A pass lands after the 202, not with it: health and every library list are
-  // re-read a couple of times (~3 s apart) so the screen updates when the pass
-  // finishes and then polling stops. Nothing here outlives the page.
-  const clearRefreshPolls = () => {
-    for (const timer of pollTimers.current) window.clearTimeout(timer)
-    pollTimers.current = []
-  }
-  const invalidateLibrary = () =>
-    Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['library', 'health'] }),
-      queryClient.invalidateQueries({ queryKey: ['library', 'items'] }),
-      queryClient.invalidateQueries({ queryKey: ['library', 'tv'] }),
-    ])
+  // Stable across renders: the transition effect below must not re-run (and
+  // re-invalidate) just because the page re-rendered. queryClient is the only
+  // real dependency; the items/tv keys are literals and health uses the shared
+  // query key so its two readers cannot drift.
+  const invalidateLibrary = useCallback(
+    () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.libraryHealth }),
+        queryClient.invalidateQueries({ queryKey: ['library', 'items'] }),
+        queryClient.invalidateQueries({ queryKey: ['library', 'tv'] }),
+      ]),
+    [queryClient],
+  )
 
+  // A pass lands after the 202, not with it. The health query polls while the
+  // server reports `syncing`, and when that flag drops the pass has finished:
+  // re-read health and both library lists once so the completed sync (e.g.
+  // Sonarr's first pass) appears without a reload. No timers outlive the page.
+  //
+  // Ordering is safe without a delayed second read: the API clears `syncing`
+  // only after the pass committed its cache writes (endPass runs last), so a
+  // false read cannot beat the pass. These invalidations therefore refetch the
+  // final rows, once, on the transition.
   useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      clearRefreshPolls()
+    if (syncing) {
+      wasSyncing.current = true
+      return
     }
-  }, [])
+    if (!wasSyncing.current) return
+    wasSyncing.current = false
+    void invalidateLibrary()
+  }, [syncing, invalidateLibrary])
 
   const startRefresh = async (kind: LibraryKind | '') => {
     if (pendingRefresh !== null) return
@@ -193,28 +234,22 @@ export function LibraryPage() {
     setRefreshNote(null)
     try {
       await refreshLibrary(kind)
-      if (!mountedRef.current) return
-      clearRefreshPolls()
+      // Reading health straight after the 202 picks up the live `syncing`
+      // flag, which keeps the poll going until the pass ends.
       await invalidateLibrary()
-      // The awaits above may have outlived the page: a timer scheduled now
-      // would never be cleared, so drop anything created in that window.
-      if (!mountedRef.current) {
-        clearRefreshPolls()
-        return
-      }
-      for (const delay of [3000, 6000]) {
-        pollTimers.current.push(
-          window.setTimeout(() => {
-            void invalidateLibrary()
-          }, delay),
-        )
-      }
     } catch (error) {
       // A 409 is a decision, not a failure to retry: name the reason inline.
       if (error instanceof LibraryRefreshError) {
         switch (error.code) {
           case 'busy':
-            setRefreshNote('A sync pass is already running.')
+            // Another pass (scheduled or another tab) already owns the slot:
+            // not an error, and the health read decides the presentation. A
+            // running pass reports `syncing: true`; if it finished in between
+            // the read reports idle and there is nothing to show. Either way
+            // the lists are re-read: a pass may have committed since the
+            // request, and they must not wait for a manual reload.
+            await queryClient.refetchQueries({ queryKey: queryKeys.libraryHealth })
+            await invalidateLibrary()
             break
           case 'not_configured':
             setRefreshNote('No arr instance is configured yet.')
@@ -248,6 +283,7 @@ export function LibraryPage() {
         onRefresh={(kind) => void startRefresh(kind)}
         pendingKind={pendingRefresh}
         note={refreshNote}
+        syncing={syncing}
       />
 
       <div

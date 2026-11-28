@@ -38,16 +38,14 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Reference Language candidates tried after the Original Language. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code. Use org for the arr-reported original or all for every shared language.',
     export_mode:
       'Rule based keeps the tracks the Export Policy selects; All tracks keeps every donor track, with beyond-policy tracks still needing explicit approval.',
-    original_language_from_arr:
-      'Use Radarr/Sonarr metadata to identify the Original Language, which becomes the first-choice Reference Language.',
     prefer_original_language:
       'Make the arr-reported Original Language the first-choice Reference Language unless it is a Target Language (the dub being synchronized).',
     exclude_commentary:
-      'Commentary tracks never become the Reference Track or the Target track.',
+      'A track counts as commentary when the file marks it as commentary (Disposition.Comment) or its title contains "commentary". Commentary tracks are never imported as policy tracks and never used as a Reference Track; with this off they are offered only as opt-in extras.',
   },
   'target.tag_filter': {
     source_mode:
-      'Where the gate reads tags from. Filename tags are matched in the Target filename; *arr metadata is the Radarr/Sonarr tag labels and root folders the sync worker hands to every job; Both requires the filename tags AND the *arr criteria. An empty *arr list matches everything: with no criteria stored, every title Dubarr has matched to a Radarr/Sonarr entry passes that source and no default tag is filled in. Titles with no *arr match are rejected while enforcement is on.',
+      'Where the gate reads tags from. Filename tags are matched in the Target filename; *arr metadata is the Radarr/Sonarr tag labels and root folders the sync worker hands to every job; Both requires the filename tags AND the *arr criteria. An empty *arr list matches everything: with no criteria stored, every title Dubarr has matched to a Radarr/Sonarr entry passes that source and no default tag is filled in. Titles with no *arr match are rejected.',
     required_filename_tags:
       'Tags in the Target filename that make it eligible. The match mode decides how many of them must be present.',
     excluded_filename_tags:
@@ -61,8 +59,6 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
     tag_match_mode:
       "ANY: at least one required tag is present; ALL: every required tag is present; REGEX: each entry is compiled as a Go regular expression (RE2) and matched against the filename, not the folder path. Applies to the required tags of whichever sources are active. REGEX is RE2, not PCRE: backreferences (\\1) and lookaround ((?=…), (?<=…)) do not compile, so such an entry is refused when you save; a pattern stored before this check can never match, and the queue says why.",
     tag_case_sensitive: 'Match tags with exact letter case; off ignores case.',
-    enforce_tag_filter:
-      'Reject Targets that do not satisfy the filter. Donor ingestion into the Audio Vault is never gated.',
   },
   'security.options': {
     allow_force_tag_override:

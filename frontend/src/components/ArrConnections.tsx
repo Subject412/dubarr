@@ -24,7 +24,21 @@ import { Alert, Badge, Button, Card, Field, Input, Toggle } from './ui'
 
 const ARR_KINDS: readonly ArrConnectionKind[] = ['radarr', 'sonarr']
 
+/** Default listen port of each product, used only for the URL example. */
+const ARR_DEFAULT_PORT: Record<ArrConnectionKind, string> = { radarr: '7878', sonarr: '8989' }
+
 type Notice = { tone: 'success' | 'danger'; text: string; diagnostics?: string | null }
+
+/**
+ * Whether Save must ping the draft before persisting it. Stored secrets are
+ * never read or compared: a blank key field with an unchanged base URL means
+ * the server reuses the saved key (so flipping `enabled` while the arr is down
+ * still persists). A changed base URL, or any key in the field, is tested.
+ * Both arguments are already trimmed by the caller.
+ */
+function arrSaveNeedsTest(baseUrl: string, apiKey: string, storedBaseUrl?: string): boolean {
+  return !(apiKey === '' && baseUrl === (storedBaseUrl ?? '').trim())
+}
 
 /**
  * One Radarr or Sonarr connection. The API key field is write-only: it starts
@@ -39,6 +53,7 @@ function ArrConnectionCard({
   connection?: ArrConnection
 }) {
   const label = arrKindLabel(kind)
+  const port = ARR_DEFAULT_PORT[kind]
   const save = useSaveArrConnection()
   const remove = useDeleteArrConnection()
   const test = useTestArrConnection()
@@ -49,6 +64,7 @@ function ArrConnectionCard({
   const [baseUrlError, setBaseUrlError] = useState('')
   const [notice, setNotice] = useState<Notice | null>(null)
   const [dirty, setDirty] = useState(false)
+  const [saveStep, setSaveStep] = useState<'idle' | 'testing' | 'saving'>('idle')
   const lastConnection = useRef(connection)
 
   // A save/delete refetches the list and hands the card a new object. Adopt the
@@ -64,7 +80,8 @@ function ArrConnectionCard({
   }, [connection, dirty])
   // oxlint-enable react/set-state-in-effect
 
-  const onSave = () => {
+  const onSave = async () => {
+    if (saveStep !== 'idle') return
     setNotice(null)
     const check = validateArrBaseUrl(baseUrl)
     if (!check.ok) {
@@ -72,23 +89,53 @@ function ArrConnectionCard({
       return
     }
     setBaseUrlError('')
-    if (!connection && apiKey === '') {
+    if (!connection && apiKey.trim() === '') {
       setNotice({ tone: 'danger', text: 'API key is required when adding a connection.' })
       return
     }
-    const payload: ArrConnectionPayload = { base_url: baseUrl.trim(), enabled }
+    // Trim once: the skip rule, the draft ping and the PUT all see the same
+    // values, so a whitespace-only draft is blank everywhere and is never
+    // persisted as a key.
+    const draftBaseUrl = baseUrl.trim()
+    const draftKey = apiKey.trim()
+    const payload: ArrConnectionPayload = { base_url: draftBaseUrl, enabled }
     // A blank field must not overwrite the stored secret; omitting the field
     // leaves the server-side key untouched.
-    if (apiKey !== '') payload.api_key = apiKey
+    if (draftKey !== '') payload.api_key = draftKey
+
+    // Save is gated on the draft ping. The test endpoint persists nothing, so a
+    // failure here leaves the stored connection byte-identical.
+    if (arrSaveNeedsTest(draftBaseUrl, draftKey, connection?.base_url)) {
+      const testPayload: ArrConnectionTestPayload = { base_url: draftBaseUrl }
+      if (draftKey !== '') testPayload.api_key = draftKey
+      setSaveStep('testing')
+      try {
+        await test.mutateAsync({ kind, payload: testPayload })
+      } catch (error) {
+        setSaveStep('idle')
+        setNotice({
+          tone: 'danger',
+          text: arrErrorMessage(error),
+          diagnostics: arrDiagnosticsLine(error),
+        })
+        return
+      }
+    }
+
+    setSaveStep('saving')
     save.mutate(
       { kind, payload },
       {
         onSuccess: () => {
+          setSaveStep('idle')
           setDirty(false)
           setApiKey('')
           setNotice({ tone: 'success', text: `Saved ${label} connection.` })
         },
-        onError: (error) => setNotice({ tone: 'danger', text: arrErrorMessage(error) }),
+        onError: (error) => {
+          setSaveStep('idle')
+          setNotice({ tone: 'danger', text: arrErrorMessage(error) })
+        },
       },
     )
   }
@@ -168,7 +215,7 @@ function ArrConnectionCard({
 
       <Field
         label="Base URL"
-        hint="Include the scheme, e.g. http://192.168.1.10:7878."
+        hint={`Include the scheme, e.g. http://192.168.1.10:${port}.`}
         error={baseUrlError}
         help={settingsHelp('arr.connections', `${kind}_base_url`)}
         htmlFor={`arr-${kind}-base-url`}
@@ -177,7 +224,7 @@ function ArrConnectionCard({
           id={`arr-${kind}-base-url`}
           type="text"
           spellCheck={false}
-          placeholder="http://radarr.local:7878"
+          placeholder={`http://${kind}.local:${port}`}
           value={baseUrl}
           onChange={(event) => {
             setDirty(true)
@@ -218,7 +265,9 @@ function ArrConnectionCard({
         </Alert>
       )}
 
-      <p className="text-right text-xs text-zinc-500">Tests the values above; saving is separate.</p>
+      <p className="text-right text-xs text-zinc-500">
+        Testing checks the values above without saving; Save tests first, then stores.
+      </p>
 
       <div className="flex flex-wrap justify-end gap-2">
         <Button
@@ -226,17 +275,29 @@ function ArrConnectionCard({
           variant="ghost"
           size="sm"
           onClick={onTest}
-          disabled={test.isPending || baseUrl.trim() === ''}
+          disabled={test.isPending || saveStep !== 'idle' || baseUrl.trim() === ''}
         >
           {test.isPending ? 'Testing…' : 'Test entered connection'}
         </Button>
         {connection && (
-          <Button type="button" variant="danger" size="sm" onClick={onRemove} disabled={remove.isPending}>
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            onClick={onRemove}
+            disabled={remove.isPending || saveStep !== 'idle'}
+          >
             {remove.isPending ? 'Removing…' : 'Remove connection'}
           </Button>
         )}
-        <Button type="button" variant="secondary" size="sm" onClick={onSave} disabled={save.isPending}>
-          {save.isPending ? 'Saving…' : 'Save'}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={onSave}
+          disabled={saveStep !== 'idle' || save.isPending}
+        >
+          {saveStep === 'testing' ? 'Testing…' : saveStep === 'saving' ? 'Saving…' : 'Save'}
         </Button>
       </div>
     </div>

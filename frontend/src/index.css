@@ -80,6 +80,10 @@ body,
   --color-emerald-800: #a7f3d0;
   --color-emerald-900: #d1fae5;
   --color-emerald-950: #ecfdf5;
+  /* Partial is its own hue, so it must not read as the accent in either theme. */
+  --color-violet-300: #5b21b6;
+  --color-violet-700: #7c3aed;
+  --color-violet-900: #ede9fe;
   --color-amber-300: #92400e;
   --color-amber-500: #d97706;
   --color-amber-700: #f59e0b;

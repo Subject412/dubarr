@@ -571,6 +571,103 @@ func TestBrowseStartSkipsMissingRoots(t *testing.T) {
 	}
 }
 
+// TestBrowseStartOrderAndSkippedEntries pins the documented candidate order
+// (watch_dir, vault_dir, work_dir, output_dir, media_roots) when more than one
+// root exists, and that empty or relative entries are skipped rather than used.
+func TestBrowseStartOrderAndSkippedEntries(t *testing.T) {
+	existing := func(t *testing.T, base, name string) string {
+		t.Helper()
+		dir := filepath.Join(base, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		return dir
+	}
+	missing := func(base, name string) string { return filepath.Join(base, name) }
+	resolve := func(t *testing.T, dir string) string {
+		t.Helper()
+		want, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", dir, err)
+		}
+		return want
+	}
+
+	cases := []struct {
+		name  string
+		paths func(t *testing.T, base string) (settings.StoragePaths, string)
+	}{
+		{
+			name: "watch_dir wins over an existing media root",
+			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
+				watch := existing(t, base, "watch")
+				return settings.StoragePaths{
+					WatchDir:   watch,
+					MediaRoots: []string{existing(t, base, "media")},
+				}, watch
+			},
+		},
+		{
+			name: "the media root is used after the single roots are missing",
+			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
+				media := existing(t, base, "media")
+				return settings.StoragePaths{
+					WatchDir:   missing(base, "gone-watch"),
+					VaultDir:   missing(base, "gone-vault"),
+					WorkDir:    missing(base, "gone-work"),
+					OutputDir:  missing(base, "gone-output"),
+					MediaRoots: []string{media},
+				}, media
+			},
+		},
+		{
+			name: "empty and relative entries are skipped",
+			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
+				work := existing(t, base, "work")
+				return settings.StoragePaths{
+					WatchDir: "",
+					VaultDir: "relative/vault",
+					WorkDir:  work,
+				}, work
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			paths, want := tc.paths(t, base)
+			want = resolve(t, want)
+
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			raw, err := json.Marshal(paths)
+			if err != nil {
+				t.Fatalf("marshal storage.paths: %v", err)
+			}
+			// Written directly: the relative entry in the last case is deliberately
+			// not API-valid, and browseStart must still skip it defensively.
+			if _, err := st.DB.Exec(
+				`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
+				settings.KeyStoragePaths, string(raw)); err != nil {
+				t.Fatalf("seed storage.paths: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/system/browse", nil)
+			got, err := (&Service{store: settings.New(st.DB)}).browseStart(req)
+			if err != nil {
+				t.Fatalf("browseStart: %v", err)
+			}
+			if got != want {
+				t.Errorf("browseStart = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // A null section decodes into a no-op struct, which would silently zero the
 // safety switches (and, for storage.paths, clear every configured path).
 func TestSettingsPutRejectsNullSections(t *testing.T) {

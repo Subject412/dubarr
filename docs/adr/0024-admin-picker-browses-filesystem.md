@@ -29,6 +29,11 @@ be a directory", and error bodies that never echo a server path. What goes: the
 roots comparison and the symlink pruning that hid entries pointing outside a
 root.
 
+The handler reads `storage.paths` only when the request omits `path`, because
+that is the only time it needs a default. An explicit `path` therefore keeps
+working while the settings row is corrupt; that failure belongs to the default
+start, which answers 500 with a generic body rather than a path.
+
 Processing stays confined. Every job path — watch, vault, temp, mux destination —
 is still canonicalized, symlink-resolved and checked against the configured
 roots before anything is read or written. This ADR changes what the picker may

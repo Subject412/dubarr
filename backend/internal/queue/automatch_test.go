@@ -641,7 +641,7 @@ func TestAutoMatchMatchesByTmdbDespiteTitleSpelling(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityExact) {
 		t.Errorf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityExact)
 	}
-	if state := donor.Derive(donorObservation(got)); state == donor.StateNotInLibrary {
+	if state := donor.Derive(donorObservationFor(got)); state == donor.StateNotInLibrary {
 		t.Errorf("Derive = %q, the id match is still resting as not_in_library", state)
 	}
 }
@@ -736,7 +736,7 @@ func TestAutoMatchEpisodeByTvdb(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "episode" {
 		t.Fatalf("identity = %+v, want exact with media_type episode", got)
 	}
-	if state := donor.Derive(donorObservation(got)); state != donor.StateSeriesUnsupported {
+	if state := donor.Derive(donorObservationFor(got)); state != donor.StateSeriesUnsupported {
 		t.Errorf("Derive = %q, want %q", state, donor.StateSeriesUnsupported)
 	}
 }

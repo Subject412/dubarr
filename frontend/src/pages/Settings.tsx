@@ -16,13 +16,13 @@ import type {
   WatchOptions,
 } from '../lib/api'
 import { api } from '../lib/api'
-import { DEFAULT_SETTINGS as DEFAULTS, withLanguageGroups } from '../lib/defaults'
+import { currentStoragePaths, DEFAULT_SETTINGS as DEFAULTS, withLanguageGroups } from '../lib/defaults'
 import { useSaveSettings, useSettings } from '../lib/hooks'
 import { ORIGINAL_TOKEN_PRESETS, REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
 import { settingsHelp } from '../lib/settings-help'
 import { tagListHint } from '../lib/tag-filter-hint'
 import {
-  isSettingsSectionKey,
+  resolveSettingsSectionKey,
   SETTINGS_SECTIONS,
   settingsSection,
   settingsSectionId,
@@ -35,8 +35,8 @@ import {
   PRESET_POSITIONS_PCT,
   type PresetPress,
 } from '../lib/strategy'
-import { ArrConnectionsSection } from '../components/ArrConnections'
-import { PathField, PathListEditor } from '../components/PathPicker'
+import { ArrConnectionSection } from '../components/ArrConnections'
+import { PathField } from '../components/PathPicker'
 import { StrategyEditor } from '../components/StrategyEditor'
 import { ThemeSelector } from '../components/ThemeSelector'
 import { TranscodeRulesEditor } from '../components/TranscodeRulesEditor'
@@ -466,8 +466,14 @@ export function SettingsPage() {
     })
   }, [])
   const dirtyProps = { onDirtyChange: markSectionDirty }
-  const markArrConnectionsDirty = useCallback(
-    (next: boolean) => markSectionDirty('arr.connections', next),
+  // One stable handler per arr card, so a re-render does not re-report. Each
+  // kind is its own section: saving one cannot clear the other's dirty flag.
+  const arrDirtyHandlers = useMemo(
+    () =>
+      ({
+        radarr: (dirty: boolean) => markSectionDirty('arr.radarr', dirty),
+        sonarr: (dirty: boolean) => markSectionDirty('arr.sonarr', dirty),
+      }) as const,
     [markSectionDirty],
   )
   const dirty = dirtySections.size > 0
@@ -537,7 +543,8 @@ export function SettingsPage() {
   // only scrolled, never remounted, so unsaved drafts survive a switch.
   const [searchParams, setSearchParams] = useSearchParams()
   const sectionParam = searchParams.get('section')
-  const activeSection = isSettingsSectionKey(sectionParam) ? sectionParam : null
+  // A legacy `?section=arr.connections` link resolves to the Radarr card.
+  const activeSection = resolveSettingsSectionKey(sectionParam)
   const activeSectionRef = useRef<SettingsSectionKey | null>(activeSection)
   // URL writes made by the observer itself must not scroll the page again.
   const scrollFromObserver = useRef<SettingsSectionKey | null>(null)
@@ -589,6 +596,14 @@ export function SettingsPage() {
   const save = (key: SettingsKey, value: object) => saveSettings.mutateAsync({ [key]: value })
 
   /**
+   * Storage saves the four served fields and nothing else. A payload from an
+   * older build may still carry `media_roots`; echoing it back would be a 400
+   * on the server's strict decode, so the card never sends it.
+   */
+  const saveStorageSection = (_key: SettingsKey, value: StoragePaths) =>
+    saveSettings.mutateAsync({ 'storage.paths': currentStoragePaths(value) })
+
+  /**
    * The Mux card edits `mux.options` and one `storage.paths` field, so its save
    * posts both sections in one map: one PUT, one server transaction. The rest
    * of `storage.paths` comes from the current envelope, not from the card's
@@ -599,8 +614,9 @@ export function SettingsPage() {
     saveSettings.mutateAsync({
       'mux.options': value.mux,
       'storage.paths': {
-        ...((data?.['storage.paths'] as StoragePaths | undefined) ??
-          DEFAULTS['storage.paths']),
+        ...currentStoragePaths(
+          (data?.['storage.paths'] as StoragePaths | undefined) ?? DEFAULTS['storage.paths'],
+        ),
         output_dir: value.paths.output_dir,
       },
     })
@@ -692,7 +708,7 @@ export function SettingsPage() {
           <Section<StoragePaths>
             sectionKey="storage.paths"
             value={(data['storage.paths'] as StoragePaths) ?? DEFAULTS['storage.paths']}
-            save={save}
+            save={saveStorageSection}
             {...dirtyProps}
             onSaved={(saved, previous) => {
               if (saved.watch_dir !== previous.watch_dir) flagWatchRestart()
@@ -720,12 +736,6 @@ export function SettingsPage() {
                     onChange={(work_dir) => update({ work_dir })}
                   />
                 </div>
-                <PathListEditor
-                  label="Media roots"
-                  values={draft.media_roots ?? []}
-                  onChange={(media_roots) => update({ media_roots })}
-                  help={settingsHelp('storage.paths', 'media_roots')}
-                />
               </>
             )}
           </Section>
@@ -1062,7 +1072,8 @@ export function SettingsPage() {
             )}
           </Section>
 
-          <ArrConnectionsSection onDirtyChange={markArrConnectionsDirty} />
+          <ArrConnectionSection kind="radarr" onDirtyChange={arrDirtyHandlers.radarr} />
+          <ArrConnectionSection kind="sonarr" onDirtyChange={arrDirtyHandlers.sonarr} />
 
           <Section<ArrOptions>
             sectionKey="arr.options"

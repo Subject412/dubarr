@@ -56,9 +56,9 @@ describe('session expiry (IMP-2, MIN-2)', () => {
     })
     renderWithProviders(<App />, { route: '/login' })
 
-    expect(await screen.findByRole('heading', { name: 'Library' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
     expect(
-      screen.getByText('Browse titles, inspect tracks and start a sync job.'),
+      screen.getByText('Movies from Radarr, one tab per root folder. Dubarr mirrors this library read-only.'),
     ).toBeInTheDocument()
   })
 
@@ -107,7 +107,10 @@ describe('wizard dead ends (IMP-2c, MIN-3)', () => {
     expect(screen.getByRole('link', { name: /sign in/i })).toHaveAttribute('href', '/login')
   })
 
-  it('rejects a relative media root from stored settings before saving', async () => {
+  // 0.8 (#194): media roots are read from the arr now, not typed in. A legacy
+  // row can still be served, but the wizard neither shows an editor for it nor
+  // echoes it back: the server's strict decode rejects a PUT that sends it.
+  it('ignores a retired media_roots row and saves only the served storage fields', async () => {
     const user = userEvent.setup()
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -127,7 +130,7 @@ describe('wizard dead ends (IMP-2c, MIN-3)', () => {
               watch_dir: '/watch',
               vault_dir: '/vault',
               work_dir: '/work',
-              media_roots: ['relative/root'],
+              media_roots: ['/media/movies'],
             },
           },
         })
@@ -142,11 +145,22 @@ describe('wizard dead ends (IMP-2c, MIN-3)', () => {
     await user.type(screen.getByLabelText('Confirm password'), 'longenough')
     await user.click(screen.getByRole('button', { name: /create administrator/i }))
     expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+    expect(screen.queryByText('Media roots')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add folder…' })).toBeNull()
 
     await user.click(screen.getByRole('button', { name: /save & continue/i }))
+    expect(await screen.findByRole('heading', { name: 'Languages & tags' })).toBeInTheDocument()
 
-    expect(await screen.findByText(/must be absolute/i)).toBeInTheDocument()
-    expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(false)
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    expect(put).toBeDefined()
+    const body = JSON.parse(String(put?.[1]?.body)) as { settings: Record<string, unknown> }
+    expect(body.settings['storage.paths']).toEqual({
+      watch_dir: '/watch',
+      vault_dir: '/vault',
+      work_dir: '/work',
+      output_dir: '',
+    })
+    expect(String(put?.[1]?.body)).not.toContain('media_roots')
   })
 })
 

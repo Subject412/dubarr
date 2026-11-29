@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -60,9 +62,8 @@ func TestWireScannerIngestsDonorsUngated(t *testing.T) {
 		t.Fatalf("mkdir watch dir: %v", err)
 	}
 	storageRaw, err := json.Marshal(settings.StoragePaths{
-		WatchDir:   watchDir,
-		WorkDir:    filepath.Join(dir, "work"),
-		MediaRoots: []string{},
+		WatchDir: watchDir,
+		WorkDir:  filepath.Join(dir, "work"),
 	})
 	if err != nil {
 		t.Fatalf("marshal storage: %v", err)
@@ -255,9 +256,8 @@ func TestAutomaticProcessModeDoesNotApproveDonors(t *testing.T) {
 		t.Fatalf("mkdir watch dir: %v", err)
 	}
 	storageRaw, err := json.Marshal(settings.StoragePaths{
-		WatchDir:   watchDir,
-		WorkDir:    filepath.Join(dir, "work"),
-		MediaRoots: []string{},
+		WatchDir: watchDir,
+		WorkDir:  filepath.Join(dir, "work"),
 	})
 	if err != nil {
 		t.Fatalf("marshal storage: %v", err)
@@ -511,9 +511,9 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 }
 
 // TestArchivePlanForProjectsTheArrFolder is the hook-level half of P5: the
-// folder comes from the arr target and the configured media roots, the stem
-// from vault.naming, and a row without a target falls back to the vault root
-// instead of blocking the archive.
+// folder comes from the arr target and the library roots the mirror recorded,
+// the stem from vault.naming, and a row without a target falls back to the vault
+// root instead of blocking the archive.
 func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -534,13 +534,8 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 			t.Fatalf("mkdir %s: %v", p, err)
 		}
 	}
-	raw, err := json.Marshal(settings.StoragePaths{MediaRoots: []string{movies, tv}})
-	if err != nil {
-		t.Fatalf("marshal storage.paths: %v", err)
-	}
-	if err := ss.Set(ctx, settings.KeyStoragePaths, raw); err != nil {
-		t.Fatalf("set storage.paths: %v", err)
-	}
+	seedLibraryRoot(t, st, "movie", movies)
+	seedLibraryRoot(t, st, "episode", tv)
 
 	movieFolder := filepath.Join(movies, "Shrek (2001)")
 	movieJob := store.ImportExtractionJob{
@@ -548,7 +543,7 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 		TargetVideoPath: filepath.Join(movieFolder, "f.mkv"),
 		MediaFolderPath: movieFolder,
 	}
-	media, folder, stems, err := archivePlanFor(ctx, ss, "", movieJob, []extract.StagedTrack{
+	media, folder, stems, err := archivePlanFor(ctx, st, ss, "", movieJob, []extract.StagedTrack{
 		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
 	})
 	if err != nil {
@@ -569,7 +564,7 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 		MediaFolderPath: showFolder,
 		SeasonNumber:    &season, EpisodeNumber: &episode,
 	}
-	media, folder, stems, err = archivePlanFor(ctx, ss, "Epilogue", episodeJob, []extract.StagedTrack{
+	media, folder, stems, err = archivePlanFor(ctx, st, ss, "Epilogue", episodeJob, []extract.StagedTrack{
 		{Variant: "lektor", Codec: "ac3", Channels: "2.0"},
 	})
 	if err != nil {
@@ -585,7 +580,7 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 	// The target vanished between approval and extraction: archive at the root
 	// with the template stem rather than fail the row.
 	movieJob.TargetVideoPath = ""
-	media, folder, stems, err = archivePlanFor(ctx, ss, "", movieJob, []extract.StagedTrack{
+	media, folder, stems, err = archivePlanFor(ctx, st, ss, "", movieJob, []extract.StagedTrack{
 		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
 	})
 	if err != nil {
@@ -623,28 +618,27 @@ func TestArchivePlanForSkipsARootInsideTheVault(t *testing.T) {
 			t.Fatalf("mkdir %s: %v", p, err)
 		}
 	}
-	// Written straight to the row: Set refuses the nested shape since #192.1,
-	// and a row stored before that rule must still project safely.
-	row := func(roots ...string) {
-		raw, err := json.Marshal(settings.StoragePaths{
-			VaultDir: vaultDir, WorkDir: filepath.Join(dir, "work"), MediaRoots: roots,
-		})
-		if err != nil {
-			t.Fatalf("marshal storage.paths: %v", err)
-		}
-		if _, err := st.DB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(raw), settings.KeyStoragePaths); err != nil {
-			t.Fatalf("write storage.paths: %v", err)
-		}
+	// Roots come from the arr mirror (ADR-0025), not a setting. The vault dir
+	// is still a setting, because a mirror root nested with it must be skipped
+	// rather than projected into (#192.1).
+	storageRaw, err := json.Marshal(settings.StoragePaths{
+		VaultDir: vaultDir, WorkDir: filepath.Join(dir, "work"),
+	})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
 	}
 
-	row(nested)
+	seedLibraryRoot(t, st, "movie", nested)
 	nestedFolder := filepath.Join(nested, "Shrek (2001)")
 	job := store.ImportExtractionJob{
 		ID: 1, MediaType: "movie", Title: "Shrek", Year: 2001,
 		TargetVideoPath: filepath.Join(nestedFolder, "f.mkv"),
 		MediaFolderPath: nestedFolder,
 	}
-	media, folder, stems, err := archivePlanFor(ctx, ss, "", job, []extract.StagedTrack{
+	media, folder, stems, err := archivePlanFor(ctx, st, ss, "", job, []extract.StagedTrack{
 		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
 	})
 	if err != nil {
@@ -657,13 +651,13 @@ func TestArchivePlanForSkipsARootInsideTheVault(t *testing.T) {
 		t.Errorf("nested-root stems = %v, want the template stem", stems)
 	}
 
-	// The nested root is skipped, not the whole setting: an untainted root
-	// still projects its folder.
-	row(nested, movies)
+	// The nested root is skipped, not the whole set: an untainted root still
+	// projects its folder.
+	seedLibraryRoot(t, st, "movie", movies)
 	movieFolder := filepath.Join(movies, "Shrek (2001)")
 	job.TargetVideoPath = filepath.Join(movieFolder, "f.mkv")
 	job.MediaFolderPath = movieFolder
-	media, folder, _, err = archivePlanFor(ctx, ss, "", job, []extract.StagedTrack{
+	media, folder, _, err = archivePlanFor(ctx, st, ss, "", job, []extract.StagedTrack{
 		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
 	})
 	if err != nil {
@@ -701,9 +695,8 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 		}
 	}
 	storageRaw, err := json.Marshal(settings.StoragePaths{
-		VaultDir:   vaultDir,
-		WorkDir:    workDir,
-		MediaRoots: []string{movies},
+		VaultDir: vaultDir,
+		WorkDir:  workDir,
 	})
 	if err != nil {
 		t.Fatalf("marshal storage.paths: %v", err)
@@ -711,6 +704,7 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
 		t.Fatalf("set storage.paths: %v", err)
 	}
+	seedLibraryRoot(t, st, "movie", movies)
 	const movieTemplate = "{Title} ({Year}) [{ImdbId}]"
 	namingRaw, err := json.Marshal(settings.VaultNaming{
 		MovieTemplate:   movieTemplate,
@@ -732,7 +726,7 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 	staged := []extract.StagedTrack{{
 		Variant: "dubbing", Codec: "eac3", Channels: "5.1", ChannelCount: 6, Language: "pol",
 	}}
-	media, folder, stems, err := archivePlanFor(ctx, ss, "", job, staged)
+	media, folder, stems, err := archivePlanFor(ctx, st, ss, "", job, staged)
 	if err != nil {
 		t.Fatalf("archivePlanFor: %v", err)
 	}
@@ -877,10 +871,9 @@ func newExtractRig(t *testing.T) *extractRig {
 		t.Fatalf("mkdir media: %v", err)
 	}
 	raw, err := json.Marshal(settings.StoragePaths{
-		WatchDir:   rig.mediaDir,
-		VaultDir:   rig.vaultDir,
-		WorkDir:    rig.workDir,
-		MediaRoots: []string{rig.mediaDir},
+		WatchDir: rig.mediaDir,
+		VaultDir: rig.vaultDir,
+		WorkDir:  rig.workDir,
 	})
 	if err != nil {
 		t.Fatalf("marshal storage: %v", err)
@@ -888,7 +881,52 @@ func newExtractRig(t *testing.T) *extractRig {
 	if err := settingsStore.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
 		t.Fatalf("set storage: %v", err)
 	}
+	seedLibraryRoot(t, st, "movie", rig.mediaDir)
 	return rig
+}
+
+// seedLibraryRoot records a library root on an arr mirror row: the vault
+// projection reads its roots from arr_library_cache.root_folder_path now that
+// storage.paths.media_roots has retired (ADR-0025). A fixture that configured a
+// root but wrote no cache row would project outside_media_roots. The fixture
+// instance created when no instance of that kind exists is disabled, so nothing
+// here reaches an arr through it.
+func seedLibraryRoot(t *testing.T, st *store.Store, mediaType, root string) {
+	t.Helper()
+	ctx := context.Background()
+	kind := "radarr"
+	if mediaType == "episode" {
+		kind = "sonarr"
+	}
+	var instanceID int64
+	err := st.DB.QueryRowContext(ctx,
+		`SELECT id FROM arr_instances WHERE type = ? ORDER BY id LIMIT 1`, kind).Scan(&instanceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		res, ierr := st.DB.ExecContext(ctx,
+			`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
+			 VALUES ('fixture-roots', ?, 'http://fixture.invalid', X'00', '0000', 0)`, kind)
+		if ierr != nil {
+			t.Fatalf("insert fixture arr instance: %v", ierr)
+		}
+		if instanceID, ierr = res.LastInsertId(); ierr != nil {
+			t.Fatalf("fixture arr instance id: %v", ierr)
+		}
+	} else if err != nil {
+		t.Fatalf("read arr instance: %v", err)
+	}
+	// 0006 makes (instance, media type, external_item_id) unique. Arr ids are
+	// positive, so one below the current minimum is a free fixture id.
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, media_folder_path,
+		  root_folder_path, eligibility_status)
+		 VALUES (?, ?,
+		         (SELECT COALESCE(MIN(external_item_id), 0) - 1
+		            FROM arr_library_cache WHERE arr_instance_id = ? AND media_type = ?),
+		         'fixture root', ?, ?, 'missing_target')`,
+		instanceID, mediaType, instanceID, mediaType, root, root); err != nil {
+		t.Fatalf("seed library root %s: %v", root, err)
+	}
 }
 
 func (r *extractRig) startWorker(t *testing.T) {
@@ -1188,9 +1226,8 @@ func TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle(t *testing.T) {
 		}
 	}
 	storageRaw, err := json.Marshal(settings.StoragePaths{
-		VaultDir:   vaultDir,
-		WorkDir:    workDir,
-		MediaRoots: []string{mediaDir},
+		VaultDir: vaultDir,
+		WorkDir:  workDir,
 	})
 	if err != nil {
 		t.Fatalf("marshal storage.paths: %v", err)
@@ -1198,6 +1235,7 @@ func TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle(t *testing.T) {
 	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
 		t.Fatalf("set storage.paths: %v", err)
 	}
+	seedLibraryRoot(t, st, "episode", mediaDir)
 	target := filepath.Join(mediaDir, "tvseries", "Show", "Season 01", "e.mkv")
 	if err := os.WriteFile(target, []byte("target"), 0o644); err != nil {
 		t.Fatalf("write target: %v", err)

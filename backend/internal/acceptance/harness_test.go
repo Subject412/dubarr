@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -151,12 +152,11 @@ func newHarness(t *testing.T) *harness {
 	if err := h.ss.Seed(context.Background(), h.data); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
-	storageRaw, _ := json.Marshal(settings.StoragePaths{
-		WorkDir: h.work, VaultDir: h.vault, MediaRoots: []string{h.media},
-	})
+	storageRaw, _ := json.Marshal(settings.StoragePaths{WorkDir: h.work, VaultDir: h.vault})
 	if err := h.ss.Set(context.Background(), settings.KeyStoragePaths, storageRaw); err != nil {
 		t.Fatalf("set storage paths: %v", err)
 	}
+	seedLibraryRoot(t, st, "movie", h.media)
 	writer, err := vault.New(vault.Dependencies{Store: st, Settings: h.ss, DataDir: h.data})
 	if err != nil {
 		t.Fatalf("vault.New: %v", err)
@@ -214,6 +214,50 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// seedLibraryRoot records a library root on an arr mirror row: the vault
+// projection reads its roots from arr_library_cache.root_folder_path now that
+// storage.paths.media_roots has retired (ADR-0025). A fixture that configured a
+// root but wrote no cache row would project outside_media_roots. The fixture
+// instance created when no instance of that kind exists is disabled, so nothing
+// here reaches an arr through it.
+func seedLibraryRoot(t *testing.T, st *store.Store, mediaType, root string) {
+	t.Helper()
+	ctx := context.Background()
+	kind := "radarr"
+	if mediaType == "episode" {
+		kind = "sonarr"
+	}
+	var instanceID int64
+	err := st.DB.QueryRowContext(ctx,
+		`SELECT id FROM arr_instances WHERE type = ? ORDER BY id LIMIT 1`, kind).Scan(&instanceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		res, ierr := st.DB.ExecContext(ctx,
+			`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
+			 VALUES ('fixture-roots', ?, 'http://fixture.invalid', X'00', '0000', 0)`, kind)
+		if ierr != nil {
+			t.Fatalf("insert fixture arr instance: %v", ierr)
+		}
+		if instanceID, ierr = res.LastInsertId(); ierr != nil {
+			t.Fatalf("fixture arr instance id: %v", ierr)
+		}
+	} else if err != nil {
+		t.Fatalf("read arr instance: %v", err)
+	}
+	// 0006 makes (instance, media type, external_item_id) unique. Arr ids are
+	// positive, so one below the current minimum is a free fixture id.
+	if _, err := st.DB.ExecContext(ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, media_folder_path,
+		  root_folder_path, eligibility_status)
+		 VALUES (?, ?,
+		         (SELECT COALESCE(MIN(external_item_id), 0) - 1
+		            FROM arr_library_cache WHERE arr_instance_id = ? AND media_type = ?),
+		         'fixture root', ?, ?, 'missing_target')`,
+		instanceID, mediaType, instanceID, mediaType, root, root); err != nil {
+		t.Fatalf("seed library root %s: %v", root, err)
+	}
 }
 
 // insertInstance stores an arr instance. Disabled instances are the documented

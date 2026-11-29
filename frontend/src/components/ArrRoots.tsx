@@ -1,0 +1,130 @@
+import { useQueryClient } from '@tanstack/react-query'
+import type { ArrConnectionKind, LibraryRoot } from '../lib/api'
+import { arrKindLabel } from '../lib/arr-connections'
+import { queryKeys, useLibraryRoots } from '../lib/hooks'
+import { noRootsMessage, rootsUnavailableMessage } from '../lib/library'
+import { Alert, Button, Spinner } from './ui'
+
+/** Free space as the arr reports it; 0 means the arr did not report a figure. */
+function formatFreeSpace(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return 'free space unknown'
+  if (bytes < 1024) return `${bytes} B free`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value.toFixed(1)} ${units[unit]} free`
+}
+
+function titlesLabel(count: number): string {
+  return `${count} ${count === 1 ? 'title' : 'titles'}`
+}
+
+/**
+ * One detected root folder. Read-only on purpose: the arr owns the list, and a
+ * folder Dubarr cannot see is a mount fact, not a preference to edit away — so
+ * it keeps its row and gets the line naming the mount. The "" bucket is not a
+ * folder: it keeps only its "No root folder recorded" label, never the mount
+ * line, the stale line (the backend marks the bucket stale, but no arr ever
+ * reported it) or a warning dot.
+ */
+function RootRow({ root }: { root: LibraryRoot }) {
+  return (
+    <li className="space-y-1 rounded-lg border border-ink-800 bg-ink-950/40 px-3 py-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <code className="break-all font-mono text-xs text-zinc-200">
+          {root.path || 'No root folder recorded'}
+        </code>
+        <span className="text-xs text-zinc-500">
+          {formatFreeSpace(root.free_space)} · {titlesLabel(root.titles)}
+        </span>
+      </div>
+      {root.path !== '' && !root.visible && (
+        <p className="text-xs text-amber-400">
+          Not visible to Dubarr — mount this path in the Dubarr container
+        </p>
+      )}
+      {root.path !== '' && root.stale && (
+        <p className="text-xs text-zinc-500">
+          Not reported by the arr since the last sync
+        </p>
+      )}
+    </li>
+  )
+}
+
+/**
+ * The root folders the arr reports for one kind (#194). Read from the arr and
+ * never edited here: Dubarr must mount the same paths, so the panel shows what
+ * exists and flags what it cannot see. Saved after a connection change, the
+ * list is refetched rather than left on the previous answer.
+ */
+export function ArrRoots({ kind }: { kind: ArrConnectionKind }) {
+  const roots = useLibraryRoots(kind)
+  const client = useQueryClient()
+  const product = arrKindLabel(kind)
+  const instance = roots.data
+  const rootsList = instance?.roots ?? []
+
+  const refresh = () => {
+    // The query already carries every field a relist needs; invalidate rather
+    // than refetch so a second observer (the Library page) follows along.
+    void client.invalidateQueries({ queryKey: queryKeys.libraryRoots })
+  }
+
+  return (
+    <section aria-label={`${product} detected roots`} className="space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <h4 className="text-sm font-semibold text-zinc-100">Detected root folders</h4>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={refresh}
+          disabled={roots.isFetching}
+        >
+          {roots.isFetching ? 'Refreshing…' : 'Refresh'}
+        </Button>
+      </div>
+      <p className="text-xs text-zinc-500">
+        Dubarr must mount the same paths as {product}. This list is read from {product} and is
+        never edited here.
+      </p>
+
+      {roots.isLoading && <Spinner label={`Loading ${product} root folders`} />}
+      {roots.error && (
+        <Alert>Could not read the {product} root folders: {roots.error.message}</Alert>
+      )}
+
+      {instance && !instance.configured && (
+        <p className="rounded-lg border border-ink-800 bg-ink-900 px-3 py-2 text-sm text-zinc-400">
+          No {product} connection is saved yet. Save one above to read its root folders.
+        </p>
+      )}
+
+      {instance?.configured && !instance.reachable && (
+        <Alert tone="warning">
+          {rootsUnavailableMessage(instance)}. Showing the root folders recorded at the last
+          sync.
+        </Alert>
+      )}
+
+      {instance?.configured && instance.reachable && rootsList.length === 0 && (
+        <p className="rounded-lg border border-ink-800 bg-ink-900 px-3 py-2 text-sm text-zinc-400">
+          {noRootsMessage(kind)}
+        </p>
+      )}
+
+      {rootsList.length > 0 && (
+        <ul aria-label={`${product} root folders`} className="space-y-2">
+          {rootsList.map((root) => (
+            <RootRow key={root.path === '' ? 'no-root' : root.path} root={root} />
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}

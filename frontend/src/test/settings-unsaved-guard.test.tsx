@@ -15,7 +15,6 @@ const SETTINGS = {
     vault_dir: '/vault',
     work_dir: '/work',
     output_dir: OUTPUT_DIR,
-    media_roots: [],
   },
   'mux.options': { output_mode: 'replace' },
 }
@@ -55,6 +54,8 @@ function shellRoutes() {
         <Route path="/" element={<p>home page</p>} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/library" element={<p>library page</p>} />
+        {/* The nav's "Library" entry is the audio archive at /vault (#193). */}
+        <Route path="/vault" element={<p>library page</p>} />
       </Route>
     </Routes>
   )

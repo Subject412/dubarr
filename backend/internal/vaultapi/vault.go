@@ -163,7 +163,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			tr.Episode = *row.EpisodeNumber
 		}
 
-		proj, failure := vaultpath.Folder(cfg.vaultDir, row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
+		proj, failure := vaultpath.Folder(cfg.vaultDir, row.ArrTargetPath, row.ArrMediaFolderPath, cfg.roots)
 		if failure == vaultpath.FailureNone {
 			if rendered, rerr := vaultpath.Expected(tr, row.MediaType, proj, cfg.movie, cfg.episode); rerr == nil {
 				expected = rendered
@@ -236,6 +236,14 @@ func (s *Service) listingConfig(ctx context.Context) namingConfig {
 	if tmpl, err := naming.Parse(settings.DefaultEpisodeTemplate); err == nil {
 		cfg.episode = tmpl
 	}
+	// Roots come from the mirror's recorded root_folder_path (ADR-0025). A
+	// failed read keeps the page rendering with no roots — every row then
+	// reports outside_media_roots — rather than failing a read-only listing.
+	if s.store != nil && s.store.DB != nil {
+		if roots, err := s.store.DistinctLibraryRoots(ctx); err == nil {
+			cfg.roots = roots
+		}
+	}
 	if s.settings == nil {
 		return cfg
 	}
@@ -254,7 +262,6 @@ func (s *Service) listingConfig(ctx context.Context) namingConfig {
 		var paths settings.StoragePaths
 		if json.Unmarshal(raw, &paths) == nil {
 			cfg.vaultDir = paths.VaultDir
-			cfg.mediaRoots = paths.MediaRoots
 			if paths.VaultDir != "" {
 				if root, err := filepath.EvalSymlinks(paths.VaultDir); err == nil {
 					cfg.vaultRoot = root

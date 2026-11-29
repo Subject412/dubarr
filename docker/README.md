@@ -97,7 +97,6 @@ each on its own directory, never inside another. For a single combined bind
 | --- | --- |
 | `storage.paths.watch_dir` | `/media/download` |
 | `storage.paths.vault_dir` | `/media/vault` |
-| `storage.paths.media_roots` | `/media/content` |
 | `storage.paths.work_dir` | `/config/temp` |
 
 `/config/temp` is the default when `work_dir` is left unset (`<DATA_DIR>/temp`)

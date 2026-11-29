@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Alert, Badge, Button, Card, Input, Select, Spinner } from '../ui'
 import { queryKeys, useDebouncedValue } from '../../lib/hooks'
@@ -7,9 +8,12 @@ import { EligibilityBadge } from './EligibilityBadge'
 import { useRowRescan } from './useRowRescan'
 import {
   basename,
+  emptyRootDetail,
+  emptyRootMessage,
   firstSyncError,
   libraryEligibilityOptions,
   libraryEmptyState,
+  libraryItemHref,
   LIBRARY_PAGE_SIZE,
   rescanLibraryItem,
   type LibraryEligibility,
@@ -64,24 +68,30 @@ function languagesText(codes: string[]): string {
 /**
  * Empty states the list can show. `filtered_page` is local to this tab: the
  * Eligibility control narrows the page the server already returned, so an
- * empty page says nothing about the rest of the library.
+ * empty page says nothing about the rest of the library. `empty_root` is the
+ * same idea for the tab: a root with no titles is not an empty library.
  */
-type MovieEmptyState = LibraryEmptyState | 'filtered_page'
+type MovieEmptyState = LibraryEmptyState | 'filtered_page' | 'empty_root'
 
 /**
  * Copy for the mutually exclusive empty states of the movie list. `state`
- * comes from [libraryEmptyState] plus the page-local `filtered_page`, so a
- * search that hides existing rows reads differently from a library that has
- * never been synced — and a page emptied by Eligibility never claims the
- * library has no matches.
+ * comes from [libraryEmptyState] plus the two page-local states, so a search
+ * that hides existing rows reads differently from a library that has never been
+ * synced — and a tab emptied by its root folder never claims the sync returned
+ * nothing.
  */
 function EmptyState({
   state,
+  root,
   instances,
+  configured,
   onClearFilters,
 }: {
   state: MovieEmptyState
+  root: string
   instances: LibraryHealthInstance[]
+  /** The roots read says a connection is saved; health alone cannot. */
+  configured: boolean
   onClearFilters: () => void
 }) {
   if (state === 'filtered_page') {
@@ -132,6 +142,15 @@ function EmptyState({
     )
   }
 
+  if (state === 'empty_root') {
+    return (
+      <div className="py-8 text-center">
+        <p className="text-sm font-medium text-zinc-200">{emptyRootMessage('radarr', root)}</p>
+        <p className="mt-1 text-sm text-zinc-500">{emptyRootDetail('radarr')}</p>
+      </div>
+    )
+  }
+
   if (state === 'empty_library') {
     return (
       <div className="py-8 text-center">
@@ -147,7 +166,9 @@ function EmptyState({
     <div className="py-8 text-center">
       <p className="text-sm font-medium text-zinc-200">No sync has run yet</p>
       <p className="mt-1 text-sm text-zinc-500">
-        {instances.length === 0
+        {/* An empty health list is not proof of no connection: the health route
+            swallows a settings read failure. The roots read is the signal. */}
+        {!configured
           ? 'No Radarr or Sonarr connection is configured. Add one under Settings, then run a sync.'
           : 'Dubarr has not polled Radarr or Sonarr. Run a sync, or check the connections under Settings.'}
       </p>
@@ -184,7 +205,12 @@ function MovieTableRow({
   return (
     <tr className="border-b border-ink-800/70 last:border-0">
       <td className="px-4 py-3">
-        <div className="text-sm font-medium text-zinc-100">{movie.title}</div>
+        <Link
+          to={libraryItemHref('radarr', movie.id)}
+          className="text-sm font-medium text-zinc-100 hover:text-accent-300"
+        >
+          {movie.title}
+        </Link>
         <div className="mt-1 flex flex-wrap gap-1">
           <span title="Whether Radarr is monitoring this movie.">
             <Badge tone={movie.monitored ? 'accent' : 'neutral'}>
@@ -240,9 +266,21 @@ function MovieTableRow({
  * Searching and paging go to the server. Health is read and refreshed by the
  * page shell, which passes it down so the empty state can tell "never synced"
  * from "nothing matched" — and, while it is still loading, shows no empty state
- * at all rather than the wrong one.
+ * at all rather than the wrong one. `configured` comes from the roots read: the
+ * health route swallows a settings read failure, so an empty `instances` list
+ * cannot speak for whether a connection exists.
  */
-export function MoviesTab({ health }: { health: LibraryHealthResponse | undefined }) {
+export function MoviesTab({
+  health,
+  root,
+  configured,
+}: {
+  health: LibraryHealthResponse | undefined
+  /** The selected root folder's path; "" is the no-recorded-root bucket. */
+  root: string
+  /** From GET /api/library/roots: whether this kind has a saved connection. */
+  configured: boolean
+}) {
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
   const [eligibility, setEligibility] = useState<LibraryEligibility | ''>('')
@@ -252,10 +290,10 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
   const query = debouncedSearch.trim()
   const filtersActive = query !== '' || eligibility !== ''
 
-  // Changing the search, the verdict or the page size returns to the first
-  // page. Deriving it during render avoids the extra request a post-commit
-  // effect would fire with the stale page.
-  const filterKey = [query, eligibility, pageSize].join('\u0000')
+  // Changing the search, the verdict, the page size or the root tab returns to
+  // the first page. Deriving it during render avoids the extra request a
+  // post-commit effect would fire with the stale page.
+  const filterKey = [root, query, eligibility, pageSize].join('\u0000')
   const [appliedFilterKey, setAppliedFilterKey] = useState(filterKey)
   if (appliedFilterKey !== filterKey) {
     setAppliedFilterKey(filterKey)
@@ -264,8 +302,8 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
   const effectivePage = appliedFilterKey === filterKey ? page : 1
 
   const movies = useQuery({
-    queryKey: ['library', 'movies', query, effectivePage, pageSize],
-    queryFn: () => api.libraryMovies({ q: query, page: effectivePage, pageSize }),
+    queryKey: ['library', 'movies', root, query, effectivePage, pageSize],
+    queryFn: () => api.libraryMovies({ q: query, rootFolder: root, page: effectivePage, pageSize }),
     retry: false,
     staleTime: 5_000,
   })
@@ -301,6 +339,12 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
       filtersActive: query !== '',
       total,
     })
+    // The page always shows one root tab, so an empty list is an empty tab.
+    // When the mirror holds movies under another root, "the last sync returned
+    // no titles" would be false — say the tab is empty instead.
+    if (emptyState === 'empty_library' && health.cache_movies > 0) {
+      emptyState = 'empty_root'
+    }
   }
 
   const clearFilters = () => {
@@ -372,7 +416,13 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
         {movies.error && <Alert>Could not load the library: {movies.error.message}</Alert>}
 
         {!movies.isLoading && !movies.error && rows.length === 0 && emptyState && (
-          <EmptyState state={emptyState} instances={instances} onClearFilters={clearFilters} />
+          <EmptyState
+            state={emptyState}
+            root={root}
+            instances={instances}
+            configured={configured}
+            onClearFilters={clearFilters}
+          />
         )}
 
         {rows.length > 0 && (

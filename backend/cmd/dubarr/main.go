@@ -531,9 +531,10 @@ type scannerWiring struct {
 // dropped file's own filename.
 //
 // The scanner watches storage.paths.watch_dir, the dropzone for
-// incoming donor media; media_roots are the target libraries and are not
-// scanned for donors. With no watch_dir configured it returns (nil, nil) after
-// logging once, so a fresh install can serve the setup wizard.
+// incoming donor media; the arr root folders Dubarr mirrors (ADR-0025) are the
+// target libraries and are not scanned for donors. With no watch_dir configured
+// it returns (nil, nil) after logging once, so a fresh install can serve the
+// setup wizard.
 //
 // watch_dir and the stability window are read at boot; watch_dir still needs a
 // restart to change. scan_interval_sec and stability_check_interval_sec are
@@ -895,7 +896,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		if err != nil {
 			return fmt.Errorf("queue row %d: resolve the episode title: %w", job.ID, err)
 		}
-		media, folder, stems, err := archivePlanFor(ctx, settingsStore, episodeTitle, job, tracks)
+		media, folder, stems, err := archivePlanFor(ctx, st, settingsStore, episodeTitle, job, tracks)
 		if err != nil {
 			return err
 		}
@@ -1023,19 +1024,18 @@ func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, error
 }
 
 // writeNaming is what the write path reads from settings: the archive templates
-// and the configured media roots, plus the vault folder so a root that overlaps
-// it is skipped instead of being projected into.
+// and the vault folder so a root that overlaps it is skipped instead of being
+// projected into. Roots are not a setting: they come from the arr mirror.
 type writeNaming struct {
 	movie    naming.Template
 	episode  naming.Template
-	roots    []string
 	vaultDir string
 }
 
-// loadWriteNaming reads vault.naming and storage.paths once for one archive
-// hook call. A missing section keeps the shipped defaults; an unreadable or
-// invalid row is an error, because archiving with a name nobody configured is
-// worse than failing the queue row with a reason.
+// loadWriteNaming reads vault.naming once for one archive hook call. A missing
+// section keeps the shipped defaults; an unreadable or invalid row is an error,
+// because archiving with a name nobody configured is worse than failing the
+// queue row with a reason.
 func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeNaming, error) {
 	var out writeNaming
 	movie, err := naming.Parse(settings.DefaultMovieTemplate)
@@ -1073,7 +1073,6 @@ func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeN
 		if err := json.Unmarshal(raw, &paths); err != nil {
 			return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
 		}
-		out.roots = paths.MediaRoots
 		out.vaultDir = paths.VaultDir
 	}
 	return out, nil
@@ -1083,10 +1082,14 @@ func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeN
 // template-rendered stem per staged track. episodeTitle is resolved by the
 // caller from the queue row's matched cache id (#192.2); passing the string
 // keeps this function free of a database. The folder comes from the arr target
-// path under the configured media roots; a target that cannot be projected
-// archives at the vault root (decision 4), never blocks the archive.
+// path under the library roots the mirror recorded (ADR-0025), with a root that
+// overlaps the vault skipped; a target that cannot be projected archives at the
+// vault root (decision 4), never blocks the archive. An unreadable root list is
+// an error rather than an empty one: it would silently file every track at the
+// vault root.
 func archivePlanFor(
 	ctx context.Context,
+	st *store.Store,
 	settingsStore *settings.Store,
 	episodeTitle string,
 	job store.ImportExtractionJob,
@@ -1100,9 +1103,13 @@ func archivePlanFor(
 	if err != nil {
 		return store.VaultMediaRecord{}, "", nil, fmt.Errorf("queue row %d: %w", job.ID, err)
 	}
+	roots, err := st.DistinctLibraryRoots(ctx)
+	if err != nil {
+		return store.VaultMediaRecord{}, "", nil, fmt.Errorf("queue row %d: read library roots: %w", job.ID, err)
+	}
 
 	folder := ""
-	if projection, failure := vaultpath.Folder(cfg.vaultDir, job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
+	if projection, failure := vaultpath.Folder(cfg.vaultDir, job.TargetVideoPath, job.MediaFolderPath, roots); failure == vaultpath.FailureNone {
 		folder = projection.Folder
 		media.FolderPath = projection.TitleFolder
 	}

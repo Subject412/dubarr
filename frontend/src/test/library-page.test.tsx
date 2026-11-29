@@ -1,11 +1,11 @@
 import { act, cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { LibraryPage } from '../pages/Library'
-import type { LibraryMovieResource } from '../lib/api'
+import { RadarrPage } from '../pages/library/Radarr'
+import type { LibraryMovieResource, LibraryRootsResponse } from '../lib/api'
 import { queryKeys } from '../lib/hooks'
 import type { LibraryHealthInstance, LibraryHealthResponse } from '../lib/library'
-import { jsonResponse, renderWithProviders } from './helpers'
+import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
 
 function instance(overrides: Partial<LibraryHealthInstance> = {}): LibraryHealthInstance {
   return {
@@ -81,6 +81,7 @@ function mockLibrary({
   cacheSeries = 0,
   syncing,
   movies,
+  roots,
   refresh,
   rescan,
 }: {
@@ -93,6 +94,8 @@ function mockLibrary({
   syncing?: boolean | (() => boolean)
   /** The Radarr list the Movies tab reads; `cacheMovies` is its total. */
   movies: MovieHandler
+  /** GET /api/library/roots; defaults to one healthy Radarr root. */
+  roots?: LibraryRootsResponse
   /** POST /api/library/refresh response; defaults to an accepted pass. */
   refresh?: () => Response | Promise<Response>
   /** POST /api/library/items/{id}/rescan response; defaults to accepted + reread ok. */
@@ -108,6 +111,9 @@ function mockLibrary({
         cache_series: cacheSeries,
         syncing: typeof syncing === 'function' ? syncing() : (syncing ?? false),
       })
+    }
+    if (url.pathname === '/api/library/roots') {
+      return jsonResponse(roots ?? libraryRootsResponse({ radarr: {} }))
     }
     if (url.pathname === '/api/library/movies') {
       return jsonResponse(movies(url))
@@ -142,7 +148,7 @@ function wasCalled(
 describe('library page empty states (#29)', () => {
   it('never_synced: no instance has ever been polled', async () => {
     mockLibrary({ instances: [instance()], movies: (url) => pageOf([], url) })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('No sync has run yet')).toBeInTheDocument()
     expect(
@@ -154,12 +160,20 @@ describe('library page empty states (#29)', () => {
     expect(screen.queryByText('Nothing in the library yet')).not.toBeInTheDocument()
   })
 
-  it('never_synced: points at Settings when no instance is configured at all', async () => {
+  it('never_synced: a configured library with an unreadable connection list still says it has not polled', async () => {
+    // GET /api/library/health swallows a settings read failure and answers with
+    // no instances; GET /api/library/roots still says configured:true. "No
+    // connection is configured" would be false, so the roots read decides.
     mockLibrary({ instances: [], movies: (url) => pageOf([], url) })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('No sync has run yet')).toBeInTheDocument()
-    expect(screen.getByText(/Add one under Settings, then run a sync/)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Dubarr has not polled Radarr or Sonarr. Run a sync, or check the connections under Settings.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Add one under Settings, then run a sync/)).toBeNull()
   })
 
   it('sync_failed: every instance failed its last attempt and shows the error', async () => {
@@ -173,7 +187,7 @@ describe('library page empty states (#29)', () => {
       ],
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('The last sync failed')).toBeInTheDocument()
     expect(screen.getAllByText(/connection refused/).length).toBeGreaterThan(0)
@@ -187,7 +201,7 @@ describe('library page empty states (#29)', () => {
       ],
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Nothing in the library yet')).toBeInTheDocument()
     expect(screen.getByText('The last sync succeeded but returned no titles.')).toBeInTheDocument()
@@ -202,7 +216,7 @@ describe('library page empty states (#29)', () => {
       cacheMovies: titles.length,
       movies: (url) => pageOf(url.searchParams.get('q') ? [] : titles, url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
@@ -227,7 +241,7 @@ describe('library page empty states (#29)', () => {
       cacheMovies: titles.length,
       movies: (url) => pageOf(titles, url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
@@ -255,7 +269,7 @@ describe('library page empty states (#29)', () => {
       ],
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('The last sync failed')).toBeInTheDocument()
     expect(screen.getAllByText(/connection refused/).length).toBeGreaterThan(0)
@@ -276,7 +290,7 @@ describe('library page empty states (#29)', () => {
       ],
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Nothing in the library yet')).toBeInTheDocument()
     expect(screen.queryByText('No sync has run yet')).not.toBeInTheDocument()
@@ -284,7 +298,7 @@ describe('library page empty states (#29)', () => {
 })
 
 describe('library header counts titles, not files', () => {
-  it('never adds films and episodes: 486 movies and 166 series, no cache row total', async () => {
+  it('reads the kind’s own title count, never the cache row total', async () => {
     mockLibrary({
       instances: [instance({ last_ok: true, items_seen: 12909 })],
       cacheItems: 12909,
@@ -292,14 +306,14 @@ describe('library header counts titles, not files', () => {
       cacheSeries: 166,
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const strip = await screen.findByLabelText('Arr sync health')
     // 12 909 is every cache row (486 films + ~12 400 episodes): a file count,
     // so the header sentence must never carry it, whatever cache_items says.
-    // The per-instance "Items seen" diagnostic keeps its own row count.
+    // The Radarr page shows films only; Sonarr's count belongs to its own page.
     const counts = within(strip).getByText(/486 movies/)
-    expect(counts).toHaveTextContent('486 movies · 166 series')
+    expect(counts).toHaveTextContent('486 movies')
     expect(counts).not.toHaveTextContent('12909')
     expect(within(strip).queryByText(/titles cached/)).not.toBeInTheDocument()
   })
@@ -312,19 +326,19 @@ describe('library header counts titles, not files', () => {
       cacheSeries: 1,
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const single = await screen.findByLabelText('Arr sync health')
-    expect(within(single).getByText('1 movie · 1 series')).toBeInTheDocument()
+    expect(within(single).getByText('1 movie')).toBeInTheDocument()
 
-    // A library that has never synced still renders the strip: "series" is
-    // invariable, so zero reads "0 movies · 0 series" (never "0 serie").
+    // A library that has never synced still renders the strip rather than
+    // hiding it, and zero reads "0 movies" (never "0 movie").
     cleanup()
     mockLibrary({ instances: [instance()], movies: (url) => pageOf([], url) })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const empty = await screen.findByLabelText('Arr sync health')
-    expect(within(empty).getByText('0 movies · 0 series')).toBeInTheDocument()
+    expect(within(empty).getByText('0 movies')).toBeInTheDocument()
   })
 })
 
@@ -352,7 +366,7 @@ describe('library page table (#29)', () => {
           url,
         ),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const table = await screen.findByRole('table', { name: 'Library titles' })
     expect(within(table).getByRole('columnheader', { name: 'Title' })).toBeInTheDocument()
@@ -397,7 +411,7 @@ describe('library page table (#29)', () => {
           url,
         ),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const table = await screen.findByRole('table', { name: 'Library titles' })
     const row = within(table).getByText('Dune').closest('tr') as HTMLElement
@@ -424,7 +438,7 @@ describe('library page table (#29)', () => {
           url,
         ),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const table = await screen.findByRole('table', { name: 'Library titles' })
     const row = within(table).getByText('Dune').closest('tr') as HTMLElement
@@ -441,7 +455,7 @@ describe('library page filters and paging (#29)', () => {
       cacheMovies: 120,
       movies: (url) => pagedMovies(url, 120),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     await screen.findByRole('table', { name: 'Library titles' })
     await user.click(screen.getByRole('button', { name: 'Next' }))
@@ -469,7 +483,7 @@ describe('library page filters and paging (#29)', () => {
       cacheMovies: 120,
       movies: (url) => pagedMovies(url, 120),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     await screen.findByRole('table', { name: 'Library titles' })
     await user.click(screen.getByRole('button', { name: 'Next' }))
@@ -495,7 +509,7 @@ describe('library page filters and paging (#29)', () => {
       cacheMovies: 120,
       movies: (url) => pagedMovies(url, 120),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Showing 1-50 of 120')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled()
@@ -519,7 +533,7 @@ describe('library page manual refresh (#29)', () => {
       movies: (url) => pageOf([movieResource()], url),
       refresh,
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
@@ -533,7 +547,6 @@ describe('library page manual refresh (#29)', () => {
 
     // While the request is in flight the control says so and cannot be used.
     expect(await screen.findByRole('button', { name: 'Syncing...' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Refresh all' })).toBeDisabled()
 
     const posts = fetchMock.mock.calls.filter(
       ([input, init]) =>
@@ -565,16 +578,16 @@ describe('library page manual refresh (#29)', () => {
         return jsonResponse({ error: 'a sync pass is already running', code: 'busy' }, 409)
       },
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Refresh all' }))
+    await user.click(screen.getByRole('button', { name: 'Refresh now' }))
 
     // The conflict is not an error: the re-read reports the running pass and
     // that single fact drives the disabled control and its tooltip.
     await waitFor(() => {
-      const button = screen.getByRole('button', { name: 'Refresh all' })
+      const button = screen.getByRole('button', { name: 'Refresh now' })
       expect(button).toBeDisabled()
       expect(button.closest('[title="Sync in progress"]')).not.toBeNull()
     })
@@ -582,59 +595,49 @@ describe('library page manual refresh (#29)', () => {
     expect(screen.queryByText(/Could not start a sync/)).not.toBeInTheDocument()
   })
 
-  it('disables every refresh control while the server reports a pass', async () => {
+  it('disables the refresh control while the server reports a pass', async () => {
     mockLibrary({
       instances: [instance(), instance({ kind: 'sonarr', name: 'Sonarr' })],
       syncing: true,
       movies: (url) => pageOf([movieResource()], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
-    const refreshAll = await screen.findByRole('button', { name: 'Refresh all' })
-    expect(refreshAll).toBeDisabled()
-    expect(refreshAll.closest('[title="Sync in progress"]')).not.toBeNull()
+    const refresh = await screen.findByRole('button', { name: 'Refresh now' })
+    expect(refresh).toBeDisabled()
+    expect(refresh.closest('[title="Sync in progress"]')).not.toBeNull()
 
-    const perInstance = screen.getAllByRole('button', { name: 'Refresh now' })
-    expect(perInstance).toHaveLength(2)
-    for (const button of perInstance) {
-      expect(button).toBeDisabled()
-      expect(button.closest('[title="Sync in progress"]')).not.toBeNull()
-    }
-
-    // The live pass wins over the stored result: neither card may claim the
+    // The live pass wins over the stored result: the card may not claim the
     // library was never synced while its first pass is running.
-    expect(screen.getAllByText('Syncing…')).toHaveLength(2)
+    expect(screen.getByText('Syncing…')).toBeInTheDocument()
     expect(screen.queryByText('Never synced')).not.toBeInTheDocument()
     expect(screen.queryByText('Never')).not.toBeInTheDocument()
   })
 
-  it('leaves the refresh controls enabled and untitled when the server is idle', async () => {
+  it('leaves the refresh control enabled and untitled when the server is idle', async () => {
     mockLibrary({
       instances: [instance()],
       movies: (url) => pageOf([], url),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
-    const refreshAll = await screen.findByRole('button', { name: 'Refresh all' })
-    const refreshNow = screen.getByRole('button', { name: 'Refresh now' })
-    expect(refreshAll).toBeEnabled()
+    const refreshNow = await screen.findByRole('button', { name: 'Refresh now' })
     expect(refreshNow).toBeEnabled()
-    expect(refreshAll.closest('[title="Sync in progress"]')).toBeNull()
     expect(refreshNow.closest('[title="Sync in progress"]')).toBeNull()
   })
 
-  it('re-reads health, items and tv once when a running pass ends', async () => {
+  it('re-reads health, roots, items, movies and tv once when a running pass ends', async () => {
     let syncing = true
     mockLibrary({
       instances: [instance()],
       syncing: () => syncing,
       movies: (url) => pageOf([], url),
     })
-    const { client } = renderWithProviders(<LibraryPage />, { route: '/library' })
+    const { client } = renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     // Mid-pass the card speaks the live state, not "Never synced".
     expect(await screen.findByText('Syncing…')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Refresh all' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Refresh now' })).toBeDisabled()
 
     const invalidate = vi.spyOn(client, 'invalidateQueries')
 
@@ -651,14 +654,16 @@ describe('library page manual refresh (#29)', () => {
     await waitFor(() => expect(screen.queryByText('Syncing…')).not.toBeInTheDocument())
     // The wrapper stays mounted, so the same control simply re-enables.
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Refresh all' })).toBeEnabled(),
+      expect(screen.getByRole('button', { name: 'Refresh now' })).toBeEnabled(),
     )
 
     const invalidatedKeys = () =>
       invalidate.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey))
     for (const key of [
       ['library', 'health'],
+      ['library', 'roots'],
       ['library', 'items'],
+      ['library', 'movies'],
       ['library', 'tv'],
     ]) {
       expect(
@@ -694,7 +699,7 @@ describe('library page per-item rescan (#29)', () => {
           url,
         ),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Dune')).toBeInTheDocument()
     await user.click(within(rowFor('Dune')).getByRole('button', { name: 'Rescan' }))
@@ -738,7 +743,7 @@ describe('library page per-item rescan (#29)', () => {
           202,
         ),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
     await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Rescan' }))
@@ -775,7 +780,7 @@ describe('library page per-item rescan (#29)', () => {
         ),
       rescan: () => pending,
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
     await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Rescan' }))

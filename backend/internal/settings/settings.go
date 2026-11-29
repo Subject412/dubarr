@@ -4,7 +4,7 @@
 // Layout: one row per settings section, the row value being
 // the JSON object for that section. Section keys:
 //
-//	storage.paths      watch_dir, vault_dir, work_dir, output_dir, media_roots
+//	storage.paths      watch_dir, vault_dir, work_dir, output_dir
 //	languages.policy   donor/target/reference language groups, export mode
 //	target.tag_filter  Processing Gate: filename tags + optional arr tags/roots (ADR-0005, ADR-0009)
 //	sync.defaults      max offset, checkpoint/preview sampling positions, parallel checkpoints
@@ -83,8 +83,12 @@ var knownKeys = []string{
 // KnownKeys returns the writable section keys in stable order.
 func KnownKeys() []string { return append([]string(nil), knownKeys...) }
 
-// StoragePaths are the five logical storage areas. Empty values
+// StoragePaths are the four logical storage areas. Empty values
 // mean "not configured yet" and are filled by the setup wizard.
+//
+// The library roots are not a storage setting: they are the arr's root folders,
+// read-only (ADR-0025). media_roots was retired and is only ever dropped by
+// serveable from a row written before that.
 type StoragePaths struct {
 	WatchDir string `json:"watch_dir"`
 	VaultDir string `json:"vault_dir"`
@@ -93,8 +97,7 @@ type StoragePaths struct {
 	// mux.options.output_mode=separate. It is a root in its own right (the
 	// muxer canonicalizes it again with EvalSymlinks) and must never overlap
 	// the Audio Vault (ADR-0002).
-	OutputDir  string   `json:"output_dir"`
-	MediaRoots []string `json:"media_roots"`
+	OutputDir string `json:"output_dir"`
 }
 
 // LanguagesPolicy is the one policy that drives donor selection: which donor
@@ -559,8 +562,7 @@ func Defaults(dataDir string) map[string]any {
 	}
 	return map[string]any{
 		KeyStoragePaths: StoragePaths{
-			WorkDir:    workDir,
-			MediaRoots: []string{},
+			WorkDir: workDir,
 		},
 		KeyLanguagesPolicy: DefaultLanguagesPolicy(),
 		KeyTargetTagFilter: TargetTagFilter{
@@ -674,9 +676,9 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, err
 // process_mode, and the UI/API/export all decode the served JSON directly, so
 // absence has to be materialized as the agreed default here too.
 //
-// It also canonicalises sections that lost a field: languages.policy,
-// security.options, mux.options and vault.naming must not keep serving a
-// retired key from a row stored before it was deleted.
+// It also canonicalises sections that lost a field: storage.paths,
+// languages.policy, security.options, mux.options and vault.naming must not keep
+// serving a retired key from a row stored before it was deleted.
 func serveable(key, value string) json.RawMessage {
 	raw := json.RawMessage(value)
 	switch key {
@@ -817,6 +819,35 @@ func serveable(key, value string) json.RawMessage {
 		// drops it, so the API never serves a setting that no longer exists.
 		var p ArrOptions
 		if err := json.Unmarshal(raw, &p); err != nil {
+			return raw
+		}
+		blob, err := json.Marshal(p)
+		if err != nil {
+			return raw
+		}
+		return blob
+	case KeyStoragePaths:
+		// A row written before media_roots was retired (ADR-0025) still
+		// carries it, and StoragePaths no longer has the field, so the key is
+		// dropped under every spelling before the section is decoded.
+		// Re-marshalling the current schema then guarantees the API never
+		// serves a setting that no longer exists. The stored row is left
+		// untouched.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return raw // a malformed legacy row keeps its raw bytes
+		}
+		for name := range fields {
+			if strings.EqualFold(name, "media_roots") {
+				delete(fields, name)
+			}
+		}
+		cleaned, err := json.Marshal(fields)
+		if err != nil {
+			return raw
+		}
+		var p StoragePaths
+		if err := json.Unmarshal(cleaned, &p); err != nil {
 			return raw
 		}
 		blob, err := json.Marshal(p)
@@ -1138,14 +1169,6 @@ var (
 	// below it. A staged copy there would be reorganised by the next vault
 	// pass, so the setting is refused instead of silently accepted.
 	ErrWorkDirInVault = errors.New("settings: work_dir must not be the vault folder or inside it")
-	// ErrMediaRootInVault reports a storage.paths.media_roots entry that is the
-	// vault root or below it. The projection would file archived audio inside a
-	// library folder the arr manages, so the setting is refused at save time.
-	ErrMediaRootInVault = errors.New("settings: a media root must not be inside the vault folder")
-	// ErrVaultInMediaRoot reports a vault folder inside a configured media
-	// root: the same folder would be both a library the arr owns and the
-	// write-once vault.
-	ErrVaultInMediaRoot = errors.New("settings: the vault folder must not be inside a media root")
 	// ErrStoreUnavailable reports a read against a Store that was never wired
 	// to a database. A nil *Store satisfies every interface that embeds a Get
 	// signature, so the typed-nil seam is stopped here instead of panicking in
@@ -1345,10 +1368,7 @@ func strict(raw json.RawMessage, dst any) error {
 }
 
 func validateStorage(p *StoragePaths) error {
-	if p.MediaRoots == nil {
-		p.MediaRoots = []string{}
-	}
-	for _, path := range append([]string{p.WatchDir, p.VaultDir, p.WorkDir, p.OutputDir}, p.MediaRoots...) {
+	for _, path := range []string{p.WatchDir, p.VaultDir, p.WorkDir, p.OutputDir} {
 		if path != "" && !filepath.IsAbs(path) {
 			return fmt.Errorf("path %q must be absolute", path)
 		}
@@ -1367,26 +1387,6 @@ func validateStorage(p *StoragePaths) error {
 	if p.WorkDir != "" && p.VaultDir != "" {
 		if err := CheckWorkDirOutsideVault(p.WorkDir, p.VaultDir); err != nil {
 			return err
-		}
-	}
-	// #192.1: a media root nested with the vault (either direction) would make
-	// the projection file archived audio inside an arr-managed library folder.
-	// Lexical on cleaned paths, like output_dir and work_dir; "root inside
-	// vault" is checked first so an equal path reports once, stably.
-	if vaultDir := strings.TrimSpace(p.VaultDir); vaultDir != "" {
-		vault := filepath.Clean(vaultDir)
-		for _, root := range p.MediaRoots {
-			root = strings.TrimSpace(root)
-			if root == "" {
-				continue
-			}
-			root = filepath.Clean(root)
-			if pathWithin(vault, root) {
-				return fmt.Errorf("%w: media root %q is inside the vault folder %q", ErrMediaRootInVault, root, vault)
-			}
-			if pathWithin(root, vault) {
-				return fmt.Errorf("%w: the vault folder %q is inside media root %q", ErrVaultInMediaRoot, vault, root)
-			}
 		}
 	}
 	return nil

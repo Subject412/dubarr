@@ -19,7 +19,7 @@ import type {
  * form ever renders an empty, unsaveable object.
  */
 export const DEFAULT_SETTINGS: DubarrSettings = {
-  'storage.paths': { watch_dir: '', vault_dir: '', work_dir: '', output_dir: '', media_roots: [] },
+  'storage.paths': { watch_dir: '', vault_dir: '', work_dir: '', output_dir: '' },
   // The three groups mirror settings.DefaultLanguagesPolicy(): donor gates what
   // may be taken, target is what is added when missing, reference may align.
   'languages.policy': {
@@ -119,6 +119,26 @@ export type {
   TargetTagFilter,
   VaultNaming,
   WatchOptions,
+}
+
+/**
+ * The four served `storage.paths` fields, in one object. `media_roots` was
+ * retired in 0.8 — roots are read from the arr and never edited here
+ * (ADR-0025) — and the server's strict decode rejects a PUT that still sends
+ * it. A payload served by an older build may carry the legacy key, so every
+ * read and every save passes through this instead of echoing it back.
+ */
+export function currentStoragePaths(
+  section: Partial<StoragePaths> & Record<string, unknown> = {},
+): StoragePaths {
+  const fallback = DEFAULT_SETTINGS['storage.paths']
+  return {
+    watch_dir: typeof section.watch_dir === 'string' ? section.watch_dir : fallback.watch_dir,
+    vault_dir: typeof section.vault_dir === 'string' ? section.vault_dir : fallback.vault_dir,
+    work_dir: typeof section.work_dir === 'string' ? section.work_dir : fallback.work_dir,
+    output_dir:
+      typeof section.output_dir === 'string' ? section.output_dir : fallback.output_dir,
+  }
 }
 
 /**

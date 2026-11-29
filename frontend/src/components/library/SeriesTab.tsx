@@ -1,9 +1,19 @@
 import { Fragment, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Alert, Button, Card, Input, Select, Spinner } from '../ui'
 import { cn } from '../../lib/cn'
 import { useDebouncedValue, queryKeys } from '../../lib/hooks'
-import { basename, rescanLibraryItem, rescanLibrarySeries } from '../../lib/library'
+import {
+  basename,
+  emptyRootDetail,
+  emptyRootMessage,
+  libraryItemHref,
+  noConnectionMessage,
+  rescanLibraryItem,
+  rescanLibrarySeries,
+  type LibraryHealthResponse,
+} from '../../lib/library'
 import { api } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
 import { useRowRescan } from './useRowRescan'
@@ -244,8 +254,26 @@ function SeasonsPanel({ seriesId }: { seriesId: number }) {
  * and a season into its episodes. Every level is its own request, paging is the
  * server's, and nothing is grouped in the browser — which is what keeps a
  * 12 000-episode library inside one screen's worth of data.
+ *
+ * `health` is the page's own read (the same query the strip shows). It says
+ * whether the rest of the library holds series, so an empty root tab is not
+ * mistaken for an empty (or unconfigured) Sonarr. Until it arrives no empty
+ * state renders: `undefined` is not zero series, and "nothing has been
+ * mirrored" would flash before the answer lands.
+ *
+ * `configured` is the roots read's word on whether a connection is saved; the
+ * health route swallows a settings read failure, so its instances cannot say.
  */
-export function SeriesTab() {
+export function SeriesTab({
+  root,
+  health,
+  configured,
+}: {
+  root: string
+  health: LibraryHealthResponse | undefined
+  /** From GET /api/library/roots: whether Sonarr has a saved connection. */
+  configured: boolean
+}) {
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
   const [pageSize, setPageSize] = useState(SERIES_PAGE_SIZE)
@@ -255,9 +283,9 @@ export function SeriesTab() {
 
   const query = debouncedSearch.trim()
 
-  // A new search or page size returns to the first page, derived during render
-  // so the stale page never reaches the server.
-  const filterKey = [query, pageSize].join('\u0000')
+  // A new search, page size or root tab returns to the first page, derived
+  // during render so the stale page never reaches the server.
+  const filterKey = [root, query, pageSize].join('\u0000')
   const [appliedFilterKey, setAppliedFilterKey] = useState(filterKey)
   if (appliedFilterKey !== filterKey) {
     setAppliedFilterKey(filterKey)
@@ -266,8 +294,9 @@ export function SeriesTab() {
   const effectivePage = appliedFilterKey === filterKey ? page : 1
 
   const series = useQuery({
-    queryKey: ['library', 'tv', 'list', query, effectivePage, pageSize],
-    queryFn: () => api.librarySeries({ q: query, page: effectivePage, pageSize }),
+    queryKey: ['library', 'tv', 'list', root, query, effectivePage, pageSize],
+    queryFn: () =>
+      api.librarySeries({ q: query, rootFolder: root, page: effectivePage, pageSize }),
     retry: false,
     staleTime: 5_000,
   })
@@ -326,7 +355,7 @@ export function SeriesTab() {
         {series.isLoading && <Spinner label="Loading TV shows" />}
         {series.error && <Alert>Could not load the TV shows: {series.error.message}</Alert>}
 
-        {!series.isLoading && !series.error && rows.length === 0 && (
+        {!series.isLoading && !series.error && rows.length === 0 && series.data && health && (
           <div className="py-8 text-center">
             {query ? (
               <>
@@ -340,12 +369,27 @@ export function SeriesTab() {
                   </Button>
                 </div>
               </>
-            ) : (
+            ) : health.cache_series > 0 ? (
+              <>
+                <p className="text-sm font-medium text-zinc-200">
+                  {emptyRootMessage('sonarr', root)}
+                </p>
+                <p className="mt-1 text-sm text-zinc-500">{emptyRootDetail('sonarr')}</p>
+              </>
+            ) : configured ? (
               <>
                 <p className="text-sm font-medium text-zinc-200">Nothing here yet</p>
                 <p className="mt-1 text-sm text-zinc-500">
-                  No TV shows have been synced from Sonarr yet. Add a Sonarr connection under
-                  Settings and run a sync, and the series will appear here.
+                  No series have been mirrored from Sonarr yet. Run a sync to read this library.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-medium text-zinc-200">
+                  {noConnectionMessage('sonarr')}
+                </p>
+                <p className="mt-1 text-sm text-zinc-500">
+                  Add one under Settings, then run a sync to read this library.
                 </p>
               </>
             )}
@@ -387,16 +431,24 @@ export function SeriesTab() {
                     <Fragment key={row.id}>
                       <tr className="border-b border-ink-800/70">
                         <td className="px-4 py-3">
-                          <button
-                            type="button"
-                            aria-expanded={open}
-                            onClick={() => setOpenSeries(open ? null : row.id)}
-                            title="Open this series to see its seasons."
-                            className="inline-flex items-center gap-1.5 text-left text-sm font-medium text-zinc-100 hover:text-accent-300"
-                          >
-                            <span aria-hidden="true">{open ? '▾' : '▸'}</span>
-                            {row.title}
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={open}
+                              aria-label={`${open ? 'Hide' : 'Show'} seasons of ${row.title}`}
+                              onClick={() => setOpenSeries(open ? null : row.id)}
+                              title="Open this series to see its seasons."
+                              className="rounded px-1 text-zinc-400 hover:bg-ink-800 hover:text-zinc-100"
+                            >
+                              <span aria-hidden="true">{open ? '▾' : '▸'}</span>
+                            </button>
+                            <Link
+                              to={libraryItemHref('sonarr', row.id)}
+                              className="text-sm font-medium text-zinc-100 hover:text-accent-300"
+                            >
+                              {row.title}
+                            </Link>
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-sm text-zinc-400">{row.year || '—'}</td>
                         <td className="px-4 py-3 text-sm text-zinc-400">{row.season_count ?? 0}</td>

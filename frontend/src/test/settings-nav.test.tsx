@@ -12,7 +12,6 @@ const SETTINGS = {
     watch_dir: '/watch',
     vault_dir: '/vault',
     work_dir: '/work',
-    media_roots: [],
   },
   'languages.policy': {
     donor_languages: ['pl', 'en', 'org'],
@@ -281,6 +280,35 @@ describe('settings submenu (issue #13)', () => {
     await user.click(within(chips).getByRole('link', { name: 'Watch options' }))
     await waitFor(() => {
       expect(within(chips).getByRole('link', { name: 'Watch options' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      )
+    })
+  })
+})
+
+describe('separate Radarr and Sonarr sections (#194)', () => {
+  it('renders one card per kind and no combined connections card', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    expect(document.getElementById(settingsSectionId('arr.radarr'))).not.toBeNull()
+    expect(document.getElementById(settingsSectionId('arr.sonarr'))).not.toBeNull()
+    expect(document.getElementById('settings-arr-connections')).toBeNull()
+    expect(within(submenu()).getByRole('link', { name: 'Radarr' })).toBeInTheDocument()
+    expect(within(submenu()).getByRole('link', { name: 'Sonarr' })).toBeInTheDocument()
+  })
+
+  // A bookmarked pre-0.8 link still lands on a card: the alias resolves to the
+  // Radarr section, and the submenu highlights that entry.
+  it('maps a bookmarked ?section=arr.connections to the Radarr card', async () => {
+    mockFetch()
+    renderShell('/settings?section=arr.connections')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(within(submenu()).getByRole('link', { name: 'Radarr' })).toHaveAttribute(
         'aria-current',
         'page',
       )

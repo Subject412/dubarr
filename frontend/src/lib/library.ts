@@ -4,7 +4,13 @@
 //
 // Fetchers live here (not in api.ts) so the library unit stays additive: the
 // request contract mirrors api.ts' `request` helper, including the 401 event.
-import { ApiError, UNAUTHORIZED_EVENT, type ArrConnectionKind } from './api'
+import {
+  ApiError,
+  UNAUTHORIZED_EVENT,
+  type ArrConnectionKind,
+  type LibraryRoot,
+  type LibraryRootsInstance,
+} from './api'
 
 /** Page size the screen asks for; also the offset step of Next/Previous. */
 export const LIBRARY_PAGE_SIZE = 50
@@ -120,6 +126,132 @@ export function basename(path: string): string {
   if (!path) return ''
   const parts = path.split(/[\\/]/)
   return parts[parts.length - 1] ?? ''
+}
+
+// --- Roots, links and the arr deep link (#193/#194) --------------------------
+//
+// The Radarr/Sonarr pages are two mirror views, one tab per root folder. The
+// tab lives in `?root=` because a root is an absolute path: a path segment
+// cannot carry the slashes.
+
+/**
+ * Settings deep link to the card that holds one kind's connection. The cards are
+ * separate sections (`arr.radarr` / `arr.sonarr`), so a missing Sonarr
+ * connection must not land on the Radarr card through the legacy alias.
+ */
+export function arrSettingsHref(kind: LibraryKind): string {
+  return `/settings?section=arr.${kind}`
+}
+
+/** Detail route of one title, for a movie's cache id or a series id. */
+export function libraryItemHref(kind: LibraryKind, id: number): string {
+  return `/library/${kind}/${id}`
+}
+
+/** A root's tab name: its last segment, or the honest name of the "" bucket. */
+export function rootDisplayName(path: string): string {
+  return path === '' ? 'No root folder recorded' : (basename(path) || path)
+}
+
+/**
+ * A root a tab must flag: not mounted here, or no longer reported by the arr.
+ *
+ * The "" bucket is neither. It is not a folder at all — it holds titles whose
+ * root the last sync never recorded (legacy rows, or a path that matched no
+ * root) — so nothing can be mounted at it and it was never reported. Flagging it
+ * would read as a broken mount and point the operator at a path to fix.
+ */
+export function rootNeedsAttention(root: LibraryRoot): boolean {
+  if (root.path === '') return false
+  return !root.visible || root.stale
+}
+
+/** Why a root is flagged, in the operator's words. Nobody is flagged with "". */
+export function rootAttentionReason(root: LibraryRoot): string {
+  if (root.path === '') return ''
+  const reasons: string[] = []
+  if (root.stale) reasons.push('Not reported by the arr since the last sync')
+  if (!root.visible) reasons.push('This folder is not visible to Dubarr')
+  return reasons.join('. ')
+}
+
+/**
+ * The panel copy for a root Dubarr cannot see. A missing mount is a deployment
+ * fact, so the page keeps the mirror's rows and says what to do instead.
+ */
+export function invisibleRootMessage(kind: LibraryKind): string {
+  return `This folder is not visible to Dubarr — mount it at the same path (Settings → ${
+    kind === 'radarr' ? 'Radarr' : 'Sonarr'
+  })`
+}
+
+/**
+ * The banner above a kind whose root folders could not be read.
+ *
+ * `reachable:false` has more than one honest cause. A saved-but-disabled
+ * connection never even tried, so blaming connectivity ("Could not reach…")
+ * sends the operator after a network that is fine; the banner names the switch
+ * instead. Every other cause is the arr's scrubbed reason, as the backend maps
+ * it — never echoed raw, so no key or base URL rides out here.
+ */
+export function rootsUnavailableMessage(instance: LibraryRootsInstance): string {
+  if (isDisabledReason(instance.error)) {
+    return `The ${instance.name} connection is disabled`
+  }
+  return `Could not reach ${instance.name}: ${instance.error || 'unknown error'}`
+}
+
+/**
+ * The backend's reason for a configured row it will not use:
+ * "the arr instance is disabled" (`library.newArrTarget`). It is the only
+ * scrubbed cause that names the switch; the others name auth, network or a
+ * status code.
+ */
+function isDisabledReason(reason: string): boolean {
+  return /\barr instance is disabled\b/i.test(reason)
+}
+
+/** The same message for a kind's empty state, e.g. "No Radarr connection is configured". */
+export function noConnectionMessage(kind: LibraryKind): string {
+  return `No ${kind === 'radarr' ? 'Radarr' : 'Sonarr'} connection is configured`
+}
+
+/** An arr that has a connection but reports no root folders at all. */
+export function noRootsMessage(kind: LibraryKind): string {
+  const product = kind === 'radarr' ? 'Radarr' : 'Sonarr'
+  return `${product} reports no root folders. Add one in ${product}.`
+}
+
+/**
+ * The empty copy for one root tab. A root tab is a filter over the library, so
+ * an empty tab says "none here" — never "the library is empty" and never "no
+ * connection is configured". The page shell has already ruled both of those out
+ * before it renders a tab.
+ */
+export function emptyRootMessage(kind: LibraryKind, path: string): string {
+  const noun = kind === 'radarr' ? 'movies' : 'series'
+  return path === ''
+    ? `No ${noun} without a recorded root folder`
+    : `No ${noun} under this root folder`
+}
+
+/** The line under [emptyRootMessage]: the rest of the library is one tab away. */
+export function emptyRootDetail(kind: LibraryKind): string {
+  const noun = kind === 'radarr' ? 'movies' : 'series'
+  return `The library has ${noun} in another root folder — switch tabs to see them.`
+}
+
+/**
+ * "Open in Radarr/Sonarr": the saved connection's `base_url`, normalised.
+ *
+ * No item path is built. Both products route a title by a slug
+ * (`/movie/arrival-2016`, `/series/the-office`), not by the numeric id Dubarr
+ * mirrors, so a guessed `/movie/<id>` link lands on a 404. The mirror carries
+ * no slug yet, so the product's own home page is the honest link; it stays that
+ * way until #207 adds a mirrored slug.
+ */
+export function openInArrUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '')
 }
 
 /**

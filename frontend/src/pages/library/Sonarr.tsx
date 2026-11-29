@@ -1,0 +1,130 @@
+import { Link, useSearchParams } from 'react-router-dom'
+import { Alert, PageHeader, Spinner } from '../../components/ui'
+import { HealthStrip } from '../../components/library/HealthStrip'
+import { RootTabs } from '../../components/library/RootTabs'
+import { SeriesTab } from '../../components/library/SeriesTab'
+import { useLibraryHealth, useLibraryRoots } from '../../lib/hooks'
+import {
+  arrSettingsHref,
+  invisibleRootMessage,
+  noConnectionMessage,
+  noRootsMessage,
+  rootsUnavailableMessage,
+} from '../../lib/library'
+
+/**
+ * The Sonarr page (#193): the Sonarr mirror as one tab per root folder. Series,
+ * seasons and episodes are all read-only mirror views; a tab is a filter, never
+ * an arr write. The tab lives in `?root=` because a root is an absolute path.
+ */
+export function SonarrPage() {
+  const roots = useLibraryRoots('sonarr')
+  // The tab below reads the same cache entry for its empty states; one query.
+  const health = useLibraryHealth()
+  const [params, setParams] = useSearchParams()
+
+  const instance = roots.data
+  const rootList = instance?.roots ?? []
+  const requested = params.get('root')
+  const active = rootList.find((root) => root.path === requested) ?? rootList[0]
+
+  const selectRoot = (path: string) => {
+    const next = new URLSearchParams(params)
+    next.set('root', path)
+    setParams(next, { replace: true })
+  }
+
+  const header = (
+    <PageHeader
+      title="Sonarr"
+      description="Series from Sonarr, one tab per root folder. Dubarr mirrors this library read-only."
+    />
+  )
+
+  if (roots.isLoading) {
+    return (
+      <div>
+        {header}
+        <Spinner label="Loading Sonarr root folders" />
+      </div>
+    )
+  }
+
+  if (roots.error) {
+    return (
+      <div>
+        {header}
+        <Alert>Could not read the Sonarr root folders: {roots.error.message}</Alert>
+      </div>
+    )
+  }
+
+  if (!instance) {
+    return (
+      <div>
+        {header}
+        <Alert>Could not read the Sonarr root folders.</Alert>
+      </div>
+    )
+  }
+
+  if (!instance.configured) {
+    return (
+      <div>
+        {header}
+        <div className="rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-400">
+          <p className="font-medium text-zinc-200">{noConnectionMessage('sonarr')}</p>
+          <p className="mt-1">
+            <Link to={arrSettingsHref('sonarr')} className="text-accent-400 hover:text-accent-300">
+              Add a Sonarr connection in Settings
+            </Link>{' '}
+            to mirror the library.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  const unreachable = !instance.reachable
+
+  return (
+    <div>
+      {header}
+      <HealthStrip kind="sonarr" />
+
+      {unreachable && (
+        <div className="mb-4">
+          <Alert tone="warning">
+            {rootsUnavailableMessage(instance)}. Showing the root folders recorded at the last
+            sync.
+          </Alert>
+        </div>
+      )}
+
+      {instance.reachable && rootList.length === 0 ? (
+        <div className="rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-400">
+          <p className="font-medium text-zinc-200">{noRootsMessage('sonarr')}</p>
+          <p className="mt-1">Dubarr reads the list on the next sync; it never edits it.</p>
+        </div>
+      ) : (
+        rootList.length > 0 && (
+          <>
+            <RootTabs roots={rootList} selected={active?.path ?? ''} onSelect={selectRoot} />
+            <div role="tabpanel" aria-label={`Sonarr root folder ${active?.path || 'none recorded'}`}>
+              {active && active.path !== '' && !active.visible && (
+                <div className="mb-4">
+                  <Alert tone="warning">{invisibleRootMessage('sonarr')}</Alert>
+                </div>
+              )}
+              <SeriesTab
+                root={active?.path ?? ''}
+                health={health.data}
+                configured={instance.configured}
+              />
+            </div>
+          </>
+        )
+      )}
+    </div>
+  )
+}

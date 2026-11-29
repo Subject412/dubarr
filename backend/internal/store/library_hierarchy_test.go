@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -802,6 +803,283 @@ func TestHierarchyReadsDoNotWriteArrMirror(t *testing.T) {
 	if rowsBefore != rowsAfter || newestBefore != newestAfter {
 		t.Fatalf("cache changed %d/%q -> %d/%q: a read wrote the mirror",
 			rowsBefore, newestBefore, rowsAfter, newestAfter)
+	}
+}
+
+// setHierarchyRoot stamps the root folder a sync pass would have recorded on
+// one cache row. "" writes NULL, which is how a row whose path matched no
+// configured root is stored.
+func setHierarchyRoot(t *testing.T, s *Store, ctx context.Context, id int64, root string) {
+	t.Helper()
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET root_folder_path = ? WHERE id = ?`,
+		nullIfEmpty(root), id); err != nil {
+		t.Fatalf("set root folder of row %d: %v", id, err)
+	}
+}
+
+// TestHierarchyRootFolderFilterNarrowsTotal pins that the root filter is applied
+// in SQL before paging: both the page and the total describe that root's titles,
+// not the whole library's. The recorded root also reaches the row, which is what
+// lets the UI say which tab a row belongs to.
+func TestHierarchyRootFolderFilterNarrowsTotal(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+
+	for i, movie := range []struct{ title, root string }{
+		{"UHD One", "/media/movies4k"},
+		{"UHD Two", "/media/movies4k"},
+		{"Plain One", "/media/movies"},
+	} {
+		id := hierarchyMovie(t, s, ctx, radarr, int64(100+i), movie.title, "", 2001,
+			"/media/x/f.mkv", "eligible")
+		setHierarchyRoot(t, s, ctx, id, movie.root)
+	}
+
+	total, rows, err := s.ListMovies(ctx,
+		HierarchyFilter{RootFolder: "/media/movies4k", RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListMovies root=/media/movies4k: %v", err)
+	}
+	if total != 2 || len(rows) != 2 {
+		t.Fatalf("movies in /media/movies4k = %d rows / total %d, want 2/2", len(rows), total)
+	}
+	for _, row := range rows {
+		if row.RootFolderPath != "/media/movies4k" {
+			t.Errorf("%s RootFolderPath = %q, want /media/movies4k", row.Title, row.RootFolderPath)
+		}
+	}
+
+	// Series are counted per series, not per episode, so a series with several
+	// episodes under one root is still one title.
+	for _, series := range []struct {
+		id    int64
+		title string
+		root  string
+	}{
+		{11, "Rooted Show", "/media/tv"},
+		{12, "UHD Show", "/media/tv4k"},
+	} {
+		for episode := 1; episode <= 2; episode++ {
+			id := hierarchyEpisode(t, s, ctx, sonarr, series.id, 1, episode, series.title, 2005,
+				hierarchyEpisodeOpts{})
+			setHierarchyRoot(t, s, ctx, id, series.root)
+		}
+	}
+
+	seriesTotal, seriesRows, err := s.ListSeries(ctx,
+		HierarchyFilter{RootFolder: "/media/tv4k", RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListSeries root=/media/tv4k: %v", err)
+	}
+	if seriesTotal != 1 || len(seriesRows) != 1 {
+		t.Fatalf("series in /media/tv4k = %d rows / total %d, want 1/1", len(seriesRows), seriesTotal)
+	}
+	if seriesRows[0].Title != "UHD Show" || seriesRows[0].RootFolderPath != "/media/tv4k" {
+		t.Errorf("series = %+v, want UHD Show under /media/tv4k", seriesRows[0])
+	}
+}
+
+// TestHierarchyRootFolderFilterComposesWithSearchAndPaging pins the order of
+// application: root and q narrow the set first, then paging slices that set. A
+// per-page post-filter would report seven matches and return a short page.
+func TestHierarchyRootFolderFilterComposesWithSearchAndPaging(t *testing.T) {
+	s, ctx, _ := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+
+	// Seven matching titles under the filtered root and five under another, so
+	// neither the search nor the root alone produces the expected total.
+	for i := 1; i <= 7; i++ {
+		id := hierarchyMovie(t, s, ctx, radarr, int64(200+i),
+			fmt.Sprintf("Movie %d", i), "", 2001, "/media/x/f.mkv", "eligible")
+		setHierarchyRoot(t, s, ctx, id, "/media/movies")
+	}
+	for i := 1; i <= 5; i++ {
+		id := hierarchyMovie(t, s, ctx, radarr, int64(300+i),
+			fmt.Sprintf("Movie %d", i), "", 2001, "/media/x/f.mkv", "eligible")
+		setHierarchyRoot(t, s, ctx, id, "/media/other")
+	}
+
+	total, rows, err := s.ListMovies(ctx, HierarchyFilter{
+		RootFolder: "/media/movies", RootFolderSet: true, Q: "movie", Page: 2, PageSize: 3,
+	})
+	if err != nil {
+		t.Fatalf("ListMovies composed filter: %v", err)
+	}
+	if total != 7 {
+		t.Fatalf("total = %d, want 7 (root plus q, before paging)", total)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want the page size 3", len(rows))
+	}
+	for i, want := range []string{"Movie 4", "Movie 5", "Movie 6"} {
+		if rows[i].Title != want {
+			t.Errorf("page 2 row %d = %q, want %q", i, rows[i].Title, want)
+		}
+	}
+}
+
+// TestHierarchyRootFolderFilterUnknownRootIsEmpty pins that a root the mirror
+// recorded nothing under is an empty page, not an error and not the whole
+// library: the UI distinguishes "no titles here" from "could not read".
+func TestHierarchyRootFolderFilterUnknownRootIsEmpty(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+	id := hierarchyMovie(t, s, ctx, radarr, 1, "Known", "", 2001, "/media/x/f.mkv", "eligible")
+	setHierarchyRoot(t, s, ctx, id, "/media/movies")
+	episode := hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Known Show", 2005,
+		hierarchyEpisodeOpts{})
+	setHierarchyRoot(t, s, ctx, episode, "/media/tv")
+
+	moviesTotal, movies, err := s.ListMovies(ctx,
+		HierarchyFilter{RootFolder: "/media/nowhere", RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListMovies unknown root: %v", err)
+	}
+	if moviesTotal != 0 || len(movies) != 0 || movies == nil {
+		t.Fatalf("movies in unknown root = %d rows / total %d (nil %v), want an empty slice",
+			len(movies), moviesTotal, movies == nil)
+	}
+
+	seriesTotal, series, err := s.ListSeries(ctx,
+		HierarchyFilter{RootFolder: "/media/nowhere", RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListSeries unknown root: %v", err)
+	}
+	if seriesTotal != 0 || len(series) != 0 || series == nil {
+		t.Fatalf("series in unknown root = %d rows / total %d (nil %v), want an empty slice",
+			len(series), seriesTotal, series == nil)
+	}
+}
+
+// TestHierarchyRootFolderFilterIsBlankByDefault pins the zero value: an absent
+// root means every root, and a row whose sync recorded no root (the "" bucket)
+// is listed rather than dropped, so no item can fall out of every tab.
+func TestHierarchyRootFolderFilterIsBlankByDefault(t *testing.T) {
+	s, ctx, _ := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+	rooted := hierarchyMovie(t, s, ctx, radarr, 1, "Rooted", "", 2001,
+		"/media/x/a.mkv", "eligible")
+	setHierarchyRoot(t, s, ctx, rooted, "/media/movies")
+	hierarchyMovie(t, s, ctx, radarr, 2, "Unrooted", "", 2001, "/media/x/b.mkv", "eligible")
+
+	total, rows, err := s.ListMovies(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListMovies: %v", err)
+	}
+	if total != 2 || len(rows) != 2 {
+		t.Fatalf("movies = %d rows / total %d, want both roots", len(rows), total)
+	}
+	roots := map[string]bool{}
+	for _, row := range rows {
+		roots[row.RootFolderPath] = true
+	}
+	if !roots["/media/movies"] || !roots[""] {
+		t.Fatalf("roots = %v, want /media/movies and the empty bucket", roots)
+	}
+}
+
+// TestMovieByIDFoundAndMissing pins the detail read: the same projection
+// ListMovies uses, ErrLibraryItemNotFound for an id that names no movie — and
+// for an episode row's id, which must not be served as a movie.
+func TestMovieByIDFoundAndMissing(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+	id := hierarchyMovie(t, s, ctx, radarr, 12, "Spirited Away", "千と千尋の神隠し", 2001,
+		"/media/movies/Spirited Away/f.mkv", "eligible")
+	setHierarchyRoot(t, s, ctx, id, "/media/movies")
+
+	_, pageRows, err := s.ListMovies(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListMovies: %v", err)
+	}
+	if len(pageRows) != 1 {
+		t.Fatalf("ListMovies rows = %d, want 1", len(pageRows))
+	}
+	got, err := s.MovieByID(ctx, id)
+	if err != nil {
+		t.Fatalf("MovieByID(%d): %v", id, err)
+	}
+	want := pageRows[0]
+	if got.ID != want.ID || got.ExternalItemID != want.ExternalItemID ||
+		got.ArrInstanceID != want.ArrInstanceID || got.InstanceName != want.InstanceName ||
+		got.Title != want.Title || got.OriginalTitle != want.OriginalTitle ||
+		got.Year != want.Year || got.RootFolderPath != want.RootFolderPath ||
+		got.MediaFolderPath != want.MediaFolderPath ||
+		got.TargetFilePath != want.TargetFilePath || got.HasFile != want.HasFile ||
+		got.Available != want.Available || got.Eligibility != want.Eligibility ||
+		got.VideoCodec != want.VideoCodec || got.UpdatedAt != want.UpdatedAt {
+		t.Fatalf("MovieByID = %+v, want the ListMovies projection %+v", got, want)
+	}
+	if !slices.Equal(got.AudioLanguages, want.AudioLanguages) {
+		t.Errorf("MovieByID audio languages = %v, want %v", got.AudioLanguages, want.AudioLanguages)
+	}
+	if got.RootFolderPath != "/media/movies" {
+		t.Errorf("RootFolderPath = %q, want /media/movies", got.RootFolderPath)
+	}
+
+	if _, err := s.MovieByID(ctx, id+999); !errors.Is(err, ErrLibraryItemNotFound) {
+		t.Fatalf("MovieByID(missing) error = %v, want ErrLibraryItemNotFound", err)
+	}
+	if _, err := s.MovieByID(ctx, 0); !errors.Is(err, ErrLibraryItemNotFound) {
+		t.Fatalf("MovieByID(0) error = %v, want ErrLibraryItemNotFound", err)
+	}
+	// An episode row is not a movie, however valid its id is.
+	episodeID := hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Not A Movie", 2005,
+		hierarchyEpisodeOpts{})
+	if _, err := s.MovieByID(ctx, episodeID); !errors.Is(err, ErrLibraryItemNotFound) {
+		t.Fatalf("MovieByID(episode %d) error = %v, want ErrLibraryItemNotFound",
+			episodeID, err)
+	}
+}
+
+// TestHierarchyRootFolderFilterEmptySelectsTheEmptyBucket pins the difference
+// between an absent filter and an explicitly empty one: the zero value lists
+// every root, while RootFolderSet with an empty path narrows to the rows whose
+// sync matched no configured root, never to the whole library. Both the movie
+// and the series builders must honour it.
+func TestHierarchyRootFolderFilterEmptySelectsTheEmptyBucket(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+	rooted := hierarchyMovie(t, s, ctx, radarr, 1, "Rooted", "", 2001,
+		"/media/x/a.mkv", "eligible")
+	setHierarchyRoot(t, s, ctx, rooted, "/media/movies")
+	hierarchyMovie(t, s, ctx, radarr, 2, "Unrooted", "", 2001, "/media/x/b.mkv", "eligible")
+
+	rootedEpisode := hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Rooted Show", 2005,
+		hierarchyEpisodeOpts{})
+	setHierarchyRoot(t, s, ctx, rootedEpisode, "/media/tv")
+	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 1, "Unrooted Show", 2005,
+		hierarchyEpisodeOpts{})
+
+	total, rows, err := s.ListMovies(ctx, HierarchyFilter{RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListMovies empty root: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("movies in the empty bucket = %d rows / total %d, want 1/1", len(rows), total)
+	}
+	if rows[0].Title != "Unrooted" || rows[0].RootFolderPath != "" {
+		t.Errorf("empty-bucket row = %+v, want Unrooted with no root", rows[0])
+	}
+
+	seriesTotal, series, err := s.ListSeries(ctx, HierarchyFilter{RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListSeries empty root: %v", err)
+	}
+	if seriesTotal != 1 || len(series) != 1 {
+		t.Fatalf("series in the empty bucket = %d rows / total %d, want 1/1",
+			len(series), seriesTotal)
+	}
+	if series[0].Title != "Unrooted Show" || series[0].RootFolderPath != "" {
+		t.Errorf("empty-bucket series = %+v, want Unrooted Show with no root", series[0])
+	}
+
+	// The same fixture under no filter still lists every root.
+	if total, rows, err := s.ListMovies(ctx, HierarchyFilter{}); err != nil {
+		t.Fatalf("ListMovies unfiltered: %v", err)
+	} else if total != 2 || len(rows) != 2 {
+		t.Fatalf("unfiltered movies = %d rows / total %d, want 2/2", len(rows), total)
 	}
 }
 

@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import { jsonResponse, renderWithProviders } from '../test/helpers'
+import { jsonResponse, libraryRootsResponse, renderWithProviders } from '../test/helpers'
 
 function mockAuthenticatedAdmin(): void {
   vi.stubGlobal(
@@ -13,6 +13,9 @@ function mockAuthenticatedAdmin(): void {
       }
       if (url.includes('/api/auth/me')) {
         return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+      }
+      if (url.includes('/api/library/roots')) {
+        return jsonResponse(libraryRootsResponse({ radarr: {} }))
       }
       return jsonResponse({ error: 'not found' }, 404)
     }),
@@ -30,7 +33,7 @@ describe('AppShell navigation', () => {
     expect(links.some((link) => link.getAttribute('href') === '/logs')).toBe(true)
   })
 
-  it('orders the primary routes Audio Vault, Donor Queue, Library, Sync Studio', async () => {
+  it('orders the primary routes Library, Donor Queue, Radarr, Sonarr, Sync Studio', async () => {
     mockAuthenticatedAdmin()
     renderWithProviders(<App />, { route: '/library' })
 
@@ -39,7 +42,37 @@ describe('AppShell navigation', () => {
     const hrefs = within(aside)
       .getAllByRole('link')
       .map((link) => link.getAttribute('href'))
-    expect(hrefs.slice(0, 4)).toEqual(['/vault', '/donors', '/library', '/sync'])
+    expect(hrefs.slice(0, 5)).toEqual([
+      '/vault',
+      '/donors',
+      '/library/radarr',
+      '/library/sonarr',
+      '/sync',
+    ])
+    // The audio archive is the nav's "Library"; the arr mirror is two pages
+    // named after the product each reads (#193).
+    expect(within(aside).getByRole('link', { name: /Library/ })).toHaveAttribute('href', '/vault')
+    expect(within(aside).queryByRole('link', { name: /Audio Vault/ })).not.toBeInTheDocument()
+  })
+
+  it('keeps Radarr active on a movie detail route, without an `end` match', async () => {
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library/radarr/1' })
+
+    await screen.findByText('Administrator')
+    const aside = screen.getByRole('complementary')
+    const radarr = within(aside).getByRole('link', { name: /Radarr/ })
+    expect(radarr).toHaveAttribute('aria-current', 'page')
+    expect(within(aside).getByRole('link', { name: /Library/ })).not.toHaveAttribute(
+      'aria-current',
+    )
+  })
+
+  it('lands /library on Radarr', async () => {
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    expect(await screen.findByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
   })
 
   it('points Donor Queue at /donors, not the retired /queue', async () => {
@@ -80,9 +113,11 @@ describe('AppShell top bar', () => {
     mockAuthenticatedAdmin()
     renderWithProviders(<App />, { route: '/library' })
 
-    expect(await screen.findByRole('heading', { name: 'Library' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
     expect(
-      screen.getByText('Browse titles, inspect tracks and start a sync job.'),
+      screen.getByText(
+        'Movies from Radarr, one tab per root folder. Dubarr mirrors this library read-only.',
+      ),
     ).toBeInTheDocument()
     expect(await screen.findByText('Administrator')).toBeInTheDocument()
     // The username badge stays, but the bare role badge no longer duplicates it.

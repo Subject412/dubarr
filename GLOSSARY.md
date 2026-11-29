@@ -15,8 +15,8 @@ The library MKV into which a synchronized track is muxed. Its video stream is ne
 _Avoid_: destination, output file
 
 **Audio Vault**:
-The write-once archive of extracted audio tracks, kept separate from the video library so that deleting or replacing a video never deletes archived audio.
-_Avoid_: library, archive, repository
+The write-once archive of extracted audio tracks, kept separate from the video library so that deleting or replacing a video never deletes archived audio. Its left-nav page is labelled **Library** (renamed in 0.8.0); the domain term stays Audio Vault so it is never read as the arr library.
+_Avoid_: archive, repository; "library" as a synonym for the vault
 
 **Donor Group**:
 All tracks extracted from one donor file, linked so a sibling track can serve as the timing reference for another.
@@ -154,6 +154,10 @@ _Avoid_: tag status, eligibility
 **Draft Test**:
 A connection check run against the values currently typed into the form rather than the saved connection, so an operator can validate a base URL and API key before committing them. Nothing is persisted by a Draft Test.
 _Avoid_: test connection, ping
+
+**Root Folder**:
+A media manager's configured top-level library path (Radarr/Sonarr `/rootfolder`). Dubarr reads it read-only; the Radarr and Sonarr pages show one tab per root, and the vault projection mirrors a title under the root recorded on that title, so an archive never waits on an arr being up (ADR-0025). A root Dubarr cannot see is flagged, never hidden.
+_Avoid_: media root (the retired setting), library path
 
 **Library Health**:
 The per-instance sync state shown to the operator: never synced, failed (the last attempt did not succeed), or up to date. It answers whether the cached arr library can be trusted, separately from whether any donors are waiting.

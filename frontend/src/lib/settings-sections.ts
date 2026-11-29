@@ -1,12 +1,25 @@
 import type { SettingsKey } from './api'
 
 /**
- * Keys of the cards rendered on the Settings page. `arr.connections` is not a
- * section of the generic settings envelope: it is backed by the dedicated,
- * masked arr-connection endpoints, but it still needs a card, a nav entry and
- * an anchor like every other category.
+ * Keys of the cards rendered on the Settings page. `arr.radarr` and
+ * `arr.sonarr` are not sections of the generic settings envelope: each is
+ * backed by the dedicated, masked arr-connection endpoints, but it still needs
+ * a card, a nav entry and an anchor like every other category.
  */
-export type SettingsSectionKey = SettingsKey | 'arr.connections'
+export type SettingsSectionKey = SettingsKey | 'arr.radarr' | 'arr.sonarr'
+
+/**
+ * Section keys that used to exist and must still resolve to a card. The two arr
+ * cards were one `arr.connections` card until 0.8; a bookmarked
+ * `?section=arr.connections` link lands on Radarr instead of an unknown key.
+ */
+export type LegacySettingsSectionKey = 'arr.connections'
+
+export const SETTINGS_SECTION_ALIASES: Readonly<
+  Record<LegacySettingsSectionKey, SettingsSectionKey>
+> = {
+  'arr.connections': 'arr.radarr',
+}
 
 /**
  * Single source of truth for the settings categories. The Settings page renders
@@ -23,7 +36,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     key: 'storage.paths',
     title: 'Storage paths',
-    description: 'Watch folder, Audio Vault, temp folder and media roots (absolute paths).',
+    description: 'Watch folder, Audio Vault and temp folder (absolute paths).',
   },
   {
     key: 'vault.naming',
@@ -75,10 +88,16 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     description: 'Donor-folder scanning cadence and stability window.',
   },
   {
-    key: 'arr.connections',
-    title: 'Radarr / Sonarr connections',
+    key: 'arr.radarr',
+    title: 'Radarr',
     description:
-      'Saved Radarr and Sonarr instances. API keys are encrypted server-side and only ever shown masked.',
+      'The saved Radarr instance and the root folders it reports. The API key is encrypted server-side and only ever shown masked.',
+  },
+  {
+    key: 'arr.sonarr',
+    title: 'Sonarr',
+    description:
+      'The saved Sonarr instance and the root folders it reports. The API key is encrypted server-side and only ever shown masked.',
   },
   {
     key: 'arr.options',
@@ -92,14 +111,35 @@ export function settingsSectionId(key: SettingsSectionKey): string {
   return `settings-${key.replace(/\./g, '-')}`
 }
 
-export function settingsSection(key: SettingsSectionKey): SettingsSection {
-  const section = SETTINGS_SECTIONS.find((candidate) => candidate.key === key)
+/** A legacy section key's replacement, or `null` for a key that never existed. */
+export function settingsSectionAlias(value: string): SettingsSectionKey | null {
+  if (!Object.hasOwn(SETTINGS_SECTION_ALIASES, value)) return null
+  return SETTINGS_SECTION_ALIASES[value as LegacySettingsSectionKey]
+}
+
+/**
+ * Resolves a `?section=` value to a rendered card. A legacy alias resolves to
+ * the card that replaced it; anything else unknown is `null`.
+ */
+export function resolveSettingsSectionKey(value: string | null): SettingsSectionKey | null {
+  if (!value) return null
+  const alias = settingsSectionAlias(value)
+  if (alias) return alias
+  const section = SETTINGS_SECTIONS.find((candidate) => candidate.key === value)
+  return section ? section.key : null
+}
+
+export function settingsSection(
+  key: SettingsSectionKey | LegacySettingsSectionKey,
+): SettingsSection {
+  const resolved = settingsSectionAlias(key) ?? key
+  const section = SETTINGS_SECTIONS.find((candidate) => candidate.key === resolved)
   if (!section) throw new Error(`unknown settings section: ${key}`)
   return section
 }
 
 export function isSettingsSectionKey(value: string | null): value is SettingsSectionKey {
-  return Boolean(value) && SETTINGS_SECTIONS.some((section) => section.key === value)
+  return resolveSettingsSectionKey(value) !== null
 }
 
 /** Reverse of {@link settingsSectionId}: maps a rendered card id back to its key. */

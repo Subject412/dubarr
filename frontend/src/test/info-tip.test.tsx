@@ -10,7 +10,6 @@ const SETTINGS = {
     watch_dir: '/watch',
     vault_dir: '/vault',
     work_dir: '/work',
-    media_roots: [],
   },
   'languages.policy': {
     donor_languages: ['pl', 'en', 'org'],

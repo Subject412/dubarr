@@ -168,7 +168,8 @@ function mockVault(itemsBody: unknown = ITEMS, plan: unknown = PLAN) {
 }
 
 describe('vault arr layout (P4)', () => {
-  it('shows each track location, expected path and the path-shape note', async () => {
+  it('groups each track under its folder and badges only what needs attention', async () => {
+    const user = userEvent.setup()
     mockVault()
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
@@ -177,30 +178,34 @@ describe('vault arr layout (P4)', () => {
     expect(within(summary).getByText('1 track has no arr target and will not be moved.')).toBeInTheDocument()
     expect(within(summary).getByText('1 track is outside your media roots.')).toBeInTheDocument()
 
-    const needsOrganise = screen.getByTestId('vault-item-1')
+    // Groups start collapsed; the header carries the folder path and the roll-up.
+    const shrekGroup = screen.getByTestId('vault-group-Shrek (2001)')
+    const shrekHeader = within(shrekGroup).getByRole('button')
+    expect(shrekHeader).toHaveAttribute('aria-expanded', 'false')
+    expect(within(shrekGroup).getByText('Needs organising (1)')).toBeInTheDocument()
+    await user.click(shrekHeader)
+    expect(shrekHeader).toHaveAttribute('aria-expanded', 'true')
+
+    const needsOrganise = within(shrekGroup).getByTestId('vault-item-1')
     expect(within(needsOrganise).getByText('Needs organising')).toBeInTheDocument()
-    expect(
-      within(needsOrganise).getByText('movies/Shrek (2001)/Shrek (2001) [Dubbing EAC3 5.1].pl.mka'),
-    ).toBeInTheDocument()
-    // A legacy absolute row says its stored shape out loud; the next apply
-    // rewrites it relative.
-    expect(
-      within(needsOrganise).getByText(/Stored path is legacy absolute/),
-    ).toBeInTheDocument()
+    expect(within(needsOrganise).getByTitle(/projected path differs/)).toBeInTheDocument()
     expect(within(needsOrganise).getByText('Shrek (2001)/Shrek.2001.pl.mka')).toBeInTheDocument()
-
-    const noTarget = screen.getByTestId('vault-item-2')
-    expect(within(noTarget).getByText('No arr target')).toBeInTheDocument()
-    expect(within(noTarget).getByText(/has no file for this track/)).toBeInTheDocument()
-    expect(within(noTarget).getByText(/will not be moved/)).toBeInTheDocument()
-
-    const outside = screen.getByTestId('vault-item-3')
-    expect(within(outside).getByText('Outside media roots')).toBeInTheDocument()
-    expect(within(outside).getByText(/outside your media roots/)).toBeInTheDocument()
-
-    // An in-place sibling would show no attention note; the relative path is
-    // what the table shows, never the absolute one.
+    // The table shows the vault-relative path, never the absolute one.
     expect(within(needsOrganise).queryByText(/^\/vault\//)).toBeNull()
+
+    const noTargetGroup = screen.getByTestId('vault-group-movies/Untargeted (1999)')
+    expect(within(noTargetGroup).getByText('No library match (1)')).toBeInTheDocument()
+    await user.click(within(noTargetGroup).getByRole('button'))
+    const noTarget = within(noTargetGroup).getByTestId('vault-item-2')
+    expect(within(noTarget).getByText('No library match')).toBeInTheDocument()
+    expect(within(noTarget).getByTitle(/no file for this track/)).toBeInTheDocument()
+
+    const outsideGroup = screen.getByTestId('vault-group-Elsewhere (2020)')
+    expect(within(outsideGroup).getByText('Outside the library folders (1)')).toBeInTheDocument()
+    await user.click(within(outsideGroup).getByRole('button'))
+    const outside = within(outsideGroup).getByTestId('vault-item-3')
+    expect(within(outside).getByText('Outside the library folders')).toBeInTheDocument()
+    expect(within(outside).getByTitle(/Settings → Radarr/)).toBeInTheDocument()
   })
 
   it('renders a skipped row, a title group and the path_shape note in a plan', async () => {
@@ -231,7 +236,7 @@ describe('vault arr layout (P4)', () => {
     // rewritten relative.
     const pathOnly = screen.getByTestId('plan-row-10')
     expect(within(pathOnly).getByText('Path only')).toBeInTheDocument()
-    expect(within(pathOnly).getByText(/rewritten relative/i)).toBeInTheDocument()
+    expect(within(pathOnly).getByText(/only the stored path is rewritten/)).toBeInTheDocument()
 
     // The summary counts skipped rows and rewrites; the warning is advisory.
     expect(screen.getByText(/2 tracks are skipped/)).toBeInTheDocument()

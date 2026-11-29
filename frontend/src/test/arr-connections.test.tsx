@@ -5,7 +5,13 @@ import { arrDiagnosticsLine, validateArrBaseUrl } from '../lib/arr-connections'
 import { ApiError } from '../lib/api'
 import { SettingsPage } from '../pages/Settings'
 import { SetupPage } from '../pages/Setup'
-import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+import {
+  isMethod,
+  jsonResponse,
+  libraryRoot,
+  libraryRootsResponse,
+  renderWithProviders,
+} from '../test/helpers'
 
 type ArrInstance = {
   kind: 'radarr' | 'sonarr'
@@ -33,6 +39,7 @@ function mockArrFetch({
   testStatus = 200,
   listError = 'arr settings are not configured',
   testBody,
+  roots = libraryRootsResponse({ radarr: {}, sonarr: {} }),
 }: {
   instances?: ArrInstance[]
   listStatus?: number
@@ -40,8 +47,13 @@ function mockArrFetch({
   testStatus?: number
   listError?: string
   testBody?: unknown
+  roots?: ReturnType<typeof libraryRootsResponse>
 } = {}) {
-  const state = { instances: [...instances], authenticated: false }
+  const state = {
+    instances: [...instances],
+    authenticated: false,
+    roots: roots,
+  }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     const method = (init?.method ?? 'GET').toUpperCase()
@@ -97,6 +109,9 @@ function mockArrFetch({
         return jsonResponse(testBody ?? { error: 'arr settings are not configured' }, testStatus)
       }
       return jsonResponse({ ok: true, kind: test[1] })
+    }
+    if (url.endsWith('/api/library/roots') && method === 'GET') {
+      return jsonResponse(state.roots)
     }
     if (url === '/api/settings' && method === 'GET') return jsonResponse(settingsPayload())
     if (url === '/api/settings' && method === 'PUT') return jsonResponse(settingsPayload())
@@ -213,9 +228,7 @@ describe('Radarr / Sonarr connections settings section', () => {
     })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
-    expect(
-      await screen.findByRole('heading', { name: 'Radarr / Sonarr connections' }),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Radarr', level: 2 })).toBeInTheDocument()
     expect(await screen.findByText('••••abcd')).toBeInTheDocument()
 
     const card = await radarrCard()
@@ -766,5 +779,137 @@ describe('Radarr / Sonarr connections settings section', () => {
     await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
     const body = JSON.parse(String(putsTo(fetchMock, '/api/settings/arr/radarr')[0][1]?.body))
     expect(body.base_url).toBe('https://radarr.example.com')
+  })
+})
+
+describe('detected root folders on each settings section (#194)', () => {
+  const bothConfigured: ArrInstance[] = [
+    {
+      kind: 'radarr',
+      base_url: 'http://192.168.1.5:7878',
+      enabled: true,
+      api_key: '********abcd',
+    },
+    {
+      kind: 'sonarr',
+      base_url: 'http://192.168.1.6:8989',
+      enabled: true,
+      api_key: '********efgh',
+    },
+  ]
+
+  function rootsGets(fetchMock: ReturnType<typeof vi.fn>) {
+    return fetchMock.mock.calls.filter(
+      ([input, init]) =>
+        String(input).endsWith('/api/library/roots') && !isMethod(init, 'PUT'),
+    )
+  }
+
+  it('shows each kind its own root folders with free space and titles', async () => {
+    const roots = libraryRootsResponse({
+      radarr: {
+        roots: [
+          libraryRoot({ path: '/media/movies', free_space: 1_099_511_627_776, titles: 12 }),
+        ],
+      },
+      sonarr: {
+        roots: [libraryRoot({ path: '/media/tv', free_space: 2_199_023_255_552, titles: 3 })],
+      },
+    })
+    mockArrFetch({ instances: bothConfigured, roots })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const radarr = within(
+      await screen.findByRole('region', { name: 'Radarr detected roots' }),
+    )
+    expect(await radarr.findByText('/media/movies')).toBeInTheDocument()
+    expect(radarr.getByText(/12 titles/)).toBeInTheDocument()
+    expect(radarr.getByText(/1\.0 TiB free/)).toBeInTheDocument()
+    expect(radarr.queryByText('/media/tv')).toBeNull()
+
+    const sonarr = within(screen.getByRole('region', { name: 'Sonarr detected roots' }))
+    expect(sonarr.getByText('/media/tv')).toBeInTheDocument()
+    expect(sonarr.getByText(/3 titles/)).toBeInTheDocument()
+    expect(sonarr.getByText(/2\.0 TiB free/)).toBeInTheDocument()
+    expect(sonarr.queryByText('/media/movies')).toBeNull()
+  })
+
+  it('keeps a missing mount flagged and still saves the connection', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch({
+      instances: bothConfigured,
+      roots: libraryRootsResponse({
+        radarr: { roots: [libraryRoot({ path: '/media/movies', visible: false })] },
+      }),
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(
+      await screen.findByText('Not visible to Dubarr — mount this path in the Dubarr container'),
+    ).toBeInTheDocument()
+
+    expect(await screen.findByText('••••abcd')).toBeInTheDocument()
+    const card = await radarrCard()
+    await user.click(card.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
+    // The warning is a mount fact, not a reason to refuse the write.
+    expect(await screen.findByText('Saved Radarr connection.')).toBeInTheDocument()
+  })
+
+  it('refetches the roots after a successful save', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch({ instances: bothConfigured })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(await screen.findByText('••••abcd')).toBeInTheDocument()
+    const card = await radarrCard()
+    expect(await screen.findByText('/media/movies')).toBeInTheDocument()
+    await waitFor(() => expect(rootsGets(fetchMock).length).toBeGreaterThan(0))
+    const before = rootsGets(fetchMock).length
+
+    await user.click(card.getByRole('switch', { name: 'Enabled' }))
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
+    await waitFor(() => expect(rootsGets(fetchMock).length).toBeGreaterThan(before))
+  })
+
+  it('explains an unconfigured arr and an arr with no root folders', async () => {
+    mockArrFetch({
+      instances: [bothConfigured[0]],
+      roots: libraryRootsResponse({ radarr: { roots: [] } }),
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const radarr = within(
+      await screen.findByRole('region', { name: 'Radarr detected roots' }),
+    )
+    expect(await radarr.findByText(/Radarr reports no root folders/)).toBeInTheDocument()
+
+    const sonarr = within(screen.getByRole('region', { name: 'Sonarr detected roots' }))
+    expect(
+      await sonarr.findByText(/No Sonarr connection is saved yet/),
+    ).toBeInTheDocument()
+  })
+
+  it('keeps the recorded roots when the arr is unreachable', async () => {
+    mockArrFetch({
+      instances: [bothConfigured[0]],
+      roots: libraryRootsResponse({
+        radarr: {
+          reachable: false,
+          error: 'authentication failed',
+          roots: [libraryRoot({ path: '/media/movies', stale: true })],
+        },
+      }),
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const radarr = within(
+      await screen.findByRole('region', { name: 'Radarr detected roots' }),
+    )
+    expect(await radarr.findByText(/Could not reach Radarr: authentication failed/)).toBeInTheDocument()
+    expect(radarr.getByText('/media/movies')).toBeInTheDocument()
+    expect(radarr.getByText(/Not reported by the arr since the last sync/)).toBeInTheDocument()
   })
 })

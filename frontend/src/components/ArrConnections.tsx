@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import type {
   ArrConnection,
   ArrConnectionKind,
@@ -13,6 +14,7 @@ import {
   validateArrBaseUrl,
 } from '../lib/arr-connections'
 import {
+  queryKeys,
   useArrConnections,
   useDeleteArrConnection,
   useSaveArrConnection,
@@ -20,6 +22,7 @@ import {
 } from '../lib/hooks'
 import { settingsHelp } from '../lib/settings-help'
 import { settingsSection, settingsSectionId } from '../lib/settings-sections'
+import { ArrRoots } from './ArrRoots'
 import { Alert, Badge, Button, Card, Field, Input, Toggle } from './ui'
 
 const ARR_KINDS: readonly ArrConnectionKind[] = ['radarr', 'sonarr']
@@ -60,6 +63,7 @@ function ArrConnectionCard({
   const save = useSaveArrConnection()
   const remove = useDeleteArrConnection()
   const test = useTestArrConnection()
+  const client = useQueryClient()
 
   const [baseUrl, setBaseUrl] = useState(connection?.base_url ?? '')
   const [apiKey, setApiKey] = useState('')
@@ -145,6 +149,9 @@ function ArrConnectionCard({
           setDirty(false)
           setApiKey('')
           setNotice({ tone: 'success', text: `Saved ${label} connection.` })
+          // The arr may report a different root list now: the roots panel
+          // below must not keep showing the previous answer.
+          void client.invalidateQueries({ queryKey: queryKeys.libraryRoots })
         },
         onError: (error) => {
           setSaveStep('idle')
@@ -194,6 +201,7 @@ function ArrConnectionCard({
         setApiKey('')
         setEnabled(true)
         setNotice({ tone: 'success', text: `Removed ${label} connection.` })
+        void client.invalidateQueries({ queryKey: queryKeys.libraryRoots })
       },
       onError: (error) => setNotice({ tone: 'danger', text: arrErrorMessage(error) }),
     })
@@ -231,7 +239,7 @@ function ArrConnectionCard({
         label="Base URL"
         hint={`Include the scheme, e.g. http://192.168.1.10:${port}.`}
         error={baseUrlError}
-        help={settingsHelp('arr.connections', `${kind}_base_url`)}
+        help={settingsHelp(`arr.${kind}`, 'base_url')}
         htmlFor={`arr-${kind}-base-url`}
       >
         <Input
@@ -247,7 +255,7 @@ function ArrConnectionCard({
         />
       </Field>
 
-      <Field label="API key" help={settingsHelp('arr.connections', `${kind}_api_key`)} htmlFor={`arr-${kind}-api-key`}>
+      <Field label="API key" help={settingsHelp(`arr.${kind}`, 'api_key')} htmlFor={`arr-${kind}-api-key`}>
         <Input
           id={`arr-${kind}-api-key`}
           type="password"
@@ -262,7 +270,7 @@ function ArrConnectionCard({
 
       <Toggle
         label="Enabled"
-        help={settingsHelp('arr.connections', `${kind}_enabled`)}
+        help={settingsHelp(`arr.${kind}`, 'enabled')}
         checked={enabled}
         onChange={(next) => {
           setDirty(true)
@@ -377,16 +385,34 @@ export function ArrConnectionsPanel({
   )
 }
 
-/** Settings card for the shared section registry (nav + page title). */
-export function ArrConnectionsSection({
+/**
+ * One kind's Settings card: the connection form plus the root folders the arr
+ * reports. The two kinds are separate sections (`arr.radarr`, `arr.sonarr`),
+ * each with its own dirty flag, so editing one never marks the other unsaved.
+ */
+export function ArrConnectionSection({
+  kind,
   onDirtyChange,
 }: {
+  kind: ArrConnectionKind
   onDirtyChange?: (dirty: boolean) => void
 }) {
-  const { title, description } = settingsSection('arr.connections')
+  const { title, description } = settingsSection(`arr.${kind}`)
+  const connections = useArrConnections()
+  // Be tolerant of a proxy/mocked body without `instances`, as the panel is.
+  const instances = Array.isArray(connections.data?.instances) ? connections.data.instances : []
+
   return (
-    <Card id={settingsSectionId('arr.connections')} title={title} description={description}>
-      <ArrConnectionsPanel onDirtyChange={onDirtyChange} />
+    <Card id={settingsSectionId(`arr.${kind}`)} title={title} description={description}>
+      <div className="space-y-4">
+        {connections.error && <Alert>{arrErrorMessage(connections.error)}</Alert>}
+        <ArrConnectionCard
+          kind={kind}
+          connection={instances.find((candidate) => candidate.kind === kind)}
+          onDirtyChange={onDirtyChange}
+        />
+        <ArrRoots kind={kind} />
+      </div>
     </Card>
   )
 }

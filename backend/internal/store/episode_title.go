@@ -74,16 +74,18 @@ func (s *Store) EpisodeTitlesForCacheRows(ctx context.Context, ids []int64) (map
 }
 
 // VaultTrackCacheIDs is the link: the arr_library_cache row a track was
-// archived from. A track records the import_queue row that produced it
+// archived from. It is the documented chain: the direct answer first, the
+// sync_mux_jobs derivation for a NULL column *or* a queue row that lost its
+// match, then nothing (the caller keeps its survivor).
+//
+// A track records the import_queue row that produced it
 // (audio_tracks.import_queue_id), so the queue row's matched_library_cache_id
 // is the direct answer and an archive-only approval — which never births a sync
-// job — still names its own row. Only a track whose column is NULL (legacy
-// rows, an approval that predates migration 0012) falls back to the
-// sync_mux_jobs derivation: the earliest non-cancelled job's origin queue row,
-// or the job's own target_library_cache_id. A track with no link, a queue row
-// whose matched id arr later deleted (ON DELETE SET NULL) and a NULL column
-// with no job are all absent from the map, so the caller keeps its survivor
-// join.
+// job — still names its own row. The derivation is the earliest non-cancelled
+// job's origin queue row, or the job's own target_library_cache_id. A track
+// with no link at all, and a link whose cache row arr later deleted (ON DELETE
+// SET NULL across the chain), are absent from the map, so the caller keeps its
+// survivor join.
 func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[int64]int64, error) {
 	out := make(map[int64]int64, len(trackIDs))
 	unique := uniqueIDs(trackIDs)
@@ -100,23 +102,27 @@ func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[i
 			args = append(args, id)
 		}
 		err := func() error {
+			// COALESCE, not CASE: a track whose import_queue_id is set but
+			// whose queue row lost its match (arr pruned the cache row, so
+			// ON DELETE SET NULL blanked matched_library_cache_id) still has
+			// the job derivation to fall back on.
 			rows, err := s.DB.QueryContext(ctx, `
 				SELECT t.id,
-				       CASE WHEN t.import_queue_id IS NOT NULL
-				            THEN (SELECT iq.matched_library_cache_id
-				                    FROM import_queue iq
-				                   WHERE iq.id = t.import_queue_id)
-				            ELSE (SELECT COALESCE(
-				                            (SELECT iq.matched_library_cache_id
-				                               FROM import_queue iq
-				                              WHERE iq.id = j.origin_queue_id),
-				                            j.target_library_cache_id)
-				                    FROM sync_mux_jobs j
-				                   WHERE j.id = (SELECT MIN(id)
-				                                   FROM sync_mux_jobs
-				                                  WHERE target_track_id = t.id
-				                                    AND status <> 'cancelled'))
-				       END AS cache_id
+				       COALESCE(
+				           (SELECT iq.matched_library_cache_id
+				              FROM import_queue iq
+				             WHERE iq.id = t.import_queue_id),
+				           (SELECT COALESCE(
+				                           (SELECT iq.matched_library_cache_id
+				                              FROM import_queue iq
+				                             WHERE iq.id = j.origin_queue_id),
+				                           j.target_library_cache_id)
+				              FROM sync_mux_jobs j
+				             WHERE j.id = (SELECT MIN(id)
+				                             FROM sync_mux_jobs
+				                            WHERE target_track_id = t.id
+				                              AND status <> 'cancelled'))
+				       ) AS cache_id
 				  FROM audio_tracks t
 				 WHERE t.id IN (`+placeholders(len(part))+`)`, args...)
 			if err != nil {

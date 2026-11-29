@@ -88,6 +88,74 @@ func TestVaultTrackCacheIDsPreferTheQueueRowTheTrackRecorded(t *testing.T) {
 	}
 }
 
+// TestVaultTrackCacheIDsFallsThroughToTheJobWhenTheQueueRowLostItsMatch covers
+// the chain rather than an either/or (#192.2): the track names a queue row, and
+// arr prunes the cache row that row was matched to, so ON DELETE SET NULL blanks
+// matched_library_cache_id. A direct-only answer is NULL there and hands the
+// track to the survivor; the live job still names a row and must win.
+func TestVaultTrackCacheIDsFallsThroughToTheJobWhenTheQueueRowLostItsMatch(t *testing.T) {
+	f := seedEpisodeTitleFixture(t)
+	ctx := context.Background()
+
+	if _, err := f.store.DB.ExecContext(ctx,
+		`UPDATE audio_tracks SET import_queue_id = ? WHERE id = ?`,
+		f.queueID, f.trackID); err != nil {
+		t.Fatalf("record the queue row on the track: %v", err)
+	}
+	// arr prunes the linked cache row; the FK blanks the queue row's match.
+	if _, err := f.store.DB.ExecContext(ctx,
+		`DELETE FROM arr_library_cache WHERE id = ?`, f.linked); err != nil {
+		t.Fatalf("prune the linked cache row: %v", err)
+	}
+	var match sql.NullInt64
+	if err := f.store.DB.QueryRowContext(ctx,
+		`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`,
+		f.queueID).Scan(&match); err != nil {
+		t.Fatalf("read the queue row's match: %v", err)
+	}
+	if match.Valid {
+		t.Fatalf("queue row still matched to %d; ON DELETE SET NULL did not blank it", match.Int64)
+	}
+
+	// The re-approval's job names a third live row. The job's origin queue row
+	// lost its match too, so the job's own target is the only answer left.
+	res, err := f.store.DB.ExecContext(ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, series_id, tvdb_id, title,
+		  year, season_number, episode_number, episode_title, media_folder_path,
+		  target_file_path, eligibility_status)
+		 VALUES ((SELECT arr_instance_id FROM arr_library_cache WHERE id = ?),
+		         'episode', 902, 42, 42, 'The Office', 2005, 2, 4, 'Booze Cruise',
+		         '/tv/The Office (2005)', '/tv/The Office (2005)/Season 02/S02E04.mkv',
+		         'eligible')`, f.survivor)
+	if err != nil {
+		t.Fatalf("insert the job's cache row: %v", err)
+	}
+	jobRow, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("job cache row id: %v", err)
+	}
+	if _, err := f.store.DB.ExecContext(ctx,
+		`INSERT INTO sync_mux_jobs
+		 (target_track_id, target_library_cache_id, origin_queue_id, target_video_path, target_lang_iso2, status)
+		 VALUES (?, ?, ?, '/tv/The Office (2005)/Season 02/S02E04.mkv', 'pl', 'queued')`,
+		f.trackID, jobRow, f.queueID); err != nil {
+		t.Fatalf("insert the live job: %v", err)
+	}
+
+	links, err := f.store.VaultTrackCacheIDs(ctx, []int64{f.trackID})
+	if err != nil {
+		t.Fatalf("VaultTrackCacheIDs: %v", err)
+	}
+	if links[f.trackID] != jobRow {
+		t.Fatalf("link = %d, want the job's cache row %d", links[f.trackID], jobRow)
+	}
+	planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+	if planTitle != "Booze Cruise" || listTitle != "Booze Cruise" {
+		t.Fatalf("titles = plan %q, listing %q; want the job's Booze Cruise", planTitle, listTitle)
+	}
+}
+
 // TestVaultTrackCacheIDsIgnoresACancelledJob covers a rejected job: it stays in
 // the table as cancelled, so the fallback link must skip it. The same episode
 // is re-approved from the second instance, whose queue row names the other

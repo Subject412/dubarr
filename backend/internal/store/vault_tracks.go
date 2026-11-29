@@ -230,7 +230,30 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate vault tracks: %w", err)
 	}
+	if err := overwriteLinkedEpisodeTitles(ctx, s, out); err != nil {
+		return nil, fmt.Errorf("store: list vault tracks: %w", err)
+	}
 	return out, nil
+}
+
+// overwriteLinkedEpisodeTitles replaces each row's survivor title with the
+// title of the cache row its approval named. Rows without a link keep the
+// survivor answer.
+func overwriteLinkedEpisodeTitles(ctx context.Context, s *Store, rows []VaultTrackListing) error {
+	ids := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	titles, err := s.linkedEpisodeTitles(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		if title, ok := titles[rows[i].ID]; ok {
+			rows[i].EpisodeTitle = title
+		}
+	}
+	return nil
 }
 
 // VaultTrackByID returns the audio_tracks row with id. found is false for an

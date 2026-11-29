@@ -1,0 +1,165 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+)
+
+// This file is the one owner of "cache row → episode title" and of
+// "track → cache row" (#192.2). Two arr instances can hold the same episode
+// under two titles, so every naming path — the archive hook, the Vault listing
+// and the organiser projection — must ask the row the approval named, not
+// whichever row a survivor rule happens to prefer.
+
+// EpisodeTitleForCacheRow is the only place arr_library_cache.episode_title is
+// read for naming. 0 or a missing row answers "".
+func (s *Store) EpisodeTitleForCacheRow(ctx context.Context, cacheID int64) (string, error) {
+	if cacheID <= 0 {
+		return "", nil
+	}
+	titles, err := s.EpisodeTitlesForCacheRows(ctx, []int64{cacheID})
+	if err != nil {
+		return "", err
+	}
+	return titles[cacheID], nil
+}
+
+// EpisodeTitlesForCacheRows is the batched form used by the projections, so a
+// 20k-row plan does not issue 20k reads. Absent rows (and id 0) are simply
+// absent from the map.
+func (s *Store) EpisodeTitlesForCacheRows(ctx context.Context, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	unique := uniqueIDs(ids)
+	// Chunked so a whole-vault read never approaches SQLite's variable limit.
+	const chunk = 300
+	for start := 0; start < len(unique); start += chunk {
+		end := start + chunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		part := unique[start:end]
+		args := make([]any, 0, len(part))
+		for _, id := range part {
+			args = append(args, id)
+		}
+		err := func() error {
+			rows, err := s.DB.QueryContext(ctx,
+				`SELECT id, COALESCE(episode_title, '') FROM arr_library_cache
+				  WHERE id IN (`+placeholders(len(part))+`)`, args...)
+			if err != nil {
+				return fmt.Errorf("store: read episode titles: %w", err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var (
+					id    int64
+					title string
+				)
+				if err := rows.Scan(&id, &title); err != nil {
+					return fmt.Errorf("store: scan episode title: %w", err)
+				}
+				out[id] = title
+			}
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("store: iterate episode titles: %w", err)
+			}
+			return nil
+		}()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// VaultTrackCacheIDs is the link: the arr_library_cache row a track was
+// archived from, via sync_mux_jobs (origin_queue_id → import_queue's
+// matched_library_cache_id, or the job's own target_library_cache_id),
+// earliest job per track. A track with no link, a job whose queue row was
+// unmatched and a link arr later deleted (ON DELETE SET NULL) are all absent
+// from the map, so the caller falls back to its survivor join.
+func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[int64]int64, error) {
+	out := make(map[int64]int64, len(trackIDs))
+	unique := uniqueIDs(trackIDs)
+	// Chunked so a whole-vault plan never approaches SQLite's variable limit.
+	const chunk = 300
+	for start := 0; start < len(unique); start += chunk {
+		end := start + chunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		part := unique[start:end]
+		args := make([]any, 0, len(part))
+		for _, id := range part {
+			args = append(args, id)
+		}
+		err := func() error {
+			rows, err := s.DB.QueryContext(ctx, `
+				SELECT j.target_track_id,
+				       COALESCE((SELECT iq.matched_library_cache_id
+				                   FROM import_queue iq
+				                  WHERE iq.id = j.origin_queue_id),
+				                j.target_library_cache_id) AS cache_id
+				  FROM sync_mux_jobs j
+				 WHERE j.id IN (SELECT MIN(id)
+				                  FROM sync_mux_jobs
+				                 WHERE target_track_id IN (`+placeholders(len(part))+`)
+				                 GROUP BY target_track_id)`, args...)
+			if err != nil {
+				return fmt.Errorf("store: read vault track cache links: %w", err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var (
+					trackID int64
+					cacheID sql.NullInt64
+				)
+				if err := rows.Scan(&trackID, &cacheID); err != nil {
+					return fmt.Errorf("store: scan vault track cache link: %w", err)
+				}
+				if cacheID.Valid && cacheID.Int64 > 0 {
+					out[trackID] = cacheID.Int64
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("store: iterate vault track cache links: %w", err)
+			}
+			return nil
+		}()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// linkedEpisodeTitles resolves, per track, the title of the cache row that
+// track was archived from. Tracks without a link are absent, so the caller
+// keeps the survivor title it already read.
+func (s *Store) linkedEpisodeTitles(ctx context.Context, trackIDs []int64) (map[int64]string, error) {
+	links, err := s.VaultTrackCacheIDs(ctx, trackIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(links) == 0 {
+		return nil, nil
+	}
+	cacheIDs := make([]int64, 0, len(links))
+	for _, id := range links {
+		cacheIDs = append(cacheIDs, id)
+	}
+	titles, err := s.EpisodeTitlesForCacheRows(ctx, cacheIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]string, len(links))
+	for trackID, cacheID := range links {
+		// A row that still exists owns the answer even when its title is empty:
+		// the linked row is the truth, the survivor join only a fallback.
+		if title, ok := titles[cacheID]; ok {
+			out[trackID] = title
+		}
+	}
+	return out, nil
+}

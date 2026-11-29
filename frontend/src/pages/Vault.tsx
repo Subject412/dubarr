@@ -1,151 +1,14 @@
 import { Fragment, useState } from 'react'
 import {
   ApiError,
-  type VaultItem,
   type VaultOrganiseRunFile,
   type VaultPlanFile,
   type VaultPlanResponse,
 } from '../lib/api'
 import { useOrganiseApply, useOrganisePreview, useOrganiseRuns, useVault } from '../lib/hooks'
+import { createdLabel } from '../lib/vault'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  const units = ['KiB', 'MiB', 'GiB', 'TiB']
-  let value = bytes / 1024
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-  return `${value.toFixed(1)} ${units[unit]}`
-}
-
-function mediaHeading(item: VaultItem): string {
-  if (item.season_number != null && item.episode_number != null) {
-    const pad = (n: number) => String(n).padStart(2, '0')
-    return `S${pad(item.season_number)}E${pad(item.episode_number)}`
-  }
-  return item.media_type === 'movie' ? 'Movie' : 'Episode'
-}
-
-function createdLabel(created: string): string {
-  return created.replace('T', ' ').replace(/\.\d+Z?$/, '')
-}
-
-/**
- * The four location states, translated. An unknown code (a newer server) shows
- * no badge rather than a raw identifier; `in_place` is the quiet case.
- */
-const LOCATION_TEXT: Record<
-  string,
-  { label: string; tone: 'success' | 'warning' | 'neutral' }
-> = {
-  in_place: { label: 'In place', tone: 'success' },
-  needs_organise: { label: 'Needs organising', tone: 'warning' },
-  no_arr_target: { label: 'No arr target', tone: 'neutral' },
-  outside_media_roots: { label: 'Outside media roots', tone: 'neutral' },
-}
-
-/**
- * Where one archived track sits relative to its projected path. Paths are
- * vault-relative; the legacy-absolute note is the `path_shape` diagnostic.
- */
-function VaultLocation({ item }: { item: VaultItem }) {
-  const state = item.location_state
-  const known = state ? LOCATION_TEXT[state] : undefined
-  return (
-    <div className="space-y-1">
-      {known && <Badge tone={known.tone}>{known.label}</Badge>}
-      {state === 'needs_organise' && item.expected_path && (
-        <p className="break-all font-mono text-[11px] text-zinc-400">
-          <span aria-hidden="true">→ </span>
-          <span>{item.expected_path}</span>
-        </p>
-      )}
-      {state === 'no_arr_target' && (
-        <p className="text-[11px] text-zinc-500">
-          The arr library has no file for this track, so it will not be moved.
-        </p>
-      )}
-      {state === 'outside_media_roots' && (
-        <p className="text-[11px] text-zinc-500">
-          The arr target is outside your media roots. Add the folder in Settings → Storage paths,
-          then preview again.
-        </p>
-      )}
-      {item.path_shape === 'legacy_absolute' && (
-        <p className="text-[11px] text-amber-300/80">
-          Stored path is legacy absolute; the next apply rewrites it relative.
-        </p>
-      )}
-    </div>
-  )
-}
-
-function VaultRow({ item }: { item: VaultItem }) {
-  const storedPath = item.path ?? ''
-  return (
-    <tr
-      data-testid={`vault-item-${item.id}`}
-      className="border-b border-ink-800/70 last:border-0 hover:bg-ink-800/40"
-    >
-      <td className="max-w-[22rem] px-4 py-3 align-top">
-        <p className="truncate font-mono text-xs text-zinc-200" title={item.filename}>
-          {item.filename}
-        </p>
-        {storedPath !== '' && (
-          <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500" title={storedPath}>
-            {storedPath}
-          </p>
-        )}
-        {item.source_release_name && (
-          <p className="mt-1 truncate text-[11px] text-zinc-500" title={item.source_release_name}>
-            donor {item.source_release_name}
-          </p>
-        )}
-      </td>
-      <td className="px-4 py-3 align-top">
-        <p className="truncate text-sm text-zinc-200" title={item.title}>
-          {item.title}
-        </p>
-        <p className="mt-0.5 text-[11px] uppercase tracking-wider text-zinc-500">
-          {mediaHeading(item)}
-        </p>
-      </td>
-      <td className="max-w-[18rem] px-4 py-3 align-top">
-        <VaultLocation item={item} />
-      </td>
-      <td className="px-4 py-3 align-top">
-        <div className="flex flex-wrap gap-1">
-          <Badge tone="accent">{item.language}</Badge>
-          {item.variant !== 'standard' && <Badge tone="neutral">{item.variant}</Badge>}
-        </div>
-      </td>
-      <td className="px-4 py-3 align-top">
-        <p className="text-sm text-zinc-200">
-          <span>{item.codec}</span> <span className="text-zinc-500">·</span>{' '}
-          <span>{item.channels}</span>
-        </p>
-        <p className="mt-0.5 text-[11px] text-zinc-500">{item.channel_count} ch</p>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 align-top text-sm text-zinc-300">
-        {formatBytes(item.file_size)}
-      </td>
-      <td className="max-w-[14rem] px-4 py-3 align-top">
-        <span
-          className="block truncate font-mono text-[11px] text-zinc-400"
-          title={item.sha256}
-        >
-          {item.sha256}
-        </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 align-top text-xs text-zinc-500">
-        {createdLabel(item.created_at)}
-      </td>
-    </tr>
-  )
-}
+import { TrackGroups } from '../components/vault/TrackGroups'
 
 /** "1 file" / "41 files" — the count is always read out with its noun. */
 function countFiles(count: number): string {
@@ -210,14 +73,14 @@ function rowOutcome(file: VaultPlanFile): {
         label: 'Outside media roots',
         tone: 'neutral',
         detail:
-          'The arr target is outside your media roots, so this track will not be moved. Add the folder in Settings → Storage paths.',
+          'The arr target is outside your media roots, so this track will not be moved. Add the folder in Settings → Radarr.',
       }
     case 'path_shape':
       return {
         label: 'Path only',
         tone: 'neutral',
         detail:
-          'Already in place: the stored path is rewritten relative to the vault folder; the file does not move.',
+          'Already at the projected path; only the stored path is rewritten.',
       }
   }
   if (!file.changed) {
@@ -560,8 +423,8 @@ export function VaultPage() {
   return (
     <div>
       <PageHeader
-        title="Audio Vault"
-        description="Immutable .mka tracks archived from approved donor releases. Read-only: every track is written once and verified by SHA-256."
+        title="Library"
+        description="Immutable .mka tracks archived from approved donor releases. Read-only: every track is written once and never modified here."
         actions={
           <>
             <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} tracks</Badge>
@@ -624,7 +487,7 @@ export function VaultPage() {
                 {skippedTracks > 0 && (
                   <p className="text-xs text-zinc-500">
                     {skippedTracks} {skippedTracks === 1 ? 'track is' : 'tracks are'} skipped: no arr
-                    target, outside the media roots, or already in place.
+                    target, outside the media roots, or already at the projected path.
                   </p>
                 )}
                 {rewrittenPaths > 0 && (
@@ -834,8 +697,8 @@ export function VaultPage() {
             <div className="py-8 text-center">
               <p className="text-sm font-medium text-zinc-200">Vault is empty</p>
               <p className="mx-auto mt-1 max-w-md text-sm text-zinc-500">
-                The vault fills as approvals complete: approved donors are extracted, verified by
-                SHA-256 and archived here as write-once tracks.
+                The vault fills as approvals complete: approved donors are extracted and archived
+                here as write-once tracks.
               </p>
             </div>
           </Card>
@@ -843,29 +706,9 @@ export function VaultPage() {
       )}
 
       {items.length > 0 && (
-        <section className="mt-5 overflow-hidden rounded-xl border border-ink-800 bg-ink-900 shadow-sm">
-          <div className="overflow-x-auto">
-            <table aria-label="Archived tracks" className="w-full min-w-[60rem] border-collapse text-left">
-              <thead>
-                <tr className="border-b border-ink-800 bg-ink-900/60 text-[11px] uppercase tracking-wider text-zinc-500">
-                  <th scope="col" className="px-4 py-3 font-medium">File</th>
-                  <th scope="col" className="px-4 py-3 font-medium">Media</th>
-                  <th scope="col" className="px-4 py-3 font-medium">Location</th>
-                  <th scope="col" className="px-4 py-3 font-medium">Language</th>
-                  <th scope="col" className="px-4 py-3 font-medium">Audio</th>
-                  <th scope="col" className="px-4 py-3 font-medium">Size</th>
-                  <th scope="col" className="px-4 py-3 font-medium">SHA-256</th>
-                  <th scope="col" className="px-4 py-3 font-medium">Added</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item) => (
-                  <VaultRow key={item.id} item={item} />
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
+        <div className="mt-5">
+          <TrackGroups items={items} />
+        </div>
       )}
 
       <div className="mt-5">

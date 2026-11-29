@@ -1,4 +1,5 @@
 import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { VaultPage } from '../pages/Vault'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
@@ -21,6 +22,11 @@ const items = [
     channel_count: 6,
     source_release_name: 'Shrek.2001.PL.DUB.mkv',
     created_at: '2026-11-22 10:00:00',
+    folder: '',
+    path: 'Shrek.2001.pl.mka',
+    expected_path: '',
+    location_state: 'in_place' as const,
+    path_shape: 'relative' as const,
   },
   {
     id: 8,
@@ -38,6 +44,11 @@ const items = [
     channel_count: 2,
     source_release_name: 'Minions.S01E02.PL.DUB.mkv',
     created_at: '2026-11-22 11:00:00',
+    folder: '',
+    path: 'Minions.S01E02.pl.mka',
+    expected_path: '',
+    location_state: 'in_place' as const,
+    path_shape: 'relative' as const,
   },
 ]
 
@@ -51,12 +62,21 @@ function vaultFetch(itemsBody: unknown = { items }) {
   })
 }
 
+/** Both fixtures live at the vault root, so one header opens the whole table. */
+async function openRootGroup() {
+  const user = userEvent.setup()
+  const group = await screen.findByTestId('vault-group-root')
+  await user.click(within(group).getByRole('button'))
+  return group
+}
+
 describe('vault page', () => {
   it('renders archived tracks read-only with metadata', async () => {
     vi.stubGlobal('fetch', vaultFetch())
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    const first = await screen.findByTestId('vault-item-8')
+    const group = await openRootGroup()
+    const first = within(group).getByTestId('vault-item-8')
     expect(within(first).getByText('Minions.S01E02.pl.mka')).toBeInTheDocument()
     expect(within(first).getByText('S01E02')).toBeInTheDocument()
     expect(within(first).getByText('ac3')).toBeInTheDocument()
@@ -64,10 +84,11 @@ describe('vault page', () => {
     expect(within(first).getByText('1.0 KiB')).toBeInTheDocument()
     expect(within(first).getByText('pl')).toBeInTheDocument()
 
-    const movie = screen.getByTestId('vault-item-7')
+    const movie = within(group).getByTestId('vault-item-7')
     expect(within(movie).getByText('Shrek')).toBeInTheDocument()
     expect(within(movie).getByText('5.1')).toBeInTheDocument()
-    expect(within(movie).getByText(/0123456789abcdef/)).toBeInTheDocument()
+    // The digest still travels in the API model, but the page never shows it.
+    expect(within(movie).queryByText(/0123456789abcdef/)).toBeNull()
 
     // Read-only: no delete/remove controls anywhere on the page.
     expect(screen.queryByRole('button', { name: /delete|remove/i })).toBeNull()
@@ -76,7 +97,8 @@ describe('vault page', () => {
   it('shows a count badge', async () => {
     vi.stubGlobal('fetch', vaultFetch())
     renderWithProviders(<VaultPage />, { route: '/vault' })
-    expect(await screen.findByText('2 tracks')).toBeInTheDocument()
+    // The page badge and the group header both say "2 tracks".
+    expect(await screen.findAllByText('2 tracks')).toHaveLength(2)
   })
 
   it('explains how the vault fills when empty', async () => {
@@ -84,9 +106,7 @@ describe('vault page', () => {
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
     expect(await screen.findByText('Vault is empty')).toBeInTheDocument()
-    expect(
-      screen.getByText(/fills as approvals complete/i),
-    ).toBeInTheDocument()
+    expect(screen.getByText(/fills as approvals complete/i)).toBeInTheDocument()
     expect(screen.getByText('0 tracks')).toBeInTheDocument()
   })
 })

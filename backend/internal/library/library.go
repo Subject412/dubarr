@@ -483,16 +483,21 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 // not quietly widen or narrow what the operator asked for.
 func parseHierarchyFilter(q url.Values) (store.HierarchyFilter, error) {
 	filter := store.HierarchyFilter{
-		Q:          q.Get("q"),
-		Sort:       q.Get("sort"),
-		Dir:        q.Get("dir"),
-		RootFolder: q.Get("rootFolder"),
+		Q:    q.Get("q"),
+		Sort: q.Get("sort"),
+		Dir:  q.Get("dir"),
 	}
-	// A relative root can never match a recorded absolute one, so it is rejected
-	// instead of answering an empty page that reads as "this root is empty". An
-	// absent or empty value is "every root", like the other zero-value filters.
-	if filter.RootFolder != "" && !filepath.IsAbs(filter.RootFolder) {
-		return filter, errInvalidRoot
+	// Presence, not value, decides: an absent rootFolder means every root, while
+	// a present-but-empty one selects the "" bucket (rows the last sync matched
+	// to no configured root), which the stale-root tab needs. A relative value
+	// can never match a recorded absolute path, so it is rejected instead of
+	// answering an empty page that reads as "this root is empty".
+	if q.Has("rootFolder") {
+		filter.RootFolderSet = true
+		filter.RootFolder = q.Get("rootFolder")
+		if filter.RootFolder != "" && !filepath.IsAbs(filter.RootFolder) {
+			return filter, errInvalidRoot
+		}
 	}
 	page, pageSize, err := parseHierarchyPaging(q)
 	if err != nil {

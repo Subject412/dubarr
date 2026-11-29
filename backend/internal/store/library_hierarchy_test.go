@@ -836,7 +836,8 @@ func TestHierarchyRootFolderFilterNarrowsTotal(t *testing.T) {
 		setHierarchyRoot(t, s, ctx, id, movie.root)
 	}
 
-	total, rows, err := s.ListMovies(ctx, HierarchyFilter{RootFolder: "/media/movies4k"})
+	total, rows, err := s.ListMovies(ctx,
+		HierarchyFilter{RootFolder: "/media/movies4k", RootFolderSet: true})
 	if err != nil {
 		t.Fatalf("ListMovies root=/media/movies4k: %v", err)
 	}
@@ -866,7 +867,8 @@ func TestHierarchyRootFolderFilterNarrowsTotal(t *testing.T) {
 		}
 	}
 
-	seriesTotal, seriesRows, err := s.ListSeries(ctx, HierarchyFilter{RootFolder: "/media/tv4k"})
+	seriesTotal, seriesRows, err := s.ListSeries(ctx,
+		HierarchyFilter{RootFolder: "/media/tv4k", RootFolderSet: true})
 	if err != nil {
 		t.Fatalf("ListSeries root=/media/tv4k: %v", err)
 	}
@@ -899,7 +901,7 @@ func TestHierarchyRootFolderFilterComposesWithSearchAndPaging(t *testing.T) {
 	}
 
 	total, rows, err := s.ListMovies(ctx, HierarchyFilter{
-		RootFolder: "/media/movies", Q: "movie", Page: 2, PageSize: 3,
+		RootFolder: "/media/movies", RootFolderSet: true, Q: "movie", Page: 2, PageSize: 3,
 	})
 	if err != nil {
 		t.Fatalf("ListMovies composed filter: %v", err)
@@ -929,7 +931,8 @@ func TestHierarchyRootFolderFilterUnknownRootIsEmpty(t *testing.T) {
 		hierarchyEpisodeOpts{})
 	setHierarchyRoot(t, s, ctx, episode, "/media/tv")
 
-	moviesTotal, movies, err := s.ListMovies(ctx, HierarchyFilter{RootFolder: "/media/nowhere"})
+	moviesTotal, movies, err := s.ListMovies(ctx,
+		HierarchyFilter{RootFolder: "/media/nowhere", RootFolderSet: true})
 	if err != nil {
 		t.Fatalf("ListMovies unknown root: %v", err)
 	}
@@ -938,7 +941,8 @@ func TestHierarchyRootFolderFilterUnknownRootIsEmpty(t *testing.T) {
 			len(movies), moviesTotal, movies == nil)
 	}
 
-	seriesTotal, series, err := s.ListSeries(ctx, HierarchyFilter{RootFolder: "/media/nowhere"})
+	seriesTotal, series, err := s.ListSeries(ctx,
+		HierarchyFilter{RootFolder: "/media/nowhere", RootFolderSet: true})
 	if err != nil {
 		t.Fatalf("ListSeries unknown root: %v", err)
 	}
@@ -1026,6 +1030,56 @@ func TestMovieByIDFoundAndMissing(t *testing.T) {
 	if _, err := s.MovieByID(ctx, episodeID); !errors.Is(err, ErrLibraryItemNotFound) {
 		t.Fatalf("MovieByID(episode %d) error = %v, want ErrLibraryItemNotFound",
 			episodeID, err)
+	}
+}
+
+// TestHierarchyRootFolderFilterEmptySelectsTheEmptyBucket pins the difference
+// between an absent filter and an explicitly empty one: the zero value lists
+// every root, while RootFolderSet with an empty path narrows to the rows whose
+// sync matched no configured root, never to the whole library. Both the movie
+// and the series builders must honour it.
+func TestHierarchyRootFolderFilterEmptySelectsTheEmptyBucket(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+	rooted := hierarchyMovie(t, s, ctx, radarr, 1, "Rooted", "", 2001,
+		"/media/x/a.mkv", "eligible")
+	setHierarchyRoot(t, s, ctx, rooted, "/media/movies")
+	hierarchyMovie(t, s, ctx, radarr, 2, "Unrooted", "", 2001, "/media/x/b.mkv", "eligible")
+
+	rootedEpisode := hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Rooted Show", 2005,
+		hierarchyEpisodeOpts{})
+	setHierarchyRoot(t, s, ctx, rootedEpisode, "/media/tv")
+	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 1, "Unrooted Show", 2005,
+		hierarchyEpisodeOpts{})
+
+	total, rows, err := s.ListMovies(ctx, HierarchyFilter{RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListMovies empty root: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("movies in the empty bucket = %d rows / total %d, want 1/1", len(rows), total)
+	}
+	if rows[0].Title != "Unrooted" || rows[0].RootFolderPath != "" {
+		t.Errorf("empty-bucket row = %+v, want Unrooted with no root", rows[0])
+	}
+
+	seriesTotal, series, err := s.ListSeries(ctx, HierarchyFilter{RootFolderSet: true})
+	if err != nil {
+		t.Fatalf("ListSeries empty root: %v", err)
+	}
+	if seriesTotal != 1 || len(series) != 1 {
+		t.Fatalf("series in the empty bucket = %d rows / total %d, want 1/1",
+			len(series), seriesTotal)
+	}
+	if series[0].Title != "Unrooted Show" || series[0].RootFolderPath != "" {
+		t.Errorf("empty-bucket series = %+v, want Unrooted Show with no root", series[0])
+	}
+
+	// The same fixture under no filter still lists every root.
+	if total, rows, err := s.ListMovies(ctx, HierarchyFilter{}); err != nil {
+		t.Fatalf("ListMovies unfiltered: %v", err)
+	} else if total != 2 || len(rows) != 2 {
+		t.Fatalf("unfiltered movies = %d rows / total %d, want 2/2", len(rows), total)
 	}
 }
 

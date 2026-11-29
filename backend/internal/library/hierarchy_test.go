@@ -344,8 +344,8 @@ func TestMoviesRouteReturnsPagedResource(t *testing.T) {
 
 // TestHierarchyRoutesFilterByRootFolder pins the rootFolder query parameter on
 // both lists: it narrows the items and the total, composes with q and paging,
-// treats an empty value as "every root", and answers an unknown root with 200
-// and an empty page rather than a 404.
+// answers an unknown root with 200 and an empty page, and tells an absent value
+// (every root) from a present-but-empty one (the "" bucket only).
 func TestHierarchyRoutesFilterByRootFolder(t *testing.T) {
 	h := newHarness(t)
 	radarr := h.insertInstance(t, "Radarr", "radarr", true)
@@ -357,6 +357,8 @@ func TestHierarchyRoutesFilterByRootFolder(t *testing.T) {
 		id := h.insertHierarchyMovie(t, radarr, int64(100+i), movie.title, "", 2001)
 		h.setRootFolderPath(t, id, movie.root)
 	}
+	// One row the last sync matched to no configured root: the "" bucket.
+	h.insertHierarchyMovie(t, radarr, 104, "Unrooted", "", 2001)
 
 	type page struct {
 		Total int64 `json:"total"`
@@ -396,9 +398,18 @@ func TestHierarchyRoutesFilterByRootFolder(t *testing.T) {
 		t.Fatalf("composed filter = %+v, want page 2 of the 2 UHD titles", body)
 	}
 
-	// An empty value is the zero value: every root, never the "" bucket only.
-	if body = decode("/api/library/movies?rootFolder="); body.Total != 3 {
-		t.Fatalf("empty rootFolder total = %d, want all 3", body.Total)
+	// Absent means every root; present-and-empty means the "" bucket only, so
+	// the stale-root tab has something to ask for.
+	if body = decode("/api/library/movies"); body.Total != 4 {
+		t.Fatalf("absent rootFolder total = %d, want all 4", body.Total)
+	}
+	body = decode("/api/library/movies?rootFolder=")
+	if body.Total != 1 || len(body.Items) != 1 || body.Items[0].Title != "Unrooted" {
+		t.Fatalf("empty rootFolder = %+v, want only the Unrooted row", body)
+	}
+	if body.Items[0].RootFolderPath != "" {
+		t.Errorf("empty-bucket root_folder_path = %q, want an empty string",
+			body.Items[0].RootFolderPath)
 	}
 
 	body = decode("/api/library/movies?rootFolder=/media/nowhere")
@@ -412,6 +423,7 @@ func TestHierarchyRoutesFilterByRootFolder(t *testing.T) {
 		"/media/tv/e1.mkv", "eligible"), "/media/tv")
 	h.setRootFolderPath(t, h.insertHierarchyEpisode(t, sonarr, 8, 1, 1, "UHD Show",
 		"/media/tv4k/e1.mkv", "eligible"), "/media/tv4k")
+	h.insertHierarchyEpisode(t, sonarr, 9, 1, 1, "Unrooted Show", "", "eligible")
 
 	body = decode("/api/library/series?rootFolder=/media/tv4k")
 	if body.Total != 1 || len(body.Items) != 1 || body.Items[0].Title != "UHD Show" {
@@ -419,6 +431,10 @@ func TestHierarchyRoutesFilterByRootFolder(t *testing.T) {
 	}
 	if body.Items[0].RootFolderPath != "/media/tv4k" {
 		t.Errorf("series root_folder_path = %q, want /media/tv4k", body.Items[0].RootFolderPath)
+	}
+	body = decode("/api/library/series?rootFolder=")
+	if body.Total != 1 || len(body.Items) != 1 || body.Items[0].Title != "Unrooted Show" {
+		t.Fatalf("series in the empty bucket = %+v, want only Unrooted Show", body)
 	}
 	if body = decode("/api/library/series?rootFolder=/media/nowhere"); body.Total != 0 {
 		t.Fatalf("series in unknown root total = %d, want 0", body.Total)

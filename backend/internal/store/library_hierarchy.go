@@ -47,12 +47,16 @@ type HierarchyFilter struct {
 	InstanceID int64
 	// RootFolder restricts to one recorded library root
 	// (arr_library_cache.root_folder_path), an absolute path as the arr reports
-	// it. Blank means every root, including rows whose last sync matched no
-	// configured root (the "" bucket), so an unfiltered list never hides an
-	// item. The predicate runs in SQL before paging, so a root's page holds
-	// that root's titles rather than the ones of the whole library that happen
-	// to land on page 1.
+	// it. RootFolderSet says whether the caller asked for the filter at all, so
+	// an empty RootFolder selects the "" bucket (rows whose last sync matched no
+	// configured root) rather than meaning "every root". The predicate runs in
+	// SQL before paging, so a root's page holds that root's titles rather than
+	// the ones of the whole library that happen to land on page 1.
 	RootFolder string
+	// RootFolderSet is true when the request named a root, including the ""
+	// bucket. The zero value leaves RootFolder unused, so an absent filter never
+	// hides the "" bucket from an unfiltered list.
+	RootFolderSet bool
 	// Page is 1-based; values below 1 are treated as 1.
 	Page int
 	// PageSize is clamped to [1, LibraryPageMaxLimit]; <= 0 takes
@@ -437,6 +441,22 @@ func hierarchyPageBounds(page, pageSize, defaultSize, maxSize int) (limit, offse
 	return pageSize, (page - 1) * pageSize
 }
 
+// hierarchyRootFolderPredicate renders the root-folder filter, shared by the
+// movie and series builders so the two cannot disagree about the "" bucket. A
+// non-empty root matches its recorded path; the empty root an explicit request
+// named selects the "" bucket (rows whose last sync matched no configured root),
+// with COALESCE so a NULL column lands there too. No clause at all when the
+// caller did not ask for the filter.
+func hierarchyRootFolderPredicate(f HierarchyFilter) (string, []any) {
+	if !f.RootFolderSet {
+		return "", nil
+	}
+	if f.RootFolder == "" {
+		return "COALESCE(c.root_folder_path, '') = ''", nil
+	}
+	return "c.root_folder_path = ?", []any{f.RootFolder}
+}
+
 // hierarchyMovieColumns is the movie projection: the raw JSON blob columns never
 // appear, so a page cannot ship diagnostics to the client. audio_languages_json
 // is selected only to be decoded into a code array before the row is returned.
@@ -460,9 +480,9 @@ func hierarchyMovieWhere(f HierarchyFilter) (string, []any) {
 		clauses = append(clauses, "c.arr_instance_id = ?")
 		args = append(args, f.InstanceID)
 	}
-	if f.RootFolder != "" {
-		clauses = append(clauses, "c.root_folder_path = ?")
-		args = append(args, f.RootFolder)
+	if clause, rootArgs := hierarchyRootFolderPredicate(f); clause != "" {
+		clauses = append(clauses, clause)
+		args = append(args, rootArgs...)
 	}
 	if term := strings.TrimSpace(f.Q); term != "" {
 		pattern := likeContainsPattern(term)
@@ -529,9 +549,9 @@ func hierarchySeriesWhere(f HierarchyFilter) (string, []any) {
 		clauses = append(clauses, "c.arr_instance_id = ?")
 		args = append(args, f.InstanceID)
 	}
-	if f.RootFolder != "" {
-		clauses = append(clauses, "c.root_folder_path = ?")
-		args = append(args, f.RootFolder)
+	if clause, rootArgs := hierarchyRootFolderPredicate(f); clause != "" {
+		clauses = append(clauses, clause)
+		args = append(args, rootArgs...)
 	}
 	if term := strings.TrimSpace(f.Q); term != "" {
 		clauses = append(clauses, `c.title LIKE ?`+likeEscapeSQL)

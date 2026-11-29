@@ -341,9 +341,8 @@ func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity Imp
 
 // ImportCandidateSummary is one pending approval-queue row joined with the
 // matched arr library target. Eligibility and TargetPath come from that target
-// (arr_library_cache), never from the donor. The tag fields are filled by the
-// queue's live filename projection of the matched target, not by the store, so
-// a legacy donor self-classification cannot surface through them.
+// (arr_library_cache), never from the donor, so a legacy donor
+// self-classification cannot surface through them.
 type ImportCandidateSummary struct {
 	ID               int64
 	SourceFilePath   string
@@ -359,11 +358,6 @@ type ImportCandidateSummary struct {
 	OriginalLanguage string
 	AudioLanguages   string
 	Eligibility      string
-	// MatchedTags/MissingTags/GateReason are the live filename projection of
-	// the matched target, populated by the queue (queue.projectTargetEligibility).
-	MatchedTags []string
-	MissingTags []string
-	GateReason  string
 	// MatchedLibraryCacheID is the arr_library_cache row this row is matched
 	// to; 0 when unmatched. The donor selection and the shared state projection
 	// both need the identity, not just the flag.
@@ -408,7 +402,7 @@ const importCandidateSummarySelect = `
 
 // scanImportCandidateSummary decodes one summary row. Target and eligibility
 // are read from the arr_library_cache join; from parsed_raw_json this reader
-// resolves the identity outcome (and, for now, the legacy donor member).
+// resolves the identity outcome.
 func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) {
 	var (
 		c                  ImportCandidateSummary

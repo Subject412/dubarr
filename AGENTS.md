@@ -28,7 +28,7 @@ Anything with phases — a sync job, an import queue row, a vault organise run �
 - A field that only means something in one state lives inside that state. Held carries its reason; queued cannot have one. No second column shadowing the first, which is what `held_reason` does today.
 - The transition function returns what to do; the caller does the I/O. Never act first and work out the status afterwards.
 - Terminal is terminal, and the guard proves it: `completed`, `failed` and `cancelled` cannot be re-entered. This is the same guarantee ADR-0005 leans on when it makes release a projection of eligibility rather than a timer.
-- Requeue is a transition like any other, not an exception hole (ADR-0018).
+- Requeue is a transition like any other, not an exception hole: it is an entry in the lifecycle's table, so its guard derives from the table like every other move. (This rule was previously attributed to ADR-0018, which records publish-by-validated-temp and says nothing about requeue.)
 - The table gets a table test — every legal move and a sample of illegal ones.
 - Applies to new code and to any lifecycle you touch. Does not apply to DSP maths or pure functions; they have no phases.
 

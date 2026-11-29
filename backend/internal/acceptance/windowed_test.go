@@ -106,12 +106,12 @@ type windowedFixture struct {
 func windowedFixtures() []windowedFixture {
 	return []windowedFixture{
 		{
-			name: "shrek", target: shrekTargetName, donor: shrekDonorName,
+			name: "shrek", target: shrekTargetPattern, donor: shrekDonorPattern,
 			title: "Shrek", year: 2001, originalLang: "en",
 			dubSelector: "0:a:0", refSelector: "0:a:1", method: reflang.SameLangReference,
 		},
 		{
-			name: "minions", target: minionsTargetName, donor: minionsDonorName,
+			name: "minions", target: minionsTargetPattern, donor: minionsDonorPattern,
 			title: "Minions and Monsters", year: 2026, originalLang: "en",
 			dubSelector: "0:a:0", method: reflang.LowpassFallback,
 		},

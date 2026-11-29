@@ -177,8 +177,8 @@ func TestStartTimeZeroIsKnown(t *testing.T) {
 // percentages must be taken over min(target, donor).
 func TestShrekSourceTimings(t *testing.T) {
 	const (
-		targetName = "Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv"
-		donorName  = "Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv"
+		targetName = "Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-9999999]-EXAMPLE.mkv"
+		donorName  = "Shrek.2001.1080p.EXAMPLE.WEB-DL.MULTi.DDP5.1.H.264-EXAMPLE.mkv"
 		// Tolerances the acceptance contract states, in seconds.
 		tolerance = 0.05
 	)

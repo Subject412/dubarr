@@ -7,13 +7,15 @@ import (
 	"testing"
 )
 
-// The four decode sources the U-DSP.1 goldens record. They are local release
-// files; the fixtures package must never echo them back.
+// Stand-ins with the shape of the local release files the U-DSP.1 goldens were
+// captured from: bracket tags, dots, an imdb token, mixed containers. The real
+// group/IMDb ids are local metadata and must never appear in the tree; the
+// fixtures package must never echo even these back.
 const (
-	shrekTarget   = "testfiles/Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv"
-	shrekDonor    = "testfiles/Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv"
-	minionsTarget = "testfiles/Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv"
-	minionsDonor  = "testfiles/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4"
+	shrekTarget   = "testfiles/Example Film (1999) - [GPU][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-9999999]-GROUP.mkv"
+	shrekDonor    = "testfiles/Example.Film.1999.1080p.EXAMPLE.WEB-DL.MULTi.DDP5.1.H.264-GROUP.mkv"
+	minionsTarget = "testfiles/Second Example (2002) - [GPU][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-8888888]-GROUP.mkv"
+	minionsDonor  = "testfiles/Second Example 2002 PL.DUB.MD.1080p.EXAMPLE.WEB-DL.XviD-GROUP.mp4"
 )
 
 func TestRequireExcerptDir(t *testing.T) {
@@ -78,7 +80,7 @@ func TestSanitizeSource(t *testing.T) {
 		{name: "empty", in: "", want: ""},
 	}
 
-	forbidden := []string{"Shrek", "Minions", "ArcA310", "FraMeSToR", "SKST", "KIFR", "MAXX", "WEB-DL", "Remux", "1080p", "2160p", "imdb-"}
+	forbidden := []string{"Example", "Second", "GPU", "GROUP", "EXAMPLE", "WEB-DL", "Remux", "1080p", "2160p", "imdb-", "PL.DUB"}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

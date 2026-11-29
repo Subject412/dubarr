@@ -21,9 +21,9 @@ func TestMatchesDonorPattern(t *testing.T) {
 		file string
 		want bool
 	}{
-		{"fixture donor", "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4", true},
+		{"fixture donor", "Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4", true},
 		{"case insensitive", "Shrek.2001.pl.dub.1080p.mkv", true},
-		{"target is not a donor", "Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv", false},
+		{"target is not a donor", "Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-8888888]-EXAMPLE.mkv", false},
 		{"wildcard pattern", "Movie.2024.LEKTOR.PL.mkv", true},
 	}
 	for _, tc := range tests {
@@ -132,7 +132,7 @@ func (h *harness) seedCandidate(t *testing.T, targetName, gateStatus string, aud
 		t.Fatalf("cache id: %v", err)
 	}
 
-	source := filepath.Join(t.TempDir(), "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4")
+	source := filepath.Join(t.TempDir(), "Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4")
 	st := &store.Store{DB: h.db}
 	created, err := st.RecordImportCandidate(ctx, source, filepath.Base(source), 42)
 	if err != nil || !created {
@@ -224,7 +224,7 @@ func (h *harness) writeTagFilterRow(t *testing.T, section string) {
 	}
 }
 
-var donorName = "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4"
+var donorName = "Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4"
 
 // writeDonor creates the sibling donor the queue pairs with h.media targets.
 func (h *harness) writeDonor(t *testing.T) string {
@@ -238,7 +238,7 @@ func (h *harness) writeDonor(t *testing.T) string {
 
 func TestListQueuePairsDonorAndExposesGate(t *testing.T) {
 	h := newHarness(t)
-	id := h.seedCandidate(t, "Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv", "eligible", `["en","pl"]`)
+	id := h.seedCandidate(t, "Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-8888888]-EXAMPLE.mkv", "eligible", `["en","pl"]`)
 
 	donor := h.writeDonor(t)
 
@@ -1044,7 +1044,7 @@ func TestRetiredDonorPatternSettingIsInert(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.seedCandidate(t,
-				"Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv",
+				"Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-8888888]-EXAMPLE.mkv",
 				"eligible", `["en","pl"]`)
 			for _, name := range []string{"Film.2020.PL.DUB.mkv", "Film.2020.CUSTOM.mkv"} {
 				if err := os.WriteFile(filepath.Join(h.media, name), []byte("donor"), 0o644); err != nil {

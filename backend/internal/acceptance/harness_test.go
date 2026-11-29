@@ -27,13 +27,17 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/vault"
 )
 
-// Fixture names. The suite never points the pipeline at these originals: every
-// test copies the files it drives into its own t.TempDir tree.
+// Fixture patterns. The suite never points the pipeline at these originals:
+// every test copies the files it drives into its own t.TempDir tree.
+//
+// A pattern carries only the film title, year and resolution; the release
+// group, IMDb id and container tags are local metadata and must never appear in
+// the tracked tree. copyFixture resolves the pattern against testfiles/.
 const (
-	shrekTargetName   = "Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv"
-	shrekDonorName    = "Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv"
-	minionsTargetName = "Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv"
-	minionsDonorName  = "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4"
+	shrekTargetPattern   = "Shrek (2001)*2160p*"
+	shrekDonorPattern    = "Shrek.2001*1080p*"
+	minionsTargetPattern = "Minions and Monsters (2026)*2160p*"
+	minionsDonorPattern  = "Minions and Monsters 2026*1080p*"
 )
 
 // testJobTimeout is the explicit per-checkpoint engine budget for the
@@ -165,22 +169,36 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-// copyFixture copies one read-only fixture into dstDir and returns its path.
+// copyFixture resolves one glob pattern to a single read-only fixture under
+// testfiles/ and copies it into dstDir under its own base name, returning the
+// copied path. The pattern names the film, year and resolution only.
 //
 // The media itself is not in the repository, so a checkout without testfiles/
 // skips rather than fails: before the engine moved in-process these suites
 // skipped on a missing reference toolchain, and that guard hid the fact that
 // the fixtures were the real prerequisite all along. See requireAcceptanceTools
-// for why the skip is correct and which gate covers the same numbers in CI.
-func (h *harness) copyFixture(t *testing.T, name, dstDir string) string {
+// for why the skip is correct. An ambiguous pattern skips too: it means the
+// developer has more than one cut of the film and no test can tell which one
+// the goldens describe, so the fix is to keep exactly one.
+func (h *harness) copyFixture(t *testing.T, pattern, dstDir string) string {
 	t.Helper()
-	src := filepath.Join("..", "..", "..", "testfiles", name)
-	if _, err := os.Stat(src); err != nil {
-		t.Skipf("media fixtures unavailable (%v); the acceptance suites need testfiles/", err)
+	matches, err := filepath.Glob(filepath.Join("..", "..", "..", "testfiles", pattern))
+	if err != nil {
+		t.Skipf("media fixture pattern %q is malformed (%v); the acceptance suites need testfiles/", pattern, err)
 	}
+	switch len(matches) {
+	case 0:
+		t.Skipf("media fixtures unavailable (pattern %q matched nothing); the acceptance suites need testfiles/", pattern)
+	case 1:
+	default:
+		t.Skipf("media fixture pattern %q is ambiguous: %d files matched under testfiles/; keep exactly one",
+			pattern, len(matches))
+	}
+	src := matches[0]
+	name := filepath.Base(src)
 	dst := filepath.Join(dstDir, name)
 	if err := copyFile(src, dst); err != nil {
-		t.Fatalf("copy fixture %s: %v", name, err)
+		t.Fatalf("copy fixture %s: %v", src, err)
 	}
 	return dst
 }

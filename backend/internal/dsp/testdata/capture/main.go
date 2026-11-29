@@ -201,6 +201,10 @@ type fixture struct {
 	donor  fixtureSource
 }
 
+// fixtureSource names one fixture by a glob pattern under testfiles/. The
+// pattern carries only film, year, resolution and container: the release group,
+// IMDb id and exact release filename are local metadata and must never appear
+// in the tracked tree. resolveFixture turns it into a real path.
 type fixtureSource struct {
 	file   string
 	stream int
@@ -210,21 +214,21 @@ type fixtureSource struct {
 // English track against the donor's English track (Shrek: same language,
 // reflang priority 1/2) and against the Polish dub (Minions: no shared
 // reference language, low-pass fallback). Stream indices are what ffprobe
-// reports for each container.
+// reports for each container. Each file is a glob pattern, not a filename.
 var fixtures = []fixture{
 	{
 		name:   "shrek",
 		method: "same_lang_reference",
 		filter: "highpass=f=80,lowpass=f=3500",
-		target: fixtureSource{"Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv", 1},
-		donor:  fixtureSource{"Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv", 2},
+		target: fixtureSource{"Shrek (2001)*2160p*.mkv", 1},
+		donor:  fixtureSource{"Shrek.2001*1080p*.mkv", 2},
 	},
 	{
 		name:   "minions",
 		method: "lowpass_fallback",
 		filter: "highpass=f=30,lowpass=f=200",
-		target: fixtureSource{"Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv", 1},
-		donor:  fixtureSource{"Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4", 1},
+		target: fixtureSource{"Minions and Monsters (2026)*2160p*.mkv", 1},
+		donor:  fixtureSource{"Minions and Monsters 2026*1080p*.mp4", 1},
 	},
 }
 
@@ -419,6 +423,25 @@ func captureSynthetic(opts options, prov provenance) ([]golden, error) {
 	return out, nil
 }
 
+// resolveFixture maps one fixture pattern to the single file it names under
+// dir. Zero matches means the developer does not have that cut; more than one
+// means the pattern cannot say which release the goldens describe. Both are
+// fatal here: the capture must not guess a fixture.
+func resolveFixture(dir, pattern string) (string, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, pattern))
+	if err != nil {
+		return "", fmt.Errorf("fixture pattern %q: %w", pattern, err)
+	}
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("fixture pattern %q matches no file under %s (the real-material tier needs testfiles/)", pattern, dir)
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("fixture pattern %q is ambiguous: %d files match under %s; keep exactly one", pattern, len(matches), dir)
+	}
+}
+
 func captureReal(opts options, prov provenance) ([]golden, error) {
 	fullDir := filepath.Join(opts.scratch, "full")
 	if err := os.MkdirAll(fullDir, 0o755); err != nil {
@@ -428,12 +451,13 @@ func captureReal(opts options, prov provenance) ([]golden, error) {
 
 	var out []golden
 	for _, fx := range fixtures {
-		targetIn := filepath.Join(fixturesDir, fx.target.file)
-		donorIn := filepath.Join(fixturesDir, fx.donor.file)
-		for _, in := range []string{targetIn, donorIn} {
-			if _, err := os.Stat(in); err != nil {
-				return nil, fmt.Errorf("fixture %s: %w (the real-material tier needs testfiles/)", filepath.Base(in), err)
-			}
+		targetIn, err := resolveFixture(fixturesDir, fx.target.file)
+		if err != nil {
+			return nil, fmt.Errorf("%s target: %w", fx.name, err)
+		}
+		donorIn, err := resolveFixture(fixturesDir, fx.donor.file)
+		if err != nil {
+			return nil, fmt.Errorf("%s donor: %w", fx.name, err)
 		}
 
 		fullTarget := filepath.Join(fullDir, fx.name+"-target.wav")

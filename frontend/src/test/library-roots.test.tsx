@@ -2,15 +2,19 @@ import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import type {
-  LibraryHealthInstance,
-  LibraryHealthResponse,
   LibraryMovieResource,
   LibraryRootsResponse,
   LibrarySeriesResource,
 } from '../lib/api'
+import {
+  rootAttentionReason,
+  rootDisplayName,
+  rootNeedsAttention,
+  type LibraryHealthInstance,
+  type LibraryHealthResponse,
+} from '../lib/library'
 import { RadarrPage } from '../pages/library/Radarr'
 import { SonarrPage } from '../pages/library/Sonarr'
-import { rootAttentionReason, rootDisplayName, rootNeedsAttention } from '../lib/library'
 import {
   jsonResponse,
   libraryRoot,
@@ -187,6 +191,25 @@ describe('Radarr page root folders (#193/#194)', () => {
     const tab = screen.getByRole('tab', { name: /movies/ })
     expect(tab).toHaveAttribute('aria-selected', 'true')
     expect(tab.getAttribute('title')).toContain('Not reported by the arr since the last sync')
+    expect(await screen.findByText('Arrival')).toBeInTheDocument()
+  })
+
+  it('names a disabled connection instead of blaming the network', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          reachable: false,
+          error: 'the arr instance is disabled',
+          roots: [libraryRoot({ path: '/media/movies', stale: true, titles: 1 })],
+        },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(await screen.findByText(/The Radarr connection is disabled/)).toBeInTheDocument()
+    expect(screen.queryByText(/Could not reach/)).toBeNull()
+    // The disabled connection still leaves the mirror's tabs usable.
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
   })
 
@@ -395,6 +418,22 @@ describe('Sonarr page root folders (#193)', () => {
 
     expect(await screen.findByText('No series under this root folder')).toBeInTheDocument()
     expect(screen.queryByText(/Add a Sonarr connection/)).toBeNull()
+  })
+
+  it('names a disabled Sonarr connection instead of an unreachable one', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        sonarr: {
+          reachable: false,
+          error: 'the arr instance is disabled',
+          roots: [libraryRoot({ path: '/media/tv', stale: true, titles: 0 })],
+        },
+      }),
+    })
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    expect(await screen.findByText(/The Sonarr connection is disabled/)).toBeInTheDocument()
+    expect(screen.queryByText(/Could not reach/)).toBeNull()
   })
 
   it('renders one tab per Sonarr root and says when there are none', async () => {

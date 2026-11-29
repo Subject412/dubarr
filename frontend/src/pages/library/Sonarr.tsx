@@ -9,6 +9,7 @@ import {
   invisibleRootMessage,
   noConnectionMessage,
   noRootsMessage,
+  rootsUnavailableMessage,
 } from '../../lib/library'
 
 /**
@@ -94,8 +95,8 @@ export function SonarrPage() {
       {unreachable && (
         <div className="mb-4">
           <Alert tone="warning">
-            Could not reach {instance.name}: {instance.error || 'unknown error'}. Showing the root
-            folders recorded at the last sync.
+            {rootsUnavailableMessage(instance)}. Showing the root folders recorded at the last
+            sync.
           </Alert>
         </div>
       )}

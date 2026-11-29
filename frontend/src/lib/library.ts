@@ -9,6 +9,7 @@ import {
   UNAUTHORIZED_EVENT,
   type ArrConnectionKind,
   type LibraryRoot,
+  type LibraryRootsInstance,
 } from './api'
 
 /** Page size the screen asks for; also the offset step of Next/Previous. */
@@ -182,6 +183,32 @@ export function invisibleRootMessage(kind: LibraryKind): string {
   return `This folder is not visible to Dubarr — mount it at the same path (Settings → ${
     kind === 'radarr' ? 'Radarr' : 'Sonarr'
   })`
+}
+
+/**
+ * The banner above a kind whose root folders could not be read.
+ *
+ * `reachable:false` has more than one honest cause. A saved-but-disabled
+ * connection never even tried, so blaming connectivity ("Could not reach…")
+ * sends the operator after a network that is fine; the banner names the switch
+ * instead. Every other cause is the arr's scrubbed reason, as the backend maps
+ * it — never echoed raw, so no key or base URL rides out here.
+ */
+export function rootsUnavailableMessage(instance: LibraryRootsInstance): string {
+  if (isDisabledReason(instance.error)) {
+    return `The ${instance.name} connection is disabled`
+  }
+  return `Could not reach ${instance.name}: ${instance.error || 'unknown error'}`
+}
+
+/**
+ * The backend's reason for a configured row it will not use:
+ * "the arr instance is disabled" (`library.newArrTarget`). It is the only
+ * scrubbed cause that names the switch; the others name auth, network or a
+ * status code.
+ */
+function isDisabledReason(reason: string): boolean {
+  return /\barr instance is disabled\b/i.test(reason)
 }
 
 /** The same message for a kind's empty state, e.g. "No Radarr connection is configured". */

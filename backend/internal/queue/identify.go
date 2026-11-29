@@ -61,6 +61,13 @@ type parser interface {
 // real store.
 type identifyPoolFunc func(ctx context.Context, instanceID int64, mediaType, term string) ([]store.LibraryCandidate, error)
 
+// matchesByExternalIDFunc is the identity read beside the mirror ladder: at most
+// one lookup per identify, and only when arr's parse carries a usable id. It is
+// a field on Service for the same reason as identifyPoolFunc — the bound is a
+// promise, and only an injected counter can see a call that was never made
+// twice. Nil means the real store.
+type matchesByExternalIDFunc func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error)
+
 // candidatePool reads the synced library through the injected lookup, falling
 // back to the store itself.
 func (s *Service) candidatePool(ctx context.Context, instanceID int64, mediaType, term string) ([]store.LibraryCandidate, error) {
@@ -68,6 +75,15 @@ func (s *Service) candidatePool(ctx context.Context, instanceID int64, mediaType
 		return s.identifyPool(ctx, instanceID, mediaType, term)
 	}
 	return s.store.IdentifyCandidatePool(ctx, instanceID, mediaType, term)
+}
+
+// externalIDMatches reads the synced library by an arr-returned id through the
+// injected lookup, falling back to the store itself.
+func (s *Service) externalIDMatches(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+	if s.matchesByExternalID != nil {
+		return s.matchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+	return s.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 }
 
 // identifyRequest is the optional identify body: an operator-supplied release
@@ -297,7 +313,7 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 	idCandidates := []identifyCandidate{}
 	if parseErr == nil {
 		if externalID := identityFromParse(parsed, mediaType); identityPresent(externalID) {
-			rows, err := s.store.MatchesByExternalID(ctx, row.InstanceID, mediaType, externalID)
+			rows, err := s.externalIDMatches(ctx, row.InstanceID, mediaType, externalID)
 			if err != nil {
 				// arr answered, so this is the mirror failing to answer: a
 				// server fault, never a 502.

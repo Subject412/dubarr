@@ -56,6 +56,10 @@ type Service struct {
 	// with. Nil means the store; a test injects a counter to observe the
 	// mirror ladder's bound.
 	identifyPool identifyPoolFunc
+	// matchesByExternalID overrides the store's id lookup, which identify runs
+	// at most once per request and only when arr's parse carries a usable id.
+	// Nil means the store.
+	matchesByExternalID matchesByExternalIDFunc
 	// autoMatchMu guards the ingest-match worker: autoMatchRunning says one is
 	// draining, and autoMatchQueue holds the triggers that arrived while it ran.
 	// One worker processes them in order, so a scan pass never piles up

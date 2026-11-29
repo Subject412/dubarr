@@ -909,6 +909,10 @@ func TestIdentifyArrUnreachableStillOffersTheMirror(t *testing.T) {
 // release name is, one identify reads the pool at most four times. The counting
 // lookup answers every rung with an empty pool, which is the worst case — no
 // rung satisfies the ladder, so it must walk its rungs and stop there.
+//
+// The id lookup is a fifth read of a different kind: at most one per identify,
+// counted through the same injection seam, and the bound survives a parse that
+// carries a tmdb id (the case the fixture without ids could not express).
 func TestIdentifyMirrorSearchIsBounded(t *testing.T) {
 	cases := map[string]string{
 		"forty words": strings.TrimSpace(strings.Repeat("slowowolny ", 40)),
@@ -952,6 +956,58 @@ func TestIdentifyMirrorSearchIsBounded(t *testing.T) {
 			}
 		})
 	}
+
+	// The id path: an id-only verdict (arr resolved the id, named no title)
+	// still reads the mirror once by that id, finds the one hit, and keeps the
+	// ladder inside its own bound. Counting the id read is the point: a
+	// fixture without ids can never observe that call.
+	t.Run("tmdb id adds one identity read", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{TmdbID: 1315772},
+		}, 2*time.Second)
+		row := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 1,
+			store.LibraryExternalID{TmdbID: 1315772})
+		var terms []string
+		h.svc.identifyPool = func(_ context.Context, _ int64, _ string, term string) ([]store.LibraryCandidate, error) {
+			terms = append(terms, term)
+			return nil, nil
+		}
+		var ids []store.LibraryExternalID
+		h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+			ids = append(ids, id)
+			return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+		}
+		id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mkv")
+
+		rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+		}
+		if len(ids) != 1 {
+			t.Fatalf("MatchesByExternalID calls = %d (%v), want exactly 1", len(ids), ids)
+		}
+		if ids[0].TmdbID != 1315772 {
+			t.Errorf("id lookup key = %+v, want tmdb 1315772", ids[0])
+		}
+		if len(terms) == 0 || len(terms) > 4 {
+			t.Errorf("IdentifyCandidatePool calls = %d (%v), want 1..4 beside the one id read", len(terms), terms)
+		}
+		seen := make(map[string]struct{}, len(terms))
+		for _, term := range terms {
+			if _, dup := seen[term]; dup {
+				t.Errorf("the ladder queried %q twice: %v", term, terms)
+			}
+			seen[term] = struct{}{}
+		}
+
+		body := decodeIdentify(t, rec)
+		if len(body.Candidates) != 1 || body.Candidates[0].LibraryCacheID != row {
+			t.Fatalf("candidates = %+v, want the one id-hit row %d", body.Candidates, row)
+		}
+		if body.Candidates[0].MatchedBy != "parse_id" {
+			t.Errorf("matched_by = %q, want parse_id", body.Candidates[0].MatchedBy)
+		}
+	})
 }
 
 // TestIdentifyOverrideSteersTheMirror pins that an operator's override is also

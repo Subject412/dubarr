@@ -954,7 +954,7 @@ func TestIdentifyAmbiguousKindOffersChoice(t *testing.T) {
 		settings.ArrConnection{Kind: "radarr", BaseURL: h.srv.URL, Enabled: true},
 		settings.ArrConnection{Kind: "sonarr", BaseURL: h.sonarr.URL, Enabled: true},
 	)
-	id := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.SKST.WEB-DL.PL.KIFR.mkv")
+	id := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.EXAMPLE.WEB-DL.PL.EXAMPLE.mkv")
 
 	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
 	if rec.Code != http.StatusConflict {
@@ -1050,7 +1050,7 @@ func TestIdentifySingleEnabledKindAutoSelects(t *testing.T) {
 // absence: a secret store is wired and instances exist, but nothing is enabled.
 func TestIdentifyNoEnabledKindIsNotConfigured(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{}, 2*time.Second)
-	id := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.SKST.WEB-DL.PL.KIFR.mkv")
+	id := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.EXAMPLE.WEB-DL.PL.EXAMPLE.mkv")
 
 	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
 	if rec.Code != http.StatusConflict {
@@ -1123,7 +1123,7 @@ func TestIdentifyRejectsUnknownKind(t *testing.T) {
 // would send the operator to add an instance that already exists.
 func TestIdentifySettingsReadFailureIsNotAbsence(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{}, 2*time.Second)
-	id := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.SKST.WEB-DL.PL.KIFR.mkv")
+	id := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.EXAMPLE.WEB-DL.PL.EXAMPLE.mkv")
 
 	// A row the settings decoder cannot read: the read fails, nothing is known.
 	if _, err := h.db.ExecContext(context.Background(),

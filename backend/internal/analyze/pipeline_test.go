@@ -3,6 +3,7 @@ package analyze
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/dsp/correlate"
+	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 	"github.com/Subject412/dubarr/backend/internal/dsp/mfcc"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 	"github.com/Subject412/dubarr/backend/internal/reflang"
@@ -579,10 +581,16 @@ func TestPipelineSkipsATechniqueWithNoEngine(t *testing.T) {
 	}
 }
 
-// The committed media this test replays: the 10 s, 8 kHz excerpts under
+// The media this test replays: the 10 s, 8 kHz excerpts under
 // internal/dsp/testdata/wav that the correlate goldens record and that
-// TestMFCCAgreesWithWaveformOnCommittedExcerpts (package mfcc) re-judges. The
-// mfcc fixture's own WAVs are gitignored, so real audio has to come from here.
+// TestMFCCAgreesWithWaveformOnCommittedExcerpts (package mfcc) re-judges. Those
+// WAVs are developer-local copyrighted film audio and are not committed, so the
+// test skips when the directory is absent; the mfcc fixture's own WAVs are
+// gitignored too, so real audio has to come from here.
+//
+// excerptMono stays fatal on a missing file: a present excerpt directory with
+// one file gone is a broken checkout (a partial restore), not a reason to skip,
+// and masking it would hide exactly the fixture corruption this test catches.
 const (
 	excerptTarget = "shrek-cp40-target.wav"
 	excerptDonor  = "shrek-cp40-donor.wav"
@@ -590,7 +598,8 @@ const (
 	excerptLenSec = 10.0
 )
 
-// excerptMono reads one committed excerpt whole.
+// excerptMono reads one developer-local excerpt whole. It is deliberately
+// fatal, never a skip: the directory guard already ran.
 func excerptMono(t *testing.T, name string) []float32 {
 	t.Helper()
 	path := filepath.Join("..", "dsp", "testdata", "wav", name)
@@ -672,6 +681,13 @@ func shippedMaximumAccuracy() Strategy {
 func TestMFCCIsGatedByQualityNotZ(t *testing.T) {
 	const oldBand = 8.0 // the min_match_z the shipped step used to carry
 
+	if err := fixtures.RequireExcerptDir(filepath.Join("..", "dsp", "testdata")); err != nil {
+		if !errors.Is(err, fixtures.ErrExcerptsAbsent) {
+			t.Fatalf("excerpt fixtures: %v", err)
+		}
+		t.Skip(err)
+	}
+
 	mfccStep := shippedMaximumAccuracy().Techniques[1]
 	if mfccStep.ZGate || mfccStep.MinMatchZ != 0 {
 		t.Fatalf("the shipped mfcc step = %+v, want it judged on quality alone", mfccStep)
@@ -682,7 +698,7 @@ func TestMFCCIsGatedByQualityNotZ(t *testing.T) {
 	clean := seamResult(mfccOn(t, target, donor), excerptRate)
 	noise := seamResult(mfccOn(t, target, unrelatedNoise(0x5eed, len(target))), excerptRate)
 
-	// A correct answer on committed audio: quality clears the step's floor and
+	// A correct answer on the local excerpt: quality clears the step's floor and
 	// the z sits well under the band the step used to carry.
 	if clean.CorrelationQuality < mfccStep.MinConfidence {
 		t.Fatalf("the correct excerpt scored quality %v, want >= %v: the pair stopped being a match",

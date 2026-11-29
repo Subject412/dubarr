@@ -35,8 +35,8 @@ func TestMinionsLoudFail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
-	target := h.copyFixture(t, minionsTargetName, h.media)
-	donor := h.copyFixture(t, minionsDonorName, h.donors)
+	target := h.copyFixture(t, minionsTargetPattern, h.media)
+	donor := h.copyFixture(t, minionsDonorPattern, h.donors)
 	instanceID := h.insertInstance(t, "http://127.0.0.1:1", false)
 	libraryID := h.insertLibraryRow(t, instanceID, "Minions and Monsters", 2026, "en", target)
 

@@ -37,11 +37,14 @@
 // re-runs the whole capture into a scratch directory and exits non-zero if any
 // number, excerpt byte or GOLDEN.md row differs from what is committed.
 //
-// The committed WAVs are trimmed to what the engine actually reads (see the
-// size section of GOLDEN.md): the analysed samples are identical either way,
-// and the repository's 8 MB / 640 KB testdata budget leaves no room for
-// full-length files. This tool measures the *committed* files, never a scratch
-// copy, so a golden always describes bytes that exist in the repository.
+// The excerpt WAVs are not committed: they are copyrighted film audio and live
+// only in a developer's working copy (see GOLDEN.md); the repository tracks no
+// media at all. A local capture trims them to what the engine actually reads
+// (see the size section of GOLDEN.md) and writes them into the ignored
+// testdata/wav directory. This tool measures those files, never a scratch copy,
+// so a golden always describes the bytes it was captured from. `-check` skips
+// only the byte comparison when the whole directory is absent and still fails on
+// drift when it is present.
 package main
 
 import (
@@ -64,6 +67,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	dspfixtures "github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 )
 
 const (
@@ -196,6 +201,10 @@ type fixture struct {
 	donor  fixtureSource
 }
 
+// fixtureSource names one fixture by a glob pattern under testfiles/. The
+// pattern carries only film, year, resolution and container: the release group,
+// IMDb id and exact release filename are local metadata and must never appear
+// in the tracked tree. fixtures.MatchMedia turns it into a real path.
 type fixtureSource struct {
 	file   string
 	stream int
@@ -205,21 +214,21 @@ type fixtureSource struct {
 // English track against the donor's English track (Shrek: same language,
 // reflang priority 1/2) and against the Polish dub (Minions: no shared
 // reference language, low-pass fallback). Stream indices are what ffprobe
-// reports for each container.
+// reports for each container. Each file is a glob pattern, not a filename.
 var fixtures = []fixture{
 	{
 		name:   "shrek",
 		method: "same_lang_reference",
 		filter: "highpass=f=80,lowpass=f=3500",
-		target: fixtureSource{"Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv", 1},
-		donor:  fixtureSource{"Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv", 2},
+		target: fixtureSource{"Shrek (2001)*2160p*.mkv", 1},
+		donor:  fixtureSource{"Shrek.2001*1080p*.mkv", 2},
 	},
 	{
 		name:   "minions",
 		method: "lowpass_fallback",
 		filter: "highpass=f=30,lowpass=f=200",
-		target: fixtureSource{"Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv", 1},
-		donor:  fixtureSource{"Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4", 1},
+		target: fixtureSource{"Minions and Monsters (2026)*2160p*.mkv", 1},
+		donor:  fixtureSource{"Minions and Monsters 2026*1080p*.mp4", 1},
 	},
 }
 
@@ -423,12 +432,13 @@ func captureReal(opts options, prov provenance) ([]golden, error) {
 
 	var out []golden
 	for _, fx := range fixtures {
-		targetIn := filepath.Join(fixturesDir, fx.target.file)
-		donorIn := filepath.Join(fixturesDir, fx.donor.file)
-		for _, in := range []string{targetIn, donorIn} {
-			if _, err := os.Stat(in); err != nil {
-				return nil, fmt.Errorf("fixture %s: %w (the real-material tier needs testfiles/)", filepath.Base(in), err)
-			}
+		targetIn, err := dspfixtures.MatchMedia(fixturesDir, fx.target.file)
+		if err != nil {
+			return nil, fmt.Errorf("%s target: %w", fx.name, err)
+		}
+		donorIn, err := dspfixtures.MatchMedia(fixturesDir, fx.donor.file)
+		if err != nil {
+			return nil, fmt.Errorf("%s donor: %w", fx.name, err)
 		}
 
 		fullTarget := filepath.Join(fullDir, fx.name+"-target.wav")
@@ -1059,16 +1069,18 @@ func collectProvenance(opts options) (provenance, error) {
 		Sync: []string{relTo(opts.root, opts.syncBin)},
 	}
 	for _, fx := range fixtures {
+		target := dspfixtures.SanitizeSource("testfiles/" + fx.target.file)
+		donor := dspfixtures.SanitizeSource("testfiles/" + fx.donor.file)
 		prov.Argv.Decode = append(prov.Argv.Decode,
 			decodeArgv{
-				Source: "testfiles/" + fx.target.file,
+				Source: target,
 				Stream: fx.target.stream,
-				Argv:   decodeArgs("testfiles/"+fx.target.file, fx.target.stream, fx.filter, "<scratch>/full/"+fx.name+"-target.wav"),
+				Argv:   decodeArgs(target, fx.target.stream, fx.filter, "<scratch>/full/"+fx.name+"-target.wav"),
 			},
 			decodeArgv{
-				Source: "testfiles/" + fx.donor.file,
+				Source: donor,
 				Stream: fx.donor.stream,
-				Argv:   decodeArgs("testfiles/"+fx.donor.file, fx.donor.stream, fx.filter, "<scratch>/full/"+fx.name+"-donor.wav"),
+				Argv:   decodeArgs(donor, fx.donor.stream, fx.filter, "<scratch>/full/"+fx.name+"-donor.wav"),
 			},
 		)
 	}
@@ -1119,6 +1131,17 @@ func goldenFileName(g golden) string {
 func checkCommitted(opts options, testdata, goldenDir string, fresh []golden) error {
 	var problems []string
 
+	wavsPresent := true
+	if _, err := os.Stat(committedWAVDir(opts.root)); err != nil {
+		if !os.IsNotExist(err) {
+			problems = append(problems, fmt.Sprintf("committed excerpts: %v", err))
+		}
+		wavsPresent = false
+	}
+	if !wavsPresent {
+		fmt.Fprintln(os.Stderr, "capture: note: committed excerpt WAVs are absent; skipped the byte comparison (see GOLDEN.md)")
+	}
+
 	for _, g := range fresh {
 		path := filepath.Join(goldenDir, goldenFileName(g))
 		raw, err := os.ReadFile(path)
@@ -1143,6 +1166,9 @@ func checkCommitted(opts options, testdata, goldenDir string, fresh []golden) er
 			problems = append(problems, describeGoldenDrift(committed, g))
 		}
 		for _, e := range g.Entries {
+			if !wavsPresent {
+				continue
+			}
 			wavPath := absPath(opts.root, e.TargetWAV)
 			if err := checkWAV(opts, wavPath, e.TargetSHA256); err != nil {
 				problems = append(problems, err.Error())
@@ -1241,11 +1267,16 @@ func renderGoldenMD(goldens []golden) string {
 	b.WriteString("Prerequisites, and only inside that historical checkout: a built reference\n")
 	b.WriteString("engine (`cd sync-engine && cargo build --release`), `cargo` with the harness's\n")
 	b.WriteString("crates in the local registry cache (the emitter builds offline), `ffmpeg`, and\n")
-	b.WriteString("`testfiles/` (Tier B needs the four real fixtures). Tier A needs no media. The\n")
-	b.WriteString("synthetic tier is produced by the Rust harness's own generator: the tool copies\n")
-	b.WriteString("`sync-engine/` into a scratch directory, drops the sibling `capture/emit.rs` in\n")
-	b.WriteString("as `tests/emit.rs` and runs `cargo test --test emit`, so `tests/common/mod.rs`\n")
-	b.WriteString("is compiled, not re-implemented.\n\n")
+	b.WriteString("`testfiles/` (Tier B needs the four local media files). Tier A needs no media.\n")
+	b.WriteString("The synthetic tier is produced by the Rust harness's own generator: the tool\n")
+	b.WriteString("copies `sync-engine/` into a scratch directory, drops the sibling\n")
+	b.WriteString("`capture/emit.rs` in as `tests/emit.rs` and runs `cargo test --test emit`, so\n")
+	b.WriteString("`tests/common/mod.rs` is compiled, not re-implemented.\n\n")
+	b.WriteString("The excerpt WAVs are **not committed**. They are copyrighted film audio and\n")
+	b.WriteString("live only in a developer's working copy — a local `testfiles/` and the ignored\n")
+	b.WriteString("excerpt directory — so a clean clone and CI skip the excerpt replays explicitly\n")
+	b.WriteString("(the golden JSON is the frozen parity record) and `capture -check` skips only\n")
+	b.WriteString("the WAV byte comparison.\n\n")
 	b.WriteString("Every number below is the reference engine's own output (`SyncResult` rounded to\n")
 	b.WriteString("three decimals by `job.rs:121-123`), copied verbatim from the golden JSON.\n")
 	b.WriteString("**margin to 0.10** is `correlation_quality - 0.10`, the distance to\n")
@@ -1262,9 +1293,14 @@ func renderGoldenMD(goldens []golden) string {
 		fmt.Fprintf(&b, "| ffmpeg_version | `%s` |\n", p.FFmpegVersion)
 		fmt.Fprintf(&b, "| host | `%s` |\n", p.Host)
 		fmt.Fprintf(&b, "| date | `%s` |\n", p.Date)
-		b.WriteString("\nDecode argv (production `syncjob.decodeAudio`, verbatim):\n\n")
+		b.WriteString("\nDecode argv shape (production `syncjob.decodeAudio`; source filenames withheld — they are local media):\n\n")
 		for _, d := range p.Argv.Decode {
-			fmt.Fprintf(&b, "- `%s` (stream %d): `%s`\n", d.Source, d.Stream, strings.Join(d.Argv, " "))
+			source := dspfixtures.SanitizeSource(d.Source)
+			argv := make([]string, len(d.Argv))
+			for i, a := range d.Argv {
+				argv[i] = dspfixtures.SanitizeSource(a)
+			}
+			fmt.Fprintf(&b, "- `%s` (stream %d): `%s`\n", source, d.Stream, strings.Join(argv, " "))
 		}
 		fmt.Fprintf(&b, "\nExcerpt argv: `%s`\n", strings.Join(p.Argv.Excerpt, " "))
 		fmt.Fprintf(&b, "\nEngine: `%s`\n", strings.Join(p.Argv.Sync, " "))
@@ -1283,7 +1319,7 @@ func renderGoldenMD(goldens []golden) string {
 		}
 	}
 
-	b.WriteString("\n## Tier B — real material (committed excerpts)\n")
+	b.WriteString("\n## Tier B — real material (developer-local excerpts)\n")
 	b.WriteString("\nEach row is one checkpoint of `analyze.DefaultCheckpointPositionsPct`\n")
 	b.WriteString("(10/25/40/55/70/85 %), cut from the production decode of the fixture pair at\n")
 	b.WriteString("`analyze.sliceWindow`'s position. The excerpt **is** the analysed window, so the\n")
@@ -1305,21 +1341,21 @@ func renderGoldenMD(goldens []golden) string {
 		}
 	}
 
-	b.WriteString("\n## Excerpt length and the committed-size budget\n\n")
-	b.WriteString("The plan asks for 30 s excerpts and `<= 8 MB` of committed testdata with each WAV\n")
+	b.WriteString("\n## Excerpt length and the local-size budget\n\n")
+	b.WriteString("The plan asks for 30 s excerpts and `<= 8 MB` of testdata with each WAV\n")
 	b.WriteString("`<= 640 KB`. Those do not fit together. A 30 s 8 kHz mono file is 480,044 B at\n")
 	b.WriteString("16-bit and 960,044 B at 32-bit float; the 24 Tier B excerpts alone would weigh\n")
-	b.WriteString("11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is committed.\n")
-	b.WriteString("The committed set therefore uses:\n\n")
+	b.WriteString("11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is added.\n")
+	b.WriteString("The excerpt set therefore uses:\n\n")
 	fmt.Fprintf(&b, "- Tier B: %.0f s excerpts, 8 kHz mono 16-bit — %d files, 160,044 B each,\n", defaultExcerptSec, 2*len(checkpointPcts)*len(fixtures))
 	b.WriteString("  ~3.67 MiB total.\n")
 	b.WriteString("- Tier A: the generator's own samples, truncated to the region the harness\n")
 	b.WriteString("  analyses (`[0, 15 s)` = 240,044 B per 16-bit mono file); the stereo case,\n")
-	b.WriteString("  which the harness writes as 32-bit float stereo, is committed as 16-bit\n")
+	b.WriteString("  which the harness writes as 32-bit float stereo, is written as 16-bit\n")
 	b.WriteString("  stereo (480,044 B for the same 15 s) because a float copy of the analysed\n")
 	b.WriteString("  region is 960,068 B and breaks the 640 KB per-file cap. The quantisation is\n")
 	b.WriteString("  the harness's own rounding rule (`round(clamp(s,-1,1) * 32767)`).\n")
-	b.WriteString("\nEvery committed file is therefore 16-bit PCM (`U-DSP.3`'s `/32768` divisor); the\n")
+	b.WriteString("\nEvery excerpt file is therefore 16-bit PCM (`U-DSP.3`'s `/32768` divisor); the\n")
 	b.WriteString("32-bit float decode path is covered by that unit's own table tests, not here.\n")
 	b.WriteString("\nThe truncation cannot move a number: the payload still asks for\n")
 	b.WriteString("`slice_start_sec = 5` for Tier A, and the engine reads only frames\n")
@@ -1327,11 +1363,11 @@ func renderGoldenMD(goldens []golden) string {
 	b.WriteString("Tier B is re-encoded to 16-bit by ffmpeg because 32-bit float excerpts do not\n")
 	b.WriteString("fit the per-file cap at any useful length; the production decode that feeds\n")
 	b.WriteString("them is still `pcm_f32le` and the band filter is verbatim, and the golden\n")
-	b.WriteString("describes the committed 16-bit bytes (that is also what exercises U-DSP.3's\n")
+	b.WriteString("describes the excerpt's 16-bit bytes (that is also what exercises U-DSP.3's\n")
 	b.WriteString("`/32768` divisor). The consequences are recorded rather than hidden: excerpt\n")
 	b.WriteString("numbers are not the production 190 s checkpoint numbers (they never were), and\n")
 	b.WriteString("the quality values above are the ones the Go port must reproduce on these files.\n")
-	b.WriteString("The capture tool prints the measured committed total on every run.\n")
+	b.WriteString("The capture tool prints the measured testdata total on every run.\n")
 
 	b.WriteString("\n## Reading the table\n\n")
 	b.WriteString("- `offset_ms = t_target - t_donor` (`main.rs`), so a positive value means the\n")
@@ -1414,7 +1450,8 @@ func absPath(root, p string) string {
 	return filepath.Join(root, p)
 }
 
-// committedWAVDir is where the excerpts of both tiers are committed.
+// committedWAVDir is where the developer-local excerpts of both tiers live.
+// The directory is gitignored: no excerpt is committed.
 func committedWAVDir(root string) string {
 	return filepath.Join(root, "backend", "internal", "dsp", "testdata", "wav")
 }

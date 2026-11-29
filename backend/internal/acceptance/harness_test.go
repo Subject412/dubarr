@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
+	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 	"github.com/Subject412/dubarr/backend/internal/extract"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -27,13 +28,17 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/vault"
 )
 
-// Fixture names. The suite never points the pipeline at these originals: every
-// test copies the files it drives into its own t.TempDir tree.
+// Fixture patterns. The suite never points the pipeline at these originals:
+// every test copies the files it drives into its own t.TempDir tree.
+//
+// A pattern carries only the film title, year and resolution; the release
+// group, IMDb id and container tags are local metadata and must never appear in
+// the tracked tree. copyFixture resolves the pattern against testfiles/.
 const (
-	shrekTargetName   = "Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv"
-	shrekDonorName    = "Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv"
-	minionsTargetName = "Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv"
-	minionsDonorName  = "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4"
+	shrekTargetPattern   = "Shrek (2001)*2160p*"
+	shrekDonorPattern    = "Shrek.2001*1080p*"
+	minionsTargetPattern = "Minions and Monsters (2026)*2160p*"
+	minionsDonorPattern  = "Minions and Monsters 2026*1080p*"
 )
 
 // testJobTimeout is the explicit per-checkpoint engine budget for the
@@ -51,11 +56,12 @@ const testJobTimeout = 10 * time.Minute
 //
 // The skip is the design, not a gap: testfiles/ is tens of GiB of real media
 // and is not in the repository, so these suites cannot run on a bare checkout
-// or in CI. The numeric gate that *cannot* skip is internal/dsp/correlate's
-// golden test over the committed excerpts in internal/dsp/testdata/wav (a few
-// MiB, in-repo, no external tool but the Go toolchain) — that is what CI runs,
-// and where a port regression must be caught. Never "fix" a skip here by
-// deleting that test or its goldens; it is the only branch that always runs.
+// or in CI. The numeric port gate is internal/dsp/correlate's golden replay over
+// the developer-local excerpts in internal/dsp/testdata/wav (a few MiB, no
+// external tool but the Go toolchain); those WAVs are copyrighted film audio and
+// are not committed either, so the replay skips explicitly when they are absent
+// and runs for real whenever a developer has them. Where a port regression must
+// be caught, never "fix" a skip here by deleting that test or its goldens.
 func requireAcceptanceTools(t *testing.T) {
 	t.Helper()
 	for _, tool := range []string{"ffmpeg", "ffprobe", "mkvmerge", "mkvextract"} {
@@ -164,22 +170,30 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-// copyFixture copies one read-only fixture into dstDir and returns its path.
+// copyFixture resolves one glob pattern to a single read-only fixture under
+// testfiles/ and copies it into dstDir under its own base name, returning the
+// copied path. The pattern names the film, year and resolution only.
 //
 // The media itself is not in the repository, so a checkout without testfiles/
 // skips rather than fails: before the engine moved in-process these suites
 // skipped on a missing reference toolchain, and that guard hid the fact that
 // the fixtures were the real prerequisite all along. See requireAcceptanceTools
-// for why the skip is correct and which gate covers the same numbers in CI.
-func (h *harness) copyFixture(t *testing.T, name, dstDir string) string {
+// for why the skip is correct. Only a pattern that matches nothing skips; an
+// ambiguous match or a malformed glob is a broken fixture layout and fails, so
+// it cannot report the suite as skipped-green.
+func (h *harness) copyFixture(t *testing.T, pattern, dstDir string) string {
 	t.Helper()
-	src := filepath.Join("..", "..", "..", "testfiles", name)
-	if _, err := os.Stat(src); err != nil {
-		t.Skipf("media fixtures unavailable (%v); the acceptance suites need testfiles/", err)
+	src, err := fixtures.MatchMedia(filepath.Join("..", "..", "..", "testfiles"), pattern)
+	if err != nil {
+		if !errors.Is(err, fixtures.ErrNoMediaMatch) {
+			t.Fatalf("media fixture %q: %v", pattern, err)
+		}
+		t.Skipf("%v; the acceptance suites need testfiles/", err)
 	}
+	name := filepath.Base(src)
 	dst := filepath.Join(dstDir, name)
 	if err := copyFile(src, dst); err != nil {
-		t.Fatalf("copy fixture %s: %v", name, err)
+		t.Fatalf("copy fixture %s: %v", src, err)
 	}
 	return dst
 }

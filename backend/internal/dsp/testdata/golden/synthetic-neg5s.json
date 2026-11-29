@@ -23,7 +23,7 @@
       ],
       "decode": [
         {
-          "source": "testfiles/Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv",
+          "source": "testfiles/<local-media>.mkv",
           "stream": 1,
           "argv": [
             "-v",
@@ -31,7 +31,7 @@
             "-nostdin",
             "-y",
             "-i",
-            "testfiles/Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv",
+            "testfiles/<local-media>.mkv",
             "-map",
             "0:1",
             "-ac",
@@ -46,7 +46,7 @@
           ]
         },
         {
-          "source": "testfiles/Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv",
+          "source": "testfiles/<local-media>.mkv",
           "stream": 2,
           "argv": [
             "-v",
@@ -54,7 +54,7 @@
             "-nostdin",
             "-y",
             "-i",
-            "testfiles/Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv",
+            "testfiles/<local-media>.mkv",
             "-map",
             "0:2",
             "-ac",
@@ -69,7 +69,7 @@
           ]
         },
         {
-          "source": "testfiles/Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv",
+          "source": "testfiles/<local-media>.mkv",
           "stream": 1,
           "argv": [
             "-v",
@@ -77,7 +77,7 @@
             "-nostdin",
             "-y",
             "-i",
-            "testfiles/Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv",
+            "testfiles/<local-media>.mkv",
             "-map",
             "0:1",
             "-ac",
@@ -92,7 +92,7 @@
           ]
         },
         {
-          "source": "testfiles/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4",
+          "source": "testfiles/<local-media>.mp4",
           "stream": 1,
           "argv": [
             "-v",
@@ -100,7 +100,7 @@
             "-nostdin",
             "-y",
             "-i",
-            "testfiles/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4",
+            "testfiles/<local-media>.mp4",
             "-map",
             "0:1",
             "-ac",

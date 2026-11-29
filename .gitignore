@@ -1,12 +1,18 @@
 # Media fixtures & runtime data — never commit.
 # Media lives only in the fixture/runtime dirs below (testfiles/, data/,
-# /work/, /vault/), so no media extension globs are needed here. Do NOT add
+# /work/, /vault/, backend/internal/dsp/testdata/wav/), so no media extension
+# globs are needed here. Do NOT add
 # globs like *.ts: that would silently ignore TypeScript sources repo-wide.
 testfiles/
 data/
 /work/
 /vault/
 *.bak
+
+# DSP golden excerpts: copyrighted film audio, developer-local only (see
+# backend/internal/dsp/testdata/GOLDEN.md). Path rule, not *.wav/*.mp4 globs;
+# extension globs would also hide future fixtures and risk .ts vs TypeScript.
+backend/internal/dsp/testdata/wav/
 
 # Build artifacts (expanded at bootstrap)
 node_modules/

@@ -7,8 +7,8 @@ import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 const items = [
   {
     id: 1,
-    source_file_path: '/watch/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4',
-    filename: 'Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4',
+    source_file_path: '/watch/Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4',
+    filename: 'Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4',
     file_size: 1024,
     status: 'pending_approval',
     title: 'Minions and Monsters',
@@ -27,8 +27,8 @@ const items = [
     missing_tags: [],
     donor_candidates: [
       {
-        filename: 'Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4',
-        path: '/media/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4',
+        filename: 'Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4',
+        path: '/media/Minions and Monsters 2026 PL.DUB.MD.1080p.WEB-DL.XviD-EXAMPLE.mp4',
         file_size: 2048,
         selected: true,
       },

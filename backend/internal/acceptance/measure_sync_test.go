@@ -721,8 +721,8 @@ func TestMeasureSyncResources(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Minute)
 	defer cancel()
 
-	target := h.copyFixture(t, shrekTargetName, h.media)
-	donor := h.copyFixture(t, shrekDonorName, h.donors)
+	target := h.copyFixture(t, shrekTargetPattern, h.media)
+	donor := h.copyFixture(t, shrekDonorPattern, h.donors)
 	emitRunMeta(t, rec, target, donor)
 
 	instanceID := h.insertInstance(t, "http://127.0.0.1:1", false)

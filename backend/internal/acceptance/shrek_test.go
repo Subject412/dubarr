@@ -78,8 +78,8 @@ func TestShrekEndToEnd(t *testing.T) {
 	defer cancel()
 
 	// 1. Copies of the fixtures, then the arr library row the job targets.
-	target := h.copyFixture(t, shrekTargetName, h.media)
-	donor := h.copyFixture(t, shrekDonorName, h.donors)
+	target := h.copyFixture(t, shrekTargetPattern, h.media)
+	donor := h.copyFixture(t, shrekDonorPattern, h.donors)
 	instanceID := h.insertInstance(t, "http://127.0.0.1:1", false) // disabled → rescan-skip
 	libraryID := h.insertLibraryRow(t, instanceID, "Shrek", 2001, "en", target)
 

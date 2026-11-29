@@ -22,16 +22,14 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
 
   const hereRef = useRef('')
   const pathRef = useRef('')
-  const pendingRef = useRef<Pending | null>(null)
 
   // The refs are written after commit, never during render. Both listeners run
   // later still (a click or a popstate after the layout effect), so they always
-  // read the committed location and dialog state.
+  // read the committed location.
   useLayoutEffect(() => {
     hereRef.current = location.pathname + location.search + location.hash
     pathRef.current = location.pathname
-    pendingRef.current = pending
-  }, [location, pending])
+  }, [location])
 
   // One effect per concern. Each is registered only while dirty, so a clean
   // page has no listeners at all.
@@ -74,10 +72,16 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
       // queued the destination, so restoring the URL alone is not enough: both
       // the URL and the router must be put back, or the page unmounts and the
       // drafts die. Always undo — with the dialog already up the second Back
-      // must not commit either — and only open the dialog when it is not up.
+      // must not commit either.
       window.history.pushState(window.history.state, '', hereRef.current)
       navigate(hereRef.current, { replace: true })
-      if (!pendingRef.current) setPending({ kind: 'history', to: dest })
+      // A Back is the newer intent even when a link click opened the dialog, so
+      // it replaces the link's destination instead of being swallowed by it.
+      setPending((current) =>
+        current?.kind === 'history' && current.to === dest
+          ? current
+          : { kind: 'history', to: dest },
+      )
     }
 
     document.addEventListener('click', onClick, true)

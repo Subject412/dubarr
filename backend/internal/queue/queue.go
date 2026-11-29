@@ -225,7 +225,7 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queue item not found")
 		return
 	}
-	if summary.Status != "pending_approval" {
+	if summary.Status != string(store.ImportPendingApproval) {
 		writeError(w, http.StatusConflict, "queue item is no longer pending approval")
 		return
 	}
@@ -484,7 +484,7 @@ func (s *Service) handleReject(w http.ResponseWriter, r *http.Request) {
 		slog.Default().Warn("queue reject: cancel sync jobs by origin",
 			"component", "queue", "queue_id", id, "error", err)
 	}
-	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: "ignored"})
+	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportIgnored)})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

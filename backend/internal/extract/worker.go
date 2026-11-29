@@ -286,9 +286,9 @@ func (w *Worker) ProcessOnce(ctx context.Context) (processed bool, err error) {
 		err = w.processJob(ctx, job)
 	}()
 
-	outcome := "completed"
+	outcome := string(store.ImportCompleted)
 	if err != nil {
-		outcome = "failed"
+		outcome = string(store.ImportFailed)
 		w.logf("extract: job %d failed: %v", job.ID, err)
 	}
 	var ferr error

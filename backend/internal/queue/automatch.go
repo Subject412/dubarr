@@ -65,7 +65,7 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 	if err != nil {
 		return err
 	}
-	if row.Status != "pending_approval" || row.MatchedLibraryCacheID != 0 {
+	if row.Status != string(store.ImportPendingApproval) || row.MatchedLibraryCacheID != 0 {
 		return nil
 	}
 	title := strings.TrimSpace(strings.TrimSuffix(row.Filename, filepath.Ext(row.Filename)))

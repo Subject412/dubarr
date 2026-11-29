@@ -46,8 +46,8 @@ type Projection struct {
 	TitleFolder string
 }
 
-// Folder derives the projected folder from an arr target path and the
-// configured storage.paths.media_roots. mediaFolderPath is the arr-reported
+// Folder derives the projected folder from an arr target path and the arr root
+// folders Dubarr mirrors (ADR-0025). mediaFolderPath is the arr-reported
 // movie/show folder (arr_library_cache.media_folder_path); it is used only for
 // TitleFolder and falls back to Folder when it cannot be derived.
 //

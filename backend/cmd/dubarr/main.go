@@ -531,9 +531,10 @@ type scannerWiring struct {
 // dropped file's own filename.
 //
 // The scanner watches storage.paths.watch_dir, the dropzone for
-// incoming donor media; media_roots are the target libraries and are not
-// scanned for donors. With no watch_dir configured it returns (nil, nil) after
-// logging once, so a fresh install can serve the setup wizard.
+// incoming donor media; the arr root folders Dubarr mirrors (ADR-0025) are the
+// target libraries and are not scanned for donors. With no watch_dir configured
+// it returns (nil, nil) after logging once, so a fresh install can serve the
+// setup wizard.
 //
 // watch_dir and the stability window are read at boot; watch_dir still needs a
 // restart to change. scan_interval_sec and stability_check_interval_sec are

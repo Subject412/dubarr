@@ -15,6 +15,7 @@ import {
 } from '../lib/library'
 import { RadarrPage } from '../pages/library/Radarr'
 import { SonarrPage } from '../pages/library/Sonarr'
+import { ArrRoots } from '../components/ArrRoots'
 import {
   jsonResponse,
   libraryRoot,
@@ -144,6 +145,38 @@ describe('root attention (#194)', () => {
 
     expect(rootNeedsAttention(libraryRoot({ path: '/media/movies' }))).toBe(false)
     expect(rootAttentionReason(libraryRoot({ path: '/media/movies' }))).toBe('')
+  })
+})
+
+describe('Settings roots panel (#194)', () => {
+  it('labels the no-recorded-root bucket without naming a mount to fix', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: { roots: [libraryRoot({ path: '', titles: 3, visible: false, stale: true })] },
+      }),
+    })
+    renderWithProviders(<ArrRoots kind="radarr" />)
+
+    expect(await screen.findByText('No root folder recorded')).toBeInTheDocument()
+    expect(screen.queryByText(/mount this path in the Dubarr container/)).toBeNull()
+    // The bucket is still shown: its titles are real, only its root is unrecorded.
+    expect(screen.getByText(/3 titles/)).toBeInTheDocument()
+  })
+
+  it('uses the disabled-connection wording the pages use', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          reachable: false,
+          error: 'the arr instance is disabled',
+          roots: [libraryRoot({ path: '/media/movies', stale: true })],
+        },
+      }),
+    })
+    renderWithProviders(<ArrRoots kind="radarr" />)
+
+    expect(await screen.findByText(/The Radarr connection is disabled/)).toBeInTheDocument()
+    expect(screen.queryByText(/Could not reach/)).toBeNull()
   })
 })
 

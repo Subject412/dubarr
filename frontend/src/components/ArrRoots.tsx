@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { ArrConnectionKind, LibraryRoot } from '../lib/api'
 import { arrKindLabel } from '../lib/arr-connections'
 import { queryKeys, useLibraryRoots } from '../lib/hooks'
-import { noRootsMessage } from '../lib/library'
+import { noRootsMessage, rootsUnavailableMessage } from '../lib/library'
 import { Alert, Button, Spinner } from './ui'
 
 /** Free space as the arr reports it; 0 means the arr did not report a figure. */
@@ -26,7 +26,9 @@ function titlesLabel(count: number): string {
 /**
  * One detected root folder. Read-only on purpose: the arr owns the list, and a
  * folder Dubarr cannot see is a mount fact, not a preference to edit away — so
- * it keeps its row and gets the line naming the mount.
+ * it keeps its row and gets the line naming the mount. The "" bucket is not a
+ * folder: it keeps only its "No root folder recorded" label, never the mount
+ * line or a warning dot.
  */
 function RootRow({ root }: { root: LibraryRoot }) {
   return (
@@ -39,7 +41,7 @@ function RootRow({ root }: { root: LibraryRoot }) {
           {formatFreeSpace(root.free_space)} · {titlesLabel(root.titles)}
         </span>
       </div>
-      {!root.visible && (
+      {root.path !== '' && !root.visible && (
         <p className="text-xs text-amber-400">
           Not visible to Dubarr — mount this path in the Dubarr container
         </p>
@@ -104,8 +106,8 @@ export function ArrRoots({ kind }: { kind: ArrConnectionKind }) {
 
       {instance?.configured && !instance.reachable && (
         <Alert tone="warning">
-          Could not reach {instance.name}: {instance.error || 'unknown error'}. Showing the root
-          folders recorded at the last sync.
+          {rootsUnavailableMessage(instance)}. Showing the root folders recorded at the last
+          sync.
         </Alert>
       )}
 

@@ -77,7 +77,7 @@ One stage at a time; each report arrives before the next stage starts.
 2. **Code** — `coder` gets that plan path and one exact slice: its own branch, one conventional commit, explicit paths. It builds; `tester` verifies.
 3. **Test** — `tester` gets the plan path and the `AGENTS.md` verification commands, and reports pass/fail per command with the exact command.
 4. **Review** — `review` gets the plan path, the tester verdict and the change set (`git diff`, or `git diff main...HEAD`), and reports Blocking, Should-fix and Notes.
-5. **Loop** — a tester failure or a Blocking finding returns to `coder` with the fix list, two attempts per issue at most, then `tester` and `review` run again. Should-fix items and Notes travel to the user in the final report.
+5. **Loop** — a tester failure or a Blocking finding goes back to the `coder` session that wrote the code, with the fix list, two attempts per issue at most; then `tester` and `review` run again. Should-fix items and Notes travel to the user in the final report.
 6. **Report** — what changed, what was verified (command and result), what was fixed, what is left. A test is passed when `tester` says so.
 7. **Publish** — after a green tester and a review with no Blocking findings: push, open the PR, watch CI, merge on the user's word.
 

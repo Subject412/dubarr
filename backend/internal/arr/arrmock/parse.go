@@ -22,6 +22,10 @@ type ParseResponse struct {
 	Title   string `json:"title,omitempty"`
 	Year    int    `json:"year,omitempty"`
 	Quality string `json:"quality,omitempty"`
+	// MovieTitle is the title of the resolved movie object, which a real
+	// instance may spell differently from parsedMovieInfo.movieTitles (the
+	// library row against the release name). Empty means "same as Title".
+	MovieTitle string `json:"movie_title,omitempty"`
 	// SeriesTitle and SeriesYear feed Sonarr's parsedEpisodeInfo/series.
 	SeriesTitle string `json:"series_title,omitempty"`
 	SeriesYear  int    `json:"series_year,omitempty"`
@@ -29,6 +33,12 @@ type ParseResponse struct {
 	// coordinates (season 0 is a real season: specials).
 	SeasonNumber  int `json:"season_number,omitempty"`
 	EpisodeNumber int `json:"episode_number,omitempty"`
+	// TmdbID, TvdbID and ImdbID are written inside the resolved movie/series
+	// object, never at the top level: the top-level title is the echoed
+	// release name, which identifies nothing.
+	TmdbID int    `json:"tmdb_id,omitempty"`
+	TvdbID int    `json:"tvdb_id,omitempty"`
+	ImdbID string `json:"imdb_id,omitempty"`
 }
 
 // serveParse answers GET {base}/parse?title=... in the shape of the given
@@ -57,12 +67,27 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 			if resp.Year > 0 {
 				body["year"] = resp.Year
 			}
-			if resp.Title != "" {
-				body["parsedMovieInfo"] = map[string]any{
-					"movieTitles": []string{resp.Title},
-					"year":        resp.Year,
+			// A resolved movie without a parsed title is the shape an
+			// id-only verdict answers, so the object stands on its own.
+			if resp.Title != "" || resp.TmdbID > 0 || resp.ImdbID != "" {
+				if resp.Title != "" {
+					body["parsedMovieInfo"] = map[string]any{
+						"movieTitles": []string{resp.Title},
+						"year":        resp.Year,
+					}
 				}
-				body["movie"] = map[string]any{"title": resp.Title, "year": resp.Year}
+				movieTitle := resp.MovieTitle
+				if movieTitle == "" {
+					movieTitle = resp.Title
+				}
+				movie := map[string]any{"title": movieTitle, "year": resp.Year}
+				if resp.TmdbID > 0 {
+					movie["tmdbId"] = resp.TmdbID
+				}
+				if resp.ImdbID != "" {
+					movie["imdbId"] = resp.ImdbID
+				}
+				body["movie"] = movie
 			}
 			writeJSON(w, http.StatusOK, body)
 			return
@@ -71,14 +96,23 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 			"title":   title,
 			"quality": quality,
 		}
-		if resp.SeriesTitle != "" {
-			body["parsedEpisodeInfo"] = map[string]any{
-				"seriesTitle":   resp.SeriesTitle,
-				"year":          resp.SeriesYear,
-				"seasonNumber":  resp.SeasonNumber,
-				"episodeNumber": resp.EpisodeNumber,
+		if resp.SeriesTitle != "" || resp.TvdbID > 0 || resp.ImdbID != "" {
+			if resp.SeriesTitle != "" {
+				body["parsedEpisodeInfo"] = map[string]any{
+					"seriesTitle":   resp.SeriesTitle,
+					"year":          resp.SeriesYear,
+					"seasonNumber":  resp.SeasonNumber,
+					"episodeNumber": resp.EpisodeNumber,
+				}
 			}
-			body["series"] = map[string]any{"title": resp.SeriesTitle, "year": resp.SeriesYear}
+			series := map[string]any{"title": resp.SeriesTitle, "year": resp.SeriesYear}
+			if resp.TvdbID > 0 {
+				series["tvdbId"] = resp.TvdbID
+			}
+			if resp.ImdbID != "" {
+				series["imdbId"] = resp.ImdbID
+			}
+			body["series"] = series
 		}
 		writeJSON(w, http.StatusOK, body)
 	})

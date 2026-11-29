@@ -45,8 +45,16 @@ type ParseResult struct {
 	Quality       string
 	SeasonNumber  int
 	EpisodeNumber int
-	Confidence    float64
-	Parsed        bool
+	// TmdbID, TvdbID and ImdbID are the identifiers the instance resolved for
+	// the media. A 0 / "" means arr reported none: nothing is ever guessed
+	// from the title. They come from the product's resolved resource (`movie`
+	// for Radarr, `series` for Sonarr), never from the echoed release name at
+	// the payload's top level, which is the name Dubarr just sent.
+	TmdbID     int
+	TvdbID     int
+	ImdbID     string
+	Confidence float64
+	Parsed     bool
 	// Raw is the untouched response body, so a diagnostic can show exactly
 	// what arr thought without a second request.
 	Raw json.RawMessage
@@ -74,12 +82,16 @@ type parseWire struct {
 		EpisodeNumber int    `json:"episodeNumber"`
 	} `json:"parsedEpisodeInfo"`
 	Movie *struct {
-		Title string `json:"title"`
-		Year  int    `json:"year"`
+		Title  string `json:"title"`
+		Year   int    `json:"year"`
+		TmdbID int    `json:"tmdbId"`
+		ImdbID string `json:"imdbId"`
 	} `json:"movie"`
 	Series *struct {
-		Title string `json:"title"`
-		Year  int    `json:"year"`
+		Title  string `json:"title"`
+		Year   int    `json:"year"`
+		TvdbID int    `json:"tvdbId"`
+		ImdbID string `json:"imdbId"`
 	} `json:"series"`
 }
 
@@ -134,6 +146,13 @@ func normaliseParse(kind Kind, wire parseWire, raw json.RawMessage) ParseResult 
 			out.Title = strings.TrimSpace(wire.Movie.Title)
 			out.Year = wire.Movie.Year
 		}
+		// The ids are the resolved movie's, independent of which branch
+		// supplied the title: an instance that named no title still resolved
+		// an id, and that id is the identification.
+		if wire.Movie != nil {
+			out.TmdbID = wire.Movie.TmdbID
+			out.ImdbID = strings.TrimSpace(wire.Movie.ImdbID)
+		}
 	default:
 		if info := wire.ParsedEpisodeInfo; info != nil && info.SeriesTitle != "" {
 			out.Title = strings.TrimSpace(info.SeriesTitle)
@@ -144,6 +163,10 @@ func normaliseParse(kind Kind, wire parseWire, raw json.RawMessage) ParseResult 
 		if out.Title == "" && wire.Series != nil {
 			out.Title = strings.TrimSpace(wire.Series.Title)
 			out.Year = wire.Series.Year
+		}
+		if wire.Series != nil {
+			out.TvdbID = wire.Series.TvdbID
+			out.ImdbID = strings.TrimSpace(wire.Series.ImdbID)
 		}
 	}
 	out.Confidence = parseConfidence(out)

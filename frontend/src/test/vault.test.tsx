@@ -73,6 +73,23 @@ describe('vault page', () => {
     expect(screen.queryByRole('button', { name: /delete|remove/i })).toBeNull()
   })
 
+  it('renders an em dash for an unknown file size', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vaultFetch({
+        items: [{ ...items[0], file_size: null }, items[1]],
+      }),
+    )
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const unknown = await screen.findByTestId('vault-item-7')
+    expect(within(unknown).getByText('—')).toBeInTheDocument()
+
+    // A known size keeps its existing rendering.
+    const known = screen.getByTestId('vault-item-8')
+    expect(within(known).getByText('1.0 KiB')).toBeInTheDocument()
+  })
+
   it('shows a count badge', async () => {
     vi.stubGlobal('fetch', vaultFetch())
     renderWithProviders(<VaultPage />, { route: '/vault' })

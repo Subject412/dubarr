@@ -95,14 +95,15 @@ func TestMigration0011AddsMonitoredColumn(t *testing.T) {
 		t.Errorf("monitored after UPDATE = %d, want 1", monitored)
 	}
 
-	// Restart: the runner sees 0011 recorded and applies nothing, so the
-	// revision is recorded once and the written value survives.
+	// Restart: the runner sees 0011 recorded and applies only the revisions
+	// that follow it, so the revision is recorded once and the written value
+	// survives.
 	latest, err := migrate(db, embeddedMigrations)
 	if err != nil {
 		t.Fatalf("migrate after 0011 (restart): %v", err)
 	}
-	if latest != 11 {
-		t.Errorf("migrated version = %d, want 11", latest)
+	if want := latestMigrationVersion(t); latest != want {
+		t.Errorf("migrated version = %d, want %d", latest, want)
 	}
 	var recorded int
 	if err := db.QueryRow(

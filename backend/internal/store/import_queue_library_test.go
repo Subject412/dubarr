@@ -181,12 +181,12 @@ func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	}
 }
 
-// TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle pins the columns
-// the write path needs to project the archive folder and render the episode
-// stem, including the IMDb id the {ImdbId} token reads. The read joins the same
-// matched cache row it already used for the target, so all values describe the
-// same arr entry.
-func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
+// TestNextImportExtractionCarriesTheArrFolderAndCacheID pins the columns the
+// write path needs to project the archive folder and render the episode stem,
+// including the IMDb id the {ImdbId} token reads. The episode title is no
+// longer joined here (#192.2): the write path resolves it through
+// EpisodeTitleForCacheRow with the matched cache id this read returns.
+func TestNextImportExtractionCarriesTheArrFolderAndCacheID(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{
 		"/w/matched.mkv":   "pending_approval",
 		"/w/unmatched.mkv": "extracting",
@@ -213,8 +213,15 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	if job.MediaFolderPath != "/tv/The Office (2005)" {
 		t.Errorf("MediaFolderPath = %q, want the arr show folder", job.MediaFolderPath)
 	}
-	if job.EpisodeTitle != "Office Olympics" {
-		t.Errorf("EpisodeTitle = %q, want the matched episode title", job.EpisodeTitle)
+	if job.MatchedLibraryCacheID != libraryID {
+		t.Errorf("MatchedLibraryCacheID = %d, want the approval's library row %d", job.MatchedLibraryCacheID, libraryID)
+	}
+	title, err := s.EpisodeTitleForCacheRow(ctx, job.MatchedLibraryCacheID)
+	if err != nil {
+		t.Fatalf("EpisodeTitleForCacheRow: %v", err)
+	}
+	if title != "Office Olympics" {
+		t.Errorf("EpisodeTitleForCacheRow = %q, want the matched episode title", title)
 	}
 	if job.IMDBID != "tt0386676" {
 		t.Errorf("IMDBID = %q, want the matched arr IMDb id", job.IMDBID)
@@ -231,8 +238,11 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("NextImportExtraction(unmatched) = (ok=%v, err=%v)", ok, err)
 	}
-	if job.MediaFolderPath != "" || job.EpisodeTitle != "" || job.IMDBID != "" {
-		t.Errorf("unmatched job = %+v, want empty folder, title and IMDb id", job)
+	if job.MediaFolderPath != "" || job.IMDBID != "" {
+		t.Errorf("unmatched job = %+v, want empty folder and IMDb id", job)
+	}
+	if title, err := s.EpisodeTitleForCacheRow(ctx, job.MatchedLibraryCacheID); err != nil || title != "" {
+		t.Errorf("unmatched title = %q (err %v), want empty", title, err)
 	}
 }
 

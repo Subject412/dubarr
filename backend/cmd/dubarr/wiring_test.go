@@ -548,7 +548,7 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 		TargetVideoPath: filepath.Join(movieFolder, "f.mkv"),
 		MediaFolderPath: movieFolder,
 	}
-	media, folder, stems, err := archivePlanFor(ctx, ss, movieJob, []extract.StagedTrack{
+	media, folder, stems, err := archivePlanFor(ctx, ss, "", movieJob, []extract.StagedTrack{
 		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
 	})
 	if err != nil {
@@ -568,9 +568,8 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 		TargetVideoPath: filepath.Join(showFolder, "Season 01", "e.mkv"),
 		MediaFolderPath: showFolder,
 		SeasonNumber:    &season, EpisodeNumber: &episode,
-		EpisodeTitle: "Epilogue",
 	}
-	media, folder, stems, err = archivePlanFor(ctx, ss, episodeJob, []extract.StagedTrack{
+	media, folder, stems, err = archivePlanFor(ctx, ss, "Epilogue", episodeJob, []extract.StagedTrack{
 		{Variant: "lektor", Codec: "ac3", Channels: "2.0"},
 	})
 	if err != nil {
@@ -586,7 +585,7 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 	// The target vanished between approval and extraction: archive at the root
 	// with the template stem rather than fail the row.
 	movieJob.TargetVideoPath = ""
-	media, folder, stems, err = archivePlanFor(ctx, ss, movieJob, []extract.StagedTrack{
+	media, folder, stems, err = archivePlanFor(ctx, ss, "", movieJob, []extract.StagedTrack{
 		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
 	})
 	if err != nil {
@@ -597,6 +596,81 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 	}
 	if len(stems) != 1 || stems[0] != "Shrek (2001) [Dubbing EAC3 5.1]" {
 		t.Errorf("fallback stems = %v, want the template stem", stems)
+	}
+}
+
+// TestArchivePlanForSkipsARootInsideTheVault is the #192.1 defence at the write
+// path: a stored media root nested with the vault must never project. The
+// archive falls back to the vault root (decision 4) rather than filing audio in
+// a library folder inside the vault; a valid root beside it still wins.
+func TestArchivePlanForSkipsARootInsideTheVault(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(ctx, dir); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	vaultDir := filepath.Join(dir, "vault")
+	nested := filepath.Join(vaultDir, "library")
+	movies := filepath.Join(t.TempDir(), "movies")
+	for _, p := range []string{nested, movies} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	// Written straight to the row: Set refuses the nested shape since #192.1,
+	// and a row stored before that rule must still project safely.
+	row := func(roots ...string) {
+		raw, err := json.Marshal(settings.StoragePaths{
+			VaultDir: vaultDir, WorkDir: filepath.Join(dir, "work"), MediaRoots: roots,
+		})
+		if err != nil {
+			t.Fatalf("marshal storage.paths: %v", err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(raw), settings.KeyStoragePaths); err != nil {
+			t.Fatalf("write storage.paths: %v", err)
+		}
+	}
+
+	row(nested)
+	nestedFolder := filepath.Join(nested, "Shrek (2001)")
+	job := store.ImportExtractionJob{
+		ID: 1, MediaType: "movie", Title: "Shrek", Year: 2001,
+		TargetVideoPath: filepath.Join(nestedFolder, "f.mkv"),
+		MediaFolderPath: nestedFolder,
+	}
+	media, folder, stems, err := archivePlanFor(ctx, ss, "", job, []extract.StagedTrack{
+		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
+	})
+	if err != nil {
+		t.Fatalf("archivePlanFor(nested root): %v", err)
+	}
+	if folder != "" || media.FolderPath != "" {
+		t.Errorf("archived into %q / hint %q, want the vault root", folder, media.FolderPath)
+	}
+	if len(stems) != 1 || stems[0] != "Shrek (2001) [Dubbing EAC3 5.1]" {
+		t.Errorf("nested-root stems = %v, want the template stem", stems)
+	}
+
+	// The nested root is skipped, not the whole setting: an untainted root
+	// still projects its folder.
+	row(nested, movies)
+	movieFolder := filepath.Join(movies, "Shrek (2001)")
+	job.TargetVideoPath = filepath.Join(movieFolder, "f.mkv")
+	job.MediaFolderPath = movieFolder
+	media, folder, _, err = archivePlanFor(ctx, ss, "", job, []extract.StagedTrack{
+		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
+	})
+	if err != nil {
+		t.Fatalf("archivePlanFor(valid root): %v", err)
+	}
+	if folder != "movies/Shrek (2001)" || media.FolderPath != "movies/Shrek (2001)" {
+		t.Errorf("folder = %q / hint %q, want the valid root's projection", folder, media.FolderPath)
 	}
 }
 
@@ -658,7 +732,7 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 	staged := []extract.StagedTrack{{
 		Variant: "dubbing", Codec: "eac3", Channels: "5.1", ChannelCount: 6, Language: "pol",
 	}}
-	media, folder, stems, err := archivePlanFor(ctx, ss, job, staged)
+	media, folder, stems, err := archivePlanFor(ctx, ss, "", job, staged)
 	if err != nil {
 		t.Fatalf("archivePlanFor: %v", err)
 	}
@@ -698,7 +772,7 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse the episode template: %v", err)
 	}
-	projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, []string{movies})
+	projection, failure := vaultpath.Folder(vaultDir, job.TargetVideoPath, job.MediaFolderPath, []string{movies})
 	if failure != vaultpath.FailureNone {
 		t.Fatalf("Folder: %q", failure)
 	}
@@ -1085,4 +1159,211 @@ func buildWiringMKV(t *testing.T, dir, name string) string {
 		t.Fatalf("mkvmerge: %v: %s", err, outp)
 	}
 	return out
+}
+
+// TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle is #192.2 at the
+// consumer: two Sonarr instances disagree about S01E02's title, the queue row
+// is matched to the second instance's cache row, and the archived stem carries
+// that row's title rather than the other instance's.
+func TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(ctx, dir); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	mediaDir := filepath.Join(dir, "media")
+	vaultDir := filepath.Join(dir, "vault")
+	workDir := filepath.Join(dir, "work")
+	for _, p := range []string{
+		filepath.Join(mediaDir, "tvseries", "Show", "Season 01"), vaultDir, workDir,
+	} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	storageRaw, err := json.Marshal(settings.StoragePaths{
+		VaultDir:   vaultDir,
+		WorkDir:    workDir,
+		MediaRoots: []string{mediaDir},
+	})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
+	}
+	target := filepath.Join(mediaDir, "tvseries", "Show", "Season 01", "e.mkv")
+	if err := os.WriteFile(target, []byte("target"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	// Two instances, two titles for one episode; the approval named the second.
+	const tvdbID = 555
+	insertRow := func(instanceName, title, episodeTitle string) int64 {
+		t.Helper()
+		res, err := st.DB.ExecContext(ctx,
+			`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
+			 VALUES (?, 'sonarr', 'http://sonarr:8989', 'enc', '0000', 1)`, instanceName)
+		if err != nil {
+			t.Fatalf("insert arr instance %s: %v", instanceName, err)
+		}
+		instanceID, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("instance id: %v", err)
+		}
+		res, err = st.DB.ExecContext(ctx,
+			`INSERT INTO arr_library_cache
+			 (arr_instance_id, media_type, external_item_id, series_id, tvdb_id, title,
+			  year, season_number, episode_number, episode_title, media_folder_path,
+			  target_file_path, eligibility_status)
+			 VALUES (?, 'episode', 1, 1, ?, 'Show', 2005, 1, 2, ?,
+			         ?, ?, 'eligible')`,
+			instanceID, tvdbID, episodeTitle,
+			filepath.Join(mediaDir, "tvseries", "Show"), target)
+		if err != nil {
+			t.Fatalf("insert cache row %q: %v", episodeTitle, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("cache id: %v", err)
+		}
+		return id
+	}
+	// The other instance's row is the survivor the projection would prefer; the
+	// matched row is the one the archive must name.
+	survivorID := insertRow("sonarr-1", "Show", "Epilogue")
+	matchedID := insertRow("sonarr-2", "Show", "Nights Out")
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET last_seen_at = '2030-01-01 00:00:00' WHERE id = ?`,
+		survivorID); err != nil {
+		t.Fatalf("stamp the survivor row: %v", err)
+	}
+
+	// An archive-only approval still has its queue row; the hook records it on
+	// the track, which is the link the readers resolve without a sync job.
+	res, err := st.DB.ExecContext(ctx,
+		`INSERT INTO import_queue
+		 (source_file_path, filename, file_size, status, matched_library_cache_id)
+		 VALUES ('/w/donor.mkv', 'donor.mkv', 1024, 'extracting', ?)`, matchedID)
+	if err != nil {
+		t.Fatalf("insert the approving queue row: %v", err)
+	}
+	queueID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("queue id: %v", err)
+	}
+
+	stagedDir := filepath.Join(workDir, "extract", "1")
+	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	stagedPath := filepath.Join(stagedDir, "donor.pl.mka")
+	if err := os.WriteFile(stagedPath, []byte("dub payload"), 0o600); err != nil {
+		t.Fatalf("write staged: %v", err)
+	}
+
+	season, episode := 1, 2
+	job := store.ImportExtractionJob{
+		ID: queueID, Filename: "donor.mkv", MediaType: "episode", Title: "Show", Year: 2005,
+		TVDBID: tvdbID, MatchedLibraryCacheID: matchedID,
+		TargetVideoPath: target,
+		MediaFolderPath: filepath.Join(mediaDir, "tvseries", "Show"),
+		SeasonNumber:    &season, EpisodeNumber: &episode,
+	}
+
+	writer, err := vault.New(vault.Dependencies{Store: st, Settings: ss, DataDir: dir})
+	if err != nil {
+		t.Fatalf("vault.New: %v", err)
+	}
+	hook := newVaultHook(writer, st, ss)
+	// No mux selection: an archive-only approval, so no sync job is born and
+	// this test exercises naming alone.
+	if err := hook(ctx, job, []extract.StagedTrack{{
+		Path: stagedPath, Language: "pol", Variant: "lektor", Codec: "ac3",
+		Channels: "2.0", ChannelCount: 2, Duration: time.Second,
+	}}); err != nil {
+		t.Fatalf("vault hook: %v", err)
+	}
+
+	want := "Show - S01E02 - Nights Out [Lektor AC3 2.0].pl.mka"
+	var found []string
+	err = filepath.WalkDir(vaultDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() {
+			found = append(found, d.Name())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk vault: %v", err)
+	}
+	if len(found) != 1 || found[0] != want {
+		t.Fatalf("archived files = %v, want [%s]", found, want)
+	}
+
+	// The hook recorded the queue row it wrote for, so both readers name the
+	// same title the archive did — not the other instance's survivor row.
+	var trackID, linkedQueue int64
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT id, COALESCE(import_queue_id, 0) FROM audio_tracks`).Scan(&trackID, &linkedQueue); err != nil {
+		t.Fatalf("read the archived track: %v", err)
+	}
+	if linkedQueue != queueID {
+		t.Fatalf("track import_queue_id = %d, want %d", linkedQueue, queueID)
+	}
+	listing, err := st.ListVaultTracks(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultTracks: %v", err)
+	}
+	if len(listing) != 1 || listing[0].EpisodeTitle != "Nights Out" {
+		t.Fatalf("listing = %+v, want the queue row's Nights Out", listing)
+	}
+	planRows, err := st.VaultTrackPlanRows(ctx, "series", []int64{trackID})
+	if err != nil {
+		t.Fatalf("VaultTrackPlanRows: %v", err)
+	}
+	if len(planRows) != 1 || planRows[0].EpisodeTitle != "Nights Out" {
+		t.Fatalf("plan rows = %+v, want the queue row's Nights Out", planRows)
+	}
+	if planRows[0].EpisodeTitle != listing[0].EpisodeTitle {
+		t.Fatalf("the two readers disagree: plan %q, listing %q",
+			planRows[0].EpisodeTitle, listing[0].EpisodeTitle)
+	}
+}
+
+// TestVaultHookFailsTheRowWhenTheTitleReadFails pins the failure contract: the
+// archive never proceeds with a guessed title when the cache row cannot be
+// read.
+func TestVaultHookFailsTheRowWhenTheTitleReadFails(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// The title read happens before anything is written, so neither the writer
+	// nor the settings store is reached on this path.
+	hook := newVaultHook(nil, st, nil)
+	err = hook(context.Background(), store.ImportExtractionJob{
+		ID: 7, MatchedLibraryCacheID: 42,
+	}, nil)
+	if err == nil {
+		t.Fatal("the hook archived without an episode title")
+	}
+	for _, want := range []string{"queue row 7", "episode title"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err, want)
+		}
+	}
 }

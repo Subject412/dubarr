@@ -628,7 +628,8 @@ export type VaultItem = {
   season_number: number | null
   episode_number: number | null
   filename: string
-  file_size: number
+  /** Null when the stored path cannot be resolved or the file cannot be stat'ed. */
+  file_size: number | null
   sha256: string
   language: string
   language_iso3?: string

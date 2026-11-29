@@ -888,7 +888,14 @@ func loadArrSyncInterval(ctx context.Context, st *settings.Store) (time.Duration
 // projection.
 func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings.Store) extract.VaultHook {
 	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
-		media, folder, stems, err := archivePlanFor(ctx, settingsStore, job, tracks)
+		// The title comes from the cache row the approval named, never from a
+		// survivor join or a neighbouring instance's row (#192.2). A movie has
+		// no cache row id to read and needs no title.
+		episodeTitle, err := st.EpisodeTitleForCacheRow(ctx, job.MatchedLibraryCacheID)
+		if err != nil {
+			return fmt.Errorf("queue row %d: resolve the episode title: %w", job.ID, err)
+		}
+		media, folder, stems, err := archivePlanFor(ctx, settingsStore, episodeTitle, job, tracks)
 		if err != nil {
 			return err
 		}
@@ -915,6 +922,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				SampleRate:        track.SampleRate,
 				DurationMS:        track.Duration.Milliseconds(),
 				SourceReleaseName: job.Filename,
+				ImportQueueID:     job.ID,
 			})
 			if err != nil {
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
@@ -1015,11 +1023,13 @@ func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, error
 }
 
 // writeNaming is what the write path reads from settings: the archive templates
-// and the configured media roots.
+// and the configured media roots, plus the vault folder so a root that overlaps
+// it is skipped instead of being projected into.
 type writeNaming struct {
-	movie   naming.Template
-	episode naming.Template
-	roots   []string
+	movie    naming.Template
+	episode  naming.Template
+	roots    []string
+	vaultDir string
 }
 
 // loadWriteNaming reads vault.naming and storage.paths once for one archive
@@ -1064,17 +1074,21 @@ func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeN
 			return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
 		}
 		out.roots = paths.MediaRoots
+		out.vaultDir = paths.VaultDir
 	}
 	return out, nil
 }
 
 // archivePlanFor derives the vault media row, the vault-relative folder and one
-// template-rendered stem per staged track. The folder comes from the arr target
+// template-rendered stem per staged track. episodeTitle is resolved by the
+// caller from the queue row's matched cache id (#192.2); passing the string
+// keeps this function free of a database. The folder comes from the arr target
 // path under the configured media roots; a target that cannot be projected
 // archives at the vault root (decision 4), never blocks the archive.
 func archivePlanFor(
 	ctx context.Context,
 	settingsStore *settings.Store,
+	episodeTitle string,
 	job store.ImportExtractionJob,
 	tracks []extract.StagedTrack,
 ) (store.VaultMediaRecord, string, []string, error) {
@@ -1088,7 +1102,7 @@ func archivePlanFor(
 	}
 
 	folder := ""
-	if projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
+	if projection, failure := vaultpath.Folder(cfg.vaultDir, job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
 		folder = projection.Folder
 		media.FolderPath = projection.TitleFolder
 	}
@@ -1112,7 +1126,7 @@ func archivePlanFor(
 			Codec:        track.Codec,
 			Channels:     track.Channels,
 			LangISO2:     track.Language,
-			EpisodeTitle: job.EpisodeTitle,
+			EpisodeTitle: episodeTitle,
 			TMDBID:       int(job.TMDBID),
 			TVDBID:       int(job.TVDBID),
 			IMDBID:       job.IMDBID,

@@ -1078,12 +1078,14 @@ func TestLegacyLanguagesPolicyDefaultsPreferOriginalLanguage(t *testing.T) {
 		t.Error("Export: PreferOriginalLanguage = false for a legacy row, want true")
 	}
 
-	// Set with the same legacy-shaped payload: an omitted key still means true.
-	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(legacyLanguagesPolicyJSON)); err != nil {
-		t.Fatalf("Set: %v", err)
+	// Apply with a current-shape payload that omits the key: absence still
+	// means true, and the retired names are not part of the write contract.
+	current := `{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],"original_language_from_arr":true,"export_mode":"rule_based"}`
+	if err := s.Apply(ctx, map[string]json.RawMessage{KeyLanguagesPolicy: json.RawMessage(current)}); err != nil {
+		t.Fatalf("Apply: %v", err)
 	}
 	if got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy)); !got.PreferOriginalLanguage {
-		t.Error("Set/Get: PreferOriginalLanguage = false after a keyless write, want true")
+		t.Error("Apply/Get: PreferOriginalLanguage = false after a keyless write, want true")
 	}
 }
 
@@ -1094,9 +1096,13 @@ func TestLegacyLanguagesPolicyDefaultsPreferOriginalLanguage(t *testing.T) {
 func TestLanguagesPolicyRetainsOriginalLanguageFromArrInResponses(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	in := `{"target_import_languages":["pl"],"extra_reference_languages":["org"],"original_language_from_arr":false,"prefer_original_language":true,"export_mode":"rule_based"}`
-	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
-		t.Fatalf("Set: %v", err)
+	// A row written before the three-group policy: the read path translates it,
+	// and the retained compatibility key must survive that. Writes are
+	// current-shape only, so the row is seeded rather than saved through Set.
+	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["org"],"original_language_from_arr":false,"prefer_original_language":true,"export_mode":"rule_based"}`
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value) VALUES (?, ?)`, KeyLanguagesPolicy, legacy); err != nil {
+		t.Fatalf("insert legacy languages.policy: %v", err)
 	}
 
 	assertKey := func(label string, raw json.RawMessage) {
@@ -1126,12 +1132,62 @@ func TestLanguagesPolicyRetainsOriginalLanguageFromArrInResponses(t *testing.T) 
 func TestLanguagesPolicyExplicitFalseSurvivesRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	in := `{"target_import_languages":["pl"],"extra_reference_languages":["en"],"original_language_from_arr":true,"prefer_original_language":false,"export_mode":"rule_based"}`
+	in := `{"donor_languages":["pl","en","org"],"target_languages":["pl"],"reference_languages":["en"],"original_language_from_arr":true,"prefer_original_language":false,"export_mode":"rule_based"}`
 	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
 	if got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy)); got.PreferOriginalLanguage {
 		t.Error("explicit prefer_original_language=false read back as true")
+	}
+}
+
+// The legacy write path is gone: Set and Apply both refuse the retired
+// target_import_languages / extra_reference_languages names, while a row
+// already stored with them is still translated on read by serveable.
+func TestLanguagesPolicyLegacyNamesRefusedOnWriteAndServedOnRead(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	legacy := json.RawMessage(`{"target_import_languages":["pl","cs"],"extra_reference_languages":["en","all"],"original_language_from_arr":true,"export_mode":"rule_based"}`)
+
+	// Set refuses the retired names, and the strict decoder names the field.
+	err := s.Set(ctx, KeyLanguagesPolicy, legacy)
+	if err == nil {
+		t.Fatal("Set accepted the retired target_import_languages name")
+	}
+	if !errors.Is(err, ErrInvalidValue) {
+		t.Errorf("Set error %v is not ErrInvalidValue", err)
+	}
+	if !strings.Contains(err.Error(), "unknown field") || !strings.Contains(err.Error(), legacyPolicyKeyTarget) {
+		t.Errorf("Set error %q does not name the unknown field %s", err, legacyPolicyKeyTarget)
+	}
+
+	// The HTTP write path (Apply) holds the same contract.
+	if err := s.Apply(ctx, map[string]json.RawMessage{KeyLanguagesPolicy: legacy}); err == nil {
+		t.Fatal("Apply accepted the retired target_import_languages name")
+	} else if !strings.Contains(err.Error(), legacyPolicyKeyTarget) {
+		t.Errorf("Apply error %q does not name %s", err, legacyPolicyKeyTarget)
+	}
+
+	// Neither refusal may have written a row.
+	if _, ok, err := s.Get(ctx, KeyLanguagesPolicy); err != nil || ok {
+		t.Fatalf("a refused write left a languages.policy row: ok=%v err=%v", ok, err)
+	}
+
+	// A row written before the three-group policy still reads as the new shape.
+	insertLegacyLanguagesPolicy(t, s)
+	served := mustGet(t, s, ctx, KeyLanguagesPolicy)
+	if bytes.Contains(served, []byte(legacyPolicyKeyTarget)) || bytes.Contains(served, []byte(legacyPolicyKeyReference)) {
+		t.Fatalf("served payload still names the retired keys: %s", served)
+	}
+	got := decode[LanguagesPolicy](t, served)
+	if !reflect.DeepEqual(got.TargetLanguages, []string{"pl"}) {
+		t.Errorf("target languages = %v, want [pl]", got.TargetLanguages)
+	}
+	if !reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "all"}) {
+		t.Errorf("reference languages = %v, want [en all]", got.ReferenceLanguages)
+	}
+	if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "en", "org"}) {
+		t.Errorf("donor languages = %v, want the materialised group", got.DonorLanguages)
 	}
 }
 
@@ -1246,6 +1302,105 @@ func TestStorageWorkDirVaultContainment(t *testing.T) {
 				t.Fatalf("CheckWorkDirOutsideVault(%q) = %v, want ErrWorkDirInVault", tc.workDir, err)
 			}
 		})
+	}
+}
+
+// TestStorageMediaRootVaultNesting pins #192.1: a media root nested with the
+// vault folder in either direction is refused at save time, through both Set
+// and Apply, with a message naming both paths. The comparison is lexical on
+// cleaned paths (the output_dir/work_dir precedent), so a sibling whose name
+// merely shares a prefix is not a nesting, and an equal path is refused once
+// with the "root inside vault" message.
+func TestStorageMediaRootVaultNesting(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		vault   string
+		root    string
+		wantErr error
+	}{
+		{name: "root inside the vault", vault: "/vault", root: "/vault/library", wantErr: ErrMediaRootInVault},
+		{name: "root inside the vault with a trailing slash", vault: "/vault", root: "/vault/library/", wantErr: ErrMediaRootInVault},
+		{name: "root is the vault", vault: "/vault", root: "/vault", wantErr: ErrMediaRootInVault},
+		{name: "vault inside a root", vault: "/vault/inner", root: "/vault", wantErr: ErrVaultInMediaRoot},
+		{name: "a sibling sharing a prefix is not nested", vault: "/vault", root: "/vaulted"},
+		{name: "an unset vault is not configured", vault: "", root: "/vault/library"},
+		{name: "an empty root is skipped", vault: "/vault", root: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(StoragePaths{
+				VaultDir: tc.vault, WorkDir: "/work", MediaRoots: []string{tc.root},
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			writers := []struct {
+				name  string
+				write func(*Store) error
+			}{
+				{name: "Set", write: func(s *Store) error { return s.Set(ctx, KeyStoragePaths, raw) }},
+				{name: "Apply", write: func(s *Store) error {
+					return s.Apply(ctx, map[string]json.RawMessage{KeyStoragePaths: raw})
+				}},
+			}
+			for _, w := range writers {
+				s := openStore(t)
+				if err := s.Seed(ctx, t.TempDir()); err != nil {
+					t.Fatalf("Seed: %v", err)
+				}
+				err := w.write(s)
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("%s(media root %q, vault %q): %v", w.name, tc.root, tc.vault, err)
+					}
+					continue
+				}
+				if err == nil {
+					t.Fatalf("%s(media root %q, vault %q) was accepted", w.name, tc.root, tc.vault)
+				}
+				for _, want := range []string{filepath.Clean(tc.vault), filepath.Clean(tc.root)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s error %q does not name %q", w.name, err, want)
+					}
+				}
+				// The rule itself carries a sentinel, so a caller that inspects
+				// the payload can recognise it (normalize wraps with the
+				// ErrInvalidValue sentinel, like every other section).
+				paths := StoragePaths{VaultDir: tc.vault, MediaRoots: []string{tc.root}}
+				if err := validateStorage(&paths); !errors.Is(err, tc.wantErr) {
+					t.Errorf("validateStorage(media root %q, vault %q) = %v, want %v", tc.root, tc.vault, err, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
+// TestStorageNestedMediaRootStillReads pins the other half of #192.1:
+// validation is a write-time gate, exactly like output_dir, so a row that
+// already contains a nested root is still served by Get and All. The projection
+// skips such a root defensively (vaultpath.Folder).
+func TestStorageNestedMediaRootStillReads(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	stored := `{"vault_dir":"/vault","media_roots":["/vault/library"]}`
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, stored, KeyStoragePaths); err != nil {
+		t.Fatalf("write nested row: %v", err)
+	}
+
+	served := decode[StoragePaths](t, mustGet(t, s, ctx, KeyStoragePaths))
+	if len(served.MediaRoots) != 1 || served.MediaRoots[0] != "/vault/library" {
+		t.Fatalf("Get media_roots = %v, want the stored nested root", served.MediaRoots)
+	}
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if got := decode[StoragePaths](t, all[KeyStoragePaths]); len(got.MediaRoots) != 1 {
+		t.Fatalf("All media_roots = %v, want the stored nested root", got.MediaRoots)
 	}
 }
 
@@ -3201,6 +3356,36 @@ func TestVaultNamingRetiredSeasonFolderCaseInsensitive(t *testing.T) {
 		if got := decode[VaultNaming](t, served); got.MovieTemplate != DefaultMovieTemplate {
 			t.Errorf("%s: served section = %+v", variant, got)
 		}
+	}
+}
+
+// TestNilStoreGetReportsUnavailable pins #191.1: a nil *Store satisfies an
+// interface (a typed nil, exactly what a caller passes when the pointer is
+// nil), so the panic must be stopped in Get itself rather than in every caller.
+func TestNilStoreGetReportsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	var untyped *Store
+	for name, s := range map[string]*Store{
+		"nil receiver":        untyped,
+		"nil database handle": {},
+	} {
+		raw, ok, err := s.Get(ctx, KeyStoragePaths)
+		if !errors.Is(err, ErrStoreUnavailable) {
+			t.Errorf("%s: err = %v, want ErrStoreUnavailable", name, err)
+		}
+		if ok || raw != nil {
+			t.Errorf("%s: Get = %q ok=%v, want nil/false", name, raw, ok)
+		}
+	}
+
+	// The guard must not change a healthy store's answer.
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	raw, ok, err := s.Get(ctx, KeyStoragePaths)
+	if err != nil || !ok || len(raw) == 0 {
+		t.Fatalf("seeded Get = %q ok=%v err=%v", raw, ok, err)
 	}
 }
 

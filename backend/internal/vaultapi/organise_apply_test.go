@@ -125,6 +125,25 @@ func (h *organiseHarness) abs(rel string) string {
 	return filepath.Join(h.vault, rel)
 }
 
+// symlinkVault replaces the harness vault directory with a symlink to the same
+// content and returns the canonical target. storage.paths keeps the symlink
+// spelling, which is the configuration #191.3 covers.
+func (h *organiseHarness) symlinkVault() string {
+	h.t.Helper()
+	target := h.vault + ".real"
+	if err := os.Rename(h.vault, target); err != nil {
+		h.t.Fatalf("rename vault: %v", err)
+	}
+	if err := os.Symlink(target, h.vault); err != nil {
+		h.t.Fatalf("symlink vault: %v", err)
+	}
+	resolved, err := filepath.EvalSymlinks(h.vault)
+	if err != nil {
+		h.t.Fatalf("resolve vault symlink: %v", err)
+	}
+	return resolved
+}
+
 // media seeds one vault_media row and its current vault folder. The folder is
 // kept where the arr projection would put it, so a test that only changes the
 // stem exercises stem_changed rather than a folder move.
@@ -1034,6 +1053,128 @@ func TestApplyRefusesPathCycle(t *testing.T) {
 		if _, err := os.Stat(source); err != nil {
 			t.Fatalf("a refused swap moved %s: %v", source, err)
 		}
+	}
+}
+
+// TestPreviewAndApplyRefuseASwapUnderASymlinkedVault is #191.3's first half: the
+// source map is keyed by the vault-relative name, so a swap under a symlinked
+// vault_dir is a path_cycle at apply instead of a destination_exists preview
+// conflict that drops the plan id.
+func TestPreviewAndApplyRefuseASwapUnderASymlinkedVault(t *testing.T) {
+	h := newOrganiseHarness(t)
+	h.symlinkVault()
+	h.setNaming("{Variant}", "{Title} - {Episode Title}")
+	movieID, folder := h.media("movie", "Swapped", 2020, 9)
+	h.arrTarget(movieID, nil, nil)
+	first, firstSource := h.track(movieID, folder, "Lektor.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	second, secondSource := h.track(movieID, folder, "Dubbing.pl.mka", "lektor", "eac3", "2.0", "pl", nil, nil)
+
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s, want 200", status, body)
+	}
+	if len(plan.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none: a swap is a path_cycle at apply, not a taken name", plan.Conflicts)
+	}
+	if plan.PlanID == "" {
+		t.Fatalf("preview returned no plan_id under a symlinked vault: %s", body)
+	}
+	destinations := map[string]int64{}
+	for _, f := range plan.Files {
+		destinations[f.Destination] = f.TrackID
+	}
+	if destinations[h.rel(firstSource)] != second || destinations[h.rel(secondSource)] != first {
+		t.Fatalf("plan is not a swap: %+v", plan.Files)
+	}
+	before := h.paths()
+
+	status, body = h.apply(plan.PlanID)
+	if status != http.StatusConflict {
+		t.Fatalf("apply = %d %s, want 409", status, body)
+	}
+	if failure := decodeFailure(t, body); failure.Code != codePathCycle {
+		t.Fatalf("failure = %+v, want %s", failure, codePathCycle)
+	}
+	if !equalPaths(before, h.paths()) {
+		t.Fatal("a refused swap rewrote a track path")
+	}
+	for _, source := range []string{firstSource, secondSource} {
+		if _, err := os.Stat(source); err != nil {
+			t.Fatalf("a refused swap moved %s: %v", source, err)
+		}
+	}
+}
+
+// TestInPlaceLegacyRowSpelledWithTheResolvedPathIsARewriteOnlyPlan is #191.3's
+// second half: classifyPlacement compares both sides through the canonical root,
+// so a row spelling the resolved path is in place, never a folder/stem move.
+// Apply then takes the rewrites-only branch: nothing moves, no audit file row is
+// written, and the stored spelling becomes the vault-relative one.
+func TestInPlaceLegacyRowSpelledWithTheResolvedPathIsARewriteOnlyPlan(t *testing.T) {
+	h := newOrganiseHarness(t)
+	resolvedVault := h.symlinkVault()
+	h.setNaming("{Title}", "{Title}")
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
+	trackID, absolute := h.track(movieID, folder, "Spirited Away.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	// The legacy row spells the path the way EvalSymlinks does, not the way
+	// storage.paths spells the vault.
+	relPath, err := filepath.Rel(h.vault, absolute)
+	if err != nil {
+		t.Fatalf("rel(%s): %v", absolute, err)
+	}
+	stored := filepath.Join(resolvedVault, relPath)
+	h.setStoredPath(trackID, stored)
+
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s", status, body)
+	}
+	if len(plan.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none for an in-place row", plan.Conflicts)
+	}
+	if len(plan.Files) != 1 {
+		t.Fatalf("files = %d, want the one row", len(plan.Files))
+	}
+	row := plan.Files[0]
+	// A legacy absolute row spelled with the resolved path is in place: the
+	// file does not move, only its stored spelling is a path-shape rewrite.
+	if row.Reason != reasonPathShape {
+		t.Fatalf("row = %+v, want %s", row, reasonPathShape)
+	}
+	if row.Changed {
+		t.Fatalf("row = %+v, want a row that moves no file", row)
+	}
+	if got := h.paths()[trackID]; got != stored {
+		t.Fatalf("preview rewrote the stored path to %q", got)
+	}
+
+	// Apply the rewrites-only plan. The distinct runApply branch must fire:
+	// FileCount stays 0 because no file moved, while the row's stored spelling
+	// is normalised to the destination the projection named.
+	if got := row.Destination; got != relPath {
+		t.Fatalf("destination = %q, want %q", got, relPath)
+	}
+	status, body = h.apply(plan.PlanID)
+	if status != http.StatusOK {
+		t.Fatalf("apply = %d %s", status, body)
+	}
+	var run RunResponse
+	if err := json.Unmarshal(body, &run); err != nil {
+		t.Fatalf("decode run: %v", err)
+	}
+	if run.Status != store.OrganiseStatusApplied || run.Renamed != 0 || run.FileCount != 0 {
+		t.Fatalf("run = %+v, want a rewrite with no rename", run)
+	}
+	if got := h.paths()[trackID]; got != relPath {
+		t.Fatalf("stored path = %q, want the vault-relative %q", got, relPath)
+	}
+	if _, err := os.Stat(stored); err != nil {
+		t.Fatalf("the absolute file was moved: %v", err)
+	}
+	if results := fileRowCount(t, h.st, run.RunID); len(results) != 0 {
+		t.Fatalf("a rewrite wrote audit file rows: %v", results)
 	}
 }
 

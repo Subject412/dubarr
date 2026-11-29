@@ -650,6 +650,9 @@ func (s *Store) Seed(ctx context.Context, dataDir string) error {
 // mistaken for that. Callers that decode get a real error, and the settings
 // read route names the section instead of serving bytes no encoder can take.
 func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, ErrStoreUnavailable
+	}
 	if !isKnownKey(key) {
 		return nil, false, fmt.Errorf("settings: %q is not a settings section: %w", key, ErrUnknownKey)
 	}
@@ -979,41 +982,6 @@ func materialisedDonorLanguages(fields map[string]json.RawMessage) []string {
 	return donor
 }
 
-// acceptLegacyLanguagesPolicy translates a languages.policy payload that
-// replays a stored row written before the three-group policy: the retired
-// target_import_languages / extra_reference_languages names become the current
-// ones and a donor group is materialised when the row has none, exactly as
-// serveable does for a stored row. Only those two names are accepted; every
-// other unknown field is still refused by the strict decoder. A payload with no
-// retired name is passed through untouched, so the subset rule is not relaxed
-// for the new shape.
-func acceptLegacyLanguagesPolicy(key string, raw json.RawMessage) json.RawMessage {
-	if key != KeyLanguagesPolicy {
-		return raw
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return raw
-	}
-	if !hasPolicyKey(fields, legacyPolicyKeyTarget) && !hasPolicyKey(fields, legacyPolicyKeyReference) {
-		return raw
-	}
-	translateLegacyLanguagesPolicy(fields)
-	if !hasPolicyKey(fields, policyKeyDonorLanguages) {
-		donor := materialisedDonorLanguages(fields)
-		blob, err := json.Marshal(donor)
-		if err != nil {
-			return raw
-		}
-		fields[policyKeyDonorLanguages] = blob
-	}
-	cleaned, err := json.Marshal(fields)
-	if err != nil {
-		return raw
-	}
-	return cleaned
-}
-
 // normalisePolicyMember canonicalises one configured language entry: a reserved
 // token keeps its lowercase spelling, everything else is an ISO 639-1 code.
 // It reports false for a spelling that resolves to nothing.
@@ -1058,11 +1026,12 @@ func (s *Store) All(ctx context.Context) (map[string]json.RawMessage, error) {
 
 // Set validates raw against the section's schema and persists it.
 //
-// A languages.policy payload that replays a stored row written before the
-// three-group policy is translated first (see acceptLegacyLanguagesPolicy); the
-// HTTP PUT path goes through Apply, which keeps the new-shape-only contract.
+// A languages.policy payload must already be the current shape: the retired
+// target_import_languages / extra_reference_languages names are refused as
+// unknown fields. Legacy rows are translated on read by serveable, and the HTTP
+// PUT path writes through Apply, which holds the same new-shape-only contract.
 func (s *Store) Set(ctx context.Context, key string, raw json.RawMessage) error {
-	normalized, err := normalize(key, acceptLegacyLanguagesPolicy(key, raw))
+	normalized, err := normalize(key, raw)
 	if err != nil {
 		return err
 	}
@@ -1169,6 +1138,19 @@ var (
 	// below it. A staged copy there would be reorganised by the next vault
 	// pass, so the setting is refused instead of silently accepted.
 	ErrWorkDirInVault = errors.New("settings: work_dir must not be the vault folder or inside it")
+	// ErrMediaRootInVault reports a storage.paths.media_roots entry that is the
+	// vault root or below it. The projection would file archived audio inside a
+	// library folder the arr manages, so the setting is refused at save time.
+	ErrMediaRootInVault = errors.New("settings: a media root must not be inside the vault folder")
+	// ErrVaultInMediaRoot reports a vault folder inside a configured media
+	// root: the same folder would be both a library the arr owns and the
+	// write-once vault.
+	ErrVaultInMediaRoot = errors.New("settings: the vault folder must not be inside a media root")
+	// ErrStoreUnavailable reports a read against a Store that was never wired
+	// to a database. A nil *Store satisfies every interface that embeds a Get
+	// signature, so the typed-nil seam is stopped here instead of panicking in
+	// whichever caller happened to reach it first.
+	ErrStoreUnavailable = errors.New("settings: store is not configured")
 )
 
 var protectedKeys = map[string]struct{}{
@@ -1385,6 +1367,26 @@ func validateStorage(p *StoragePaths) error {
 	if p.WorkDir != "" && p.VaultDir != "" {
 		if err := CheckWorkDirOutsideVault(p.WorkDir, p.VaultDir); err != nil {
 			return err
+		}
+	}
+	// #192.1: a media root nested with the vault (either direction) would make
+	// the projection file archived audio inside an arr-managed library folder.
+	// Lexical on cleaned paths, like output_dir and work_dir; "root inside
+	// vault" is checked first so an equal path reports once, stably.
+	if vaultDir := strings.TrimSpace(p.VaultDir); vaultDir != "" {
+		vault := filepath.Clean(vaultDir)
+		for _, root := range p.MediaRoots {
+			root = strings.TrimSpace(root)
+			if root == "" {
+				continue
+			}
+			root = filepath.Clean(root)
+			if pathWithin(vault, root) {
+				return fmt.Errorf("%w: media root %q is inside the vault folder %q", ErrMediaRootInVault, root, vault)
+			}
+			if pathWithin(root, vault) {
+				return fmt.Errorf("%w: the vault folder %q is inside media root %q", ErrVaultInMediaRoot, vault, root)
+			}
 		}
 	}
 	return nil

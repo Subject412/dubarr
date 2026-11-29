@@ -178,13 +178,16 @@ func newHarness(t *testing.T) *harness {
 // skips rather than fails: before the engine moved in-process these suites
 // skipped on a missing reference toolchain, and that guard hid the fact that
 // the fixtures were the real prerequisite all along. See requireAcceptanceTools
-// for why the skip is correct. An ambiguous pattern skips too: it means the
-// developer has more than one cut of the film and no test can tell which one
-// the goldens describe, so the fix is to keep exactly one.
+// for why the skip is correct. Only a pattern that matches nothing skips; an
+// ambiguous match or a malformed glob is a broken fixture layout and fails, so
+// it cannot report the suite as skipped-green.
 func (h *harness) copyFixture(t *testing.T, pattern, dstDir string) string {
 	t.Helper()
 	src, err := fixtures.MatchMedia(filepath.Join("..", "..", "..", "testfiles"), pattern)
 	if err != nil {
+		if !errors.Is(err, fixtures.ErrNoMediaMatch) {
+			t.Fatalf("media fixture %q: %v", pattern, err)
+		}
 		t.Skipf("%v; the acceptance suites need testfiles/", err)
 	}
 	name := filepath.Base(src)

@@ -270,10 +270,13 @@ func TestListPendingImportCandidatesStillFiltersPending(t *testing.T) {
 }
 
 // readParsedDoc returns the decoded parsed_raw_json document for a row.
+// parsed_raw_json is nullable (schema.sql: `parsed_raw_json TEXT,` with no NOT
+// NULL and no default), so a row the scanner has just recorded reads as NULL
+// until something writes a document; COALESCE keeps that a real "no document".
 func readParsedDoc(t *testing.T, s *Store, id int64) map[string]json.RawMessage {
 	t.Helper()
 	var raw string
-	if err := s.DB.QueryRow(`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+	if err := s.DB.QueryRow(`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
 		t.Fatalf("read parsed_raw_json for %d: %v", id, err)
 	}
 	doc := map[string]json.RawMessage{}

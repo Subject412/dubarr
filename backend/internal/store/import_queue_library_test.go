@@ -254,14 +254,14 @@ func TestVaultTracksForLibraryIDs(t *testing.T) {
 	}
 	instanceID, _ := res.LastInsertId()
 
-	insertCache := func(mediaType, title string, year int, tmdbID, tvdbID int64) int64 {
+	insertCache := func(mediaType string, externalItemID int64, title string, year int, tmdbID, tvdbID int64) int64 {
 		t.Helper()
 		res, err := s.DB.ExecContext(ctx,
 			`INSERT INTO arr_library_cache
 			 (arr_instance_id, media_type, external_item_id, title, year, tmdb_id, tvdb_id,
 			  target_file_path, audio_languages_json, eligibility_status)
-			 VALUES (?, ?, 1, ?, ?, ?, ?, '', '[]', 'eligible')`,
-			instanceID, mediaType, title, year, nullableID(tmdbID), nullableID(tvdbID))
+			 VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
+			instanceID, mediaType, externalItemID, title, year, nullableID(tmdbID), nullableID(tvdbID))
 		if err != nil {
 			t.Fatalf("insert cache row: %v", err)
 		}
@@ -269,9 +269,11 @@ func TestVaultTracksForLibraryIDs(t *testing.T) {
 		return id
 	}
 
-	tmdbRow := insertCache("movie", "By TMDB", 2001, 501, 0)
-	tvdbRow := insertCache("movie", "By TVDB", 2002, 0, 77)
-	titleRow := insertCache("movie", "By Title", 2003, 0, 0)
+	// (arr_instance_id, media_type, external_item_id) is the cache's natural key
+	// (migration 0006), so each fixture row needs its own arr item id.
+	tmdbRow := insertCache("movie", 1, "By TMDB", 2001, 501, 0)
+	tvdbRow := insertCache("movie", 2, "By TVDB", 2002, 0, 77)
+	titleRow := insertCache("movie", 3, "By Title", 2003, 0, 0)
 	vaultFixture(t, s, ctx, "movie", 501, 0, "By TMDB (vault)", 2001, "pl", "en")
 	vaultFixture(t, s, ctx, "movie", 0, 77, "By TVDB (vault)", 2002, "en")
 	vaultFixture(t, s, ctx, "movie", 0, 0, "By Title", 2003, "pl")

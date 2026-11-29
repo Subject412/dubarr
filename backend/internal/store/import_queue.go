@@ -48,8 +48,8 @@ var (
 func (s *Store) RecordImportCandidate(ctx context.Context, sourcePath, filename string, size int64) (created bool, err error) {
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT OR IGNORE INTO import_queue (source_file_path, filename, file_size, status)
-		 VALUES (?, ?, ?, 'pending_approval')`,
-		sourcePath, filename, size)
+		 VALUES (?, ?, ?, ?)`,
+		sourcePath, filename, size, string(ImportPendingApproval))
 	if err != nil {
 		return false, fmt.Errorf("store: record import candidate: %w", err)
 	}
@@ -101,7 +101,7 @@ func (s *Store) ImportCandidateMatchTarget(ctx context.Context, id int64) (strin
 	if err != nil {
 		return "", 0, fmt.Errorf("store: read import candidate %d target: %w", id, err)
 	}
-	if status != "pending_approval" {
+	if status != string(ImportPendingApproval) {
 		return "", 0, ErrImportCandidateState
 	}
 	return cacheTarget.String, cacheID.Int64, nil
@@ -177,7 +177,7 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	if err != nil {
 		return fmt.Errorf("store: read import candidate %d: %w", id, err)
 	}
-	if status != "pending_approval" {
+	if status != string(ImportPendingApproval) {
 		return ErrImportCandidateState
 	}
 
@@ -218,29 +218,8 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 		return fmt.Errorf("store: encode import candidate document: %w", err)
 	}
 
-	res, err := tx.ExecContext(ctx,
-		`UPDATE import_queue
-		 SET selected_exports_json = ?, parsed_raw_json = ?,
-		     matched_library_cache_id = COALESCE(?, matched_library_cache_id),
-		     status = 'extracting', updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'pending_approval'`, string(selectionRaw), string(encoded), match, id)
-	if err != nil {
-		return fmt.Errorf("store: record import candidate %d approval: %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("store: record import candidate %d approval rows: %w", id, err)
-	}
-	if n != 1 {
-		var current string
-		qerr := tx.QueryRowContext(ctx, `SELECT status FROM import_queue WHERE id = ?`, id).Scan(&current)
-		if errors.Is(qerr, sql.ErrNoRows) {
-			return ErrImportCandidateNotFound
-		}
-		if qerr != nil {
-			return fmt.Errorf("store: read import candidate %d: %w", id, qerr)
-		}
-		return ErrImportCandidateState
+	if err := markImportExtracting(ctx, tx, id, string(selectionRaw), string(encoded), match); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: commit import candidate approval: %w", err)
@@ -319,7 +298,7 @@ func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity Imp
 	if err != nil {
 		return false, fmt.Errorf("store: read import candidate %d: %w", id, err)
 	}
-	if status != "pending_approval" || matchedID.Valid {
+	if status != string(ImportPendingApproval) || matchedID.Valid {
 		// The row moved on: a late parse must not reopen or rewrite it.
 		return false, nil
 	}
@@ -339,10 +318,11 @@ func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity Imp
 		return false, fmt.Errorf("store: encode import candidate %d identity: %w", id, err)
 	}
 
+	statusClause, statusArgs := importStatusEquals("status", ImportPendingApproval)
 	res, err := tx.ExecContext(ctx,
 		`UPDATE import_queue SET parsed_raw_json = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'pending_approval' AND matched_library_cache_id IS NULL`,
-		string(encoded), id)
+		 WHERE id = ? AND `+statusClause+` AND matched_library_cache_id IS NULL`,
+		append([]any{string(encoded), id}, statusArgs...)...)
 	if err != nil {
 		return false, fmt.Errorf("store: record import candidate %d identity: %w", id, err)
 	}
@@ -514,9 +494,10 @@ func (s *Store) ImportCandidateSummaryByID(ctx context.Context, id int64) (Impor
 // never tag-gated (ADR-0005), so a serialized donor verdict is not evidence
 // about the target.
 func (s *Store) ListPendingImportCandidates(ctx context.Context) ([]ImportCandidateSummary, error) {
+	statusClause, statusArgs := importStatusEquals("iq.status", ImportPendingApproval)
 	return s.listImportCandidates(ctx, "pending import candidates",
-		` WHERE iq.status = 'pending_approval'
-		ORDER BY iq.created_at, iq.id`)
+		` WHERE `+statusClause+`
+		ORDER BY iq.created_at, iq.id`, statusArgs...)
 }
 
 // ListImportCandidates returns every queue row in the same summary shape as
@@ -531,11 +512,12 @@ func (s *Store) ListImportCandidates(ctx context.Context) ([]ImportCandidateSumm
 		ORDER BY iq.created_at, iq.id`)
 }
 
-// listImportCandidates runs the shared summary select with whereOrder appended.
-// Both reads scan the rows through the same decoder, so a single row, the
-// pending list and the all-status list can never disagree about the shape.
-func (s *Store) listImportCandidates(ctx context.Context, label, whereOrder string) ([]ImportCandidateSummary, error) {
-	rows, err := s.DB.QueryContext(ctx, importCandidateSummarySelect+whereOrder)
+// listImportCandidates runs the shared summary select with whereOrder appended
+// and args bound to it. Both reads scan the rows through the same decoder, so a
+// single row, the pending list and the all-status list can never disagree about
+// the shape.
+func (s *Store) listImportCandidates(ctx context.Context, label, whereOrder string, args ...any) ([]ImportCandidateSummary, error) {
+	rows, err := s.DB.QueryContext(ctx, importCandidateSummarySelect+whereOrder, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list %s: %w", label, err)
 	}
@@ -555,35 +537,121 @@ func (s *Store) listImportCandidates(ctx context.Context, label, whereOrder stri
 	return out, nil
 }
 
-// TransitionImportCandidate moves a pending_approval candidate to status to.
-//
-// M2 has no extraction worker: approve marks the row extracting (M3 consumes
-// that state) and reject marks it ignored. Any other source status is a
-// conflict, so a double click cannot silently overwrite a completed row.
-func (s *Store) TransitionImportCandidate(ctx context.Context, id int64, to string) error {
-	res, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET status = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'pending_approval'`, to, id)
+// RejectImportCandidate withdraws a candidate awaiting approval:
+// pending_approval -> ignored. A row in any other status is a state conflict,
+// so a double click cannot rewrite a finished row, and an unknown id is not
+// found.
+func (s *Store) RejectImportCandidate(ctx context.Context, id int64) error {
+	if err := assertImportMove(ImportPendingApproval, ImportIgnored); err != nil {
+		return fmt.Errorf("store: reject import candidate %d: %w", id, err)
+	}
+	return s.transitionImport(ctx, id, ImportIgnored, ErrImportCandidateState, "")
+}
+
+// RequeueImportCandidate withdraws an approved extraction before it finishes:
+// extracting -> pending_approval. It is a move between non-terminal states, so
+// it never revives failed (ADR-0021); the row becomes genuinely approvable
+// again, and a later Approve overwrites the withdrawn selection.
+func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
+	if err := assertImportMove(ImportExtracting, ImportPendingApproval); err != nil {
+		return fmt.Errorf("store: requeue import candidate %d: %w", id, err)
+	}
+	return s.transitionImport(ctx, id, ImportPendingApproval, ErrImportExtractionState, "")
+}
+
+// MarkImportCompleted records a successful extraction: extracting -> completed.
+// completed is terminal, so a second finish is a state conflict.
+func (s *Store) MarkImportCompleted(ctx context.Context, id int64) error {
+	if err := assertImportMove(ImportExtracting, ImportCompleted); err != nil {
+		return fmt.Errorf("store: complete import candidate %d: %w", id, err)
+	}
+	return s.transitionImport(ctx, id, ImportCompleted, ErrImportExtractionState, "error_message = ?", "")
+}
+
+// MarkImportFailed dead-letters an extracting row with errorMessage:
+// extracting -> failed. failed is terminal, so a later finish is a state
+// conflict and keeps the first recorded outcome.
+func (s *Store) MarkImportFailed(ctx context.Context, id int64, errorMessage string) error {
+	if err := assertImportMove(ImportExtracting, ImportFailed); err != nil {
+		return fmt.Errorf("store: fail import candidate %d: %w", id, err)
+	}
+	return s.transitionImport(ctx, id, ImportFailed, ErrImportExtractionState, "error_message = ?", errorMessage)
+}
+
+// transitionImport runs one guarded status move on the pool connection.
+func (s *Store) transitionImport(ctx context.Context, id int64, to ImportStatus, stateErr error, set string, setArgs ...any) error {
+	return transitionImportRow(ctx, s.DB, id, to, stateErr, set, setArgs...)
+}
+
+// importQueueQuerier is the subset of *sql.DB and *sql.Tx one guarded status
+// move needs, so Approve can make its move inside the transaction that also
+// writes the approval's columns.
+type importQueueQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// markImportExtracting is the only writer that enters ImportExtracting: Approve
+// passes its selection, encoded document and optional match, so one table-guarded
+// UPDATE records the intent and moves the row. The guard admits exactly the
+// source statuses importTransitions declares, and a zero-row write is classified
+// by re-reading the row.
+func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRaw, document string, match any) error {
+	if err := assertImportMove(ImportPendingApproval, ImportExtracting); err != nil {
+		return fmt.Errorf("store: approve import candidate %d: %w", id, err)
+	}
+	return transitionImportRow(ctx, tx, id, ImportExtracting, ErrImportCandidateState,
+		`selected_exports_json = ?, parsed_raw_json = ?,
+		     matched_library_cache_id = COALESCE(?, matched_library_cache_id)`,
+		selectionRaw, document, match)
+}
+
+// transitionImportRow performs one table-guarded move into to, optionally
+// carrying extra SET assignments. A zero-row write is classified by re-reading
+// the row on the same connection: a vanished row is ErrImportCandidateNotFound,
+// otherwise stateErr wraps the current status.
+func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, stateErr error, set string, setArgs ...any) error {
+	clause, guardArgs := importTransitionClause("status", to)
+	assignments := "status = ?"
+	args := []any{string(to)}
+	if set != "" {
+		assignments += ", " + set
+		args = append(args, setArgs...)
+	}
+	args = append(args, id)
+	args = append(args, guardArgs...)
+	res, err := q.ExecContext(ctx,
+		`UPDATE import_queue SET `+assignments+`, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND `+clause, args...)
 	if err != nil {
-		return fmt.Errorf("store: transition import candidate %d: %w", id, err)
+		return fmt.Errorf("store: transition import candidate %d to %s: %w", id, to, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("store: transition import candidate %d rows: %w", id, err)
+		return fmt.Errorf("store: transition import candidate %d to %s rows: %w", id, to, err)
 	}
 	if n == 1 {
 		return nil
 	}
-
 	var current string
-	err = s.DB.QueryRowContext(ctx, `SELECT status FROM import_queue WHERE id = ?`, id).Scan(&current)
-	if errors.Is(err, sql.ErrNoRows) {
+	qerr := q.QueryRowContext(ctx, `SELECT status FROM import_queue WHERE id = ?`, id).Scan(&current)
+	if errors.Is(qerr, sql.ErrNoRows) {
 		return ErrImportCandidateNotFound
 	}
-	if err != nil {
-		return fmt.Errorf("store: read import candidate %d: %w", id, err)
+	if qerr != nil {
+		return fmt.Errorf("store: read import candidate %d: %w", id, qerr)
 	}
-	return ErrImportCandidateState
+	return fmt.Errorf("%w (status %q)", stateErr, current)
+}
+
+// assertImportMove makes a named method state the move it claims to make. If a
+// future table edit removes that move, the method fails loudly instead of
+// silently doing nothing.
+func assertImportMove(from, to ImportStatus) error {
+	if CanTransitionImport(from, to) {
+		return nil
+	}
+	return fmt.Errorf("import transition %q -> %q is not declared", from, to)
 }
 
 // ImportExtractionJob is the extraction worker's view of an approved row: the
@@ -650,6 +718,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		cacheID                           sql.NullInt64
 		year, tmdb, tvdb, season, episode sql.NullInt64
 	)
+	statusClause, statusArgs := importStatusEquals("iq.status", ImportExtracting)
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT iq.id, iq.source_file_path, iq.filename, iq.file_size,
 		       iq.selected_exports_json, iq.parsed_raw_json, alc.original_language_iso2,
@@ -659,9 +728,9 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		       iq.matched_library_cache_id
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
-		WHERE iq.status = 'extracting'
+		WHERE `+statusClause+`
 		ORDER BY iq.created_at, iq.id
-		LIMIT 1`).Scan(&job.ID, &job.SourceFilePath, &job.Filename, &job.FileSize,
+		LIMIT 1`, statusArgs...).Scan(&job.ID, &job.SourceFilePath, &job.Filename, &job.FileSize,
 		&selection, &raw, &orig, &title, &mediaType, &year, &tmdb, &tvdb,
 		&season, &episode, &cacheTarget, &cacheFolder, &epTitle, &cacheIMDB, &cacheID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -725,15 +794,18 @@ func decodeImportTrackSelection(raw string) []ImportTrackSelection {
 //
 // M3-1 is additive and migration-free, and import_queue's status CHECK only
 // permits the M1 status vocabulary, so no separate 'processing' state can be
-// introduced. The claim is therefore a conditional touch of the extracting row:
-// the UPDATE only succeeds while the status is still 'extracting', which gives
-// one writer exclusive ownership for the lifetime of the claim. A crash leaves
-// the row extracting, and the next boot re-processes it after reaping its
-// staging directory — the desired crash-safe behaviour for concurrency 1.
+// introduced. The claim is therefore a conditional touch of an extracting row:
+// the UPDATE is guarded by importStatusEquals, so it only succeeds while the
+// status is still ImportExtracting and gives one writer exclusive ownership for
+// the lifetime of the claim. A crash leaves the row extracting, and the next
+// boot re-processes it after reaping its staging directory — the desired
+// crash-safe behaviour for concurrency 1.
 func (s *Store) ClaimImportExtraction(ctx context.Context, id int64) (bool, error) {
+	statusClause, statusArgs := importStatusEquals("status", ImportExtracting)
 	res, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET status = 'extracting', updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'extracting'`, id)
+		`UPDATE import_queue SET status = ?, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND `+statusClause,
+		append([]any{string(ImportExtracting), id}, statusArgs...)...)
 	if err != nil {
 		return false, fmt.Errorf("store: claim import extraction %d: %w", id, err)
 	}
@@ -742,39 +814,4 @@ func (s *Store) ClaimImportExtraction(ctx context.Context, id int64) (bool, erro
 		return false, fmt.Errorf("store: claim import extraction %d rows: %w", id, err)
 	}
 	return n == 1, nil
-}
-
-// FinishImportExtraction records the extraction outcome for an extracting row.
-//
-// status is 'completed' when the validated output is staged in WORK_DIR for
-// M3-2 (the status CHECK has no 'extracted' member and M3-1 adds no migration,
-// so 'completed' carries "extracted, awaiting vault" until M3-2 advances it)
-// and 'failed' when the row is dead-lettered with errorMessage. Recording a
-// result for a row that is no longer extracting is a state conflict.
-func (s *Store) FinishImportExtraction(ctx context.Context, id int64, status, errorMessage string) error {
-	if status != "completed" && status != "failed" {
-		return fmt.Errorf("store: finish import extraction %d: unsupported status %q", id, status)
-	}
-	res, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'extracting'`, status, errorMessage, id)
-	if err != nil {
-		return fmt.Errorf("store: finish import extraction %d: %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("store: finish import extraction %d rows: %w", id, err)
-	}
-	if n == 1 {
-		return nil
-	}
-	var current string
-	err = s.DB.QueryRowContext(ctx, `SELECT status FROM import_queue WHERE id = ?`, id).Scan(&current)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrImportCandidateNotFound
-	}
-	if err != nil {
-		return fmt.Errorf("store: read import candidate %d: %w", id, err)
-	}
-	return fmt.Errorf("%w (status %q)", ErrImportExtractionState, current)
 }

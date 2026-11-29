@@ -157,8 +157,8 @@ func TestSetImportCandidateLibraryMatchUnknownCacheRow(t *testing.T) {
 func TestSetImportCandidateLibraryMatchDoesNotChangeStatus(t *testing.T) {
 	f := newIdentifyFixture(t, "radarr", "movie")
 
-	if err := f.store.TransitionImportCandidate(f.ctx, f.queue, "ignored"); err != nil {
-		t.Fatalf("TransitionImportCandidate: %v", err)
+	if err := f.store.RejectImportCandidate(f.ctx, f.queue); err != nil {
+		t.Fatalf("RejectImportCandidate: %v", err)
 	}
 	err := f.store.SetImportCandidateLibraryMatch(f.ctx, f.queue, f.cache)
 	if !errors.Is(err, ErrImportCandidateState) {

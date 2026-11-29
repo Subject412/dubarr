@@ -224,7 +224,7 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	}
 
 	// An unmatched row keeps both fields empty rather than inventing a folder.
-	if err := s.FinishImportExtraction(ctx, job.ID, "completed", ""); err != nil {
+	if err := s.MarkImportCompleted(ctx, job.ID); err != nil {
 		t.Fatalf("drain matched row: %v", err)
 	}
 	job, ok, err = s.NextImportExtraction(ctx)

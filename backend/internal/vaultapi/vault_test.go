@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -88,7 +89,7 @@ type vaultResponse struct {
 		SeasonNumber      *int   `json:"season_number"`
 		EpisodeNumber     *int   `json:"episode_number"`
 		Filename          string `json:"filename"`
-		FileSize          int64  `json:"file_size"`
+		FileSize          *int64 `json:"file_size"`
 		SHA256            string `json:"sha256"`
 		Language          string `json:"language"`
 		Variant           string `json:"variant"`
@@ -147,8 +148,8 @@ func TestListVaultReturnsArchivedTracks(t *testing.T) {
 	if item.Filename != "Shrek.S01E02.pl.mka" {
 		t.Errorf("filename = %q", item.Filename)
 	}
-	if item.FileSize != int64(len("vault track payload")) {
-		t.Errorf("file_size = %d, want %d", item.FileSize, len("vault track payload"))
+	if item.FileSize == nil || *item.FileSize != int64(len("vault track payload")) {
+		t.Errorf("file_size = %v, want %d", item.FileSize, len("vault track payload"))
 	}
 	if item.SHA256 == "" || item.Language != "pl" || item.Codec != "eac3" || item.Channels != "5.1" {
 		t.Errorf("track metadata = %+v", item)
@@ -175,6 +176,105 @@ func TestListVaultNewestFirst(t *testing.T) {
 	}
 	if body.Items[0].Filename != "b.en.mka" {
 		t.Errorf("first item = %q, want newest b.en.mka", body.Items[0].Filename)
+	}
+}
+
+func TestListVaultUnknownSizeAndFilenameWithoutAVaultDir(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType:  "movie",
+		Title:      "Shrek",
+		Year:       2001,
+		TMDBID:     129,
+		FolderPath: "/library/Shrek (2001)",
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	// A relative stored path cannot be resolved without storage.paths.vault_dir
+	// (the harness never seeds one): its size is unknown, but its name is not.
+	if _, err := h.db.RecordVaultTrack(ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID,
+		GroupUUID:    "group-1",
+		LangISO2:     "pl",
+		Variant:      "dubbing",
+		FilePath:     "Shrek (2001)/Shrek (2001) [Dubbing EAC3 5.1].pl.mka",
+		SHA256:       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Codec:        "eac3",
+		Channels:     "5.1",
+		ChannelCount: 6,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack: %v", err)
+	}
+
+	rec := h.request(http.MethodGet, "/api/vault")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"file_size":null`) {
+		t.Errorf("body = %s, want a null file_size", rec.Body.String())
+	}
+	body := decode(t, rec)
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(body.Items))
+	}
+	item := body.Items[0]
+	if item.FileSize != nil {
+		t.Errorf("file_size = %d, want null", *item.FileSize)
+	}
+	if want := "Shrek (2001) [Dubbing EAC3 5.1].pl.mka"; item.Filename != want {
+		t.Errorf("filename = %q, want %q", item.Filename, want)
+	}
+}
+
+// TestListVaultEmptyStoredPathHasNoFilename pins the other half of #191.2: an
+// empty stored path is unknown, so it renders neither a size nor a name —
+// filepath.Base("") and filepath.Clean("") both answer ".", never a dot.
+func TestListVaultEmptyStoredPathHasNoFilename(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType:  "movie",
+		Title:      "Shrek",
+		Year:       2001,
+		TMDBID:     129,
+		FolderPath: "/library/Shrek (2001)",
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	if _, err := h.db.RecordVaultTrack(ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID,
+		GroupUUID:    "group-1",
+		LangISO2:     "pl",
+		Variant:      "dubbing",
+		FilePath:     "",
+		SHA256:       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Codec:        "eac3",
+		Channels:     "5.1",
+		ChannelCount: 6,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack: %v", err)
+	}
+
+	rec := h.request(http.MethodGet, "/api/vault")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"file_size":null`) {
+		t.Errorf("body = %s, want a null file_size", rec.Body.String())
+	}
+	body := decode(t, rec)
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(body.Items))
+	}
+	item := body.Items[0]
+	if item.Filename != "" {
+		t.Errorf("filename = %q, want an empty name, never a dot", item.Filename)
+	}
+	if item.FileSize != nil {
+		t.Errorf("file_size = %d, want null", *item.FileSize)
 	}
 }
 

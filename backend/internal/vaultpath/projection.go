@@ -51,14 +51,21 @@ type Projection struct {
 // movie/show folder (arr_library_cache.media_folder_path); it is used only for
 // TitleFolder and falls back to Folder when it cannot be derived.
 //
+// A configured root that overlaps the vault in either direction (the vault
+// itself, a folder inside it, or a parent of it) is dropped before matching:
+// archiving there would file audio inside the vault or inside an arr-managed
+// library folder. The comparison is lexical so the projection stays pure string
+// work; a root that only resolves into the vault is not caught here.
+//
 // The longest matching root wins. A target outside every root, a relative
-// target path, and an empty target are failures, never guesses: the caller
-// reports the state and moves nothing.
-func Folder(targetPath, mediaFolderPath string, roots []string) (Projection, Failure) {
+// target path, an empty target, and every root being dropped are failures, never
+// guesses: the caller reports the state and moves nothing.
+func Folder(vaultDir, targetPath, mediaFolderPath string, roots []string) (Projection, Failure) {
 	target := strings.TrimSpace(targetPath)
 	if target == "" {
 		return Projection{}, FailureNoTarget
 	}
+	roots = rootsOutsideVault(vaultDir, roots)
 	folder, ok := deriveFolder(target, roots)
 	if !ok {
 		return Projection{}, FailureOutsideRoots
@@ -74,6 +81,27 @@ func Folder(targetPath, mediaFolderPath string, roots []string) (Projection, Fai
 		}
 	}
 	return Projection{Folder: folder, TitleFolder: title}, FailureNone
+}
+
+// rootsOutsideVault drops every configured root that is the vault, inside it,
+// or a parent of it. An empty vault is "not configured", so nothing is dropped:
+// an unset vault is not an overlap. The remaining roots keep their configured
+// order, so deriveFolder's longest-match rule is unchanged.
+func rootsOutsideVault(vaultDir string, roots []string) []string {
+	vault := strings.TrimSpace(vaultDir)
+	if vault == "" {
+		return roots
+	}
+	vault = filepath.Clean(vault)
+	kept := make([]string, 0, len(roots))
+	for _, raw := range roots {
+		candidate := filepath.Clean(raw)
+		if within(vault, candidate) || within(candidate, vault) {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	return kept
 }
 
 // deriveFolder projects a file path: the media root's folder name plus the

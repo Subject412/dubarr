@@ -3,20 +3,21 @@
 //
 // Two things live here and nothing else does:
 //
-//   - [State], the one named set of resting states a donor row can be in, with
-//     the lifecycle's legality ([CanTransition]) and what the operator may do
-//     from a projected state ([State.CanApprove], [State.CanReject]).
+//   - [State], the one named set of resting states a donor row can project to,
+//     with what the operator may do from one ([State.CanApprove],
+//     [State.CanReject]), and [Derive], the single projection of an
+//     [Observation] onto it.
 //   - [Decide], the set difference over the donor's probed tracks that says
 //     which tracks may be taken, which one is muxed and which vault track can be
 //     reused. The language policy and the arr mirror are inputs; no filename
 //     content is ever consulted.
 //
-// The package performs no I/O: it imports settings, probe and langtoken only,
-// and never the store, queue, watch or extract packages. The caller does the
-// reads and writes; these functions return what should happen.
-//
-// The persisted import_queue status vocabulary is not re-declared here. It is
-// frozen in the database and stays owned by internal/store; [Derive] projects
-// it (plus the mirror and the vault) into a donor state, and the guarded store
-// transitions remain the only writers in this slice.
+// The package performs no I/O: [Derive] and [NeedsProbe] are pure, and the
+// caller does the reads (including the probe) and writes. It imports settings,
+// probe and langtoken for the selection, and internal/store for the
+// import_queue status vocabulary: the statuses are store.ImportStatus constants,
+// not strings re-declared here, so the projection and the guarded writes cannot
+// drift. The lifecycle's legality (which persisted moves are allowed) is store's
+// transition table, not this package's: a donor State is a projection and holds
+// no transition graph of its own.
 package donor

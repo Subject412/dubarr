@@ -317,6 +317,29 @@ func (stubReader) VaultTrackByID(context.Context, int64) (store.VaultTrackRecord
 	return store.VaultTrackRecord{}, false, nil
 }
 
+// TestNewWithATypedNilSettingsStoreFailsStaging pins #191.1's real seam: the
+// workers pass a plain *settings.Store that happens to be nil, which is not the
+// nil interface New rejects but a typed nil that satisfies SettingsReader. New
+// must accept it (nothing to inspect at construction), and Stage must fail with
+// the store's sentinel instead of panicking, wiping its staging directory on the
+// way out.
+func TestNewWithATypedNilSettingsStoreFailsStaging(t *testing.T) {
+	workDir := t.TempDir()
+	var nilSettings *settings.Store
+	stager, err := New(workDir, stubReader{}, nilSettings)
+	if err != nil {
+		t.Fatalf("New with a typed-nil settings store = %v, want nil", err)
+	}
+
+	_, err = stager.Stage(context.Background(), Job{ID: 21, TargetTrackID: 1})
+	if !errors.Is(err, settings.ErrStoreUnavailable) {
+		t.Fatalf("Stage error = %v, want settings.ErrStoreUnavailable", err)
+	}
+	if _, statErr := os.Stat(jobDir(workDir, 21)); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed stage left a staging dir: %v", statErr)
+	}
+}
+
 func TestNewValidatesWorkDirAndStore(t *testing.T) {
 	if _, err := New("   ", nil, nil); !errors.Is(err, ErrNoWorkDir) {
 		t.Fatalf("New(empty) = %v, want ErrNoWorkDir", err)

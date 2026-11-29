@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // VaultMediaRecord identifies the movie/series row an archived audio track
@@ -49,6 +48,11 @@ type VaultTrackRecord struct {
 	DurationMS        int64
 	SourceReleaseName string
 	Notes             string
+	// ImportQueueID is the import_queue row the approval that produced this
+	// track named (0 for a movie, a legacy row or a track with no queue row).
+	// It is the direct link the organisers resolve an episode title through,
+	// so a track archived before a sync job was born still names its own row.
+	ImportQueueID int64
 }
 
 // EnsureVaultMedia returns the id of the vault_media row for the record,
@@ -110,13 +114,15 @@ func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64
 		`INSERT INTO audio_tracks
 		   (vault_media_id, season_number, episode_number, group_uuid, lang_iso2, lang_iso3,
 		    variant, is_original_lang, file_path, sha256, codec, channels, channel_count,
-		    bitrate_bps, sample_rate, source_fps, duration_ms, source_release_name, notes)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    bitrate_bps, sample_rate, source_fps, duration_ms, source_release_name, notes,
+		    import_queue_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.VaultMediaID, t.SeasonNumber, t.EpisodeNumber, t.GroupUUID, t.LangISO2,
 		nullableText(t.LangISO3), t.Variant, t.IsOriginalLang, t.FilePath, t.SHA256,
 		t.Codec, t.Channels, t.ChannelCount, nullableInt(t.BitrateBPS),
 		nullableInt(t.SampleRate), t.SourceFPS, t.DurationMS,
-		nullableText(t.SourceReleaseName), nullableText(t.Notes))
+		nullableText(t.SourceReleaseName), nullableText(t.Notes),
+		nullableID(t.ImportQueueID))
 	if err != nil {
 		return 0, fmt.Errorf("store: record vault track %s: %w", t.FilePath, err)
 	}
@@ -230,7 +236,30 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate vault tracks: %w", err)
 	}
+	if err := overwriteLinkedEpisodeTitles(ctx, s, out); err != nil {
+		return nil, fmt.Errorf("store: list vault tracks: %w", err)
+	}
 	return out, nil
+}
+
+// overwriteLinkedEpisodeTitles replaces each row's survivor title with the
+// title of the cache row its approval named. Rows without a link keep the
+// survivor answer.
+func overwriteLinkedEpisodeTitles(ctx context.Context, s *Store, rows []VaultTrackListing) error {
+	ids := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	titles, err := s.linkedEpisodeTitles(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		if title, ok := titles[rows[i].ID]; ok {
+			rows[i].EpisodeTitle = title
+		}
+	}
+	return nil
 }
 
 // VaultTrackByID returns the audio_tracks row with id. found is false for an
@@ -281,13 +310,30 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 // parked today, so the map may be empty for them.
 func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) (map[int64]map[string]int64, error) {
 	out := make(map[int64]map[string]int64, len(cacheIDs))
-	if len(cacheIDs) == 0 {
+	ids := uniqueIDs(cacheIDs)
+	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, 0, len(cacheIDs))
+	// Chunked so a page never approaches SQLite's bind-variable ceiling; each
+	// chunk adds to the same map, so the answer is independent of the splits.
+	const chunk = 300
+	for start := 0; start < len(ids); start += chunk {
+		end := start + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := s.readVaultTracksForLibraryIDs(ctx, ids[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// readVaultTracksForLibraryIDs runs the batched read for one chunk of ids and
+// merges the rows into out.
+func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64, out map[int64]map[string]int64) error {
 	args := make([]any, 0, len(cacheIDs))
 	for _, id := range cacheIDs {
-		placeholders = append(placeholders, "?")
 		args = append(args, id)
 	}
 	query := `
@@ -314,11 +360,11 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 		       OR (alc.media_type = 'episode'
 		           AND at.season_number = alc.season_number
 		           AND at.episode_number = alc.episode_number))
-		WHERE alc.id IN (` + strings.Join(placeholders, ", ") + `)
+		WHERE alc.id IN (` + placeholders(len(cacheIDs)) + `)
 		ORDER BY at.id`
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: read vault tracks for library ids: %w", err)
+		return fmt.Errorf("store: read vault tracks for library ids: %w", err)
 	}
 	defer rows.Close()
 
@@ -329,7 +375,7 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 			trackID int64
 		)
 		if err := rows.Scan(&cacheID, &lang, &trackID); err != nil {
-			return nil, fmt.Errorf("store: scan vault track for library ids: %w", err)
+			return fmt.Errorf("store: scan vault track for library ids: %w", err)
 		}
 		langs := out[cacheID]
 		if langs == nil {
@@ -340,9 +386,9 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 		langs[lang] = trackID
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: iterate vault tracks for library ids: %w", err)
+		return fmt.Errorf("store: iterate vault tracks for library ids: %w", err)
 	}
-	return out, nil
+	return nil
 }
 
 // VaultTracksForTarget is the single-title convenience over the batched read,

@@ -286,6 +286,9 @@ type planFile struct {
 	title     string
 	stored    string
 	source    string
+	// name is the vault-relative name of source, derived through the canonical
+	// vault root. It is empty for a legacy row that lives outside the vault.
+	name string
 	// displaySource is the vault-relative spelling served to the client (the
 	// absolute stored path when it lies outside the vault and has no relative
 	// form).
@@ -682,7 +685,8 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 				message: fmt.Sprintf("track %d: the stored path leaves %s; nothing was changed", row.TrackID, cfg.vaultDir),
 			}
 		}
-		displaySource, inside := vaultRelative(cfg.vaultDir, source)
+		name, inside := vaultName(cfg.vaultRoot, source)
+		displaySource := name
 		if !inside {
 			// A legacy absolute row outside the vault has no relative
 			// spelling; it keeps its stored path in the response and is moved
@@ -696,6 +700,7 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 			mediaType:     row.MediaType,
 			title:         row.Title,
 			stored:        row.FilePath,
+			name:          name,
 			source:        filepath.Clean(source),
 			displaySource: displaySource,
 		}
@@ -719,7 +724,7 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 					f.currentFolder = ""
 				}
 			}
-			f.reason, f.changed, f.rewrite = classifyPlacement(cfg.vaultDir, row.FilePath, source, expected)
+			f.reason, f.changed, f.rewrite = classifyPlacement(name, inside, row.FilePath, source, expected)
 			if f.changed {
 				f.destination = filepath.Clean(expected)
 			} else if f.rewrite {
@@ -808,10 +813,10 @@ func (p *organisePlan) applicable() bool {
 func (p *organisePlan) conflicts() []PlanConflict {
 	sources := make(map[string]int64, len(p.files))
 	for _, f := range p.files {
-		if !f.changed {
+		if !f.changed || f.name == "" {
 			continue
 		}
-		sources[f.source] = f.trackID
+		sources[f.name] = f.trackID
 	}
 
 	byDestination := make(map[string][]int64)
@@ -844,7 +849,7 @@ func (p *organisePlan) conflicts() []PlanConflict {
 		// A destination that is another planned track's source is a swap: the
 		// only safe answer is path_cycle at apply, not "the name is taken".
 		absoluteDestination := filepath.Join(p.cfg.vaultRoot, f.destination)
-		if owner, ok := sources[absoluteDestination]; ok && owner != f.trackID {
+		if owner, ok := sources[f.destination]; ok && owner != f.trackID {
 			continue
 		}
 		if _, err := os.Lstat(absoluteDestination); err == nil {
@@ -883,7 +888,7 @@ func projectRow(cfg namingConfig, row store.VaultTrackPlanRow) (vaultpath.Projec
 		tr.Episode = *row.Episode
 	}
 
-	projected, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.roots)
+	projected, failure := vaultpath.Folder(cfg.vaultDir, row.ArrTargetPath, row.ArrMediaFolderPath, cfg.roots)
 	if failure != vaultpath.FailureNone {
 		return vaultpath.Projection{}, "", failure, nil
 	}
@@ -905,19 +910,29 @@ func vaultRelative(vaultDir, path string) (string, bool) {
 	return filepath.Clean(rel), true
 }
 
+// vaultName is the vault-relative name of abs, derived through the canonical
+// root. ok is false for a legacy row that lives outside the vault.
+func vaultName(root, abs string) (string, bool) {
+	resolved, err := resolvePath(abs)
+	if err != nil {
+		return "", false
+	}
+	return vaultRelative(root, resolved)
+}
+
 // classifyPlacement decides whether the stored row is already at the projected
-// path, and if not which half of the path differs. A legacy absolute row that
-// is already in place is a path-shape rewrite: the file does not move, only its
-// stored spelling changes.
-func classifyPlacement(vaultDir, stored, source, expected string) (reason string, changed, rewrite bool) {
-	current, inside := vaultRelative(vaultDir, source)
-	if inside && filepath.Clean(current) == filepath.Clean(expected) {
+// path, and if not which half of the path differs. name is the vault-relative
+// spelling of source (see vaultName) and inside says whether it has one. A
+// legacy absolute row that is already in place is a path-shape rewrite: the
+// file does not move, only its stored spelling changes.
+func classifyPlacement(name string, inside bool, stored, source, expected string) (reason string, changed, rewrite bool) {
+	if inside && filepath.Clean(name) == filepath.Clean(expected) {
 		if filepath.IsAbs(stored) {
 			return reasonPathShape, false, true
 		}
 		return reasonUnchanged, false, false
 	}
-	sameFolder := inside && filepath.Dir(current) == filepath.Dir(filepath.Clean(expected))
+	sameFolder := inside && filepath.Dir(name) == filepath.Dir(filepath.Clean(expected))
 	sameStem := filepath.Base(source) == filepath.Base(expected)
 	switch {
 	case !sameFolder && !sameStem:
@@ -1138,10 +1153,10 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 	root := plan.cfg.vaultRoot
 	sources := make(map[string]int64, len(plan.files))
 	for _, f := range plan.files {
-		if !f.changed {
+		if !f.changed || f.name == "" {
 			continue
 		}
-		sources[f.source] = f.trackID
+		sources[f.name] = f.trackID
 	}
 
 	seenDestination := make(map[string]int64, len(plan.moves))
@@ -1194,7 +1209,7 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 
 		// A destination that is another track's source is a swap. audio_tracks
 		// .file_path is UNIQUE, so it cannot be done in one pass — refuse.
-		if owner, ok := sources[destination]; ok && owner != m.trackID {
+		if owner, ok := sources[m.destination]; ok && owner != m.trackID {
 			return &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codePathCycle,

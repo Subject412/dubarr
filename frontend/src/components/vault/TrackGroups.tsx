@@ -3,7 +3,9 @@ import type { VaultItem } from '../../lib/api'
 import { attentionLabel, createdLabel, groupVaultTracks, type VaultGroup } from '../../lib/vault'
 import { Badge } from '../ui'
 
-function formatBytes(bytes: number): string {
+/** Human bytes; an unknown size (null on the wire) is an em dash, not "0 B". */
+function formatBytes(bytes: number | null): string {
+  if (bytes === null) return '—'
   if (bytes < 1024) return `${bytes} B`
   const units = ['KiB', 'MiB', 'GiB', 'TiB']
   let value = bytes / 1024

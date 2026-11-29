@@ -203,7 +203,7 @@ func (f *layoutFixture) target(title string, year, tmdb int64, mediaFolder, targ
 type layoutItem struct {
 	ID            int64  `json:"id"`
 	Filename      string `json:"filename"`
-	FileSize      int64  `json:"file_size"`
+	FileSize      *int64 `json:"file_size"`
 	Folder        string `json:"folder"`
 	Path          string `json:"path"`
 	ExpectedPath  string `json:"expected_path"`
@@ -313,8 +313,8 @@ func TestListVaultProjectsTheArrLayout(t *testing.T) {
 	if shrek.Folder != "movies/Shrek (2001)" || shrek.Filename != filepath.Base(shrekRel) {
 		t.Errorf("shrek folder/filename = %q/%q", shrek.Folder, shrek.Filename)
 	}
-	if shrek.FileSize != shrekSize {
-		t.Errorf("shrek size = %d, want %d", shrek.FileSize, shrekSize)
+	if shrek.FileSize == nil || *shrek.FileSize != shrekSize {
+		t.Errorf("shrek size = %v, want %d", shrek.FileSize, shrekSize)
 	}
 
 	akira := byID[akiraTrack]
@@ -328,8 +328,8 @@ func TestListVaultProjectsTheArrLayout(t *testing.T) {
 	if akira.Folder != "Akira (1988)" {
 		t.Errorf("akira folder = %q", akira.Folder)
 	}
-	if akira.FileSize != akiraSize {
-		t.Errorf("akira size = %d, want %d (a legacy absolute row must still stat)", akira.FileSize, akiraSize)
+	if akira.FileSize == nil || *akira.FileSize != akiraSize {
+		t.Errorf("akira size = %v, want %d (a legacy absolute row must still stat)", akira.FileSize, akiraSize)
 	}
 
 	untargeted := byID[untargetedTrack]
@@ -349,12 +349,42 @@ func TestListVaultProjectsTheArrLayout(t *testing.T) {
 	if both.LocationState != "in_place" || both.PathShape != "legacy_absolute" {
 		t.Errorf("both state = %q/%q, want in_place/legacy_absolute", both.LocationState, both.PathShape)
 	}
-	if both.Path != bothRel || both.ExpectedPath != bothRel || both.FileSize != bothSize {
+	if both.Path != bothRel || both.ExpectedPath != bothRel || both.FileSize == nil || *both.FileSize != bothSize {
 		t.Errorf("both = %+v, want path %q and size %d", both, bothRel, bothSize)
 	}
 
 	if body.NeedsOrganise != 1 || body.NoArrTarget != 1 || body.OutsideMediaRoots != 1 {
 		t.Errorf("counts = needs %d, no target %d, outside %d; want 1/1/1",
 			body.NeedsOrganise, body.NoArrTarget, body.OutsideMediaRoots)
+	}
+}
+
+// TestListVaultReportsNullSizeForAFileGoneFromDisk pins the second "unknown"
+// size: a resolvable row whose file was deleted still lists (HTTP 200) with a
+// null size rather than a fabricated 0.
+func TestListVaultReportsNullSizeForAFileGoneFromDisk(t *testing.T) {
+	f := newLayoutFixture(t)
+
+	goneRel := "movies/Gone (2020)/gone.pl.mka"
+	f.write(goneRel)
+	goneID := f.media("movie", "Gone", 2020, 405)
+	goneTrack := f.track(goneID, goneRel, "dubbing", "eac3", "5.1")
+	if err := os.Remove(filepath.Join(f.vault, goneRel)); err != nil {
+		t.Fatalf("remove %s: %v", goneRel, err)
+	}
+
+	body := f.list()
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(body.Items))
+	}
+	item := body.Items[0]
+	if item.ID != goneTrack {
+		t.Fatalf("item id = %d, want %d", item.ID, goneTrack)
+	}
+	if item.FileSize != nil {
+		t.Errorf("file_size = %d, want null for a deleted file", *item.FileSize)
+	}
+	if item.Filename != filepath.Base(goneRel) {
+		t.Errorf("filename = %q, want %q", item.Filename, filepath.Base(goneRel))
 	}
 }

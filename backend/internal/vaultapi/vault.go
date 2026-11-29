@@ -90,7 +90,7 @@ type VaultItem struct {
 	SeasonNumber      *int   `json:"season_number"`
 	EpisodeNumber     *int   `json:"episode_number"`
 	Filename          string `json:"filename"`
-	FileSize          int64  `json:"file_size"`
+	FileSize          *int64 `json:"file_size"`
 	SHA256            string `json:"sha256"`
 	Language          string `json:"language"`
 	LanguageISO3      string `json:"language_iso3,omitempty"`
@@ -163,7 +163,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			tr.Episode = *row.EpisodeNumber
 		}
 
-		proj, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.roots)
+		proj, failure := vaultpath.Folder(cfg.vaultDir, row.ArrTargetPath, row.ArrMediaFolderPath, cfg.roots)
 		if failure == vaultpath.FailureNone {
 			if rendered, rerr := vaultpath.Expected(tr, row.MediaType, proj, cfg.movie, cfg.episode); rerr == nil {
 				expected = rendered
@@ -187,9 +187,15 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			resp.OutsideMediaRoots++
 		}
 
-		var size int64
-		if filepath.IsAbs(absolute) {
-			size = fileSize(absolute)
+		var size *int64
+		if bytes, ok := fileSize(absolute); ok {
+			size = &bytes
+		}
+		// An empty stored path cleans to "."; filepath.Base("") is "." too, so
+		// a row with no name must never render one.
+		filename := ""
+		if served != "" && served != "." {
+			filename = filepath.Base(served)
 		}
 		resp.Items = append(resp.Items, VaultItem{
 			ID:                row.ID,
@@ -197,7 +203,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			MediaType:         row.MediaType,
 			SeasonNumber:      row.SeasonNumber,
 			EpisodeNumber:     row.EpisodeNumber,
-			Filename:          filepath.Base(absolute),
+			Filename:          filename,
 			FileSize:          size,
 			SHA256:            row.SHA256,
 			Language:          row.LangISO2,
@@ -295,14 +301,19 @@ func vaultFolder(path string) string {
 	return dir
 }
 
-// fileSize reports the archived file size, or 0 when it cannot be stat'ed
-// (the listing must still render).
-func fileSize(path string) int64 {
+// fileSize reports the archived file size. ok is false when the path is
+// unknown (a relative row with no vault_dir, or an escape) or cannot be
+// stat'ed (deleted, permission, dangling symlink): 0 is not the size of an
+// existing .mka, and the listing must still render on a half-broken vault.
+func fileSize(path string) (int64, bool) {
+	if path == "" {
+		return 0, false
+	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return info.Size()
+	return info.Size(), true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

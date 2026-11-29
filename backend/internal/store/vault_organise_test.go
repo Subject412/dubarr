@@ -666,3 +666,211 @@ func TestJobsInFlight(t *testing.T) {
 		t.Fatalf("counts with only held jobs = %+v", counts)
 	}
 }
+
+// episodeTitleFixture is the #192.2 disagreement the plan calls for: two Sonarr
+// instances hold one and the same episode with different titles on two cache
+// rows. The fixture's own row stays the survivor (it is the newest observation),
+// so a reader that ignores the link answers "Office Olympics", while the row the
+// approval named answers "Nights Out".
+type episodeTitleFixture struct {
+	store    *Store
+	survivor int64
+	linked   int64
+	trackID  int64
+	queueID  int64
+}
+
+func seedEpisodeTitleFixture(t *testing.T) *episodeTitleFixture {
+	t.Helper()
+	f := seedOrganiseFixture(t)
+	ctx := context.Background()
+
+	if _, err := f.store.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET last_seen_at = '2030-01-01 00:00:00'`); err != nil {
+		t.Fatalf("stamp the survivor row: %v", err)
+	}
+	var survivor int64
+	if err := f.store.DB.QueryRowContext(ctx,
+		`SELECT id FROM arr_library_cache WHERE episode_title = 'Office Olympics'`).Scan(&survivor); err != nil {
+		t.Fatalf("read the survivor row: %v", err)
+	}
+
+	res, err := f.store.DB.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
+		 VALUES ('sonarr-2', 'sonarr', 'http://sonarr2:8989', 'enc', '0001', 1)`)
+	if err != nil {
+		t.Fatalf("insert second arr instance: %v", err)
+	}
+	secondInstance, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("second instance id: %v", err)
+	}
+	res, err = f.store.DB.ExecContext(ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, series_id, tvdb_id, title,
+		  year, season_number, episode_number, episode_title, media_folder_path,
+		  target_file_path, eligibility_status)
+		 VALUES (?, 'episode', 901, 42, 42, 'The Office', 2005, 2, 3, 'Nights Out',
+		         '/tv/The Office (2005)', '/tv/The Office (2005)/Season 02/S02E03.mkv', 'eligible')`,
+		secondInstance)
+	if err != nil {
+		t.Fatalf("insert the second instance's cache row: %v", err)
+	}
+	linked, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("linked cache row id: %v", err)
+	}
+
+	res, err = f.store.DB.ExecContext(ctx,
+		`INSERT INTO import_queue
+		 (source_file_path, filename, file_size, status, matched_library_cache_id)
+		 VALUES ('/w/episode.mkv', 'episode.mkv', 1024, 'completed', ?)`, linked)
+	if err != nil {
+		t.Fatalf("insert the approving queue row: %v", err)
+	}
+	queueID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("queue id: %v", err)
+	}
+
+	return &episodeTitleFixture{
+		store: f.store, survivor: survivor, linked: linked,
+		trackID: f.episode1.ID, queueID: queueID,
+	}
+}
+
+// birthJob inserts the sync job an approval births for the fixture track,
+// pointing at the given queue row.
+func (f *episodeTitleFixture) birthJob(t *testing.T, queueID int64) {
+	t.Helper()
+	if _, err := f.store.DB.ExecContext(context.Background(),
+		`INSERT INTO sync_mux_jobs
+		 (target_track_id, target_video_path, target_lang_iso2, status, origin_queue_id)
+		 VALUES (?, '/tv/The Office (2005)/Season 02/S02E03.mkv', 'pl', 'queued', ?)`,
+		f.trackID, queueID); err != nil {
+		t.Fatalf("insert sync job: %v", err)
+	}
+}
+
+// pairedTitles reads the same track through both projections and fails unless
+// they agree, so the two readers can never drift apart unnoticed.
+func pairedTitles(t *testing.T, s *Store, trackID int64) (string, string) {
+	t.Helper()
+	ctx := context.Background()
+	plan, err := s.VaultTrackPlanRows(ctx, "series", []int64{trackID})
+	if err != nil {
+		t.Fatalf("VaultTrackPlanRows: %v", err)
+	}
+	if len(plan) != 1 {
+		t.Fatalf("plan rows = %d, want 1", len(plan))
+	}
+	listing, err := s.ListVaultTracks(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultTracks: %v", err)
+	}
+	for _, l := range listing {
+		if l.ID == trackID {
+			if l.EpisodeTitle != plan[0].EpisodeTitle {
+				t.Fatalf("the two readers disagree: listing %q, plan %q", l.EpisodeTitle, plan[0].EpisodeTitle)
+			}
+			return plan[0].EpisodeTitle, l.EpisodeTitle
+		}
+	}
+	t.Fatalf("track %d is missing from the vault listing", trackID)
+	return "", ""
+}
+
+// TestEpisodeTitleResolvesThroughTheLinkedCacheRow is #192.2's paired
+// assertion: the queued approval named the second instance's cache row, that
+// row's sync job is the track's link, and both readers project its title even
+// though the survivor rule alone would answer the other instance's.
+func TestEpisodeTitleResolvesThroughTheLinkedCacheRow(t *testing.T) {
+	f := seedEpisodeTitleFixture(t)
+	ctx := context.Background()
+
+	if got, err := f.store.EpisodeTitleForCacheRow(ctx, f.survivor); err != nil || got != "Office Olympics" {
+		t.Fatalf("survivor title = %q (err %v), want Office Olympics", got, err)
+	}
+	if got, err := f.store.EpisodeTitleForCacheRow(ctx, f.linked); err != nil || got != "Nights Out" {
+		t.Fatalf("linked title = %q (err %v), want Nights Out", got, err)
+	}
+
+	f.birthJob(t, f.queueID)
+	links, err := f.store.VaultTrackCacheIDs(ctx, []int64{f.trackID})
+	if err != nil {
+		t.Fatalf("VaultTrackCacheIDs: %v", err)
+	}
+	if links[f.trackID] != f.linked {
+		t.Fatalf("link = %d, want the queue row's matched cache id %d", links[f.trackID], f.linked)
+	}
+
+	// A later job for the same track must not move the link: earliest wins.
+	res, err := f.store.DB.ExecContext(ctx,
+		`INSERT INTO import_queue
+		 (source_file_path, filename, file_size, status, matched_library_cache_id)
+		 VALUES ('/w/later.mkv', 'later.mkv', 1024, 'completed', ?)`, f.survivor)
+	if err != nil {
+		t.Fatalf("insert later queue row: %v", err)
+	}
+	laterQueue, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("later queue id: %v", err)
+	}
+	f.birthJob(t, laterQueue)
+	links, err = f.store.VaultTrackCacheIDs(ctx, []int64{f.trackID})
+	if err != nil {
+		t.Fatalf("VaultTrackCacheIDs after a second job: %v", err)
+	}
+	if links[f.trackID] != f.linked {
+		t.Fatalf("link after a later job = %d, want the earliest job's %d", links[f.trackID], f.linked)
+	}
+
+	planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+	if planTitle != "Nights Out" || listTitle != "Nights Out" {
+		t.Fatalf("titles = plan %q, listing %q; want the linked row's Nights Out in both", planTitle, listTitle)
+	}
+}
+
+// TestEpisodeTitleFallsBackToTheSurvivorWithoutALink keeps the legacy rows
+// working: a track with no sync job still projects the survivor's title, and
+// both readers agree on it.
+func TestEpisodeTitleFallsBackToTheSurvivorWithoutALink(t *testing.T) {
+	f := seedEpisodeTitleFixture(t)
+	planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+	if planTitle != "Office Olympics" || listTitle != "Office Olympics" {
+		t.Fatalf("titles = plan %q, listing %q; want the survivor's Office Olympics in both", planTitle, listTitle)
+	}
+}
+
+// TestEpisodeTitleForCacheRowAnswersEmptyWithoutARow pins the resolver's edge:
+// id 0, an unknown id and a deleted row answer "" and never an error.
+func TestEpisodeTitleForCacheRowAnswersEmptyWithoutARow(t *testing.T) {
+	f := seedOrganiseFixture(t)
+	ctx := context.Background()
+	var id int64
+	if err := f.store.DB.QueryRowContext(ctx,
+		`SELECT id FROM arr_library_cache WHERE episode_title = 'Office Olympics'`).Scan(&id); err != nil {
+		t.Fatalf("read cache row: %v", err)
+	}
+	if _, err := f.store.DB.ExecContext(ctx, `DELETE FROM arr_library_cache WHERE id = ?`, id); err != nil {
+		t.Fatalf("delete cache row: %v", err)
+	}
+
+	for _, cacheID := range []int64{0, -1, 99999, id} {
+		got, err := f.store.EpisodeTitleForCacheRow(ctx, cacheID)
+		if err != nil {
+			t.Fatalf("EpisodeTitleForCacheRow(%d): %v", cacheID, err)
+		}
+		if got != "" {
+			t.Fatalf("EpisodeTitleForCacheRow(%d) = %q, want empty", cacheID, got)
+		}
+	}
+
+	titles, err := f.store.EpisodeTitlesForCacheRows(ctx, []int64{0, id})
+	if err != nil {
+		t.Fatalf("EpisodeTitlesForCacheRows: %v", err)
+	}
+	if len(titles) != 0 {
+		t.Fatalf("batch titles = %v, want none for absent rows", titles)
+	}
+}

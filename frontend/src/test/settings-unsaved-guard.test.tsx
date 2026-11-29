@@ -80,9 +80,9 @@ function renderBrowserShell() {
   )
 }
 
-/** Two entries, so one Back leaves `/settings` for `/library`. */
-function primeBrowserHistory() {
-  window.history.replaceState({}, '', '/library')
+/** Two entries, so one Back leaves `/settings` for `dest`. */
+function primeBrowserHistory(dest = '/library') {
+  window.history.replaceState({}, '', dest)
   window.history.pushState({}, '', '/settings')
 }
 
@@ -313,43 +313,6 @@ describe('settings unsaved-changes guard', () => {
     expect(cleanEvent.defaultPrevented).toBe(false)
   })
 
-  it('undoes browser back while dirty, and Stay keeps the page', async () => {
-    const user = userEvent.setup()
-    mockFetch()
-    renderShell('/settings')
-    await waitForSettings()
-    await typeWatchFolder(user)
-
-    act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'))
-    })
-
-    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Stay' }))
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
-  })
-
-  it('Leave after browser back lands on the destination', async () => {
-    const user = userEvent.setup()
-    mockFetch()
-    renderShell('/settings')
-    await waitForSettings()
-    await typeWatchFolder(user)
-
-    act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'))
-    })
-    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Leave' }))
-
-    expect(await screen.findByText('home page')).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
-  })
-
   it('ignores a same-page hash change on back/forward', async () => {
     const user = userEvent.setup()
     mockFetch()
@@ -420,5 +383,28 @@ describe('settings unsaved-changes guard', () => {
     expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
     expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
     expect(window.location.pathname).toBe('/settings')
+  })
+
+  it('lets a Back pressed over a blocked link take over the destination', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    // The Back destination (`/`) differs from the blocked link (`/library`), so
+    // Leave proves which intent the dialog kept.
+    primeBrowserHistory('/')
+    renderBrowserShell()
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+
+    await browserBack()
+
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Leave' }))
+
+    expect(await screen.findByText('home page')).toBeInTheDocument()
+    expect(screen.queryByText('library page')).toBeNull()
+    expect(window.location.pathname).toBe('/')
   })
 })

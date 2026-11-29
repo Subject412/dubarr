@@ -198,6 +198,23 @@ func (s *Store) VaultTrackPlanRows(ctx context.Context, mediaType string, ids []
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate vault organise plan rows: %w", err)
 	}
+
+	// The survivor join above is the fallback: a track the approval linked to a
+	// specific mirror row takes that row's title, so the plan agrees with the
+	// archive hook and the Vault listing (#192.2).
+	trackIDs := make([]int64, 0, len(out))
+	for _, row := range out {
+		trackIDs = append(trackIDs, row.TrackID)
+	}
+	titles, err := s.linkedEpisodeTitles(ctx, trackIDs)
+	if err != nil {
+		return nil, fmt.Errorf("store: vault organise plan rows: %w", err)
+	}
+	for i := range out {
+		if title, ok := titles[out[i].TrackID]; ok {
+			out[i].EpisodeTitle = title
+		}
+	}
 	return out, nil
 }
 

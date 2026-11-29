@@ -191,13 +191,19 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		if bytes, ok := fileSize(absolute); ok {
 			size = &bytes
 		}
+		// An empty stored path cleans to "."; filepath.Base("") is "." too, so
+		// a row with no name must never render one.
+		filename := ""
+		if served != "" && served != "." {
+			filename = filepath.Base(served)
+		}
 		resp.Items = append(resp.Items, VaultItem{
 			ID:                row.ID,
 			Title:             row.Title,
 			MediaType:         row.MediaType,
 			SeasonNumber:      row.SeasonNumber,
 			EpisodeNumber:     row.EpisodeNumber,
-			Filename:          filepath.Base(served),
+			Filename:          filename,
 			FileSize:          size,
 			SHA256:            row.SHA256,
 			Language:          row.LangISO2,

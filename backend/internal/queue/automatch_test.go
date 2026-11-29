@@ -622,3 +622,245 @@ func TestRetryUnmatchedHealsNotInLibrary(t *testing.T) {
 		t.Errorf("Derive = %q, the healed row is still resting as not_in_library", state)
 	}
 }
+
+// TestAutoMatchMatchesByTmdbDespiteTitleSpelling is the live Minions case: arr's
+// parse title ("Minions and Monsters") and the mirror title ("Minions &
+// Monsters") disagree, but the tmdb id arr returned names exactly one row, so
+// the match stands and the row never rests as not_in_library.
+func TestAutoMatchMatchesByTmdbDespiteTitleSpelling(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 42,
+		store.LibraryExternalID{TmdbID: 1315772})
+	queueID := h.seedUnmatchedCandidate(t, "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want matched exact", got.Matched, got.ParseConfidence)
+	}
+	var stored int64
+	if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+		t.Fatalf("read match: %v", err)
+	}
+	if stored != cacheID {
+		t.Errorf("matched cache id = %d, want %d", stored, cacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityExact) {
+		t.Errorf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityExact)
+	}
+	if state := donor.Derive(donorObservation(got)); state == donor.StateNotInLibrary {
+		t.Errorf("Derive = %q, the id match is still resting as not_in_library", state)
+	}
+}
+
+// TestAutoMatchByTmdbDoesNotFallBackToTitle pins the strict rule: when arr
+// returned an id, a mirror row that only agrees by title+year is never matched.
+// The recovery is a library refresh, not a spelling guess.
+func TestAutoMatchByTmdbDoesNotFallBackToTitle(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Minions and Monsters", 2026, 42)
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("matched a title-similar row despite an arr id (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) ||
+		got.ParsedTitle != "Minions and Monsters" || got.ParsedYear != 2026 {
+		t.Fatalf("identity = %+v, want not_in_library with the parsed title/year", got)
+	}
+}
+
+// TestAutoMatchEpisodeByTvdb matches an episode by the tvdb id plus the
+// coordinates arr named even when the series spelling disagrees; the donor
+// projection still parks a series donor.
+func TestAutoMatchEpisodeByTvdb(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   "The Show",
+			SeriesYear:    2020,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+			TvdbID:        81189,
+		},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	cacheID := h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 42,
+		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 2})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact episode match", got.Matched, got.ParseConfidence)
+	}
+	var stored int64
+	if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+		t.Fatalf("read match: %v", err)
+	}
+	if stored != cacheID {
+		t.Errorf("matched cache id = %d, want %d", stored, cacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "episode" {
+		t.Fatalf("identity = %+v, want exact with media_type episode", got)
+	}
+	if state := donor.Derive(donorObservation(got)); state != donor.StateSeriesUnsupported {
+		t.Errorf("Derive = %q, want %q", state, donor.StateSeriesUnsupported)
+	}
+}
+
+// TestAutoMatchIDsAbsentFallsBackToTitleYear keeps today's path beside the new
+// one: a verdict without ids matches by title+year for a movie and for an
+// episode with coordinates.
+func TestAutoMatchIDsAbsentFallsBackToTitleYear(t *testing.T) {
+	tests := []struct {
+		name     string
+		kind     string
+		parse    arrmock.ParseResponse
+		filename string
+		seed     func(t *testing.T, h *identifyHarness) int64
+	}{
+		{
+			name:     "movie",
+			kind:     "radarr",
+			parse:    arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+			filename: "Shrek.2001.PL.DUB.mkv",
+			seed: func(t *testing.T, h *identifyHarness) int64 {
+				return h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+			},
+		},
+		{
+			name:     "episode",
+			kind:     "sonarr",
+			parse:    arrmock.ParseResponse{SeriesTitle: "The Show", SeriesYear: 2020, SeasonNumber: 1, EpisodeNumber: 2},
+			filename: "The.Show.S01E02.PL.DUB.mkv",
+			seed: func(t *testing.T, h *identifyHarness) int64 {
+				return h.seedEpisodeCacheRow(t, "The Show", 2020, 1, 2)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newIdentifyHarness(t, arrmock.Fixtures{Parse: tc.parse}, time.Second)
+			h.enableKind(t, tc.kind)
+			cacheID := tc.seed(t, h)
+			queueID := h.seedUnmatchedCandidate(t, tc.filename)
+
+			if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+				t.Fatalf("AutoMatch: %v", err)
+			}
+			got := h.queueSummary(t, queueID)
+			if !got.Matched || got.ParseConfidence != "exact" {
+				t.Fatalf("row = matched:%v confidence:%q, want the title+year match", got.Matched, got.ParseConfidence)
+			}
+			var stored int64
+			if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+				t.Fatalf("read match: %v", err)
+			}
+			if stored != cacheID {
+				t.Errorf("matched cache id = %d, want %d", stored, cacheID)
+			}
+		})
+	}
+}
+
+// TestAutoMatchImdbWhenTmdbMisses covers the second rung of the movie ladder:
+// the tmdb id names no mirror row, the imdb id names one (case-insensitively).
+func TestAutoMatchImdbWhenTmdbMisses(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:  "Minions and Monsters",
+			Year:   2026,
+			TmdbID: 1315772,
+			ImdbID: "tt1234567",
+		},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 42,
+		store.LibraryExternalID{ImdbID: "TT1234567"})
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want the imdb fallback to match", got.Matched, got.ParseConfidence)
+	}
+	var stored int64
+	if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+		t.Fatalf("read match: %v", err)
+	}
+	if stored != cacheID {
+		t.Errorf("matched cache id = %d, want %d", stored, cacheID)
+	}
+}
+
+// TestAutoMatchIDTieIsAmbiguous proves two mirror rows sharing an arr id are a
+// tie the operator owns: nothing is matched and the outcome is ambiguous.
+func TestAutoMatchIDTieIsAmbiguous(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 42,
+		store.LibraryExternalID{TmdbID: 1315772})
+	h.seedCacheRowWithIDs(t, "movie", "Minions and Monsters", 2026, 43,
+		store.LibraryExternalID{TmdbID: 1315772})
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a duplicate-id tie was matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityAmbiguous) {
+		t.Fatalf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityAmbiguous)
+	}
+}
+
+// TestAutoMatchIDOnlyVerdictIsNotSkipped pins the guard change: a verdict with
+// an id but no title (Parsed false) still matches by id, and its identity
+// records an empty title with the right media type.
+func TestAutoMatchIDOnlyVerdictIsNotSkipped(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{TmdbID: 1315772},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 42,
+		store.LibraryExternalID{TmdbID: 1315772})
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, an id-only verdict was skipped", got.Matched, got.ParseConfidence)
+	}
+	var stored int64
+	if err := h.db.QueryRow(`SELECT matched_library_cache_id FROM import_queue WHERE id = ?`, queueID).Scan(&stored); err != nil {
+		t.Fatalf("read match: %v", err)
+	}
+	if stored != cacheID {
+		t.Errorf("matched cache id = %d, want %d", stored, cacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedTitle != "" || got.ParsedMediaType != "movie" {
+		t.Fatalf("identity = %+v, want exact with an empty title and media_type movie", got)
+	}
+}

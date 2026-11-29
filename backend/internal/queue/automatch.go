@@ -7,10 +7,14 @@
 // missing parse stays unmatched for the operator, and a manual pick is never
 // overwritten.
 //
-// The exactness rule lives in store.ExactLibraryMatches (movie: title+year;
-// episode: title+season/episode and the parsed year absent or the series year).
-// It never uses the capped identify pool, so a competing exact row cannot be
-// truncated away and read as uniqueness.
+// The exactness rule is a ladder: an id arr returned is the identity, so a
+// verdict carrying one is looked up with store.MatchesByExternalID and never
+// falls back to the title (ADR-0014: identifiers are borrowed, not re-derived).
+// Only a verdict without a usable id uses store.ExactLibraryMatches, whose rule
+// is title+year for a movie and title+season/episode (with the parsed year
+// absent or the series year) for an episode. Neither path uses the capped
+// identify pool, so a competing exact row cannot be truncated away and read as
+// uniqueness.
 //
 // Whatever arr proved is persisted as the row's identity outcome, whether or not
 // it matched: not_in_library (a proved title absent from the synced mirror),
@@ -85,9 +89,10 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 
 	hits := make([]store.LibraryCandidate, 0, 2)
 	seen := make(map[int64]struct{}, 2)
-	// firstParsed is the first kind that proved a title. Its verdict is what
-	// the persisted identity records when the match is not unique; a tie or a
-	// title absent from the mirror still has a parsed title to show.
+	// firstParsed is the first kind that proved anything — a title or an id.
+	// Its verdict is what the persisted identity records when the match is not
+	// unique; a tie or a title absent from the mirror still has an identity to
+	// show, and an id-only verdict records an empty title with its media type.
 	var firstParsed *parsedIdentity
 	for _, kind := range kinds {
 		parser, reason, err := s.identifyParser(ctx, kind)
@@ -111,15 +116,25 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 				"component", "queue", "queue_id", queueRowID, "kind", kind, "error", parseErr)
 			return nil
 		}
-		if !parsed.Parsed {
+		mediaType := mediaTypeForKind(kind)
+		// The id is the identity when arr resolved one; the title is only the
+		// fallback for a verdict that carries no usable id. An id-only verdict
+		// (Parsed false, id present) is still a proof, never skipped.
+		id := identityFromParse(parsed, mediaType)
+		if !parsed.Parsed && !identityPresent(id) {
 			continue
 		}
 		if firstParsed == nil {
-			firstParsed = &parsedIdentity{result: parsed, mediaType: mediaTypeForKind(kind)}
+			firstParsed = &parsedIdentity{result: parsed, mediaType: mediaType}
 		}
 
-		matches, err := s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaTypeForKind(kind),
-			parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
+		var matches []store.LibraryCandidate
+		if identityPresent(id) {
+			matches, err = s.store.MatchesByExternalID(ctx, row.InstanceID, mediaType, id)
+		} else {
+			matches, err = s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaType,
+				parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
+		}
 		if err != nil {
 			return err
 		}

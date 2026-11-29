@@ -201,8 +201,9 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 		"/tv/The Office (2005)", "Office Olympics", "tt0386676", libraryID); err != nil {
 		t.Fatalf("shape the cache row: %v", err)
 	}
-	if err := s.SetImportCandidateApproval(ctx, id, "/w/donor PL.DUB.mkv", libraryID); err != nil {
-		t.Fatalf("SetImportCandidateApproval: %v", err)
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}}
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks, LibraryCacheID: libraryID}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
 	}
 
 	job, ok, err := s.NextImportExtraction(ctx)

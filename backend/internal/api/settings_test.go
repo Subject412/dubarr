@@ -250,6 +250,72 @@ func TestSettingsPutWatchProcessModeRoundtrip(t *testing.T) {
 	}
 }
 
+// TestSettingsPutLanguagesPolicyRoundtrip is the HTTP half of the three-group
+// policy: the card PUTs the complete section, it round-trips, switching a value
+// is an ordinary save, and a client still sending the retired names is refused
+// by the strict decoder.
+func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	put := func(p map[string]any) (int, []byte) {
+		t.Helper()
+		return h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{settings.KeyLanguagesPolicy: p},
+		})
+	}
+	section := func() settings.LanguagesPolicy {
+		t.Helper()
+		var lp settings.LanguagesPolicy
+		if err := json.Unmarshal(h.getSettings().Settings[settings.KeyLanguagesPolicy], &lp); err != nil {
+			t.Fatalf("decode languages.policy: %v", err)
+		}
+		return lp
+	}
+
+	body := map[string]any{
+		"donor_languages":            []string{"pl", "en", "org"},
+		"target_languages":           []string{"pl", "org"},
+		"reference_languages":        []string{"en", "org"},
+		"original_language_from_arr": true,
+		"prefer_original_language":   true,
+		"exclude_commentary":         true,
+		"export_mode":                "rule_based",
+	}
+	if code, resp := put(body); code != http.StatusOK {
+		t.Fatalf("PUT languages.policy = %d: %s", code, resp)
+	}
+	got := section()
+	if len(got.DonorLanguages) != 3 || got.DonorLanguages[2] != "org" ||
+		len(got.TargetLanguages) != 2 || got.TargetLanguages[1] != "org" ||
+		len(got.ReferenceLanguages) != 2 || got.ReferenceLanguages[0] != "en" {
+		t.Fatalf("served policy = %+v", got)
+	}
+
+	// Switching one value is an ordinary save of the whole section.
+	body["reference_languages"] = []string{"en"}
+	if code, resp := put(body); code != http.StatusOK {
+		t.Fatalf("second PUT languages.policy = %d: %s", code, resp)
+	}
+	got = section()
+	if len(got.ReferenceLanguages) != 1 || got.ReferenceLanguages[0] != "en" {
+		t.Fatalf("served reference languages = %v, want [en]", got.ReferenceLanguages)
+	}
+
+	// The retired names are unknown fields, not silently translated.
+	legacy := map[string]any{
+		"target_import_languages":   []string{"pl"},
+		"extra_reference_languages": []string{"en"},
+		"export_mode":               "rule_based",
+	}
+	if code, resp := put(legacy); code != http.StatusBadRequest {
+		t.Fatalf("PUT retired languages.policy names = %d, want 400: %s", code, resp)
+	}
+	if got := section(); len(got.ReferenceLanguages) != 1 || got.ReferenceLanguages[0] != "en" {
+		t.Fatalf("rejected PUT changed the stored policy: %+v", got)
+	}
+}
+
 func TestSettingsPutRejectsProtectedAndUnknown(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()

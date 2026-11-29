@@ -179,8 +179,9 @@ func newHarness(t *testing.T) *harness {
 func (h *harness) useEnglishReference() {
 	h.t.Helper()
 	policy := settings.LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl"},
-		ExtraReferenceLanguages: []string{"en"},
+		DonorLanguages:          []string{"pl", "en"},
+		TargetLanguages:         []string{"pl"},
+		ReferenceLanguages:      []string{"en"},
 		OriginalLanguageFromArr: true,
 		PreferOriginalLanguage:  true,
 		ExcludeCommentary:       true,

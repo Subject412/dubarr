@@ -65,11 +65,14 @@ func TestSeedDefaults(t *testing.T) {
 	}
 
 	lp := decode[LanguagesPolicy](t, all[KeyLanguagesPolicy])
-	if len(lp.TargetImportLanguages) != 1 || lp.TargetImportLanguages[0] != "pl" {
-		t.Errorf("target languages = %v", lp.TargetImportLanguages)
+	if !reflect.DeepEqual(lp.DonorLanguages, []string{"pl", "en", "org"}) {
+		t.Errorf("donor languages = %v", lp.DonorLanguages)
 	}
-	if len(lp.ExtraReferenceLanguages) != 1 || lp.ExtraReferenceLanguages[0] != "org" {
-		t.Errorf("reference languages = %v", lp.ExtraReferenceLanguages)
+	if !reflect.DeepEqual(lp.TargetLanguages, []string{"pl", "org"}) {
+		t.Errorf("target languages = %v", lp.TargetLanguages)
+	}
+	if !reflect.DeepEqual(lp.ReferenceLanguages, []string{"en", "org"}) {
+		t.Errorf("reference languages = %v", lp.ReferenceLanguages)
 	}
 	if !lp.ExcludeCommentary || !lp.OriginalLanguageFromArr || !lp.PreferOriginalLanguage || lp.ExportMode != "rule_based" {
 		t.Errorf("languages policy = %+v", lp)
@@ -322,7 +325,7 @@ func TestRoundtrip(t *testing.T) {
 	if err := s.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	in := `{"target_import_languages":["pl","cs"],"extra_reference_languages":["en","de"],"original_language_from_arr":false,"exclude_commentary":false,"export_mode":"all"}`
+	in := `{"donor_languages":["pl","cs","en","de","org"],"target_languages":["pl","cs"],"reference_languages":["en","de"],"original_language_from_arr":false,"exclude_commentary":false,"export_mode":"all"}`
 	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -331,7 +334,10 @@ func TestRoundtrip(t *testing.T) {
 		t.Fatalf("Get: %v ok=%v", err, ok)
 	}
 	got := decode[LanguagesPolicy](t, out)
-	if len(got.TargetImportLanguages) != 2 || got.TargetImportLanguages[1] != "cs" || got.ExportMode != "all" || got.ExcludeCommentary {
+	if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "cs", "en", "de", "org"}) ||
+		!reflect.DeepEqual(got.TargetLanguages, []string{"pl", "cs"}) ||
+		!reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "de"}) ||
+		got.ExportMode != "all" || got.ExcludeCommentary {
 		t.Fatalf("roundtrip mismatch: %+v", got)
 	}
 }
@@ -339,19 +345,14 @@ func TestRoundtrip(t *testing.T) {
 func TestLanguagesPolicyNormalizesReferenceTokens(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	in := `{"target_import_languages":["pl"],"extra_reference_languages":["ORG","all","en"],"original_language_from_arr":true,"prefer_original_language":true,"exclude_commentary":true,"export_mode":"rule_based"}`
+	in := `{"donor_languages":["pl","en","org"],"target_languages":["pl"],"reference_languages":["ORG","all","en"],"original_language_from_arr":true,"prefer_original_language":true,"exclude_commentary":true,"export_mode":"rule_based"}`
 	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
 		t.Fatalf("Set with reference tokens: %v", err)
 	}
 	got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy))
 	want := []string{"org", "all", "en"}
-	if len(got.ExtraReferenceLanguages) != len(want) {
-		t.Fatalf("reference languages = %v, want %v", got.ExtraReferenceLanguages, want)
-	}
-	for i := range want {
-		if got.ExtraReferenceLanguages[i] != want[i] {
-			t.Fatalf("reference languages = %v, want %v (tokens canonical lowercase)", got.ExtraReferenceLanguages, want)
-		}
+	if !reflect.DeepEqual(got.ReferenceLanguages, want) {
+		t.Fatalf("reference languages = %v, want %v (tokens canonical lowercase)", got.ReferenceLanguages, want)
 	}
 	if !got.PreferOriginalLanguage {
 		t.Error("PreferOriginalLanguage = false, want true")
@@ -380,9 +381,10 @@ func TestLanguageCodesAreNormalised(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := openStore(t)
 			body, err := json.Marshal(LanguagesPolicy{
-				TargetImportLanguages:   tt.in,
-				ExtraReferenceLanguages: tt.in,
-				ExportMode:              "rule_based",
+				DonorLanguages:     tt.in,
+				TargetLanguages:    tt.in,
+				ReferenceLanguages: tt.in,
+				ExportMode:         "rule_based",
 			})
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
@@ -391,11 +393,14 @@ func TestLanguageCodesAreNormalised(t *testing.T) {
 				t.Fatalf("Set(%v): %v", tt.in, err)
 			}
 			got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy))
-			if !reflect.DeepEqual(got.TargetImportLanguages, tt.want) {
-				t.Errorf("target languages = %v, want %v", got.TargetImportLanguages, tt.want)
+			if !reflect.DeepEqual(got.DonorLanguages, tt.want) {
+				t.Errorf("donor languages = %v, want %v", got.DonorLanguages, tt.want)
 			}
-			if !reflect.DeepEqual(got.ExtraReferenceLanguages, tt.want) {
-				t.Errorf("reference languages = %v, want %v", got.ExtraReferenceLanguages, tt.want)
+			if !reflect.DeepEqual(got.TargetLanguages, tt.want) {
+				t.Errorf("target languages = %v, want %v", got.TargetLanguages, tt.want)
+			}
+			if !reflect.DeepEqual(got.ReferenceLanguages, tt.want) {
+				t.Errorf("reference languages = %v, want %v", got.ReferenceLanguages, tt.want)
 			}
 		})
 	}
@@ -407,9 +412,10 @@ func TestExistingISO639_1LanguagesAreUntouched(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
 	in := LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl", "cs"},
-		ExtraReferenceLanguages: []string{"en", "org", "de"},
-		ExportMode:              "rule_based",
+		DonorLanguages:     []string{"pl", "cs", "en", "org", "de"},
+		TargetLanguages:    []string{"pl", "cs"},
+		ReferenceLanguages: []string{"en", "org", "de"},
+		ExportMode:         "rule_based",
 	}
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -419,11 +425,14 @@ func TestExistingISO639_1LanguagesAreUntouched(t *testing.T) {
 		t.Fatalf("Set: %v", err)
 	}
 	got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy))
-	if !reflect.DeepEqual(got.TargetImportLanguages, in.TargetImportLanguages) {
-		t.Errorf("target languages = %v, want %v untouched", got.TargetImportLanguages, in.TargetImportLanguages)
+	if !reflect.DeepEqual(got.DonorLanguages, in.DonorLanguages) {
+		t.Errorf("donor languages = %v, want %v untouched", got.DonorLanguages, in.DonorLanguages)
 	}
-	if !reflect.DeepEqual(got.ExtraReferenceLanguages, in.ExtraReferenceLanguages) {
-		t.Errorf("reference languages = %v, want %v untouched", got.ExtraReferenceLanguages, in.ExtraReferenceLanguages)
+	if !reflect.DeepEqual(got.TargetLanguages, in.TargetLanguages) {
+		t.Errorf("target languages = %v, want %v untouched", got.TargetLanguages, in.TargetLanguages)
+	}
+	if !reflect.DeepEqual(got.ReferenceLanguages, in.ReferenceLanguages) {
+		t.Errorf("reference languages = %v, want %v untouched", got.ReferenceLanguages, in.ReferenceLanguages)
 	}
 }
 
@@ -435,9 +444,10 @@ func TestUnknownLanguageIsRejectedWithTheForms(t *testing.T) {
 		t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
 			s := openStore(t)
 			body, err := json.Marshal(LanguagesPolicy{
-				TargetImportLanguages:   []string{raw},
-				ExtraReferenceLanguages: []string{},
-				ExportMode:              "rule_based",
+				DonorLanguages:     []string{raw},
+				TargetLanguages:    []string{raw},
+				ReferenceLanguages: []string{},
+				ExportMode:         "rule_based",
 			})
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
@@ -465,9 +475,10 @@ func TestRegionalTagSavesAsItsPrimarySubtag(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
 	body, err := json.Marshal(LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl-PL"},
-		ExtraReferenceLanguages: []string{},
-		ExportMode:              "rule_based",
+		DonorLanguages:     []string{"pl-PL"},
+		TargetLanguages:    []string{"pl-PL"},
+		ReferenceLanguages: []string{},
+		ExportMode:         "rule_based",
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -476,8 +487,8 @@ func TestRegionalTagSavesAsItsPrimarySubtag(t *testing.T) {
 		t.Fatalf("Set: %v", err)
 	}
 	got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy))
-	if !reflect.DeepEqual(got.TargetImportLanguages, []string{"pl"}) {
-		t.Errorf("target languages = %v, want [pl]", got.TargetImportLanguages)
+	if !reflect.DeepEqual(got.TargetLanguages, []string{"pl"}) {
+		t.Errorf("target languages = %v, want [pl]", got.TargetLanguages)
 	}
 }
 
@@ -486,9 +497,10 @@ func TestReservedReferenceTokensSurvive(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
 	body, err := json.Marshal(LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl"},
-		ExtraReferenceLanguages: []string{"org", "all", "pol"},
-		ExportMode:              "rule_based",
+		DonorLanguages:     []string{"pl", "org", "en"},
+		TargetLanguages:    []string{"pl"},
+		ReferenceLanguages: []string{"org", "all", "pol"},
+		ExportMode:         "rule_based",
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -498,18 +510,284 @@ func TestReservedReferenceTokensSurvive(t *testing.T) {
 	}
 	got := decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy))
 	want := []string{"org", "all", "pl"}
-	if !reflect.DeepEqual(got.ExtraReferenceLanguages, want) {
-		t.Errorf("reference languages = %v, want %v", got.ExtraReferenceLanguages, want)
+	if !reflect.DeepEqual(got.ReferenceLanguages, want) {
+		t.Errorf("reference languages = %v, want %v", got.ReferenceLanguages, want)
 	}
 }
 
-func TestLanguagesPolicyRejectsReferenceTokensAsTargets(t *testing.T) {
+// The three groups are one policy: `all` belongs to reference only, `org` is
+// accepted everywhere, and every concrete member is canonicalised.
+func TestLanguagesPolicyTokenRules(t *testing.T) {
+	ctx := context.Background()
+
+	set := func(t *testing.T, p LanguagesPolicy) (LanguagesPolicy, error) {
+		t.Helper()
+		s := openStore(t)
+		body, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if err := s.Set(ctx, KeyLanguagesPolicy, body); err != nil {
+			return LanguagesPolicy{}, err
+		}
+		return decode[LanguagesPolicy](t, mustGet(t, s, ctx, KeyLanguagesPolicy)), nil
+	}
+
+	t.Run("org accepted in every group", func(t *testing.T) {
+		got, err := set(t, LanguagesPolicy{
+			DonorLanguages:     []string{"pl", "en", "org"},
+			TargetLanguages:    []string{"pl", "org"},
+			ReferenceLanguages: []string{"en", "org"},
+			ExportMode:         "rule_based",
+		})
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if !reflect.DeepEqual(got.TargetLanguages, []string{"pl", "org"}) || !reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "org"}) {
+			t.Fatalf("org not preserved: %+v", got)
+		}
+	})
+
+	t.Run("all accepted in reference", func(t *testing.T) {
+		got, err := set(t, LanguagesPolicy{
+			DonorLanguages:     []string{"pl", "en", "org"},
+			TargetLanguages:    []string{"pl"},
+			ReferenceLanguages: []string{"all"},
+			ExportMode:         "rule_based",
+		})
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if !reflect.DeepEqual(got.ReferenceLanguages, []string{"all"}) {
+			t.Fatalf("reference languages = %v, want [all]", got.ReferenceLanguages)
+		}
+	})
+
+	for _, group := range []string{"donor", "target"} {
+		t.Run("all rejected in "+group, func(t *testing.T) {
+			p := LanguagesPolicy{
+				DonorLanguages:     []string{"pl", "all"},
+				TargetLanguages:    []string{"pl"},
+				ReferenceLanguages: []string{},
+				ExportMode:         "rule_based",
+			}
+			if group == "target" {
+				p.DonorLanguages = []string{"pl"}
+				p.TargetLanguages = []string{"all"}
+			}
+			_, err := set(t, p)
+			if err == nil {
+				t.Fatalf("Set accepted all in the %s group", group)
+			}
+			if !strings.Contains(err.Error(), "only meaningful in Reference languages") {
+				t.Errorf("error %q does not say all belongs to reference languages", err)
+			}
+		})
+	}
+
+	t.Run("spellings normalised", func(t *testing.T) {
+		got, err := set(t, LanguagesPolicy{
+			DonorLanguages:     []string{"POL", "eng"},
+			TargetLanguages:    []string{"pol"},
+			ReferenceLanguages: []string{"ENG"},
+			ExportMode:         "rule_based",
+		})
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "en"}) ||
+			!reflect.DeepEqual(got.TargetLanguages, []string{"pl"}) ||
+			!reflect.DeepEqual(got.ReferenceLanguages, []string{"en"}) {
+			t.Fatalf("normalised policy = %+v", got)
+		}
+	})
+
+	t.Run("unknown spelling still rejected", func(t *testing.T) {
+		_, err := set(t, LanguagesPolicy{
+			DonorLanguages:     []string{"zzz"},
+			TargetLanguages:    []string{},
+			ReferenceLanguages: []string{},
+			ExportMode:         "rule_based",
+		})
+		if err == nil {
+			t.Fatal("Set accepted zzz")
+		}
+		if !strings.Contains(err.Error(), "not recognised") {
+			t.Errorf("error %q does not name the accepted forms", err)
+		}
+	})
+}
+
+// TestLegacyLanguagesPolicyServesNewFieldNames is the upgrade path: a row
+// written before the three groups keeps its bytes, but every reader sees the
+// new names and a donor set that makes the stored target/reference saveable.
+func TestLegacyLanguagesPolicyServesNewFieldNames(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	for _, token := range []string{"org", "all"} {
-		in := fmt.Sprintf(`{"target_import_languages":[%q],"extra_reference_languages":[],"original_language_from_arr":true,"exclude_commentary":true,"export_mode":"rule_based"}`, token)
-		if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err == nil {
-			t.Errorf("Set accepted %q as a target import language", token)
+	legacy := `{"target_import_languages":["pl","cs"],"extra_reference_languages":["en","de","all"],"original_language_from_arr":true,"prefer_original_language":true,"exclude_commentary":true,"export_mode":"rule_based"}`
+	if _, err := s.DB().ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, KeyLanguagesPolicy, legacy); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	served := mustGet(t, s, ctx, KeyLanguagesPolicy)
+	if bytes.Contains(served, []byte("target_import_languages")) || bytes.Contains(served, []byte("extra_reference_languages")) {
+		t.Fatalf("served payload still names the retired keys: %s", served)
+	}
+	got := decode[LanguagesPolicy](t, served)
+	if !reflect.DeepEqual(got.TargetLanguages, []string{"pl", "cs"}) {
+		t.Errorf("target languages = %v", got.TargetLanguages)
+	}
+	if !reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "de", "all"}) {
+		t.Errorf("reference languages = %v", got.ReferenceLanguages)
+	}
+	// Default donor (pl, en, org) union the mapped target and reference sets.
+	if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "en", "org", "cs", "de"}) {
+		t.Errorf("donor languages = %v", got.DonorLanguages)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if !bytes.Contains(all[KeyLanguagesPolicy], []byte(`"donor_languages"`)) {
+		t.Errorf("All served %s without donor_languages", all[KeyLanguagesPolicy])
+	}
+
+	var stored string
+	if err := s.DB().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, KeyLanguagesPolicy).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row changed:\n got %s\nwant %s", stored, legacy)
+	}
+}
+
+// A stored row that already carries the new names keeps them; a row with both
+// spellings serves the new one only.
+func TestLegacyLanguagesPolicyPrefersNewNamesWhenBothExist(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	stored := `{"donor_languages":["pl","en"],"target_import_languages":["de"],"target_languages":["pl"],"reference_languages":["en"],"export_mode":"rule_based"}`
+	if _, err := s.DB().ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, KeyLanguagesPolicy, stored); err != nil {
+		t.Fatalf("insert row: %v", err)
+	}
+	served := mustGet(t, s, ctx, KeyLanguagesPolicy)
+	if bytes.Contains(served, []byte("target_import_languages")) {
+		t.Fatalf("served payload still names the retired key: %s", served)
+	}
+	got := decode[LanguagesPolicy](t, served)
+	if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "en"}) || !reflect.DeepEqual(got.TargetLanguages, []string{"pl"}) {
+		t.Fatalf("new names did not win: %+v", got)
+	}
+}
+
+// A target or reference language outside the donor group is refused at save
+// with a message naming the value and both groups.
+func TestLanguagesPolicyValidationSubset(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name     string
+		policy   LanguagesPolicy
+		wantSubs []string
+	}{
+		{
+			name: "target outside donor",
+			policy: LanguagesPolicy{
+				DonorLanguages:     []string{"pl", "en"},
+				TargetLanguages:    []string{"pl", "de"},
+				ReferenceLanguages: []string{"en"},
+				ExportMode:         "rule_based",
+			},
+			wantSubs: []string{`target language "de" is not in donor_languages`, "Donor languages", "Target languages"},
+		},
+		{
+			name: "reference outside donor",
+			policy: LanguagesPolicy{
+				DonorLanguages:     []string{"pl", "en"},
+				TargetLanguages:    []string{"pl"},
+				ReferenceLanguages: []string{"en", "de"},
+				ExportMode:         "rule_based",
+			},
+			wantSubs: []string{`reference language "de" is not in donor_languages`, "Donor languages", "Reference languages"},
+		},
+		{
+			name: "org target needs org donor",
+			policy: LanguagesPolicy{
+				DonorLanguages:     []string{"pl"},
+				TargetLanguages:    []string{"org"},
+				ReferenceLanguages: []string{},
+				ExportMode:         "rule_based",
+			},
+			wantSubs: []string{`target language "org" is not in donor_languages`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := openStore(t)
+			body, err := json.Marshal(tt.policy)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			err = s.Set(ctx, KeyLanguagesPolicy, body)
+			if err == nil {
+				t.Fatal("Set accepted a subset violation")
+			}
+			if !errors.Is(err, ErrInvalidValue) {
+				t.Errorf("error %v is not ErrInvalidValue", err)
+			}
+			for _, want := range tt.wantSubs {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLanguagesPolicyDefaultsThreeGroups(t *testing.T) {
+	p := DefaultLanguagesPolicy()
+	if !reflect.DeepEqual(p.DonorLanguages, []string{"pl", "en", "org"}) {
+		t.Errorf("donor languages = %v", p.DonorLanguages)
+	}
+	if !reflect.DeepEqual(p.TargetLanguages, []string{"pl", "org"}) {
+		t.Errorf("target languages = %v", p.TargetLanguages)
+	}
+	if !reflect.DeepEqual(p.ReferenceLanguages, []string{"en", "org"}) {
+		t.Errorf("reference languages = %v", p.ReferenceLanguages)
+	}
+	if !p.OriginalLanguageFromArr || !p.PreferOriginalLanguage || !p.ExcludeCommentary || p.ExportMode != "rule_based" {
+		t.Errorf("defaults = %+v", p)
+	}
+	seeded, ok := Defaults("")[KeyLanguagesPolicy].(LanguagesPolicy)
+	if !ok || !reflect.DeepEqual(seeded, p) {
+		t.Errorf("Defaults did not seed DefaultLanguagesPolicy(): %+v", Defaults("")[KeyLanguagesPolicy])
+	}
+}
+
+// Export carries the three groups, never the retired names.
+func TestLanguagesPolicyExportUsesNewShape(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	body, err := json.Marshal(DefaultLanguagesPolicy())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := s.Set(ctx, KeyLanguagesPolicy, body); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	raw := exp.Settings[KeyLanguagesPolicy]
+	for _, key := range []string{`"donor_languages"`, `"target_languages"`, `"reference_languages"`} {
+		if !bytes.Contains(raw, []byte(key)) {
+			t.Errorf("export %s does not carry %s", raw, key)
+		}
+	}
+	for _, old := range []string{"target_import_languages", "extra_reference_languages"} {
+		if bytes.Contains(raw, []byte(old)) {
+			t.Errorf("export %s still names the retired key %s", raw, old)
 		}
 	}
 }

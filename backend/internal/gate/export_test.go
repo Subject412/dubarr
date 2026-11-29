@@ -84,9 +84,10 @@ func TestSplitExportTracksKeepsOrderAndUnknownLanguages(t *testing.T) {
 
 func TestPolicyFromLanguages(t *testing.T) {
 	pol := PolicyFromLanguages(settings.LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl"},
-		ExtraReferenceLanguages: []string{"en"},
-		ExcludeCommentary:       true,
+		DonorLanguages:     []string{"pl", "en"},
+		TargetLanguages:    []string{"pl"},
+		ReferenceLanguages: []string{"en"},
+		ExcludeCommentary:  true,
 	}, "eng")
 	if len(pol.TargetLanguages) != 1 || pol.TargetLanguages[0] != "pl" {
 		t.Errorf("target languages = %v, want [pl]", pol.TargetLanguages)
@@ -168,8 +169,9 @@ func TestPolicyFromLanguagesIgnoresOriginalLanguageFromArr(t *testing.T) {
 	}
 
 	lp := settings.LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl"},
-		ExtraReferenceLanguages: []string{"org"},
+		DonorLanguages:          []string{"pl", "ja", "org"},
+		TargetLanguages:         []string{"pl"},
+		ReferenceLanguages:      []string{"org"},
 		OriginalLanguageFromArr: false,
 		ExcludeCommentary:       true,
 	}
@@ -184,7 +186,7 @@ func TestPolicyFromLanguagesIgnoresOriginalLanguageFromArr(t *testing.T) {
 
 	// org in the reference list and the always-on original resolve to the same
 	// language: the split must still list each track exactly once.
-	lp.ExtraReferenceLanguages = []string{"org", "ja"}
+	lp.ReferenceLanguages = []string{"org", "ja"}
 	pol = PolicyFromLanguages(lp, "jpn")
 	got = SplitExportTracks(tracks, pol)
 	seen := make(map[int]bool, len(got.Policy))

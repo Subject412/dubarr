@@ -5,7 +5,7 @@
 // the JSON object for that section. Section keys:
 //
 //	storage.paths      watch_dir, vault_dir, work_dir, output_dir, media_roots
-//	languages.policy   target/reference languages, commentary exclusion, export mode
+//	languages.policy   donor/target/reference language groups, commentary exclusion, export mode
 //	target.tag_filter  Processing Gate: filename tags + optional arr tags/roots (ADR-0005, ADR-0009)
 //	sync.defaults      max offset, checkpoint/preview sampling positions, parallel checkpoints
 //	security.options   tag override
@@ -96,10 +96,20 @@ type StoragePaths struct {
 	MediaRoots []string `json:"media_roots"`
 }
 
-// LanguagesPolicy drives automatic track selection and export.
+// LanguagesPolicy is the one policy that drives donor selection: which donor
+// tracks may be taken, which languages must be added to a target when it lacks
+// them, and which languages may serve as the sync timing reference.
 type LanguagesPolicy struct {
-	TargetImportLanguages   []string `json:"target_import_languages"`
-	ExtraReferenceLanguages []string `json:"extra_reference_languages"`
+	// DonorLanguages gates what may ever be taken from a donor. `org` is the
+	// arr-reported Original Language; `all` is not a language and is refused.
+	DonorLanguages []string `json:"donor_languages"`
+	// TargetLanguages is what must be added to a target when it lacks it. It
+	// must be a subset of DonorLanguages (token for token).
+	TargetLanguages []string `json:"target_languages"`
+	// ReferenceLanguages may serve as the sync timing reference. It must be a
+	// subset of DonorLanguages; `all` is allowed here only and expands to the
+	// languages the donor actually has.
+	ReferenceLanguages []string `json:"reference_languages"`
 	// OriginalLanguageFromArr is kept in the payload for compatibility and is
 	// accepted but ignored: the arr original is always used.
 	OriginalLanguageFromArr bool `json:"original_language_from_arr"`
@@ -107,8 +117,24 @@ type LanguagesPolicy struct {
 	// Off keeps it available as an ordinary reference candidate.
 	PreferOriginalLanguage bool `json:"prefer_original_language"`
 	ExcludeCommentary      bool `json:"exclude_commentary"`
-	// ExportMode is "rule_based" (only policy-selected tracks) or "all".
+	// ExportMode is "rule_based" (only policy-selected tracks) or "all". It is
+	// retained for compatibility and is no longer read by donor selection.
 	ExportMode string `json:"export_mode"`
+}
+
+// DefaultLanguagesPolicy returns the shipped languages policy. It is the single
+// source of the three groups' defaults: Defaults() seeds it, so a fresh install
+// and an upgraded one agree on what the groups contain.
+func DefaultLanguagesPolicy() LanguagesPolicy {
+	return LanguagesPolicy{
+		DonorLanguages:          []string{"pl", "en", "org"},
+		TargetLanguages:         []string{"pl", "org"},
+		ReferenceLanguages:      []string{"en", "org"},
+		OriginalLanguageFromArr: true,
+		PreferOriginalLanguage:  true,
+		ExcludeCommentary:       true,
+		ExportMode:              "rule_based",
+	}
 }
 
 // UnmarshalJSON makes an absent prefer_original_language mean true. Legacy rows
@@ -518,14 +544,7 @@ func Defaults(dataDir string) map[string]any {
 			WorkDir:    workDir,
 			MediaRoots: []string{},
 		},
-		KeyLanguagesPolicy: LanguagesPolicy{
-			TargetImportLanguages:   []string{"pl"},
-			ExtraReferenceLanguages: []string{"org"},
-			OriginalLanguageFromArr: true,
-			PreferOriginalLanguage:  true,
-			ExcludeCommentary:       true,
-			ExportMode:              "rule_based",
-		},
+		KeyLanguagesPolicy: DefaultLanguagesPolicy(),
 		KeyTargetTagFilter: TargetTagFilter{
 			// ADR-0012: a fresh install ships no required tag, so the gate
 			// blocks nothing until the operator configures a criterion.
@@ -642,9 +661,32 @@ func serveable(key, value string) json.RawMessage {
 	raw := json.RawMessage(value)
 	switch key {
 	case KeyLanguagesPolicy:
-		var p LanguagesPolicy
-		if err := json.Unmarshal(raw, &p); err != nil {
+		// A row written before the three-group policy still carries
+		// target_import_languages / extra_reference_languages. Translate the
+		// retired names to the new ones, materialise donor_languages when the
+		// row has none (so the mapped target/reference sets stay a subset and
+		// the row is still saveable), and re-marshal the current schema. The
+		// stored row is left untouched.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes
+		}
+		translateLegacyLanguagesPolicy(fields)
+		if !hasPolicyKey(fields, policyKeyDonorLanguages) {
+			donor := materialisedDonorLanguages(fields)
+			blob, err := json.Marshal(donor)
+			if err != nil {
+				return raw
+			}
+			fields[policyKeyDonorLanguages] = blob
+		}
+		cleaned, err := json.Marshal(fields)
+		if err != nil {
+			return raw
+		}
+		var p LanguagesPolicy
+		if err := json.Unmarshal(cleaned, &p); err != nil {
+			return raw
 		}
 		blob, err := json.Marshal(p)
 		if err != nil {
@@ -787,6 +829,106 @@ func serveable(key, value string) json.RawMessage {
 	default:
 		return raw
 	}
+}
+
+// languages.policy member names. The donor/target/reference spellings are the
+// current payload; the two retired names survive only in the serveable
+// translation, which reads them from a stored row and never writes them back.
+const (
+	policyKeyDonorLanguages     = "donor_languages"
+	policyKeyTargetLanguages    = "target_languages"
+	policyKeyReferenceLanguages = "reference_languages"
+	legacyPolicyKeyTarget       = "target_import_languages"
+	legacyPolicyKeyReference    = "extra_reference_languages"
+)
+
+// defaultDonorLanguages is the donor group a fresh install ships. It is the
+// base of the materialised donor set for a legacy row.
+var defaultDonorLanguages = DefaultLanguagesPolicy().DonorLanguages
+
+// translateLegacyLanguagesPolicy renames the retired members to their current
+// names in place. A row carrying both spellings keeps the new one and drops the
+// legacy one, so the retired name is never served again.
+func translateLegacyLanguagesPolicy(fields map[string]json.RawMessage) {
+	legacy := map[string]string{
+		legacyPolicyKeyTarget:    policyKeyTargetLanguages,
+		legacyPolicyKeyReference: policyKeyReferenceLanguages,
+	}
+	for name, raw := range fields {
+		newName, ok := legacy[strings.ToLower(name)]
+		if !ok {
+			continue
+		}
+		if !hasPolicyKey(fields, newName) {
+			fields[newName] = raw
+		}
+		delete(fields, name)
+	}
+}
+
+// hasPolicyKey reports whether the raw section carries name. The lookup is
+// case-insensitive because encoding/json matches object keys to struct tags
+// that way, so "Donor_Languages" is just as known to the decoder.
+func hasPolicyKey(fields map[string]json.RawMessage, name string) bool {
+	_, ok := lookupPolicyKey(fields, name)
+	return ok
+}
+
+func lookupPolicyKey(fields map[string]json.RawMessage, name string) (json.RawMessage, bool) {
+	for key, raw := range fields {
+		if strings.EqualFold(key, name) {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+// materialisedDonorLanguages builds the donor group for a legacy row: the
+// shipped donor defaults plus every concrete language (and `org`) the stored
+// target/reference groups already name. Without it a legacy row's mapped
+// target/reference set would violate the subset rule the moment it was saved;
+// `all` is skipped because it is not a language the donor group may hold.
+func materialisedDonorLanguages(fields map[string]json.RawMessage) []string {
+	donor := append([]string(nil), defaultDonorLanguages...)
+	seen := make(map[string]bool, len(donor))
+	for _, code := range donor {
+		seen[code] = true
+	}
+	add := func(raw string) {
+		code, ok := normalisePolicyMember(raw)
+		if !ok || code == langtoken.All {
+			return
+		}
+		if seen[code] {
+			return
+		}
+		seen[code] = true
+		donor = append(donor, code)
+	}
+	for _, name := range []string{policyKeyTargetLanguages, policyKeyReferenceLanguages} {
+		raw, ok := lookupPolicyKey(fields, name)
+		if !ok {
+			continue
+		}
+		var list []string
+		if err := json.Unmarshal(raw, &list); err != nil {
+			continue
+		}
+		for _, entry := range list {
+			add(entry)
+		}
+	}
+	return donor
+}
+
+// normalisePolicyMember canonicalises one configured language entry: a reserved
+// token keeps its lowercase spelling, everything else is an ISO 639-1 code.
+// It reports false for a spelling that resolves to nothing.
+func normalisePolicyMember(raw string) (string, bool) {
+	if tok, ok := langtoken.Token(raw); ok {
+		return tok, true
+	}
+	return normaliseLanguage(raw)
 }
 
 // All returns every readable section, already stripped of non-section rows.
@@ -1206,59 +1348,42 @@ func validateWatchProcessMode(p *WatchOptions) error {
 	}
 }
 
+// validateLanguages normalises the three groups to canonical ISO 639-1 codes,
+// de-duplicates them in place and enforces the group rules: target and
+// reference are subsets of donor, `all` belongs to reference only, and `org` is
+// accepted everywhere. The stored value is what every consumer compares
+// against, so a "pol" that survives a save would never match a "pl" track.
 func validateLanguages(p *LanguagesPolicy) error {
-	if p.TargetImportLanguages == nil {
-		p.TargetImportLanguages = []string{}
+	var err error
+	if p.DonorLanguages, err = normalisePolicyGroup(p.DonorLanguages, "Donor", false); err != nil {
+		return err
 	}
-	if p.ExtraReferenceLanguages == nil {
-		p.ExtraReferenceLanguages = []string{}
+	if p.TargetLanguages, err = normalisePolicyGroup(p.TargetLanguages, "Target", false); err != nil {
+		return err
+	}
+	if p.ReferenceLanguages, err = normalisePolicyGroup(p.ReferenceLanguages, "Reference", true); err != nil {
+		return err
 	}
 
-	// Both lists are rewritten to canonical ISO 639-1 codes and de-duplicated in
-	// place: the stored value is what every consumer compares against, so a
-	// "pol" that survives a save would never match a "pl" track.
-	targets := make([]string, 0, len(p.TargetImportLanguages))
-	seenTargets := make(map[string]bool, len(p.TargetImportLanguages))
-	for _, raw := range p.TargetImportLanguages {
-		if langtoken.IsReserved(raw) {
-			return fmt.Errorf("target import language %q is a reserved reference token, not a language code", raw)
-		}
-		code, ok := normaliseLanguage(raw)
-		if !ok {
-			return unknownLanguageError(raw)
-		}
-		if seenTargets[code] {
-			continue
-		}
-		seenTargets[code] = true
-		targets = append(targets, code)
+	donor := make(map[string]bool, len(p.DonorLanguages))
+	for _, code := range p.DonorLanguages {
+		donor[code] = true
 	}
-	p.TargetImportLanguages = targets
-
-	refs := make([]string, 0, len(p.ExtraReferenceLanguages))
-	seenRefs := make(map[string]bool, len(p.ExtraReferenceLanguages))
-	for _, raw := range p.ExtraReferenceLanguages {
-		// Reserved tokens are canonicalized to lowercase and never validated as
-		// ISO codes; everything else is a language and is normalised.
-		if tok, ok := langtoken.Token(raw); ok {
-			if seenRefs[tok] {
-				continue
-			}
-			seenRefs[tok] = true
-			refs = append(refs, tok)
-			continue
+	for _, code := range p.TargetLanguages {
+		if !donor[code] {
+			return fmt.Errorf(`target language %q is not in donor_languages; add %q to Donor languages or remove it from Target languages`, code, code)
 		}
-		code, ok := normaliseLanguage(raw)
-		if !ok {
-			return unknownLanguageError(raw)
-		}
-		if seenRefs[code] {
-			continue
-		}
-		seenRefs[code] = true
-		refs = append(refs, code)
 	}
-	p.ExtraReferenceLanguages = refs
+	for _, code := range p.ReferenceLanguages {
+		// `all` expands only to languages the donor actually has, so it is
+		// exempt from the subset check.
+		if code == langtoken.All {
+			continue
+		}
+		if !donor[code] {
+			return fmt.Errorf(`reference language %q is not in donor_languages; add %q to Donor languages or remove it from Reference languages`, code, code)
+		}
+	}
 
 	switch p.ExportMode {
 	case "rule_based", "all":
@@ -1266,6 +1391,34 @@ func validateLanguages(p *LanguagesPolicy) error {
 		return errors.New(`export_mode must be "rule_based" or "all"`)
 	}
 	return nil
+}
+
+// normalisePolicyGroup canonicalises and de-duplicates one languages.policy
+// group, keeping the operator's order. allowAll admits the `all` token, which
+// is meaningful only in reference_languages; label is the display name used in
+// the rejection message.
+func normalisePolicyGroup(entries []string, label string, allowAll bool) ([]string, error) {
+	if entries == nil {
+		return []string{}, nil
+	}
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, raw := range entries {
+		candidate := strings.TrimSpace(strings.ToLower(raw))
+		if candidate == langtoken.All && !allowAll {
+			return nil, fmt.Errorf("%s language %q is only meaningful in Reference languages", strings.ToLower(label), raw)
+		}
+		code, ok := normalisePolicyMember(raw)
+		if !ok {
+			return nil, unknownLanguageError(raw)
+		}
+		if seen[code] {
+			continue
+		}
+		seen[code] = true
+		out = append(out, code)
+	}
+	return out, nil
 }
 
 // CompileTagPattern compiles one filename- or arr-tag criterion exactly as the

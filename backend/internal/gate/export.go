@@ -42,8 +42,8 @@ type ExportSplit struct {
 func PolicyFromLanguages(lp settings.LanguagesPolicy, originalLanguage string) ExportPolicy {
 	original := probe.ISO639_1(originalLanguage)
 	return ExportPolicy{
-		TargetLanguages:    append([]string(nil), lp.TargetImportLanguages...),
-		ReferenceLanguages: append([]string(nil), lp.ExtraReferenceLanguages...),
+		TargetLanguages:    append([]string(nil), lp.TargetLanguages...),
+		ReferenceLanguages: append([]string(nil), lp.ReferenceLanguages...),
 		OriginalLanguage:   original,
 		ExcludeCommentary:  lp.ExcludeCommentary,
 	}

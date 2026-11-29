@@ -1,6 +1,6 @@
 # Drop committed film-audio fixtures, make the DSP goldens skippable, and guard the tree
 
-Status: proposed (planner output; not yet implemented)
+Status: implemented — the original plan is kept below; see "As built" for what shipped
 Branch: `chore/drop-committed-media-fixtures` (implementation; never commit to `main`)
 Date: 2026-11-29
 Authority: `AGENTS.md` (TDD, no committed media/secrets, protected files), ADR-0006
@@ -36,14 +36,35 @@ them running when a developer still has them locally, and adds a one-step CI gua
 6. CI fails if a media file is ever tracked again. One `run:` step, no new tooling.
 7. `GOLDEN.md` no longer names the releases and explains that excerpts are local-only.
 
+## As built (deviations from the plan)
+
+- All 8 golden JSONs had `provenance.argv.decode[].source` and the matching `-i` argv
+  element rewritten to `testfiles/<local-media>.mkv|mp4`. `collectProvenance` now calls
+  `fixtures.SanitizeSource`, so a fresh capture writes the same neutral values. Numbers,
+  key order and indentation are unchanged.
+- Developer-local media is located by `fixtures.MatchMedia(root, pattern)` using
+  film/year/resolution patterns; `internal/probe/timing_test.go` and the acceptance
+  harness's `copyFixture` use it too, as does the capture tool.
+- Absence and a broken checkout are split by `fixtures.ErrExcerptsAbsent`: only a true
+  `fs.ErrNotExist` skips; ENOTDIR, EACCES and a regular file named `wav` fail.
+- `fixtures.SanitizeSource` sanitises on the `testfiles/` prefix with `filepath.Ext`, not
+  an extension allowlist, and is idempotent.
+- The CI media guard uses the full D4 extension list (`.ts`/`.mts` excluded as
+  TypeScript).
+- The acceptance suites could not run on the build host (14 GiB scratch needed), so
+  pattern resolution is covered by `TestMatchMedia` plus a one-match check against the
+  real local files.
+
 ## Non-goals
 
 - No git history rewrite, force-push, LFS, or GitHub settings work. The 36 blobs stay in
   history; this change only stops tracking them from now on.
 - No deletion of a developer's local `testfiles/` or local `testdata/wav/` copies.
-- No regeneration or numeric change to the goldens; `shrek.json`, `minions.json`,
-  `synthetic-*.json` and their `target_wav`/`donor_wav`/`payload` fields stay byte-for-byte
-  as they are.
+- No regeneration or numeric change to the goldens. `shrek.json`, `minions.json` and
+  `synthetic-*.json` keep every number, key order and indentation, and their
+  `target_wav`/`donor_wav`/`payload` fields are untouched. One deliberate edit is
+  recorded in D7: the provenance `source`/`-i` values were neutralised so the public
+  repo does not list releases.
 - No rename of `TestGoldenExcerpts`, `TestMFCCAgreesWithWaveformOnCommittedExcerpts`,
   `TestMFCCIsGatedByQualityNotZ` or the golden cases (the name "committed" is a
   historical artifact; renaming is a separate change).
@@ -68,6 +89,10 @@ them running when a developer still has them locally, and adds a one-step CI gua
 | `backend/internal/dsp/testdata/GOLDEN.md` | neutral placeholders for decode argv, "local-only excerpts" prose, no release names |
 | `backend/internal/dsp/testdata/capture/main.go` | `renderGoldenMD` sanitises decode sources (`:1265-1270`); `checkCommitted` (`:1119`) skips the WAV byte check when the directory is absent; update the package comment (`:36-43`) |
 | `.github/workflows/ci.yml` (after checkout, before Vet at `:29`) | one "No committed media" `run:` step |
+
+As built also added `backend/internal/dsp/fixtures/media.go` + `media_test.go`
+(`MatchMedia`, `ErrNoMediaMatch`) and made `probe/timing_test.go` and the acceptance
+harness use it; see "As built".
 
 No routes, HTTP types, DB columns or migrations are involved.
 
@@ -218,12 +243,15 @@ and update both sides' prose:
 Markdown from the renderer where possible rather than hand-diffing prose; if not, copy the
 final strings into both places in the same commit.
 
-### D7. Existing golden JSONs are frozen
+### D7. Golden JSON provenance was sanitised
 
-Their `provenance.argv.decode[].source` still names the releases; scrubbing those is a
-separate decision (see Open questions). Do not touch the JSONs here: `-check` compares
-provenance against a fresh capture, so any edit must be matched by `collectProvenance`
-and is therefore a capture-contract change, not a docs change.
+All 8 golden JSONs had `provenance.argv.decode[].source` and the matching `-i` argv
+element rewritten to `testfiles/<local-media>.mkv` or `.mp4`. `collectProvenance`
+(`main.go:1072-1073`) now calls `fixtures.SanitizeSource`, and `renderGoldenMD` uses the
+same helper, so a fresh capture produces exactly the committed, neutral provenance.
+Numbers, key order and indentation are unchanged; only the release-identifying strings
+are gone. This is a deliberate exception to "do not touch the goldens": the public repo
+must not list pirated releases.
 
 ## Phases (TDD order)
 
@@ -432,13 +460,11 @@ rg -n 'not committed|local|developer' backend/internal/dsp/testdata/GOLDEN.md | 
 
 ## Open questions (owner decision before coding)
 
-1. **Golden provenance still names the releases.** All 8 JSONs contain
-   `provenance.argv.decode[].source` with the real release filenames (not the
-   `target_wav` fields). Scrubbing them requires changing `collectProvenance` and the
-   frozen capture contract, not just a doc edit. Recommendation: ship this plan
-   GOLDEN.md-only, then open a follow-up that records neutral labels at capture time
-   and rewrites the provenance in one mechanical commit. Confirm if the legal intent
-   requires the JSON scrub in the same PR.
+1. **Golden provenance names the releases — resolved: sanitise it.** All 8 JSONs now use
+   `testfiles/<local-media>.mkv|mp4` in both `provenance.argv.decode[].source` and the
+   matching `-i` argv element, written through `fixtures.SanitizeSource` by
+   `collectProvenance` and `renderGoldenMD`. No follow-up is needed; the numbers are
+   untouched and the capture contract stays consistent.
 2. **Delete vs untrack locally.** The plan uses `git rm --cached` so a developer can
    prove criterion 3 on the same checkout. If the owner wants the working copy gone too,
    use `git rm` and re-fetch/re-capture locally; criterion 3 then moves to a separate

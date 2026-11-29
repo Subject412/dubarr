@@ -302,6 +302,8 @@ function settingsBody(mode?: 'manual' | 'automatic') {
 
 type DonorsFetchOptions = {
   files?: unknown[]
+  /** The listing served after a successful match, so a test can model a row that gains tracks. */
+  filesAfterMatch?: unknown[]
   settings?: Record<string, unknown>
   settingsStatus?: number
   putStatus?: number
@@ -317,6 +319,7 @@ type DonorsFetchOptions = {
 function donorsFetch(options: DonorsFetchOptions = {}) {
   const files = options.files ?? [readyFile, shrekFile]
   const settings = options.settings ?? settingsBody('manual')
+  let matched = false
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.endsWith('/api/watch/files') && isMethod(init, 'GET')) {
@@ -325,7 +328,7 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         configured: true,
         scan_error: options.scanError ?? '',
         policy_error: options.policyError ?? '',
-        items: files,
+        items: matched && options.filesAfterMatch ? options.filesAfterMatch : files,
       })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -350,6 +353,7 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       return jsonResponse(identifiedRelease)
     }
     if (url.includes('/api/queue/3/match') || url.includes('/api/queue/4/match')) {
+      matched = true
       return jsonResponse({ state: 'ready', state_reason: '1 of 2 donor tracks is wanted.' })
     }
     if (/\/api\/queue\/\d+\/approve/.test(url)) {
@@ -494,6 +498,62 @@ describe('donor page states, tracks and explicit approval', () => {
     )
     await user.click(searchHit)
     await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(2))
+  })
+
+  it('seeds the track selection from the tracks a manual match brings in', async () => {
+    // The row starts not_identified with no tracks, then the manual match turns
+    // it ready with two wanted tracks. The selection must follow the server's
+    // wanted set, not stay stuck at the empty one the first render saw.
+    const matchedCandidate = {
+      ...readyCandidate,
+      id: 4,
+      state: 'ready',
+      state_reason: '2 of 2 donor tracks are wanted.',
+      library_title: 'Kraina Lodu',
+      year: 2013,
+      target_filename: 'Kraina Lodu (2013) [ArcA310].mkv',
+      target_path: '/media/Movies/Kraina Lodu (2013) [ArcA310].mkv',
+      parsed_title: 'Kraina Lodu',
+      parsed_year: 2013,
+      tracks: [
+        { ...readyCandidate.tracks[0] },
+        { ...readyCandidate.tracks[1], wanted: true, mux: false, reason: 'wanted_vault_only' },
+      ],
+    }
+    const matchedFile = { ...notIdentifiedFile, candidate: matchedCandidate }
+    const fetchMock = donorsFetch({
+      files: [notIdentifiedFile],
+      filesAfterMatch: [matchedFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+    await user.click(within(result).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(1))
+
+    const readyRow = await screen.findByTestId('donor-item-4')
+    const polish = within(readyRow).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })
+    const english = within(readyRow).getByRole('checkbox', { name: /Select track 2 \(en\)/ })
+    await waitFor(() => expect(polish).toBeChecked())
+    expect(english).toBeChecked()
+    const approve = within(readyRow).getByRole('button', { name: 'Approve' })
+    expect(approve).toBeEnabled()
+
+    await user.click(approve)
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/4/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [
+          { stream_index: 1, lang_iso2: 'pl' },
+          { stream_index: 2, lang_iso2: 'en' },
+        ],
+      })
+    })
   })
 
   it('shows a series donor parked with a plain reason and Reject only', async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   ApiError,
@@ -494,13 +494,20 @@ function DonorRow({
   const episode = candidate ? episodeLabel(candidate) : null
   const tracks = candidate?.tracks ?? []
   const currentWantedKey = wantedKey(tracks)
-  // The selection starts from the server's wanted tracks. It is keyed to the
-  // row (a different candidate remounts this component), and a later response
-  // clamps it: an index that is no longer wanted, or no longer present, is
-  // dropped and never re-added behind the operator's back.
+  // The selection starts from the server's wanted tracks and is re-seeded from
+  // them whenever that selectable set changes: a manual match or a refresh can
+  // add tracks after the first render (a not-identified row has none). A
+  // response that leaves the set unchanged only clamps the current selection,
+  // so a refetch never undoes the operator's own unticking.
   const [selected, setSelected] = useState<number[]>(() => parseIndexList(currentWantedKey))
+  const seededWantedKey = useRef(currentWantedKey)
   useEffect(() => {
     const allowed = new Set(parseIndexList(currentWantedKey))
+    if (seededWantedKey.current !== currentWantedKey) {
+      seededWantedKey.current = currentWantedKey
+      setSelected(Array.from(allowed))
+      return
+    }
     setSelected((current) => current.filter((index) => allowed.has(index)))
   }, [currentWantedKey])
   const [identified, setIdentified] = useState<QueueIdentifyResponse | null>(null)

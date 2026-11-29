@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/vault"
+	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
 
 // testPollDeadline bounds the wait for an asynchronous poll or worker pass to
@@ -471,6 +474,123 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 	}
 	if len(stems) != 1 || stems[0] != "Shrek (2001) [Dubbing EAC3 5.1]" {
 		t.Errorf("fallback stems = %v, want the template stem", stems)
+	}
+}
+
+// TestArchivePlanForRendersTheImdbIDAtTheProjectedPath is the write-path half
+// of the {ImdbId} contract. A template that uses the token must land the archive
+// at exactly the path the Vault projection (vaultpath.Expected) derives,
+// otherwise every fresh archive is immediately needs_organise.
+func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(ctx, dir); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+
+	movies := filepath.Join(t.TempDir(), "movies")
+	movieFolder := filepath.Join(movies, "Shrek (2001)")
+	vaultDir := filepath.Join(dir, "vault")
+	workDir := filepath.Join(dir, "work")
+	for _, p := range []string{movieFolder, vaultDir, workDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	storageRaw, err := json.Marshal(settings.StoragePaths{
+		VaultDir:   vaultDir,
+		WorkDir:    workDir,
+		MediaRoots: []string{movies},
+	})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
+	}
+	const movieTemplate = "{Title} ({Year}) [{ImdbId}]"
+	namingRaw, err := json.Marshal(settings.VaultNaming{
+		MovieTemplate:   movieTemplate,
+		EpisodeTemplate: settings.DefaultEpisodeTemplate,
+	})
+	if err != nil {
+		t.Fatalf("marshal vault.naming: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyVaultNaming, namingRaw); err != nil {
+		t.Fatalf("set vault.naming: %v", err)
+	}
+
+	job := store.ImportExtractionJob{
+		ID: 1, MediaType: "movie", Title: "Shrek", Year: 2001,
+		IMDBID:          "tt0126029",
+		TargetVideoPath: filepath.Join(movieFolder, "f.mkv"),
+		MediaFolderPath: movieFolder,
+	}
+	staged := []extract.StagedTrack{{
+		Variant: "dubbing", Codec: "eac3", Channels: "5.1", ChannelCount: 6, Language: "pol",
+	}}
+	media, folder, stems, err := archivePlanFor(ctx, ss, job, staged)
+	if err != nil {
+		t.Fatalf("archivePlanFor: %v", err)
+	}
+
+	stagedDir := filepath.Join(workDir, "extract", "1")
+	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	stagedPath := filepath.Join(stagedDir, "donor.pl.mka")
+	if err := os.WriteFile(stagedPath, []byte("imdb payload"), 0o600); err != nil {
+		t.Fatalf("write staged: %v", err)
+	}
+	writer, err := vault.New(vault.Dependencies{Store: st, Settings: ss, DataDir: dir})
+	if err != nil {
+		t.Fatalf("vault.New: %v", err)
+	}
+	entry, err := writer.Write(ctx, vault.Request{
+		StagedPath:   stagedPath,
+		BaseName:     stems[0],
+		Folder:       folder,
+		Language:     "pol",
+		Media:        media,
+		Variant:      "dubbing",
+		Codec:        "eac3",
+		Channels:     "5.1",
+		ChannelCount: 6,
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	movieTmpl, err := naming.Parse(movieTemplate)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", movieTemplate, err)
+	}
+	episodeTmpl, err := naming.Parse(settings.DefaultEpisodeTemplate)
+	if err != nil {
+		t.Fatalf("parse the episode template: %v", err)
+	}
+	projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, []string{movies})
+	if failure != vaultpath.FailureNone {
+		t.Fatalf("Folder: %q", failure)
+	}
+	expected, err := vaultpath.Expected(naming.Track{
+		Title: "Shrek", Year: 2001, Variant: "dubbing", Codec: "eac3",
+		Channels: "5.1", LangISO2: "pl", IMDBID: job.IMDBID,
+	}, "movie", projection, movieTmpl, episodeTmpl)
+	if err != nil {
+		t.Fatalf("Expected: %v", err)
+	}
+	if got, want := entry.Path, filepath.Join(vaultDir, expected); got != want {
+		t.Fatalf("archived path = %q, want vaultpath.Expected %q", got, want)
+	}
+	if strings.HasSuffix(entry.Path, "[].pl.mka") || !strings.Contains(filepath.Base(entry.Path), job.IMDBID) {
+		t.Fatalf("archived name = %q, want the IMDb id rendered", filepath.Base(entry.Path))
 	}
 }
 

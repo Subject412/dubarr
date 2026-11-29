@@ -152,10 +152,11 @@ func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	}
 }
 
-// TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle pins the two
-// columns the write path needs to project the archive folder and render the
-// episode stem. The read joins the same matched cache row it already used for
-// the target, so both values describe the same arr entry.
+// TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle pins the columns
+// the write path needs to project the archive folder and render the episode
+// stem, including the IMDb id the {ImdbId} token reads. The read joins the same
+// matched cache row it already used for the target, so all values describe the
+// same arr entry.
 func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{
 		"/w/matched.mkv":   "pending_approval",
@@ -166,9 +167,9 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	if _, err := s.DB.ExecContext(ctx,
 		`UPDATE arr_library_cache
 		    SET media_type = 'episode', media_folder_path = ?, episode_title = ?,
-		        season_number = 2, episode_number = 3
+		        imdb_id = ?, season_number = 2, episode_number = 3
 		  WHERE id = ?`,
-		"/tv/The Office (2005)", "Office Olympics", libraryID); err != nil {
+		"/tv/The Office (2005)", "Office Olympics", "tt0386676", libraryID); err != nil {
 		t.Fatalf("shape the cache row: %v", err)
 	}
 	if err := s.SetImportCandidateApproval(ctx, id, "/w/donor PL.DUB.mkv", libraryID); err != nil {
@@ -185,8 +186,11 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	if job.EpisodeTitle != "Office Olympics" {
 		t.Errorf("EpisodeTitle = %q, want the matched episode title", job.EpisodeTitle)
 	}
+	if job.IMDBID != "tt0386676" {
+		t.Errorf("IMDBID = %q, want the matched arr IMDb id", job.IMDBID)
+	}
 	if job.TargetVideoPath == "" {
-		t.Error("TargetVideoPath is empty; the two new fields must come from the same row")
+		t.Error("TargetVideoPath is empty; the fields must come from the same row")
 	}
 
 	// An unmatched row keeps both fields empty rather than inventing a folder.
@@ -197,8 +201,8 @@ func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("NextImportExtraction(unmatched) = (ok=%v, err=%v)", ok, err)
 	}
-	if job.MediaFolderPath != "" || job.EpisodeTitle != "" {
-		t.Errorf("unmatched job = %+v, want empty folder and title", job)
+	if job.MediaFolderPath != "" || job.EpisodeTitle != "" || job.IMDBID != "" {
+		t.Errorf("unmatched job = %+v, want empty folder, title and IMDb id", job)
 	}
 }
 

@@ -1071,6 +1071,7 @@ func archivePlanFor(
 			EpisodeTitle: job.EpisodeTitle,
 			TMDBID:       int(job.TMDBID),
 			TVDBID:       int(job.TVDBID),
+			IMDBID:       job.IMDBID,
 		}
 		if job.SeasonNumber != nil {
 			tr.Season = *job.SeasonNumber

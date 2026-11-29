@@ -312,7 +312,7 @@ func TestDecideKeepsEveryTrackInOrder(t *testing.T) {
 	if got[1].Reason != ReasonNotInDonorLanguages {
 		t.Errorf("ja = %q, want %q", got[1].Reason, ReasonNotInDonorLanguages)
 	}
-	if !got[2].Wanted || got[2].Reason != ReasonWantedTargetAndVault {
-		t.Errorf("pl = %+v, want wanted_target_and_vault", got[2])
+	if !got[2].Wanted || got[2].Mux || got[2].Reason != ReasonWantedVaultOnly {
+		t.Errorf("pl = %+v, want archive-only wanted_vault_only (the target already has it)", got[2])
 	}
 }

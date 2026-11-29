@@ -922,6 +922,41 @@ func materialisedDonorLanguages(fields map[string]json.RawMessage) []string {
 	return donor
 }
 
+// acceptLegacyLanguagesPolicy translates a languages.policy payload that
+// replays a stored row written before the three-group policy: the retired
+// target_import_languages / extra_reference_languages names become the current
+// ones and a donor group is materialised when the row has none, exactly as
+// serveable does for a stored row. Only those two names are accepted; every
+// other unknown field is still refused by the strict decoder. A payload with no
+// retired name is passed through untouched, so the subset rule is not relaxed
+// for the new shape.
+func acceptLegacyLanguagesPolicy(key string, raw json.RawMessage) json.RawMessage {
+	if key != KeyLanguagesPolicy {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return raw
+	}
+	if !hasPolicyKey(fields, legacyPolicyKeyTarget) && !hasPolicyKey(fields, legacyPolicyKeyReference) {
+		return raw
+	}
+	translateLegacyLanguagesPolicy(fields)
+	if !hasPolicyKey(fields, policyKeyDonorLanguages) {
+		donor := materialisedDonorLanguages(fields)
+		blob, err := json.Marshal(donor)
+		if err != nil {
+			return raw
+		}
+		fields[policyKeyDonorLanguages] = blob
+	}
+	cleaned, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return cleaned
+}
+
 // normalisePolicyMember canonicalises one configured language entry: a reserved
 // token keeps its lowercase spelling, everything else is an ISO 639-1 code.
 // It reports false for a spelling that resolves to nothing.
@@ -965,8 +1000,12 @@ func (s *Store) All(ctx context.Context) (map[string]json.RawMessage, error) {
 }
 
 // Set validates raw against the section's schema and persists it.
+//
+// A languages.policy payload that replays a stored row written before the
+// three-group policy is translated first (see acceptLegacyLanguagesPolicy); the
+// HTTP PUT path goes through Apply, which keeps the new-shape-only contract.
 func (s *Store) Set(ctx context.Context, key string, raw json.RawMessage) error {
-	normalized, err := normalize(key, raw)
+	normalized, err := normalize(key, acceptLegacyLanguagesPolicy(key, raw))
 	if err != nil {
 		return err
 	}

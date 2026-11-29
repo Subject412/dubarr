@@ -41,10 +41,13 @@ const (
 
 // TrackDecision is the set-difference verdict for one probed donor track.
 //
-// TargetHas and VaultHas are facts about the title and are filled even for a
-// track the policy does not want. TargetHas is false when the target's audio
-// languages are unknown: the selection then assumes the target lacks
-// everything, and the response's target_languages_known flag says so.
+// TargetHas and VaultHas are filled only for a track that reached the set
+// difference (a tagged, non-commentary track whose language is in
+// donor_languages): for a track the policy never considers they stay false, so
+// the page cannot report the target as "holding" a language the decision never
+// compared. TargetHas is false when the target's audio languages are unknown:
+// the selection then assumes the target lacks everything, and the response's
+// target_languages_known flag says so.
 type TrackDecision struct {
 	Track    probe.AudioTrack
 	Language string // normalised ISO 639-1, "" when untagged
@@ -89,25 +92,23 @@ func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original
 	for i, track := range tracks {
 		lang := trackLanguage(track)
 		d := TrackDecision{Track: track, Language: lang}
-		if lang != "" {
+
+		switch {
+		case track.IsCommentary():
+			d.Reason = ReasonCommentary
+		case lang == "":
+			d.Reason = ReasonUntagged
+		case !donorLangs[lang]:
+			d.Reason = ReasonNotInDonorLanguages
+		default:
+			// Only a track the donor policy admits reaches the set
+			// difference, so only it carries the title's facts.
 			d.TargetHas = targetHas[lang]
 			if id, ok := vault[lang]; ok {
 				d.VaultHas = true
 				d.ReuseVaultTrackID = id // provisional; only a wanted track keeps it
 			}
-		}
 
-		switch {
-		case track.IsCommentary():
-			d.Reason = ReasonCommentary
-			d.ReuseVaultTrackID = 0
-		case lang == "":
-			d.Reason = ReasonUntagged
-			d.ReuseVaultTrackID = 0
-		case !donorLangs[lang]:
-			d.Reason = ReasonNotInDonorLanguages
-			d.ReuseVaultTrackID = 0
-		default:
 			targetNeed := targetCodes[lang] && (!targetKnown || !d.TargetHas)
 			vaultNeed := !d.VaultHas
 			switch {
@@ -131,7 +132,7 @@ func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original
 				d.ReuseVaultTrackID = 0
 				d.Reason = ReasonAlreadyInVaultNotTarget
 			}
-			if d.Wanted && lang != "" {
+			if d.Wanted {
 				if best, ok := wantedAt[lang]; !ok || betterTrack(track, tracks[best]) {
 					wantedAt[lang] = i
 				}

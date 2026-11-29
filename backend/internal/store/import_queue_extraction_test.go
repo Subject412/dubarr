@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"sort"
 	"testing"
 )
@@ -188,7 +189,9 @@ func TestNextImportExtraction(t *testing.T) {
 				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
 			}
 			if !ok {
-				if job != (ImportExtractionJob{}) {
+				// The job carries a slice, so it is not comparable; DeepEqual
+				// still proves the whole value is the zero one.
+				if !reflect.DeepEqual(job, ImportExtractionJob{}) {
 					t.Errorf("job = %+v, want the zero value when nothing is queued", job)
 				}
 				return

@@ -79,9 +79,9 @@ function renderBrowserShell() {
   )
 }
 
-/** Two entries, so one Back leaves `/settings` for `/library`. */
-function primeBrowserHistory() {
-  window.history.replaceState({}, '', '/library')
+/** Two entries, so one Back leaves `/settings` for `dest`. */
+function primeBrowserHistory(dest = '/library') {
+  window.history.replaceState({}, '', dest)
   window.history.pushState({}, '', '/settings')
 }
 
@@ -389,8 +389,7 @@ describe('settings unsaved-changes guard', () => {
     mockFetch()
     // The Back destination (`/`) differs from the blocked link (`/library`), so
     // Leave proves which intent the dialog kept.
-    window.history.replaceState({}, '', '/')
-    window.history.pushState({}, '', '/settings')
+    primeBrowserHistory('/')
     renderBrowserShell()
     await waitForSettings()
     await typeWatchFolder(user)

@@ -39,9 +39,9 @@ describe('auth gate routing', () => {
     mockStatus({ initialized: true, authenticated: true })
     renderWithProviders(<App />, { route: '/library' })
 
-    expect(await screen.findByRole('heading', { name: 'Library' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
     expect(
-      screen.getByText('Browse titles, inspect tracks and start a sync job.'),
+      screen.getByText('Movies from Radarr, one tab per root folder. Dubarr mirrors this library read-only.'),
     ).toBeInTheDocument()
     expect(screen.getAllByRole('link', { name: /Settings/i }).length).toBeGreaterThan(0)
   })

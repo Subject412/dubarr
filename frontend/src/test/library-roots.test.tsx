@@ -1,0 +1,311 @@
+import { screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import type { LibraryMovieResource, LibraryRootsResponse, LibrarySeriesResource } from '../lib/api'
+import { RadarrPage } from '../pages/library/Radarr'
+import { SonarrPage } from '../pages/library/Sonarr'
+import {
+  jsonResponse,
+  libraryRoot,
+  libraryRootsResponse,
+  renderWithProviders,
+} from './helpers'
+
+function movieResource(overrides: Partial<LibraryMovieResource> = {}): LibraryMovieResource {
+  return {
+    id: 1,
+    arr_id: 318,
+    instance_id: 1,
+    instance: 'Radarr',
+    title: 'Arrival',
+    year: 2016,
+    original_language: 'en',
+    audio_languages: ['en'],
+    monitored: true,
+    available: true,
+    path: '/media/movies/Arrival (2016)',
+    root_folder_path: '/media/movies',
+    target_file_path: '/media/movies/Arrival (2016)/Arrival.2016.mkv',
+    has_file: true,
+    eligibility: 'eligible',
+    updated_at: '2026-11-25 09:30:00',
+    ...overrides,
+  }
+}
+
+function seriesResource(overrides: Partial<LibrarySeriesResource> = {}): LibrarySeriesResource {
+  return {
+    id: 7,
+    instance_id: 2,
+    instance: 'Sonarr',
+    title: 'The Office',
+    year: 2005,
+    path: '/media/tv/The Office (2005)',
+    root_folder_path: '/media/tv',
+    season_count: 2,
+    episode_count: 32,
+    episode_file_count: 30,
+    eligibility: 'eligible',
+    updated_at: '2026-11-25 09:00:00',
+    ...overrides,
+  }
+}
+
+type RootsFixtures = {
+  roots: LibraryRootsResponse
+  /** Movies the Radarr list serves, keyed by the tab's rootFolder value. */
+  moviesByRoot?: Record<string, LibraryMovieResource[]>
+  /** Series the Sonarr list serves, keyed by the tab's rootFolder value. */
+  seriesByRoot?: Record<string, LibrarySeriesResource[]>
+}
+
+/** Fetch mock for the two mirror pages; anything else is a 404. */
+function mockMirror({ roots, moviesByRoot = {}, seriesByRoot = {} }: RootsFixtures) {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'http://localhost')
+    if (url.pathname === '/api/library/roots') return jsonResponse(roots)
+    if (url.pathname === '/api/library/health') {
+      return jsonResponse({
+        instances: [],
+        cache_items: 0,
+        cache_movies: 0,
+        cache_series: 0,
+        syncing: false,
+      })
+    }
+    if (url.pathname === '/api/library/movies') {
+      const items = moviesByRoot[url.searchParams.get('rootFolder') ?? ''] ?? []
+      return jsonResponse({ page: 1, pageSize: 50, total: items.length, items })
+    }
+    if (url.pathname === '/api/library/series') {
+      const items = seriesByRoot[url.searchParams.get('rootFolder') ?? ''] ?? []
+      return jsonResponse({ page: 1, pageSize: 50, total: items.length, items })
+    }
+    return jsonResponse({ error: 'unexpected', code: 'not_found' }, 404)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+function listReads(fetchMock: ReturnType<typeof mockMirror>, pathname: string): URL[] {
+  return (
+    fetchMock.mock.calls as unknown as Array<[RequestInfo | URL]>
+  )
+    .map(([input]) => new URL(String(input), 'http://localhost'))
+    .filter((url) => url.pathname === pathname)
+}
+
+describe('Radarr page root folders (#193/#194)', () => {
+  it('says no connection is configured and links to Settings', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({ radarr: { configured: false, roots: [] } }),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(await screen.findByText('No Radarr connection is configured')).toBeInTheDocument()
+    const link = screen.getByRole('link', { name: 'Add a Radarr connection in Settings' })
+    expect(link).toHaveAttribute('href', '/settings?section=arr.connections')
+    expect(screen.queryByRole('tablist', { name: 'Root folders' })).not.toBeInTheDocument()
+  })
+
+  it('says so when Radarr reports no root folders', async () => {
+    mockMirror({ roots: libraryRootsResponse({ radarr: { roots: [] } }) })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(
+      await screen.findByText('Radarr reports no root folders. Add one in Radarr.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('tablist', { name: 'Root folders' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the stale tabs and names the scrubbed cause when Radarr is unreachable', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          reachable: false,
+          error: 'dial tcp 10.0.0.2:7878: connection refused',
+          roots: [libraryRoot({ path: '/media/movies', stale: true, titles: 2 })],
+        },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(
+      await screen.findByText(/Could not reach Radarr: dial tcp 10\.0\.0\.2:7878: connection refused/),
+    ).toBeInTheDocument()
+
+    // The tab came from the mirror's recorded roots, so the list still renders.
+    const tab = screen.getByRole('tab', { name: /movies/ })
+    expect(tab).toHaveAttribute('aria-selected', 'true')
+    expect(tab.getAttribute('title')).toContain('Not reported by the arr since the last sync')
+    expect(await screen.findByText('Arrival')).toBeInTheDocument()
+  })
+
+  it('flags a root that is not visible to Dubarr and says how to mount it', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [libraryRoot({ path: '/media/movies', visible: false, titles: 1 })],
+        },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const tab = await screen.findByRole('tab', { name: /movies/ })
+    expect(tab.getAttribute('title')).toContain('This folder is not visible to Dubarr')
+    expect(
+      screen.getByText(
+        'This folder is not visible to Dubarr — mount it at the same path (Settings → Radarr)',
+      ),
+    ).toBeInTheDocument()
+    // The mirror's rows are never hidden because the mount is missing.
+    expect(await screen.findByText('Arrival')).toBeInTheDocument()
+  })
+
+  it('renders one tab per root with its count and filters the list by the selected root', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '/media/movies', titles: 1 }),
+            libraryRoot({ path: '/media/movies4k', titles: 2 }),
+          ],
+        },
+      }),
+      moviesByRoot: {
+        '/media/movies': [movieResource()],
+        '/media/movies4k': [movieResource({ id: 2, title: 'Dune', year: 2021 })],
+      },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const tabs = await screen.findAllByRole('tab')
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['movies1', 'movies4k2'])
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
+
+    // The first tab's titles only; the request carries the root, not the
+    // whole library narrowed in the browser.
+    expect(await screen.findByText('Arrival')).toBeInTheDocument()
+    expect(screen.queryByText('Dune')).not.toBeInTheDocument()
+    expect(listReads(fetchMock, '/api/library/movies')[0].searchParams.get('rootFolder')).toBe(
+      '/media/movies',
+    )
+
+    await user.click(screen.getByRole('tab', { name: /movies4k/ }))
+
+    expect(await screen.findByText('Dune')).toBeInTheDocument()
+    expect(screen.queryByText('Arrival')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(
+        listReads(fetchMock, '/api/library/movies').some(
+          (url) => url.searchParams.get('rootFolder') === '/media/movies4k',
+        ),
+      ).toBe(true),
+    )
+    expect(screen.getByRole('tab', { name: /movies4k/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+  })
+
+  it('selects the tab named by ?root= and falls back to the first for an unknown root', async () => {
+    const requested = mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '/media/movies' }),
+            libraryRoot({ path: '/media/movies4k' }),
+          ],
+        },
+      }),
+      moviesByRoot: { '/media/movies4k': [movieResource({ id: 2, title: 'Dune' })] },
+    })
+    const first = renderWithProviders(<RadarrPage />, {
+      route: '/library/radarr?root=%2Fmedia%2Fmovies4k',
+    })
+
+    expect(await screen.findByRole('tab', { name: /movies4k/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(listReads(requested, '/api/library/movies')[0].searchParams.get('rootFolder')).toBe(
+      '/media/movies4k',
+    )
+
+    first.unmount()
+    vi.unstubAllGlobals()
+    const unknown = mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '/media/movies' }),
+            libraryRoot({ path: '/media/movies4k' }),
+          ],
+        },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr?root=%2Fmedia%2Fnowhere' })
+
+    expect(await screen.findByRole('tab', { name: /movies1/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(listReads(unknown, '/api/library/movies')[0].searchParams.get('rootFolder')).toBe(
+      '/media/movies',
+    )
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('names the no-recorded-root bucket instead of hiding its titles', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: { roots: [libraryRoot({ path: '', titles: 3, visible: false, stale: true })] },
+      }),
+      moviesByRoot: { '': [movieResource({ id: 9, title: 'Orphan' })] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(
+      await screen.findByRole('tab', { name: /No root folder recorded/ }),
+    ).toBeInTheDocument()
+    expect(await screen.findByText('Orphan')).toBeInTheDocument()
+  })
+})
+
+describe('Sonarr page root folders (#193)', () => {
+  it('says no connection is configured', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({ sonarr: { configured: false, roots: [] } }),
+    })
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    expect(await screen.findByText('No Sonarr connection is configured')).toBeInTheDocument()
+  })
+
+  it('renders one tab per Sonarr root and says when there are none', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        sonarr: { roots: [libraryRoot({ path: '/media/tv', titles: 1 })] },
+      }),
+      seriesByRoot: { '/media/tv': [seriesResource()] },
+    })
+    const view = renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    const tabs = await screen.findAllByRole('tab')
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['tv1'])
+    expect(await screen.findByText('The Office')).toBeInTheDocument()
+
+    view.unmount()
+    vi.unstubAllGlobals()
+    mockMirror({ roots: libraryRootsResponse({ sonarr: { roots: [] } }) })
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    expect(
+      await screen.findByText('Sonarr reports no root folders. Add one in Sonarr.'),
+    ).toBeInTheDocument()
+  })
+})

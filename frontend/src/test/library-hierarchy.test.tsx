@@ -2,15 +2,17 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { EligibilityBadge } from '../components/library/EligibilityBadge'
-import { LibraryPage } from '../pages/Library'
+import { RadarrPage } from '../pages/library/Radarr'
+import { SonarrPage } from '../pages/library/Sonarr'
 import type {
   LibraryEpisodeResource,
   LibraryMovieResource,
+  LibraryRootsResponse,
   LibrarySeasonResource,
   LibrarySeriesResource,
 } from '../lib/api'
 import type { LibraryHealthInstance, LibraryItem } from '../lib/library'
-import { jsonResponse, renderWithProviders } from './helpers'
+import { jsonResponse, libraryRoot, libraryRootsResponse, renderWithProviders } from './helpers'
 
 // --- fixtures ---------------------------------------------------------------
 
@@ -121,6 +123,8 @@ type Fixtures = {
   /** Films and shows in the health payload's header counts. */
   cacheMovies?: number
   cacheSeries?: number
+  /** GET /api/library/roots; defaults to one healthy root per kind. */
+  roots?: LibraryRootsResponse
   /** The Radarr list the Movies tab reads (GET /api/library/movies). */
   movies?: (url: URL) => MoviePage
   /** The legacy flat list (#56's GET /api/library/items): still served, never read by the tab. */
@@ -146,6 +150,15 @@ function mockLibrary(fixtures: Fixtures) {
         cache_movies: fixtures.cacheMovies ?? 0,
         cache_series: fixtures.cacheSeries ?? 0,
       })
+    }
+    if (url.pathname === '/api/library/roots') {
+      return jsonResponse(
+        fixtures.roots ??
+          libraryRootsResponse({
+            radarr: {},
+            sonarr: { roots: [libraryRoot({ path: '/media/tv', titles: 1 })] },
+          }),
+      )
     }
     // The Movies tab reads this route; `/items` below stays for the legacy
     // flat list, so a regression that points the tab back at it fails loudly.
@@ -207,39 +220,16 @@ function episodeCalls(fetchMock: ReturnType<typeof mockLibrary>): URL[] {
 }
 
 /**
- * Opens the page and switches to the TV shows tab (the shell starts on Films).
+ * Opens the Sonarr page. There is no Films/TV toggle any more: the two mirror
+ * views are two routes, each with a tab per root folder (#193).
  */
 async function openTvShows(user: ReturnType<typeof userEvent.setup>) {
-  renderWithProviders(<LibraryPage />, { route: '/library' })
-  await user.click(await screen.findByRole('tab', { name: 'TV shows' }))
+  renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+  // Wait for the roots read to land; the page renders nothing list-shaped
+  // before its first tab exists.
+  await screen.findByRole('tab', { name: /\/media\/tv|tv/ })
+  void user
 }
-
-describe('library tabs (#56)', () => {
-  it('reads the Radarr movie list and keeps it when switching to TV shows and back', async () => {
-    const user = userEvent.setup()
-    mockLibrary({
-      instances: [instance({ last_ok: true, items_seen: 1 })],
-      cacheItems: 1,
-      cacheMovies: 1,
-      movies: () => ({ page: 1, pageSize: 50, total: 1, items: [movieResource()] }),
-      series: () => ({ page: 1, pageSize: 50, total: 1, items: [series()] }),
-    })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
-
-    // The Movies tab is the Radarr list, unchanged by the tab switch.
-    expect(await screen.findByRole('table', { name: 'Library titles' })).toBeInTheDocument()
-    expect(screen.getByText('Arrival')).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: 'Movies' })).toHaveAttribute('aria-selected', 'true')
-
-    await user.click(screen.getByRole('tab', { name: 'TV shows' }))
-    expect(await screen.findByRole('table', { name: 'Library TV shows' })).toBeInTheDocument()
-    expect(screen.queryByRole('table', { name: 'Library titles' })).not.toBeInTheDocument()
-
-    await user.click(screen.getByRole('tab', { name: 'Movies' }))
-    expect(await screen.findByRole('table', { name: 'Library titles' })).toBeInTheDocument()
-    expect(screen.getByText('Arrival')).toBeInTheDocument()
-  })
-})
 
 /**
  * The Movies tab's own contract (#128): it reads the Radarr movie endpoint —
@@ -252,7 +242,7 @@ describe('library movies tab (#128)', () => {
       cacheMovies: 1,
       movies: () => ({ page: 1, pageSize: 50, total: 1, items: [movieResource()] }),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
 
@@ -260,6 +250,8 @@ describe('library movies tab (#128)', () => {
     expect(reads).toHaveLength(1)
     expect(reads[0].searchParams.get('page')).toBe('1')
     expect(reads[0].searchParams.get('pageSize')).toBe('50')
+    // The selected tab is a server-side filter, not a client-side one.
+    expect(reads[0].searchParams.get('rootFolder')).toBe('/media/movies')
     // The flat route also returns episode rows, which is why the tab left it.
     expect(callsTo(fetchMock, '/api/library/items')).toHaveLength(0)
   })
@@ -270,7 +262,7 @@ describe('library movies tab (#128)', () => {
       cacheMovies: 1,
       movies: () => ({ page: 1, pageSize: 50, total: 1, items: [movieResource()] }),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     await screen.findByRole('table', { name: 'Library titles' })
     // The tab is the filter; a Kind control could only offer the other tab.
@@ -297,7 +289,7 @@ describe('library movies tab (#128)', () => {
         ],
       }),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const table = await screen.findByRole('table', { name: 'Library titles' })
     // One header row plus one row per movie — no episode rows can appear.
@@ -334,7 +326,7 @@ describe('library movies tab (#128)', () => {
         ],
       }),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const japanese = (await screen.findByText('Spirited Away')).closest('tr') as HTMLElement
     expect(within(japanese).getByText('ja')).toBeInTheDocument()
@@ -357,7 +349,7 @@ describe('library movies tab (#128)', () => {
         items: [movieResource({ id: 41, title: 'Dune' })],
       }),
     })
-    renderWithProviders(<LibraryPage />, { route: '/library' })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const row = (await screen.findByText('Dune')).closest('tr') as HTMLElement
     await user.click(within(row).getByRole('button', { name: 'Rescan' }))

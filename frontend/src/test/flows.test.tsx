@@ -56,9 +56,9 @@ describe('session expiry (IMP-2, MIN-2)', () => {
     })
     renderWithProviders(<App />, { route: '/login' })
 
-    expect(await screen.findByRole('heading', { name: 'Library' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
     expect(
-      screen.getByText('Browse titles, inspect tracks and start a sync job.'),
+      screen.getByText('Movies from Radarr, one tab per root folder. Dubarr mirrors this library read-only.'),
     ).toBeInTheDocument()
   })
 

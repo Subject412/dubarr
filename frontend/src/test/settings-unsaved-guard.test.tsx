@@ -55,6 +55,8 @@ function shellRoutes() {
         <Route path="/" element={<p>home page</p>} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/library" element={<p>library page</p>} />
+        {/* The nav's "Library" entry is the audio archive at /vault (#193). */}
+        <Route path="/vault" element={<p>library page</p>} />
       </Route>
     </Routes>
   )

@@ -16,8 +16,6 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Temp folder: the workspace a job runs in. It holds copies only while the job is running and is cleared afterwards. On the same pool as your media the finished file moves into place as an atomic rename; on a faster separate pool the job runs quicker, but publishing has to copy the file across filesystems.',
     output_dir:
       'Destination for the "write to the mux output folder" mode: the muxed file lands here as <name>.dubarr.mkv and the library file is left untouched. It is used only when Output mode is separate. Must not be the Audio Vault or inside it.',
-    media_roots:
-      'Library folders Dubarr is allowed to read Targets from. Paths are canonicalized and confined to these roots.',
   },
   'vault.naming': {
     preset:
@@ -140,18 +138,20 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
     stability_check_interval_sec:
       'Minimum time between the two size checks that mark a file as stable.',
   },
-  'arr.connections': {
-    radarr_base_url:
+  'arr.radarr': {
+    base_url:
       'Root URL of the Radarr instance including the scheme, e.g. http://192.168.1.10:7878. A missing http:// or https:// is rejected, never guessed.',
-    radarr_api_key:
+    api_key:
       'Radarr API key (Settings → General in Radarr). It is stored encrypted server-side; leave the field blank to keep the saved key.',
-    radarr_enabled:
+    enabled:
       'Only enabled connections are used for library sync and original-language lookups.',
-    sonarr_base_url:
+  },
+  'arr.sonarr': {
+    base_url:
       'Root URL of the Sonarr instance including the scheme, e.g. http://192.168.1.10:8989. A missing http:// or https:// is rejected, never guessed.',
-    sonarr_api_key:
+    api_key:
       'Sonarr API key (Settings → General in Sonarr). It is stored encrypted server-side; leave the field blank to keep the saved key.',
-    sonarr_enabled:
+    enabled:
       'Only enabled connections are used for library sync and original-language lookups.',
   },
   'arr.options': {

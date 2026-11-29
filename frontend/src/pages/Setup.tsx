@@ -1,11 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { ApiError, api, type LanguagesPolicy, type StoragePaths, type TargetTagFilter } from '../lib/api'
-import { DEFAULT_SETTINGS, withLanguageGroups } from '../lib/defaults'
+import { currentStoragePaths, DEFAULT_SETTINGS, withLanguageGroups } from '../lib/defaults'
 import { useAuthStatus, useSaveSettings, useSettings, useSetup } from '../lib/hooks'
 import { ORIGINAL_TOKEN_PRESETS, REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
 import { ArrConnectionsPanel } from '../components/ArrConnections'
-import { PathField, PathListEditor } from '../components/PathPicker'
+import { PathField } from '../components/PathPicker'
 import { cn } from '../lib/cn'
 import { settingsHelp } from '../lib/settings-help'
 import { tagListHint } from '../lib/tag-filter-hint'
@@ -50,7 +50,9 @@ export function SetupPage() {
   useEffect(() => {
     const data = settings.data?.settings
     if (!data) return
-    if (data['storage.paths']) setStorage(data['storage.paths'])
+    // A payload from an older build may still carry the retired `media_roots`;
+    // adopting it would echo it back on save, which the server rejects.
+    if (data['storage.paths']) setStorage(currentStoragePaths(data['storage.paths']))
     if (data['languages.policy']) setLanguages(withLanguageGroups(data['languages.policy']))
     if (data['target.tag_filter']) setTagFilter(data['target.tag_filter'])
   }, [settings.data])
@@ -70,7 +72,6 @@ export function SetupPage() {
   const unsetParts: string[] = []
   if (storage.watch_dir.trim() === '') unsetParts.push('watch folder')
   if (storage.vault_dir.trim() === '') unsetParts.push('vault folder')
-  if ((storage.media_roots ?? []).length === 0) unsetParts.push('media roots')
 
   const skipSetup = () => {
     // Deliberately write-free: leave whatever is already persisted untouched and
@@ -134,12 +135,7 @@ export function SetupPage() {
       setStorageError('Watch folder and vault folder are required.')
       return
     }
-    const invalid = [
-      storage.watch_dir,
-      storage.vault_dir,
-      storage.work_dir,
-      ...(storage.media_roots ?? []),
-    ]
+    const invalid = [storage.watch_dir, storage.vault_dir, storage.work_dir]
       .filter((path) => path.trim() !== '')
       .find((path) => !path.startsWith('/'))
     if (invalid !== undefined) {
@@ -147,7 +143,7 @@ export function SetupPage() {
       return
     }
     try {
-      await saveStep('storage.paths', storage)
+      await saveStep('storage.paths', currentStoragePaths(storage))
       setStep(2)
     } catch (error) {
       setStorageError(error instanceof Error ? error.message : 'Could not save storage paths.')
@@ -295,12 +291,6 @@ export function SetupPage() {
                   onChange={(work_dir) => setStorage({ ...storage, work_dir })}
                 />
               </div>
-              <PathListEditor
-                label="Media roots"
-                hint="Libraries available to Dubarr (optional now, required before syncing)."
-                values={storage.media_roots ?? []}
-                onChange={(media_roots) => setStorage({ ...storage, media_roots })}
-              />
               <div className="flex justify-between">
                 <Button type="button" variant="ghost" onClick={() => setStep(0)}>
                   Back

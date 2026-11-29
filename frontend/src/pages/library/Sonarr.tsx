@@ -72,7 +72,7 @@ export function SonarrPage() {
         <div className="rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-400">
           <p className="font-medium text-zinc-200">{noConnectionMessage('sonarr')}</p>
           <p className="mt-1">
-            <Link to={arrSettingsHref()} className="text-accent-400 hover:text-accent-300">
+            <Link to={arrSettingsHref('sonarr')} className="text-accent-400 hover:text-accent-300">
               Add a Sonarr connection in Settings
             </Link>{' '}
             to mirror the library.

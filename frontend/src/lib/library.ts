@@ -134,15 +134,12 @@ export function basename(path: string): string {
 // cannot carry the slashes.
 
 /**
- * The Settings card that holds the arr connections. Phase 7 of the 0.8 IA plan
- * splits it into `arr.radarr` / `arr.sonarr`; until then both pages point at the
- * single connections card, which is where the operator adds a connection.
+ * Settings deep link to the card that holds one kind's connection. The cards are
+ * separate sections (`arr.radarr` / `arr.sonarr`), so a missing Sonarr
+ * connection must not land on the Radarr card through the legacy alias.
  */
-export const ARR_SETTINGS_SECTION = 'arr.connections'
-
-/** Settings deep link to the card that holds the arr connections. */
-export function arrSettingsHref(): string {
-  return `/settings?section=${ARR_SETTINGS_SECTION}`
+export function arrSettingsHref(kind: LibraryKind): string {
+  return `/settings?section=arr.${kind}`
 }
 
 /** Detail route of one title, for a movie's cache id or a series id. */

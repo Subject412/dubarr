@@ -3,7 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { useLogout, useMe } from '../lib/hooks'
 import { cn } from '../lib/cn'
 import {
-  isSettingsSectionKey,
+  resolveSettingsSectionKey,
   SETTINGS_SECTIONS,
   type SettingsSection,
 } from '../lib/settings-sections'
@@ -64,7 +64,8 @@ export function AppShell() {
 
   const onSettings = location.pathname === '/settings'
   const sectionParam = new URLSearchParams(location.search).get('section')
-  const activeSection = isSettingsSectionKey(sectionParam) ? sectionParam : null
+  // A legacy `?section=arr.connections` highlights the card that replaced it.
+  const activeSection = resolveSettingsSectionKey(sectionParam)
 
   // `null` follows the route (expanded on /settings, collapsed elsewhere);
   // the chevron overrides it until the next top-level navigation.

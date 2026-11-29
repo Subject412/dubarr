@@ -48,7 +48,6 @@ export type StoragePaths = {
   work_dir: string
   /** Destination root for mux output_mode=separate (ADR-0011). */
   output_dir: string
-  media_roots: string[]
 }
 
 /**

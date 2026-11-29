@@ -9,7 +9,7 @@ import { ThemeProvider } from './lib/ThemeProvider'
 import { LibraryPage } from './pages/Library'
 import { LoginPage } from './pages/Login'
 import { LogsPage } from './pages/Logs'
-import { QueuePage } from './pages/Queue'
+import { DonorsPage } from './pages/Donors'
 import { SettingsPage } from './pages/Settings'
 import { SetupPage } from './pages/Setup'
 import { SyncPage } from './pages/Sync'
@@ -98,9 +98,10 @@ function App() {
             <Route index element={<Navigate to="/library" replace />} />
             <Route path="/library" element={<LibraryPage />} />
             <Route
-              path="/queue"
-              element={<QueuePage />}
+              path="/donors"
+              element={<DonorsPage />}
             />
+            <Route path="/queue" element={<Navigate to="/donors" replace />} />
             <Route path="/vault" element={<VaultPage />} />
             <Route path="/sync" element={<SyncPage />} />
             <Route path="/settings" element={<SettingsPage />} />

@@ -6,7 +6,6 @@ import { settingsSectionId } from '../lib/settings-sections'
 import { SETTINGS_HELP } from '../lib/settings-help'
 import { TAG_FILTER_REGEX_EXAMPLE, tagListHint } from '../lib/tag-filter-hint'
 import { SettingsPage } from '../pages/Settings'
-import { QueuePage } from '../pages/Queue'
 import { SetupPage } from '../pages/Setup'
 import { jsonResponse, isMethod, renderWithProviders } from '../test/helpers'
 
@@ -118,7 +117,7 @@ describe('settings section save', () => {
         allow_force_tag_override: false,
       },
       'mux.options': { output_mode: 'replace' },
-      'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4 },
+      'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4, process_mode: 'manual' },
       'arr.options': { poll_interval_sec: 300 },
     }
 
@@ -166,7 +165,7 @@ describe('settings section save', () => {
 describe('watch restart notice', () => {
   const settings = {
     'storage.paths': { watch_dir: '/watch', vault_dir: '/vault', work_dir: '/work', media_roots: [] },
-    'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4 },
+    'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4, process_mode: 'manual' },
     'target.tag_filter': {
       required_filename_tags: [],
       tag_match_mode: 'ANY',
@@ -1183,22 +1182,6 @@ describe('processing filter (issue #9)', () => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
     expect(savedFilter(fetchMock).tag_match_mode).toBe('REGEX')
-  })
-})
-
-describe('neutral processing-gate wording', () => {
-  it('describes queue eligibility without vendor names', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL) => {
-        if (String(input).includes('/api/queue')) return jsonResponse({ items: [] })
-        return jsonResponse({ error: 'unexpected' }, 404)
-      }),
-    )
-    renderWithProviders(<QueuePage />, { route: '/queue' })
-
-    expect(await screen.findByText(/Processing Gate eligibility/)).toBeInTheDocument()
-    expect(screen.queryByText(/Tdarr/i)).not.toBeInTheDocument()
   })
 })
 

@@ -29,6 +29,29 @@ describe('AppShell navigation', () => {
     const links = await screen.findAllByRole('link', { name: /Logs/ })
     expect(links.some((link) => link.getAttribute('href') === '/logs')).toBe(true)
   })
+
+  it('orders the primary routes Audio Vault, Donor Queue, Library, Sync Studio', async () => {
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    const aside = screen.getByRole('complementary')
+    const hrefs = within(aside)
+      .getAllByRole('link')
+      .map((link) => link.getAttribute('href'))
+    expect(hrefs.slice(0, 4)).toEqual(['/vault', '/donors', '/library', '/sync'])
+  })
+
+  it('points Donor Queue at /donors, not the retired /queue', async () => {
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    const aside = screen.getByRole('complementary')
+    const donor = within(aside).getByRole('link', { name: /Donor Queue/ })
+    expect(donor).toHaveAttribute('href', '/donors')
+    expect(within(aside).queryByRole('link', { name: /Approval Queue/ })).not.toBeInTheDocument()
+  })
 })
 
 describe('AppShell sidebar', () => {

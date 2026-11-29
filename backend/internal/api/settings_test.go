@@ -204,6 +204,52 @@ func TestSettingsGetPutRoundtrip(t *testing.T) {
 	}
 }
 
+// TestSettingsPutWatchProcessModeRoundtrip is the HTTP half of D3: the switch
+// sends the complete watch.options section (the decoder is strict), the mode
+// round-trips, and switching back is an ordinary save.
+func TestSettingsPutWatchProcessModeRoundtrip(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	put := func(mode string) {
+		t.Helper()
+		code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{
+				settings.KeyWatchOptions: map[string]any{
+					"scan_interval_sec":            10,
+					"stability_check_interval_sec": 4,
+					"process_mode":                 mode,
+				},
+			},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("PUT watch.options %s = %d: %s", mode, code, body)
+		}
+	}
+
+	put(settings.WatchProcessAutomatic)
+	env := h.getSettings()
+	var w settings.WatchOptions
+	if err := json.Unmarshal(env.Settings[settings.KeyWatchOptions], &w); err != nil {
+		t.Fatalf("decode watch.options: %v", err)
+	}
+	if w.ProcessMode != settings.WatchProcessAutomatic {
+		t.Fatalf("served process_mode = %q, want automatic", w.ProcessMode)
+	}
+	if w.ScanIntervalSec != 10 {
+		t.Fatalf("served scan_interval_sec = %d, want 10", w.ScanIntervalSec)
+	}
+
+	put(settings.WatchProcessManual)
+	env = h.getSettings()
+	if err := json.Unmarshal(env.Settings[settings.KeyWatchOptions], &w); err != nil {
+		t.Fatalf("decode watch.options: %v", err)
+	}
+	if w.ProcessMode != settings.WatchProcessManual {
+		t.Fatalf("served process_mode = %q, want manual", w.ProcessMode)
+	}
+}
+
 func TestSettingsPutRejectsProtectedAndUnknown(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()

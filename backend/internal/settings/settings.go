@@ -390,11 +390,26 @@ func (m *MuxOptions) UnmarshalJSON(data []byte) error {
 // list keeps the lossless-copy behaviour.
 type AudioOptions = transcode.Options
 
+// Watch Process Modes (D3). They are a persisted preference, not a state
+// machine: no production reader changes behaviour from them in this release.
+// Automatic is stored only; nothing approves, extracts or processes a donor
+// because of it.
+const (
+	WatchProcessManual    = "manual"
+	WatchProcessAutomatic = "automatic"
+)
+
 // WatchOptions configure donor-folder scanning. StabilityCheckIntervalSec is
 // how far apart the two size checks must be (>= 4 s per the watch contract).
+//
+// ProcessMode is the Watch Folder's approval posture (D3). It is deliberately
+// not consumed by the scanner or any queue/worker path yet: it only records
+// the operator's choice so a later auto-approval release has a stored setting
+// to read. Automatic must remain provably inert.
 type WatchOptions struct {
-	ScanIntervalSec           int `json:"scan_interval_sec"`
-	StabilityCheckIntervalSec int `json:"stability_check_interval_sec"`
+	ScanIntervalSec           int    `json:"scan_interval_sec"`
+	StabilityCheckIntervalSec int    `json:"stability_check_interval_sec"`
+	ProcessMode               string `json:"process_mode"`
 }
 
 // ArrOptions configure Radarr/Sonarr polling.
@@ -542,6 +557,7 @@ func Defaults(dataDir string) map[string]any {
 		KeyWatchOptions: WatchOptions{
 			ScanIntervalSec:           60,
 			StabilityCheckIntervalSec: 4,
+			ProcessMode:               WatchProcessManual,
 		},
 		KeyArrOptions: ArrOptions{
 			PollIntervalSec: 300,
@@ -613,11 +629,11 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, err
 }
 
 // serveable applies load-time defaults to a stored section before it reaches a
-// caller. It exists for languages.policy, mux.options, sync.defaults and
-// target.tag_filter: legacy rows predate prefer_original_language /
-// output_mode / parallel_checkpoints / analysis_source / source_mode, and the
-// UI/API/export all decode the served JSON directly, so absence has to be
-// materialized as the agreed default here too.
+// caller. It exists for languages.policy, mux.options, sync.defaults,
+// target.tag_filter and watch.options: legacy rows predate prefer_original_language
+// / output_mode / parallel_checkpoints / analysis_source / source_mode /
+// process_mode, and the UI/API/export all decode the served JSON directly, so
+// absence has to be materialized as the agreed default here too.
 //
 // It also canonicalises sections that lost a field: security.options and
 // mux.options must not keep serving a retired key from a row stored before it
@@ -744,6 +760,24 @@ func serveable(key, value string) json.RawMessage {
 		var p StrategyOptions
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes
+		}
+		blob, err := json.Marshal(p)
+		if err != nil {
+			return raw
+		}
+		return blob
+	case KeyWatchOptions:
+		// A row written before process_mode existed carries only the cadence.
+		// Decoding into the current schema and materialising the settled
+		// default lets Get/All/Export serve the complete section without
+		// rewriting the stored row: the legacy install keeps scanning exactly
+		// as before and reads Manual until the operator changes it.
+		var p WatchOptions
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return raw // a malformed legacy row keeps its raw bytes
+		}
+		if p.ProcessMode == "" {
+			p.ProcessMode = WatchProcessManual
 		}
 		blob, err := json.Marshal(p)
 		if err != nil {
@@ -1027,6 +1061,9 @@ func normalize(key string, raw json.RawMessage) (string, error) {
 		if err == nil && p.StabilityCheckIntervalSec < 4 {
 			err = errors.New("stability_check_interval_sec must be >= 4")
 		}
+		if err == nil {
+			err = validateWatchProcessMode(&p)
+		}
 		v = p
 	case KeyArrOptions:
 		var p ArrOptions
@@ -1149,6 +1186,23 @@ func validateMuxOptions(p *MuxOptions) error {
 		return nil
 	default:
 		return fmt.Errorf(`output_mode must be %q or %q`, MuxOutputReplace, MuxOutputSeparate)
+	}
+}
+
+// validateWatchProcessMode normalises an absent/empty process_mode to the
+// settled default and rejects anything outside the two-value vocabulary. It is
+// a preference validator, not a transition: no status is written and no queue
+// row changes because of it.
+func validateWatchProcessMode(p *WatchOptions) error {
+	if p.ProcessMode == "" {
+		p.ProcessMode = WatchProcessManual
+	}
+	p.ProcessMode = strings.ToLower(strings.TrimSpace(p.ProcessMode))
+	switch p.ProcessMode {
+	case WatchProcessManual, WatchProcessAutomatic:
+		return nil
+	default:
+		return fmt.Errorf(`process_mode must be %q or %q`, WatchProcessManual, WatchProcessAutomatic)
 	}
 }
 

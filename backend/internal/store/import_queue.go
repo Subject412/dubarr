@@ -388,11 +388,30 @@ func (s *Store) ImportCandidateSummaryByID(ctx context.Context, id int64) (Impor
 // never tag-gated (ADR-0005), so a serialized donor verdict is not evidence
 // about the target.
 func (s *Store) ListPendingImportCandidates(ctx context.Context) ([]ImportCandidateSummary, error) {
-	rows, err := s.DB.QueryContext(ctx, importCandidateSummarySelect+`
-		WHERE iq.status = 'pending_approval'
+	return s.listImportCandidates(ctx, "pending import candidates",
+		` WHERE iq.status = 'pending_approval'
 		ORDER BY iq.created_at, iq.id`)
+}
+
+// ListImportCandidates returns every queue row in the same summary shape as
+// ListPendingImportCandidates, whatever its status, newest queue id last.
+//
+// It is the donor listing's join source: import_queue.source_file_path is
+// UNIQUE, so the caller can map rows by canonical path and attach at most one
+// candidate to each file the watch folder actually holds. It is a SELECT only;
+// no status is inspected or written.
+func (s *Store) ListImportCandidates(ctx context.Context) ([]ImportCandidateSummary, error) {
+	return s.listImportCandidates(ctx, "import candidates", `
+		ORDER BY iq.created_at, iq.id`)
+}
+
+// listImportCandidates runs the shared summary select with whereOrder appended.
+// Both reads scan the rows through the same decoder, so a single row, the
+// pending list and the all-status list can never disagree about the shape.
+func (s *Store) listImportCandidates(ctx context.Context, label, whereOrder string) ([]ImportCandidateSummary, error) {
+	rows, err := s.DB.QueryContext(ctx, importCandidateSummarySelect+whereOrder)
 	if err != nil {
-		return nil, fmt.Errorf("store: list pending import candidates: %w", err)
+		return nil, fmt.Errorf("store: list %s: %w", label, err)
 	}
 	defer rows.Close()
 
@@ -400,12 +419,12 @@ func (s *Store) ListPendingImportCandidates(ctx context.Context) ([]ImportCandid
 	for rows.Next() {
 		c, err := scanImportCandidateSummary(rows)
 		if err != nil {
-			return nil, fmt.Errorf("store: scan pending import candidate: %w", err)
+			return nil, fmt.Errorf("store: scan %s: %w", label, err)
 		}
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: iterate pending import candidates: %w", err)
+		return nil, fmt.Errorf("store: iterate %s: %w", label, err)
 	}
 	return out, nil
 }

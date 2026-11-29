@@ -1249,6 +1249,105 @@ func TestStorageWorkDirVaultContainment(t *testing.T) {
 	}
 }
 
+// TestStorageMediaRootVaultNesting pins #192.1: a media root nested with the
+// vault folder in either direction is refused at save time, through both Set
+// and Apply, with a message naming both paths. The comparison is lexical on
+// cleaned paths (the output_dir/work_dir precedent), so a sibling whose name
+// merely shares a prefix is not a nesting, and an equal path is refused once
+// with the "root inside vault" message.
+func TestStorageMediaRootVaultNesting(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		vault   string
+		root    string
+		wantErr error
+	}{
+		{name: "root inside the vault", vault: "/vault", root: "/vault/library", wantErr: ErrMediaRootInVault},
+		{name: "root inside the vault with a trailing slash", vault: "/vault", root: "/vault/library/", wantErr: ErrMediaRootInVault},
+		{name: "root is the vault", vault: "/vault", root: "/vault", wantErr: ErrMediaRootInVault},
+		{name: "vault inside a root", vault: "/vault/inner", root: "/vault", wantErr: ErrVaultInMediaRoot},
+		{name: "a sibling sharing a prefix is not nested", vault: "/vault", root: "/vaulted"},
+		{name: "an unset vault is not configured", vault: "", root: "/vault/library"},
+		{name: "an empty root is skipped", vault: "/vault", root: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(StoragePaths{
+				VaultDir: tc.vault, WorkDir: "/work", MediaRoots: []string{tc.root},
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			writers := []struct {
+				name  string
+				write func(*Store) error
+			}{
+				{name: "Set", write: func(s *Store) error { return s.Set(ctx, KeyStoragePaths, raw) }},
+				{name: "Apply", write: func(s *Store) error {
+					return s.Apply(ctx, map[string]json.RawMessage{KeyStoragePaths: raw})
+				}},
+			}
+			for _, w := range writers {
+				s := openStore(t)
+				if err := s.Seed(ctx, t.TempDir()); err != nil {
+					t.Fatalf("Seed: %v", err)
+				}
+				err := w.write(s)
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("%s(media root %q, vault %q): %v", w.name, tc.root, tc.vault, err)
+					}
+					continue
+				}
+				if err == nil {
+					t.Fatalf("%s(media root %q, vault %q) was accepted", w.name, tc.root, tc.vault)
+				}
+				for _, want := range []string{filepath.Clean(tc.vault), filepath.Clean(tc.root)} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s error %q does not name %q", w.name, err, want)
+					}
+				}
+				// The rule itself carries a sentinel, so a caller that inspects
+				// the payload can recognise it (normalize wraps with the
+				// ErrInvalidValue sentinel, like every other section).
+				paths := StoragePaths{VaultDir: tc.vault, MediaRoots: []string{tc.root}}
+				if err := validateStorage(&paths); !errors.Is(err, tc.wantErr) {
+					t.Errorf("validateStorage(media root %q, vault %q) = %v, want %v", tc.root, tc.vault, err, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
+// TestStorageNestedMediaRootStillReads pins the other half of #192.1:
+// validation is a write-time gate, exactly like output_dir, so a row that
+// already contains a nested root is still served by Get and All. The projection
+// skips such a root defensively (vaultpath.Folder).
+func TestStorageNestedMediaRootStillReads(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	stored := `{"vault_dir":"/vault","media_roots":["/vault/library"]}`
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, stored, KeyStoragePaths); err != nil {
+		t.Fatalf("write nested row: %v", err)
+	}
+
+	served := decode[StoragePaths](t, mustGet(t, s, ctx, KeyStoragePaths))
+	if len(served.MediaRoots) != 1 || served.MediaRoots[0] != "/vault/library" {
+		t.Fatalf("Get media_roots = %v, want the stored nested root", served.MediaRoots)
+	}
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if got := decode[StoragePaths](t, all[KeyStoragePaths]); len(got.MediaRoots) != 1 {
+		t.Fatalf("All media_roots = %v, want the stored nested root", got.MediaRoots)
+	}
+}
+
 // TestMuxOutputMode covers the mode default and validation: legacy rows are
 // served as "replace", both real modes round-trip and anything else is a 400.
 func TestMuxOutputMode(t *testing.T) {

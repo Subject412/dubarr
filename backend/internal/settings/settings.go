@@ -1172,6 +1172,14 @@ var (
 	// below it. A staged copy there would be reorganised by the next vault
 	// pass, so the setting is refused instead of silently accepted.
 	ErrWorkDirInVault = errors.New("settings: work_dir must not be the vault folder or inside it")
+	// ErrMediaRootInVault reports a storage.paths.media_roots entry that is the
+	// vault root or below it. The projection would file archived audio inside a
+	// library folder the arr manages, so the setting is refused at save time.
+	ErrMediaRootInVault = errors.New("settings: a media root must not be inside the vault folder")
+	// ErrVaultInMediaRoot reports a vault folder inside a configured media
+	// root: the same folder would be both a library the arr owns and the
+	// write-once vault.
+	ErrVaultInMediaRoot = errors.New("settings: the vault folder must not be inside a media root")
 	// ErrStoreUnavailable reports a read against a Store that was never wired
 	// to a database. A nil *Store satisfies every interface that embeds a Get
 	// signature, so the typed-nil seam is stopped here instead of panicking in
@@ -1393,6 +1401,26 @@ func validateStorage(p *StoragePaths) error {
 	if p.WorkDir != "" && p.VaultDir != "" {
 		if err := CheckWorkDirOutsideVault(p.WorkDir, p.VaultDir); err != nil {
 			return err
+		}
+	}
+	// #192.1: a media root nested with the vault (either direction) would make
+	// the projection file archived audio inside an arr-managed library folder.
+	// Lexical on cleaned paths, like output_dir and work_dir; "root inside
+	// vault" is checked first so an equal path reports once, stably.
+	if vaultDir := strings.TrimSpace(p.VaultDir); vaultDir != "" {
+		vault := filepath.Clean(vaultDir)
+		for _, root := range p.MediaRoots {
+			root = strings.TrimSpace(root)
+			if root == "" {
+				continue
+			}
+			root = filepath.Clean(root)
+			if pathWithin(vault, root) {
+				return fmt.Errorf("%w: media root %q is inside the vault folder %q", ErrMediaRootInVault, root, vault)
+			}
+			if pathWithin(root, vault) {
+				return fmt.Errorf("%w: the vault folder %q is inside media root %q", ErrVaultInMediaRoot, vault, root)
+			}
 		}
 	}
 	return nil

@@ -658,6 +658,37 @@ func TestAutoMatchMatchesByTmdbDespiteTitleSpelling(t *testing.T) {
 	}
 }
 
+// TestAutoMatchSharesTheIdentitySeam pins that the auto-match id lookup goes
+// through the same injected read identify uses. A direct store call would leave
+// the counter at zero while still matching, which is exactly the drift the seam
+// exists to prevent.
+func TestAutoMatchSharesTheIdentitySeam(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 42,
+		store.LibraryExternalID{TmdbID: 1315772})
+	queueID := h.seedUnmatchedCandidate(t, "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 1 || keys[0].TmdbID != 1315772 {
+		t.Fatalf("identity seam lookups = %+v, want exactly tmdb 1315772: auto-match bypassed the seam", keys)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.MatchedLibraryCacheID != cacheID {
+		t.Fatalf("row = matched:%v cache:%d, want the id row %d", got.Matched, got.MatchedLibraryCacheID, cacheID)
+	}
+}
+
 // TestAutoMatchByTmdbDoesNotFallBackToTitle pins the strict rule: when arr
 // returned an id, a mirror row that only agrees by title+year is never matched.
 // The recovery is a library refresh, not a spelling guess.

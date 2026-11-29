@@ -130,7 +130,10 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 
 		var matches []store.LibraryCandidate
 		if identityPresent(id) {
-			matches, err = s.store.MatchesByExternalID(ctx, row.InstanceID, mediaType, id)
+			// The same seam identify reads through: one identity lookup
+			// implementation, one counter, so the two paths cannot drift on
+			// which store query an arr id produces.
+			matches, err = s.externalIDMatches(ctx, row.InstanceID, mediaType, id)
 		} else {
 			matches, err = s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaType,
 				parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)

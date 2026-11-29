@@ -1040,10 +1040,15 @@ func TestIdentifyReportsIDLookup(t *testing.T) {
 		h.enableArrConnections(t,
 			settings.ArrConnection{Kind: "sonarr", BaseURL: h.sonarr.URL, Enabled: true},
 		)
-		var lookups int
+		// An unusable id must not reach the identity read at all. The stub fails
+		// the test loudly when invoked — a bare counter stays 0 both when the
+		// route skips the lookup and when it bypasses the seam — and returns a
+		// hit so a bypass cannot hide behind an empty result.
 		h.svc.matchesByExternalID = func(context.Context, int64, string, store.LibraryExternalID) ([]store.LibraryCandidate, error) {
-			lookups++
-			return nil, nil
+			t.Error("an unusable id was looked up: the route bypassed the identity seam")
+			return []store.LibraryCandidate{{
+				ID: 1, Title: "unexpected", Year: 2026, MediaType: "episode",
+			}}, nil
 		}
 		id := h.seedUnmatchedCandidate(t, "Kraina.Lodu.PL.DUB.mkv")
 
@@ -1058,8 +1063,8 @@ func TestIdentifyReportsIDLookup(t *testing.T) {
 		if body.IDLookup {
 			t.Error("id_lookup = true, want false: tvdb alone names a series, not an episode")
 		}
-		if lookups != 0 {
-			t.Errorf("MatchesByExternalID calls = %d, want 0: an unusable id must not be looked up", lookups)
+		if len(body.Candidates) != 0 {
+			t.Errorf("candidates = %+v, want none: an unusable id queries nothing", body.Candidates)
 		}
 	})
 }

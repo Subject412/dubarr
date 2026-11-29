@@ -21,6 +21,8 @@ import {
   type BrowseResponse,
   type CreateSyncJobBody,
   type Health,
+  type LibraryMovieResource,
+  type LibraryRootsInstance,
   type LibrarySearchResponse,
   type LogLevel,
   type LogsQuery,
@@ -63,6 +65,9 @@ export const queryKeys = {
   librarySearch: (q: string) => ['library', 'search', q] as const,
   /** Prefix `['library','health']`; the Library page invalidates it as one key. */
   libraryHealth: ['library', 'health'] as const,
+  /** Both kinds' roots in one read; `useLibraryRoots(kind)` selects its half. */
+  libraryRoots: ['library', 'roots'] as const,
+  libraryMovie: (id: number) => ['library', 'movies', 'detail', id] as const,
   tokens: ['auth', 'tokens'] as const,
   arrConnections: ['settings', 'arr'] as const,
   logs: (query: LogsQuery = {}) => ['logs', query] as const,
@@ -196,6 +201,36 @@ export function useLibraryHealth(): UseQueryResult<LibraryHealthResponse> {
     if (!syncing) syncBaseline.current = null
   }, [syncing])
   return query
+}
+
+/**
+ * One kind's root folders, as the Library page's tabs read them. The endpoint
+ * answers both kinds in one read, so the query key is shared and the page
+ * selects its own half; `undefined` while the read is in flight.
+ */
+export function useLibraryRoots(
+  kind: ArrConnectionKind,
+): UseQueryResult<LibraryRootsInstance | undefined> {
+  return useQuery({
+    queryKey: queryKeys.libraryRoots,
+    queryFn: api.libraryRoots,
+    retry: false,
+    // Human-paced reads and react-query dedupes the two pages: no polling, but
+    // a revisit within half a minute must not re-ask the arr.
+    staleTime: 30_000,
+    select: (data) => data.instances.find((instance) => instance.kind === kind),
+  })
+}
+
+/** One Radarr movie by cache row id for the detail page; 404 is `not_found`. */
+export function useLibraryMovie(id: number): UseQueryResult<LibraryMovieResource> {
+  return useQuery({
+    queryKey: queryKeys.libraryMovie(id),
+    queryFn: () => api.libraryMovie(id),
+    enabled: Number.isInteger(id) && id > 0,
+    retry: false,
+    staleTime: 10_000,
+  })
 }
 
 /**

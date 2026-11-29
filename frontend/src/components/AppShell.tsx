@@ -25,10 +25,18 @@ type NavItem = {
   children?: NavChild[]
 }
 
+/**
+ * Primary navigation. The `NavLink`s below deliberately omit `end`: keeping the
+ * prefix match means `/library/radarr/:id` (and `/library/sonarr/:id`) keeps
+ * the product's own tab active.
+ */
 const navItems: NavItem[] = [
-  { to: '/vault', label: 'Audio Vault', icon: '♫', hint: 'M3' },
+  // "Library" is the audio archive (`/vault`, route unchanged); the arr mirror
+  // is two pages named after the product they read (#193).
+  { to: '/vault', label: 'Library', icon: '♫', hint: 'M3' },
   { to: '/donors', label: 'Donor Queue', icon: '✓' },
-  { to: '/library', label: 'Library', icon: '▤' },
+  { to: '/library/radarr', label: 'Radarr', icon: '▤' },
+  { to: '/library/sonarr', label: 'Sonarr', icon: '▥' },
   { to: '/sync', label: 'Sync Studio', icon: '◉', hint: 'M5' },
   {
     to: '/settings',

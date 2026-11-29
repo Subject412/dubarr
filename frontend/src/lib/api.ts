@@ -463,6 +463,11 @@ export type LibraryMovieResource = {
   available?: boolean
   /** The movie folder. */
   path?: string
+  /**
+   * The arr root folder the last sync recorded for the movie ("" when it
+   * matched no configured root). The Radarr page's tabs split on this value.
+   */
+  root_folder_path?: string
   target_file_path?: string
   has_file?: boolean
   /** 0 until the mirror records a size; the UI hides the column while it is 0. */
@@ -491,6 +496,8 @@ export type LibrarySeriesResource = {
    */
   available?: boolean
   path?: string
+  /** The arr root folder the last sync recorded ("" = no root matched). */
+  root_folder_path?: string
   season_count?: number
   episode_count?: number
   episode_file_count?: number
@@ -540,6 +547,43 @@ export type LibraryPagedResponse<T> = {
   items?: T[]
 }
 
+// --- Library roots (#194) ----------------------------------------------------
+//
+// One tab per folder Radarr/Sonarr reports, read live and merged with the roots
+// the mirror recorded (ADR-0025). Both kinds always come back, radarr first,
+// and every field is always sent. An unreachable arr is a 200 with
+// `reachable:false`, never an error: the recorded roots keep the tabs usable.
+
+/** One root folder, as a tab and in Settings. */
+export type LibraryRoot = {
+  /** Absolute path; "" is the bucket for titles whose root was never recorded. */
+  path: string
+  /** The arr's own accessible flag — independent of Dubarr's `visible`. */
+  arr_accessible: boolean
+  /** Whether the path exists inside Dubarr (a missing mount, not a preference). */
+  visible: boolean
+  free_space: number
+  /** Titles the mirror holds under this root (movies, or distinct series). */
+  titles: number
+  /** The mirror recorded it but the arr no longer reports it. */
+  stale: boolean
+}
+
+/** One kind's answer: configured, reachable, and its roots. */
+export type LibraryRootsInstance = {
+  kind: ArrConnectionKind
+  name: string
+  configured: boolean
+  reachable: boolean
+  /** Scrubbed cause when `reachable` is false; "" otherwise. */
+  error: string
+  roots: LibraryRoot[]
+}
+
+export type LibraryRootsResponse = {
+  instances: LibraryRootsInstance[]
+}
+
 export type LibrarySeasonsResponse = {
   items?: LibrarySeasonResource[]
 }
@@ -557,6 +601,12 @@ export type LibrarySeasonEpisodesResponse = {
 export type LibraryHierarchyQuery = {
   q?: string
   instanceId?: number
+  /**
+   * One root folder's titles. `''` is the bucket for items the mirror recorded
+   * no root for, so the caller must pass it explicitly to select that tab;
+   * omitted means "every root".
+   */
+  rootFolder?: string
   page?: number
   pageSize?: number
   sort?: 'title' | 'year' | 'updated'
@@ -576,6 +626,9 @@ function hierarchyQueryString(query: LibraryHierarchyQuery): string {
   if (query.instanceId != null && query.instanceId > 0) {
     params.set('instanceId', String(query.instanceId))
   }
+  // An empty string is the "no recorded root" bucket, a real filter the server
+  // distinguishes from an absent parameter — so test for undefined, not falsy.
+  if (query.rootFolder !== undefined) params.set('rootFolder', query.rootFolder)
   if (query.page != null) params.set('page', String(query.page))
   if (query.pageSize != null) params.set('pageSize', String(query.pageSize))
   if (query.sort) params.set('sort', query.sort)
@@ -1271,6 +1324,10 @@ export const api = {
     request<LibraryPagedResponse<LibraryMovieResource>>(
       `/api/library/movies${hierarchyQueryString(query)}`,
     ),
+  /** One Radarr movie for the detail page; `id` is the cache row id. */
+  libraryMovie: (id: number) => request<LibraryMovieResource>(`/api/library/movies/${id}`),
+  /** Both arr kinds' root folders, read live and merged with the mirror. */
+  libraryRoots: () => request<LibraryRootsResponse>('/api/library/roots'),
   /** Sonarr as one row per series, aggregated server-side. */
   librarySeries: (query: LibraryHierarchyQuery = {}) =>
     request<LibraryPagedResponse<LibrarySeriesResource>>(

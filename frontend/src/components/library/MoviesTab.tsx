@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Alert, Badge, Button, Card, Input, Select, Spinner } from '../ui'
 import { queryKeys, useDebouncedValue } from '../../lib/hooks'
@@ -10,6 +11,7 @@ import {
   firstSyncError,
   libraryEligibilityOptions,
   libraryEmptyState,
+  libraryItemHref,
   LIBRARY_PAGE_SIZE,
   rescanLibraryItem,
   type LibraryEligibility,
@@ -184,7 +186,12 @@ function MovieTableRow({
   return (
     <tr className="border-b border-ink-800/70 last:border-0">
       <td className="px-4 py-3">
-        <div className="text-sm font-medium text-zinc-100">{movie.title}</div>
+        <Link
+          to={libraryItemHref('radarr', movie.id)}
+          className="text-sm font-medium text-zinc-100 hover:text-accent-300"
+        >
+          {movie.title}
+        </Link>
         <div className="mt-1 flex flex-wrap gap-1">
           <span title="Whether Radarr is monitoring this movie.">
             <Badge tone={movie.monitored ? 'accent' : 'neutral'}>
@@ -242,7 +249,14 @@ function MovieTableRow({
  * from "nothing matched" — and, while it is still loading, shows no empty state
  * at all rather than the wrong one.
  */
-export function MoviesTab({ health }: { health: LibraryHealthResponse | undefined }) {
+export function MoviesTab({
+  health,
+  root,
+}: {
+  health: LibraryHealthResponse | undefined
+  /** The selected root folder's path; "" is the no-recorded-root bucket. */
+  root: string
+}) {
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
   const [eligibility, setEligibility] = useState<LibraryEligibility | ''>('')
@@ -252,10 +266,10 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
   const query = debouncedSearch.trim()
   const filtersActive = query !== '' || eligibility !== ''
 
-  // Changing the search, the verdict or the page size returns to the first
-  // page. Deriving it during render avoids the extra request a post-commit
-  // effect would fire with the stale page.
-  const filterKey = [query, eligibility, pageSize].join('\u0000')
+  // Changing the search, the verdict, the page size or the root tab returns to
+  // the first page. Deriving it during render avoids the extra request a
+  // post-commit effect would fire with the stale page.
+  const filterKey = [root, query, eligibility, pageSize].join('\u0000')
   const [appliedFilterKey, setAppliedFilterKey] = useState(filterKey)
   if (appliedFilterKey !== filterKey) {
     setAppliedFilterKey(filterKey)
@@ -264,8 +278,8 @@ export function MoviesTab({ health }: { health: LibraryHealthResponse | undefine
   const effectivePage = appliedFilterKey === filterKey ? page : 1
 
   const movies = useQuery({
-    queryKey: ['library', 'movies', query, effectivePage, pageSize],
-    queryFn: () => api.libraryMovies({ q: query, page: effectivePage, pageSize }),
+    queryKey: ['library', 'movies', root, query, effectivePage, pageSize],
+    queryFn: () => api.libraryMovies({ q: query, rootFolder: root, page: effectivePage, pageSize }),
     retry: false,
     staleTime: 5_000,
   })

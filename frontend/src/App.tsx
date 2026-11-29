@@ -6,10 +6,13 @@ import { Alert, Button, Spinner } from './components/ui'
 import { UNAUTHORIZED_EVENT, type AuthStatus } from './lib/api'
 import { queryKeys, useAuthStatus, useMe } from './lib/hooks'
 import { ThemeProvider } from './lib/ThemeProvider'
-import { LibraryPage } from './pages/Library'
 import { LoginPage } from './pages/Login'
 import { LogsPage } from './pages/Logs'
 import { DonorsPage } from './pages/Donors'
+import { RadarrPage } from './pages/library/Radarr'
+import { RadarrDetailPage } from './pages/library/RadarrDetail'
+import { SonarrPage } from './pages/library/Sonarr'
+import { SonarrDetailPage } from './pages/library/SonarrDetail'
 import { SettingsPage } from './pages/Settings'
 import { SetupPage } from './pages/Setup'
 import { SyncPage } from './pages/Sync'
@@ -96,13 +99,22 @@ function App() {
         <Route element={<AuthGate />}>
           <Route element={<AppShell />}>
             <Route index element={<Navigate to="/library" replace />} />
-            <Route path="/library" element={<LibraryPage />} />
+            {/*
+              `/vault` is the audio Library; the arr mirror is two pages, one per
+              product, each with a tab per root folder. `/library` is kept as the
+              old bookmark's landing point and redirects to Radarr.
+            */}
+            <Route path="/vault" element={<VaultPage />} />
+            <Route path="/library" element={<Navigate to="/library/radarr" replace />} />
+            <Route path="/library/radarr" element={<RadarrPage />} />
+            <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
+            <Route path="/library/sonarr" element={<SonarrPage />} />
+            <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
             <Route
               path="/donors"
               element={<DonorsPage />}
             />
             <Route path="/queue" element={<Navigate to="/donors" replace />} />
-            <Route path="/vault" element={<VaultPage />} />
             <Route path="/sync" element={<SyncPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/system" element={<SystemPage />} />

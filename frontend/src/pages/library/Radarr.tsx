@@ -1,0 +1,127 @@
+import { Link, useSearchParams } from 'react-router-dom'
+import { Alert, PageHeader, Spinner } from '../../components/ui'
+import { HealthStrip } from '../../components/library/HealthStrip'
+import { RootTabs } from '../../components/library/RootTabs'
+import { MoviesTab } from '../../components/library/MoviesTab'
+import { useLibraryHealth, useLibraryRoots } from '../../lib/hooks'
+import {
+  arrSettingsHref,
+  invisibleRootMessage,
+  noConnectionMessage,
+  noRootsMessage,
+} from '../../lib/library'
+
+/**
+ * The Radarr page (#193): the Radarr mirror as one tab per root folder. Read
+ * only — a tab is a filter on the cache, never an arr write.
+ *
+ * The tab is the `?root=` query parameter because a root is an absolute path; an
+ * unknown value falls back to the first tab instead of an error page.
+ */
+export function RadarrPage() {
+  const roots = useLibraryRoots('radarr')
+  // The tab below reads the same cache entry for its empty states; one query.
+  const health = useLibraryHealth()
+  const [params, setParams] = useSearchParams()
+
+  const instance = roots.data
+  const rootList = instance?.roots ?? []
+  const requested = params.get('root')
+  const active = rootList.find((root) => root.path === requested) ?? rootList[0]
+
+  const selectRoot = (path: string) => {
+    const next = new URLSearchParams(params)
+    next.set('root', path)
+    setParams(next, { replace: true })
+  }
+
+  const header = (
+    <PageHeader
+      title="Radarr"
+      description="Movies from Radarr, one tab per root folder. Dubarr mirrors this library read-only."
+    />
+  )
+
+  if (roots.isLoading) {
+    return (
+      <div>
+        {header}
+        <Spinner label="Loading Radarr root folders" />
+      </div>
+    )
+  }
+
+  if (roots.error) {
+    return (
+      <div>
+        {header}
+        <Alert>Could not read the Radarr root folders: {roots.error.message}</Alert>
+      </div>
+    )
+  }
+
+  if (!instance) {
+    return (
+      <div>
+        {header}
+        <Alert>Could not read the Radarr root folders.</Alert>
+      </div>
+    )
+  }
+
+  if (!instance.configured) {
+    return (
+      <div>
+        {header}
+        <div className="rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-400">
+          <p className="font-medium text-zinc-200">{noConnectionMessage('radarr')}</p>
+          <p className="mt-1">
+            <Link to={arrSettingsHref()} className="text-accent-400 hover:text-accent-300">
+              Add a Radarr connection in Settings
+            </Link>{' '}
+            to mirror the library.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  const unreachable = !instance.reachable
+
+  return (
+    <div>
+      {header}
+      <HealthStrip kind="radarr" />
+
+      {unreachable && (
+        <div className="mb-4">
+          <Alert tone="warning">
+            Could not reach {instance.name}: {instance.error || 'unknown error'}. Showing the root
+            folders recorded at the last sync.
+          </Alert>
+        </div>
+      )}
+
+      {instance.reachable && rootList.length === 0 ? (
+        <div className="rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-400">
+          <p className="font-medium text-zinc-200">{noRootsMessage('radarr')}</p>
+          <p className="mt-1">Dubarr reads the list on the next sync; it never edits it.</p>
+        </div>
+      ) : (
+        rootList.length > 0 && (
+          <>
+            <RootTabs roots={rootList} selected={active?.path ?? ''} onSelect={selectRoot} />
+            <div role="tabpanel" aria-label={`Radarr root folder ${active?.path || 'none recorded'}`}>
+              {active && !active.visible && (
+                <div className="mb-4">
+                  <Alert tone="warning">{invisibleRootMessage('radarr')}</Alert>
+                </div>
+              )}
+              <MoviesTab health={health.data} root={active?.path ?? ''} />
+            </div>
+          </>
+        )
+      )}
+    </div>
+  )
+}

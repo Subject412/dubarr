@@ -15,7 +15,6 @@ func policy() settings.LanguagesPolicy {
 		DonorLanguages:     []string{"pl", "en", "org"},
 		TargetLanguages:    []string{"pl", "org"},
 		ReferenceLanguages: []string{"en", "org"},
-		ExcludeCommentary:  true,
 		ExportMode:         "rule_based",
 	}
 }
@@ -314,5 +313,35 @@ func TestDecideKeepsEveryTrackInOrder(t *testing.T) {
 	}
 	if !got[2].Wanted || got[2].Mux || got[2].Reason != ReasonWantedVaultOnly {
 		t.Errorf("pl = %+v, want archive-only wanted_vault_only (the target already has it)", got[2])
+	}
+}
+
+// TestMuxTrackIsTheFirstSelectedTargetNeed pins the one winner rule: of the
+// tracks that still need the target, the first in selection order is the mux.
+// The listing passes container order, approve the operator's request order.
+func TestMuxTrackIsTheFirstSelectedTargetNeed(t *testing.T) {
+	decisions := []TrackDecision{
+		{Track: probe.AudioTrack{Index: 1}, Wanted: true, Mux: true},
+		{Track: probe.AudioTrack{Index: 2}, Wanted: true, Mux: true},
+		{Track: probe.AudioTrack{Index: 3}, Wanted: true, Mux: false},
+	}
+	tests := []struct {
+		name     string
+		selected []int
+		want     int
+		ok       bool
+	}{
+		{name: "container order picks the first", selected: []int{1, 2, 3}, want: 1, ok: true},
+		{name: "request order decides", selected: []int{3, 2, 1}, want: 2, ok: true},
+		{name: "archive-only selection has no mux", selected: []int{3}, ok: false},
+		{name: "empty selection has no mux", selected: nil, ok: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := MuxTrack(tt.selected, decisions)
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("MuxTrack(%v) = (%d, %v), want (%d, %v)", tt.selected, got, ok, tt.want, tt.ok)
+			}
+		})
 	}
 }

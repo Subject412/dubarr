@@ -96,6 +96,7 @@ const trackReasonLabel: Record<string, string> = {
   wanted_target_and_vault: 'Wanted · target and vault need it',
   wanted_target_only: 'Wanted · target needs it; the vault has it',
   wanted_vault_only: 'Wanted · archive only',
+  wanted_mux_later: 'Wanted · muxed in a later run',
   target_and_vault_have_it: 'Already in the target and the vault',
   already_in_vault_not_target: 'Already in the vault; not a target language',
   not_in_donor_languages: 'Outside donor languages',

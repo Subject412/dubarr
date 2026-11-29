@@ -22,6 +22,10 @@ const (
 	// ReasonWantedVaultOnly: the target already has the language and the vault
 	// does not; the track is archived only and never muxed.
 	ReasonWantedVaultOnly Reason = "wanted_vault_only"
+	// ReasonWantedMuxLater: the target needs the language, but another wanted
+	// track wins this approval's one mux slot. The track is archived now and
+	// muxed in a later run from the vault.
+	ReasonWantedMuxLater Reason = "wanted_mux_later"
 	// ReasonTargetAndVaultHaveIt: both already hold the language; nothing to do.
 	ReasonTargetAndVaultHaveIt Reason = "target_and_vault_have_it"
 	// ReasonAlreadyInVaultNotTarget: the vault holds it and the language is not
@@ -156,6 +160,28 @@ func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original
 		out[i].Reason = ReasonDuplicateLanguage
 	}
 	return out
+}
+
+// MuxTrack returns the stream index that becomes an approval's one mux track:
+// the first entry of selected whose decision still needs the target. selected
+// is the selection order — the operator's request order at approve, and
+// container order for the listing, which is the page's default selection. It is
+// the one winner rule approve and the listing share, so the track the page
+// labels "mux" is the track approve records as the mux. A target-needing track
+// that does not win is archived now and muxed in a later run.
+func MuxTrack(selected []int, decisions []TrackDecision) (int, bool) {
+	muxable := make(map[int]bool, len(decisions))
+	for _, decision := range decisions {
+		if decision.Mux {
+			muxable[decision.Track.Index] = true
+		}
+	}
+	for _, index := range selected {
+		if muxable[index] {
+			return index, true
+		}
+	}
+	return 0, false
 }
 
 // betterTrack reports whether a is the better track of its language: more

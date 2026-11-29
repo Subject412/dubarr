@@ -435,9 +435,26 @@ func statusReason(state donor.State, row store.ImportCandidateSummary) string {
 
 // watchTracks flattens the donor decisions into the listing's track table. The
 // order is container order, so the page and approve address the same indexes.
+//
+// Exactly one track carries mux:true: the one approve would mux for the page's
+// default selection (the wanted tracks in container order), chosen by the
+// shared donor.MuxTrack rule. A second target-needing track would otherwise
+// claim a mux approve never records, so it is demoted and labelled as muxed in
+// a later run.
 func watchTracks(decisions []donor.TrackDecision) []WatchFileTrack {
+	order := make([]int, len(decisions))
+	for i, decision := range decisions {
+		order[i] = decision.Track.Index
+	}
+	winner, _ := donor.MuxTrack(order, decisions)
+
 	out := make([]WatchFileTrack, 0, len(decisions))
 	for _, decision := range decisions {
+		mux := decision.Mux && decision.Track.Index == winner
+		reason := decision.Reason
+		if decision.Mux && !mux {
+			reason = donor.ReasonWantedMuxLater
+		}
 		out = append(out, WatchFileTrack{
 			StreamIndex:       decision.Track.Index,
 			Language:          decision.Language,
@@ -447,11 +464,11 @@ func watchTracks(decisions []donor.TrackDecision) []WatchFileTrack {
 			Channels:          decision.Track.Channels,
 			ChannelLayout:     decision.Track.ChannelLayout,
 			Wanted:            decision.Wanted,
-			Mux:               decision.Mux,
+			Mux:               mux,
 			ReuseVaultTrackID: decision.ReuseVaultTrackID,
 			TargetHas:         decision.TargetHas,
 			VaultHas:          decision.VaultHas,
-			Reason:            string(decision.Reason),
+			Reason:            string(reason),
 		})
 	}
 	return out

@@ -30,6 +30,19 @@ func (h *harness) setWatchDir(t *testing.T, dir string) {
 	}
 }
 
+// setLanguagesPolicy writes languages.policy through the settings store, the
+// way the card does, so the selection reads a real section.
+func (h *harness) setLanguagesPolicy(t *testing.T, policy settings.LanguagesPolicy) {
+	t.Helper()
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatalf("marshal languages policy: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyLanguagesPolicy, raw); err != nil {
+		t.Fatalf("set languages policy: %v", err)
+	}
+}
+
 // writeWatchFile creates one media file under dir and returns its canonical
 // path, which is the key the scanner records and the listing joins on.
 func writeWatchFile(t *testing.T, dir, name string, size int) string {
@@ -399,6 +412,110 @@ func TestWatchFilesReportsReadyMovie(t *testing.T) {
 	}
 	if h.probeCalls != 1 {
 		t.Errorf("probe calls = %d, want exactly one", h.probeCalls)
+	}
+}
+
+// twoWantedLanguages seeds a donor whose Polish and English tracks the target
+// lacks and the policy targets, so both tracks are wanted and target-needing.
+func (h *harness) twoWantedLanguages(t *testing.T) (string, int64) {
+	t.Helper()
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	h.setLanguagesPolicy(t, settings.LanguagesPolicy{
+		DonorLanguages:     []string{"pl", "en"},
+		TargetLanguages:    []string{"pl", "en"},
+		ReferenceLanguages: []string{"en"},
+		ExportMode:         "rule_based",
+	})
+	path, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.MK.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, id, cacheID)
+	// The target holds neither donor language; arr reports only one.
+	if _, err := h.db.Exec(
+		`UPDATE arr_library_cache SET audio_languages_json = '["fr"]' WHERE id = ?`, cacheID); err != nil {
+		t.Fatalf("set target languages: %v", err)
+	}
+	return path, id
+}
+
+// TestWatchFilesMarksOneMuxWinner: both donor languages are wanted for the
+// target, but one approval records one mux. The listing marks exactly the track
+// approve would mux and tells the other it is muxed in a later run, instead of
+// labelling two tracks "mux" when only one can be.
+func TestWatchFilesMarksOneMuxWinner(t *testing.T) {
+	h := newHarness(t)
+	h.twoWantedLanguages(t)
+
+	candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	if len(candidate.Tracks) != 2 {
+		t.Fatalf("tracks = %+v, want the donor's two tracks", candidate.Tracks)
+	}
+	winner, later := candidate.Tracks[0], candidate.Tracks[1]
+	if winner.StreamIndex != 1 || !winner.Wanted || !winner.Mux ||
+		winner.Reason != string(donor.ReasonWantedTargetAndVault) {
+		t.Errorf("first target-needing track = %+v, want wanted+mux as the winner", winner)
+	}
+	if later.StreamIndex != 2 || !later.Wanted || later.Mux ||
+		later.Reason != string(donor.ReasonWantedMuxLater) {
+		t.Errorf("second target-needing track = %+v, want wanted but not mux, reason %q",
+			later, donor.ReasonWantedMuxLater)
+	}
+	muxes := 0
+	for _, track := range candidate.Tracks {
+		if track.Mux {
+			muxes++
+		}
+	}
+	if muxes != 1 {
+		t.Errorf("tracks with mux:true = %d, want exactly one", muxes)
+	}
+}
+
+// TestApproveMuxesTheListedWinner binds the two projections: approving what the
+// listing marked wanted records the mux on the same stream the listing called
+// mux, and on no other.
+func TestApproveMuxesTheListedWinner(t *testing.T) {
+	h := newHarness(t)
+	_, id := h.twoWantedLanguages(t)
+
+	candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	type requestTrack struct {
+		StreamIndex int    `json:"stream_index"`
+		LangISO2    string `json:"lang_iso2"`
+	}
+	requested := make([]requestTrack, 0, len(candidate.Tracks))
+	listedMux := 0
+	for _, track := range candidate.Tracks {
+		if track.Mux {
+			listedMux = track.StreamIndex
+		}
+		if track.Wanted {
+			requested = append(requested, requestTrack{StreamIndex: track.StreamIndex, LangISO2: track.Language})
+		}
+	}
+	body, err := json.Marshal(map[string]any{"tracks": requested})
+	if err != nil {
+		t.Fatalf("marshal approve body: %v", err)
+	}
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve", string(body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	got := h.selectedTracks(t, id)
+	muxes := 0
+	approvedMux := 0
+	for _, entry := range got {
+		if entry.Mux {
+			muxes++
+			approvedMux = entry.StreamIndex
+		}
+	}
+	if muxes != 1 {
+		t.Fatalf("selection %+v has %d mux entries, want exactly one", got, muxes)
+	}
+	if listedMux == 0 || approvedMux != listedMux {
+		t.Errorf("approve muxed stream %d, the listing marked %d", approvedMux, listedMux)
 	}
 }
 

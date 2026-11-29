@@ -287,8 +287,15 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	targetKnown := len(target.AudioLanguages) > 0
 	decisions := donor.Decide(media.Tracks, policy, target.OriginalLanguage, target.AudioLanguages, targetKnown, vault)
 
+	requested := make([]int, 0, len(req.Tracks))
+	for _, want := range req.Tracks {
+		requested = append(requested, want.StreamIndex)
+	}
+	// The one mux slot goes to the same track the listing marks: the shared
+	// rule, over the order the operator requested.
+	muxIndex, hasMux := donor.MuxTrack(requested, decisions)
+
 	selection := make([]store.ImportTrackSelection, 0, len(req.Tracks))
-	muxAssigned := false
 	seen := make(map[int]struct{}, len(req.Tracks))
 	for _, want := range req.Tracks {
 		if _, dup := seen[want.StreamIndex]; dup {
@@ -330,14 +337,10 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		mux := decision.Mux && !muxAssigned
-		if mux {
-			muxAssigned = true
-		}
 		selection = append(selection, store.ImportTrackSelection{
 			StreamIndex:       decision.Track.Index,
 			LangISO2:          decision.Language,
-			Mux:               mux,
+			Mux:               hasMux && decision.Track.Index == muxIndex,
 			ReuseVaultTrackID: decision.ReuseVaultTrackID,
 		})
 	}

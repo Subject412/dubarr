@@ -3,6 +3,7 @@ package watch
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -177,4 +178,63 @@ func TestListFilesStopsOnCancelledContext(t *testing.T) {
 	if _, _, err := ListFiles(ctx, root); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ListFiles with a cancelled context = %v, want context.Canceled", err)
 	}
+}
+
+// TestListFilesDedupesCanonicalPaths pins the one-row-per-file rule: a real
+// file and any number of symlink aliases inside the root resolve to the same
+// canonical path, which is what the listing keys import_queue on. It also pins
+// the root sentinels the handler turns into one short sentence each.
+func TestListFilesDedupesCanonicalPaths(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "Shrek (2001) PL.DUB.mkv")
+	writeWatchFile(t, real, 10)
+	for _, alias := range []string{"Shrek alias.mkv", filepath.Join("aliases", "Shrek again.mkv")} {
+		link := filepath.Join(root, alias)
+		if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+			t.Fatalf("mkdir alias dir: %v", err)
+		}
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatalf("symlink %s: %v", alias, err)
+		}
+	}
+
+	entries, errs, err := ListFiles(context.Background(), root)
+	if err != nil || len(errs) != 0 {
+		t.Fatalf("ListFiles = (err=%v, per-file=%v)", err, errs)
+	}
+	want := filepath.Join(mustEvalSymlinks(t, root), "Shrek (2001) PL.DUB.mkv")
+	if len(entries) != 1 || entries[0].Path != want {
+		t.Fatalf("entries = %v, want one canonical entry %s", pathsOf(entries), want)
+	}
+
+	missing := filepath.Join(t.TempDir(), "not-there")
+	if _, _, err := ListFiles(context.Background(), missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing root error = %v, want fs.ErrNotExist", err)
+	}
+	file := filepath.Join(t.TempDir(), "root-file.mkv")
+	writeWatchFile(t, file, 1)
+	if _, _, err := ListFiles(context.Background(), file); !errors.Is(err, ErrWatchRootNotDir) {
+		t.Errorf("file-as-root error = %v, want ErrWatchRootNotDir", err)
+	}
+	if os.Geteuid() == 0 {
+		t.Log("running as root: skipping the unreadable-root sentinel")
+		return
+	}
+	closed := t.TempDir()
+	if err := os.Chmod(closed, 0o000); err != nil {
+		t.Fatalf("chmod unreadable root: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+	if _, _, err := ListFiles(context.Background(), closed); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("unreadable root error = %v, want fs.ErrPermission", err)
+	}
+}
+
+func mustEvalSymlinks(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("EvalSymlinks %s: %v", path, err)
+	}
+	return resolved
 }

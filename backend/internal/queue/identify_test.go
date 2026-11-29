@@ -16,6 +16,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
 	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -104,6 +105,17 @@ func newIdentifyHarness(t *testing.T, fx arrmock.Fixtures, timeout time.Duration
 			string(sonarrBlob): sonarrSrv.APIKey(),
 		},
 		IdentifyTimeout: timeout,
+		// Match returns the donor listing's state, which probes an identified
+		// movie donor. A deterministic fake keeps the route off the host's
+		// ffprobe.
+		Prober: probe.New(probe.Dependencies{
+			FFprobePath: "ffprobe",
+			LookPath:    func(string) (string, error) { return "ffprobe", nil },
+			Run: func(context.Context, string, ...string) ([]byte, error) {
+				return []byte(harnessProbeJSON), nil
+			},
+			CacheSize: -1,
+		}),
 		RequireAdmin: func(h http.Handler) http.Handler {
 			return h
 		},
@@ -188,6 +200,11 @@ func (h *identifyHarness) linkCandidate(t *testing.T, queueID, cacheID int64) {
 func (h *identifyHarness) seedCandidateWithTarget(t *testing.T, filename string) int64 {
 	t.Helper()
 	source := filepath.Join(t.TempDir(), filename)
+	// The shared donor projection probes the dropped file, so the donor has to
+	// exist on disk for a matched movie to reach a probed state.
+	if err := os.WriteFile(source, []byte("donor"), 0o644); err != nil {
+		t.Fatalf("write donor source: %v", err)
+	}
 	st := &store.Store{DB: h.db}
 	created, err := st.RecordImportCandidate(context.Background(), source, filename, 42)
 	if err != nil || !created {

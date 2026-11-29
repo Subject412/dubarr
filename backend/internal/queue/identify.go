@@ -345,8 +345,19 @@ func (s *Service) handleMatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queue item not found")
 		return
 	}
-	state, reason := s.donorStateFor(row)
-	writeJSON(w, http.StatusOK, matchResponse{State: string(state), StateReason: reason})
+	// The returned state is the same shared projection the donor listing uses,
+	// so the pick a card just made and the list it returns to agree. The vault
+	// languages matter to the set difference; an unmatched row has none.
+	vault := map[string]int64{}
+	if row.Matched && row.MatchedLibraryCacheID > 0 {
+		vault, err = s.store.VaultTracksForTarget(ctx, row.MatchedLibraryCacheID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
+			return
+		}
+	}
+	view := s.donorStateFor(ctx, row, s.languagesPolicy(ctx), vault)
+	writeJSON(w, http.StatusOK, matchResponse{State: string(view.State), StateReason: view.Reason})
 }
 
 // writeMatchError maps the match store sentinels onto the route's statuses. The

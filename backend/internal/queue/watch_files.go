@@ -1,26 +1,58 @@
 package queue
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	"github.com/Subject412/dubarr/backend/internal/watch"
 )
 
+// watchProbeTimeout bounds the one ffprobe read the listing performs per
+// identified movie donor. The donor is a local watch-folder file, and a page
+// load must still answer when one file makes ffprobe hang.
+const watchProbeTimeout = 5 * time.Second
+
+// WatchFileTrack is one probed audio track of the donor with the set-difference
+// verdict for it. It mirrors donor.TrackDecision, flattened for the page.
+type WatchFileTrack struct {
+	// StreamIndex is ffprobe's container-wide stream index, which approve and
+	// the extraction worker address.
+	StreamIndex int `json:"stream_index"`
+	// Language is the normalised ISO 639-1 code, "" when untagged;
+	// LanguageRaw is the tag the file actually carries.
+	Language    string `json:"language"`
+	LanguageRaw string `json:"language_raw"`
+	Title       string `json:"title"`
+	Codec       string `json:"codec"`
+	Channels    int    `json:"channels"`
+	// ChannelLayout is ffprobe's layout ("5.1", "stereo"), not a channel count.
+	ChannelLayout     string `json:"channel_layout"`
+	Wanted            bool   `json:"wanted"`
+	Mux               bool   `json:"mux"`
+	ReuseVaultTrackID int64  `json:"reuse_vault_track_id"`
+	TargetHas         bool   `json:"target_has"`
+	VaultHas          bool   `json:"vault_has"`
+	// Reason is the closed donor.Reason vocabulary; the UI labels it and never
+	// has to invent a sentence from track data.
+	Reason string `json:"reason"`
+}
+
 // WatchFileCandidate is the import_queue row attached to one watch-folder file.
 // Its ID is the candidate the existing approve/reject/match routes act on.
-//
-// State/StateReason are the donor state projection. Phase 4 keeps this
-// structural (status, identity, series, target); Phase 5 adds the probe and the
-// per-track table to this same listing.
 type WatchFileCandidate struct {
 	ID     int64  `json:"id"`
 	Status string `json:"status"`
@@ -40,6 +72,23 @@ type WatchFileCandidate struct {
 	TargetFilename  string `json:"target_filename"`
 	TargetPath      string `json:"target_path"`
 	ParseConfidence string `json:"parse_confidence,omitempty"`
+	// ParsedTitle/ParsedYear are what arr made of the dropped filename; they
+	// are what a not-in-library row shows in place of a library title.
+	ParsedTitle string `json:"parsed_title"`
+	ParsedYear  int    `json:"parsed_year"`
+	// TargetLanguages are the target's audio languages from the arr mirror;
+	// TargetLanguagesKnown is false when arr reported none (the selection then
+	// assumes the target lacks every language).
+	TargetLanguages      []string `json:"target_languages"`
+	TargetLanguagesKnown bool     `json:"target_languages_known"`
+	// VaultLanguages are the languages the vault already holds for the title.
+	VaultLanguages []string `json:"vault_languages"`
+	// Tracks is the per-track set difference. It is [] for a non-identified,
+	// series, target-missing, unreadable or post-approval row.
+	Tracks []WatchFileTrack `json:"tracks"`
+	// ErrorMessage is the recorded extraction error a failed row shows
+	// verbatim; empty otherwise.
+	ErrorMessage string `json:"error_message,omitempty"`
 }
 
 // WatchFileItem is one file currently in the Watch Folder. Candidate is nil
@@ -55,23 +104,27 @@ type WatchFileItem struct {
 
 // WatchFilesResponse is the disk-driven donor listing. Configured is false when
 // storage.paths.watch_dir is blank; ScanError is a human sentence for a
-// configured-but-unreadable root or a per-file warning, and never makes the
-// request fail.
+// configured-but-unreadable root or a per-file warning, PolicyError is a human
+// sentence for an unreadable languages policy (the listing falls back to the
+// shipped defaults). Neither ever makes the request fail.
 type WatchFilesResponse struct {
-	WatchDir   string          `json:"watch_dir"`
-	Configured bool            `json:"configured"`
-	ScanError  string          `json:"scan_error"`
-	Items      []WatchFileItem `json:"items"`
+	WatchDir    string          `json:"watch_dir"`
+	Configured  bool            `json:"configured"`
+	ScanError   string          `json:"scan_error"`
+	PolicyError string          `json:"policy_error"`
+	Items       []WatchFileItem `json:"items"`
 }
 
 // handleWatchFiles lists every supported media file currently under the
 // configured watch folder and attaches its import_queue candidate when one
 // exists.
 //
-// The listing is a read: it walks the disk once and issues one SELECT for the
-// candidate map. It never scans, records, updates or deletes a row, so a file
-// whose row is gone still appears (as not picked up) and a ghost row whose file
-// is gone is absent by construction (rendering is keyed by the walk).
+// The listing is a read: it walks the disk once, issues one SELECT for the
+// candidate map and one batched SELECT for the vault languages, and probes only
+// a matched movie whose target is a regular file. It never scans, records,
+// updates or deletes a row, so a file whose row is gone still appears (as not
+// picked up) and a ghost row whose file is gone is absent by construction
+// (rendering is keyed by the walk).
 func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
@@ -90,13 +143,25 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.Configured = true
 
+	// The selection needs a policy to mean anything; an unreadable one must
+	// still render the list, so it falls back to the shipped defaults and says
+	// so beside the list.
+	policy, policyErr := s.languagesPolicyWithError(r.Context())
+	resp.PolicyError = policyErr
+
 	files, warnings, err := watch.ListFiles(r.Context(), watchDir)
 	if err != nil {
+		slog.Default().Debug("queue: watch listing could not read the watch folder",
+			"component", "queue", "watch_dir", watchDir, "error", err)
 		// A malformed or unreachable watch folder is a state the page explains,
 		// not a broken API: 200 with the sentence and no items.
-		resp.ScanError = fmt.Sprintf("could not read the watch folder: %v", err)
+		resp.ScanError = scanErrorSentence(watchDir, err)
 		writeJSON(w, http.StatusOK, resp)
 		return
+	}
+	for _, warning := range warnings {
+		slog.Default().Debug("queue: watch listing skipped an item",
+			"component", "queue", "error", warning)
 	}
 	if len(warnings) > 0 {
 		resp.ScanError = scanWarning(warnings)
@@ -111,8 +176,19 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	// canonical path. Rows for paths that no longer exist are simply never
 	// looked up: the walk decides what is rendered.
 	byPath := make(map[string]store.ImportCandidateSummary, len(rows))
+	cacheIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		byPath[row.SourceFilePath] = row
+		if row.Status == "pending_approval" && row.Matched && row.MatchedLibraryCacheID > 0 {
+			cacheIDs = append(cacheIDs, row.MatchedLibraryCacheID)
+		}
+	}
+	// One batched vault read for the whole page, never one per file: the
+	// selection only needs the languages the vault holds for each title.
+	vault, err := s.store.VaultTracksForLibraryIDs(r.Context(), cacheIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
+		return
 	}
 
 	items := make([]WatchFileItem, 0, len(files))
@@ -124,7 +200,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: file.ModTime.UTC().Format(time.RFC3339),
 		}
 		if row, ok := byPath[file.Path]; ok {
-			item.Candidate = s.watchFileCandidate(row)
+			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID])
 		}
 		items = append(items, item)
 	}
@@ -153,22 +229,41 @@ func (s *Service) watchDir(r *http.Request) (string, error) {
 	return strings.TrimSpace(paths.WatchDir), nil
 }
 
+// donorView is the shared projection of one queue row: the donor state, its
+// sentence, the per-track set difference and the languages it was derived from.
+// It is a value, not a second status: nothing here is written anywhere.
+type donorView struct {
+	State                donor.State
+	Reason               string
+	Tracks               []WatchFileTrack
+	TargetLanguages      []string
+	TargetLanguagesKnown bool
+	VaultLanguages       []string
+}
+
 // watchFileCandidate projects one queue row onto the listing shape.
-func (s *Service) watchFileCandidate(row store.ImportCandidateSummary) *WatchFileCandidate {
-	state, reason := s.donorStateFor(row)
+func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) *WatchFileCandidate {
+	view := s.donorStateFor(ctx, row, policy, vault)
 	candidate := &WatchFileCandidate{
-		ID:              row.ID,
-		Status:          row.Status,
-		Matched:         row.Matched,
-		State:           string(state),
-		StateReason:     reason,
-		LibraryTitle:    row.LibraryTitle,
-		Year:            row.Year,
-		MediaType:       row.MediaType,
-		SeasonNumber:    row.SeasonNumber,
-		EpisodeNumber:   row.EpisodeNumber,
-		TargetPath:      row.TargetPath,
-		ParseConfidence: row.ParseConfidence,
+		ID:                   row.ID,
+		Status:               row.Status,
+		Matched:              row.Matched,
+		State:                string(view.State),
+		StateReason:          view.Reason,
+		LibraryTitle:         row.LibraryTitle,
+		Year:                 row.Year,
+		MediaType:            row.MediaType,
+		SeasonNumber:         row.SeasonNumber,
+		EpisodeNumber:        row.EpisodeNumber,
+		TargetPath:           row.TargetPath,
+		ParseConfidence:      row.ParseConfidence,
+		ParsedTitle:          row.ParsedTitle,
+		ParsedYear:           row.ParsedYear,
+		TargetLanguages:      view.TargetLanguages,
+		TargetLanguagesKnown: view.TargetLanguagesKnown,
+		VaultLanguages:       view.VaultLanguages,
+		Tracks:               view.Tracks,
+		ErrorMessage:         row.ErrorMessage,
 	}
 	if strings.TrimSpace(row.TargetPath) != "" {
 		candidate.TargetFilename = filepath.Base(row.TargetPath)
@@ -179,40 +274,144 @@ func (s *Service) watchFileCandidate(row store.ImportCandidateSummary) *WatchFil
 // donorStateFor projects the donor state of one row. It is the one shared
 // projection handleMatch and the listing use, so the two can never disagree.
 //
-// Phase 4 answer: persisted status is terminal/approved, otherwise identity,
-// series and target decide. The probe and the per-track table arrive with the
-// Phase 5 listing; a matched movie with a target is approvable now because the
-// donor is the dropped file.
-func (s *Service) donorStateFor(row store.ImportCandidateSummary) (donor.State, string) {
+// Precedence is the state model's: persisted status first (terminal and
+// approved are final projections), then pending identity, series, target,
+// probe, wanted. The probe runs only for a matched movie whose target is a
+// regular file; every other pending row is answered without touching ffprobe.
+// vault is the languages the vault already holds for this row's title, keyed by
+// language; it is empty for an unmatched row.
+func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) donorView {
+	view := donorView{
+		Tracks:          []WatchFileTrack{},
+		TargetLanguages: decodeLanguageList(row.AudioLanguages),
+		VaultLanguages:  sortedLanguages(vault),
+	}
+	view.TargetLanguagesKnown = len(view.TargetLanguages) > 0
+
 	if row.Status != "pending_approval" {
 		state := donor.Derive(donor.Observation{HasRow: true, Status: row.Status})
-		return state, statusReason(state, row)
+		view.State, view.Reason = state, statusReason(state, row)
+		return view
 	}
-	if !row.Matched {
-		switch donor.IdentityOutcome(row.IdentityOutcome) {
-		case donor.IdentityNotInLibrary:
-			return donor.StateNotInLibrary, "Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item."
-		case donor.IdentityExact:
-			// Identity proved but the row lost its match; the next read shows it.
-		default:
-			return donor.StateNotIdentified, "arr has not proved a title; identify it or match it manually."
-		}
-	}
+
 	parsedType := row.ParsedMediaType
 	if parsedType == "" {
 		parsedType = row.MediaType
 	}
+	if !row.Matched {
+		if donor.IdentityOutcome(row.IdentityOutcome) == donor.IdentityNotInLibrary {
+			view.State = donor.StateNotInLibrary
+			view.Reason = "Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item."
+			return view
+		}
+		// No match yet: whether arr never parsed the name, was ambiguous or is
+		// unavailable, the way forward is identify or a manual match.
+		view.State = donor.StateNotIdentified
+		view.Reason = "arr has not proved a title; identify it or match it manually."
+		return view
+	}
 	if parsedType == "episode" || parsedType == "series" {
-		return donor.StateSeriesUnsupported, "Series donors are not yet supported. This file stays in the queue; reject it to clear it."
+		view.State = donor.StateSeriesUnsupported
+		view.Reason = "Series donors are not yet supported. This file stays in the queue; reject it to clear it."
+		return view
 	}
-	if strings.TrimSpace(row.TargetPath) == "" {
-		return donor.StateTargetMissing, "The matched target file is missing; refresh the library."
+	if !isRegularFile(row.TargetPath) {
+		view.State = donor.StateTargetMissing
+		view.Reason = "The matched target file is missing; refresh the library."
+		return view
 	}
-	info, err := os.Stat(row.TargetPath)
-	if err != nil || !info.Mode().IsRegular() {
-		return donor.StateTargetMissing, "The matched target file is missing; refresh the library."
+
+	probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
+	defer cancel()
+	media, err := s.prober.Probe(probeCtx, row.SourceFilePath)
+	if err != nil {
+		slog.Default().Debug("queue: donor probe failed",
+			"component", "queue", "queue_id", row.ID, "path", row.SourceFilePath, "error", err)
+		view.State = donor.StateDonorUnreadable
+		view.Reason = "ffprobe could not read this donor file."
+		return view
 	}
-	return donor.StateReady, "Ready to approve."
+
+	decisions := donor.Decide(media.Tracks, policy, row.OriginalLanguage,
+		view.TargetLanguages, view.TargetLanguagesKnown, vault)
+	view.Tracks = watchTracks(decisions)
+	view.State = donor.Derive(donor.Observation{
+		HasRow:          true,
+		Status:          row.Status,
+		Identity:        donor.IdentityExact,
+		ParsedMediaType: parsedType,
+		TargetExists:    true,
+		Tracks:          decisions,
+	})
+	view.Reason = probedReason(view.State, row, decisions)
+	return view
+}
+
+// probedReason words the two states only a probe can produce. Every other
+// state was answered with its sentence before the probe ran.
+func probedReason(state donor.State, row store.ImportCandidateSummary, decisions []donor.TrackDecision) string {
+	switch state {
+	case donor.StateReady:
+		wanted := 0
+		for _, decision := range decisions {
+			if decision.Wanted {
+				wanted++
+			}
+		}
+		verb := "are"
+		if wanted == 1 {
+			verb = "is"
+		}
+		return fmt.Sprintf("%d of %d donor tracks %s wanted.", wanted, len(decisions), verb)
+	case donor.StateNothingWanted:
+		return "Nothing to take: " + nothingWantedDetail(decisions) + "."
+	default:
+		return statusReason(state, row)
+	}
+}
+
+// nothingWantedDetail is the human half of the nothing-wanted sentence: one
+// clause per track that explained itself, so the row says why instead of just
+// "nothing". A wanted track cannot appear here.
+func nothingWantedDetail(decisions []donor.TrackDecision) string {
+	parts := make([]string, 0, len(decisions))
+	for _, decision := range decisions {
+		if phrase := reasonPhrase(decision); phrase != "" {
+			parts = append(parts, phrase)
+		}
+	}
+	if len(parts) == 0 {
+		return "the donor has no track the policy may take"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// reasonPhrase words one not-wanted track reason. The wanted reasons return ""
+// because a nothing-wanted sentence never carries one.
+func reasonPhrase(decision donor.TrackDecision) string {
+	name := probe.LanguageName(decision.Language)
+	if name == "" {
+		name = decision.Language
+	}
+	switch decision.Reason {
+	case donor.ReasonTargetAndVaultHaveIt:
+		return "the target and the vault already have " + name
+	case donor.ReasonAlreadyInVaultNotTarget:
+		return "the vault already has " + name + " and it is not a target language"
+	case donor.ReasonNotInDonorLanguages:
+		return name + " is not in donor languages"
+	case donor.ReasonCommentary:
+		if name == "" {
+			return "a commentary track"
+		}
+		return "the " + name + " track is commentary"
+	case donor.ReasonUntagged:
+		return "an untagged track"
+	case donor.ReasonDuplicateLanguage:
+		return "a duplicate " + name + " track"
+	default:
+		return ""
+	}
 }
 
 // statusReason is the short sentence for a post-approval or terminal state.
@@ -234,14 +433,102 @@ func statusReason(state donor.State, row store.ImportCandidateSummary) string {
 	}
 }
 
+// watchTracks flattens the donor decisions into the listing's track table. The
+// order is container order, so the page and approve address the same indexes.
+func watchTracks(decisions []donor.TrackDecision) []WatchFileTrack {
+	out := make([]WatchFileTrack, 0, len(decisions))
+	for _, decision := range decisions {
+		out = append(out, WatchFileTrack{
+			StreamIndex:       decision.Track.Index,
+			Language:          decision.Language,
+			LanguageRaw:       decision.Track.Language,
+			Title:             decision.Track.Title,
+			Codec:             decision.Track.Codec,
+			Channels:          decision.Track.Channels,
+			ChannelLayout:     decision.Track.ChannelLayout,
+			Wanted:            decision.Wanted,
+			Mux:               decision.Mux,
+			ReuseVaultTrackID: decision.ReuseVaultTrackID,
+			TargetHas:         decision.TargetHas,
+			VaultHas:          decision.VaultHas,
+			Reason:            string(decision.Reason),
+		})
+	}
+	return out
+}
+
+// isRegularFile reports whether path names a regular file. An empty path, a
+// missing file and a directory all mean "no target to pair a donor with".
+func isRegularFile(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// decodeLanguageList reads arr_library_cache.audio_languages_json into the
+// normalised ISO 639-1 codes the selection compares. An empty, malformed or
+// unknown-only column is an empty list, which the caller reports as "target
+// languages unknown" rather than as "the target has nothing".
+func decodeLanguageList(raw string) []string {
+	out := []string{}
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	var codes []string
+	if err := json.Unmarshal([]byte(raw), &codes); err != nil {
+		return out
+	}
+	seen := make(map[string]struct{}, len(codes))
+	for _, code := range codes {
+		normalised := probe.ISO639_1(code)
+		if normalised == "" {
+			continue
+		}
+		if _, duplicate := seen[normalised]; duplicate {
+			continue
+		}
+		seen[normalised] = struct{}{}
+		out = append(out, normalised)
+	}
+	return out
+}
+
+// sortedLanguages returns the vault map's languages in a stable order, so the
+// response is deterministic.
+func sortedLanguages(vault map[string]int64) []string {
+	out := make([]string, 0, len(vault))
+	for lang := range vault {
+		out = append(out, lang)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// scanErrorSentence turns a failed watch-root read into one human sentence. It
+// classifies the error instead of printing it: a Go error chain names packages
+// and paths the operator cannot act on, while each case here names the one
+// thing to fix. The raw error is logged at debug by the caller.
+func scanErrorSentence(watchDir string, err error) string {
+	switch {
+	case errors.Is(err, watch.ErrWatchRootNotDir):
+		return fmt.Sprintf("Watch folder %s is not a directory.", watchDir)
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Sprintf("Watch folder %s does not exist.", watchDir)
+	case errors.Is(err, fs.ErrPermission):
+		return fmt.Sprintf("Watch folder %s is not readable.", watchDir)
+	default:
+		return fmt.Sprintf("Watch folder %s could not be read.", watchDir)
+	}
+}
+
 // scanWarning renders per-file walk errors as one human sentence. The listing
 // still returns every file it could see; the sentence only says something was
-// skipped.
+// skipped, and never carries the raw error chain.
 func scanWarning(warnings []error) string {
-	parts := make([]string, 0, len(warnings))
-	for _, warning := range warnings {
-		parts = append(parts, warning.Error())
+	if len(warnings) == 1 {
+		return "1 item in the Watch Folder could not be read."
 	}
-	return fmt.Sprintf("%d watch-folder item(s) could not be listed: %s",
-		len(warnings), strings.Join(parts, "; "))
+	return fmt.Sprintf("%d items in the Watch Folder could not be read.", len(warnings))
 }

@@ -372,16 +372,33 @@ func decisionFor(decisions []donor.TrackDecision, streamIndex int) (donor.TrackD
 // when the section is missing or unreadable. The donor selection must never
 // become unavailable because a settings row cannot be decoded.
 func (s *Service) languagesPolicy(ctx context.Context) settings.LanguagesPolicy {
-	if s.settings != nil {
-		raw, ok, err := s.settings.Get(ctx, settings.KeyLanguagesPolicy)
-		if err == nil && ok {
-			var policy settings.LanguagesPolicy
-			if json.Unmarshal(raw, &policy) == nil {
-				return policy
-			}
-		}
+	policy, _ := s.languagesPolicyWithError(ctx)
+	return policy
+}
+
+// languagesPolicyWithError is the one read of languages.policy. It returns the
+// shipped defaults plus a short human sentence when a stored row cannot be
+// read, so the listing can say the selection is running on defaults instead of
+// silently changing what it recommends. A missing section is not an error: a
+// fresh install has not written the row yet and the defaults are the policy.
+func (s *Service) languagesPolicyWithError(ctx context.Context) (settings.LanguagesPolicy, string) {
+	if s.settings == nil {
+		return settings.DefaultLanguagesPolicy(), ""
 	}
-	return settings.DefaultLanguagesPolicy()
+	raw, ok, err := s.settings.Get(ctx, settings.KeyLanguagesPolicy)
+	if err != nil {
+		return settings.DefaultLanguagesPolicy(), "languages.policy could not be read; the selection uses the default languages."
+	}
+	if !ok {
+		return settings.DefaultLanguagesPolicy(), ""
+	}
+	var policy settings.LanguagesPolicy
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		slog.Default().Debug("queue: languages.policy could not be decoded",
+			"component", "queue", "error", err)
+		return settings.DefaultLanguagesPolicy(), "languages.policy could not be read; the selection uses the default languages."
+	}
+	return policy, ""
 }
 
 // forceTagOverrideAllowed reports whether security.options.allow_force_tag_override

@@ -25,8 +25,11 @@ type harness struct {
 	settings *settings.Store
 	// prober is the injected ffprobe seam; probeJSON is the JSON it returns for
 	// every path. A test sets probeJSON before the request it exercises.
-	prober    *probe.Prober
-	probeJSON string
+	prober *probe.Prober
+	// probeCalls counts how many times the listing actually asked ffprobe, so
+	// a test can prove a state was answered without a probe.
+	probeCalls int
+	probeJSON  string
 	// seq keeps the vault paths seedSyncJob writes unique per test: audio_tracks
 	// .file_path is UNIQUE.
 	seq int
@@ -66,6 +69,7 @@ func newHarness(t *testing.T) *harness {
 		FFprobePath: "ffprobe",
 		LookPath:    func(string) (string, error) { return "ffprobe", nil },
 		Run: func(context.Context, string, ...string) ([]byte, error) {
+			h.probeCalls++
 			return []byte(h.probeJSON), nil
 		},
 		CacheSize: -1,

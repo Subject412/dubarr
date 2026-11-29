@@ -539,18 +539,22 @@ func (s *Store) RejectImportCandidate(ctx context.Context, id int64) error {
 	if err := assertImportMove(ImportPendingApproval, ImportIgnored); err != nil {
 		return fmt.Errorf("store: reject import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportIgnored, ErrImportCandidateState, "")
+	return s.transitionImport(ctx, id, ImportIgnored, fixedImportStateMiss(ErrImportCandidateState), "")
 }
 
 // RequeueImportCandidate withdraws an approved extraction before it finishes:
 // extracting -> pending_approval. It is a move between non-terminal states, so
 // it never revives failed (ADR-0021); the row becomes genuinely approvable
 // again, and a later Approve overwrites the withdrawn selection.
+//
+// A refused requeue names the domain the row is stuck in rather than one fixed
+// sentinel: an approval-side row (pending_approval or ignored) reports
+// ErrImportCandidateState, an extracting or terminal row ErrImportExtractionState.
 func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 	if err := assertImportMove(ImportExtracting, ImportPendingApproval); err != nil {
 		return fmt.Errorf("store: requeue import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportPendingApproval, ErrImportExtractionState, "")
+	return s.transitionImport(ctx, id, ImportPendingApproval, importStateMissFromStatus, "")
 }
 
 // MarkImportCompleted records a successful extraction: extracting -> completed.
@@ -559,7 +563,7 @@ func (s *Store) MarkImportCompleted(ctx context.Context, id int64) error {
 	if err := assertImportMove(ImportExtracting, ImportCompleted); err != nil {
 		return fmt.Errorf("store: complete import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportCompleted, ErrImportExtractionState, "error_message = ?", "")
+	return s.transitionImport(ctx, id, ImportCompleted, fixedImportStateMiss(ErrImportExtractionState), "error_message = ?", "")
 }
 
 // MarkImportFailed dead-letters an extracting row with errorMessage:
@@ -569,12 +573,12 @@ func (s *Store) MarkImportFailed(ctx context.Context, id int64, errorMessage str
 	if err := assertImportMove(ImportExtracting, ImportFailed); err != nil {
 		return fmt.Errorf("store: fail import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportFailed, ErrImportExtractionState, "error_message = ?", errorMessage)
+	return s.transitionImport(ctx, id, ImportFailed, fixedImportStateMiss(ErrImportExtractionState), "error_message = ?", errorMessage)
 }
 
 // transitionImport runs one guarded status move on the pool connection.
-func (s *Store) transitionImport(ctx context.Context, id int64, to ImportStatus, stateErr error, set string, setArgs ...any) error {
-	return transitionImportRow(ctx, s.DB, id, to, stateErr, set, setArgs...)
+func (s *Store) transitionImport(ctx context.Context, id int64, to ImportStatus, miss importStateMiss, set string, setArgs ...any) error {
+	return transitionImportRow(ctx, s.DB, id, to, miss, set, setArgs...)
 }
 
 // importQueueQuerier is the subset of *sql.DB and *sql.Tx one guarded status
@@ -594,17 +598,41 @@ func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRa
 	if err := assertImportMove(ImportPendingApproval, ImportExtracting); err != nil {
 		return fmt.Errorf("store: approve import candidate %d: %w", id, err)
 	}
-	return transitionImportRow(ctx, tx, id, ImportExtracting, ErrImportCandidateState,
+	return transitionImportRow(ctx, tx, id, ImportExtracting, fixedImportStateMiss(ErrImportCandidateState),
 		`selected_exports_json = ?, parsed_raw_json = ?,
 		     matched_library_cache_id = COALESCE(?, matched_library_cache_id)`,
 		selectionRaw, document, match)
 }
 
+// importStateMiss names the error a refused guarded move reports, given the
+// status the row actually holds. Most moves have one legal source, so their
+// sentinel is fixed; requeue can be refused from either side of the lifecycle
+// and lets the row decide.
+type importStateMiss func(current ImportStatus) error
+
+// fixedImportStateMiss reports err whatever status the row holds.
+func fixedImportStateMiss(err error) importStateMiss {
+	return func(ImportStatus) error { return err }
+}
+
+// importStateMissFromStatus reports the sentinel of the lifecycle domain the row
+// is stuck in. A row still on the approval side (pending_approval, or ignored,
+// which is the withdrawal of an approval) failed an approval-side request; an
+// extracting or terminal row failed an extraction-side one.
+func importStateMissFromStatus(current ImportStatus) error {
+	switch current {
+	case ImportPendingApproval, ImportIgnored:
+		return ErrImportCandidateState
+	default:
+		return ErrImportExtractionState
+	}
+}
+
 // transitionImportRow performs one table-guarded move into to, optionally
 // carrying extra SET assignments. A zero-row write is classified by re-reading
 // the row on the same connection: a vanished row is ErrImportCandidateNotFound,
-// otherwise stateErr wraps the current status.
-func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, stateErr error, set string, setArgs ...any) error {
+// otherwise miss wraps the current status.
+func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, miss importStateMiss, set string, setArgs ...any) error {
 	clause, guardArgs := importTransitionClause("status", to)
 	assignments := "status = ?"
 	args := []any{string(to)}
@@ -635,7 +663,7 @@ func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to
 	if qerr != nil {
 		return fmt.Errorf("store: read import candidate %d: %w", id, qerr)
 	}
-	return fmt.Errorf("%w (status %q)", stateErr, current)
+	return fmt.Errorf("%w (status %q)", miss(ImportStatus(current)), current)
 }
 
 // assertImportMove makes a named method state the move it claims to make. If a

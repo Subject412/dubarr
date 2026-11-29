@@ -367,15 +367,26 @@ func TestRequeueImportCandidate(t *testing.T) {
 		}
 	})
 
-	for _, status := range []string{"pending_approval", "completed", "ignored", "failed"} {
-		t.Run("refused from "+status, func(t *testing.T) {
-			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": status})
+	for _, tc := range []struct {
+		status string
+		want   error
+	}{
+		// An approval-side row reports the approval sentinel: there is no
+		// approved extraction to withdraw.
+		{status: "pending_approval", want: ErrImportCandidateState},
+		{status: "ignored", want: ErrImportCandidateState},
+		// A finished extraction is a row that already left extracting.
+		{status: "completed", want: ErrImportExtractionState},
+		{status: "failed", want: ErrImportExtractionState},
+	} {
+		t.Run("refused from "+tc.status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": tc.status})
 			id := ids["/w/donor.mkv"]
-			if err := s.RequeueImportCandidate(ctx, id); !errors.Is(err, ErrImportExtractionState) {
-				t.Fatalf("error = %v, want ErrImportExtractionState", err)
+			if err := s.RequeueImportCandidate(ctx, id); !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
 			}
-			if got, _ := queueRow(t, s, ctx, id); got != status {
-				t.Errorf("status = %q after refused requeue, want %q", got, status)
+			if got, _ := queueRow(t, s, ctx, id); got != tc.status {
+				t.Errorf("status = %q after refused requeue, want %q", got, tc.status)
 			}
 		})
 	}
@@ -520,38 +531,44 @@ func TestMarkImportFailed(t *testing.T) {
 // an unchanged row. The matrix is what proves no method became a generic setter.
 func TestImportNamedMethodIllegalMoves(t *testing.T) {
 	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}
+	// fixed is a method that reports one sentinel whatever the row's status is.
+	fixed := func(err error) func(ImportStatus) error {
+		return func(ImportStatus) error { return err }
+	}
 	methods := []struct {
 		name    string
 		source  ImportStatus
-		refusal error
+		refusal func(ImportStatus) error
 		call    func(context.Context, *Store, int64) error
 	}{
 		{
-			name: "ApproveImportCandidate", source: ImportPendingApproval, refusal: ErrImportCandidateState,
+			name: "ApproveImportCandidate", source: ImportPendingApproval, refusal: fixed(ErrImportCandidateState),
 			call: func(ctx context.Context, s *Store, id int64) error {
 				return s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks})
 			},
 		},
 		{
-			name: "RejectImportCandidate", source: ImportPendingApproval, refusal: ErrImportCandidateState,
+			name: "RejectImportCandidate", source: ImportPendingApproval, refusal: fixed(ErrImportCandidateState),
 			call: func(ctx context.Context, s *Store, id int64) error {
 				return s.RejectImportCandidate(ctx, id)
 			},
 		},
 		{
-			name: "RequeueImportCandidate", source: ImportExtracting, refusal: ErrImportExtractionState,
+			// Requeue names its sentinel from the observed status, so the
+			// matrix pins the production mapping instead of one sentinel.
+			name: "RequeueImportCandidate", source: ImportExtracting, refusal: importStateMissFromStatus,
 			call: func(ctx context.Context, s *Store, id int64) error {
 				return s.RequeueImportCandidate(ctx, id)
 			},
 		},
 		{
-			name: "MarkImportCompleted", source: ImportExtracting, refusal: ErrImportExtractionState,
+			name: "MarkImportCompleted", source: ImportExtracting, refusal: fixed(ErrImportExtractionState),
 			call: func(ctx context.Context, s *Store, id int64) error {
 				return s.MarkImportCompleted(ctx, id)
 			},
 		},
 		{
-			name: "MarkImportFailed", source: ImportExtracting, refusal: ErrImportExtractionState,
+			name: "MarkImportFailed", source: ImportExtracting, refusal: fixed(ErrImportExtractionState),
 			call: func(ctx context.Context, s *Store, id int64) error {
 				return s.MarkImportFailed(ctx, id, "boom")
 			},
@@ -566,8 +583,9 @@ func TestImportNamedMethodIllegalMoves(t *testing.T) {
 			t.Run(method.name+"/from "+string(status), func(t *testing.T) {
 				s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": string(status)})
 				id := ids["/w/donor.mkv"]
-				if err := method.call(ctx, s, id); !errors.Is(err, method.refusal) {
-					t.Fatalf("error = %v, want %v", err, method.refusal)
+				want := method.refusal(status)
+				if err := method.call(ctx, s, id); !errors.Is(err, want) {
+					t.Fatalf("error = %v, want %v", err, want)
 				}
 				if got, message := queueRow(t, s, ctx, id); got != string(status) || message != "" {
 					t.Errorf("row = %q/%q after refused %s, want %q unchanged",

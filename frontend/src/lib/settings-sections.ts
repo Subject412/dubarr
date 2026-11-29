@@ -34,7 +34,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     key: 'languages.policy',
     title: 'Languages policy',
-    description: 'Which dubbing tracks are imported and which reference tracks are kept.',
+    description:
+      'One policy, three groups: which languages may be taken from a donor, which are added to a Target when missing, and which may time-align.',
   },
   {
     key: 'target.tag_filter',

@@ -120,7 +120,8 @@ type identifyResponse struct {
 }
 
 type matchResponse struct {
-	MatchState string `json:"match_state"`
+	State       string `json:"state"`
+	StateReason string `json:"state_reason"`
 }
 
 // apiError carries the machine-readable reason beside the human message so the
@@ -302,10 +303,10 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, identifyResponse{Parse: parseView, Candidates: candidates})
 }
 
-// handleMatch persists the operator's pick and reports the match state the queue
-// list would show for the row.
+// handleMatch persists the operator's pick and reports the donor state the donor
+// listing would show for the row.
 //
-//	200 {"match_state": "unmatched"|"matched_no_donor"|"ready"}
+//	200 {"state": "ready", "state_reason": "..."}
 //	400 invalid id or body
 //	404 unknown queue row or unknown candidate
 //	409 already matched to a different id, the kinds disagree, or the target row
@@ -344,10 +345,19 @@ func (s *Service) handleMatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queue item not found")
 		return
 	}
-	patterns := DonorPatterns()
-	donors, donorErr := pairDonors(row.TargetPath, patterns)
-	state, _, _ := deriveMatchState(row, donors, donorErr, patterns)
-	writeJSON(w, http.StatusOK, matchResponse{MatchState: state})
+	// The returned state is the same shared projection the donor listing uses,
+	// so the pick a card just made and the list it returns to agree. The vault
+	// languages matter to the set difference; an unmatched row has none.
+	vault := map[string]int64{}
+	if row.Matched && row.MatchedLibraryCacheID > 0 {
+		vault, err = s.store.VaultTracksForTarget(ctx, row.MatchedLibraryCacheID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
+			return
+		}
+	}
+	view := s.donorStateFor(ctx, row, s.languagesPolicy(ctx), vault)
+	writeJSON(w, http.StatusOK, matchResponse{State: string(view.State), StateReason: view.Reason})
 }
 
 // writeMatchError maps the match store sentinels onto the route's statuses. The

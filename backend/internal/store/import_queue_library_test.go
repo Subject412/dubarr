@@ -122,13 +122,42 @@ func TestListLibrarySearchLimitsToTwenty(t *testing.T) {
 	}
 }
 
+func TestLibraryTargetByID(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	id := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
+
+	target, found, err := s.LibraryTargetByID(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("LibraryTargetByID = (found=%v, err=%v)", found, err)
+	}
+	if target.Title != "Kraina Lodu" || target.Year != 2000 || target.MediaType != "movie" {
+		t.Errorf("target = %+v", target)
+	}
+	if target.TargetPath != "/media/1.mkv" || target.OriginalLanguage != "en" {
+		t.Errorf("target path/original = %q/%q", target.TargetPath, target.OriginalLanguage)
+	}
+	if len(target.AudioLanguages) != 1 || target.AudioLanguages[0] != "en" {
+		t.Errorf("audio languages = %+v", target.AudioLanguages)
+	}
+
+	if _, found, err := s.LibraryTargetByID(ctx, 99999); err != nil || found {
+		t.Errorf("unknown id = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+}
+
 func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
 	libraryID := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
 
-	if err := s.SetImportCandidateApproval(ctx, id, "/w/donor PL.DUB.mkv", libraryID); err != nil {
-		t.Fatalf("SetImportCandidateApproval: %v", err)
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}}
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks, LibraryCacheID: libraryID}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
 	}
 	var status string
 	var matchedID *int64
@@ -147,7 +176,7 @@ func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
 	}
-	if job.Title != "Kraina Lodu" || job.DonorPath != "/w/donor PL.DUB.mkv" {
+	if job.Title != "Kraina Lodu" || job.SourceFilePath != "/w/candidate.mkv" {
 		t.Errorf("extraction job = %+v", job)
 	}
 }
@@ -159,11 +188,12 @@ func TestSetImportCandidateApprovalRejectsBadMatch(t *testing.T) {
 	})
 	libraryIDs := libraryFixture(t, s, ctx, "Kraina Lodu", "Shrek")
 	a, b := ids["/w/a.mkv"], ids["/w/b.mkv"]
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}
 
-	if err := s.SetImportCandidateApproval(ctx, a, "/w/donor PL.DUB.mkv", 99999); !errors.Is(err, ErrLibraryCacheNotFound) {
+	if err := s.ApproveImportCandidate(ctx, a, ImportApproval{Tracks: tracks, LibraryCacheID: 99999}); !errors.Is(err, ErrLibraryCacheNotFound) {
 		t.Errorf("unknown library id error = %v, want ErrLibraryCacheNotFound", err)
 	}
-	if err := s.SetImportCandidateApproval(ctx, 4242, "/w/donor PL.DUB.mkv", libraryIDs[0]); !errors.Is(err, ErrImportCandidateNotFound) {
+	if err := s.ApproveImportCandidate(ctx, 4242, ImportApproval{Tracks: tracks, LibraryCacheID: libraryIDs[0]}); !errors.Is(err, ErrImportCandidateNotFound) {
 		t.Errorf("unknown candidate error = %v, want ErrImportCandidateNotFound", err)
 	}
 
@@ -172,10 +202,120 @@ func TestSetImportCandidateApprovalRejectsBadMatch(t *testing.T) {
 		`UPDATE import_queue SET matched_library_cache_id = ? WHERE id = ?`, libraryIDs[1], b); err != nil {
 		t.Fatalf("pre-match row: %v", err)
 	}
-	if err := s.SetImportCandidateApproval(ctx, b, "/w/donor PL.DUB.mkv", libraryIDs[0]); !errors.Is(err, ErrImportCandidateMatchMismatch) {
+	if err := s.ApproveImportCandidate(ctx, b, ImportApproval{Tracks: tracks, LibraryCacheID: libraryIDs[0]}); !errors.Is(err, ErrImportCandidateMatchMismatch) {
 		t.Errorf("mismatch error = %v, want ErrImportCandidateMatchMismatch", err)
 	}
 	if status, _ := queueRow(t, s, ctx, b); status != "pending_approval" {
 		t.Errorf("status after rejected approve = %q, want pending_approval", status)
+	}
+}
+
+// vaultFixture inserts a vault_media row plus one audio_track per language and
+// returns the media id. tmdbID/tvdbID are the movie/series ids the arr cache row
+// carries; title/year are the fallback identity.
+func vaultFixture(t *testing.T, s *Store, ctx context.Context, mediaType string, tmdbID, tvdbID int64, title string, year int, langs ...string) int64 {
+	t.Helper()
+	res, err := s.DB.ExecContext(ctx,
+		`INSERT INTO vault_media (media_type, title, year, tmdb_id, tvdb_id, vault_folder_path)
+		 VALUES (?, ?, ?, ?, ?, '/vault')`,
+		mediaType, title, year, nullableID(tmdbID), nullableID(tvdbID))
+	if err != nil {
+		t.Fatalf("insert vault_media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault_media id: %v", err)
+	}
+	for i, lang := range langs {
+		if _, err := s.DB.ExecContext(ctx,
+			`INSERT INTO audio_tracks
+			 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count)
+			 VALUES (?, 'g', ?, ?, 'sha', 'eac3', '5.1', 6)`,
+			mediaID, lang, fmt.Sprintf("%s.%s.%d.mka", title, lang, i)); err != nil {
+			t.Fatalf("insert audio_track %s: %v", lang, err)
+		}
+	}
+	return mediaID
+}
+
+func TestVaultTracksForLibraryIDs(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	res, err := s.DB.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		 VALUES ('main', 'radarr', 'http://radarr.invalid', x'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, _ := res.LastInsertId()
+
+	insertCache := func(mediaType string, externalItemID int64, title string, year int, tmdbID, tvdbID int64) int64 {
+		t.Helper()
+		res, err := s.DB.ExecContext(ctx,
+			`INSERT INTO arr_library_cache
+			 (arr_instance_id, media_type, external_item_id, title, year, tmdb_id, tvdb_id,
+			  target_file_path, audio_languages_json, eligibility_status)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
+			instanceID, mediaType, externalItemID, title, year, nullableID(tmdbID), nullableID(tvdbID))
+		if err != nil {
+			t.Fatalf("insert cache row: %v", err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+
+	// (arr_instance_id, media_type, external_item_id) is the cache's natural key
+	// (migration 0006), so each fixture row needs its own arr item id.
+	tmdbRow := insertCache("movie", 1, "By TMDB", 2001, 501, 0)
+	tvdbRow := insertCache("movie", 2, "By TVDB", 2002, 0, 77)
+	titleRow := insertCache("movie", 3, "By Title", 2003, 0, 0)
+	vaultFixture(t, s, ctx, "movie", 501, 0, "By TMDB (vault)", 2001, "pl", "en")
+	vaultFixture(t, s, ctx, "movie", 0, 77, "By TVDB (vault)", 2002, "en")
+	vaultFixture(t, s, ctx, "movie", 0, 0, "By Title", 2003, "pl")
+
+	got, err := s.VaultTracksForLibraryIDs(ctx, []int64{tmdbRow, tvdbRow, titleRow, 99999})
+	if err != nil {
+		t.Fatalf("VaultTracksForLibraryIDs: %v", err)
+	}
+	if len(got[tmdbRow]) != 2 || got[tmdbRow]["pl"] == 0 || got[tmdbRow]["en"] == 0 {
+		t.Errorf("tmdb row = %+v", got[tmdbRow])
+	}
+	if len(got[tvdbRow]) != 1 || got[tvdbRow]["en"] == 0 {
+		t.Errorf("tvdb row = %+v", got[tvdbRow])
+	}
+	if len(got[titleRow]) != 1 || got[titleRow]["pl"] == 0 {
+		t.Errorf("title row = %+v", got[titleRow])
+	}
+	if _, ok := got[99999]; ok {
+		t.Errorf("unknown id returned vault tracks: %+v", got[99999])
+	}
+}
+
+func TestVaultTracksForTargetDelegates(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	libraryID := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
+	// Give the cache row a tmdb id so the vault identity is unambiguous.
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET tmdb_id = 900 WHERE id = ?`, libraryID); err != nil {
+		t.Fatalf("set tmdb id: %v", err)
+	}
+	vaultFixture(t, s, ctx, "movie", 900, 0, "Kraina Lodu", 2000, "pl")
+
+	tracks, err := s.VaultTracksForTarget(ctx, libraryID)
+	if err != nil {
+		t.Fatalf("VaultTracksForTarget: %v", err)
+	}
+	if len(tracks) != 1 || tracks["pl"] == 0 {
+		t.Errorf("tracks = %+v", tracks)
 	}
 }

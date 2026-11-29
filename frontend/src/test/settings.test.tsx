@@ -93,10 +93,10 @@ describe('settings section save', () => {
         media_roots: [],
       },
       'languages.policy': {
-        target_import_languages: ['pl'],
-        extra_reference_languages: ['en'],
+        donor_languages: ['pl', 'en'],
+        target_languages: ['pl'],
+        reference_languages: ['en'],
         original_language_from_arr: true,
-        exclude_commentary: true,
         export_mode: 'rule_based',
       },
       'target.tag_filter': {
@@ -245,21 +245,27 @@ describe('watch restart notice', () => {
   })
 })
 
-describe('languages policy reference tokens', () => {
+describe('languages policy (three groups, one card)', () => {
+  // The three groups plus the retained export mode and booleans. Donor and
+  // target already list `org`, so only the reference editor offers the preset —
+  // which keeps the preset buttons singular in the tests below.
   const storedPolicy = {
-    target_import_languages: ['pl'],
-    extra_reference_languages: ['en'],
+    donor_languages: ['pl', 'en', 'org'],
+    target_languages: ['pl', 'org'],
+    reference_languages: ['en'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    exclude_commentary: true,
     export_mode: 'rule_based',
   }
 
-  function mockLanguagesFetch(policy: typeof storedPolicy = storedPolicy): ReturnType<typeof vi.fn> {
+  function mockLanguagesFetch(
+    policy: Record<string, unknown> = storedPolicy,
+    onPut: () => Response = () => jsonResponse({ settings: {} }),
+  ): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
-        return jsonResponse({ settings: {} })
+        return onPut()
       }
       if (url.includes('/api/settings')) {
         return jsonResponse({ settings: { 'languages.policy': policy } })
@@ -270,14 +276,120 @@ describe('languages policy reference tokens', () => {
     return fetchMock
   }
 
-  function savedPolicy(fetchMock: ReturnType<typeof vi.fn>) {
+  function languageCard(): HTMLElement {
+    const element = document.getElementById(settingsSectionId('languages.policy'))
+    expect(element).not.toBeNull()
+    return element as HTMLElement
+  }
+
+  /** One StringListEditor's own subtree, selected by its input label. */
+  function editorFor(inputLabel: string): HTMLElement {
+    const input = screen.getByLabelText(inputLabel)
+    const root = input.closest('div.space-y-2')
+    expect(root).not.toBeNull()
+    return root as HTMLElement
+  }
+
+  function savedPolicy(fetchMock: ReturnType<typeof vi.fn>): Record<string, unknown> {
     const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
     expect(put).toBeDefined()
     const body = JSON.parse(String(put?.[1]?.body)) as {
-      settings: { 'languages.policy': typeof storedPolicy }
+      settings: Record<string, Record<string, unknown>>
     }
     return body.settings['languages.policy']
   }
+
+  it('renders Donor, Target and Reference languages in that order, and no retired group', async () => {
+    mockLanguagesFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
+
+    const card = languageCard()
+    const donor = within(card).getByText('Donor languages')
+    const target = within(card).getByText('Target languages')
+    const reference = within(card).getByText('Reference languages')
+    expect(donor.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(
+      target.compareDocumentPosition(reference) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    // The editors follow the labels, so the order is not a heading alone.
+    expect(within(card).getByLabelText('Add donor language')).toBeInTheDocument()
+    expect(within(card).getByLabelText('Add target language')).toBeInTheDocument()
+    expect(within(card).getByLabelText('Add reference language')).toBeInTheDocument()
+
+    // The retired labels are unreachable.
+    expect(within(card).queryByText('Target import languages')).toBeNull()
+    expect(within(card).queryByText('Extra reference languages')).toBeNull()
+  })
+
+  it('saves the complete new section and never posts the retired keys', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockLanguagesFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText('Save Languages policy'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as { settings: Record<string, unknown> }
+    // One section, one card: the card cannot send a partial or a second key.
+    expect(Object.keys(body.settings)).toEqual(['languages.policy'])
+    expect(body.settings['languages.policy']).toEqual(storedPolicy)
+    expect(savedPolicy(fetchMock)).not.toHaveProperty('target_import_languages')
+    expect(savedPolicy(fetchMock)).not.toHaveProperty('extra_reference_languages')
+  })
+
+  it('shows a server 400 naming the offending language and claims no success', async () => {
+    const user = userEvent.setup()
+    const message =
+      'settings: invalid value: languages.policy: reference language "de" is not in donor_languages; add "de" to Donor languages or remove it from Reference languages'
+    const fetchMock = mockLanguagesFetch(storedPolicy, () => jsonResponse({ error: message }, 400))
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('Add reference language'), 'de{Enter}')
+    await user.click(screen.getByLabelText('Save Languages policy'))
+
+    // The message is the server's and names the value it refused, rendered on
+    // the card itself.
+    expect(
+      await screen.findByText(/reference language "de" is not in donor_languages/),
+    ).toBeInTheDocument()
+    expect(within(languageCard()).getByRole('alert')).toHaveTextContent(
+      'reference language "de" is not in donor_languages',
+    )
+    // A failed save never claims success.
+    expect(screen.queryByText('saved')).toBeNull()
+    expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+  })
+
+  it('authors help for the three groups and the retained export mode, and drops the retired keys', async () => {
+    mockLanguagesFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
+
+    const help = SETTINGS_HELP['languages.policy']
+    expect(help.donor_languages).toMatch(/may ever take from a donor/i)
+    expect(help.target_languages).toMatch(/subset of Donor languages/i)
+    expect(help.reference_languages).toMatch(/subset of Donor languages/i)
+    expect(help.reference_languages).toMatch(/`all` expands/i)
+    expect(help.export_mode).toBeTruthy()
+    expect(help).not.toHaveProperty('target_import_languages')
+    expect(help).not.toHaveProperty('extra_reference_languages')
+
+    for (const label of [
+      'Donor languages',
+      'Target languages',
+      'Reference languages',
+      'Export mode',
+    ]) {
+      expect(screen.getByRole('button', { name: `About ${label}` })).toBeInTheDocument()
+    }
+  })
 
   it('adds org and all from friendly presets and saves the tokens', async () => {
     const user = userEvent.setup()
@@ -292,16 +404,19 @@ describe('languages policy reference tokens', () => {
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
-    expect(savedPolicy(fetchMock).extra_reference_languages).toEqual(['en', 'org', 'all'])
+    expect(savedPolicy(fetchMock).reference_languages).toEqual(['en', 'org', 'all'])
   })
 
   it('renders friendly labels for stored tokens', async () => {
-    mockLanguagesFetch({ ...storedPolicy, extra_reference_languages: ['org', 'all'] })
+    mockLanguagesFetch({ ...storedPolicy, reference_languages: ['org', 'all'] })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
 
-    expect(screen.getByText('org — original language from *arr')).toBeInTheDocument()
-    expect(screen.getByText('all — any shared language')).toBeInTheDocument()
+    // Scoped to the Reference editor: all three groups can show the shared
+    // `org` label, and only the reference group may carry `all`.
+    const reference = editorFor('Add reference language')
+    expect(within(reference).getByText('org — original language from *arr')).toBeInTheDocument()
+    expect(within(reference).getByText('all — any shared language')).toBeInTheDocument()
   })
 
   it('saves prefer_original_language=false when the toggle is switched off', async () => {
@@ -1574,6 +1689,14 @@ describe('setup wizard language help', () => {
     return fetchMock
   }
 
+  /** One StringListEditor's own subtree, selected by its input label. */
+  function editorFor(inputLabel: string): HTMLElement {
+    const input = screen.getByLabelText(inputLabel)
+    const root = input.closest('div.space-y-2')
+    expect(root).not.toBeNull()
+    return root as HTMLElement
+  }
+
   async function reachLanguagesStep() {
     const user = userEvent.setup()
     await user.type(screen.getByLabelText('Username'), 'admin')
@@ -1593,46 +1716,122 @@ describe('setup wizard language help', () => {
     renderWithProviders(<SetupPage />, { route: '/setup' })
     const user = await reachLanguagesStep()
 
-    // The shipped default already lists org, so offering it as a chip would be
-    // dead weight; the other token stays one click away.
+    // The shipped default already lists org in all three groups, so offering it
+    // as a chip would be dead weight; the other token stays one click away.
+    const reference = editorFor('Add reference language')
     expect(
-      screen.queryByRole('button', { name: 'org — original language from *arr' }),
+      within(reference).queryByRole('button', { name: 'org — original language from *arr' }),
     ).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'all — any shared language' })).toBeInTheDocument()
+    expect(within(reference).getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
+    expect(
+      within(reference).getByRole('button', { name: 'all — any shared language' }),
+    ).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'About Target import languages' }))
+    await user.click(screen.getByRole('button', { name: 'About Target languages' }))
     expect(await screen.findByRole('tooltip')).toHaveTextContent(
-      SETTINGS_HELP['languages.policy'].target_import_languages,
+      SETTINGS_HELP['languages.policy'].target_languages,
     )
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('tooltip')).toBeNull()
 
-    await user.click(screen.getByRole('button', { name: 'About Extra reference languages' }))
+    await user.click(screen.getByRole('button', { name: 'About Reference languages' }))
     expect(await screen.findByRole('tooltip')).toHaveTextContent(
-      SETTINGS_HELP['languages.policy'].extra_reference_languages,
+      SETTINGS_HELP['languages.policy'].reference_languages,
     )
   })
 
   it('adds org from the preset when the stored policy does not contain it', async () => {
     mockWizardFetch(undefined, {
       'languages.policy': {
-        target_import_languages: ['pl'],
-        extra_reference_languages: ['en'],
+        donor_languages: ['pl', 'en', 'org'],
+        target_languages: ['pl', 'org'],
+        reference_languages: ['en'],
         original_language_from_arr: true,
         prefer_original_language: true,
-        exclude_commentary: true,
         export_mode: 'rule_based',
       },
     })
     renderWithProviders(<SetupPage />, { route: '/setup' })
     const user = await reachLanguagesStep()
 
-    await user.click(screen.getByRole('button', { name: 'org — original language from *arr' }))
-    expect(screen.getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
+    const reference = editorFor('Add reference language')
+    await user.click(
+      within(reference).getByRole('button', { name: 'org — original language from *arr' }),
+    )
+    expect(within(reference).getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
     expect(
-      screen.queryByRole('button', { name: 'org — original language from *arr' }),
+      within(reference).queryByRole('button', { name: 'org — original language from *arr' }),
     ).not.toBeInTheDocument()
+  })
+
+  it('writes the complete new section and never the retired keys', async () => {
+    const fetchMock = mockWizardFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachLanguagesStep()
+
+    await user.click(screen.getByRole('button', { name: /save & continue/i }))
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          ([, init]) => isMethod(init, 'PUT') && String(init?.body).includes('languages.policy'),
+        ),
+      ).toBe(true)
+    })
+
+    const put = fetchMock.mock.calls.find(
+      ([, init]) => isMethod(init, 'PUT') && String(init?.body).includes('languages.policy'),
+    )
+    const policy = putSettingsBody(put?.[1])['languages.policy'] as Record<string, unknown>
+    // The wizard saves the whole section: three groups, export_mode, booleans.
+    expect(policy).toEqual({
+      donor_languages: ['pl', 'en', 'org'],
+      target_languages: ['pl', 'org'],
+      reference_languages: ['en', 'org'],
+      original_language_from_arr: true,
+      prefer_original_language: true,
+      export_mode: 'rule_based',
+    })
+    expect(policy).not.toHaveProperty('target_import_languages')
+    expect(policy).not.toHaveProperty('extra_reference_languages')
+  })
+
+  it('requires at least one donor language before saving the step', async () => {
+    const fetchMock = mockWizardFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachLanguagesStep()
+
+    const donor = editorFor('Add donor language')
+    // Target and reference may be empty; donor may not.
+    for (const code of ['pl', 'en', 'org']) {
+      await user.click(within(donor).getByRole('button', { name: `Remove ${code}` }))
+    }
+    await user.click(screen.getByRole('button', { name: /save & continue/i }))
+
+    expect(await screen.findByText('Add at least one donor language.')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Languages & tags' })).toBeInTheDocument()
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => isMethod(init, 'PUT') && String(init?.body).includes('languages.policy'),
+      ),
+    ).toBe(false)
+  })
+
+  it('reviews the three groups on the Finish step', async () => {
+    mockWizardFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachLanguagesStep()
+
+    await user.click(screen.getByRole('button', { name: /save & continue/i }))
+    expect(await screen.findByRole('heading', { name: 'Radarr & Sonarr' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Skip for now' }))
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+
+    for (const label of ['Donor languages', 'Target languages', 'Reference languages']) {
+      expect(screen.getByText(label)).toBeInTheDocument()
+    }
+    expect(screen.getByText('pl, en, org')).toBeInTheDocument()
+    expect(screen.getByText('pl, org')).toBeInTheDocument()
+    expect(screen.getByText('en, org')).toBeInTheDocument()
   })
 
   it('shows the server error naming the rejected language next to the fields', async () => {
@@ -1660,5 +1859,20 @@ describe('setup wizard language help', () => {
     // And the rejection hit the language payload, never the storage-step save.
     expect(rejected.length).toBeGreaterThan(0)
     for (const payload of rejected) expect(payload).toHaveProperty('languages.policy')
+  })
+})
+
+describe('languages policy defaults', () => {
+  it("mirrors the backend's three groups", () => {
+    // settings.DefaultLanguagesPolicy(): donor pl,en,org; target pl,org;
+    // reference en,org; export_mode and the booleans unchanged.
+    expect(DEFAULT_SETTINGS['languages.policy']).toEqual({
+      donor_languages: ['pl', 'en', 'org'],
+      target_languages: ['pl', 'org'],
+      reference_languages: ['en', 'org'],
+      original_language_from_arr: true,
+      prefer_original_language: true,
+      export_mode: 'rule_based',
+    })
   })
 })

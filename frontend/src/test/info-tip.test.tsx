@@ -13,10 +13,10 @@ const SETTINGS = {
     media_roots: [],
   },
   'languages.policy': {
-    target_import_languages: ['pl'],
-    extra_reference_languages: ['en'],
+    donor_languages: ['pl', 'en', 'org'],
+    target_languages: ['pl', 'org'],
+    reference_languages: ['en', 'org'],
     original_language_from_arr: true,
-    exclude_commentary: true,
     export_mode: 'rule_based',
   },
   'target.tag_filter': {
@@ -266,7 +266,7 @@ describe('info tooltip (issue #3)', () => {
     const body = String(put?.[1]?.body)
     expect(body).toContain('languages.policy')
     expect(body).not.toContain(SETTINGS_HELP['languages.policy'].export_mode)
-    expect(body).not.toContain(SETTINGS_HELP['languages.policy'].target_import_languages)
+    expect(body).not.toContain(SETTINGS_HELP['languages.policy'].donor_languages)
   })
 })
 

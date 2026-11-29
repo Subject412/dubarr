@@ -1,13 +1,15 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   ApiError,
+  type ApproveQueueTrack,
+  type DonorState,
   type LibrarySearchItem,
   type QueueIdentifyCandidate,
   type QueueIdentifyResponse,
-  type QueueMatchState,
   type WatchFile,
   type WatchFileCandidate,
+  type WatchFileTrack,
   type WatchOptions,
   type WatchProcessMode,
 } from '../lib/api'
@@ -26,100 +28,189 @@ import {
 } from '../lib/hooks'
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
 
-/** Distinct treatment per match state so a matched-but-blocked row never looks approvable. */
-const matchStateView: Record<
-  QueueMatchState,
-  { tone: 'success' | 'warning' | 'danger'; label: string }
-> = {
-  unmatched: { tone: 'danger', label: 'Not matched' },
-  matched_no_donor: { tone: 'warning', label: 'Matched, not ready' },
+/** Distinct treatment per donor state, so a parked row never looks approvable. */
+const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | 'neutral'; label: string }> = {
+  not_picked_up: { tone: 'neutral', label: 'Not picked up' },
+  not_identified: { tone: 'warning', label: 'Not identified' },
+  not_in_library: { tone: 'warning', label: 'Not in library' },
+  series_unsupported: { tone: 'warning', label: 'Series not supported' },
+  target_missing: { tone: 'warning', label: 'Target missing' },
+  donor_unreadable: { tone: 'danger', label: 'Donor unreadable' },
+  nothing_wanted: { tone: 'neutral', label: 'Nothing to take' },
   ready: { tone: 'success', label: 'Ready' },
+  approved: { tone: 'warning', label: 'Approved' },
+  completed: { tone: 'success', label: 'Completed' },
+  failed: { tone: 'danger', label: 'Failed' },
+  rejected: { tone: 'neutral', label: 'Rejected' },
+}
+
+/** The badge for a state; an unknown server value degrades to a neutral badge. */
+function viewOf(state: string): (typeof stateView)[DonorState] {
+  return stateView[state as DonorState] ?? { tone: 'neutral', label: state }
 }
 
 /**
- * The row's state, with the same `matched` fallback the badge uses. A
- * non-pending row has no match verdict (the server leaves it empty), so this is
- * only consulted for a pending candidate.
+ * A short next-step sentence for the states whose server sentence only names
+ * the condition. The server's `state_reason` stays the one source of "why".
  */
-function matchStateOf(candidate: WatchFileCandidate): QueueMatchState {
-  return candidate.match_state || (candidate.matched ? 'matched_no_donor' : 'unmatched')
-}
-
-/** Which precondition blocks a matched row that is not ready. */
-type Blocker =
-  | 'donor'
-  | 'donor_pattern'
-  | 'gate_tag'
-  | 'gate_excluded'
-  | 'mount'
-  | 'target'
-  | 'neutral'
-
-/**
- * Reads the blocker out of the server's `match_blocker`, never from the
- * `match_reason` prose. The two legacy gate blockers stay in the closed set
- * because an older payload may still name them; this page does not derive a
- * gate verdict itself.
- */
-function blockerOf(candidate: WatchFileCandidate): Blocker {
-  switch (candidate.match_blocker) {
-    case 'no_target':
-      return 'target'
-    case 'gate_tags':
-      return 'gate_tag'
-    case 'gate_excluded':
-      return 'gate_excluded'
-    case 'mount':
-      return 'mount'
-    case 'no_donor':
-      return 'donor'
+function stateHint(state: DonorState): string | null {
+  switch (state) {
+    case 'target_missing':
+      return 'Refresh the library once the target file is in place.'
+    case 'donor_unreadable':
+      return 'Check that ffprobe can read this file, then refresh.'
+    case 'approved':
+      return 'The extraction worker is acting on this row.'
     default:
-      return 'neutral'
+      return null
   }
 }
 
-/** The next step for that blocker, pointing at the thing the operator can change. */
-const blockerNextStep: Record<Blocker, string> = {
-  donor:
-    'Drop a donor release carrying one of the built-in donor markers (PL.DUB, LEKTOR.PL, DUB.PL) next to the target in the library, then refresh.',
-  donor_pattern: 'No sibling filename carries a built-in donor marker. Pick the donor by hand on this card.',
-  gate_tag: 'Add the required filename tag to the target, then refresh.',
-  gate_excluded: 'Remove the excluded filename tag from the target, then refresh.',
-  mount: 'Check that the library mount is reachable, then refresh.',
-  target: 'Sync the library once the target file exists, then refresh.',
-  neutral: 'Check the matched target and its donor folder, then refresh.',
+/** Every pending state can be rejected; `not_picked_up` has no row to move. */
+const pendingStates: DonorState[] = [
+  'not_identified',
+  'not_in_library',
+  'series_unsupported',
+  'target_missing',
+  'donor_unreadable',
+  'nothing_wanted',
+  'ready',
+]
+
+function canReject(state: DonorState): boolean {
+  return pendingStates.includes(state)
+}
+
+/** Identify and the manual library search are the way out of these two states. */
+function canIdentify(state: DonorState): boolean {
+  return state === 'not_identified' || state === 'not_in_library'
+}
+
+/** The only states that show an Approve control; only `ready` can enable it. */
+function showsApprove(state: DonorState): boolean {
+  return state === 'ready' || state === 'nothing_wanted'
+}
+
+/** Per-track verdict labels, keyed by the server's closed reason vocabulary. */
+const trackReasonLabel: Record<string, string> = {
+  wanted_target_and_vault: 'Wanted · target and vault need it',
+  wanted_target_only: 'Wanted · target needs it; the vault has it',
+  wanted_vault_only: 'Wanted · archive only',
+  wanted_mux_later: 'Wanted · muxed in a later run',
+  target_and_vault_have_it: 'Already in the target and the vault',
+  already_in_vault_not_target: 'Already in the vault; not a target language',
+  not_in_donor_languages: 'Outside donor languages',
+  commentary: 'Commentary',
+  untagged: 'Untagged',
+  duplicate_language: 'Duplicate language',
+}
+
+function reasonLabel(reason: string): string {
+  return trackReasonLabel[reason] ?? reason
 }
 
 /**
- * One sentence of instruction per match state, plus the reason-bearing detail
- * for a matched-but-blocked row. The reason is reused verbatim so the page has
- * one vocabulary for "why not".
+ * Reasons no explicit selection may contain, whatever the server said. The
+ * wanted flag already excludes them; this is the page's own guard so a payload
+ * cannot make an outside-policy, commentary or untagged track selectable.
  */
-function instructionFor(candidate: WatchFileCandidate): { state: QueueMatchState; text: string } {
-  const state = matchStateOf(candidate)
-  if (state === 'ready') return { state, text: 'Ready to approve.' }
-  if (state === 'unmatched') {
-    return { state, text: 'Not identified — identify this release, or match it manually.' }
-  }
-  const next = blockerNextStep[blockerOf(candidate)]
-  const reason = (candidate.match_reason ?? '').trim()
-  return { state, text: reason ? `${reason} ${next}` : next }
+const neverSelectable = new Set([
+  'not_in_donor_languages',
+  'commentary',
+  'untagged',
+  'duplicate_language',
+])
+
+function trackSelectable(track: WatchFileTrack): boolean {
+  return track.wanted && track.language !== '' && !neverSelectable.has(track.reason)
+}
+
+/** What approving (or not) does with one track. */
+function dispositionLabel(track: WatchFileTrack): string {
+  const held = [track.target_has ? 'target' : null, track.vault_has ? 'vault' : null].filter(Boolean)
+  if (track.mux) return track.reuse_vault_track_id > 0 ? 'Mux · reuse vault' : 'Mux'
+  if (track.wanted) return 'Archive'
+  return held.length > 0 ? `Held: ${held.join(' + ')}` : '—'
+}
+
+function parseIndexList(key: string): number[] {
+  if (!key) return []
+  return key
+    .split(',')
+    .map((part) => Number.parseInt(part, 10))
+    .filter((index) => Number.isFinite(index) && index >= 0)
+}
+
+function wantedKey(tracks: WatchFileTrack[]): string {
+  return tracks
+    .filter((track) => trackSelectable(track))
+    .map((track) => track.stream_index)
+    .join(',')
+}
+
+function languageList(codes: string[]): string {
+  return codes.length > 0 ? codes.join(', ') : 'none'
 }
 
 /**
- * Why Approve cannot be clicked, or null when it can. `match_state` is the
- * server's own "approve would accept this" verdict, so the card follows it
- * rather than re-deriving the rule. A local manual pick is the one exception,
- * and only while the server still reports the row unmatched.
+ * The donor's probed tracks with their verdicts. Only a wanted track can be
+ * ticked: the server refuses a selection it would not take, so the page never
+ * offers one that can only fail.
  */
-function approveBlockReason(
-  candidate: WatchFileCandidate,
-  manualMatch: LibrarySearchItem | null,
-): string | null {
-  if (manualMatch && !candidate.matched) return null
-  if (matchStateOf(candidate) === 'ready') return null
-  if (!candidate.matched) return 'Match this release to an arr library item first.'
-  return (candidate.match_reason ?? '').trim() || 'This release is not ready to approve yet.'
+function TrackTable({
+  tracks,
+  selected,
+  onToggle,
+}: {
+  tracks: WatchFileTrack[]
+  selected: number[]
+  onToggle: (track: WatchFileTrack) => void
+}) {
+  return (
+    <div className="mt-4 overflow-x-auto">
+      <table className="w-full text-left text-xs" data-testid="donor-tracks">
+        <thead className="text-[11px] uppercase tracking-wider text-zinc-500">
+          <tr>
+            <th className="py-1 pr-3 font-medium">Language</th>
+            <th className="py-1 pr-3 font-medium">Codec</th>
+            <th className="py-1 pr-3 font-medium">Disposition</th>
+            <th className="py-1 pr-3 font-medium">Take</th>
+            <th className="py-1 font-medium">Reason</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-ink-800">
+          {tracks.map((track) => {
+            const selectable = trackSelectable(track)
+            const label = track.language || 'untagged'
+            return (
+              <tr key={track.stream_index} data-testid={`donor-track-${track.stream_index}`}>
+                <td className="py-1.5 pr-3 text-zinc-300">
+                  {track.language_raw || '—'}
+                  <span className="ml-1 text-zinc-500">({label})</span>
+                </td>
+                <td className="py-1.5 pr-3 text-zinc-400">
+                  {track.codec || '—'} · {track.channels}ch
+                  {track.channel_layout ? ` (${track.channel_layout})` : ''}
+                </td>
+                <td className="py-1.5 pr-3 text-zinc-400">{dispositionLabel(track)}</td>
+                <td className="py-1.5 pr-3">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-accent-500 disabled:opacity-40"
+                    checked={selectable && selected.includes(track.stream_index)}
+                    disabled={!selectable}
+                    onChange={() => onToggle(track)}
+                    aria-label={`Select track ${track.stream_index} (${label})`}
+                  />
+                </td>
+                <td className="py-1.5 text-zinc-400">{reasonLabel(track.reason)}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
 }
 
 function formatBytes(bytes: number): string {
@@ -134,9 +225,15 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`
 }
 
+/** The row heading: the library title, the parsed title, or the watch filename. */
 function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
   if (candidate.library_title) {
     return candidate.year ? `${candidate.library_title} (${candidate.year})` : candidate.library_title
+  }
+  if (candidate.parsed_title) {
+    return candidate.parsed_year
+      ? `${candidate.parsed_title} (${candidate.parsed_year})`
+      : candidate.parsed_title
   }
   return filename
 }
@@ -356,13 +453,20 @@ function matchProvenance(candidate: WatchFileCandidate): string | null {
   }
 }
 
-/**
- * Approve/Reject exist only for a pending candidate: the routes still enforce
- * the transition guard, but a completed/ignored/extracting row must not offer a
- * control that can only fail.
- */
-function isActionable(candidate: WatchFileCandidate | null): candidate is WatchFileCandidate {
-  return candidate !== null && candidate.status === 'pending_approval'
+/** The panel tint for the state sentence. */
+function statePanelClass(state: DonorState): string {
+  switch (state) {
+    case 'ready':
+    case 'completed':
+      return 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300/90'
+    case 'failed':
+    case 'donor_unreadable':
+      return 'border-red-500/30 bg-red-500/5 text-red-300/90'
+    case 'rejected':
+      return 'border-ink-700 bg-ink-950/60 text-zinc-400'
+    default:
+      return 'border-amber-500/30 bg-amber-500/5 text-amber-300/90'
+  }
 }
 
 function DonorRow({
@@ -377,7 +481,7 @@ function DonorRow({
   identifyingKind,
 }: {
   file: WatchFile
-  onApprove: (id: number, libraryCacheId?: number) => void
+  onApprove: (id: number, tracks: ApproveQueueTrack[]) => void
   onReject: (id: number) => void
   onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
   onMatch: (id: number, libraryCacheId: number) => Promise<unknown>
@@ -387,22 +491,62 @@ function DonorRow({
   identifyingKind?: string
 }) {
   const candidate = file.candidate
-  const actionable = isActionable(candidate)
   const episode = candidate ? episodeLabel(candidate) : null
-  const [manualMatch, setManualMatch] = useState<LibrarySearchItem | null>(null)
+  const tracks = candidate?.tracks ?? []
+  const currentWantedKey = wantedKey(tracks)
+  // The selection starts from the server's wanted tracks and is re-seeded from
+  // them whenever that selectable set changes: a manual match or a refresh can
+  // add tracks after the first render (a not-identified row has none). A
+  // response that leaves the set unchanged only clamps the current selection,
+  // so a refetch never undoes the operator's own unticking.
+  const [selected, setSelected] = useState<number[]>(() => parseIndexList(currentWantedKey))
+  const seededWantedKey = useRef(currentWantedKey)
+  useEffect(() => {
+    const allowed = new Set(parseIndexList(currentWantedKey))
+    if (seededWantedKey.current !== currentWantedKey) {
+      seededWantedKey.current = currentWantedKey
+      setSelected(Array.from(allowed))
+      return
+    }
+    setSelected((current) => current.filter((index) => allowed.has(index)))
+  }, [currentWantedKey])
   const [identified, setIdentified] = useState<QueueIdentifyResponse | null>(null)
   const [identifyError, setIdentifyError] = useState<Error | null>(null)
   const [pickingId, setPickingId] = useState<number | null>(null)
+  const [matchingLabel, setMatchingLabel] = useState<string | null>(null)
   const [pickError, setPickError] = useState<Error | null>(null)
   const blockHintId = useId()
 
-  const blockReason =
-    actionable && candidate ? approveBlockReason(candidate, manualMatch) : 'This donor is not awaiting approval.'
+  const state = candidate?.state ?? 'not_picked_up'
+  const stateBadge = viewOf(state)
+  const hint = stateHint(state)
+  const actionable = candidate !== null && canReject(state)
   const busy = approving || rejecting
-  const state = candidate && actionable ? matchStateOf(candidate) : null
-  const instruction = candidate && actionable ? instructionFor(candidate) : null
+  const blockReason =
+    candidate === null
+      ? null
+      : state === 'nothing_wanted'
+        ? candidate.state_reason || 'The donor has no track to take.'
+        : state === 'ready' && selected.length === 0
+          ? 'Select at least one donor track to approve.'
+          : null
+  const selectedTracks = tracks.filter(
+    (track) => trackSelectable(track) && selected.includes(track.stream_index),
+  )
   const provenance = candidate ? matchProvenance(candidate) : null
-  const needsMatch = candidate && actionable && state === 'unmatched'
+  const targetLanguageText =
+    candidate && !candidate.target_languages_known
+      ? "arr did not report the target's audio"
+      : languageList(candidate?.target_languages ?? [])
+
+  const toggleTrack = (track: WatchFileTrack) => {
+    if (!trackSelectable(track)) return
+    setSelected((current) =>
+      current.includes(track.stream_index)
+        ? current.filter((index) => index !== track.stream_index)
+        : [...current, track.stream_index].sort((a, b) => a - b),
+    )
+  }
 
   const runIdentify = () => {
     if (!candidate) return
@@ -428,14 +572,38 @@ function DonorRow({
     if (!candidate) return
     setPickError(null)
     setPickingId(picked.library_cache_id)
+    setMatchingLabel(picked.title)
     onMatch(candidate.id, picked.library_cache_id)
       .then(() => setIdentified(null))
       .catch(setPickError)
-      .finally(() => setPickingId(null))
+      .finally(() => {
+        setPickingId(null)
+        setMatchingLabel(null)
+      })
   }
 
-  const selectSearchMatch = (entry: LibrarySearchItem) => {
-    setManualMatch(entry)
+  const pickLibraryEntry = (entry: LibrarySearchItem) => {
+    if (!candidate) return
+    setPickError(null)
+    setPickingId(entry.id)
+    setMatchingLabel(libraryLabel(entry))
+    onMatch(candidate.id, entry.id)
+      .catch((error: Error) => setPickError(error))
+      .finally(() => {
+        setPickingId(null)
+        setMatchingLabel(null)
+      })
+  }
+
+  const approve = () => {
+    if (!candidate) return
+    onApprove(
+      candidate.id,
+      selectedTracks.map((track) => ({
+        stream_index: track.stream_index,
+        lang_iso2: track.language,
+      })),
+    )
   }
 
   return (
@@ -459,24 +627,34 @@ function DonorRow({
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
             {candidate ? (
-              <>
-                {state && <Badge tone={matchStateView[state].tone}>{matchStateView[state].label}</Badge>}
-                <Badge tone="neutral">{candidate.status}</Badge>
-              </>
+              <span data-testid="donor-state">
+                <Badge tone={stateBadge.tone}>{stateBadge.label}</Badge>
+              </span>
             ) : (
               <Badge tone="warning">not picked up yet</Badge>
-            )}
-            {candidate && actionable && candidate.match_reason && state !== 'ready' && (
-              <p className="basis-full text-right text-xs text-zinc-500">{candidate.match_reason}</p>
             )}
           </div>
         </div>
 
-        {candidate && (
+        {candidate && candidate.state_reason && (
+          <div
+            data-testid="donor-state-reason"
+            className={cn('mt-3 rounded-lg border p-3 text-xs', statePanelClass(state))}
+          >
+            {candidate.state_reason}
+            {hint && <p className="mt-1 text-zinc-400">{hint}</p>}
+          </div>
+        )}
+
+        {candidate && candidate.matched && (
           <dl className="mt-4 grid gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Matched target file</dt>
-              <dd className="mt-1 truncate font-mono text-xs text-zinc-300" title={candidate.target_path}>
+              <dd
+                data-testid="donor-target"
+                className="mt-1 truncate font-mono text-xs text-zinc-300"
+                title={candidate.target_path}
+              >
                 {candidate.target_filename || 'No matched target file'}
               </dd>
               {provenance && (
@@ -484,61 +662,59 @@ function DonorRow({
                   {provenance}
                 </p>
               )}
-              {needsMatch && (
-                <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-                  <p className="text-xs font-medium text-amber-300/90" data-testid="donor-instruction">
-                    {instruction?.text}
-                  </p>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
-                      {identifying ? 'Identifying…' : 'Identify with arr'}
-                    </Button>
-                  </div>
-                  {identifyError && (
-                    <IdentifyFailure
-                      error={identifyError}
-                      identifyingKind={identifyingKind}
-                      onChooseKind={runIdentifyAs}
-                    />
-                  )}
-                  {identified && (
-                    <IdentifyResult
-                      result={identified}
-                      pickingId={pickingId}
-                      onPick={pickCandidate}
-                      pickError={pickError}
-                    />
-                  )}
-                  {manualMatch ? (
-                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm text-zinc-200">
-                        Matched to {libraryLabel(manualMatch)}
-                      </span>
-                      <Button variant="ghost" size="sm" onClick={() => setManualMatch(null)}>
-                        Change
-                      </Button>
-                    </div>
-                  ) : (
-                    <LibrarySearchBox onSelect={selectSearchMatch} />
-                  )}
-                </div>
-              )}
+            </div>
+            <div>
+              <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                Target audio languages
+              </dt>
+              <dd data-testid="donor-target-languages" className="mt-1 text-xs text-zinc-300">
+                {targetLanguageText}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Vault languages</dt>
+              <dd data-testid="donor-vault-languages" className="mt-1 text-xs text-zinc-300">
+                {languageList(candidate.vault_languages)}
+              </dd>
             </div>
           </dl>
         )}
 
-        {candidate && actionable && instruction && state !== 'unmatched' && (
-          <p
-            data-testid="donor-instruction"
-            className={cn(
-              'mt-3 rounded-lg border p-3 text-xs',
-              state === 'ready'
-                ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300/90'
-                : 'border-amber-500/30 bg-amber-500/5 text-amber-300/90',
+        {candidate && tracks.length > 0 && (
+          <TrackTable tracks={tracks} selected={selected} onToggle={toggleTrack} />
+        )}
+
+        {candidate && canIdentify(state) && (
+          <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
+                {identifying ? 'Identifying…' : 'Identify with arr'}
+              </Button>
+              {matchingLabel && (
+                <span className="text-xs text-zinc-400">Matching to {matchingLabel}…</span>
+              )}
+            </div>
+            {identifyError && (
+              <IdentifyFailure
+                error={identifyError}
+                identifyingKind={identifyingKind}
+                onChooseKind={runIdentifyAs}
+              />
             )}
-          >
-            {instruction.text}
-          </p>
+            {identified && (
+              <IdentifyResult
+                result={identified}
+                pickingId={pickingId}
+                onPick={pickCandidate}
+                pickError={pickError}
+              />
+            )}
+            <p className="mt-3 text-xs text-zinc-500">Or pick the library item by hand.</p>
+            <LibrarySearchBox onSelect={pickLibraryEntry} />
+            {pickError && !identified && (
+              <p className="mt-1 text-xs text-red-400">Could not match: {pickError.message}</p>
+            )}
+          </div>
         )}
 
         {candidate === null && (
@@ -548,9 +724,9 @@ function DonorRow({
           </p>
         )}
 
-        {actionable && (
+        {candidate && (actionable || showsApprove(state)) && (
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-ink-800 pt-4">
-            {blockReason && (
+            {blockReason && showsApprove(state) && (
               <p
                 id={blockHintId}
                 data-testid="donor-approve-blocked"
@@ -559,23 +735,27 @@ function DonorRow({
                 Approve unavailable: {blockReason}
               </p>
             )}
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={busy}
-              onClick={() => candidate && onReject(candidate.id)}
-            >
-              {rejecting ? 'Rejecting…' : 'Reject'}
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={busy || blockReason !== null}
-              aria-describedby={blockReason ? blockHintId : undefined}
-              onClick={() => candidate && onApprove(candidate.id, manualMatch?.id)}
-            >
-              {approving ? 'Approving…' : 'Approve'}
-            </Button>
+            {actionable && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={() => candidate && onReject(candidate.id)}
+              >
+                {rejecting ? 'Rejecting…' : 'Reject'}
+              </Button>
+            )}
+            {showsApprove(state) && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy || state !== 'ready' || selectedTracks.length === 0}
+                aria-describedby={blockReason ? blockHintId : undefined}
+                onClick={approve}
+              >
+                {approving ? 'Approving…' : 'Approve'}
+              </Button>
+            )}
           </div>
         )}
       </Card>
@@ -710,7 +890,7 @@ export function DonorsPage() {
     <div className="space-y-4">
       <PageHeader
         title="Donor Queue"
-        description="Every supported media file currently in the Watch Folder, including files the scanner has not recorded yet. Approve a pending donor to extract it into the Audio Vault; target-side approvals and muxing are deferred to a later iteration."
+        description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
         actions={
           <>
             <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>
@@ -738,6 +918,11 @@ export function DonorsPage() {
           <Alert>{files.data.scan_error}</Alert>
         </div>
       )}
+      {files.data?.policy_error && (
+        <div data-testid="donors-policy-error">
+          <Alert tone="warning">{files.data.policy_error}</Alert>
+        </div>
+      )}
 
       {!files.isLoading && !files.error && items.length === 0 && (
         <EmptyDonors configured={files.data?.configured === true} />
@@ -750,7 +935,7 @@ export function DonorsPage() {
             <DonorRow
               key={candidate ? `candidate-${candidate.id}` : file.path}
               file={file}
-              onApprove={(id, libraryCacheId) => approve.mutate({ id, libraryCacheId })}
+              onApprove={(id, tracks) => approve.mutate({ id, tracks })}
               onReject={(id) => reject.mutate(id)}
               onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
               onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}

@@ -20,12 +20,14 @@ import type {
  */
 export const DEFAULT_SETTINGS: DubarrSettings = {
   'storage.paths': { watch_dir: '', vault_dir: '', work_dir: '', output_dir: '', media_roots: [] },
+  // The three groups mirror settings.DefaultLanguagesPolicy(): donor gates what
+  // may be taken, target is what is added when missing, reference may align.
   'languages.policy': {
-    target_import_languages: ['pl'],
-    extra_reference_languages: ['org'],
+    donor_languages: ['pl', 'en', 'org'],
+    target_languages: ['pl', 'org'],
+    reference_languages: ['en', 'org'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    exclude_commentary: true,
     export_mode: 'rule_based',
   },
   'target.tag_filter': {
@@ -118,4 +120,24 @@ export type {
   TargetTagFilter,
   VaultNaming,
   WatchOptions,
+}
+
+/**
+ * Completes a `languages.policy` section so the editors can only ever save the
+ * whole section: donor_languages, target_languages, reference_languages,
+ * export_mode and the booleans. A row served from before the three groups
+ * existed may omit a group; seeding an absent key from the shipped default
+ * keeps the save complete, while a present but empty list stays empty because
+ * that is an operator choice.
+ */
+export function withLanguageGroups(section: LanguagesPolicy): LanguagesPolicy {
+  const fallback = DEFAULT_SETTINGS['languages.policy']
+  const served = section as Partial<LanguagesPolicy>
+  return {
+    ...section,
+    donor_languages: served.donor_languages ?? fallback.donor_languages,
+    target_languages: served.target_languages ?? fallback.target_languages,
+    reference_languages: served.reference_languages ?? fallback.reference_languages,
+    export_mode: served.export_mode ?? fallback.export_mode,
+  }
 }

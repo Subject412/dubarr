@@ -33,15 +33,18 @@
 //
 // # Track selection and validation
 //
-// Tracks are chosen with gate.SplitExportTracks over probe output, using
-// languages.policy plus the arr original language of the matched library row
-// (export_mode "all" additionally keeps extra tracks that carry a real
-// language). mkvmerge's audio-only ids are paired with the probed audio tracks
-// positionally — never through ffprobe's container-wide stream index, which a
-// video stream shifts. Each extracted file is re-probed: codec and channel
-// count must match the donor track and the duration must stay within
-// DurationTolerance of that track's own donor duration (mkvmerge's per-track
-// duration, falling back to the container duration when the file carries none).
-// The worker is serialized (concurrency 1) and reaps staging directories left
-// behind by a previous boot at startup.
+// The approval records an explicit selection (selected_exports_json): one entry
+// per donor track with ffprobe's container-wide stream index, the normalised
+// language, the mux flag and any reusable vault track id. The worker extracts
+// exactly the entries that are not a reuse, re-probes the donor, and fails the
+// row clearly when a recorded index is gone or its language changed. There is no
+// export-policy fallback. Reuse entries are not extracted: the vault hook births
+// the mux job from the existing vault track. mkvmerge's audio-only ids are paired
+// with the probed audio tracks positionally — never through ffprobe's
+// container-wide stream index, which a video stream shifts. Each extracted file
+// is re-probed: codec and channel count must match the donor track and the
+// duration must stay within DurationTolerance of that track's own donor duration
+// (mkvmerge's per-track duration, falling back to the container duration when the
+// file carries none). The worker is serialized (concurrency 1) and reaps staging
+// directories left behind by a previous boot at startup.
 package extract

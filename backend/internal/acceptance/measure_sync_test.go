@@ -793,8 +793,8 @@ func TestMeasureSyncResources(t *testing.T) {
 		var lp settings.LanguagesPolicy
 		if json.Unmarshal(raw, &lp) == nil {
 			policy = reflang.Languages{
-				Targets:                 append([]string(nil), lp.TargetImportLanguages...),
-				References:              append([]string(nil), lp.ExtraReferenceLanguages...),
+				Targets:                 append([]string(nil), lp.TargetLanguages...),
+				References:              append([]string(nil), lp.ReferenceLanguages...),
 				PreferOriginalLanguage:  lp.PreferOriginalLanguage,
 				OriginalLanguageFromArr: lp.OriginalLanguageFromArr,
 			}

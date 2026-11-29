@@ -179,11 +179,11 @@ func newHarness(t *testing.T) *harness {
 func (h *harness) useEnglishReference() {
 	h.t.Helper()
 	policy := settings.LanguagesPolicy{
-		TargetImportLanguages:   []string{"pl"},
-		ExtraReferenceLanguages: []string{"en"},
+		DonorLanguages:          []string{"pl", "en"},
+		TargetLanguages:         []string{"pl"},
+		ReferenceLanguages:      []string{"en"},
 		OriginalLanguageFromArr: true,
 		PreferOriginalLanguage:  true,
-		ExcludeCommentary:       true,
 		ExportMode:              "rule_based",
 	}
 	raw, err := json.Marshal(policy)
@@ -195,17 +195,43 @@ func (h *harness) useEnglishReference() {
 	}
 }
 
-// seedExtracting registers a donor, pairs it with itself and moves it to the
-// extracting state, returning its queue id.
+// seedExtracting registers a donor and approves every probed audio track, then
+// returns its queue id. This mirrors the explicit approval Phase 4 requires: the
+// extraction no longer derives a selection from languages.policy.
 func (h *harness) seedExtracting(sourcePath string) int64 {
 	h.t.Helper()
-	return h.seedApproved(sourcePath, sourcePath)
+	return h.seedApproved(sourcePath, h.selectionFor(sourcePath))
 }
 
-// seedApproved registers a candidate whose persisted donor is donorPath, then
-// moves it to extracting. An empty donorPath marks the row extracting without a
-// stored donor (the never-paired state).
-func (h *harness) seedApproved(sourcePath, donorPath string) int64 {
+// selectionFor probes sourcePath and selects every audio track (the first as
+// mux). A file that cannot be probed still gets a non-empty synthetic selection,
+// so a test can drive the extraction failure itself.
+func (h *harness) selectionFor(sourcePath string) []store.ImportTrackSelection {
+	h.t.Helper()
+	media, err := h.worker.prober.Probe(h.ctx, sourcePath)
+	if err != nil {
+		return []store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}}
+	}
+	out := make([]store.ImportTrackSelection, 0, len(media.Tracks))
+	for i, track := range media.Tracks {
+		lang := track.LanguageISO1
+		if lang == "" {
+			lang = probe.ISO639_1(track.Language)
+		}
+		out = append(out, store.ImportTrackSelection{
+			StreamIndex: track.Index,
+			LangISO2:    lang,
+			Mux:         i == 0,
+		})
+	}
+	if len(out) == 0 {
+		return []store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}}
+	}
+	return out
+}
+
+// seedApproved registers a candidate and records the explicit approval.
+func (h *harness) seedApproved(sourcePath string, tracks []store.ImportTrackSelection) int64 {
 	h.t.Helper()
 	created, err := h.db.RecordImportCandidate(h.ctx, sourcePath, filepath.Base(sourcePath), 1)
 	if err != nil || !created {
@@ -216,11 +242,24 @@ func (h *harness) seedApproved(sourcePath, donorPath string) int64 {
 		`SELECT id FROM import_queue WHERE source_file_path = ?`, sourcePath).Scan(&id); err != nil {
 		h.t.Fatalf("queue id: %v", err)
 	}
-	if donorPath != "" {
-		if err := h.db.SetImportCandidateDonor(h.ctx, id, donorPath); err != nil {
-			h.t.Fatalf("SetImportCandidateDonor: %v", err)
-		}
-		return id
+	if err := h.db.ApproveImportCandidate(h.ctx, id, store.ImportApproval{Tracks: tracks}); err != nil {
+		h.t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+	return id
+}
+
+// seedExtractingEmpty marks a pending row extracting without recording any
+// selection, the legacy/malformed shape extraction must fail clearly.
+func (h *harness) seedExtractingEmpty(sourcePath string) int64 {
+	h.t.Helper()
+	created, err := h.db.RecordImportCandidate(h.ctx, sourcePath, filepath.Base(sourcePath), 1)
+	if err != nil || !created {
+		h.t.Fatalf("RecordImportCandidate: created=%v err=%v", created, err)
+	}
+	var id int64
+	if err := h.db.DB.QueryRowContext(h.ctx,
+		`SELECT id FROM import_queue WHERE source_file_path = ?`, sourcePath).Scan(&id); err != nil {
+		h.t.Fatalf("queue id: %v", err)
 	}
 	if _, err := h.db.DB.ExecContext(h.ctx,
 		`UPDATE import_queue SET status = 'extracting' WHERE id = ?`, id); err != nil {
@@ -496,45 +535,54 @@ func TestExtractionFailsOnMissingDonor(t *testing.T) {
 	}
 }
 
-func TestExtractionUsesPersistedDonor(t *testing.T) {
-	h := newHarness(t)
-	h.useEnglishReference()
-	donor := buildDonor(t, t.TempDir(), "Approved Donor PL.DUB.mkv", "pol", "eng")
-	// The queue's source_file_path is an unrelated drop; only the persisted
-	// donor may be probed and extracted.
-	candidate := filepath.Join(t.TempDir(), "candidate.mkv")
-	id := h.seedApproved(candidate, donor)
-
-	processed, err := h.worker.ProcessOnce(h.ctx)
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+func TestSelectTracksUsesRecordedStreamIndexes(t *testing.T) {
+	media := &probe.MediaInfo{Tracks: []probe.AudioTrack{
+		{Index: 0, LanguageISO1: "en"},
+		{Index: 1, LanguageISO1: "pl", Title: "Director commentary"},
+		{Index: 2, LanguageISO1: "en"},
+	}}
+	job := store.ImportExtractionJob{ID: 1, SourceFilePath: "/w/donor.mkv"}
+	got, err := selectTracks(job, []store.ImportTrackSelection{{StreamIndex: 2, LangISO2: "en"}}, media)
+	if err != nil {
+		t.Fatalf("selectTracks: %v", err)
 	}
-	if status, msg := h.status(id); status != "completed" || msg != "" {
-		t.Fatalf("status = %q err %q, want completed with no error", status, msg)
-	}
-	if h.stagedByLang(id, ".pl.") == "" || h.stagedByLang(id, ".en.") == "" {
-		t.Error("expected the persisted donor's pl and en tracks to be staged")
+	if len(got) != 1 || got[0].Index != 2 {
+		t.Fatalf("selected = %+v, want exactly stream index 2", got)
 	}
 }
 
-// TestExtractionFailsWithoutPersistedDonor pins the live bug: a row that was
-// never paired must fail loudly instead of probing the candidate file (which
-// here is a perfectly valid donor, so a fallback would wrongly succeed).
-func TestExtractionFailsWithoutPersistedDonor(t *testing.T) {
+func TestExtractFailsWithNoRecordedTracks(t *testing.T) {
+	media := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 0, LanguageISO1: "pl"}}}
+	_, err := selectTracks(store.ImportExtractionJob{ID: 1}, nil, media)
+	if err == nil || !strings.Contains(err.Error(), "no donor tracks were recorded") {
+		t.Fatalf("error = %v, want a no-recorded-tracks refusal", err)
+	}
+}
+
+func TestExtractFailsWhenLanguageChanged(t *testing.T) {
+	media := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 1, LanguageISO1: "en"}}}
+	_, err := selectTracks(store.ImportExtractionJob{ID: 1},
+		[]store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}, media)
+	if err == nil || !strings.Contains(err.Error(), "not the recorded") {
+		t.Fatalf("error = %v, want a language-changed refusal", err)
+	}
+}
+
+func TestExtractionFailsWithoutRecordedSelection(t *testing.T) {
 	h := newHarness(t)
-	candidate := buildDonor(t, t.TempDir(), "Looks Like A Donor PL.DUB.mkv", "pol", "eng")
-	id := h.seedApproved(candidate, "")
+	donor := buildDonor(t, t.TempDir(), "Looks Like A Donor PL.DUB.mkv", "pol", "eng")
+	id := h.seedExtractingEmpty(donor)
 
 	processed, err := h.worker.ProcessOnce(h.ctx)
 	if err != nil || !processed {
 		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
 	}
 	status, msg := h.status(id)
-	if status != "failed" || !strings.Contains(msg, "no donor paired") {
-		t.Fatalf("status = %q err %q, want failed with \"no donor paired\"", status, msg)
+	if status != "failed" || !strings.Contains(msg, "no donor tracks were recorded") {
+		t.Fatalf("status = %q err %q, want failed with a no-recorded-tracks reason", status, msg)
 	}
 	if _, err := os.Stat(h.stagingDir(id)); !os.IsNotExist(err) {
-		t.Fatalf("staging dir present after missing donor (stat err = %v)", err)
+		t.Fatalf("staging dir present after missing selection (stat err = %v)", err)
 	}
 }
 

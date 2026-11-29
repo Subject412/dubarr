@@ -55,12 +55,11 @@ func newBirthRig(t *testing.T, targetPath string, force bool) *birthRig {
 		t.Fatalf("cache id: %v", err)
 	}
 
-	donor := filepath.Join(dir, "Shrek 2001 PL.DUB.mkv")
-	if err := os.WriteFile(donor, []byte("donor"), 0o644); err != nil {
+	source := filepath.Join(dir, "Shrek 2001 PL.DUB.mkv")
+	if err := os.WriteFile(source, []byte("donor"), 0o644); err != nil {
 		t.Fatalf("write donor: %v", err)
 	}
-	source := filepath.Join(dir, "donor.mp4")
-	created, err := st.RecordImportCandidate(ctx, source, "donor.mp4", 11)
+	created, err := st.RecordImportCandidate(ctx, source, "Shrek 2001 PL.DUB.mkv", 11)
 	if err != nil || !created {
 		t.Fatalf("RecordImportCandidate: created=%v err=%v", created, err)
 	}
@@ -74,7 +73,7 @@ func newBirthRig(t *testing.T, targetPath string, force bool) *birthRig {
 		t.Fatalf("link candidate: %v", err)
 	}
 	if err := st.ApproveImportCandidate(ctx, queueID, store.ImportApproval{
-		DonorPath:            donor,
+		Tracks:               []store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}},
 		ForceIgnoreTagFilter: force,
 	}); err != nil {
 		t.Fatalf("ApproveImportCandidate: %v", err)

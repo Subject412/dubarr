@@ -1,6 +1,7 @@
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppShell } from '../components/AppShell'
 import { SettingsPage } from '../pages/Settings'
@@ -47,17 +48,52 @@ function mockFetch(): ReturnType<typeof vi.fn> {
   return fetchMock
 }
 
-function renderShell(route = '/settings') {
-  return renderWithProviders(
+function shellRoutes() {
+  return (
     <Routes>
       <Route element={<AppShell />}>
         <Route path="/" element={<p>home page</p>} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/library" element={<p>library page</p>} />
       </Route>
-    </Routes>,
-    { route },
+    </Routes>
   )
+}
+
+function renderShell(route = '/settings') {
+  return renderWithProviders(shellRoutes(), { route })
+}
+
+/**
+ * The real router for the popstate cases: `MemoryRouter` never listens to
+ * `window`, so it cannot prove that the queued transition is cancelled.
+ */
+function renderBrowserShell() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={client}>
+      <BrowserRouter>{shellRoutes()}</BrowserRouter>
+    </QueryClientProvider>,
+  )
+}
+
+/** Two entries, so one Back leaves `/settings` for `/library`. */
+function primeBrowserHistory() {
+  window.history.replaceState({}, '', '/library')
+  window.history.pushState({}, '', '/settings')
+}
+
+async function browserBack() {
+  await act(async () => {
+    window.history.back()
+    // jsdom runs one traversal as two chained queued tasks; give the event loop
+    // a few turns so the popstate (and the guard's undo) fires inside this act.
+    for (let turn = 0; turn < 5; turn += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+  })
 }
 
 function submenu() {
@@ -221,6 +257,23 @@ describe('settings unsaved-changes guard', () => {
     expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
   })
 
+  it('guards the Mux card, which writes two sections in one save', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.queryByText('library page')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Stay' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByLabelText('Output mode')).toHaveValue('separate')
+  })
+
   it('counts an unsaved *arr API key as an unsaved edit', async () => {
     const user = userEvent.setup()
     mockFetch()
@@ -294,5 +347,59 @@ describe('settings unsaved-changes guard', () => {
 
     expect(await screen.findByText('home page')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
+  })
+
+  it('ignores a same-page hash change on back/forward', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    window.history.replaceState({}, '', '/settings#sync')
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+  })
+
+  it('keeps the page and the draft when the real browser Back is pressed', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    primeBrowserHistory()
+    renderBrowserShell()
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await browserBack()
+
+    // Without the `navigate(here, {replace:true})` half of the undo the router
+    // renders `/library` and this heading, this draft and the dialog are gone.
+    expect(await screen.findByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+    expect(window.location.pathname).toBe('/settings')
+  })
+
+  it('keeps the dialog and the page on a second Back', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    primeBrowserHistory()
+    renderBrowserShell()
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await browserBack()
+    expect(await screen.findByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+
+    await browserBack()
+
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+    expect(window.location.pathname).toBe('/settings')
   })
 })

@@ -85,7 +85,11 @@ function ArrConnectionCard({
 
   // Typing a base URL, an API key or flipping `enabled` marks the card dirty;
   // a successful save or remove clears it. Report the transition so the panel
-  // can aggregate both cards into one page-level flag.
+  // can aggregate both cards into one page-level flag. The mirror is only safe
+  // because the reseed effect above bails while `dirty` is true: a save
+  // elsewhere hands this card a new `connection` object but cannot adopt it
+  // halfway through an edit, and the only writes to `dirty` are these field
+  // handlers and a successful save/remove.
   useEffect(() => {
     onDirtyChange?.(dirty)
   }, [dirty, onDirtyChange])

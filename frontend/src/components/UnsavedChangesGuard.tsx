@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button } from './ui'
 
@@ -21,11 +21,17 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
   const [pending, setPending] = useState<Pending | null>(null)
 
   const hereRef = useRef('')
-  hereRef.current = location.pathname + location.search + location.hash
   const pathRef = useRef('')
-  pathRef.current = location.pathname
   const pendingRef = useRef<Pending | null>(null)
-  pendingRef.current = pending
+
+  // The refs are written after commit, never during render. Both listeners run
+  // later still (a click or a popstate after the layout effect), so they always
+  // read the committed location and dialog state.
+  useLayoutEffect(() => {
+    hereRef.current = location.pathname + location.search + location.hash
+    pathRef.current = location.pathname
+    pendingRef.current = pending
+  }, [location, pending])
 
   // One effect per concern. Each is registered only while dirty, so a clean
   // page has no listeners at all.
@@ -61,16 +67,17 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
 
     const onPopState = () => {
       const dest = window.location.pathname + window.location.search + window.location.hash
-      // The dialog is already up: undo the URL change and keep waiting.
-      if (pendingRef.current) {
-        window.history.pushState(window.history.state, '', hereRef.current)
-        return
-      }
-      // Back/forward between two Settings URLs is not leaving the page.
-      if (dest.split('?')[0] === hereRef.current.split('?')[0]) return
+      // Same path and query: a section or hash move never leaves the page
+      // (a hash-only change included).
+      if (dest.split('#')[0] === hereRef.current.split('#')[0]) return
+      // The router subscribed to popstate before this listener and has already
+      // queued the destination, so restoring the URL alone is not enough: both
+      // the URL and the router must be put back, or the page unmounts and the
+      // drafts die. Always undo — with the dialog already up the second Back
+      // must not commit either — and only open the dialog when it is not up.
       window.history.pushState(window.history.state, '', hereRef.current)
       navigate(hereRef.current, { replace: true })
-      setPending({ kind: 'history', to: dest })
+      if (!pendingRef.current) setPending({ kind: 'history', to: dest })
     }
 
     document.addEventListener('click', onClick, true)

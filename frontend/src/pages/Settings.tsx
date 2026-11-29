@@ -16,9 +16,9 @@ import type {
   WatchOptions,
 } from '../lib/api'
 import { api } from '../lib/api'
-import { DEFAULT_SETTINGS as DEFAULTS } from '../lib/defaults'
+import { DEFAULT_SETTINGS as DEFAULTS, withLanguageGroups } from '../lib/defaults'
 import { useSaveSettings, useSettings } from '../lib/hooks'
-import { REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
+import { ORIGINAL_TOKEN_PRESETS, REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
 import { settingsHelp } from '../lib/settings-help'
 import { tagListHint } from '../lib/tag-filter-hint'
 import {
@@ -520,6 +520,18 @@ export function SettingsPage() {
     [data],
   )
 
+  // The Languages card saves one complete section: the three groups, the export
+  // mode and the booleans. The memo keeps the object identity stable, so the
+  // card only re-seeds on a real server change.
+  const languagesSection = useMemo<LanguagesPolicy>(
+    () =>
+      withLanguageGroups(
+        (data?.['languages.policy'] as LanguagesPolicy | undefined) ??
+          DEFAULTS['languages.policy'],
+      ),
+    [data],
+  )
+
   // Category navigation lives in the URL (`/settings?section=<key>`) so the
   // location is shareable and browser back/forward keeps working. Cards are
   // only scrolled, never remounted, so unsaved drafts survive a switch.
@@ -732,27 +744,37 @@ export function SettingsPage() {
 
           <Section<LanguagesPolicy>
             sectionKey="languages.policy"
-            value={(data['languages.policy'] as LanguagesPolicy) ?? DEFAULTS['languages.policy']}
+            value={languagesSection}
             save={save}
             {...dirtyProps}
           >
             {(draft, update) => (
               <>
                 <StringListEditor
-                  label="Target import languages"
-                  inputLabel="Add target language"
-                  values={draft.target_import_languages ?? []}
-                  onChange={(target_import_languages) => update({ target_import_languages })}
+                  label="Donor languages"
+                  inputLabel="Add donor language"
+                  values={draft.donor_languages ?? []}
+                  onChange={(donor_languages) => update({ donor_languages })}
                   placeholder="pl"
-                  help={settingsHelp('languages.policy', 'target_import_languages')}
+                  help={settingsHelp('languages.policy', 'donor_languages')}
+                  presets={ORIGINAL_TOKEN_PRESETS}
                 />
                 <StringListEditor
-                  label="Extra reference languages"
+                  label="Target languages"
+                  inputLabel="Add target language"
+                  values={draft.target_languages ?? []}
+                  onChange={(target_languages) => update({ target_languages })}
+                  placeholder="pl"
+                  help={settingsHelp('languages.policy', 'target_languages')}
+                  presets={ORIGINAL_TOKEN_PRESETS}
+                />
+                <StringListEditor
+                  label="Reference languages"
                   inputLabel="Add reference language"
-                  values={draft.extra_reference_languages ?? []}
-                  onChange={(extra_reference_languages) => update({ extra_reference_languages })}
+                  values={draft.reference_languages ?? []}
+                  onChange={(reference_languages) => update({ reference_languages })}
                   placeholder="en"
-                  help={settingsHelp('languages.policy', 'extra_reference_languages')}
+                  help={settingsHelp('languages.policy', 'reference_languages')}
                   presets={REFERENCE_TOKEN_PRESETS}
                 />
                 <Field

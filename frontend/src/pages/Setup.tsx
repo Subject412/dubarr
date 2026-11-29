@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { ApiError, api, type LanguagesPolicy, type StoragePaths, type TargetTagFilter } from '../lib/api'
-import { DEFAULT_SETTINGS } from '../lib/defaults'
+import { DEFAULT_SETTINGS, withLanguageGroups } from '../lib/defaults'
 import { useAuthStatus, useSaveSettings, useSettings, useSetup } from '../lib/hooks'
-import { REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
+import { ORIGINAL_TOKEN_PRESETS, REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
 import { ArrConnectionsPanel } from '../components/ArrConnections'
 import { PathField, PathListEditor } from '../components/PathPicker'
 import { cn } from '../lib/cn'
@@ -51,7 +51,7 @@ export function SetupPage() {
     const data = settings.data?.settings
     if (!data) return
     if (data['storage.paths']) setStorage(data['storage.paths'])
-    if (data['languages.policy']) setLanguages(data['languages.policy'])
+    if (data['languages.policy']) setLanguages(withLanguageGroups(data['languages.policy']))
     if (data['target.tag_filter']) setTagFilter(data['target.tag_filter'])
   }, [settings.data])
   // oxlint-enable react/set-state-in-effect
@@ -157,8 +157,8 @@ export function SetupPage() {
   const submitLanguages = async (event: FormEvent) => {
     event.preventDefault()
     setLanguageError('')
-    if (languages.target_import_languages.length === 0) {
-      setLanguageError('Add at least one target import language.')
+    if (languages.donor_languages.length === 0) {
+      setLanguageError('Add at least one donor language.')
       return
     }
     try {
@@ -317,27 +317,38 @@ export function SetupPage() {
               <div>
                 <h2 className="text-lg font-semibold text-zinc-100">Languages &amp; tags</h2>
                 <p className="text-sm text-zinc-400">
-                  Tracks to import, reference languages to keep, and which files the processing filter accepts.
+                  Which languages Dubarr may take from a donor, which it adds to a Target when
+                  missing, and which may time-align — plus which files the processing filter accepts.
                 </p>
               </div>
               {languageError && <Alert>{languageError}</Alert>}
               <StringListEditor
-                label="Target import languages"
-                inputLabel="Add target language"
-                values={languages.target_import_languages}
-                onChange={(target_import_languages) => setLanguages({ ...languages, target_import_languages })}
+                label="Donor languages"
+                inputLabel="Add donor language"
+                values={languages.donor_languages}
+                onChange={(donor_languages) => setLanguages({ ...languages, donor_languages })}
                 placeholder="pl"
-                help={settingsHelp('languages.policy', 'target_import_languages')}
+                help={settingsHelp('languages.policy', 'donor_languages')}
+                presets={ORIGINAL_TOKEN_PRESETS}
               />
               <StringListEditor
-                label="Extra reference languages"
+                label="Target languages"
+                inputLabel="Add target language"
+                values={languages.target_languages}
+                onChange={(target_languages) => setLanguages({ ...languages, target_languages })}
+                placeholder="pl"
+                help={settingsHelp('languages.policy', 'target_languages')}
+                presets={ORIGINAL_TOKEN_PRESETS}
+              />
+              <StringListEditor
+                label="Reference languages"
                 inputLabel="Add reference language"
-                values={languages.extra_reference_languages}
-                onChange={(extra_reference_languages) =>
-                  setLanguages({ ...languages, extra_reference_languages })
+                values={languages.reference_languages}
+                onChange={(reference_languages) =>
+                  setLanguages({ ...languages, reference_languages })
                 }
                 placeholder="en"
-                help={settingsHelp('languages.policy', 'extra_reference_languages')}
+                help={settingsHelp('languages.policy', 'reference_languages')}
                 presets={REFERENCE_TOKEN_PRESETS}
               />
               <Toggle
@@ -442,8 +453,18 @@ export function SetupPage() {
                   </dd>
                 </div>
                 <div className="flex justify-between gap-4 px-3 py-2 text-sm">
+                  <dt className="text-zinc-500">Donor languages</dt>
+                  <dd className="text-zinc-200">{languages.donor_languages.join(', ') || '—'}</dd>
+                </div>
+                <div className="flex justify-between gap-4 px-3 py-2 text-sm">
                   <dt className="text-zinc-500">Target languages</dt>
-                  <dd className="text-zinc-200">{languages.target_import_languages.join(', ') || '—'}</dd>
+                  <dd className="text-zinc-200">{languages.target_languages.join(', ') || '—'}</dd>
+                </div>
+                <div className="flex justify-between gap-4 px-3 py-2 text-sm">
+                  <dt className="text-zinc-500">Reference languages</dt>
+                  <dd className="text-zinc-200">
+                    {languages.reference_languages.join(', ') || '—'}
+                  </dd>
                 </div>
                 <div className="flex justify-between gap-4 px-3 py-2 text-sm">
                   <dt className="text-zinc-500">Required tags</dt>

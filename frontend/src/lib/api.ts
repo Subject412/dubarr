@@ -51,9 +51,18 @@ export type StoragePaths = {
   media_roots: string[]
 }
 
+/**
+ * `languages.policy` (one section, three labelled groups):
+ * - `donor_languages` gates what may ever be taken from a donor;
+ * - `target_languages` is what is added to a Target when it lacks it;
+ * - `reference_languages` is what may serve as the sync timing reference.
+ * `org` is the arr-reported Original Language in all three; `all` is
+ * reference-only. Target and reference must be subsets of donor.
+ */
 export type LanguagesPolicy = {
-  target_import_languages: string[]
-  extra_reference_languages: string[]
+  donor_languages: string[]
+  target_languages: string[]
+  reference_languages: string[]
   original_language_from_arr: boolean
   prefer_original_language: boolean
   exclude_commentary: boolean

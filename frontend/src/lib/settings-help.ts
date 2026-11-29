@@ -32,16 +32,18 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'A live example rendered with the sample the server validates patterns with. It updates as you type, runs entirely in this page, and changes nothing on disk.',
   },
   'languages.policy': {
-    target_import_languages:
-      'Target Languages: the dub/lektor tracks the Export Policy pre-selects from a donor. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code.',
-    extra_reference_languages:
-      'Reference Language candidates tried after the Original Language. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code. Use org for the arr-reported original or all for every shared language.',
+    donor_languages:
+      'Donor languages: what Dubarr may ever take from a donor file. A track whose language is outside this set is never extracted, whatever the filename says. `org` is the arr-reported Original Language. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code. Target and Reference languages must be a subset of this list.',
+    target_languages:
+      'Target languages: what must be added to a Target when it lacks that language. It is muxed from the donor only when the Target does not already have it. `org` is the arr-reported Original Language. Must be a subset of Donor languages, so add a language here only after it is in Donor languages.',
+    reference_languages:
+      'Reference languages: the languages that may serve as the sync timing reference, tried after the Original Language. `org` is the arr-reported original; `all` expands to every language the donor actually has, which is why it is allowed here only and is exempt from the subset check. Every other entry must be a subset of Donor languages.',
     export_mode:
-      'Rule based keeps the tracks the Export Policy selects; All tracks keeps every donor track, with beyond-policy tracks still needing explicit approval.',
+      'Retained for compatibility and no longer read by donor selection: Rule based and All tracks used to describe the retired export policy. The tracks Dubarr takes are decided by the three language groups above.',
     prefer_original_language:
       'Make the arr-reported Original Language the first-choice Reference Language unless it is a Target Language (the dub being synchronized).',
     exclude_commentary:
-      'A track counts as commentary when the file marks it as commentary (Disposition.Comment) or its title contains "commentary". Commentary tracks are never imported as policy tracks and never used as a Reference Track; with this off they are offered only as opt-in extras.',
+      'A track counts as commentary when the file marks it as commentary (Disposition.Comment) or its title contains "commentary". Commentary tracks are never selected as donor tracks and never used as a Reference Track; with this off they are offered only as opt-in extras.',
   },
   'target.tag_filter': {
     source_mode:

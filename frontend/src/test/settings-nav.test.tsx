@@ -15,8 +15,9 @@ const SETTINGS = {
     media_roots: [],
   },
   'languages.policy': {
-    target_import_languages: ['pl'],
-    extra_reference_languages: ['en'],
+    donor_languages: ['pl', 'en', 'org'],
+    target_languages: ['pl', 'org'],
+    reference_languages: ['en', 'org'],
     original_language_from_arr: true,
     exclude_commentary: true,
     export_mode: 'rule_based',

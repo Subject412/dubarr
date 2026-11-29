@@ -288,6 +288,98 @@ const identifiedRelease = {
   ],
 }
 
+/** arr resolved an id, the mirror spells the title differently: still clickable. */
+const arrIdIdentify = {
+  parse: {
+    parsed: true,
+    title: 'Minions and Monsters',
+    year: 2026,
+    quality: 'Bluray-1080p',
+    confidence: 1,
+    tmdb_id: 1315772,
+    tvdb_id: 4242,
+    imdb_id: 'tt1234567',
+  },
+  candidates: [
+    {
+      library_cache_id: 42,
+      title: 'Minions & Monsters',
+      year: 2026,
+      media_type: 'movie',
+      external_item_id: 912,
+      confidence: 1,
+      matched_by: 'parse_id',
+    },
+  ],
+}
+
+/** One candidate per evidence value, including one the page does not know. */
+const evidenceIdentify = {
+  parse: { parsed: true, title: 'Kraina Lodu', year: 2013, quality: 'Bluray-1080p', confidence: 1 },
+  candidates: [
+    {
+      library_cache_id: 21,
+      title: 'Kraina Lodu',
+      year: 2013,
+      media_type: 'movie',
+      external_item_id: 812,
+      confidence: 1,
+      matched_by: 'parse_id',
+    },
+    {
+      library_cache_id: 22,
+      title: 'Kraina Lodu II',
+      year: 2019,
+      media_type: 'movie',
+      external_item_id: 813,
+      confidence: 0.8,
+      matched_by: 'parse',
+    },
+    {
+      library_cache_id: 23,
+      title: 'Frozen',
+      year: 2013,
+      media_type: 'movie',
+      external_item_id: 814,
+      confidence: 0.4,
+      matched_by: 'mirror',
+    },
+    {
+      library_cache_id: 24,
+      title: 'Kraina Lodu III',
+      year: 2027,
+      media_type: 'movie',
+      external_item_id: 815,
+      confidence: 0.2,
+      matched_by: 'cast_guess',
+    },
+  ],
+}
+
+/** arr resolved an id the mirror has not synced: no candidate rows at all. */
+const idOnlyIdentify = {
+  parse: {
+    parsed: true,
+    title: 'Minions and Monsters',
+    year: 2026,
+    quality: 'Bluray-1080p',
+    confidence: 1,
+    tmdb_id: 1315772,
+  },
+  candidates: [],
+}
+
+const unparsableIdentify = {
+  parse: { parsed: false, title: '', year: 0, quality: '', confidence: 0 },
+  candidates: [],
+}
+
+const ambiguousIdentify = {
+  error: 'Two arr libraries are configured; choose one.',
+  code: 'ambiguous_kind',
+  kinds: ['radarr', 'sonarr'],
+}
+
 function settingsBody(mode?: 'manual' | 'automatic') {
   return {
     settings: {
@@ -309,6 +401,10 @@ type DonorsFetchOptions = {
   putStatus?: number
   scanError?: string
   policyError?: string
+  /** The identify answer; a fixture can supply ids, evidence or an error envelope. */
+  identify?: { body: unknown; status?: number }
+  /** Status for the match route, so a test can model a refused pick. */
+  matchStatus?: number
   onPut?: (body: { settings: Record<string, unknown> }) => void
 }
 
@@ -350,9 +446,15 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       return jsonResponse({ items: libraryResults })
     }
     if (url.includes('/api/queue/3/identify') || url.includes('/api/queue/4/identify')) {
-      return jsonResponse(identifiedRelease)
+      const answer = options.identify
+      return answer
+        ? jsonResponse(answer.body, answer.status ?? 200)
+        : jsonResponse(identifiedRelease)
     }
     if (url.includes('/api/queue/3/match') || url.includes('/api/queue/4/match')) {
+      if (options.matchStatus && options.matchStatus !== 200) {
+        return jsonResponse({ error: 'the pick was refused' }, options.matchStatus)
+      }
       matched = true
       return jsonResponse({ state: 'ready', state_reason: '1 of 2 donor tracks is wanted.' })
     }
@@ -690,6 +792,140 @@ describe('donor page states, tracks and explicit approval', () => {
 
     expect(Object.keys(queryKeys)).not.toContain('queue')
     expect(Object.values(queryKeys)).not.toContainEqual(['queue'])
+  })
+})
+
+describe('donor identify evidence', () => {
+  it('an arr-id identify result is selectable', async () => {
+    const fetchMock = donorsFetch({ files: [notIdentifiedFile], identify: { body: arrIdIdentify } })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+    // The parse and the mirror disagree on the title; the evidence says why the
+    // row is offered, and the click must not be suppressed.
+    const candidate = within(result).getByRole('button', { name: /Minions & Monsters \(2026\)/ })
+    expect(candidate).toHaveTextContent(/arr id/)
+
+    await user.click(candidate)
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/4/match', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        library_cache_id: 42,
+      })
+    })
+  })
+
+  it('the identify sentence names the ids arr returned', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [notIdentifiedFile], identify: { body: arrIdIdentify } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+    expect(result).toHaveTextContent(/tmdb 1315772/)
+    expect(result).toHaveTextContent(/tvdb 4242/)
+    expect(result).toHaveTextContent(/imdb tt1234567/)
+  })
+
+  it('each candidate states its evidence', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [notIdentifiedFile], identify: { body: evidenceIdentify } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+    const evidence = within(result).getAllByTestId('candidate-evidence')
+    expect(evidence.map((node) => node.textContent)).toEqual([
+      '100% · movie · arr id',
+      '80% · movie · arr title',
+      '40% · movie · library search',
+      '20% · movie · cast_guess',
+    ])
+  })
+
+  it('ids but no candidates', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [notIdentifiedFile], identify: { body: idOnlyIdentify } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+
+    expect(within(result).getByTestId('identify-id-not-in-library')).toHaveTextContent(
+      /not in the synced library/,
+    )
+    expect(result).toHaveTextContent(/tmdb 1315772/)
+    expect(result).toHaveTextContent(/Refresh the Library/)
+    expect(result).not.toHaveTextContent(/could not parse/)
+  })
+
+  it('keeps not_identified, not_in_library, ambiguous-kind and pick-error behaviour', async () => {
+    const user = userEvent.setup()
+
+    const ambiguousFetch = donorsFetch({
+      files: [notInLibraryFile],
+      identify: { body: ambiguousIdentify, status: 409 },
+    })
+    vi.stubGlobal('fetch', ambiguousFetch)
+    const ambiguousRender = renderWithProviders(<DonorsPage />, { route: '/donors' })
+    const libraryRow = await screen.findByTestId('donor-item-3')
+    expect(within(libraryRow).getByTestId('donor-state-reason')).toHaveTextContent(
+      /Add it in Radarr\/Sonarr and refresh the library/,
+    )
+    await user.click(within(libraryRow).getByRole('button', { name: /Identify with arr/ }))
+    const panel = await within(libraryRow).findByTestId('identify-ambiguous')
+    expect(panel).toHaveTextContent(/choose one/)
+    expect(within(panel).getByRole('button', { name: 'Radarr' })).toBeEnabled()
+    expect(within(panel).getByRole('button', { name: 'Sonarr' })).toBeEnabled()
+    expect(within(libraryRow).queryByTestId('identify-result')).not.toBeInTheDocument()
+    ambiguousRender.unmount()
+
+    const pickFetch = donorsFetch({
+      files: [notIdentifiedFile],
+      matchStatus: 500,
+    })
+    vi.stubGlobal('fetch', pickFetch)
+    const pickRender = renderWithProviders(<DonorsPage />, { route: '/donors' })
+    const pickRow = await screen.findByTestId('donor-item-4')
+    expect(within(pickRow).getByTestId('donor-state-reason')).toHaveTextContent(
+      /identify it or match it manually/,
+    )
+    await user.click(within(pickRow).getByRole('button', { name: /Identify with arr/ }))
+    const pickResult = await within(pickRow).findByTestId('identify-result')
+    await user.click(within(pickResult).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
+    expect(await within(pickRow).findByText(/Could not match: the pick was refused/)).toBeInTheDocument()
+    expect(calls(pickFetch, '/api/queue/4/match', 'POST')).toHaveLength(1)
+    pickRender.unmount()
+
+    const unparsableFetch = donorsFetch({
+      files: [notIdentifiedFile],
+      identify: { body: unparsableIdentify },
+    })
+    vi.stubGlobal('fetch', unparsableFetch)
+    const unparsableRender = renderWithProviders(<DonorsPage />, { route: '/donors' })
+    const unparsableRow = await screen.findByTestId('donor-item-4')
+    await user.click(within(unparsableRow).getByRole('button', { name: /Identify with arr/ }))
+    expect(await within(unparsableRow).findByTestId('identify-unparsable')).toHaveTextContent(
+      /arr could not parse this release name/,
+    )
+    unparsableRender.unmount()
   })
 })
 

@@ -407,6 +407,10 @@ export type QueueIdentifyParse = {
   title: string
   year: number
   quality: string
+  /** The identifiers arr resolved for the media; absent means arr reported none. */
+  tmdb_id?: number
+  tvdb_id?: number
+  imdb_id?: string
   confidence: number
   error?: string
 }

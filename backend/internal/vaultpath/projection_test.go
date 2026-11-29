@@ -1,6 +1,8 @@
 package vaultpath
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -279,6 +281,46 @@ func TestExpectedRefusesOverLongPathsAndInvalidStems(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("an invalid stem was accepted")
+	}
+}
+
+// TestResolveRefusesRelativePathsThatEscapeTheVault is the containment table:
+// ".." at the start, ".." in the middle, and ".." after a symlinked component.
+// The last case is why the check resolves the filesystem instead of only
+// cleaning the string: filepath.Clean would erase the escape.
+func TestResolveRefusesRelativePathsThatEscapeTheVault(t *testing.T) {
+	vault := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(vault, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		stored string
+	}{
+		{"dot-dot at the start", "../outside/f.pl.mka"},
+		{"dot-dot in the middle", "movies/../../outside/f.pl.mka"},
+		{"dot-dot after a symlink", "escape/../outside/f.pl.mka"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Resolve(vault, tc.stored); got != "" {
+				t.Fatalf("Resolve(%q) = %q, want the empty escape marker", tc.stored, got)
+			}
+			if got, ok := ResolveWithin(vault, tc.stored); ok || got != "" {
+				t.Fatalf("ResolveWithin(%q) = (%q, %v), want (\"\", false)", tc.stored, got, ok)
+			}
+		})
+	}
+
+	// Control: a normal relative path still resolves under the vault.
+	resolved, ok := ResolveWithin(vault, "movies/Shrek (2001)/f.pl.mka")
+	if !ok {
+		t.Fatal("ResolveWithin refused an ordinary relative path")
+	}
+	if want := filepath.Join(vault, "movies/Shrek (2001)/f.pl.mka"); resolved != want {
+		t.Fatalf("ResolveWithin = %q, want %q", resolved, want)
 	}
 }
 

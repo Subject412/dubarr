@@ -670,7 +670,18 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 
 	for _, row := range rows {
 		projected, expected, failure, rerr := projectRow(cfg, row)
-		source := vaultpath.Resolve(cfg.vaultDir, row.FilePath)
+		source, contained := vaultpath.ResolveWithin(cfg.vaultDir, row.FilePath)
+		if !contained {
+			// A relative stored path that leaves the vault is never read or
+			// moved: refuse the whole plan rather than let apply pull a file
+			// from outside into the vault.
+			return nil, &organiseFailure{
+				status:  http.StatusConflict,
+				code:    codePathEscape,
+				files:   []string{row.FilePath},
+				message: fmt.Sprintf("track %d: the stored path leaves %s; nothing was changed", row.TrackID, cfg.vaultDir),
+			}
+		}
 		displaySource, inside := vaultRelative(cfg.vaultDir, source)
 		if !inside {
 			// A legacy absolute row outside the vault has no relative

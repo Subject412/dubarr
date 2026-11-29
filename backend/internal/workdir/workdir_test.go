@@ -520,6 +520,34 @@ func TestStageResolvesRelativeAndLegacyAbsoluteSources(t *testing.T) {
 	assertVaultUnchanged(t, before, snapshotVault(t, f.vaultDir))
 }
 
+// TestStageRefusesARelativeSourceThatEscapesTheVault pins the containment side
+// of the path contract: a relative audio_tracks.file_path that climbs out of
+// vault_dir is never opened, even though the file exists and its digest matches.
+func TestStageRefusesARelativeSourceThatEscapesTheVault(t *testing.T) {
+	f := newFixture(t)
+	outside := t.TempDir()
+	outsidePath := filepath.Join(outside, "Outside.pl.mka")
+	if err := os.WriteFile(outsidePath, []byte("outside payload"), 0o444); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	stored, err := filepath.Rel(f.vaultDir, outsidePath)
+	if err != nil {
+		t.Fatalf("rel: %v", err)
+	}
+	if !strings.HasPrefix(stored, "..") {
+		t.Fatalf("fixture path %q does not escape %s", stored, f.vaultDir)
+	}
+	id := recordTrack(t, f.store, f.ctx, stored, sha256Hex("outside payload"))
+
+	_, err = f.stager.Stage(f.ctx, Job{ID: 12, TargetTrackID: id})
+	if !errors.Is(err, ErrVaultPathEscape) {
+		t.Fatalf("Stage error = %v, want ErrVaultPathEscape", err)
+	}
+	if _, statErr := os.Stat(jobDir(f.workDir, 12)); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("refused staging left a job directory: %v", statErr)
+	}
+}
+
 // TestStageRefusesARelativeSourceWithoutAVaultDir covers the one shape that
 // cannot be resolved: a relative row on a fresh install whose vault_dir is not
 // configured. Guessing the process CWD would stage the wrong file.

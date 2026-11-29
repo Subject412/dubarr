@@ -1334,6 +1334,30 @@ func TestApplyMovesALegacyAbsoluteRowFromOutsideTheVault(t *testing.T) {
 	}
 }
 
+// TestPreviewRefusesARelativeSourceThatEscapesTheVault pins the source-side
+// guard: a stored relative path is only read after vaultpath.ResolveWithin
+// proves it stays inside the vault. A plan that would move a file from outside
+// gets a path_escape refusal and no plan id.
+func TestPreviewRefusesARelativeSourceThatEscapesTheVault(t *testing.T) {
+	h := newOrganiseHarness(t)
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
+	trackID, _ := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	h.setStoredPath(trackID, "../outside/legacy.pl.mka")
+
+	status, _, body := h.previewAll()
+	if status != http.StatusConflict {
+		t.Fatalf("preview = %d %s, want 409 for an escaping source", status, body)
+	}
+	failure := decodeFailure(t, body)
+	if failure.Code != codePathEscape {
+		t.Fatalf("failure code = %q, want %q (%s)", failure.Code, codePathEscape, body)
+	}
+	if got := h.paths()[trackID]; got != "../outside/legacy.pl.mka" {
+		t.Fatalf("the stored path changed on a refused preview: %q", got)
+	}
+}
+
 func TestApplyRequiresConfirm(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)

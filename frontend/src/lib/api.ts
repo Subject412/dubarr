@@ -289,137 +289,61 @@ export type SettingsExport = {
   settings: Record<string, unknown>
 }
 
-export type QueueEligibility = 'eligible' | 'waiting_for_tags' | 'missing_target'
+/**
+ * The donor state the server projects for a row: a projection of the stored
+ * row, the arr mirror and the vault, never a stored column. `not_picked_up` is
+ * the UI-only state of a watch-folder file the scanner has not recorded yet.
+ */
+export type DonorState =
+  | 'not_picked_up'
+  | 'not_identified'
+  | 'not_in_library'
+  | 'series_unsupported'
+  | 'target_missing'
+  | 'donor_unreadable'
+  | 'nothing_wanted'
+  | 'ready'
+  | 'approved'
+  | 'completed'
+  | 'failed'
+  | 'rejected'
 
 /**
- * Tri-state match outcome: no arr target, matched but not actionable, or
- * approvable now (gate-eligible target plus a donor).
+ * One probed audio track of the donor with its set difference. `stream_index`
+ * is ffprobe's container-wide index, which approve and the extractor address;
+ * `language` is normalised ISO 639-1 ("" when untagged) and `language_raw` is
+ * the tag the file itself carries.
  */
-export type QueueMatchState = 'unmatched' | 'matched_no_donor' | 'ready'
-
-/**
- * Machine-readable cause behind `match_reason`, so the card never has to read
- * the human sentence. Mirrors the server's closed set: `none` is the ready row,
- * and a cause the server cannot prove arrives as `unknown`.
- */
-export type QueueMatchBlocker =
-  | 'none'
-  | 'no_match'
-  | 'no_target'
-  | 'gate_tags'
-  | 'gate_excluded'
-  | 'mount'
-  | 'no_donor'
-  | 'unknown'
-
-export type QueueDonorCandidate = {
-  filename: string
-  path: string
-  file_size: number
-  selected: boolean
-}
-
-export type QueueItem = {
-  id: number
-  source_file_path: string
-  filename: string
-  file_size: number
-  status: string
+export type WatchFileTrack = {
+  stream_index: number
+  language: string
+  language_raw: string
   title: string
-  year?: number
-  media_type?: string
-  season_number?: number
-  episode_number?: number
-  target_path: string
-  original_language?: string
-  audio_languages: string[]
-  eligibility: QueueEligibility
-  matched_tags: string[]
-  missing_tags: string[]
-  /**
-   * Why no filename tag can ever satisfy the gate — the configured pattern does
-   * not compile (#155). Empty/absent when every pattern compiled, so the card
-   * only shows it when the wait cannot end by adding a tag.
-   */
-  gate_reason?: string
-  donor_candidates: QueueDonorCandidate[]
-  /** Whether the row carries an arr library identity; when false the operator must match it manually. */
-  matched: boolean
-  library_title: string
-  /**
-   * How the match was made: `exact` for the automatic single-exact-candidate
-   * match, `manual` for an operator's pick. Absent for an unmatched row and on
-   * older payloads. Provenance only — `match_state` is unchanged by it.
-   */
-  parse_confidence?: string
-  /** Tri-state match outcome; `unmatched` exactly when `matched` is false. */
-  match_state: QueueMatchState
-  /** Short human sentence explaining `match_state`, shown on the card. */
-  match_reason: string
-  /**
-   * Machine-readable blocker behind `match_reason`; the card branches on this
-   * and never parses the prose. Absent on older payloads, in which case the
-   * card falls back to a neutral hint rather than guessing a cause.
-   */
-  match_blocker?: QueueMatchBlocker
-  /**
-   * The donor markers the pairing searched for (blank entries dropped). The
-   * backend reports its fixed list (U11), so an empty list only ever comes from
-   * an older payload or a direct caller with none — a different next step from
-   * "nothing in the folder matched a marker". Absent on older payloads, in
-   * which case the card does not claim either cause.
-   */
-  donor_patterns?: string[]
-}
-
-/**
- * Why an empty approval queue is empty. Mirrors the server's `diagnostics`
- * object: no arr instance at all, configured but never synced, or synced and
- * failing. `last_pass_at` is the last SUCCESSFUL pass, so a failure leaves it
- * untouched. The counters are per-instance facts, so they only describe the
- * installation when they add up to every configured instance.
- */
-export type QueueDiagnostics = {
-  instances_configured: number
-  never_synced: number
-  sync_failed: number
-  last_pass_at: string | null
-  cache_items: number
-  /**
-   * False when the server could not read the sync health at all: the counts are
-   * then zeroed and say nothing about the installation. Absent on older
-   * payloads, which assert nothing either way.
-   */
-  sync_health_available?: boolean
-  /**
-   * Whether `security.options.allow_force_tag_override` is on: a global
-   * setting, not a per-row fact. It changes no verdict any more (#48): an
-   * ineligible pair is approvable with the switch either way. All it decides now
-   * is whether a card offers the "start without waiting" checkbox, which makes
-   * that one job skip the hold. Absent on older payloads.
-   */
-  force_tag_override?: boolean
-}
-
-export type QueueResponse = {
-  items: QueueItem[]
-  /** Absent on older payloads and in test fixtures; the page then says only that the queue is clear. */
-  diagnostics?: QueueDiagnostics
+  codec: string
+  channels: number
+  channel_layout: string
+  wanted: boolean
+  mux: boolean
+  /** Non-zero when the vault already holds this language and the track is reused, not re-extracted. */
+  reuse_vault_track_id: number
+  target_has: boolean
+  vault_has: boolean
+  /** The closed server vocabulary: why the track is or is not wanted. */
+  reason: string
 }
 
 /**
  * The import_queue row attached to one file currently in the Watch Folder. Its
- * `id` is the candidate the existing approve/reject/match routes act on.
- * `match_state`/`match_reason`/`match_blocker` are populated only for a
- * `pending_approval` row, where they answer "would approve accept this row".
+ * `id` is the candidate the approve/reject/match routes act on. `state` and
+ * `state_reason` are the donor state and its short human sentence; the
+ * language lists and `tracks` are the set difference the selection starts from.
  */
 export type WatchFileCandidate = {
   id: number
   status: string
   matched: boolean
-  match_state: QueueMatchState | ''
-  match_reason: string
-  match_blocker: QueueMatchBlocker | ''
+  state: DonorState
+  state_reason: string
   library_title: string
   year: number
   media_type: string
@@ -429,6 +353,19 @@ export type WatchFileCandidate = {
   target_filename: string
   target_path: string
   parse_confidence?: string
+  /** What arr made of the dropped filename; shown when the title is not in the library. */
+  parsed_title: string
+  parsed_year: number
+  /** The target's audio languages from the arr mirror. */
+  target_languages: string[]
+  /** False when arr reported no target audio; the selection then assumes it is missing. */
+  target_languages_known: boolean
+  /** The languages the vault already holds for this title. */
+  vault_languages: string[]
+  /** Per-track set difference; empty for a row that was not probed. */
+  tracks: WatchFileTrack[]
+  /** The recorded extraction error a failed row shows verbatim. */
+  error_message?: string
 }
 
 /** One media file currently in the Watch Folder; `candidate` is null until the scanner records it. */
@@ -447,6 +384,8 @@ export type WatchFilesResponse = {
   configured: boolean
   /** A configured-but-unreadable root or a per-file warning; never a failed request. */
   scan_error: string
+  /** A short sentence when `languages.policy` could not be read; the selection then uses defaults. */
+  policy_error: string
   items: WatchFile[]
 }
 
@@ -479,8 +418,10 @@ export type QueueIdentifyResponse = {
   candidates: QueueIdentifyCandidate[]
 }
 
+/** The donor state a match produced, from the same projection the listing uses. */
 export type QueueMatchResponse = {
-  match_state: QueueMatchState
+  state: DonorState
+  state_reason: string
 }
 
 export type LibrarySearchItem = {
@@ -653,15 +594,25 @@ export type QueueTransition = {
 /**
  * POST /api/queue/{id}/approve response (#48). Approval only records intent:
  * extraction writes the vault track and the sync job is born from it, so the
- * body carries no job id. Refresh the queue instead, and read the job from
+ * body carries no job id. Refresh the donor list instead, and read the job from
  * GET /api/sync/jobs once it exists.
  */
 export type QueueApproveResponse = {
   approved: boolean
 }
 
-/** The optional approve body: a manual match, and the force "start now" intent. */
+/** One explicitly selected donor track: ffprobe's stream index and its language. */
+export type ApproveQueueTrack = {
+  stream_index: number
+  lang_iso2: string
+}
+
+/**
+ * The approve body: the explicit track selection is required — approval records
+ * intent per track and there is no filename or export-policy fallback.
+ */
 export type ApproveQueueOptions = {
+  tracks: ApproveQueueTrack[]
   /** Manual arr library match for a row the automatic parse could not identify. */
   libraryCacheId?: number
   /**
@@ -1273,7 +1224,6 @@ export const api = {
   browse: (path: string) =>
     request<BrowseResponse>(`/api/system/browse?path=${encodeURIComponent(path)}`),
   health: () => request<Health>('/api/health'),
-  queue: () => request<QueueResponse>('/api/queue'),
   watchFiles: () => request<WatchFilesResponse>('/api/watch/files'),
   searchLibrary: (q: string) =>
     request<LibrarySearchResponse>(`/api/imports/search-library?q=${encodeURIComponent(q)}`),
@@ -1333,18 +1283,23 @@ export const api = {
       body: JSON.stringify(body),
     }),
   /**
-   * Records the operator's approval intent (#48). Only the keys with an intent
-   * behind them are sent: an empty body keeps the arr-matched, hold-if-ineligible
-   * behaviour, and `force_ignore_tag_filter` is never sent as `false` because
-   * "no opinion" and "do not force" are the same thing to the server.
+   * Records the operator's approval intent (#48) for an explicit track
+   * selection. `tracks` is always sent: the donor is the row's own source file
+   * and the server validates every stream index and language against a fresh
+   * probe. `force_ignore_tag_filter` is never sent as `false` because "no
+   * opinion" and "do not force" are the same thing to the server.
    */
-  approveQueueItem: (id: number, opts: ApproveQueueOptions = {}) => {
-    const body: { library_cache_id?: number; force_ignore_tag_filter?: boolean } = {}
+  approveQueueItem: (id: number, opts: ApproveQueueOptions) => {
+    const body: {
+      tracks: ApproveQueueTrack[]
+      library_cache_id?: number
+      force_ignore_tag_filter?: boolean
+    } = { tracks: opts.tracks }
     if (opts.libraryCacheId != null) body.library_cache_id = opts.libraryCacheId
     if (opts.forceIgnoreTagFilter) body.force_ignore_tag_filter = true
     return request<QueueApproveResponse>(`/api/queue/${id}/approve`, {
       method: 'POST',
-      body: Object.keys(body).length === 0 ? undefined : JSON.stringify(body),
+      body: JSON.stringify(body),
     })
   },
   rejectQueueItem: (id: number) => request<QueueTransition>(`/api/queue/${id}/reject`, { method: 'POST' }),

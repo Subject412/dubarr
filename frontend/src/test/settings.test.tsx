@@ -759,17 +759,17 @@ describe('mux output destination', () => {
     expect(screen.queryByRole('button', { name: 'About Mux output folder' })).toBeNull()
   })
 
-  it('reveals the folder only once separate is saved, not on the draft', async () => {
+  it('reveals the folder as soon as separate is picked, before any save', async () => {
     const user = userEvent.setup()
-    mockMuxFetch('replace')
+    const fetchMock = mockMuxFetch('replace')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
 
     await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
-    // Visibility keys off the SAVED mode only: picking separate in the draft
-    // must not reveal a control for a mode that is not persisted yet.
-    expect(within(card('mux.options')).queryByLabelText('Mux output folder')).toBeNull()
-    expect(document.getElementById('path-mux-output-folder')).toBeNull()
+    // Visibility follows the card's draft, so the control appears with the
+    // mode that uses it — no Save in between.
+    expect(within(card('mux.options')).getByLabelText('Mux output folder')).toHaveValue(OUTPUT_DIR)
+    expect(putCount(fetchMock)).toBe(0)
   })
 
   it('shows the folder beside Output mode with its stored value under separate', async () => {
@@ -812,7 +812,7 @@ describe('mux output destination', () => {
     })
   })
 
-  it('hides the folder on replace and keeps the stored value for the way back', async () => {
+  it('hides the folder as soon as replace is picked and keeps the stored value', async () => {
     const user = userEvent.setup()
     const fetchMock = mockMuxFetch('separate')
     renderWithProviders(<SettingsPage />, { route: '/settings' })
@@ -821,19 +821,21 @@ describe('mux output destination', () => {
     expect(within(card('mux.options')).getByLabelText('Mux output folder')).toHaveValue(OUTPUT_DIR)
 
     await user.selectOptions(screen.getByLabelText('Output mode'), 'replace')
-    // Visibility follows the saved mode, so the unsaved draft does not hide it.
-    expect(screen.getByLabelText('Mux output folder')).toBeInTheDocument()
+    // Visibility follows the draft, so picking replace hides the control
+    // immediately — before anything is saved.
+    expect(screen.queryByLabelText('Mux output folder')).toBeNull()
     await user.click(screen.getByLabelText('Save Mux options'))
 
-    await waitFor(() => expect(screen.queryByLabelText('Mux output folder')).toBeNull())
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
     // Hidden, not cleared: the value still rides along in storage.paths.
     expect(lastSections(fetchMock)['storage.paths']).toMatchObject({
       output_dir: OUTPUT_DIR,
     })
 
     await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
-    await user.click(screen.getByLabelText('Save Mux options'))
-    expect(await screen.findByLabelText('Mux output folder')).toHaveValue(OUTPUT_DIR)
+    expect(screen.getByLabelText('Mux output folder')).toHaveValue(OUTPUT_DIR)
   })
 
   it('still saves the stored output_dir while the field is hidden', async () => {

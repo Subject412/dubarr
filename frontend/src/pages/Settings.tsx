@@ -477,14 +477,6 @@ export function SettingsPage() {
     [syncDefaultsBase, presetPress],
   )
 
-  // The Mux output folder is a `storage.paths` setting, but it only applies
-  // when the SAVED mux options write to a separate folder, so its control sits
-  // in the Mux card beside Output mode. The mode is read from the page data
-  // (what every card is seeded from), never from the mux card's unsaved draft:
-  // switching the mode hides or reveals the folder only after the Mux options
-  // card is saved, and hiding it never clears the stored value.
-  const savedOutputMode = (data?.['mux.options'] as MuxOptions | undefined)?.output_mode ?? 'replace'
-
   // Both sections the Mux card writes. The memo keeps the object identity
   // stable: Section re-seeds its draft whenever the value prop changes.
   const muxSection = useMemo<MuxSectionDraft>(
@@ -953,13 +945,14 @@ export function SettingsPage() {
                     <option value="separate">Write to the mux output folder</option>
                   </Select>
                 </Field>
-                {/* Keyed off the SAVED mode, so the control only appears once
-                    `separate` is persisted. It is part of storage.paths and its
-                    draft value survives being hidden. */}
+                {/* The control follows the card's draft mode, so picking
+                    `separate` reveals it before Save. Hiding it never clears
+                    `draft.paths.output_dir`, which is still what one Save
+                    sends. */}
                 <PathField
                   label="Mux output folder"
                   help={settingsHelp('storage.paths', 'output_dir')}
-                  hidden={savedOutputMode !== 'separate'}
+                  hidden={(draft.mux.output_mode ?? 'replace') !== 'separate'}
                   value={draft.paths.output_dir ?? ''}
                   onChange={(output_dir) => update({ paths: { ...draft.paths, output_dir } })}
                 />

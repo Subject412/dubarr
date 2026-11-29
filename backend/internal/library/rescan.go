@@ -248,65 +248,74 @@ type rescanStep struct {
 	reread  func(context.Context) error
 }
 
-// rescanTarget is the resolved arr side of one rescan: the instance row, its
+// arrTarget is the resolved arr side of one read: the instance row, its
 // decrypted key handed only to the client, and the client for its product.
 // Exactly one client is set, chosen by the instance kind.
-type rescanTarget struct {
+type arrTarget struct {
 	instance store.ArrInstanceSyncRow
 	radarr   *arr.RadarrClient
 	sonarr   *arr.SonarrClient
+}
+
+// newArrTarget checks one arr_instances row and builds its client, decrypting
+// the key exactly once. The client is built exactly like the poller's: the
+// instance row supplies the base URL and the encrypted key, and the key is only
+// ever handed to the arr client. A non-empty reason is the operator-facing
+// sentence for a row that cannot be used — it never carries the key or the base
+// URL. owner is the possessive phrase ("the item's" / "the series'") that
+// qualifies the instance reasons, so each caller keeps its wording.
+func (s *Service) newArrTarget(instance store.ArrInstanceSyncRow, owner string) (arrTarget, string) {
+	if s.secrets == nil {
+		return arrTarget{}, "no arr secret store is configured"
+	}
+	if !instance.Enabled {
+		return arrTarget{}, owner + " arr instance is disabled"
+	}
+	if len(instance.APIKeyEnc) == 0 {
+		return arrTarget{}, "the arr instance has no API key"
+	}
+	apiKey, err := s.secrets.DecryptString(instance.APIKeyEnc)
+	if err != nil {
+		return arrTarget{}, "the arr API key could not be read"
+	}
+
+	target := arrTarget{instance: instance}
+	switch instance.Kind {
+	case string(arr.KindRadarr):
+		client, err := arr.NewRadarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
+		if err != nil {
+			return arrTarget{}, "the arr connection is not usable"
+		}
+		target.radarr = client
+	case string(arr.KindSonarr):
+		client, err := arr.NewSonarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
+		if err != nil {
+			return arrTarget{}, "the arr connection is not usable"
+		}
+		target.sonarr = client
+	default:
+		return arrTarget{}, "the arr instance is not a supported product"
+	}
+	return target, ""
 }
 
 // resolveRescanTarget resolves the instance behind a cache row and builds its
 // client, so the item and series rescans share one instance/secret/client path.
 // A non-empty reason means the row cannot be rescanned as configured, and the
 // caller answers 409 not_configured with it; a returned error is a store fault.
-// owner is the possessive phrase ("the item's" / "the series'") that qualifies
-// the instance reasons, so the item route keeps the wording it shipped with.
-//
-// The client is built exactly like the poller's: the instance row supplies the
-// base URL and the encrypted key, and the key is only ever handed to the arr
-// client.
-func (s *Service) resolveRescanTarget(ctx context.Context, instanceID int64, owner string) (rescanTarget, string, error) {
+func (s *Service) resolveRescanTarget(ctx context.Context, instanceID int64, owner string) (arrTarget, string, error) {
 	if s.secrets == nil {
-		return rescanTarget{}, "no arr secret store is configured", nil
+		return arrTarget{}, "no arr secret store is configured", nil
 	}
 	instance, ok, err := s.store.ArrInstanceByID(ctx, instanceID)
 	if err != nil {
-		return rescanTarget{}, "", err
+		return arrTarget{}, "", err
 	}
 	if !ok {
-		return rescanTarget{}, owner + " arr instance is not configured", nil
+		return arrTarget{}, owner + " arr instance is not configured", nil
 	}
-	if !instance.Enabled {
-		return rescanTarget{}, owner + " arr instance is disabled", nil
-	}
-	if len(instance.APIKeyEnc) == 0 {
-		return rescanTarget{}, "the arr instance has no API key", nil
-	}
-	apiKey, err := s.secrets.DecryptString(instance.APIKeyEnc)
-	if err != nil {
-		return rescanTarget{}, "the arr API key could not be read", nil
-	}
-
-	target := rescanTarget{instance: instance}
-	switch instance.Kind {
-	case string(arr.KindRadarr):
-		client, err := arr.NewRadarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
-		if err != nil {
-			return rescanTarget{}, "the arr connection is not usable", nil
-		}
-		target.radarr = client
-	case string(arr.KindSonarr):
-		client, err := arr.NewSonarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
-		if err != nil {
-			return rescanTarget{}, "the arr connection is not usable", nil
-		}
-		target.sonarr = client
-	default:
-		return rescanTarget{}, "the arr instance is not a supported product", nil
-	}
-	return target, "", nil
+	target, reason := s.newArrTarget(instance, owner)
+	return target, reason, nil
 }
 
 // planRescan resolves the row's instance and secret and builds the two calls. A

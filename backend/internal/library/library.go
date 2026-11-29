@@ -65,6 +65,7 @@ type Service struct {
 // RegisterRoutes mounts:
 //
 //	GET  /api/library/items                                   paged, filtered arr_library_cache listing
+//	GET  /api/library/roots                                   both kinds' root folders: arr + mirror
 //	GET  /api/library/health                                  per-instance arr sync health + cache size
 //	POST /api/library/refresh                                 start one manual sync pass for one kind or all
 //	POST /api/library/items/{id}/rescan                       rescan one arr item and re-read it
@@ -92,6 +93,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		return svc.requireAdmin(h)
 	}
 	mux.Handle("GET /api/library/items", admin(svc.handleItems))
+	mux.Handle("GET /api/library/roots", admin(svc.handleRoots))
 	mux.Handle("GET /api/library/health", admin(svc.handleHealth))
 	mux.Handle("POST /api/library/refresh", admin(svc.handleRefresh))
 	mux.Handle("POST /api/library/items/{id}/rescan", admin(svc.handleRescan))

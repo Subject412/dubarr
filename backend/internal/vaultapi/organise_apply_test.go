@@ -1136,10 +1136,10 @@ func TestPreviewLeavesAnInPlaceLegacyRowSpelledWithTheResolvedPathAlone(t *testi
 		t.Fatalf("files = %d, want the one row", len(plan.Files))
 	}
 	row := plan.Files[0]
-	switch row.Reason {
-	case reasonPathShape, reasonUnchanged:
-	default:
-		t.Fatalf("row = %+v, want an in-place row (%s or %s), never a move", row, reasonPathShape, reasonUnchanged)
+	// A legacy absolute row spelled with the resolved path is in place: the
+	// file does not move, only its stored spelling is a path-shape rewrite.
+	if row.Reason != reasonPathShape {
+		t.Fatalf("row = %+v, want %s", row, reasonPathShape)
 	}
 	if row.Changed {
 		t.Fatalf("row = %+v, want a row that moves no file", row)

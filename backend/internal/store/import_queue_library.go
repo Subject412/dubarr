@@ -416,11 +416,12 @@ func (s *Store) SetImportCandidateExactMatch(ctx context.Context, queueID, cache
 	if cacheID <= 0 {
 		return false, fmt.Errorf("store: import candidate %d: library cache id must be positive", queueID)
 	}
+	statusClause, statusArgs := importStatusEquals("status", ImportPendingApproval)
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE import_queue
 		 SET matched_library_cache_id = ?, parse_confidence = 'exact', updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'pending_approval' AND matched_library_cache_id IS NULL`,
-		cacheID, queueID)
+		 WHERE id = ? AND `+statusClause+` AND matched_library_cache_id IS NULL`,
+		append([]any{cacheID, queueID}, statusArgs...)...)
 	if err != nil {
 		return false, fmt.Errorf("store: record import candidate %d exact match: %w", queueID, err)
 	}
@@ -444,12 +445,14 @@ func (s *Store) ListUnmatchedPendingImportIDsAfter(ctx context.Context, afterID 
 	if limit <= 0 {
 		return nil, nil
 	}
+	statusClause, statusArgs := importStatusEquals("status", ImportPendingApproval)
+	args := append(statusArgs, afterID, limit)
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id FROM import_queue
-		WHERE status = 'pending_approval' AND matched_library_cache_id IS NULL
+		WHERE `+statusClause+` AND matched_library_cache_id IS NULL
 		  AND id > ?
 		ORDER BY id
-		LIMIT ?`, afterID, limit)
+		LIMIT ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list unmatched pending import candidates: %w", err)
 	}
@@ -566,7 +569,7 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 	if err != nil {
 		return fmt.Errorf("store: read import candidate %d: %w", queueID, err)
 	}
-	if status != "pending_approval" {
+	if status != string(ImportPendingApproval) {
 		return ErrImportCandidateState
 	}
 
@@ -601,14 +604,17 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 		return ErrImportCandidateInstanceMismatch
 	}
 
+	statusClause, statusArgs := importStatusEquals("status", ImportPendingApproval)
+	matchArgs := append([]any{cacheID, label, queueID}, statusArgs...)
+	matchArgs = append(matchArgs, cacheID)
 	res, err := tx.ExecContext(ctx,
 		`UPDATE import_queue
 		 SET matched_library_cache_id = ?, parse_confidence = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'pending_approval'
+		 WHERE id = ? AND `+statusClause+`
 		   AND (matched_library_cache_id IS NULL
 		        OR matched_library_cache_id = ?
 		        OR parse_confidence = 'exact')`,
-		cacheID, label, queueID, cacheID)
+		matchArgs...)
 	if err != nil {
 		return fmt.Errorf("store: record import candidate %d match: %w", queueID, err)
 	}
@@ -645,7 +651,7 @@ func classifyMatchWriteMiss(ctx context.Context, tx *sql.Tx, queueID int64) erro
 	if err != nil {
 		return fmt.Errorf("store: re-read import candidate %d after match miss: %w", queueID, err)
 	}
-	if status != "pending_approval" {
+	if status != string(ImportPendingApproval) {
 		return ErrImportCandidateState
 	}
 	return ErrImportCandidateMatchMismatch

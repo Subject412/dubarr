@@ -207,7 +207,7 @@ func TestNextImportExtraction(t *testing.T) {
 				t.Errorf("SelectedTracks = %+v, want the schema default []", job.SelectedTracks)
 			}
 			// Drain the row so the next case sees the following one.
-			if err := s.FinishImportExtraction(ctx, job.ID, "completed", ""); err != nil {
+			if err := s.MarkImportCompleted(ctx, job.ID); err != nil {
 				t.Fatalf("drain row %d: %v", job.ID, err)
 			}
 		})
@@ -306,8 +306,8 @@ func TestClaimImportExtractionExclusivity(t *testing.T) {
 	if err != nil || !claimed {
 		t.Fatalf("first claim = (%v, %v), want (true, nil)", claimed, err)
 	}
-	if err := s.FinishImportExtraction(ctx, id, "completed", ""); err != nil {
-		t.Fatalf("FinishImportExtraction: %v", err)
+	if err := s.MarkImportCompleted(ctx, id); err != nil {
+		t.Fatalf("MarkImportCompleted: %v", err)
 	}
 
 	claimed, err = s.ClaimImportExtraction(ctx, id)
@@ -322,91 +322,282 @@ func TestClaimImportExtractionExclusivity(t *testing.T) {
 	}
 }
 
-func TestFinishImportExtraction(t *testing.T) {
-	tests := []struct {
-		name        string
-		fromStatus  string
-		finish      string
-		message     string
-		wantErr     error
-		wantStatus  string
-		wantMessage string
-	}{
-		{
-			name: "completed from extracting", fromStatus: "extracting",
-			finish: "completed", wantStatus: "completed",
-		},
-		{
-			name: "failed from extracting stores reason", fromStatus: "extracting",
-			finish: "failed", message: "mkvextract: boom",
-			wantStatus: "failed", wantMessage: "mkvextract: boom",
-		},
-		{
-			name: "pending approval cannot be finished", fromStatus: "pending_approval",
-			finish: "completed", wantErr: ErrImportExtractionState, wantStatus: "pending_approval",
-		},
-		{
-			name: "already completed row is a state conflict", fromStatus: "completed",
-			finish: "failed", wantErr: ErrImportExtractionState, wantStatus: "completed",
-		},
-		{
-			name: "already failed row is a state conflict", fromStatus: "failed",
-			finish: "completed", wantErr: ErrImportExtractionState, wantStatus: "failed",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": tt.fromStatus})
-			id := ids["/w/donor.mkv"]
+func TestRejectImportCandidate(t *testing.T) {
+	t.Run("pending approval is rejected", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "pending_approval"})
+		id := ids["/w/donor.mkv"]
+		if err := s.RejectImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RejectImportCandidate: %v", err)
+		}
+		if status, _ := queueRow(t, s, ctx, id); status != string(ImportIgnored) {
+			t.Fatalf("status = %q, want %q", status, ImportIgnored)
+		}
+	})
 
-			err := s.FinishImportExtraction(ctx, id, tt.finish, tt.message)
-			if tt.wantErr == nil {
-				if err != nil {
-					t.Fatalf("FinishImportExtraction: %v", err)
-				}
-			} else if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+	for _, status := range []string{"extracting", "completed", "ignored", "failed"} {
+		t.Run("refused from "+status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": status})
+			id := ids["/w/donor.mkv"]
+			if err := s.RejectImportCandidate(ctx, id); !errors.Is(err, ErrImportCandidateState) {
+				t.Fatalf("error = %v, want ErrImportCandidateState", err)
 			}
-			status, message := queueRow(t, s, ctx, id)
-			if status != tt.wantStatus || message != tt.wantMessage {
-				t.Errorf("row = %q/%q, want %q/%q", status, message, tt.wantStatus, tt.wantMessage)
+			if got, _ := queueRow(t, s, ctx, id); got != status {
+				t.Errorf("status = %q after refused reject, want %q", got, status)
 			}
 		})
 	}
 
-	t.Run("unsupported status is rejected before touching the row", func(t *testing.T) {
+	t.Run("unknown id is not found", func(t *testing.T) {
+		s, ctx, _ := extractionFixture(t, nil)
+		if err := s.RejectImportCandidate(ctx, 4242); !errors.Is(err, ErrImportCandidateNotFound) {
+			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+		}
+	})
+}
+
+func TestRequeueImportCandidate(t *testing.T) {
+	t.Run("extracting is requeued", func(t *testing.T) {
 		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
 		id := ids["/w/donor.mkv"]
-		for _, status := range []string{"", "extracting", "scanning", "ignored"} {
-			if err := s.FinishImportExtraction(ctx, id, status, "x"); err == nil {
-				t.Errorf("FinishImportExtraction(%q) = nil, want an unsupported-status error", status)
-			}
+		if err := s.RequeueImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RequeueImportCandidate: %v", err)
 		}
-		if status, _ := queueRow(t, s, ctx, id); status != "extracting" {
-			t.Errorf("status = %q after rejected finishes, want extracting", status)
+		if status, _ := queueRow(t, s, ctx, id); status != string(ImportPendingApproval) {
+			t.Fatalf("status = %q, want %q", status, ImportPendingApproval)
+		}
+	})
+
+	for _, tc := range []struct {
+		status string
+		want   error
+	}{
+		// An approval-side row reports the approval sentinel: there is no
+		// approved extraction to withdraw.
+		{status: "pending_approval", want: ErrImportCandidateState},
+		{status: "ignored", want: ErrImportCandidateState},
+		// A finished extraction is a row that already left extracting.
+		{status: "completed", want: ErrImportExtractionState},
+		{status: "failed", want: ErrImportExtractionState},
+	} {
+		t.Run("refused from "+tc.status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": tc.status})
+			id := ids["/w/donor.mkv"]
+			if err := s.RequeueImportCandidate(ctx, id); !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			if got, _ := queueRow(t, s, ctx, id); got != tc.status {
+				t.Errorf("status = %q after refused requeue, want %q", got, tc.status)
+			}
+		})
+	}
+
+	t.Run("requeued row can be approved again", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+		id := ids["/w/donor.mkv"]
+		if err := s.RequeueImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RequeueImportCandidate: %v", err)
+		}
+
+		tracks := []ImportTrackSelection{{StreamIndex: 2, LangISO2: "en", Mux: true}}
+		if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks}); err != nil {
+			t.Fatalf("ApproveImportCandidate after requeue: %v", err)
+		}
+		if status, _ := queueRow(t, s, ctx, id); status != string(ImportExtracting) {
+			t.Fatalf("status = %q after re-approve, want %q", status, ImportExtracting)
+		}
+
+		var raw string
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT selected_exports_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+			t.Fatalf("read selection: %v", err)
+		}
+		var got []ImportTrackSelection
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("selected_exports_json is not an array: %v (%s)", err, raw)
+		}
+		if len(got) != 1 || got[0] != tracks[0] {
+			t.Errorf("selection = %+v, want the new approval %+v", got, tracks)
 		}
 	})
 
 	t.Run("unknown id is not found", func(t *testing.T) {
 		s, ctx, _ := extractionFixture(t, nil)
-		err := s.FinishImportExtraction(ctx, 4242, "completed", "")
-		if !errors.Is(err, ErrImportCandidateNotFound) {
+		if err := s.RequeueImportCandidate(ctx, 4242); !errors.Is(err, ErrImportCandidateNotFound) {
 			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
 		}
 	})
+}
+
+func TestMarkImportCompleted(t *testing.T) {
+	t.Run("extracting row completes and clears the error", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+		id := ids["/w/donor.mkv"]
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET error_message = 'stale' WHERE id = ?`, id); err != nil {
+			t.Fatalf("seed error_message: %v", err)
+		}
+		if err := s.MarkImportCompleted(ctx, id); err != nil {
+			t.Fatalf("MarkImportCompleted: %v", err)
+		}
+		if status, message := queueRow(t, s, ctx, id); status != string(ImportCompleted) || message != "" {
+			t.Fatalf("row = %q/%q, want %q with no error", status, message, ImportCompleted)
+		}
+	})
+
+	for _, status := range []string{"pending_approval", "completed", "ignored", "failed"} {
+		t.Run("refused from "+status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": status})
+			id := ids["/w/donor.mkv"]
+			if err := s.MarkImportCompleted(ctx, id); !errors.Is(err, ErrImportExtractionState) {
+				t.Fatalf("error = %v, want ErrImportExtractionState", err)
+			}
+			if got, _ := queueRow(t, s, ctx, id); got != status {
+				t.Errorf("status = %q after refused completion, want %q", got, status)
+			}
+		})
+	}
 
 	t.Run("second finish is a state conflict and keeps the first outcome", func(t *testing.T) {
 		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
 		id := ids["/w/donor.mkv"]
-		if err := s.FinishImportExtraction(ctx, id, "completed", ""); err != nil {
+		if err := s.MarkImportCompleted(ctx, id); err != nil {
 			t.Fatalf("first finish: %v", err)
 		}
-		err := s.FinishImportExtraction(ctx, id, "failed", "late failure")
-		if !errors.Is(err, ErrImportExtractionState) {
+		if err := s.MarkImportFailed(ctx, id, "late failure"); !errors.Is(err, ErrImportExtractionState) {
 			t.Fatalf("second finish error = %v, want ErrImportExtractionState", err)
 		}
-		if status, message := queueRow(t, s, ctx, id); status != "completed" || message != "" {
+		if status, message := queueRow(t, s, ctx, id); status != string(ImportCompleted) || message != "" {
 			t.Errorf("row = %q/%q after second finish, want the first outcome (completed, no error)", status, message)
 		}
 	})
+
+	t.Run("unknown id is not found", func(t *testing.T) {
+		s, ctx, _ := extractionFixture(t, nil)
+		if err := s.MarkImportCompleted(ctx, 4242); !errors.Is(err, ErrImportCandidateNotFound) {
+			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+		}
+	})
+}
+
+func TestMarkImportFailed(t *testing.T) {
+	t.Run("extracting row fails and stores the message", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+		id := ids["/w/donor.mkv"]
+		if err := s.MarkImportFailed(ctx, id, "mkvextract: boom"); err != nil {
+			t.Fatalf("MarkImportFailed: %v", err)
+		}
+		if status, message := queueRow(t, s, ctx, id); status != string(ImportFailed) || message != "mkvextract: boom" {
+			t.Fatalf("row = %q/%q, want %q with the stored reason", status, message, ImportFailed)
+		}
+	})
+
+	for _, status := range []string{"pending_approval", "completed", "ignored", "failed"} {
+		t.Run("refused from "+status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": status})
+			id := ids["/w/donor.mkv"]
+			if err := s.MarkImportFailed(ctx, id, "boom"); !errors.Is(err, ErrImportExtractionState) {
+				t.Fatalf("error = %v, want ErrImportExtractionState", err)
+			}
+			if got, message := queueRow(t, s, ctx, id); got != status || message != "" {
+				t.Errorf("row = %q/%q after refused failure, want %q unchanged", got, message, status)
+			}
+		})
+	}
+
+	t.Run("second finish keeps the first outcome", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+		id := ids["/w/donor.mkv"]
+		if err := s.MarkImportFailed(ctx, id, "first failure"); err != nil {
+			t.Fatalf("first finish: %v", err)
+		}
+		if err := s.MarkImportCompleted(ctx, id); !errors.Is(err, ErrImportExtractionState) {
+			t.Fatalf("second finish error = %v, want ErrImportExtractionState", err)
+		}
+		if status, message := queueRow(t, s, ctx, id); status != string(ImportFailed) || message != "first failure" {
+			t.Errorf("row = %q/%q after second finish, want the first outcome", status, message)
+		}
+	})
+
+	t.Run("unknown id is not found", func(t *testing.T) {
+		s, ctx, _ := extractionFixture(t, nil)
+		if err := s.MarkImportFailed(ctx, 4242, "boom"); !errors.Is(err, ErrImportCandidateNotFound) {
+			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+		}
+	})
+}
+
+// TestImportNamedMethodIllegalMoves calls every named transition from every
+// status that is not its source and asserts both the method's state sentinel and
+// an unchanged row. The matrix is what proves no method became a generic setter.
+func TestImportNamedMethodIllegalMoves(t *testing.T) {
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}
+	// fixed is a method that reports one sentinel whatever the row's status is.
+	fixed := func(err error) func(ImportStatus) error {
+		return func(ImportStatus) error { return err }
+	}
+	methods := []struct {
+		name    string
+		source  ImportStatus
+		refusal func(ImportStatus) error
+		call    func(context.Context, *Store, int64) error
+	}{
+		{
+			name: "ApproveImportCandidate", source: ImportPendingApproval, refusal: fixed(ErrImportCandidateState),
+			call: func(ctx context.Context, s *Store, id int64) error {
+				return s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks})
+			},
+		},
+		{
+			name: "RejectImportCandidate", source: ImportPendingApproval, refusal: fixed(ErrImportCandidateState),
+			call: func(ctx context.Context, s *Store, id int64) error {
+				return s.RejectImportCandidate(ctx, id)
+			},
+		},
+		{
+			// Requeue names its sentinel from the observed status, so the
+			// matrix pins the production mapping instead of one sentinel.
+			name: "RequeueImportCandidate", source: ImportExtracting, refusal: importStateMissFromStatus,
+			call: func(ctx context.Context, s *Store, id int64) error {
+				return s.RequeueImportCandidate(ctx, id)
+			},
+		},
+		{
+			name: "MarkImportCompleted", source: ImportExtracting, refusal: fixed(ErrImportExtractionState),
+			call: func(ctx context.Context, s *Store, id int64) error {
+				return s.MarkImportCompleted(ctx, id)
+			},
+		},
+		{
+			name: "MarkImportFailed", source: ImportExtracting, refusal: fixed(ErrImportExtractionState),
+			call: func(ctx context.Context, s *Store, id int64) error {
+				return s.MarkImportFailed(ctx, id, "boom")
+			},
+		},
+	}
+
+	for _, method := range methods {
+		for _, status := range allImportStatuses() {
+			if status == method.source {
+				continue
+			}
+			t.Run(method.name+"/from "+string(status), func(t *testing.T) {
+				s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": string(status)})
+				id := ids["/w/donor.mkv"]
+				want := method.refusal(status)
+				if err := method.call(ctx, s, id); !errors.Is(err, want) {
+					t.Fatalf("error = %v, want %v", err, want)
+				}
+				if got, message := queueRow(t, s, ctx, id); got != string(status) || message != "" {
+					t.Errorf("row = %q/%q after refused %s, want %q unchanged",
+						got, message, method.name, status)
+				}
+			})
+		}
+		t.Run(method.name+"/unknown id", func(t *testing.T) {
+			s, ctx, _ := extractionFixture(t, nil)
+			if err := method.call(ctx, s, 4242); !errors.Is(err, ErrImportCandidateNotFound) {
+				t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+			}
+		})
+	}
 }

@@ -592,59 +592,34 @@ func TestWatchFilesReportsNotInLibrary(t *testing.T) {
 	}
 }
 
-// TestWatchFilesReportsSeriesParked keeps a series donor visible and parked,
-// whether the mirror row is an episode or the persisted parse says episode.
+// TestWatchFilesReportsSeriesParked keeps a series donor visible and parked: a
+// row matched to an episode parks before its target or the donor is consulted.
 func TestWatchFilesReportsSeriesParked(t *testing.T) {
-	t.Run("matched episode", func(t *testing.T) {
-		h := newHarness(t)
-		watchDir := t.TempDir()
-		h.setWatchDir(t, watchDir)
-		_, id := h.seedWatchCandidate(t, watchDir, "The.Show.S01E02.PL.DUB.mkv", 1)
-		cacheID, _ := h.seedLibraryRow(t, "The Show", 2020)
-		if _, err := h.db.Exec(
-			`UPDATE arr_library_cache SET media_type = 'episode', season_number = 1, episode_number = 2
-			 WHERE id = ?`, cacheID); err != nil {
-			t.Fatalf("make episode row: %v", err)
-		}
-		h.linkCandidate(t, id, cacheID)
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "The.Show.S01E02.PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "The Show", 2020)
+	if _, err := h.db.Exec(
+		`UPDATE arr_library_cache SET media_type = 'episode', season_number = 1, episode_number = 2
+		 WHERE id = ?`, cacheID); err != nil {
+		t.Fatalf("make episode row: %v", err)
+	}
+	h.linkCandidate(t, id, cacheID)
 
-		candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
-		if candidate.State != string(donor.StateSeriesUnsupported) {
-			t.Fatalf("state = %q, want series_unsupported", candidate.State)
-		}
-		if !strings.Contains(candidate.StateReason, "Series donors are not yet supported") {
-			t.Errorf("state_reason = %q, want the parked sentence", candidate.StateReason)
-		}
-		if donor.State(candidate.State).CanApprove() {
-			t.Error("series_unsupported is approvable")
-		}
-		if h.probeCalls != 0 {
-			t.Errorf("probe calls = %d, want none", h.probeCalls)
-		}
-	})
-
-	t.Run("parsed episode", func(t *testing.T) {
-		h := newHarness(t)
-		watchDir := t.TempDir()
-		h.setWatchDir(t, watchDir)
-		_, id := h.seedWatchCandidate(t, watchDir, "The.Show.S01E02.PL.DUB.mkv", 1)
-		cacheID, _ := h.seedLibraryRow(t, "The Show", 2020)
-		h.recordIdentity(t, id, store.ImportIdentity{
-			Outcome:   string(donor.IdentityExact),
-			Title:     "The Show",
-			Year:      2020,
-			MediaType: "episode",
-		})
-		h.linkCandidate(t, id, cacheID)
-
-		candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
-		if candidate.State != string(donor.StateSeriesUnsupported) {
-			t.Fatalf("state = %q, want series_unsupported", candidate.State)
-		}
-		if h.probeCalls != 0 {
-			t.Errorf("probe calls = %d, want none", h.probeCalls)
-		}
-	})
+	candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	if candidate.State != string(donor.StateSeriesUnsupported) {
+		t.Fatalf("state = %q, want series_unsupported", candidate.State)
+	}
+	if !strings.Contains(candidate.StateReason, "Series donors are not yet supported") {
+		t.Errorf("state_reason = %q, want the parked sentence", candidate.StateReason)
+	}
+	if donor.State(candidate.State).CanApprove() {
+		t.Error("series_unsupported is approvable")
+	}
+	if h.probeCalls != 0 {
+		t.Errorf("probe calls = %d, want none", h.probeCalls)
+	}
 }
 
 // TestWatchFilesReportsTargetMissing pins both "no target path" and "a path
@@ -781,6 +756,328 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	}
 }
 
+// TestWatchFilesDonorStates is the one table over every state the listing can
+// project: an unrecorded file, each pending projection and each terminal status.
+// It pins the state, its sentence, the actions it offers and whether the listing
+// had to probe, so the listing and donor.Derive cannot drift apart.
+func TestWatchFilesDonorStates(t *testing.T) {
+	tests := []struct {
+		name string
+		// status "" means no import_queue row: the scanner has not recorded the
+		// file yet.
+		status  string
+		matched bool
+		// libraryType is the matched arr row's media_type; "" uses the helper's
+		// movie row.
+		libraryType string
+		// identity is the persisted parse written before any match.
+		identity store.ImportIdentity
+		// target is "" for the helper's regular file, "missing" for an empty
+		// target path and "directory" for a target that is not a file.
+		target string
+		// unreadableDonor makes ffprobe fail for this case.
+		unreadableDonor bool
+		// targetAndVaultHaveIt puts both donor languages in the target and the
+		// vault, so no track is wanted.
+		targetAndVaultHaveIt bool
+		wantState            donor.State
+		wantReason           string
+		wantApprove          bool
+		wantReject           bool
+		wantProbe            int
+		wantTracks           int
+	}{
+		{
+			name:      "no row",
+			wantState: donor.StateNotPickedUp,
+		},
+		{
+			name: "pending unmatched is not identified", status: "pending_approval",
+			wantState: donor.StateNotIdentified, wantReason: "arr has not proved a title",
+			wantReject: true,
+		},
+		{
+			name: "pending unmatched with an unparsed name is not identified", status: "pending_approval",
+			identity:  store.ImportIdentity{Outcome: string(donor.IdentityUnparsed)},
+			wantState: donor.StateNotIdentified, wantReason: "arr has not proved a title",
+			wantReject: true,
+		},
+		{
+			name: "pending unmatched with a tie is not identified", status: "pending_approval",
+			identity:  store.ImportIdentity{Outcome: string(donor.IdentityAmbiguous), Title: "Shrek", Year: 2001},
+			wantState: donor.StateNotIdentified, wantReason: "arr has not proved a title",
+			wantReject: true,
+		},
+		{
+			name: "pending not in the synced library", status: "pending_approval",
+			identity: store.ImportIdentity{
+				Outcome: string(donor.IdentityNotInLibrary), Title: "Kraina Lodu", Year: 2013, MediaType: "movie",
+			},
+			wantState: donor.StateNotInLibrary, wantReason: "Not in the synced library",
+			wantReject: true,
+		},
+		{
+			name: "matched movie without a target path", status: "pending_approval",
+			matched: true, target: "missing",
+			wantState: donor.StateTargetMissing, wantReason: "The matched target file is missing",
+			wantReject: true,
+		},
+		{
+			name: "matched movie whose target is a directory", status: "pending_approval",
+			matched: true, target: "directory",
+			wantState: donor.StateTargetMissing, wantReason: "The matched target file is missing",
+			wantReject: true,
+		},
+		{
+			name: "matched movie with an unreadable donor", status: "pending_approval",
+			matched: true, unreadableDonor: true,
+			wantState: donor.StateDonorUnreadable, wantReason: "ffprobe could not read this donor file",
+			wantReject: true, wantProbe: 1,
+		},
+		{
+			name: "matched movie with nothing wanted", status: "pending_approval",
+			matched: true, targetAndVaultHaveIt: true,
+			wantState: donor.StateNothingWanted, wantReason: "Nothing to take:",
+			wantReject: true, wantProbe: 1, wantTracks: 2,
+		},
+		{
+			name: "matched movie ready", status: "pending_approval",
+			matched:   true,
+			wantState: donor.StateReady, wantReason: "donor tracks",
+			wantApprove: true, wantReject: true, wantProbe: 1, wantTracks: 2,
+		},
+		{
+			name: "matched episode parks", status: "pending_approval",
+			matched: true, libraryType: "episode",
+			wantState: donor.StateSeriesUnsupported, wantReason: "Series donors are not yet supported",
+			wantReject: true,
+		},
+		{
+			name: "extracting is approved", status: "extracting", matched: true,
+			wantState: donor.StateApproved, wantReason: "Approved; the extraction worker",
+		},
+		{
+			name: "completed is terminal", status: "completed", matched: true,
+			wantState: donor.StateCompleted, wantReason: "Completed.",
+		},
+		{
+			name: "failed is terminal", status: "failed", matched: true,
+			wantState: donor.StateFailed, wantReason: "ffmpeg exited 1",
+		},
+		{
+			name: "ignored is rejected", status: "ignored", matched: true,
+			wantState: donor.StateRejected, wantReason: "Rejected.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			watchDir := t.TempDir()
+			h.setWatchDir(t, watchDir)
+			path := writeWatchFile(t, watchDir, "donor.mkv", 1)
+
+			if tt.status == "" {
+				body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+				if len(body.Items) != 1 || body.Items[0].Candidate != nil {
+					t.Fatalf("items = %+v, want one unrecorded file with no candidate", body.Items)
+				}
+				if h.probeCalls != 0 {
+					t.Errorf("probe calls = %d, want none", h.probeCalls)
+				}
+				return
+			}
+
+			id := h.insertCandidate(t, path, tt.status, 1)
+			if tt.matched {
+				cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+				libraryType := tt.libraryType
+				if libraryType == "" {
+					libraryType = "movie"
+				}
+				var season, episode any
+				if libraryType == "episode" {
+					season, episode = 1, 2
+				}
+				if _, err := h.db.Exec(
+					`UPDATE arr_library_cache SET media_type = ?, season_number = ?, episode_number = ?
+					 WHERE id = ?`, libraryType, season, episode, cacheID); err != nil {
+					t.Fatalf("set library media type: %v", err)
+				}
+				switch tt.target {
+				case "missing":
+					if _, err := h.db.Exec(
+						`UPDATE arr_library_cache SET target_file_path = '' WHERE id = ?`, cacheID); err != nil {
+						t.Fatalf("clear target path: %v", err)
+					}
+				case "directory":
+					dir := filepath.Join(h.media, "target-dir.mkv")
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						t.Fatalf("mkdir target dir: %v", err)
+					}
+					if _, err := h.db.Exec(
+						`UPDATE arr_library_cache SET target_file_path = ? WHERE id = ?`, dir, cacheID); err != nil {
+						t.Fatalf("set target dir: %v", err)
+					}
+				}
+				if tt.targetAndVaultHaveIt {
+					if _, err := h.db.Exec(
+						`UPDATE arr_library_cache SET audio_languages_json = '["pl","en"]' WHERE id = ?`, cacheID); err != nil {
+						t.Fatalf("set target languages: %v", err)
+					}
+					h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
+				}
+				h.linkCandidate(t, id, cacheID)
+			}
+			if tt.identity.Outcome != "" {
+				// The parse is persisted before the match exists, the way the
+				// automatic matcher writes it.
+				h.recordIdentity(t, id, tt.identity)
+			}
+			if tt.unreadableDonor {
+				h.probeJSON = "not json"
+			}
+			if tt.status == "failed" {
+				if _, err := h.db.Exec(
+					`UPDATE import_queue SET error_message = 'ffmpeg exited 1' WHERE id = ?`, id); err != nil {
+					t.Fatalf("set failed error: %v", err)
+				}
+			}
+
+			candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+			if candidate.State != string(tt.wantState) {
+				t.Fatalf("state = %q, want %q (reason %q)", candidate.State, tt.wantState, candidate.StateReason)
+			}
+			if candidate.StateReason == "" {
+				t.Errorf("state %q has no sentence", tt.wantState)
+			}
+			if !strings.Contains(candidate.StateReason, tt.wantReason) {
+				t.Errorf("state_reason = %q, want it to contain %q", candidate.StateReason, tt.wantReason)
+			}
+			state := donor.State(candidate.State)
+			if state.CanApprove() != tt.wantApprove {
+				t.Errorf("%q CanApprove() = %v, want %v", candidate.State, !tt.wantApprove, tt.wantApprove)
+			}
+			if state.CanReject() != tt.wantReject {
+				t.Errorf("%q CanReject() = %v, want %v", candidate.State, !tt.wantReject, tt.wantReject)
+			}
+			if h.probeCalls != tt.wantProbe {
+				t.Errorf("probe calls = %d, want %d", h.probeCalls, tt.wantProbe)
+			}
+			if len(candidate.Tracks) != tt.wantTracks {
+				t.Errorf("tracks = %d, want %d", len(candidate.Tracks), tt.wantTracks)
+			}
+		})
+	}
+}
+
+// TestWatchFilesMatchedMediaTypeWins is #188 in both directions: once a row is
+// matched, the matched library row's media type decides the park and the
+// persisted parse of the filename decides nothing.
+func TestWatchFilesMatchedMediaTypeWins(t *testing.T) {
+	t.Run("parsed episode, matched movie is ready", func(t *testing.T) {
+		h := newHarness(t)
+		watchDir := t.TempDir()
+		h.setWatchDir(t, watchDir)
+		_, id := h.seedWatchCandidate(t, watchDir, "The.Show.S01E02.PL.DUB.mkv", 1)
+		h.recordIdentity(t, id, store.ImportIdentity{
+			Outcome:   string(donor.IdentityExact),
+			Title:     "The Show",
+			Year:      2020,
+			MediaType: "episode",
+		})
+		cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026) // a movie
+		h.linkCandidate(t, id, cacheID)
+
+		candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+		if candidate.State != string(donor.StateReady) {
+			t.Fatalf("state = %q, want ready: the matched movie decides (%s)", candidate.State, candidate.StateReason)
+		}
+		if len(candidate.Tracks) != 2 {
+			t.Errorf("tracks = %d, want the probed donor's two tracks", len(candidate.Tracks))
+		}
+		if h.probeCalls != 1 {
+			t.Errorf("probe calls = %d, want one", h.probeCalls)
+		}
+	})
+
+	t.Run("parsed movie, matched episode parks", func(t *testing.T) {
+		h := newHarness(t)
+		watchDir := t.TempDir()
+		h.setWatchDir(t, watchDir)
+		_, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+		h.recordIdentity(t, id, store.ImportIdentity{
+			Outcome:   string(donor.IdentityExact),
+			Title:     "Minions and Monsters",
+			Year:      2026,
+			MediaType: "movie",
+		})
+		cacheID, _ := h.seedLibraryRow(t, "The Show", 2020)
+		if _, err := h.db.Exec(
+			`UPDATE arr_library_cache SET media_type = 'episode', season_number = 1, episode_number = 2
+			 WHERE id = ?`, cacheID); err != nil {
+			t.Fatalf("make episode row: %v", err)
+		}
+		h.linkCandidate(t, id, cacheID)
+
+		candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+		if candidate.State != string(donor.StateSeriesUnsupported) {
+			t.Fatalf("state = %q, want series_unsupported: the matched episode decides (%s)",
+				candidate.State, candidate.StateReason)
+		}
+		if h.probeCalls != 0 {
+			t.Errorf("probe calls = %d, want none", h.probeCalls)
+		}
+	})
+}
+
+// TestWatchFilesApprovedRowReportsVaultLanguages is #190 part 2: an approved or
+// completed matched row still reports the languages the vault holds for the
+// title it produced, without a probe.
+func TestWatchFilesApprovedRowReportsVaultLanguages(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+
+	want := map[string]donor.State{
+		"extracting": donor.StateApproved,
+		"completed":  donor.StateCompleted,
+	}
+	statusByID := make(map[int64]string, len(want))
+	for status := range want {
+		path := writeWatchFile(t, watchDir, status+".mkv", 1)
+		id := h.insertCandidate(t, path, status, 1)
+		h.linkCandidate(t, id, cacheID)
+		statusByID[id] = status
+	}
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	if len(body.Items) != len(want) {
+		t.Fatalf("items = %d, want %d", len(body.Items), len(want))
+	}
+	for _, item := range body.Items {
+		candidate := item.Candidate
+		if candidate == nil {
+			t.Fatalf("%s: candidate = nil", item.Path)
+		}
+		status := statusByID[candidate.ID]
+		if candidate.State != string(want[status]) {
+			t.Errorf("status %q projected to %q, want %q", status, candidate.State, want[status])
+		}
+		if !slices.Equal(candidate.VaultLanguages, []string{"en", "pl"}) {
+			t.Errorf("status %q vault languages = %v, want the tracks it produced", status, candidate.VaultLanguages)
+		}
+		if len(candidate.Tracks) != 0 {
+			t.Errorf("status %q tracks = %d, want none", status, len(candidate.Tracks))
+		}
+	}
+	if h.probeCalls != 0 {
+		t.Errorf("probe calls = %d, want none", h.probeCalls)
+	}
+}
+
 // TestWatchFilesDedupesCanonicalAlias proves a symlink alias inside the watch
 // root cannot produce a second item, a second row or a second approve target.
 func TestWatchFilesDedupesCanonicalAlias(t *testing.T) {
@@ -811,6 +1108,44 @@ func TestWatchFilesDedupesCanonicalAlias(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Errorf("import_queue rows = %d, want the one seeded row", rows)
+	}
+}
+
+// TestWatchFilesSharesOneVaultReadPerTitle pins the shape of the page's one
+// batched vault read: two queue rows matched to the same library target
+// contribute a single id, so the IN list binds one placeholder for the title and
+// both donors still report its languages.
+func TestWatchFilesSharesOneVaultReadPerTitle(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+
+	for _, name := range []string{"first-donor.mkv", "second-donor.mkv"} {
+		path := writeWatchFile(t, watchDir, name, 1)
+		h.linkCandidate(t, h.insertCandidate(t, path, "completed", 1), cacheID)
+	}
+
+	rows, err := (&store.Store{DB: h.db}).ListImportCandidates(context.Background())
+	if err != nil {
+		t.Fatalf("ListImportCandidates: %v", err)
+	}
+	if got := vaultCacheIDs(rows); !slices.Equal(got, []int64{cacheID}) {
+		t.Fatalf("vault cache ids = %v, want one id for the shared title", got)
+	}
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	if len(body.Items) != 2 {
+		t.Fatalf("items = %d, want both donors", len(body.Items))
+	}
+	for _, item := range body.Items {
+		if item.Candidate == nil {
+			t.Fatalf("%s: candidate = nil", item.Path)
+		}
+		if !slices.Equal(item.Candidate.VaultLanguages, []string{"en", "pl"}) {
+			t.Errorf("%s vault languages = %v, want the shared title's tracks", item.Path, item.Candidate.VaultLanguages)
+		}
 	}
 }
 

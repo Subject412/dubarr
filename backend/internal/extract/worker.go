@@ -37,7 +37,8 @@ var ErrNoStagingRoot = errors.New("extract: work directory is not configured")
 type JobStore interface {
 	NextImportExtraction(ctx context.Context) (store.ImportExtractionJob, bool, error)
 	ClaimImportExtraction(ctx context.Context, id int64) (bool, error)
-	FinishImportExtraction(ctx context.Context, id int64, status, errorMessage string) error
+	MarkImportCompleted(ctx context.Context, id int64) error
+	MarkImportFailed(ctx context.Context, id int64, errorMessage string) error
 }
 
 // SettingsReader reads the storage/language sections. *settings.Store
@@ -285,16 +286,22 @@ func (w *Worker) ProcessOnce(ctx context.Context) (processed bool, err error) {
 		err = w.processJob(ctx, job)
 	}()
 
-	status, message := "completed", ""
+	outcome := string(store.ImportCompleted)
 	if err != nil {
-		status, message = "failed", errorSummary(err)
+		outcome = string(store.ImportFailed)
 		w.logf("extract: job %d failed: %v", job.ID, err)
 	}
-	if ferr := w.store.FinishImportExtraction(ctx, job.ID, status, message); ferr != nil {
-		w.logf("extract: job %d: record %s: %v", job.ID, status, ferr)
+	var ferr error
+	if err != nil {
+		ferr = w.store.MarkImportFailed(ctx, job.ID, errorSummary(err))
+	} else {
+		ferr = w.store.MarkImportCompleted(ctx, job.ID)
+	}
+	if ferr != nil {
+		w.logf("extract: job %d: record %s: %v", job.ID, outcome, ferr)
 		return true, ferr
 	}
-	w.logf("extract: job %d finished: %s", job.ID, status)
+	w.logf("extract: job %d finished: %s", job.ID, outcome)
 	return true, nil
 }
 

@@ -29,6 +29,17 @@ import (
 // precedent). The pages and Settings are human-paced; no cache sits behind this.
 const rootsReadTimeout = 10 * time.Second
 
+// rootsStatTimeout bounds the whole visibility pass over one kind's roots. A
+// stat on a hung mount never returns, so the pass answers visible:false for
+// whatever did not answer inside this window: the mount is not usable if Dubarr
+// cannot stat it. Shorter than rootsReadTimeout because it is a local stat, not
+// a network round trip.
+const rootsStatTimeout = 500 * time.Millisecond
+
+// statRoot is the seam the timeout test replaces with a stat that never
+// answers; production always uses os.Stat.
+var statRoot = os.Stat
+
 // libraryRootKinds is the fixed response order and, per kind, the product name
 // used when no instance row exists and the media type the mirror counts by.
 var libraryRootKinds = []struct {
@@ -143,7 +154,6 @@ func (s *Service) kindRoots(ctx context.Context, kind, productName, mediaType st
 		entries = append(entries, rootEntry{
 			Path:          path,
 			ArrAccessible: root.Accessible,
-			Visible:       rootVisible(path),
 			FreeSpace:     root.FreeSpace,
 			Titles:        titles[path],
 		})
@@ -154,7 +164,19 @@ func (s *Service) kindRoots(ctx context.Context, kind, productName, mediaType st
 			stalePaths = append(stalePaths, path)
 		}
 	}
-	out.Roots = append(entries, staleRootEntries(stalePaths, titles)...)
+
+	// One bounded visibility pass over every path the answer carries, so a hung
+	// mount costs one rootsStatTimeout for the whole list, not one per root.
+	allPaths := make([]string, 0, len(entries)+len(stalePaths))
+	for _, entry := range entries {
+		allPaths = append(allPaths, entry.Path)
+	}
+	allPaths = append(allPaths, stalePaths...)
+	visible := rootVisibility(allPaths)
+	for i := range entries {
+		entries[i].Visible = visible[entries[i].Path]
+	}
+	out.Roots = append(entries, staleRootEntriesAmong(stalePaths, titles, visible)...)
 	return out, nil
 }
 
@@ -224,16 +246,23 @@ func recordedRoots(counts []store.RootFolderCount) (map[string]int, []string) {
 }
 
 // staleRootEntries renders roots the arr did not report (or did not answer
-// with), sorted by path so the "" bucket comes first and the order is stable
-// across requests. Never returns nil: the wire promises an array.
+// with). It runs its own bounded visibility pass and renders through
+// staleRootEntriesAmong. Never returns nil: the wire promises an array.
 func staleRootEntries(paths []string, titles map[string]int) []rootEntry {
+	return staleRootEntriesAmong(paths, titles, rootVisibility(paths))
+}
+
+// staleRootEntriesAmong renders paths the arr did not report, sorted by path so
+// the "" bucket comes first and the order is stable across requests. visible
+// comes from the caller's single bounded pass.
+func staleRootEntriesAmong(paths []string, titles map[string]int, visible map[string]bool) []rootEntry {
 	sorted := append([]string(nil), paths...)
 	sort.Strings(sorted)
 	out := make([]rootEntry, 0, len(sorted))
 	for _, path := range sorted {
 		out = append(out, rootEntry{
 			Path:    path,
-			Visible: rootVisible(path),
+			Visible: visible[path],
 			Titles:  titles[path],
 			Stale:   true,
 		})
@@ -252,12 +281,41 @@ func cleanRootPath(path string) string {
 	return filepath.Clean(trimmed)
 }
 
-// rootVisible is Dubarr's own view of a root: the path exists inside this
+// rootVisibility is Dubarr's own view of each root: the path exists inside this
 // container and is a directory. Independent of the arr's accessible flag.
-func rootVisible(path string) bool {
-	if path == "" {
-		return false
+//
+// Every stat runs in its own goroutine and the whole pass shares one
+// rootsStatTimeout. A stat cannot be cancelled, so a hung mount's goroutine is
+// left behind to finish, but nothing waits on it: the path it was statting
+// answers visible:false, because a mount Dubarr cannot stat in time is not
+// usable. "" is never visible — it is the no-root bucket, not a folder.
+func rootVisibility(paths []string) map[string]bool {
+	visible := make(map[string]bool, len(paths))
+	type answer struct {
+		path string
+		ok   bool
 	}
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
+	answers := make(chan answer, len(paths))
+	pending := 0
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		pending++
+		go func(p string) {
+			info, err := statRoot(p)
+			answers <- answer{path: p, ok: err == nil && info != nil && info.IsDir()}
+		}(path)
+	}
+	timer := time.NewTimer(rootsStatTimeout)
+	defer timer.Stop()
+	for i := 0; i < pending; i++ {
+		select {
+		case got := <-answers:
+			visible[got.path] = got.ok
+		case <-timer.C:
+			return visible
+		}
+	}
+	return visible
 }

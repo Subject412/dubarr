@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -332,6 +334,74 @@ func TestLibraryRootsCountsSeriesNotEpisodes(t *testing.T) {
 		t.Errorf("radarr = %+v, want unconfigured with no roots", radarr)
 	}
 }
+
+// TestRootVisibilityBoundsAHungMount pins the timeout path: a mount whose stat
+// never answers must not pin the pass, and every hung root answers visible:false
+// (a mount Dubarr cannot stat is not usable). The seam stands in for the hung
+// mount; cleanup releases the goroutines so none outlives the test.
+func TestRootVisibilityBoundsAHungMount(t *testing.T) {
+	original := statRoot
+	hung := make(chan struct{})
+	statRoot = func(string) (os.FileInfo, error) {
+		<-hung
+		return nil, os.ErrNotExist
+	}
+	t.Cleanup(func() {
+		statRoot = original
+		close(hung)
+	})
+
+	paths := []string{"/mnt/hung-a", "/mnt/hung-b", "/mnt/hung-c", "/mnt/hung-d", "/mnt/hung-e", ""}
+	start := time.Now()
+	visible := rootVisibility(paths)
+	elapsed := time.Since(start)
+
+	// One bound for the whole pass, not one per root: five hung roots would take
+	// five times as long if each stat had its own timeout.
+	if elapsed > 2*rootsStatTimeout {
+		t.Fatalf("visibility pass took %v over %d hung roots, want it bounded near %v",
+			elapsed, len(paths), rootsStatTimeout)
+	}
+	for _, path := range paths {
+		if visible[path] {
+			t.Errorf("%q = visible, want false after the timeout", path)
+		}
+	}
+}
+
+// TestRootVisibilityResolvesFastRoots keeps the happy path on the seam: a stat
+// that answers promptly is reported as visible, and a non-directory is not.
+func TestRootVisibilityResolvesFastRoots(t *testing.T) {
+	original := statRoot
+	t.Cleanup(func() { statRoot = original })
+	statRoot = func(path string) (os.FileInfo, error) {
+		return fakeFileInfo{name: path, dir: path == "/media/movies"}, nil
+	}
+
+	visible := rootVisibility([]string{"/media/movies", "/media/not-a-dir", ""})
+	if !visible["/media/movies"] {
+		t.Error("a stat'ed directory must be visible")
+	}
+	if visible["/media/not-a-dir"] {
+		t.Error("a stat'ed non-directory must not be visible")
+	}
+	if visible[""] {
+		t.Error(`the "" bucket is never visible`)
+	}
+}
+
+// fakeFileInfo is the minimal os.FileInfo rootVisibility reads: IsDir.
+type fakeFileInfo struct {
+	name string
+	dir  bool
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() os.FileMode  { return 0 }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.dir }
+func (f fakeFileInfo) Sys() any           { return nil }
 
 // TestLibraryRootsRequiresAdmin keeps the route behind the same admin wrapper as
 // the rest of the Library API.

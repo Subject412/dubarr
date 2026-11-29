@@ -1105,10 +1105,12 @@ func TestPreviewAndApplyRefuseASwapUnderASymlinkedVault(t *testing.T) {
 	}
 }
 
-// TestPreviewLeavesAnInPlaceLegacyRowSpelledWithTheResolvedPathAlone is #191.3's
+// TestInPlaceLegacyRowSpelledWithTheResolvedPathIsARewriteOnlyPlan is #191.3's
 // second half: classifyPlacement compares both sides through the canonical root,
 // so a row spelling the resolved path is in place, never a folder/stem move.
-func TestPreviewLeavesAnInPlaceLegacyRowSpelledWithTheResolvedPathAlone(t *testing.T) {
+// Apply then takes the rewrites-only branch: nothing moves, no audit file row is
+// written, and the stored spelling becomes the vault-relative one.
+func TestInPlaceLegacyRowSpelledWithTheResolvedPathIsARewriteOnlyPlan(t *testing.T) {
 	h := newOrganiseHarness(t)
 	resolvedVault := h.symlinkVault()
 	h.setNaming("{Title}", "{Title}")
@@ -1146,6 +1148,33 @@ func TestPreviewLeavesAnInPlaceLegacyRowSpelledWithTheResolvedPathAlone(t *testi
 	}
 	if got := h.paths()[trackID]; got != stored {
 		t.Fatalf("preview rewrote the stored path to %q", got)
+	}
+
+	// Apply the rewrites-only plan. The distinct runApply branch must fire:
+	// FileCount stays 0 because no file moved, while the row's stored spelling
+	// is normalised to the destination the projection named.
+	if got := row.Destination; got != relPath {
+		t.Fatalf("destination = %q, want %q", got, relPath)
+	}
+	status, body = h.apply(plan.PlanID)
+	if status != http.StatusOK {
+		t.Fatalf("apply = %d %s", status, body)
+	}
+	var run RunResponse
+	if err := json.Unmarshal(body, &run); err != nil {
+		t.Fatalf("decode run: %v", err)
+	}
+	if run.Status != store.OrganiseStatusApplied || run.Renamed != 0 || run.FileCount != 0 {
+		t.Fatalf("run = %+v, want a rewrite with no rename", run)
+	}
+	if got := h.paths()[trackID]; got != relPath {
+		t.Fatalf("stored path = %q, want the vault-relative %q", got, relPath)
+	}
+	if _, err := os.Stat(stored); err != nil {
+		t.Fatalf("the absolute file was moved: %v", err)
+	}
+	if results := fileRowCount(t, h.st, run.RunID); len(results) != 0 {
+		t.Fatalf("a rewrite wrote audit file rows: %v", results)
 	}
 }
 

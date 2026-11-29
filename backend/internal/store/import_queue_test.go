@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 )
@@ -265,5 +266,156 @@ func TestListPendingImportCandidatesStillFiltersPending(t *testing.T) {
 	}
 	if list[0].Matched {
 		t.Errorf("Matched = true on an unmatched row: %+v", list[0])
+	}
+}
+
+// readParsedDoc returns the decoded parsed_raw_json document for a row.
+func readParsedDoc(t *testing.T, s *Store, id int64) map[string]json.RawMessage {
+	t.Helper()
+	var raw string
+	if err := s.DB.QueryRow(`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed_raw_json for %d: %v", id, err)
+	}
+	doc := map[string]json.RawMessage{}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("decode parsed_raw_json for %d: %v", id, err)
+		}
+	}
+	return doc
+}
+
+// TestRecordImportIdentityOnlyForPendingUnmatched pins the guard: only a
+// pending, unmatched row accepts a parse outcome, and the write never changes
+// the status or the match provenance.
+func TestRecordImportIdentityOnlyForPendingUnmatched(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/pending.mkv", "pending.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	summary, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("summary: ok=%v err=%v", ok, err)
+	}
+	identity := ImportIdentity{Outcome: "not_in_library", Title: "Minions and Monsters", Year: 2026, MediaType: "movie"}
+	applied, err := s.RecordImportIdentity(ctx, summary.ID, identity)
+	if err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v), want applied", applied, err)
+	}
+
+	got, ok, err := s.ImportCandidateSummaryByID(ctx, summary.ID)
+	if err != nil || !ok {
+		t.Fatalf("summary after identity: ok=%v err=%v", ok, err)
+	}
+	if got.IdentityOutcome != "not_in_library" || got.ParsedTitle != "Minions and Monsters" ||
+		got.ParsedYear != 2026 || got.ParsedMediaType != "movie" {
+		t.Errorf("identity = %+v, want the recorded outcome", got)
+	}
+	if got.Status != "pending_approval" || got.ParseConfidence != "" || got.Matched {
+		t.Errorf("identity write changed the row: %+v", got)
+	}
+
+	// Every row that is not a pending, unmatched row refuses the write.
+	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
+	refused := []struct {
+		source  string
+		status  string
+		matched bool
+	}{
+		{"/w/matched.mkv", "pending_approval", true},
+		{"/w/extracting.mkv", "extracting", false},
+		{"/w/completed.mkv", "completed", false},
+		{"/w/ignored.mkv", "ignored", false},
+	}
+	for _, tc := range refused {
+		if _, err := s.RecordImportCandidate(ctx, tc.source, filepath.Base(tc.source), 10); err != nil {
+			t.Fatalf("RecordImportCandidate(%s): %v", tc.source, err)
+		}
+		if tc.matched {
+			if _, err := s.DB.ExecContext(ctx,
+				`UPDATE import_queue SET status = ?, matched_library_cache_id = ? WHERE source_file_path = ?`,
+				tc.status, cacheID, tc.source); err != nil {
+				t.Fatalf("set %s %s: %v", tc.source, tc.status, err)
+			}
+		} else if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET status = ? WHERE source_file_path = ?`, tc.status, tc.source); err != nil {
+			t.Fatalf("set %s %s: %v", tc.source, tc.status, err)
+		}
+
+		var id int64
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT id FROM import_queue WHERE source_file_path = ?`, tc.source).Scan(&id); err != nil {
+			t.Fatalf("read id %s: %v", tc.source, err)
+		}
+		if applied, err := s.RecordImportIdentity(ctx, id, identity); err != nil || applied {
+			t.Errorf("%s (%s): RecordImportIdentity = (applied=%v, err=%v), want a refusal", tc.source, tc.status, applied, err)
+		}
+		if doc := readParsedDoc(t, s, id); len(doc) != 0 {
+			t.Errorf("%s (%s): refused write still changed the document: %v", tc.source, tc.status, doc)
+		}
+	}
+}
+
+// TestRecordImportIdentityPreservesOtherMembers proves the write merges into
+// parsed_raw_json instead of replacing the document: the approval force flag
+// set earlier survives.
+func TestRecordImportIdentityPreservesOtherMembers(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/pending.mkv", "pending.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = 1`,
+		`{"force_ignore_tag_filter":true}`); err != nil {
+		t.Fatalf("seed force member: %v", err)
+	}
+	if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{Outcome: "ambiguous", Title: "Shrek", Year: 2001, MediaType: "movie"}); err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+	}
+
+	doc := readParsedDoc(t, s, 1)
+	if force, ok := doc[forceJSONKey]; !ok || string(force) != "true" {
+		t.Errorf("force member = %s, want true", doc[forceJSONKey])
+	}
+	if _, ok := doc[identityJSONKey]; !ok {
+		t.Errorf("identity member missing: %v", doc)
+	}
+}
+
+// TestSummarySurfacesErrorMessage pins the failed-row error the listing shows.
+func TestSummarySurfacesErrorMessage(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/failed.mkv", "failed.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET status = 'failed', error_message = ? WHERE id = 1`,
+		`ffprobe could not read the donor`); err != nil {
+		t.Fatalf("set failed row: %v", err)
+	}
+	got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("summary: ok=%v err=%v", ok, err)
+	}
+	if got.Status != "failed" || got.ErrorMessage != "ffprobe could not read the donor" {
+		t.Errorf("row = %+v, want the recorded error", got)
 	}
 }

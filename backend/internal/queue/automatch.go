@@ -11,6 +11,12 @@
 // episode: title+season/episode and the parsed year absent or the series year).
 // It never uses the capped identify pool, so a competing exact row cannot be
 // truncated away and read as uniqueness.
+//
+// Whatever arr proved is persisted as the row's identity outcome, whether or not
+// it matched: not_in_library (a proved title absent from the synced mirror),
+// ambiguous (a tie) or unparsed (arr parsed nothing). A parser that could not be
+// asked records nothing, so a transient failure never overwrites a previous
+// outcome.
 package queue
 
 import (
@@ -22,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
@@ -78,6 +85,10 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 
 	hits := make([]store.LibraryCandidate, 0, 2)
 	seen := make(map[int64]struct{}, 2)
+	// firstParsed is the first kind that proved a title. Its verdict is what
+	// the persisted identity records when the match is not unique; a tie or a
+	// title absent from the mirror still has a parsed title to show.
+	var firstParsed *parsedIdentity
 	for _, kind := range kinds {
 		parser, reason, err := s.identifyParser(ctx, kind)
 		if err != nil {
@@ -103,6 +114,9 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 		if !parsed.Parsed {
 			continue
 		}
+		if firstParsed == nil {
+			firstParsed = &parsedIdentity{result: parsed, mediaType: mediaTypeForKind(kind)}
+		}
 
 		matches, err := s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaTypeForKind(kind),
 			parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
@@ -119,9 +133,13 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 	}
 
 	switch len(hits) {
-	case 0:
-		return nil
 	case 1:
+		// Record what arr proved before the match is written: the identity
+		// guard only accepts an unmatched row, and a manual match or approval
+		// that races this pass must win.
+		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, firstParsed); err != nil {
+			return err
+		}
 		applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, hits[0].ID)
 		if err != nil {
 			return err
@@ -132,13 +150,47 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 				"title", hits[0].Title)
 		}
 		return nil
+	case 0:
+		// A successful parse that proves no exact row is a not-in-library
+		// rest; no parser proving anything is unparsed. Both are recorded so a
+		// later library pass can heal the row, and neither flaps a transient
+		// arr failure (handled above by leaving the row untouched).
+		outcome := donor.IdentityUnparsed
+		if firstParsed != nil {
+			outcome = donor.IdentityNotInLibrary
+		}
+		return s.recordIdentity(ctx, queueRowID, outcome, firstParsed)
 	default:
 		// A tie is a decision the operator owns: two exact rows, or one exact
-		// row in each configured kind. Nothing is written.
+		// row in each configured kind. Nothing is matched, but the tie is
+		// recorded so identify is the offered next step.
 		slog.Default().Info("queue auto-match: tie, leaving the row unmatched",
 			"component", "queue", "queue_id", queueRowID, "candidates", len(hits))
-		return nil
+		return s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed)
 	}
+}
+
+// parsedIdentity is one kind's successful parse verdict, kept until the loop
+// knows which single outcome to persist.
+type parsedIdentity struct {
+	result    arr.ParseResult
+	mediaType string
+}
+
+// recordIdentity persists one parse outcome. A refused write (the row was
+// matched or left pending_approval meanwhile) is not an error: the racing
+// operator action is the truth.
+func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome donor.IdentityOutcome, parsed *parsedIdentity) error {
+	identity := store.ImportIdentity{Outcome: string(outcome)}
+	if parsed != nil {
+		identity.Title = parsed.result.Title
+		identity.Year = parsed.result.Year
+		identity.MediaType = parsed.mediaType
+	}
+	if _, err := s.store.RecordImportIdentity(ctx, queueRowID, identity); err != nil {
+		return err
+	}
+	return nil
 }
 
 // AutoMatchPath resolves a newly recorded donor's queue row and auto-matches it.

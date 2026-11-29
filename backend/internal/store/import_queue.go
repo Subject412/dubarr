@@ -253,6 +253,98 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	return nil
 }
 
+// identityJSONKey is the parsed_raw_json member holding what arr made of the
+// dropped filename. It records a parse outcome, not a match: a row can be
+// not_in_library, ambiguous or unparsed and still be unmatched.
+const identityJSONKey = "identity"
+
+// ImportIdentity is the persisted arr parse outcome for a dropped file.
+//
+// Outcome's vocabulary is owned by internal/donor; this package only stores and
+// returns it, so the strings are not re-declared here. MediaType is the parsed
+// kind ("movie", "episode") so a later projection can park a series donor
+// without a second arr call.
+type ImportIdentity struct {
+	Outcome   string `json:"outcome"`
+	Title     string `json:"title,omitempty"`
+	Year      int    `json:"year,omitempty"`
+	MediaType string `json:"media_type,omitempty"`
+}
+
+// RecordImportIdentity persists what arr made of the dropped filename in the
+// `identity` member of parsed_raw_json and reports whether it was written.
+//
+// The guard is the same one the automatic matcher relies on: only a
+// pending_approval row with no match may be written, so a manual pick, an
+// approval or a finished row is never reopened by a late parse. No status and
+// no parse_confidence is written; other document members (such as
+// force_ignore_tag_filter) are preserved. A refused write returns false, nil.
+func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity ImportIdentity) (bool, error) {
+	encodedIdentity, err := json.Marshal(identity)
+	if err != nil {
+		return false, fmt.Errorf("store: encode import candidate %d identity: %w", id, err)
+	}
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("store: begin import candidate %d identity: %w", id, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	var (
+		raw       sql.NullString
+		matchedID sql.NullInt64
+		status    string
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT parsed_raw_json, matched_library_cache_id, status FROM import_queue WHERE id = ?`,
+		id).Scan(&raw, &matchedID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrImportCandidateNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: read import candidate %d: %w", id, err)
+	}
+	if status != "pending_approval" || matchedID.Valid {
+		// The row moved on: a late parse must not reopen or rewrite it.
+		return false, nil
+	}
+
+	doc := map[string]json.RawMessage{}
+	if payload := strings.TrimSpace(raw.String); raw.Valid && payload != "" && payload != "null" {
+		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+			return false, fmt.Errorf("store: import candidate %d: parsed_raw_json is not a JSON object: %w", id, err)
+		}
+		if doc == nil {
+			doc = map[string]json.RawMessage{}
+		}
+	}
+	doc[identityJSONKey] = encodedIdentity
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return false, fmt.Errorf("store: encode import candidate %d identity: %w", id, err)
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE import_queue SET parsed_raw_json = ?, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND status = 'pending_approval' AND matched_library_cache_id IS NULL`,
+		string(encoded), id)
+	if err != nil {
+		return false, fmt.Errorf("store: record import candidate %d identity: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: record import candidate %d identity rows: %w", id, err)
+	}
+	if n != 1 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("store: commit import candidate %d identity: %w", id, err)
+	}
+	return true, nil
+}
+
 // ImportCandidateSummary is one pending approval-queue row joined with the
 // matched arr library target. Eligibility and TargetPath come from that target
 // (arr_library_cache), never from the donor. The tag fields are filled by the
@@ -293,6 +385,17 @@ type ImportCandidateSummary struct {
 	// inferred from the presence of a match, because a manual pick and an
 	// automatic one are the same persistence but different provenance.
 	ParseConfidence string
+	// IdentityOutcome, ParsedTitle, ParsedYear and ParsedMediaType are the
+	// persisted arr parse result (the `identity` member of parsed_raw_json).
+	// They answer "what did arr make of the dropped filename", which is what a
+	// not-in-library row shows; they are empty for a row never parsed.
+	IdentityOutcome string
+	ParsedTitle     string
+	ParsedYear      int
+	ParsedMediaType string
+	// ErrorMessage is the recorded extraction error for a failed row; empty
+	// otherwise.
+	ErrorMessage string
 }
 
 // importCandidateSummarySelect is the column list and joins both summary reads
@@ -304,13 +407,13 @@ const importCandidateSummarySelect = `
 		       alc.title, alc.media_type, alc.year, alc.season_number, alc.episode_number,
 		       alc.target_file_path, alc.original_language_iso2,
 		       alc.audio_languages_json, alc.eligibility_status,
-		       COALESCE(iq.parse_confidence, '')
+		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, '')
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
 
 // scanImportCandidateSummary decodes one summary row. Target and eligibility
-// are read from the arr_library_cache join; the donor member is the only part
-// of parsed_raw_json this reader still resolves.
+// are read from the arr_library_cache join; from parsed_raw_json this reader
+// resolves the identity outcome (and, for now, the legacy donor member).
 func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) {
 	var (
 		c                  ImportCandidateSummary
@@ -322,13 +425,15 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		target, origLang   sql.NullString
 		audioLangs, eligib sql.NullString
 		parseConfidence    string
+		errorMessage       string
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
-		&target, &origLang, &audioLangs, &eligib, &parseConfidence); err != nil {
+		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage); err != nil {
 		return ImportCandidateSummary{}, err
 	}
 	c.ParseConfidence = parseConfidence
+	c.ErrorMessage = errorMessage
 	c.Matched = matchedID.Valid
 	c.LibraryTitle = title.String
 	c.Title = title.String
@@ -355,6 +460,16 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 			if err := json.Unmarshal(blob, &c.DonorPath); err != nil {
 				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d donor: %w", c.ID, err)
 			}
+		}
+		if blob, ok := doc[identityJSONKey]; ok {
+			var identity ImportIdentity
+			if err := json.Unmarshal(blob, &identity); err != nil {
+				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d identity: %w", c.ID, err)
+			}
+			c.IdentityOutcome = identity.Outcome
+			c.ParsedTitle = identity.Title
+			c.ParsedYear = identity.Year
+			c.ParsedMediaType = identity.MediaType
 		}
 	}
 	if c.Eligibility == "" {

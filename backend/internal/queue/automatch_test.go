@@ -3,12 +3,14 @@ package queue
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -371,5 +373,202 @@ func TestRetryUnmatchedRotatesThroughWindows(t *testing.T) {
 	}
 	if got := len(h.srv.ParseRequests()); got != total+autoMatchRowCap {
 		t.Fatalf("third pass attempted %d row(s) in total, want it to wrap to the oldest window", got)
+	}
+}
+
+// donorObservation folds a queue summary into the donor observation, the same
+// shape the listing projection builds: no probe here, so Tracks stays nil.
+func donorObservation(summary store.ImportCandidateSummary) donor.Observation {
+	return donor.Observation{
+		HasRow:          true,
+		Status:          summary.Status,
+		Identity:        donor.IdentityOutcome(summary.IdentityOutcome),
+		ParsedMediaType: summary.ParsedMediaType,
+		TargetExists:    summary.TargetPath != "",
+	}
+}
+
+// TestAutoMatchRecordsNotInLibrary is the resting case the Donors page shows:
+// arr proved a title+year, the synced mirror has no row for it, and the row
+// stays pending and unmatched with the parsed identity recorded.
+func TestAutoMatchRecordsNotInLibrary(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched || got.ParseConfidence != "" {
+		t.Fatalf("row = matched:%v confidence:%q, want unmatched", got.Matched, got.ParseConfidence)
+	}
+	if got.Status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", got.Status)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) ||
+		got.ParsedTitle != "Minions and Monsters" || got.ParsedYear != 2026 ||
+		got.ParsedMediaType != "movie" {
+		t.Fatalf("identity = %+v, want not_in_library with the parsed title/year", got)
+	}
+	if state := donor.Derive(donorObservation(got)); state != donor.StateNotInLibrary {
+		t.Errorf("Derive = %q, want %q", state, donor.StateNotInLibrary)
+	}
+}
+
+// TestAutoMatchRecordsAmbiguous pins the tie: two exact rows are recorded as
+// ambiguous and nothing is matched.
+func TestAutoMatchRecordsAmbiguous(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 2)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a tie was matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityAmbiguous) || got.ParsedTitle != "Shrek" {
+		t.Fatalf("identity = %+v, want ambiguous with the parsed title", got)
+	}
+	if state := donor.Derive(donorObservation(got)); state != donor.StateNotIdentified {
+		t.Errorf("Derive = %q, want %q (a tie still needs the operator)", state, donor.StateNotIdentified)
+	}
+}
+
+// TestAutoMatchRecordsUnparsed pins arr answering parsed=false: the outcome is
+// unparsed, not not_in_library, because no title was proved.
+func TestAutoMatchRecordsUnparsed(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	queueID := h.seedUnmatchedCandidate(t, "some.release.name.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("an unparsed row was matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityUnparsed) {
+		t.Fatalf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityUnparsed)
+	}
+	if got.ParsedTitle != "" || got.ParsedYear != 0 || got.ParsedMediaType != "" {
+		t.Errorf("unparsed identity claimed a title: %+v", got)
+	}
+}
+
+// TestAutoMatchDoesNotOverwriteOnArrFailure pins the no-flap rule: a transient
+// arr failure leaves both the previous identity and the row untouched.
+func TestAutoMatchDoesNotOverwriteOnArrFailure(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Dune", Year: 2021},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	queueID := h.seedUnmatchedCandidate(t, "Dune.2021.PL.DUB.mkv")
+
+	st := &store.Store{DB: h.db}
+	previous := store.ImportIdentity{Outcome: string(donor.IdentityNotInLibrary), Title: "Dune", Year: 2021, MediaType: "movie"}
+	if applied, err := st.RecordImportIdentity(context.Background(), queueID, previous); err != nil || !applied {
+		t.Fatalf("seed identity = (applied=%v, err=%v)", applied, err)
+	}
+	var before string
+	if err := h.db.QueryRow(`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, queueID).Scan(&before); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+
+	h.srv.FailAll(http.StatusInternalServerError)
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch on a failed arr: %v", err)
+	}
+
+	var after string
+	if err := h.db.QueryRow(`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, queueID).Scan(&after); err != nil {
+		t.Fatalf("read parsed_raw_json after failure: %v", err)
+	}
+	if after != before {
+		t.Errorf("arr failure rewrote the row:\n got %s\nwant %s", after, before)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) || got.ParsedTitle != "Dune" {
+		t.Errorf("identity = %+v, want the previous not_in_library outcome", got)
+	}
+	if got.Matched || got.Status != "pending_approval" {
+		t.Errorf("arr failure changed the row state: %+v", got)
+	}
+}
+
+// TestAutoMatchEpisodeIdentityParks records an episode parse as media_type
+// episode, and the donor projection parks it instead of offering approve.
+func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   "The Show",
+			SeriesYear:    2020,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+		},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	h.seedEpisodeCacheRow(t, "The Show", 2020, 1, 2)
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact episode match", got.Matched, got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "episode" || got.ParsedTitle != "The Show" {
+		t.Fatalf("identity = %+v, want exact/episode with the series title", got)
+	}
+	if state := donor.Derive(donorObservation(got)); state != donor.StateSeriesUnsupported {
+		t.Errorf("Derive = %q, want %q", state, donor.StateSeriesUnsupported)
+	}
+}
+
+// TestRetryUnmatchedHealsNotInLibrary is the recovery path: the title is absent
+// from the mirror on the first pass, then a library pass adds it and the retry
+// persists the exact match, moving the row out of not_in_library.
+func TestRetryUnmatchedHealsNotInLibrary(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Dune", Year: 2021},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	queueID := h.seedUnmatchedCandidate(t, "Dune.2021.PL.DUB.mkv")
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched first pass: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched || got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+		t.Fatalf("first pass = matched:%v identity:%q, want unmatched not_in_library", got.Matched, got.IdentityOutcome)
+	}
+
+	// The library pass the operator ran after adding the title in Radarr.
+	h.seedCacheRow(t, "movie", "Dune", 2021, 1)
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched after library pass: %v", err)
+	}
+	got = h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("healed row = matched:%v confidence:%q, want exact", got.Matched, got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityExact) {
+		t.Errorf("identity outcome = %q, want exact after the heal", got.IdentityOutcome)
+	}
+	if state := donor.Derive(donorObservation(got)); state == donor.StateNotInLibrary {
+		t.Errorf("Derive = %q, the healed row is still resting as not_in_library", state)
 	}
 }

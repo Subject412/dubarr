@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           media=$(git ls-files -z | tr '\0' '\n' |
-            grep -Ei '\.(wav|flac|mp3|m4a|aac|opus|mkv|mp4|avi|srt|ass)$' || true)
+            grep -Ei '\.(wav|mp3|flac|m4a|aac|ogg|oga|opus|wma|aif|aiff|mp4|mkv|avi|mov|webm|m4v|mpg|mpeg|wmv|m2ts|srt|ass|ssa|vtt|sub|idx)$' || true)
           if [ -n "$media" ]; then
             echo "::error::audio/video/subtitle files must not be committed:"
             echo "$media"

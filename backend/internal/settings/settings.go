@@ -650,6 +650,9 @@ func (s *Store) Seed(ctx context.Context, dataDir string) error {
 // mistaken for that. Callers that decode get a real error, and the settings
 // read route names the section instead of serving bytes no encoder can take.
 func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, ErrStoreUnavailable
+	}
 	if !isKnownKey(key) {
 		return nil, false, fmt.Errorf("settings: %q is not a settings section: %w", key, ErrUnknownKey)
 	}
@@ -1169,6 +1172,11 @@ var (
 	// below it. A staged copy there would be reorganised by the next vault
 	// pass, so the setting is refused instead of silently accepted.
 	ErrWorkDirInVault = errors.New("settings: work_dir must not be the vault folder or inside it")
+	// ErrStoreUnavailable reports a read against a Store that was never wired
+	// to a database. A nil *Store satisfies every interface that embeds a Get
+	// signature, so the typed-nil seam is stopped here instead of panicking in
+	// whichever caller happened to reach it first.
+	ErrStoreUnavailable = errors.New("settings: store is not configured")
 )
 
 var protectedKeys = map[string]struct{}{

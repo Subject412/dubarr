@@ -3204,6 +3204,36 @@ func TestVaultNamingRetiredSeasonFolderCaseInsensitive(t *testing.T) {
 	}
 }
 
+// TestNilStoreGetReportsUnavailable pins #191.1: a nil *Store satisfies an
+// interface (a typed nil, exactly what a caller passes when the pointer is
+// nil), so the panic must be stopped in Get itself rather than in every caller.
+func TestNilStoreGetReportsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	var untyped *Store
+	for name, s := range map[string]*Store{
+		"nil receiver":        untyped,
+		"nil database handle": {},
+	} {
+		raw, ok, err := s.Get(ctx, KeyStoragePaths)
+		if !errors.Is(err, ErrStoreUnavailable) {
+			t.Errorf("%s: err = %v, want ErrStoreUnavailable", name, err)
+		}
+		if ok || raw != nil {
+			t.Errorf("%s: Get = %q ok=%v, want nil/false", name, raw, ok)
+		}
+	}
+
+	// The guard must not change a healthy store's answer.
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	raw, ok, err := s.Get(ctx, KeyStoragePaths)
+	if err != nil || !ok || len(raw) == 0 {
+		t.Fatalf("seeded Get = %q ok=%v err=%v", raw, ok, err)
+	}
+}
+
 func TestVaultNamingRejectsUnknownField(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)

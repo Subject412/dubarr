@@ -351,13 +351,6 @@ export function SetupPage() {
                 help={settingsHelp('languages.policy', 'reference_languages')}
                 presets={REFERENCE_TOKEN_PRESETS}
               />
-              <Toggle
-                label="Exclude commentary"
-                help={settingsHelp('languages.policy', 'exclude_commentary')}
-                checked={languages.exclude_commentary}
-                onChange={(exclude_commentary) => setLanguages({ ...languages, exclude_commentary })}
-              />
-
               <div className="border-t border-ink-800 pt-4">
                 <StringListEditor
                   label="Required filename tags"

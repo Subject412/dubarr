@@ -42,8 +42,6 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Retained for compatibility and no longer read by donor selection: Rule based and All tracks used to describe the retired export policy. The tracks Dubarr takes are decided by the three language groups above.',
     prefer_original_language:
       'Make the arr-reported Original Language the first-choice Reference Language unless it is a Target Language (the dub being synchronized).',
-    exclude_commentary:
-      'A track counts as commentary when the file marks it as commentary (Disposition.Comment) or its title contains "commentary". Commentary tracks are never selected as donor tracks and never used as a Reference Track; with this off they are offered only as opt-in extras.',
   },
   'target.tag_filter': {
     source_mode:

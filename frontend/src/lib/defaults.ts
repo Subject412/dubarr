@@ -28,7 +28,6 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
     reference_languages: ['en', 'org'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    exclude_commentary: true,
     export_mode: 'rule_based',
   },
   'target.tag_filter': {

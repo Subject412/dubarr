@@ -97,7 +97,6 @@ describe('settings section save', () => {
         target_languages: ['pl'],
         reference_languages: ['en'],
         original_language_from_arr: true,
-        exclude_commentary: true,
         export_mode: 'rule_based',
       },
       'target.tag_filter': {
@@ -256,7 +255,6 @@ describe('languages policy (three groups, one card)', () => {
     reference_languages: ['en'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    exclude_commentary: true,
     export_mode: 'rule_based',
   }
 
@@ -1750,7 +1748,6 @@ describe('setup wizard language help', () => {
         reference_languages: ['en'],
         original_language_from_arr: true,
         prefer_original_language: true,
-        exclude_commentary: true,
         export_mode: 'rule_based',
       },
     })
@@ -1792,7 +1789,6 @@ describe('setup wizard language help', () => {
       reference_languages: ['en', 'org'],
       original_language_from_arr: true,
       prefer_original_language: true,
-      exclude_commentary: true,
       export_mode: 'rule_based',
     })
     expect(policy).not.toHaveProperty('target_import_languages')
@@ -1876,7 +1872,6 @@ describe('languages policy defaults', () => {
       reference_languages: ['en', 'org'],
       original_language_from_arr: true,
       prefer_original_language: true,
-      exclude_commentary: true,
       export_mode: 'rule_based',
     })
   })

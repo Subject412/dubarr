@@ -17,7 +17,6 @@ const SETTINGS = {
     target_languages: ['pl', 'org'],
     reference_languages: ['en', 'org'],
     original_language_from_arr: true,
-    exclude_commentary: true,
     export_mode: 'rule_based',
   },
   'target.tag_filter': {

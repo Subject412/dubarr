@@ -184,7 +184,6 @@ func (h *harness) useEnglishReference() {
 		ReferenceLanguages:      []string{"en"},
 		OriginalLanguageFromArr: true,
 		PreferOriginalLanguage:  true,
-		ExcludeCommentary:       true,
 		ExportMode:              "rule_based",
 	}
 	raw, err := json.Marshal(policy)

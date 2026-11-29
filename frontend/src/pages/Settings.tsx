@@ -799,12 +799,6 @@ export function SettingsPage() {
                   checked={draft.prefer_original_language}
                   onChange={(prefer_original_language) => update({ prefer_original_language })}
                 />
-                <Toggle
-                  label="Exclude commentary tracks"
-                  help={settingsHelp('languages.policy', 'exclude_commentary')}
-                  checked={draft.exclude_commentary}
-                  onChange={(exclude_commentary) => update({ exclude_commentary })}
-                />
               </>
             )}
           </Section>

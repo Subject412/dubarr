@@ -5,7 +5,7 @@
 // the JSON object for that section. Section keys:
 //
 //	storage.paths      watch_dir, vault_dir, work_dir, output_dir, media_roots
-//	languages.policy   donor/target/reference language groups, commentary exclusion, export mode
+//	languages.policy   donor/target/reference language groups, export mode
 //	target.tag_filter  Processing Gate: filename tags + optional arr tags/roots (ADR-0005, ADR-0009)
 //	sync.defaults      max offset, checkpoint/preview sampling positions, parallel checkpoints
 //	security.options   tag override
@@ -117,7 +117,6 @@ type LanguagesPolicy struct {
 	// PreferOriginalLanguage makes the arr original the first-choice reference.
 	// Off keeps it available as an ordinary reference candidate.
 	PreferOriginalLanguage bool `json:"prefer_original_language"`
-	ExcludeCommentary      bool `json:"exclude_commentary"`
 	// ExportMode is "rule_based" (only policy-selected tracks) or "all". It is
 	// retained for compatibility and is no longer read by donor selection.
 	ExportMode string `json:"export_mode"`
@@ -133,7 +132,6 @@ func DefaultLanguagesPolicy() LanguagesPolicy {
 		ReferenceLanguages:      []string{"en", "org"},
 		OriginalLanguageFromArr: true,
 		PreferOriginalLanguage:  true,
-		ExcludeCommentary:       true,
 		ExportMode:              "rule_based",
 	}
 }
@@ -655,9 +653,9 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, err
 // process_mode, and the UI/API/export all decode the served JSON directly, so
 // absence has to be materialized as the agreed default here too.
 //
-// It also canonicalises sections that lost a field: security.options and
-// mux.options must not keep serving a retired key from a row stored before it
-// was deleted.
+// It also canonicalises sections that lost a field: languages.policy,
+// security.options and mux.options must not keep serving a retired key from a
+// row stored before it was deleted.
 func serveable(key, value string) json.RawMessage {
 	raw := json.RawMessage(value)
 	switch key {
@@ -673,6 +671,15 @@ func serveable(key, value string) json.RawMessage {
 			return raw // a malformed legacy row keeps its raw bytes
 		}
 		translateLegacyLanguagesPolicy(fields)
+		// A row written before exclude_commentary was retired still carries it
+		// (commentary and untagged tracks are always refused now), and the
+		// strict decode below would reject the row and serve it raw. Drop the
+		// key under every spelling; the stored row is left untouched.
+		for name := range fields {
+			if strings.EqualFold(name, retiredPolicyKeyCommentary) {
+				delete(fields, name)
+			}
+		}
 		if !hasPolicyKey(fields, policyKeyDonorLanguages) {
 			donor := materialisedDonorLanguages(fields)
 			blob, err := json.Marshal(donor)
@@ -841,6 +848,10 @@ const (
 	policyKeyReferenceLanguages = "reference_languages"
 	legacyPolicyKeyTarget       = "target_import_languages"
 	legacyPolicyKeyReference    = "extra_reference_languages"
+	// retiredPolicyKeyCommentary was the commentary-exclusion toggle. Commentary
+	// and untagged tracks are always refused, so the toggle read nothing and
+	// left the payload. It is only ever read from a stored row.
+	retiredPolicyKeyCommentary = "exclude_commentary"
 )
 
 // defaultDonorLanguages is the donor group a fresh install ships. It is the

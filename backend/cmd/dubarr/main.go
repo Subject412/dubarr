@@ -888,7 +888,7 @@ func loadArrSyncInterval(ctx context.Context, st *settings.Store) (time.Duration
 // projection.
 func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings.Store) extract.VaultHook {
 	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
-		media, folder, stems, err := archivePlanFor(ctx, settingsStore, job, tracks)
+		media, folder, stems, err := archivePlanFor(ctx, st, settingsStore, job, tracks)
 		if err != nil {
 			return err
 		}
@@ -1014,18 +1014,17 @@ func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, error
 	}, nil
 }
 
-// writeNaming is what the write path reads from settings: the archive templates
-// and the configured media roots.
+// writeNaming is what the write path reads from settings: the archive
+// templates. Roots are not a setting: they come from the arr mirror.
 type writeNaming struct {
 	movie   naming.Template
 	episode naming.Template
-	roots   []string
 }
 
-// loadWriteNaming reads vault.naming and storage.paths once for one archive
-// hook call. A missing section keeps the shipped defaults; an unreadable or
-// invalid row is an error, because archiving with a name nobody configured is
-// worse than failing the queue row with a reason.
+// loadWriteNaming reads vault.naming once for one archive hook call. A missing
+// section keeps the shipped defaults; an unreadable or invalid row is an error,
+// because archiving with a name nobody configured is worse than failing the
+// queue row with a reason.
 func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeNaming, error) {
 	var out writeNaming
 	movie, err := naming.Parse(settings.DefaultMovieTemplate)
@@ -1055,25 +1054,18 @@ func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeN
 			return out, fmt.Errorf("%s.episode_template: %w", settings.KeyVaultNaming, err)
 		}
 	}
-
-	if raw, ok, err := settingsStore.Get(ctx, settings.KeyStoragePaths); err != nil {
-		return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
-	} else if ok {
-		var paths settings.StoragePaths
-		if err := json.Unmarshal(raw, &paths); err != nil {
-			return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
-		}
-		out.roots = paths.MediaRoots
-	}
 	return out, nil
 }
 
 // archivePlanFor derives the vault media row, the vault-relative folder and one
 // template-rendered stem per staged track. The folder comes from the arr target
-// path under the configured media roots; a target that cannot be projected
-// archives at the vault root (decision 4), never blocks the archive.
+// path under the library roots the mirror recorded (ADR-0025); a target that
+// cannot be projected archives at the vault root (decision 4), never blocks the
+// archive. An unreadable root list is an error rather than an empty one: it
+// would silently file every track at the vault root.
 func archivePlanFor(
 	ctx context.Context,
+	st *store.Store,
 	settingsStore *settings.Store,
 	job store.ImportExtractionJob,
 	tracks []extract.StagedTrack,
@@ -1086,9 +1078,13 @@ func archivePlanFor(
 	if err != nil {
 		return store.VaultMediaRecord{}, "", nil, fmt.Errorf("queue row %d: %w", job.ID, err)
 	}
+	roots, err := st.DistinctLibraryRoots(ctx)
+	if err != nil {
+		return store.VaultMediaRecord{}, "", nil, fmt.Errorf("queue row %d: read library roots: %w", job.ID, err)
+	}
 
 	folder := ""
-	if projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
+	if projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, roots); failure == vaultpath.FailureNone {
 		folder = projection.Folder
 		media.FolderPath = projection.TitleFolder
 	}

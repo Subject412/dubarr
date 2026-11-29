@@ -20,8 +20,9 @@ import (
 )
 
 // organiseHarness is one vault API service over a temporary database, a
-// temporary vault directory and two configured media roots (movies, tvseries).
-// Nothing here ever touches a configured VAULT_DIR or a real media library.
+// temporary vault directory and two library roots recorded on the arr mirror
+// (movies, tvseries). Nothing here ever touches a configured VAULT_DIR or a real
+// media library.
 type organiseHarness struct {
 	t          *testing.T
 	svc        *Service
@@ -57,7 +58,7 @@ func newOrganiseHarness(t *testing.T) *organiseHarness {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 	}
-	h.setRoots(h.moviesRoot, h.tvRoot)
+	h.setStorage()
 
 	res, err := st.DB.ExecContext(ctx,
 		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
@@ -69,6 +70,8 @@ func newOrganiseHarness(t *testing.T) *organiseHarness {
 	if err != nil {
 		t.Fatalf("arr instance id: %v", err)
 	}
+	seedLibraryRoot(t, st, "movie", h.moviesRoot)
+	seedLibraryRoot(t, st, "episode", h.tvRoot)
 
 	h.mux = http.NewServeMux()
 	h.svc = RegisterRoutes(h.mux, Dependencies{
@@ -78,13 +81,11 @@ func newOrganiseHarness(t *testing.T) *organiseHarness {
 	return h
 }
 
-// setRoots writes storage.paths with the given media roots, keeping the vault.
-func (h *organiseHarness) setRoots(roots ...string) {
+// setStorage writes storage.paths with the vault: the arr's roots are not a
+// setting any more, so only vault_dir remains here.
+func (h *organiseHarness) setStorage() {
 	h.t.Helper()
-	paths, err := json.Marshal(map[string]any{
-		"vault_dir":   h.vault,
-		"media_roots": roots,
-	})
+	paths, err := json.Marshal(settings.StoragePaths{VaultDir: h.vault})
 	if err != nil {
 		h.t.Fatalf("marshal storage paths: %v", err)
 	}
@@ -706,7 +707,9 @@ func TestPreviewWarnsWhenTwoTitlesShareAFolder(t *testing.T) {
 	if err := os.MkdirAll(altRoot, 0o755); err != nil {
 		t.Fatalf("mkdir alt root: %v", err)
 	}
-	h.setRoots(h.moviesRoot, h.tvRoot, altRoot)
+	// The harness already recorded movies and tvseries as library roots; this
+	// case adds a second content root so the projection can reach it.
+	seedLibraryRoot(t, h.st, "movie", altRoot)
 
 	firstID, firstFolder := h.media("movie", "Twin", 2000, 601)
 	h.track(firstID, firstFolder, "one.pl.mka", "lektor", "eac3", "2.0", "pl", nil, nil)

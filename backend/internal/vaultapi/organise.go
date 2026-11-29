@@ -336,13 +336,13 @@ type rewrite struct {
 }
 
 // namingConfig is the parsed form of vault.naming plus the vault root and the
-// configured media roots.
+// library roots the projection reads.
 type namingConfig struct {
-	movie      naming.Template
-	episode    naming.Template
-	vaultDir   string
-	vaultRoot  string
-	mediaRoots []string
+	movie     naming.Template
+	episode   naming.Template
+	vaultDir  string
+	vaultRoot string
+	roots     []string
 }
 
 // planCache holds previewed plans for planTTL. It is a cache, not state:
@@ -883,7 +883,7 @@ func projectRow(cfg namingConfig, row store.VaultTrackPlanRow) (vaultpath.Projec
 		tr.Episode = *row.Episode
 	}
 
-	projected, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
+	projected, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.roots)
 	if failure != vaultpath.FailureNone {
 		return vaultpath.Projection{}, "", failure, nil
 	}
@@ -1111,7 +1111,6 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 		}
 	}
 	cfg.vaultDir = paths.VaultDir
-	cfg.mediaRoots = paths.MediaRoots
 	root, err := filepath.EvalSymlinks(paths.VaultDir)
 	if err != nil {
 		return cfg, &organiseFailure{
@@ -1121,6 +1120,15 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 		}
 	}
 	cfg.vaultRoot = root
+	// The projection's roots are the arr's, as the mirror recorded them
+	// (ADR-0025): no network call in a job path. A failed read is a refusal —
+	// planning moves against an unknown root list would project every row
+	// outside the library.
+	roots, err := s.store.DistinctLibraryRoots(ctx)
+	if err != nil {
+		return cfg, internalFailure(err)
+	}
+	cfg.roots = roots
 	return cfg, nil
 }
 

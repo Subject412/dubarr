@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 )
 
@@ -161,5 +162,106 @@ func TestNextImportExtractionIgnoresLegacyDonorGateVerdict(t *testing.T) {
 	}
 	if job.TargetVideoPath != targetPath {
 		t.Errorf("TargetVideoPath = %q, want %q", job.TargetVideoPath, targetPath)
+	}
+}
+
+// TestListImportCandidatesIncludesEveryStatus is the donor listing's join
+// contract: all statuses are readable, and a matched row still carries the
+// arr_library_cache fields.
+func TestListImportCandidatesIncludesEveryStatus(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
+	statuses := map[string]string{
+		"/w/pending.mkv":   "pending_approval",
+		"/w/completed.mkv": "completed",
+		"/w/ignored.mkv":   "ignored",
+	}
+	ids := map[string]int64{}
+	for source, status := range statuses {
+		if _, err := s.RecordImportCandidate(ctx, source, filepath.Base(source), 10); err != nil {
+			t.Fatalf("RecordImportCandidate(%s): %v", source, err)
+		}
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET status = ?, matched_library_cache_id = ? WHERE source_file_path = ?`,
+			status, cacheID, source); err != nil {
+			t.Fatalf("set status %s: %v", source, err)
+		}
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT id FROM import_queue WHERE source_file_path = ?`, source).Scan(&ids[source]); err != nil {
+			t.Fatalf("read id %s: %v", source, err)
+		}
+	}
+
+	list, err := s.ListImportCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListImportCandidates: %v", err)
+	}
+	if len(list) != len(statuses) {
+		t.Fatalf("rows = %d, want %d", len(list), len(statuses))
+	}
+	seen := map[string]ImportCandidateSummary{}
+	for _, row := range list {
+		seen[row.SourceFilePath] = row
+	}
+	for source, status := range statuses {
+		row, ok := seen[source]
+		if !ok {
+			t.Errorf("%s missing from the all-status list", source)
+			continue
+		}
+		if row.ID != ids[source] {
+			t.Errorf("%s id = %d, want %d", source, row.ID, ids[source])
+		}
+		if row.Status != status {
+			t.Errorf("%s status = %q, want %q", source, row.Status, status)
+		}
+		if !row.Matched || row.LibraryTitle != "Shrek" || row.TargetPath != "/media/1.mkv" {
+			t.Errorf("%s arr join = %+v, want Shrek and its target", source, row)
+		}
+	}
+}
+
+// TestListPendingImportCandidatesStillFiltersPending pins the unchanged
+// contract of the old read while it shares its select with the new one.
+func TestListPendingImportCandidatesStillFiltersPending(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	for source, status := range map[string]string{
+		"/w/pending.mkv":   "pending_approval",
+		"/w/completed.mkv": "completed",
+		"/w/ignored.mkv":   "ignored",
+	} {
+		if _, err := s.RecordImportCandidate(ctx, source, filepath.Base(source), 10); err != nil {
+			t.Fatalf("RecordImportCandidate(%s): %v", source, err)
+		}
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET status = ? WHERE source_file_path = ?`, status, source); err != nil {
+			t.Fatalf("set status %s: %v", source, err)
+		}
+	}
+
+	list, err := s.ListPendingImportCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListPendingImportCandidates: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("rows = %d, want only the pending row", len(list))
+	}
+	if list[0].SourceFilePath != "/w/pending.mkv" || list[0].Status != "pending_approval" {
+		t.Errorf("row = %+v, want the pending candidate", list[0])
+	}
+	if list[0].Matched {
+		t.Errorf("Matched = true on an unmatched row: %+v", list[0])
 	}
 }

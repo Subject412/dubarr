@@ -186,9 +186,16 @@ export type MuxOptions = {
   output_mode: MuxOutputMode
 }
 
+/**
+ * The Watch Folder's approval posture (D3). `automatic` is a stored preference
+ * only in this release: it does not approve or process anything yet.
+ */
+export type WatchProcessMode = 'manual' | 'automatic'
+
 export type WatchOptions = {
   scan_interval_sec: number
   stability_check_interval_sec: number
+  process_mode: WatchProcessMode
 }
 
 export type ArrOptions = {
@@ -389,6 +396,49 @@ export type QueueResponse = {
   items: QueueItem[]
   /** Absent on older payloads and in test fixtures; the page then says only that the queue is clear. */
   diagnostics?: QueueDiagnostics
+}
+
+/**
+ * The import_queue row attached to one file currently in the Watch Folder. Its
+ * `id` is the candidate the existing approve/reject/match routes act on.
+ * `match_state`/`match_reason`/`match_blocker` are populated only for a
+ * `pending_approval` row, where they answer "would approve accept this row".
+ */
+export type WatchFileCandidate = {
+  id: number
+  status: string
+  matched: boolean
+  match_state: QueueMatchState | ''
+  match_reason: string
+  match_blocker: QueueMatchBlocker | ''
+  library_title: string
+  year: number
+  media_type: string
+  season_number: number | null
+  episode_number: number | null
+  /** The matched target file's basename; the mirror has no separate target title. */
+  target_filename: string
+  target_path: string
+  parse_confidence?: string
+}
+
+/** One media file currently in the Watch Folder; `candidate` is null until the scanner records it. */
+export type WatchFile = {
+  path: string
+  filename: string
+  file_size: number
+  /** RFC 3339 UTC. */
+  modified_at: string
+  candidate: WatchFileCandidate | null
+}
+
+/** GET /api/watch/files: the disk-driven donor listing. */
+export type WatchFilesResponse = {
+  watch_dir: string
+  configured: boolean
+  /** A configured-but-unreadable root or a per-file warning; never a failed request. */
+  scan_error: string
+  items: WatchFile[]
 }
 
 /** One arr library row arr's parse matched, with a deterministic 0..1 score. */
@@ -1215,6 +1265,7 @@ export const api = {
     request<BrowseResponse>(`/api/system/browse?path=${encodeURIComponent(path)}`),
   health: () => request<Health>('/api/health'),
   queue: () => request<QueueResponse>('/api/queue'),
+  watchFiles: () => request<WatchFilesResponse>('/api/watch/files'),
   searchLibrary: (q: string) =>
     request<LibrarySearchResponse>(`/api/imports/search-library?q=${encodeURIComponent(q)}`),
   /** Radarr as one flat, server-paged list. */

@@ -96,6 +96,8 @@ type Service struct {
 // RegisterRoutes mounts:
 //
 //	GET  /api/queue                 pending_approval candidates
+//	GET  /api/watch/files           every media file currently in the watch folder,
+//	                                joined to its candidate row when one exists
 //	GET  /api/imports/search-library  manual arr_library_cache search
 //	POST /api/queue/{id}/approve    pending_approval -> extracting
 //	POST /api/queue/{id}/reject     pending_approval -> ignored
@@ -120,6 +122,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		return svc.requireAdmin(h)
 	}
 	mux.Handle("GET /api/queue", admin(svc.handleList))
+	mux.Handle("GET /api/watch/files", admin(svc.handleWatchFiles))
 	mux.Handle("GET /api/imports/search-library", admin(svc.handleSearchLibrary))
 	mux.Handle("POST /api/queue/{id}/approve", admin(svc.handleApprove))
 	mux.Handle("POST /api/queue/{id}/reject", admin(svc.handleReject))

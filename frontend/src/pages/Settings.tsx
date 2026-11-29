@@ -1018,6 +1018,9 @@ export function SettingsPage() {
             )}
           </Section>
 
+          {/* The process mode is edited on the Donor Queue, not here. The
+              draft carries the whole served section, so saving the cadence
+              preserves process_mode instead of dropping it. */}
           <Section<WatchOptions>
             sectionKey="watch.options"
             value={(data['watch.options'] as WatchOptions) ?? DEFAULTS['watch.options']}

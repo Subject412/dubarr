@@ -165,6 +165,134 @@ func TestSeedKeepsStoredScanInterval(t *testing.T) {
 	}
 }
 
+// TestWatchOptionsDefaultProcessModeIsManual pins the shipped posture: a fresh
+// install is Manual, and nothing else.
+func TestWatchOptionsDefaultProcessModeIsManual(t *testing.T) {
+	w, ok := Defaults("/data")[KeyWatchOptions].(WatchOptions)
+	if !ok {
+		t.Fatalf("Defaults()[%s] is not a WatchOptions", KeyWatchOptions)
+	}
+	if w.ProcessMode != WatchProcessManual {
+		t.Errorf("default process_mode = %q, want %q", w.ProcessMode, WatchProcessManual)
+	}
+}
+
+// TestLegacyWatchOptionsServeManual is the upgrade contract: a row written
+// before process_mode existed keeps its stored cadence, serves Manual, and is
+// not rewritten by a read or by Seed.
+func TestLegacyWatchOptionsServeManual(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	stored := `{"scan_interval_sec":10,"stability_check_interval_sec":4}`
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
+		KeyWatchOptions, stored); err != nil {
+		t.Fatalf("pre-seed watch.options: %v", err)
+	}
+
+	get := decode[WatchOptions](t, mustGet(t, s, ctx, KeyWatchOptions))
+	if get.ProcessMode != WatchProcessManual {
+		t.Errorf("Get process_mode = %q, want manual", get.ProcessMode)
+	}
+	if get.ScanIntervalSec != 10 {
+		t.Errorf("Get scan_interval_sec = %d, want the stored 10", get.ScanIntervalSec)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	served := decode[WatchOptions](t, all[KeyWatchOptions])
+	if served.ProcessMode != WatchProcessManual {
+		t.Errorf("All process_mode = %q, want manual", served.ProcessMode)
+	}
+
+	var raw string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeyWatchOptions).Scan(&raw); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if raw != stored {
+		t.Errorf("stored row = %s, want it byte-unchanged (%s)", raw, stored)
+	}
+
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	afterSeed := decode[WatchOptions](t, mustGet(t, s, ctx, KeyWatchOptions))
+	if afterSeed.ScanIntervalSec != 10 {
+		t.Errorf("stored scan_interval_sec = %d after Seed, want 10", afterSeed.ScanIntervalSec)
+	}
+}
+
+// TestWatchProcessModeValidation pins the two-value vocabulary and the
+// normalisation the stored row relies on.
+func TestWatchProcessModeValidation(t *testing.T) {
+	ctx := context.Background()
+
+	body := func(mode string) json.RawMessage {
+		if mode == "" {
+			return json.RawMessage(`{"scan_interval_sec":10,"stability_check_interval_sec":4}`)
+		}
+		return json.RawMessage(fmt.Sprintf(
+			`{"scan_interval_sec":10,"stability_check_interval_sec":4,"process_mode":%q}`, mode))
+	}
+	storedMode := func(t *testing.T, s *Store) string {
+		t.Helper()
+		var raw string
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT value FROM settings WHERE key = ?`, KeyWatchOptions).Scan(&raw); err != nil {
+			t.Fatalf("read stored row: %v", err)
+		}
+		var w WatchOptions
+		if err := json.Unmarshal([]byte(raw), &w); err != nil {
+			t.Fatalf("decode stored row: %v", err)
+		}
+		return w.ProcessMode
+	}
+
+	for _, mode := range []string{WatchProcessManual, WatchProcessAutomatic} {
+		s := openStore(t)
+		if err := s.Set(ctx, KeyWatchOptions, body(mode)); err != nil {
+			t.Errorf("Set(%q): %v", mode, err)
+			continue
+		}
+		if got := storedMode(t, s); got != mode {
+			t.Errorf("stored process_mode = %q after Set(%q)", got, mode)
+		}
+	}
+
+	// An omitted field is not a value every reader must interpret: it is
+	// materialised as Manual before storage.
+	s := openStore(t)
+	if err := s.Set(ctx, KeyWatchOptions, body("")); err != nil {
+		t.Fatalf("Set(omitted process_mode): %v", err)
+	}
+	if got := storedMode(t, s); got != WatchProcessManual {
+		t.Errorf("stored process_mode = %q for an omitted field, want manual", got)
+	}
+
+	for _, bad := range []string{"auto", "on", "true", "ATOMATIC"} {
+		err := openStore(t).Set(ctx, KeyWatchOptions, body(bad))
+		if err == nil {
+			t.Errorf("Set(%q) was accepted", bad)
+			continue
+		}
+		for _, want := range []string{"process_mode", WatchProcessManual, WatchProcessAutomatic} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Set(%q) error %q does not name %q", bad, err, want)
+			}
+		}
+	}
+
+	// The strict decoder still rejects a key the section does not know.
+	s = openStore(t)
+	if err := s.Set(ctx, KeyWatchOptions,
+		json.RawMessage(`{"scan_interval_sec":10,"stability_check_interval_sec":4,"process_mode":"manual","auto_approve":true}`)); err == nil {
+		t.Error("Set accepted an unknown process_mode sibling key")
+	}
+}
+
 func TestSeedIsIdempotentAndKeepsUserEdits(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)

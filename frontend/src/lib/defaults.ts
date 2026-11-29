@@ -94,7 +94,7 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
   },
   // Shipped default: no rules, no transcoding (ADR-0010).
   'audio.options': { rules: [] } as AudioOptions,
-  'watch.options': { scan_interval_sec: 60, stability_check_interval_sec: 4 },
+  'watch.options': { scan_interval_sec: 60, stability_check_interval_sec: 4, process_mode: 'manual' },
   'arr.options': { poll_interval_sec: 300 },
   // The shipped naming patterns (#47, `settings.Default*`). Nothing is renamed
   // until an operator previews and applies a plan on the Vault page.

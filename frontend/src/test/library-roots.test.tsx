@@ -10,6 +10,7 @@ import type {
 } from '../lib/api'
 import { RadarrPage } from '../pages/library/Radarr'
 import { SonarrPage } from '../pages/library/Sonarr'
+import { rootAttentionReason, rootDisplayName, rootNeedsAttention } from '../lib/library'
 import {
   jsonResponse,
   libraryRoot,
@@ -117,6 +118,30 @@ function listReads(fetchMock: ReturnType<typeof mockMirror>, pathname: string): 
     .map(([input]) => new URL(String(input), 'http://localhost'))
     .filter((url) => url.pathname === pathname)
 }
+
+describe('root attention (#194)', () => {
+  it('never flags the no-recorded-root bucket as a missing mount', () => {
+    // The endpoint marks the "" bucket stale and not visible; that is its shape,
+    // not a fault: no folder can be mounted at "" and no arr ever reported one.
+    const bucket = libraryRoot({ path: '', visible: false, stale: true, titles: 3 })
+    expect(rootNeedsAttention(bucket)).toBe(false)
+    expect(rootAttentionReason(bucket)).toBe('')
+    expect(rootDisplayName(bucket.path)).toBe('No root folder recorded')
+  })
+
+  it('still flags a real folder that is not mounted or no longer reported', () => {
+    const missingMount = libraryRoot({ path: '/media/movies', visible: false })
+    expect(rootNeedsAttention(missingMount)).toBe(true)
+    expect(rootAttentionReason(missingMount)).toContain('not visible to Dubarr')
+
+    const staleRoot = libraryRoot({ path: '/media/movies', stale: true })
+    expect(rootNeedsAttention(staleRoot)).toBe(true)
+    expect(rootAttentionReason(staleRoot)).toContain('Not reported by the arr')
+
+    expect(rootNeedsAttention(libraryRoot({ path: '/media/movies' }))).toBe(false)
+    expect(rootAttentionReason(libraryRoot({ path: '/media/movies' }))).toBe('')
+  })
+})
 
 describe('Radarr page root folders (#193/#194)', () => {
   it('says no connection is configured and links to Settings', async () => {
@@ -325,6 +350,10 @@ describe('Radarr page root folders (#193/#194)', () => {
     expect(
       await screen.findByRole('tab', { name: /No root folder recorded/ }),
     ).toBeInTheDocument()
+    // The bucket is labelled, never flagged: no warning dot, and the
+    // mount-it-at-the-same-path line would name a path that does not exist.
+    expect(screen.queryByText('Needs attention')).toBeNull()
+    expect(screen.queryByText(/mount it at the same path/)).toBeNull()
     expect(await screen.findByText('Orphan')).toBeInTheDocument()
   })
 })

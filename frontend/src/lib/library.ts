@@ -152,13 +152,22 @@ export function rootDisplayName(path: string): string {
   return path === '' ? 'No root folder recorded' : (basename(path) || path)
 }
 
-/** A root a tab must flag: not mounted here, or no longer reported by the arr. */
+/**
+ * A root a tab must flag: not mounted here, or no longer reported by the arr.
+ *
+ * The "" bucket is neither. It is not a folder at all — it holds titles whose
+ * root the last sync never recorded (legacy rows, or a path that matched no
+ * root) — so nothing can be mounted at it and it was never reported. Flagging it
+ * would read as a broken mount and point the operator at a path to fix.
+ */
 export function rootNeedsAttention(root: LibraryRoot): boolean {
+  if (root.path === '') return false
   return !root.visible || root.stale
 }
 
-/** Why a root is flagged, in the operator's words. */
+/** Why a root is flagged, in the operator's words. Nobody is flagged with "". */
 export function rootAttentionReason(root: LibraryRoot): string {
+  if (root.path === '') return ''
   const reasons: string[] = []
   if (root.stale) reasons.push('Not reported by the arr since the last sync')
   if (!root.visible) reasons.push('This folder is not visible to Dubarr')

@@ -112,7 +112,7 @@ export function RadarrPage() {
           <>
             <RootTabs roots={rootList} selected={active?.path ?? ''} onSelect={selectRoot} />
             <div role="tabpanel" aria-label={`Radarr root folder ${active?.path || 'none recorded'}`}>
-              {active && !active.visible && (
+              {active && active.path !== '' && !active.visible && (
                 <div className="mb-4">
                   <Alert tone="warning">{invisibleRootMessage('radarr')}</Alert>
                 </div>

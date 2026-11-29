@@ -18,6 +18,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -71,6 +72,7 @@ type Service struct {
 //	POST /api/library/items/{id}/rescan                       rescan one arr item and re-read it
 //	POST /api/library/series/{id}/rescan                      rescan one Sonarr series and re-read its episodes
 //	GET  /api/library/movies                                  paged Radarr movie list
+//	GET  /api/library/movies/{id}                             one Radarr movie for the detail page
 //	GET  /api/library/series                                  paged Sonarr series aggregate
 //	GET  /api/library/series/{id}                             one series header
 //	GET  /api/library/series/{id}/seasons                     one series' seasons, aggregated
@@ -102,6 +104,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	// #56 hierarchy routes: Radarr is flat, Sonarr is series -> seasons ->
 	// episodes. Each level has its own read; none of them writes the mirror.
 	mux.Handle("GET /api/library/movies", admin(svc.handleMovies))
+	mux.Handle("GET /api/library/movies/{id}", admin(svc.handleMovieByID))
 	mux.Handle("GET /api/library/series", admin(svc.handleSeries))
 	mux.Handle("GET /api/library/series/{id}", admin(svc.handleSeriesByID))
 	mux.Handle("GET /api/library/series/{id}/seasons", admin(svc.handleSeriesSeasons))
@@ -156,6 +159,10 @@ var (
 	errInvalidPage     = errors.New("invalid page")
 	errInvalidSort     = errors.New("invalid sort")
 	errInvalidInstance = errors.New("invalid instance id")
+	// errInvalidRoot is a rootFolder that is not an absolute path. It can never
+	// equal a recorded root, so it is a client bug reported as 400 rather than
+	// an empty page that looks like "this root has no titles".
+	errInvalidRoot = errors.New("invalid root folder")
 )
 
 // movieResource is one Radarr movie as the SPA consumes it. Field names follow
@@ -176,9 +183,13 @@ type movieResource struct {
 	AudioLanguages   []string `json:"audio_languages"`
 	// Monitored is arr's monitored flag; Available means the mirror holds a
 	// target path for the movie (the same fact has_file reports).
-	Monitored      bool   `json:"monitored"`
-	Available      bool   `json:"available"`
-	Path           string `json:"path"`
+	Monitored bool   `json:"monitored"`
+	Available bool   `json:"available"`
+	Path      string `json:"path"`
+	// RootFolderPath is the arr root folder the mirror recorded for the movie
+	// ("" when the last sync matched no configured root); the Library pages
+	// split their tabs on it.
+	RootFolderPath string `json:"root_folder_path"`
 	TargetFilePath string `json:"target_file_path"`
 	HasFile        bool   `json:"has_file"`
 	SizeOnDisk     int64  `json:"size_on_disk"`
@@ -201,6 +212,7 @@ type seriesResource struct {
 	Monitored        bool   `json:"monitored"`
 	Available        bool   `json:"available"`
 	Path             string `json:"path"`
+	RootFolderPath   string `json:"root_folder_path"`
 	SeasonCount      int    `json:"season_count"`
 	EpisodeCount     int    `json:"episode_count"`
 	EpisodeFileCount int    `json:"episode_file_count"`
@@ -288,26 +300,7 @@ func (s *Service) handleMovies(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]movieResource, 0, len(rows))
 	for _, row := range rows {
-		items = append(items, movieResource{
-			ID:               row.ID,
-			ArrID:            row.ExternalItemID,
-			InstanceID:       row.ArrInstanceID,
-			Instance:         row.InstanceName,
-			Title:            row.Title,
-			OriginalTitle:    row.OriginalTitle,
-			Year:             row.Year,
-			OriginalLanguage: row.OriginalLanguageISO2,
-			AudioLanguages:   nonNilLanguages(row.AudioLanguages),
-			Monitored:        row.Monitored,
-			Available:        row.Available,
-			Path:             row.MediaFolderPath,
-			TargetFilePath:   row.TargetFilePath,
-			HasFile:          row.HasFile,
-			SizeOnDisk:       row.SizeOnDisk,
-			Eligibility:      row.Eligibility,
-			VideoCodec:       row.VideoCodec,
-			UpdatedAt:        row.UpdatedAt,
-		})
+		items = append(items, movieResourceOf(row))
 	}
 	writeJSON(w, http.StatusOK, moviesResponse{
 		Page:     hierarchyPageNumber(filter.Page),
@@ -315,6 +308,28 @@ func (s *Service) handleMovies(w http.ResponseWriter, r *http.Request) {
 		Total:    total,
 		Items:    items,
 	})
+}
+
+// handleMovieByID serves the Radarr detail page: the same resource the list
+// ships, so a page opened from a row renders that row and not a second shape.
+func (s *Service) handleMovieByID(w http.ResponseWriter, r *http.Request) {
+	if !s.hierarchyStoreReady(w) {
+		return
+	}
+	movieID, ok := hierarchyMovieID(w, r)
+	if !ok {
+		return
+	}
+	row, err := s.store.MovieByID(r.Context(), movieID)
+	if errors.Is(err, store.ErrLibraryItemNotFound) {
+		writeMovieNotFound(w)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the library")
+		return
+	}
+	writeJSON(w, http.StatusOK, movieResourceOf(row))
 }
 
 // handleSeries serves the paged series aggregate (one row per series_id).
@@ -467,7 +482,18 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 // below 1 or a non-number is a 400, never a silent clamp, because a typo must
 // not quietly widen or narrow what the operator asked for.
 func parseHierarchyFilter(q url.Values) (store.HierarchyFilter, error) {
-	filter := store.HierarchyFilter{Q: q.Get("q"), Sort: q.Get("sort"), Dir: q.Get("dir")}
+	filter := store.HierarchyFilter{
+		Q:          q.Get("q"),
+		Sort:       q.Get("sort"),
+		Dir:        q.Get("dir"),
+		RootFolder: q.Get("rootFolder"),
+	}
+	// A relative root can never match a recorded absolute one, so it is rejected
+	// instead of answering an empty page that reads as "this root is empty". An
+	// absent or empty value is "every root", like the other zero-value filters.
+	if filter.RootFolder != "" && !filepath.IsAbs(filter.RootFolder) {
+		return filter, errInvalidRoot
+	}
 	page, pageSize, err := parseHierarchyPaging(q)
 	if err != nil {
 		return filter, err
@@ -538,6 +564,17 @@ func hierarchySeriesID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	return id, true
 }
 
+// hierarchyMovieID is the movie route's counterpart: a malformed id names no
+// movie, so it is the same 404 as a missing row.
+func hierarchyMovieID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		writeMovieNotFound(w)
+		return 0, false
+	}
+	return id, true
+}
+
 // hierarchyStoreReady answers 503 when the service has no database, matching
 // the rest of the Library API.
 func (s *Service) hierarchyStoreReady(w http.ResponseWriter) bool {
@@ -546,6 +583,32 @@ func (s *Service) hierarchyStoreReady(w http.ResponseWriter) bool {
 		return false
 	}
 	return true
+}
+
+// movieResourceOf maps one store movie row onto the wire shape: the list and
+// the detail route share it, so the two cannot drift apart.
+func movieResourceOf(row store.MovieRow) movieResource {
+	return movieResource{
+		ID:               row.ID,
+		ArrID:            row.ExternalItemID,
+		InstanceID:       row.ArrInstanceID,
+		Instance:         row.InstanceName,
+		Title:            row.Title,
+		OriginalTitle:    row.OriginalTitle,
+		Year:             row.Year,
+		OriginalLanguage: row.OriginalLanguageISO2,
+		AudioLanguages:   nonNilLanguages(row.AudioLanguages),
+		Monitored:        row.Monitored,
+		Available:        row.Available,
+		Path:             row.MediaFolderPath,
+		RootFolderPath:   row.RootFolderPath,
+		TargetFilePath:   row.TargetFilePath,
+		HasFile:          row.HasFile,
+		SizeOnDisk:       row.SizeOnDisk,
+		Eligibility:      row.Eligibility,
+		VideoCodec:       row.VideoCodec,
+		UpdatedAt:        row.UpdatedAt,
+	}
 }
 
 // seriesResourceOf maps one aggregated store row onto the wire shape.
@@ -560,6 +623,7 @@ func seriesResourceOf(row store.SeriesRow) seriesResource {
 		Monitored:        row.Monitored,
 		Available:        row.Available,
 		Path:             row.MediaFolderPath,
+		RootFolderPath:   row.RootFolderPath,
 		SeasonCount:      row.SeasonCount,
 		EpisodeCount:     row.EpisodeCount,
 		EpisodeFileCount: row.EpisodeFileCount,
@@ -588,6 +652,9 @@ func writeHierarchyError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errInvalidInstance):
 		writeErrorCode(w, http.StatusBadRequest,
 			"instanceId must be a positive integer", "invalid_instance")
+	case errors.Is(err, errInvalidRoot):
+		writeErrorCode(w, http.StatusBadRequest,
+			"rootFolder must be an absolute path", "invalid_root")
 	default:
 		writeErrorCode(w, http.StatusBadRequest,
 			"page and pageSize must be integers of at least 1", "invalid_page")
@@ -597,6 +664,11 @@ func writeHierarchyError(w http.ResponseWriter, err error) {
 // writeSeriesNotFound is the one 404 these routes answer with.
 func writeSeriesNotFound(w http.ResponseWriter) {
 	writeErrorCode(w, http.StatusNotFound, "series not found", "not_found")
+}
+
+// writeMovieNotFound is the movie routes' 404, under the same code.
+func writeMovieNotFound(w http.ResponseWriter) {
+	writeErrorCode(w, http.StatusNotFound, "movie not found", "not_found")
 }
 
 // writeErrorCode is writeError's machine-readable sibling: the UI branches on

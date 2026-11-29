@@ -45,6 +45,14 @@ type HierarchyFilter struct {
 	Q string
 	// InstanceID restricts to one arr instance; <= 0 means every instance.
 	InstanceID int64
+	// RootFolder restricts to one recorded library root
+	// (arr_library_cache.root_folder_path), an absolute path as the arr reports
+	// it. Blank means every root, including rows whose last sync matched no
+	// configured root (the "" bucket), so an unfiltered list never hides an
+	// item. The predicate runs in SQL before paging, so a root's page holds
+	// that root's titles rather than the ones of the whole library that happen
+	// to land on page 1.
+	RootFolder string
 	// Page is 1-based; values below 1 are treated as 1.
 	Page int
 	// PageSize is clamped to [1, LibraryPageMaxLimit]; <= 0 takes
@@ -75,6 +83,10 @@ func (f HierarchyFilter) ValidateOrder() error {
 
 // MovieRow is one Radarr row of the flat movie list.
 //
+// RootFolderPath is the arr root folder the mirror recorded for the row ("" when
+// the last sync matched no configured root): the value the Library root tabs
+// filter on. MediaFolderPath is the movie's own folder inside it.
+//
 // ID is arr_library_cache.id — the id the rest of the API (and /rescan) takes,
 // not the Radarr movieId (ExternalItemID). HasFile is derived from
 // TargetFilePath: the mirror records "no file" as NULL or an empty path, never
@@ -94,6 +106,7 @@ type MovieRow struct {
 	AudioLanguages       []string
 	Monitored            bool
 	MediaFolderPath      string
+	RootFolderPath       string
 	TargetFilePath       string
 	HasFile              bool
 	Available            bool
@@ -116,6 +129,10 @@ type MovieRow struct {
 // episode row, so the aggregate is stable). AudioLanguages are deliberately
 // absent: they are per file, and an aggregate must not invent one for the
 // series. Available means at least one episode of the series has a file.
+// RootFolderPath is the recorded root the aggregate was grouped under (MIN, so
+// it does not depend on row order); when the filter scoped the query to one
+// root it is that root, and a series whose episodes moved roots mid-sync is
+// listed once per root, each with that root's counts.
 type SeriesRow struct {
 	SeriesID             int64
 	ArrInstanceID        int64
@@ -125,6 +142,7 @@ type SeriesRow struct {
 	OriginalLanguageISO2 string
 	Monitored            bool
 	MediaFolderPath      string
+	RootFolderPath       string
 	SeasonCount          int
 	EpisodeCount         int
 	EpisodeFileCount     int
@@ -187,30 +205,61 @@ func (s *Store) ListMovies(ctx context.Context, f HierarchyFilter) (int64, []Mov
 
 	out := make([]MovieRow, 0, limit)
 	for rows.Next() {
-		var (
-			row       MovieRow
-			audioJSON string
-		)
-		if err := rows.Scan(&row.ID, &row.ExternalItemID, &row.ArrInstanceID, &row.InstanceName,
-			&row.Title, &row.OriginalTitle, &row.Year,
-			&row.OriginalLanguageISO2, &audioJSON, &row.Monitored,
-			&row.MediaFolderPath, &row.TargetFilePath,
-			&row.Eligibility, &row.VideoCodec, &row.UpdatedAt); err != nil {
+		row, err := hierarchyMovieScan(rows.Scan)
+		if err != nil {
 			return 0, nil, fmt.Errorf("store: scan movie: %w", err)
 		}
-		languages, err := decodeAudioLanguages(audioJSON)
-		if err != nil {
-			return 0, nil, fmt.Errorf("store: scan movie %d: %w", row.ID, err)
-		}
-		row.AudioLanguages = languages
-		row.HasFile = row.TargetFilePath != ""
-		row.Available = row.HasFile
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
 		return 0, nil, fmt.Errorf("store: iterate movies: %w", err)
 	}
 	return total, out, nil
+}
+
+// MovieByID reads one Radarr movie with exactly the projection ListMovies uses,
+// so the detail page and the list cannot disagree about a row. id is
+// arr_library_cache.id, and only a movie row answers: an episode row's id is
+// ErrLibraryItemNotFound rather than being served as a movie. A missing row is
+// ErrLibraryItemNotFound (the LibraryItemByID convention).
+func (s *Store) MovieByID(ctx context.Context, id int64) (MovieRow, error) {
+	if id <= 0 {
+		return MovieRow{}, ErrLibraryItemNotFound
+	}
+	row, err := hierarchyMovieScan(s.DB.QueryRowContext(ctx,
+		hierarchyMovieColumns+` WHERE c.id = ? AND c.media_type = 'movie'`, id).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MovieRow{}, fmt.Errorf("%w: %d", ErrLibraryItemNotFound, id)
+	}
+	if err != nil {
+		return MovieRow{}, fmt.Errorf("store: read movie %d: %w", id, err)
+	}
+	return row, nil
+}
+
+// hierarchyMovieScan reads the hierarchyMovieColumns projection from either
+// *sql.Rows or *sql.Row. HasFile/Available are derived from the target path, so
+// a single-row read applies the same rule as a page.
+func hierarchyMovieScan(scan func(...any) error) (MovieRow, error) {
+	var (
+		row       MovieRow
+		audioJSON string
+	)
+	if err := scan(&row.ID, &row.ExternalItemID, &row.ArrInstanceID, &row.InstanceName,
+		&row.Title, &row.OriginalTitle, &row.Year,
+		&row.OriginalLanguageISO2, &audioJSON, &row.Monitored,
+		&row.MediaFolderPath, &row.RootFolderPath, &row.TargetFilePath,
+		&row.Eligibility, &row.VideoCodec, &row.UpdatedAt); err != nil {
+		return MovieRow{}, err
+	}
+	languages, err := decodeAudioLanguages(audioJSON)
+	if err != nil {
+		return MovieRow{}, err
+	}
+	row.AudioLanguages = languages
+	row.HasFile = row.TargetFilePath != ""
+	row.Available = row.HasFile
+	return row, nil
 }
 
 // ListSeries returns one page of series plus the total number of grouped
@@ -396,7 +445,8 @@ const hierarchyMovieColumns = `
 	       c.title, COALESCE(c.original_title, ''), COALESCE(c.year, 0),
 	       COALESCE(c.original_language_iso2, ''), COALESCE(c.audio_languages_json, '[]'),
 	       COALESCE(c.monitored, 0),
-	       COALESCE(c.media_folder_path, ''), COALESCE(c.target_file_path, ''),
+	       COALESCE(c.media_folder_path, ''), COALESCE(c.root_folder_path, ''),
+	       COALESCE(c.target_file_path, ''),
 	       c.eligibility_status, COALESCE(c.video_codec, ''), COALESCE(c.updated_at, '')
 	FROM arr_library_cache c
 	JOIN arr_instances i ON i.id = c.arr_instance_id`
@@ -409,6 +459,10 @@ func hierarchyMovieWhere(f HierarchyFilter) (string, []any) {
 	if f.InstanceID > 0 {
 		clauses = append(clauses, "c.arr_instance_id = ?")
 		args = append(args, f.InstanceID)
+	}
+	if f.RootFolder != "" {
+		clauses = append(clauses, "c.root_folder_path = ?")
+		args = append(args, f.RootFolder)
 	}
 	if term := strings.TrimSpace(f.Q); term != "" {
 		pattern := likeContainsPattern(term)
@@ -446,6 +500,7 @@ const hierarchySeriesAggregate = `
 	SELECT c.series_id,
 	       MIN(c.arr_instance_id), MIN(i.name),
 	       MIN(c.title), COALESCE(MIN(c.year), 0), COALESCE(MIN(c.media_folder_path), ''),
+	       COALESCE(MIN(c.root_folder_path), ''),
 	       COALESCE(MIN(c.original_language_iso2), ''), MIN(c.monitored),
 	       COUNT(DISTINCT c.season_number),
 	       COUNT(*),
@@ -473,6 +528,10 @@ func hierarchySeriesWhere(f HierarchyFilter) (string, []any) {
 	if f.InstanceID > 0 {
 		clauses = append(clauses, "c.arr_instance_id = ?")
 		args = append(args, f.InstanceID)
+	}
+	if f.RootFolder != "" {
+		clauses = append(clauses, "c.root_folder_path = ?")
+		args = append(args, f.RootFolder)
 	}
 	if term := strings.TrimSpace(f.Q); term != "" {
 		clauses = append(clauses, `c.title LIKE ?`+likeEscapeSQL)
@@ -510,7 +569,8 @@ func hierarchySeriesScan(scan func(...any) error) (SeriesRow, error) {
 		worst string
 	)
 	err := scan(&row.SeriesID, &row.ArrInstanceID, &row.InstanceName, &row.Title,
-		&row.Year, &row.MediaFolderPath, &row.OriginalLanguageISO2, &row.Monitored,
+		&row.Year, &row.MediaFolderPath, &row.RootFolderPath,
+		&row.OriginalLanguageISO2, &row.Monitored,
 		&row.SeasonCount, &row.EpisodeCount,
 		&row.EpisodeFileCount, &row.EligibleCount, &worst, &row.UpdatedAt)
 	row.Available = row.EpisodeFileCount > 0

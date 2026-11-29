@@ -65,6 +65,21 @@ func (h *harness) insertHierarchyMovie(t *testing.T, instanceID, externalID int6
 	return id
 }
 
+// setRootFolderPath stamps the root folder a sync pass records on one cache
+// row, so the filter and detail tests act on the real store projection. "" writes
+// NULL: the row whose path matched no configured root.
+func (h *harness) setRootFolderPath(t *testing.T, id int64, root string) {
+	t.Helper()
+	var value any
+	if root != "" {
+		value = root
+	}
+	if _, err := h.db.DB.ExecContext(context.Background(),
+		`UPDATE arr_library_cache SET root_folder_path = ? WHERE id = ?`, value, id); err != nil {
+		t.Fatalf("set root folder of row %d: %v", id, err)
+	}
+}
+
 // decodeObject decodes one JSON object body and fails the test on a bad body,
 // so the shape tests can assert on the top-level keys exactly.
 func decodeObject(t *testing.T, body []byte) map[string]json.RawMessage {
@@ -285,8 +300,9 @@ func TestMoviesRouteReturnsPagedResource(t *testing.T) {
 	}
 	assertKeys(t, "movie resource", items[0], []string{
 		"arr_id", "audio_languages", "available", "eligibility", "has_file", "id", "instance",
-		"instance_id", "monitored", "original_language", "original_title", "path", "size_on_disk",
-		"target_file_path", "title", "updated_at", "video_codec", "year",
+		"instance_id", "monitored", "original_language", "original_title", "path",
+		"root_folder_path", "size_on_disk", "target_file_path", "title", "updated_at",
+		"video_codec", "year",
 	})
 
 	var movie struct {
@@ -326,6 +342,181 @@ func TestMoviesRouteReturnsPagedResource(t *testing.T) {
 	}
 }
 
+// TestHierarchyRoutesFilterByRootFolder pins the rootFolder query parameter on
+// both lists: it narrows the items and the total, composes with q and paging,
+// treats an empty value as "every root", and answers an unknown root with 200
+// and an empty page rather than a 404.
+func TestHierarchyRoutesFilterByRootFolder(t *testing.T) {
+	h := newHarness(t)
+	radarr := h.insertInstance(t, "Radarr", "radarr", true)
+	for i, movie := range []struct{ title, root string }{
+		{"UHD One", "/media/movies4k"},
+		{"UHD Two", "/media/movies4k"},
+		{"Plain One", "/media/movies"},
+	} {
+		id := h.insertHierarchyMovie(t, radarr, int64(100+i), movie.title, "", 2001)
+		h.setRootFolderPath(t, id, movie.root)
+	}
+
+	type page struct {
+		Total int64 `json:"total"`
+		Items []struct {
+			Title          string `json:"title"`
+			RootFolderPath string `json:"root_folder_path"`
+		} `json:"items"`
+	}
+	decode := func(path string) page {
+		t.Helper()
+		rec := h.get(path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body %s", path, rec.Code, rec.Body.String())
+		}
+		var body page
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return body
+	}
+
+	body := decode("/api/library/movies?rootFolder=/media/movies4k")
+	if body.Total != 2 || len(body.Items) != 2 {
+		t.Fatalf("movies in /media/movies4k = %d items / total %d, want 2/2",
+			len(body.Items), body.Total)
+	}
+	for _, item := range body.Items {
+		if item.RootFolderPath != "/media/movies4k" {
+			t.Errorf("%s root_folder_path = %q, want /media/movies4k",
+				item.Title, item.RootFolderPath)
+		}
+	}
+
+	// Root, then search, then the page: page 2 of two matching titles is one row.
+	body = decode("/api/library/movies?rootFolder=/media/movies4k&q=uhd&pageSize=1&page=2")
+	if body.Total != 2 || len(body.Items) != 1 || body.Items[0].Title != "UHD Two" {
+		t.Fatalf("composed filter = %+v, want page 2 of the 2 UHD titles", body)
+	}
+
+	// An empty value is the zero value: every root, never the "" bucket only.
+	if body = decode("/api/library/movies?rootFolder="); body.Total != 3 {
+		t.Fatalf("empty rootFolder total = %d, want all 3", body.Total)
+	}
+
+	body = decode("/api/library/movies?rootFolder=/media/nowhere")
+	if body.Total != 0 || len(body.Items) != 0 {
+		t.Fatalf("unknown root = %d items / total %d, want an empty page", len(body.Items), body.Total)
+	}
+
+	// Sonarr counts series, and the filter applies before the grouping.
+	sonarr := h.insertInstance(t, "Sonarr", "sonarr", true)
+	h.setRootFolderPath(t, h.insertHierarchyEpisode(t, sonarr, 7, 1, 1, "The Office",
+		"/media/tv/e1.mkv", "eligible"), "/media/tv")
+	h.setRootFolderPath(t, h.insertHierarchyEpisode(t, sonarr, 8, 1, 1, "UHD Show",
+		"/media/tv4k/e1.mkv", "eligible"), "/media/tv4k")
+
+	body = decode("/api/library/series?rootFolder=/media/tv4k")
+	if body.Total != 1 || len(body.Items) != 1 || body.Items[0].Title != "UHD Show" {
+		t.Fatalf("series in /media/tv4k = %+v, want UHD Show", body)
+	}
+	if body.Items[0].RootFolderPath != "/media/tv4k" {
+		t.Errorf("series root_folder_path = %q, want /media/tv4k", body.Items[0].RootFolderPath)
+	}
+	if body = decode("/api/library/series?rootFolder=/media/nowhere"); body.Total != 0 {
+		t.Fatalf("series in unknown root total = %d, want 0", body.Total)
+	}
+}
+
+// TestHierarchyRoutesRejectRelativeRootFolder pins 400 invalid_root: a relative
+// value can never equal a recorded absolute root, so it is a client bug rather
+// than an empty page that reads as "this root has no titles".
+func TestHierarchyRoutesRejectRelativeRootFolder(t *testing.T) {
+	h := newHarness(t)
+	for _, path := range []string{
+		"/api/library/movies?rootFolder=media/movies",
+		"/api/library/movies?rootFolder=./movies",
+		"/api/library/series?rootFolder=media/tv",
+	} {
+		rec := h.get(path)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d, want 400 (body %s)", path, rec.Code, rec.Body.String())
+		}
+		message, code := decodeError(t, rec.Body.Bytes())
+		if code != "invalid_root" {
+			t.Fatalf("GET %s code = %q, want invalid_root", path, code)
+		}
+		if message == "" {
+			t.Fatalf("GET %s returned an empty error message", path)
+		}
+	}
+}
+
+// TestMovieDetailRouteCarriesRootFolder pins GET /api/library/movies/{id}: the
+// same resource the list serves, with the recorded root folder, and 404
+// not_found for an id that names no movie.
+func TestMovieDetailRouteCarriesRootFolder(t *testing.T) {
+	h := newHarness(t)
+	radarr := h.insertInstance(t, "Radarr", "radarr", true)
+	id := h.insertHierarchyMovie(t, radarr, 42, "Spirited Away", "千と千尋の神隠し", 2001)
+	h.setRootFolderPath(t, id, "/media/movies")
+
+	rec := h.get(fmt.Sprintf("/api/library/movies/%d", id))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET movie detail = %d, body %s", rec.Code, rec.Body.String())
+	}
+	top := decodeObject(t, rec.Body.Bytes())
+	assertKeys(t, "movie detail", top, []string{
+		"arr_id", "audio_languages", "available", "eligibility", "has_file", "id", "instance",
+		"instance_id", "monitored", "original_language", "original_title", "path",
+		"root_folder_path", "size_on_disk", "target_file_path", "title", "updated_at",
+		"video_codec", "year",
+	})
+	var movie struct {
+		ID             int64  `json:"id"`
+		ArrID          int64  `json:"arr_id"`
+		Title          string `json:"title"`
+		RootFolderPath string `json:"root_folder_path"`
+	}
+	if err := json.Unmarshal(rawJSON(t, top), &movie); err != nil {
+		t.Fatalf("decode movie detail: %v", err)
+	}
+	if movie.ID != id || movie.ArrID != 42 || movie.Title != "Spirited Away" {
+		t.Errorf("detail identity = %+v, want the Spirited Away row", movie)
+	}
+	if movie.RootFolderPath != "/media/movies" {
+		t.Errorf("detail root_folder_path = %q, want /media/movies", movie.RootFolderPath)
+	}
+
+	// The list carries the same fact, so a tab and a detail page agree.
+	listRec := h.get("/api/library/movies")
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET movies = %d, body %s", listRec.Code, listRec.Body.String())
+	}
+	var list struct {
+		Items []struct {
+			RootFolderPath string `json:"root_folder_path"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode movies: %v", err)
+	}
+	if len(list.Items) != 1 || list.Items[0].RootFolderPath != "/media/movies" {
+		t.Fatalf("list items = %+v, want one row under /media/movies", list.Items)
+	}
+
+	for _, path := range []string{
+		"/api/library/movies/999999",
+		"/api/library/movies/not-a-number",
+		"/api/library/movies/0",
+	} {
+		rec := h.get(path)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404 (body %s)", path, rec.Code, rec.Body.String())
+		}
+		if _, code := decodeError(t, rec.Body.Bytes()); code != "not_found" {
+			t.Fatalf("GET %s code = %q, want not_found", path, code)
+		}
+	}
+}
+
 // TestSeriesRouteReturnsNestedStatistics pins the SeriesResource shape, the
 // series header route, and SeasonResource.statistics.
 func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
@@ -353,8 +544,8 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	}
 	assertKeys(t, "series resource", seriesItems[0], []string{
 		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
-		"instance", "instance_id", "monitored", "original_language", "path", "season_count", "title",
-		"updated_at", "year",
+		"instance", "instance_id", "monitored", "original_language", "path", "root_folder_path",
+		"season_count", "title", "updated_at", "year",
 	})
 
 	var series struct {
@@ -399,8 +590,8 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	}
 	assertKeys(t, "series header", decodeObject(t, headerRec.Body.Bytes()), []string{
 		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
-		"instance", "instance_id", "monitored", "original_language", "path", "season_count", "title",
-		"updated_at", "year",
+		"instance", "instance_id", "monitored", "original_language", "path", "root_folder_path",
+		"season_count", "title", "updated_at", "year",
 	})
 
 	// Seasons route: {items: SeasonResource[]} with nested statistics.

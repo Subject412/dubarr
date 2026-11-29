@@ -237,15 +237,14 @@ export type ArrConnectionTestPayload = {
 
 /**
  * `vault.naming`: the patterns that decide the *stem* of an archived track
- * inside the folder Dubarr already owns (#47). They never carry the extension —
- * every vault file still ends in ".<language>.mka" — and nothing is renamed
- * until an operator previews and applies a plan on the Vault page.
+ * inside the folder Dubarr already owns (#47). The folder itself comes from the
+ * arr library. They never carry the extension — every vault file still ends in
+ * ".<language>.mka" — and nothing is renamed until an operator previews and
+ * applies a plan on the Vault page.
  */
 export type VaultNaming = {
   movie_template: string
   episode_template: string
-  /** A single folder name rendered per episode; blank keeps episodes beside the show folder. */
-  season_folder: string
 }
 
 export type DubarrSettings = {

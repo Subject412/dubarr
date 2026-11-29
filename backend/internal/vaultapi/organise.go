@@ -262,7 +262,6 @@ type move struct {
 type namingConfig struct {
 	movie     naming.Template
 	episode   naming.Template
-	season    naming.Template
 	vaultDir  string
 	vaultRoot string
 }
@@ -698,8 +697,8 @@ func (p *organisePlan) conflicts() []PlanConflict {
 }
 
 // renderDestination turns one plan row into its destination path. The media
-// folder is taken from vault_media (Dubarr already owns it); the only directory
-// a template may add is the season subfolder.
+// folder is taken from vault_media (Dubarr already owns it); a template only
+// supplies the stem, and the folder itself comes from the arr library in P3.
 func renderDestination(cfg namingConfig, row store.VaultTrackPlanRow) (string, error) {
 	tr := naming.Track{
 		Title:        row.Title,
@@ -720,15 +719,6 @@ func renderDestination(cfg namingConfig, row store.VaultTrackPlanRow) (string, e
 		tr.Episode = *row.Episode
 	}
 
-	seasonFolder := ""
-	if row.Season != nil && *row.Season > 0 {
-		folder, err := cfg.season.RenderFolder(tr)
-		if err != nil {
-			return "", err
-		}
-		seasonFolder = folder
-	}
-
 	tmpl := cfg.movie
 	if row.MediaType == "series" {
 		tmpl = cfg.episode
@@ -737,7 +727,7 @@ func renderDestination(cfg namingConfig, row store.VaultTrackPlanRow) (string, e
 	if err != nil {
 		return "", err
 	}
-	destination := naming.VaultPath(row.MediaFolderPath, seasonFolder, tr, stem)
+	destination := naming.VaultPath(row.MediaFolderPath, tr, stem)
 	if len(destination) > naming.MaxPathBytes {
 		return "", fmt.Errorf("destination path is %d bytes; the limit is %d", len(destination), naming.MaxPathBytes)
 	}
@@ -773,7 +763,6 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 	section := settings.VaultNaming{
 		MovieTemplate:   settings.DefaultMovieTemplate,
 		EpisodeTemplate: settings.DefaultEpisodeTemplate,
-		SeasonFolder:    settings.DefaultSeasonFolder,
 	}
 	if raw, ok, err := s.settings.Get(ctx, settings.KeyVaultNaming); err != nil {
 		return cfg, internalFailure(err)
@@ -794,9 +783,8 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 	}{
 		{"movie_template", section.MovieTemplate, &cfg.movie},
 		{"episode_template", section.EpisodeTemplate, &cfg.episode},
-		{"season_folder", section.SeasonFolder, &cfg.season},
 	} {
-		if field.name != "season_folder" && strings.TrimSpace(field.raw) == "" {
+		if strings.TrimSpace(field.raw) == "" {
 			return cfg, &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codeInvalidTemplate,
@@ -950,9 +938,9 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 
 // resolvePath returns the canonical form of path, resolving every symlink in
 // the deepest ancestor that exists. A plan's destination usually does not exist
-// yet (phase A creates a season folder), so EvalSymlinks on the whole path is
-// not enough — and a VAULT_DIR that is itself a symlink must still compare equal
-// against the paths built from it.
+// yet (phase A creates the destination parent), so EvalSymlinks on the whole
+// path is not enough — and a VAULT_DIR that is itself a symlink must still
+// compare equal against the paths built from it.
 func resolvePath(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err == nil {

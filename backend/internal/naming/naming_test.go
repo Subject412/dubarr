@@ -11,7 +11,6 @@ import (
 const (
 	defaultMovieTemplate   = "{Title} ({Year}) [{Variant} {Codec} {Channels}]"
 	defaultEpisodeTemplate = "{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}]"
-	defaultSeasonFolder    = "Season {Season:00}"
 )
 
 func mustParse(t *testing.T, raw string) Template {
@@ -39,7 +38,7 @@ func TestRenderMovieDefault(t *testing.T) {
 	if want := "Spirited Away (2001) [Dubbing EAC3 5.1]"; stem != want {
 		t.Fatalf("stem = %q, want %q", stem, want)
 	}
-	path := VaultPath("/vault/Spirited Away (2001)", "", tr, stem)
+	path := VaultPath("/vault/Spirited Away (2001)", tr, stem)
 	if want := "/vault/Spirited Away (2001)/Spirited Away (2001) [Dubbing EAC3 5.1].pl.mka"; path != want {
 		t.Fatalf("path = %q, want %q", path, want)
 	}
@@ -65,15 +64,7 @@ func TestRenderEpisodeDefault(t *testing.T) {
 		t.Fatalf("stem = %q, want %q", stem, want)
 	}
 
-	folder, err := mustParse(t, defaultSeasonFolder).RenderFolder(tr)
-	if err != nil {
-		t.Fatalf("RenderFolder: %v", err)
-	}
-	if folder != "Season 02" {
-		t.Fatalf("season folder = %q, want %q", folder, "Season 02")
-	}
-
-	path := VaultPath("/vault/The Office (2005)", folder, tr, stem)
+	path := VaultPath("/vault/The Office (2005)/Season 02", tr, stem)
 	want := "/vault/The Office (2005)/Season 02/The Office - S02E03 - Office Olympics [Lektor EAC3 2.0].pl.mka"
 	if path != want {
 		t.Fatalf("path = %q, want %q", path, want)
@@ -356,17 +347,17 @@ func TestTokenListIsTheDocumentedSet(t *testing.T) {
 
 func TestVaultPathAlwaysAppendsIso2Suffix(t *testing.T) {
 	tr := Track{LangISO2: "pl"}
-	if got, want := VaultPath("/vault/Show", "", tr, "Stem"), "/vault/Show/Stem.pl.mka"; got != want {
+	if got, want := VaultPath("/vault/Show", tr, "Stem"), "/vault/Show/Stem.pl.mka"; got != want {
 		t.Fatalf("VaultPath = %q, want %q", got, want)
 	}
-	if got, want := VaultPath("/vault/Show", "Season 02", tr, "Stem"), "/vault/Show/Season 02/Stem.pl.mka"; got != want {
+	if got, want := VaultPath("/vault/Show/Season 02", tr, "Stem"), "/vault/Show/Season 02/Stem.pl.mka"; got != want {
 		t.Fatalf("VaultPath = %q, want %q", got, want)
 	}
 	// Parity with vault.Writer, which keeps its own append this release:
 	// filepath.Join(vaultDir, baseName+"."+iso2+".mka").
 	iso2, base := "pl", "Spirited Away (2001)"
 	want := filepath.Join("/vault", base+"."+iso2+".mka")
-	if got := VaultPath("/vault", "", Track{LangISO2: iso2}, base); got != want {
+	if got := VaultPath("/vault", Track{LangISO2: iso2}, base); got != want {
 		t.Fatalf("VaultPath = %q, vault.Writer would write %q", got, want)
 	}
 }
@@ -376,7 +367,6 @@ func TestSampleRendersForEveryPreset(t *testing.T) {
 		defaultMovieTemplate,
 		defaultEpisodeTemplate,
 		"{Title} ({Year})",
-		defaultSeasonFolder,
 	}
 	for _, raw := range presets {
 		sample := mustParse(t, raw).Sample()
@@ -407,21 +397,10 @@ func TestValidateRejectsBlankAndAcceptsDefaults(t *testing.T) {
 	if err := Validate("   {Season:00}   "); err != nil {
 		t.Fatalf("Validate(season folder) = %v", err)
 	}
-	for _, raw := range []string{defaultMovieTemplate, defaultEpisodeTemplate, defaultSeasonFolder} {
+	for _, raw := range []string{defaultMovieTemplate, defaultEpisodeTemplate} {
 		if err := Validate(raw); err != nil {
 			t.Fatalf("Validate(%q) = %v, want nil", raw, err)
 		}
-	}
-}
-
-func TestRenderFolderBlankMeansNoSubfolder(t *testing.T) {
-	tmpl := mustParse(t, "   ")
-	folder, err := tmpl.RenderFolder(Track{Season: 2})
-	if err != nil {
-		t.Fatalf("RenderFolder: %v", err)
-	}
-	if folder != "" {
-		t.Fatalf("folder = %q, want an empty folder", folder)
 	}
 }
 
@@ -433,8 +412,8 @@ func TestRenderRenamesNoLanguageIntoTheSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}
-	pl := VaultPath("/vault", "", Track{LangISO2: "pl"}, stem)
-	en := VaultPath("/vault", "", Track{LangISO2: "en"}, stem)
+	pl := VaultPath("/vault", Track{LangISO2: "pl"}, stem)
+	en := VaultPath("/vault", Track{LangISO2: "en"}, stem)
 	if !strings.HasSuffix(pl, ".pl.mka") || !strings.HasSuffix(en, ".en.mka") || pl == en {
 		t.Fatalf("paths = %q / %q, want distinct .<iso2>.mka names", pl, en)
 	}

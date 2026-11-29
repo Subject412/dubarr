@@ -14,7 +14,7 @@ func TestOrganisePreviewRendersIDs(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, movieFolder := h.media("movie", "Spirited Away", 2001, 129)
 	h.track(movieID, movieFolder, "legacy name.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
-	h.setNaming("{Title} ({Year}) [{TmdbId}][{ImdbId}]", "{Title} [{TvdbId}]", "")
+	h.setNaming("{Title} ({Year}) [{TmdbId}][{ImdbId}]", "{Title} [{TvdbId}]")
 
 	status, plan, body := h.previewAll()
 	if status != http.StatusOK {

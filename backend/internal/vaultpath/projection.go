@@ -140,7 +140,7 @@ func Expected(tr naming.Track, mediaType string, p Projection, movie, episode na
 	if err != nil {
 		return "", err
 	}
-	path := naming.VaultPath(p.Folder, "", tr, stem)
+	path := naming.VaultPath(p.Folder, tr, stem)
 	if len(path) > naming.MaxPathBytes {
 		return "", fmt.Errorf("vault path is %d bytes; the limit is %d", len(path), naming.MaxPathBytes)
 	}

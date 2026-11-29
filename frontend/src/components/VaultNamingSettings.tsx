@@ -8,20 +8,21 @@ import {
   previewMovieFile,
   validateEpisodeTemplate,
   validateMovieTemplate,
-  validateSeasonFolder,
   type VaultNamingPreset,
 } from '../lib/vault-naming'
 import { Alert, Field, Input, Select } from './ui'
 
 /**
- * The `vault.naming` card (#47): a named preset, the two file-name patterns and
- * the season folder, with a live example that updates as the operator types.
+ * The `vault.naming` card (#47): a named preset and the two file-name patterns,
+ * with a live example that updates as the operator types.
  *
- * Every string here says what the setting does *inside* the vault. A pattern is
- * text only — it cannot rename anything until the operator previews and applies
- * a plan on the Vault page — and no control here can touch a video file. The
- * preview is rendered in this component from the same sample values the server
- * validates with, so it costs no request.
+ * The folder is not set here: a track's folder comes from the arr library, whose
+ * path already carries the title and season. Every string here says what the
+ * setting does *inside* the vault. A pattern is text only — it cannot rename
+ * anything until the operator previews and applies a plan on the Vault page —
+ * and no control here can touch a video file. The preview is rendered in this
+ * component from the same sample values the server validates with, so it costs
+ * no request.
  */
 
 /** Labels for the presets only: `custom` is a status, never a choice. */
@@ -31,7 +32,7 @@ const PRESET_LABELS: Record<keyof typeof VAULT_NAMING_PRESETS, string> = {
   full: 'Full (all metadata and IDs)',
 }
 
-const FIELD_NAMES = ['movie_template', 'episode_template', 'season_folder'] as const
+const FIELD_NAMES = ['movie_template', 'episode_template'] as const
 
 /**
  * The server refuses an invalid section with one message naming the field it
@@ -54,7 +55,7 @@ export function VaultNamingSettings({
   error = '',
 }: {
   value: VaultNaming
-  /** Receives the whole section, so a preset can fill all three keys at once. */
+  /** Receives the whole section, so a preset can fill both patterns at once. */
   onChange: (next: VaultNaming) => void
   /** The save error from the card, if the server refused this section. */
   error?: string
@@ -65,8 +66,6 @@ export function VaultNamingSettings({
     serverFieldError(error, 'episode_template') ??
     validateEpisodeTemplate(value.episode_template) ??
     undefined
-  const seasonError =
-    serverFieldError(error, 'season_folder') ?? validateSeasonFolder(value.season_folder) ?? undefined
 
   const preset = namingPresetFor(value)
   const moviePreview = previewMovieFile(value) ?? 'Fix the movie pattern below to see an example.'
@@ -149,26 +148,6 @@ export function VaultNamingSettings({
         </Field>
       </div>
 
-      <div className="rounded-lg border border-ink-800 bg-ink-900/40 p-3">
-        <p className="text-[11px] uppercase tracking-wider text-zinc-500">Advanced</p>
-        <div className="mt-2" data-testid="vault-naming-season">
-          <Field
-            label="Season folder"
-            htmlFor="vault-naming-season-folder"
-            hint="Leave blank to keep episodes beside the show folder."
-            help={settingsHelp('vault.naming', 'season_folder')}
-            error={seasonError}
-          >
-            <Input
-              id="vault-naming-season-folder"
-              value={value.season_folder}
-              spellCheck={false}
-              onChange={(event) => onChange({ ...value, season_folder: event.target.value })}
-            />
-          </Field>
-        </div>
-      </div>
-
       <div
         data-testid="vault-naming-preview"
         className="rounded-lg border border-ink-800 bg-ink-950/50 p-3"
@@ -184,9 +163,11 @@ export function VaultNamingSettings({
           </div>
         </Field>
         <p className="mt-2 text-xs text-zinc-500">
-          This changes the inside of the Audio Vault only — your videos and audio files are never
-          renamed, moved or re-encoded. Nothing changes until you press Preview changes on the Vault
-          page and apply that plan.
+          The folder comes from your Radarr or Sonarr library — the arr path already carries the
+          title and, for episodes, the season. These patterns set only the file name. This changes
+          the inside of the Audio Vault only — your videos and audio files are never renamed, moved
+          or re-encoded. Nothing changes until you press Preview changes on the Vault page and apply
+          that plan.
         </p>
       </div>
 

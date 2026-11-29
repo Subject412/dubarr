@@ -61,12 +61,11 @@ func newOrganiseHarness(t *testing.T) *organiseHarness {
 
 // setNaming writes the vault.naming section through the settings validator, so
 // a test pattern is exactly one an operator could have saved.
-func (h *organiseHarness) setNaming(movie, episode, season string) {
+func (h *organiseHarness) setNaming(movie, episode string) {
 	h.t.Helper()
 	body, err := json.Marshal(settings.VaultNaming{
 		MovieTemplate:   movie,
 		EpisodeTemplate: episode,
-		SeasonFolder:    season,
 	})
 	if err != nil {
 		h.t.Fatalf("marshal vault.naming: %v", err)
@@ -324,7 +323,9 @@ func TestPreviewReturnsEverySourceToDestination(t *testing.T) {
 	}
 
 	episodeRow := byID[episodeID]
-	wantEpisode := filepath.Join(showFolder, "Season 02", "The Office - S02E03 - Office Olympics [Lektor EAC3 2.0].pl.mka")
+	// Until the organiser derives the folder from arr (P3), the season
+	// subfolder is gone: the template only contributes the stem.
+	wantEpisode := filepath.Join(showFolder, "The Office - S02E03 - Office Olympics [Lektor EAC3 2.0].pl.mka")
 	if episodeRow.Destination != wantEpisode {
 		t.Fatalf("episode destination = %q, want %q", episodeRow.Destination, wantEpisode)
 	}
@@ -342,8 +343,8 @@ func TestPreviewReturnsEverySourceToDestination(t *testing.T) {
 	if _, err := os.Stat(wantMovie); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("preview created %q", wantMovie)
 	}
-	if _, err := os.Stat(filepath.Join(showFolder, "Season 02")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("preview created the season folder")
+	if _, err := os.Stat(wantEpisode); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("preview created the episode destination")
 	}
 }
 
@@ -595,7 +596,7 @@ func TestApplyRefusesPathCycle(t *testing.T) {
 	h := newOrganiseHarness(t)
 	// The template is {Variant}, and both rows are named after the *other*
 	// variant, so each destination is the other track's source.
-	h.setNaming("{Variant}", "{Title} - {Episode Title}", "")
+	h.setNaming("{Variant}", "{Title} - {Episode Title}")
 	mediaID, folder := h.media("movie", "Swapped", 2020, 9)
 	first, firstSource := h.track(mediaID, folder, "Lektor.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	second, secondSource := h.track(mediaID, folder, "Dubbing.pl.mka", "lektor", "eac3", "2.0", "pl", nil, nil)

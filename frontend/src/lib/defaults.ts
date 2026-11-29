@@ -102,7 +102,6 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
     movie_template: '{Title} ({Year}) [{Variant} {Codec} {Channels}]',
     episode_template:
       '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}]',
-    season_folder: 'Season {Season:00}',
   },
 }
 

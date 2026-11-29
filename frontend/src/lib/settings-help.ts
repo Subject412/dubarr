@@ -26,10 +26,8 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       "The name of the audio file, without the language suffix — Dubarr always adds .pl.mka (or the track's own language), because that suffix is how the vault finds a track. Tokens: {Title}, {Year}, {Season:00}, {Episode:00}, {Episode Title}, {Variant}, {Codec}, {Channels}, {TmdbId}, {TvdbId}, {ImdbId}. A film ignores the season and episode tokens. The three ID tokens render the bare id Radarr/Sonarr report (129, tt0245429) so the pattern supplies any brackets, and an id the arr mirror does not know disappears with its brackets instead of leaving an empty pair or a 0. This renames files inside the vault only: nothing on disk changes until you press Preview changes and then apply that plan.",
     episode_template:
       'Same idea for TV episodes. {Season:00} and {Episode:00} pad with zeroes, so season 2 episode 3 becomes S02E03, and {Episode Title} is dropped cleanly when the episode was not matched. {TmdbId}, {TvdbId} and {ImdbId} carry the ids the arr mirror reports, bare, and drop cleanly when the mirror has none. Cost: none — a pattern is text until you apply a plan, and only files inside the Audio Vault ever move.',
-    season_folder:
-      "Where episodes go inside the show's folder. Leave blank to keep them beside the show folder. The default is Season 02. Cost: applying a plan creates the folder inside the Audio Vault — it never touches your video library.",
     preview:
-      'A live example rendered with the sample the server validates patterns with. It updates as you type, runs entirely in this page, and changes nothing on disk.',
+      'A live example rendered with the sample the server validates patterns with. It updates as you type, runs entirely in this page, and changes nothing on disk. The folder comes from your Radarr or Sonarr library, not from these patterns.',
   },
   'languages.policy': {
     target_import_languages:

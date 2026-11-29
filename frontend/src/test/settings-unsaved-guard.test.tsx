@@ -15,7 +15,6 @@ const SETTINGS = {
     vault_dir: '/vault',
     work_dir: '/work',
     output_dir: OUTPUT_DIR,
-    media_roots: [],
   },
   'mux.options': { output_mode: 'replace' },
 }

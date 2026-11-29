@@ -104,7 +104,7 @@ describe('Radarr page root folders (#193/#194)', () => {
 
     expect(await screen.findByText('No Radarr connection is configured')).toBeInTheDocument()
     const link = screen.getByRole('link', { name: 'Add a Radarr connection in Settings' })
-    expect(link).toHaveAttribute('href', '/settings?section=arr.connections')
+    expect(link).toHaveAttribute('href', '/settings?section=arr.radarr')
     expect(screen.queryByRole('tablist', { name: 'Root folders' })).not.toBeInTheDocument()
   })
 
@@ -284,6 +284,8 @@ describe('Sonarr page root folders (#193)', () => {
     renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
 
     expect(await screen.findByText('No Sonarr connection is configured')).toBeInTheDocument()
+    const link = screen.getByRole('link', { name: 'Add a Sonarr connection in Settings' })
+    expect(link).toHaveAttribute('href', '/settings?section=arr.sonarr')
   })
 
   it('renders one tab per Sonarr root and says when there are none', async () => {

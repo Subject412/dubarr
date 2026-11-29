@@ -45,7 +45,6 @@ describe('watch scanner restart notice', () => {
         watch_dir: '/watch',
         vault_dir: '/vault',
         work_dir: '/work',
-        media_roots: [],
       },
     })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
@@ -70,7 +69,6 @@ describe('watch scanner restart notice', () => {
         watch_dir: '/watch',
         vault_dir: '/vault',
         work_dir: '/work',
-        media_roots: [],
       },
     })
     renderWithProviders(<SettingsPage />, { route: '/settings' })

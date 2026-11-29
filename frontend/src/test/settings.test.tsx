@@ -90,7 +90,6 @@ describe('settings section save', () => {
         watch_dir: '/watch',
         vault_dir: '/vault',
         work_dir: '/work',
-        media_roots: [],
       },
       'languages.policy': {
         donor_languages: ['pl', 'en'],
@@ -149,22 +148,66 @@ describe('settings section save', () => {
 
     const putCall = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
     const body = JSON.parse(String(putCall?.[1]?.body)) as {
-      settings: Record<string, { watch_dir: string; vault_dir: string; work_dir: string; media_roots: string[] }>
+      settings: Record<string, { watch_dir: string; vault_dir: string; work_dir: string }>
     }
     expect(Object.keys(body.settings)).toEqual(['storage.paths'])
     expect(body.settings['storage.paths']).toEqual({
       watch_dir: '/new/watch',
       vault_dir: '/vault',
       work_dir: '/work',
-      media_roots: [],
+      output_dir: '',
     })
     expect(await screen.findByText('saved')).toBeInTheDocument()
+  })
+
+  // 0.8 (#194): roots are read from the arr, not typed in. A legacy row is
+  // ignored on read and must never be echoed back — the server's strict decode
+  // rejects a PUT that carries it.
+  it('drops a retired media_roots row instead of rendering or saving it', async () => {
+    const user = userEvent.setup()
+    const legacy = {
+      'storage.paths': {
+        watch_dir: '/watch',
+        vault_dir: '/vault',
+        work_dir: '/work',
+        output_dir: '',
+        media_roots: ['/media/movies'],
+      },
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
+        return jsonResponse({ settings: legacy })
+      }
+      if (url.includes('/api/settings')) return jsonResponse({ settings: legacy })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    expect(screen.queryByText('Media roots')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add folder…' })).toBeNull()
+
+    await user.click(screen.getByLabelText('Save Storage paths'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as { settings: Record<string, unknown> }
+    expect(body.settings['storage.paths']).toEqual({
+      watch_dir: '/watch',
+      vault_dir: '/vault',
+      work_dir: '/work',
+      output_dir: '',
+    })
+    expect(String(put?.[1]?.body)).not.toContain('media_roots')
   })
 })
 
 describe('watch restart notice', () => {
   const settings = {
-    'storage.paths': { watch_dir: '/watch', vault_dir: '/vault', work_dir: '/work', media_roots: [] },
+    'storage.paths': { watch_dir: '/watch', vault_dir: '/vault', work_dir: '/work' },
     'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4, process_mode: 'manual' },
     'target.tag_filter': {
       required_filename_tags: [],
@@ -462,7 +505,6 @@ describe('mux options (retired keep_bak switch)', () => {
     vault_dir: '/vault',
     work_dir: '/work',
     output_dir: '',
-    media_roots: ['/media/movies'],
   }
   const STORED = {
     'storage.paths': STORED_PATHS,
@@ -785,7 +827,6 @@ describe('mux output destination', () => {
         vault_dir: '/vault',
         work_dir: '/work',
         output_dir: OUTPUT_DIR,
-        media_roots: [],
       },
       'mux.options': {
         output_mode: outputMode,
@@ -920,7 +961,6 @@ describe('mux output destination', () => {
         vault_dir: '/vault',
         work_dir: '/work',
         output_dir: '/deliver/new',
-        media_roots: [],
       },
       'mux.options': { output_mode: 'separate' },
     })
@@ -971,7 +1011,6 @@ describe('mux output destination', () => {
       vault_dir: '/vault',
       work_dir: '/work',
       output_dir: OUTPUT_DIR,
-      media_roots: [],
     })
   })
 })

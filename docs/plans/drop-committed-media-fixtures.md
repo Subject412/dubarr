@@ -259,9 +259,8 @@ filter matches media; do not re-add the files.
 ### Phase 3 — sanitise the capture doc
 
 3.1 Change `renderGoldenMD` (D6) and `GOLDEN.md` together.
-3.2 Check for remaining release names in `GOLDEN.md` only:
-`rg -n 'FraMeSToR|KIFR|MAXX|SKST|WEB-DL|Remux' backend/internal/dsp/testdata/GOLDEN.md`
-must return nothing.
+3.2 Check that every `testfiles/` mention in `GOLDEN.md` is a neutral placeholder:
+`rg -n 'testfiles/[^<]' backend/internal/dsp/testdata/GOLDEN.md` must return nothing.
 3.3 Manual `capture -check` (section E) must still say `no drift`.
 
 ### Phase 4 — make `capture -check` tolerate absent excerpts
@@ -389,8 +388,7 @@ printf 'frontend/src/app.ts\n' | grep -Ei '\.(wav|mp3|flac|m4a|aac|ogg|oga|opus|
 ### G. Acceptance 7 — doc
 
 ```bash
-rg -n 'FraMeSToR|KIFR|MAXX|SKST|WEB-DL|Remux|Shrek \(2001\)|Minions and Monsters 2026' \
-  backend/internal/dsp/testdata/GOLDEN.md    # no matches
+rg -n 'testfiles/[^<]' backend/internal/dsp/testdata/GOLDEN.md    # no matches
 rg -n 'not committed|local|developer' backend/internal/dsp/testdata/GOLDEN.md | head
 ```
 

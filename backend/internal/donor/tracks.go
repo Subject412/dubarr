@@ -1,0 +1,201 @@
+package donor
+
+import (
+	"github.com/Subject412/dubarr/backend/internal/langtoken"
+	"github.com/Subject412/dubarr/backend/internal/probe"
+	"github.com/Subject412/dubarr/backend/internal/settings"
+)
+
+// Reason is why a donor track is or is not wanted. The set is closed: the UI
+// labels every track from it, so a new reason is a new label, never a raw
+// sentence built somewhere else.
+type Reason string
+
+const (
+	// ReasonWantedTargetAndVault: the target and the vault both lack the
+	// language, so the track is extracted and muxed.
+	ReasonWantedTargetAndVault Reason = "wanted_target_and_vault"
+	// ReasonWantedTargetOnly: the target lacks the language and the vault
+	// already holds it; the existing vault track is reused and muxed, so the
+	// donor is not extracted again (write-once).
+	ReasonWantedTargetOnly Reason = "wanted_target_only"
+	// ReasonWantedVaultOnly: the target already has the language and the vault
+	// does not; the track is archived only and never muxed.
+	ReasonWantedVaultOnly Reason = "wanted_vault_only"
+	// ReasonTargetAndVaultHaveIt: both already hold the language; nothing to do.
+	ReasonTargetAndVaultHaveIt Reason = "target_and_vault_have_it"
+	// ReasonAlreadyInVaultNotTarget: the vault holds it and the language is not
+	// a target language, so it is not wanted again.
+	ReasonAlreadyInVaultNotTarget Reason = "already_in_vault_not_target"
+	// ReasonNotInDonorLanguages: the language is outside donor_languages.
+	ReasonNotInDonorLanguages Reason = "not_in_donor_languages"
+	// ReasonCommentary: the track is flagged or titled as commentary.
+	ReasonCommentary Reason = "commentary"
+	// ReasonUntagged: the track carries no usable language tag.
+	ReasonUntagged Reason = "untagged"
+	// ReasonDuplicateLanguage: another track of the same language is better and
+	// was kept; this one is not selected. It keeps the vault's
+	// base.<lang>.mka write-once collision from happening.
+	ReasonDuplicateLanguage Reason = "duplicate_language"
+)
+
+// TrackDecision is the set-difference verdict for one probed donor track.
+//
+// TargetHas and VaultHas are facts about the title and are filled even for a
+// track the policy does not want. TargetHas is false when the target's audio
+// languages are unknown: the selection then assumes the target lacks
+// everything, and the response's target_languages_known flag says so.
+type TrackDecision struct {
+	Track    probe.AudioTrack
+	Language string // normalised ISO 639-1, "" when untagged
+	Wanted   bool
+	Mux      bool
+	// ReuseVaultTrackID is the existing audio_tracks.id to reuse instead of
+	// extracting this language again; 0 when there is nothing to reuse.
+	ReuseVaultTrackID int64
+	TargetHas         bool
+	VaultHas          bool
+	Reason            Reason
+}
+
+// Decide is the donor selection: a set difference over the donor's probed
+// tracks. The donor's tracks are returned in container order, one decision each,
+// including the ones that are not wanted (the UI shows them with their reason).
+//
+// A track is wanted when
+//
+//	its language is in donor_languages AND
+//	(the vault lacks it OR (the target lacks it AND it is in target_languages))
+//
+// `org` expands to original everywhere it is configured; `all` is not a donor
+// language and expands to nothing. targetKnown=false means the mirror reported
+// no audio languages: the target is treated as lacking every language for
+// selection, and the operator can untick. A language the donor does not have is
+// simply absent — never an error, never a blocker.
+func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original string, targetLangs []string, targetKnown bool, vault map[string]int64) []TrackDecision {
+	donorLangs := expandLanguages(policy.DonorLanguages, original)
+	targetCodes := expandLanguages(policy.TargetLanguages, original)
+	targetHas := make(map[string]bool, len(targetLangs))
+	if targetKnown {
+		for _, raw := range targetLangs {
+			if code := probe.ISO639_1(raw); code != "" {
+				targetHas[code] = true
+			}
+		}
+	}
+
+	out := make([]TrackDecision, len(tracks))
+	wantedAt := make(map[string]int)
+	for i, track := range tracks {
+		lang := trackLanguage(track)
+		d := TrackDecision{Track: track, Language: lang}
+		if lang != "" {
+			d.TargetHas = targetHas[lang]
+			if id, ok := vault[lang]; ok {
+				d.VaultHas = true
+				d.ReuseVaultTrackID = id // provisional; only a wanted track keeps it
+			}
+		}
+
+		switch {
+		case track.IsCommentary():
+			d.Reason = ReasonCommentary
+			d.ReuseVaultTrackID = 0
+		case lang == "":
+			d.Reason = ReasonUntagged
+			d.ReuseVaultTrackID = 0
+		case !donorLangs[lang]:
+			d.Reason = ReasonNotInDonorLanguages
+			d.ReuseVaultTrackID = 0
+		default:
+			targetNeed := targetCodes[lang] && (!targetKnown || !d.TargetHas)
+			vaultNeed := !d.VaultHas
+			switch {
+			case vaultNeed && targetNeed:
+				d.Wanted, d.Mux = true, true
+				d.ReuseVaultTrackID = 0
+				d.Reason = ReasonWantedTargetAndVault
+			case targetNeed:
+				// The vault already holds it: reuse the existing track instead
+				// of extracting the donor again.
+				d.Wanted, d.Mux = true, true
+				d.Reason = ReasonWantedTargetOnly
+			case vaultNeed:
+				d.Wanted = true
+				d.ReuseVaultTrackID = 0
+				d.Reason = ReasonWantedVaultOnly
+			case d.TargetHas:
+				d.ReuseVaultTrackID = 0
+				d.Reason = ReasonTargetAndVaultHaveIt
+			default:
+				d.ReuseVaultTrackID = 0
+				d.Reason = ReasonAlreadyInVaultNotTarget
+			}
+			if d.Wanted && lang != "" {
+				if best, ok := wantedAt[lang]; !ok || betterTrack(track, tracks[best]) {
+					wantedAt[lang] = i
+				}
+			}
+		}
+		out[i] = d
+	}
+
+	// Two surviving tracks of one language would collide on the vault's
+	// write-once base.<lang>.mka: keep the best and demote the rest.
+	for i := range out {
+		if !out[i].Wanted {
+			continue
+		}
+		if wantedAt[out[i].Language] == i {
+			continue
+		}
+		out[i].Wanted = false
+		out[i].Mux = false
+		out[i].ReuseVaultTrackID = 0
+		out[i].Reason = ReasonDuplicateLanguage
+	}
+	return out
+}
+
+// betterTrack reports whether a is the better track of its language: more
+// channels, then a higher bitrate, then the lower container stream index.
+func betterTrack(a, b probe.AudioTrack) bool {
+	if a.Channels != b.Channels {
+		return a.Channels > b.Channels
+	}
+	if a.BitrateBPS != b.BitrateBPS {
+		return a.BitrateBPS > b.BitrateBPS
+	}
+	return a.Index < b.Index
+}
+
+// expandLanguages turns configured policy entries into the set of concrete
+// ISO 639-1 codes they mean. `org` expands to the arr original; `all` is not a
+// donor or target language and expands to nothing here. Unknown and empty
+// entries are skipped: a policy typo can never become a match.
+func expandLanguages(entries []string, original string) map[string]bool {
+	out := make(map[string]bool, len(entries)+1)
+	for _, raw := range entries {
+		if tok, ok := langtoken.Token(raw); ok {
+			if tok == langtoken.Org {
+				if code := probe.ISO639_1(original); code != "" {
+					out[code] = true
+				}
+			}
+			continue
+		}
+		if code := probe.ISO639_1(raw); code != "" {
+			out[code] = true
+		}
+	}
+	return out
+}
+
+// trackLanguage is the track's normalised ISO 639-1 code, preferring the
+// already-normalised field and falling back to the raw tag.
+func trackLanguage(track probe.AudioTrack) string {
+	if code := probe.ISO639_1(track.LanguageISO1); code != "" {
+		return code
+	}
+	return probe.ISO639_1(track.Language)
+}

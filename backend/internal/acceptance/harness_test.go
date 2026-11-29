@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
+	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 	"github.com/Subject412/dubarr/backend/internal/extract"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -182,19 +183,10 @@ func newHarness(t *testing.T) *harness {
 // the goldens describe, so the fix is to keep exactly one.
 func (h *harness) copyFixture(t *testing.T, pattern, dstDir string) string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join("..", "..", "..", "testfiles", pattern))
+	src, err := fixtures.MatchMedia(filepath.Join("..", "..", "..", "testfiles"), pattern)
 	if err != nil {
-		t.Skipf("media fixture pattern %q is malformed (%v); the acceptance suites need testfiles/", pattern, err)
+		t.Skipf("%v; the acceptance suites need testfiles/", err)
 	}
-	switch len(matches) {
-	case 0:
-		t.Skipf("media fixtures unavailable (pattern %q matched nothing); the acceptance suites need testfiles/", pattern)
-	case 1:
-	default:
-		t.Skipf("media fixture pattern %q is ambiguous: %d files matched under testfiles/; keep exactly one",
-			pattern, len(matches))
-	}
-	src := matches[0]
 	name := filepath.Base(src)
 	dst := filepath.Join(dstDir, name)
 	if err := copyFile(src, dst); err != nil {

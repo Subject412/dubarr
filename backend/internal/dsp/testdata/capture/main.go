@@ -204,7 +204,7 @@ type fixture struct {
 // fixtureSource names one fixture by a glob pattern under testfiles/. The
 // pattern carries only film, year, resolution and container: the release group,
 // IMDb id and exact release filename are local metadata and must never appear
-// in the tracked tree. resolveFixture turns it into a real path.
+// in the tracked tree. fixtures.MatchMedia turns it into a real path.
 type fixtureSource struct {
 	file   string
 	stream int
@@ -423,25 +423,6 @@ func captureSynthetic(opts options, prov provenance) ([]golden, error) {
 	return out, nil
 }
 
-// resolveFixture maps one fixture pattern to the single file it names under
-// dir. Zero matches means the developer does not have that cut; more than one
-// means the pattern cannot say which release the goldens describe. Both are
-// fatal here: the capture must not guess a fixture.
-func resolveFixture(dir, pattern string) (string, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, pattern))
-	if err != nil {
-		return "", fmt.Errorf("fixture pattern %q: %w", pattern, err)
-	}
-	switch len(matches) {
-	case 0:
-		return "", fmt.Errorf("fixture pattern %q matches no file under %s (the real-material tier needs testfiles/)", pattern, dir)
-	case 1:
-		return matches[0], nil
-	default:
-		return "", fmt.Errorf("fixture pattern %q is ambiguous: %d files match under %s; keep exactly one", pattern, len(matches), dir)
-	}
-}
-
 func captureReal(opts options, prov provenance) ([]golden, error) {
 	fullDir := filepath.Join(opts.scratch, "full")
 	if err := os.MkdirAll(fullDir, 0o755); err != nil {
@@ -451,11 +432,11 @@ func captureReal(opts options, prov provenance) ([]golden, error) {
 
 	var out []golden
 	for _, fx := range fixtures {
-		targetIn, err := resolveFixture(fixturesDir, fx.target.file)
+		targetIn, err := dspfixtures.MatchMedia(fixturesDir, fx.target.file)
 		if err != nil {
 			return nil, fmt.Errorf("%s target: %w", fx.name, err)
 		}
-		donorIn, err := resolveFixture(fixturesDir, fx.donor.file)
+		donorIn, err := dspfixtures.MatchMedia(fixturesDir, fx.donor.file)
 		if err != nil {
 			return nil, fmt.Errorf("%s donor: %w", fx.name, err)
 		}

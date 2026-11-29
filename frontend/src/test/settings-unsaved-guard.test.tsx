@@ -366,6 +366,24 @@ describe('settings unsaved-changes guard', () => {
     expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
   })
 
+  it('ignores section-only history moves', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    window.history.pushState({}, '', '/settings?section=mux.options')
+    window.history.pushState({}, '', '/settings?section=storage.paths')
+
+    await browserBack()
+
+    expect(window.location.pathname + window.location.search).toBe('/settings?section=mux.options')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+  })
+
   it('keeps the page and the draft when the real browser Back is pressed', async () => {
     const user = userEvent.setup()
     mockFetch()

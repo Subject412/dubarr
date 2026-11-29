@@ -67,9 +67,9 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
 
     const onPopState = () => {
       const dest = window.location.pathname + window.location.search + window.location.hash
-      // Same path and query: a section or hash move never leaves the page
-      // (a hash-only change included).
-      if (dest.split('#')[0] === hereRef.current.split('#')[0]) return
+      // Only a different pathname leaves the page: a section (`?section=…`) or
+      // hash move never remounts it, so neither may prompt.
+      if (window.location.pathname === pathRef.current) return
       // The router subscribed to popstate before this listener and has already
       // queued the destination, so restoring the URL alone is not enough: both
       // the URL and the router must be put back, or the page unmounts and the

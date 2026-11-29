@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/probe"
@@ -87,6 +88,9 @@ func newIdentifyHarness(t *testing.T, fx arrmock.Fixtures, timeout time.Duration
 			Quality:       fx.Parse.Quality,
 			SeasonNumber:  fx.Parse.SeasonNumber,
 			EpisodeNumber: fx.Parse.EpisodeNumber,
+			TmdbID:        fx.Parse.TmdbID,
+			TvdbID:        fx.Parse.TvdbID,
+			ImdbID:        fx.Parse.ImdbID,
 		},
 	})
 	t.Cleanup(sonarrSrv.Close)
@@ -228,6 +232,14 @@ func (h *identifyHarness) seedCandidateWithTarget(t *testing.T, filename string)
 // the Radarr one.
 func (h *identifyHarness) seedCacheRow(t *testing.T, mediaType, title string, year int, externalID int64) int64 {
 	t.Helper()
+	return h.seedCacheRowWithIDs(t, mediaType, title, year, externalID, store.LibraryExternalID{})
+}
+
+// seedCacheRowWithIDs is seedCacheRow plus the ids arr returned, so a test can
+// express the live payload: the mirror title and the parse title disagree and
+// only an identifier agrees. Coordinates are stored as given, season 0 included.
+func (h *identifyHarness) seedCacheRowWithIDs(t *testing.T, mediaType, title string, year int, externalID int64, ids store.LibraryExternalID) int64 {
+	t.Helper()
 	targetPath := filepath.Join(h.media, title+".mkv")
 	if err := os.WriteFile(targetPath, []byte("target"), 0o644); err != nil {
 		t.Fatalf("write target: %v", err)
@@ -239,9 +251,11 @@ func (h *identifyHarness) seedCacheRow(t *testing.T, mediaType, title string, ye
 	res, err := h.db.ExecContext(context.Background(),
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, title, original_language_iso2, year,
-		  target_file_path, audio_languages_json, eligibility_status)
-		 VALUES (?, ?, ?, ?, 'en', ?, ?, '["en"]', 'eligible')`,
-		instanceID, mediaType, externalID, title, year, targetPath)
+		  target_file_path, audio_languages_json, eligibility_status,
+		  tmdb_id, tvdb_id, imdb_id, season_number, episode_number)
+		 VALUES (?, ?, ?, ?, 'en', ?, ?, '["en"]', 'eligible', ?, ?, ?, ?, ?)`,
+		instanceID, mediaType, externalID, title, year, targetPath,
+		ids.TmdbID, ids.TvdbID, ids.ImdbID, ids.Season, ids.Episode)
 	if err != nil {
 		t.Fatalf("insert library cache: %v", err)
 	}
@@ -267,6 +281,9 @@ type identifyBody struct {
 		Title      string  `json:"title"`
 		Year       int     `json:"year"`
 		Quality    string  `json:"quality"`
+		TmdbID     int     `json:"tmdb_id"`
+		TvdbID     int     `json:"tvdb_id"`
+		ImdbID     string  `json:"imdb_id"`
 		Confidence float64 `json:"confidence"`
 		Error      string  `json:"error"`
 	} `json:"parse"`
@@ -279,6 +296,7 @@ type identifyBody struct {
 		Confidence     float64 `json:"confidence"`
 		MatchedBy      string  `json:"matched_by"`
 	} `json:"candidates"`
+	IDLookup bool `json:"id_lookup"`
 }
 
 type errorBody struct {
@@ -573,6 +591,279 @@ func TestMergeIdentifyCandidatesCapsTheTotal(t *testing.T) {
 	}
 }
 
+// TestIdentifyFindsCandidateByTmdbWhenTitlesDiffer is the live Minions case:
+// Radarr resolves the release to a tmdb id and spells the title with "and",
+// while the mirror spells it with "&". The two spellings share no identity, so
+// the id is the whole reason the row is offered — at confidence 1, labelled
+// parse_id.
+func TestIdentifyFindsCandidateByTmdbWhenTitlesDiffer(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+	}, 2*time.Second)
+	row := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 1,
+		store.LibraryExternalID{TmdbID: 1315772})
+	id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	if body.Parse.TmdbID != 1315772 {
+		t.Errorf("parse.tmdb_id = %d, want 1315772: the ids arr returned are part of the answer", body.Parse.TmdbID)
+	}
+	if len(body.Candidates) != 1 {
+		t.Fatalf("candidates = %+v, want exactly the id row", body.Candidates)
+	}
+	got := body.Candidates[0]
+	if got.LibraryCacheID != row {
+		t.Errorf("candidate id = %d, want %d", got.LibraryCacheID, row)
+	}
+	if got.Confidence != 1 {
+		t.Errorf("confidence = %v, want 1: an arr id is an identifier, not a title guess", got.Confidence)
+	}
+	if got.MatchedBy != "parse_id" {
+		t.Errorf("matched_by = %q, want parse_id", got.MatchedBy)
+	}
+	if got.Title != "Minions & Monsters" || got.Year != 2026 {
+		t.Errorf("candidate = %+v, want Minions & Monsters (2026)", got)
+	}
+}
+
+// TestIdentifyByIDOutranksTitleCandidates pins the listing order: the id hit is
+// first, and the title hit is still offered behind it. Identify lists, it never
+// decides, so the operator's manual pick keeps every option it had.
+func TestIdentifyByIDOutranksTitleCandidates(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+	}, 2*time.Second)
+	idRow := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 1,
+		store.LibraryExternalID{TmdbID: 1315772})
+	titleRow := h.seedCacheRow(t, "movie", "Minions", 2015, 2)
+	id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	if len(body.Candidates) != 2 {
+		t.Fatalf("candidates = %+v, want the id row then the title row", body.Candidates)
+	}
+	if got := body.Candidates[0]; got.LibraryCacheID != idRow || got.Confidence != 1 || got.MatchedBy != "parse_id" {
+		t.Errorf("candidate[0] = %+v, want the id row %d at confidence 1 labelled parse_id", got, idRow)
+	}
+	if got := body.Candidates[1]; got.LibraryCacheID != titleRow || got.Confidence != 0.6 || got.MatchedBy != "parse" {
+		t.Errorf("candidate[1] = %+v, want the title row %d at confidence 0.6 labelled parse", got, titleRow)
+	}
+}
+
+// TestIdentifyByTvdbEpisode pins the episode identity: Sonarr's series tvdb id
+// plus the coordinates it named resolve the episode row. The series imdb id is
+// reported but never looked up — tvdb alone names a series, not an episode.
+func TestIdentifyByTvdbEpisode(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   "Kraina Lodu",
+			SeriesYear:    2013,
+			TvdbID:        500,
+			ImdbID:        "tt1000001",
+			SeasonNumber:  2,
+			EpisodeNumber: 3,
+		},
+	}, 2*time.Second)
+	h.enableArrConnections(t,
+		settings.ArrConnection{Kind: "sonarr", BaseURL: h.sonarr.URL, Enabled: true},
+	)
+	row := h.seedCacheRowWithIDs(t, "episode", "Zamrożone Królestwo", 2013, 9,
+		store.LibraryExternalID{TvdbID: 500, Season: 2, Episode: 3})
+	id := h.seedUnmatchedCandidate(t, "Kraina.Lodu.S02E03.PL.DUB.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	if body.Parse.TvdbID != 500 || body.Parse.ImdbID != "tt1000001" {
+		t.Errorf("parse ids = tvdb %d imdb %q, want 500 and tt1000001", body.Parse.TvdbID, body.Parse.ImdbID)
+	}
+	if len(body.Candidates) != 1 {
+		t.Fatalf("candidates = %+v, want the episode row the coordinates name", body.Candidates)
+	}
+	got := body.Candidates[0]
+	if got.LibraryCacheID != row || got.Confidence != 1 || got.MatchedBy != "parse_id" {
+		t.Errorf("candidate = %+v, want row %d at confidence 1 labelled parse_id", got, row)
+	}
+	if got.MediaType != "episode" {
+		t.Errorf("media_type = %q, want episode", got.MediaType)
+	}
+}
+
+// TestIdentifyByIDIsNotDroppedByTheScore pins why an id hit bypasses
+// scoreCandidate: the row's title shares nothing with the parse, so the title
+// ladder scores it 0 and would drop it. An arr id is not a spelling.
+func TestIdentifyByIDIsNotDroppedByTheScore(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Despicable Me 4", Year: 2024, TmdbID: 1315772},
+	}, 2*time.Second)
+	row := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 1,
+		store.LibraryExternalID{TmdbID: 1315772})
+	if score := scoreCandidate("Despicable Me 4", 2024, store.LibraryCandidate{Title: "Minions & Monsters", Year: 2026}); score != 0 {
+		t.Fatalf("scoreCandidate = %v, want 0: the fixture must be the case the score drops", score)
+	}
+	id := h.seedCandidateWithTarget(t, "Despicable.Me.4.2024.PL.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	if len(body.Candidates) != 1 || body.Candidates[0].LibraryCacheID != row {
+		t.Fatalf("candidates = %+v, want the id row %d the score would have dropped", body.Candidates, row)
+	}
+	if got := body.Candidates[0]; got.Confidence != 1 || got.MatchedBy != "parse_id" {
+		t.Errorf("candidate = %+v, want confidence 1 labelled parse_id", got)
+	}
+}
+
+// TestIdentifyImdbFallback pins the movie ladder: imdb is consulted only when
+// the tmdb query found nothing. The titles are deliberately unrelated, so the
+// imdb id is the only evidence that can produce the row.
+func TestIdentifyImdbFallback(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:  "Despicable Me 4",
+			Year:   2024,
+			TmdbID: 999999,
+			ImdbID: "tt1234567",
+		},
+	}, 2*time.Second)
+	row := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 1,
+		store.LibraryExternalID{ImdbID: "TT1234567"})
+	id := h.seedCandidateWithTarget(t, "Despicable.Me.4.2024.PL.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	if len(body.Candidates) != 1 {
+		t.Fatalf("candidates = %+v, want the row the imdb fallback found", body.Candidates)
+	}
+	got := body.Candidates[0]
+	if got.LibraryCacheID != row || got.Confidence != 1 || got.MatchedBy != "parse_id" {
+		t.Errorf("candidate = %+v, want row %d at confidence 1 labelled parse_id", got, row)
+	}
+}
+
+// TestIdentifyParseReportsIDs pins the additive response fields: the parse view
+// names the ids arr returned, and a zero/empty id is omitted rather than sent as
+// "arr said 0".
+func TestIdentifyParseReportsIDs(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:  "Minions and Monsters",
+			Year:   2026,
+			TmdbID: 1315772,
+			ImdbID: "tt7654321",
+		},
+	}, 2*time.Second)
+	h.seedCacheRow(t, "movie", "Minions & Monsters", 2026, 1)
+	id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	if body.Parse.TmdbID != 1315772 || body.Parse.ImdbID != "tt7654321" {
+		t.Errorf("parse = %+v, want tmdb 1315772 and imdb tt7654321", body.Parse)
+	}
+	if !strings.Contains(rec.Body.String(), `"tmdb_id":1315772`) {
+		t.Errorf("body %s does not carry the tmdb id", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"tvdb_id"`) {
+		t.Errorf("body %s carries a tvdb id arr never returned", rec.Body.String())
+	}
+}
+
+// TestIdentifyWithoutIDsIsUnchanged pins the manual-pick contract: a verdict
+// with no ids produces exactly today's score ladder (1 / 0.8 / 0.6 / 0.5) and
+// today's labels, and the id fields are absent from the JSON.
+func TestIdentifyWithoutIDsIsUnchanged(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Kraina Lodu", Year: 2013},
+	}, 2*time.Second)
+	exactYear := h.seedCacheRow(t, "movie", "Kraina Lodu", 2013, 1)
+	exactTitle := h.seedCacheRow(t, "movie", "Kraina Lodu", 2010, 2)
+	contained := h.seedCacheRow(t, "movie", "Kraina", 1999, 3)
+	container := h.seedCacheRow(t, "movie", "Kraina Lodu 2", 2019, 4)
+	id := h.seedCandidateWithTarget(t, "Kraina.Lodu.2013.PL.mkv")
+
+	rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decodeIdentify(t, rec)
+	want := []struct {
+		id         int64
+		confidence float64
+	}{
+		{exactYear, 1},
+		{exactTitle, 0.8},
+		{contained, 0.6},
+		{container, 0.5},
+	}
+	if len(body.Candidates) != len(want) {
+		t.Fatalf("candidates = %+v, want the four rungs", body.Candidates)
+	}
+	for i, expect := range want {
+		got := body.Candidates[i]
+		if got.LibraryCacheID != expect.id || got.Confidence != expect.confidence || got.MatchedBy != "parse" {
+			t.Errorf("candidate[%d] = %+v, want id %d at confidence %v labelled parse",
+				i, got, expect.id, expect.confidence)
+		}
+	}
+	for _, key := range []string{`"tmdb_id"`, `"tvdb_id"`, `"imdb_id"`} {
+		if strings.Contains(rec.Body.String(), key) {
+			t.Errorf("body %s carries %s for a verdict with no ids", rec.Body.String(), key)
+		}
+	}
+}
+
+// TestIdentityFromParsePresence pins the one definition of "arr returned an id":
+// a movie needs a tmdb or an imdb id, and an episode needs a tvdb id plus a named
+// coordinate. Season 0 is a real coordinate (specials); a series imdb id without
+// coordinates names no episode, so it is not a lookup key.
+func TestIdentityFromParsePresence(t *testing.T) {
+	cases := []struct {
+		name      string
+		mediaType string
+		parsed    arr.ParseResult
+		want      bool
+	}{
+		{"movie tmdb", "movie", arr.ParseResult{TmdbID: 1315772}, true},
+		{"movie imdb", "movie", arr.ParseResult{ImdbID: " tt1 "}, true},
+		{"movie none", "movie", arr.ParseResult{}, false},
+		{"episode coordinates", "episode", arr.ParseResult{TvdbID: 500, SeasonNumber: 2, EpisodeNumber: 3}, true},
+		{"episode special", "episode", arr.ParseResult{TvdbID: 500, EpisodeNumber: 7}, true},
+		{"episode tvdb only", "episode", arr.ParseResult{TvdbID: 500}, false},
+		{"episode series imdb", "episode", arr.ParseResult{ImdbID: "tt1"}, false},
+		{"unknown media type", "", arr.ParseResult{TmdbID: 1315772}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := identityFromParse(tc.parsed, tc.mediaType)
+			if got := identityPresent(id); got != tc.want {
+				t.Errorf("identityPresent(%+v) = %v, want %v", id, got, tc.want)
+			}
+			if tc.mediaType == "episode" && strings.TrimSpace(id.ImdbID) != "" {
+				t.Errorf("episode identity carries imdb %q: a series imdb id identifies no episode", id.ImdbID)
+			}
+		})
+	}
+}
+
 // TestIdentifyArrUnreachableStillOffersTheMirror pins the shape an unreachable
 // instance answers with: 200, parse.error set, parsed still false, and the one
 // row the synced library already holds. A transport failure must not deny the
@@ -619,6 +910,10 @@ func TestIdentifyArrUnreachableStillOffersTheMirror(t *testing.T) {
 // release name is, one identify reads the pool at most four times. The counting
 // lookup answers every rung with an empty pool, which is the worst case — no
 // rung satisfies the ladder, so it must walk its rungs and stop there.
+//
+// The id lookup is a fifth read of a different kind: at most one per identify,
+// counted through the same injection seam, and the bound survives a parse that
+// carries a tmdb id (the case the fixture without ids could not express).
 func TestIdentifyMirrorSearchIsBounded(t *testing.T) {
 	cases := map[string]string{
 		"forty words": strings.TrimSpace(strings.Repeat("slowowolny ", 40)),
@@ -662,6 +957,116 @@ func TestIdentifyMirrorSearchIsBounded(t *testing.T) {
 			}
 		})
 	}
+
+	// The id path: an id-only verdict (arr resolved the id, named no title)
+	// still reads the mirror once by that id, finds the one hit, and keeps the
+	// ladder inside its own bound. Counting the id read is the point: a
+	// fixture without ids can never observe that call.
+	t.Run("tmdb id adds one identity read", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{TmdbID: 1315772},
+		}, 2*time.Second)
+		row := h.seedCacheRowWithIDs(t, "movie", "Minions & Monsters", 2026, 1,
+			store.LibraryExternalID{TmdbID: 1315772})
+		var terms []string
+		h.svc.identifyPool = func(_ context.Context, _ int64, _ string, term string) ([]store.LibraryCandidate, error) {
+			terms = append(terms, term)
+			return nil, nil
+		}
+		var ids []store.LibraryExternalID
+		h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+			ids = append(ids, id)
+			return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+		}
+		id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mkv")
+
+		rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+		}
+		if len(ids) != 1 {
+			t.Fatalf("MatchesByExternalID calls = %d (%v), want exactly 1", len(ids), ids)
+		}
+		if ids[0].TmdbID != 1315772 {
+			t.Errorf("id lookup key = %+v, want tmdb 1315772", ids[0])
+		}
+		if len(terms) == 0 || len(terms) > 4 {
+			t.Errorf("IdentifyCandidatePool calls = %d (%v), want 1..4 beside the one id read", len(terms), terms)
+		}
+		seen := make(map[string]struct{}, len(terms))
+		for _, term := range terms {
+			if _, dup := seen[term]; dup {
+				t.Errorf("the ladder queried %q twice: %v", term, terms)
+			}
+			seen[term] = struct{}{}
+		}
+
+		body := decodeIdentify(t, rec)
+		if len(body.Candidates) != 1 || body.Candidates[0].LibraryCacheID != row {
+			t.Fatalf("candidates = %+v, want the one id-hit row %d", body.Candidates, row)
+		}
+		if body.Candidates[0].MatchedBy != "parse_id" {
+			t.Errorf("matched_by = %q, want parse_id", body.Candidates[0].MatchedBy)
+		}
+	})
+}
+
+// TestIdentifyReportsIDLookup pins the wire verdict the page branches on:
+// id_lookup true means arr's ids were usable and the mirror was read (so no
+// candidates means "not synced"); false with ids present means the ids cannot
+// identify one library item (an episode needs its season and episode), and no
+// lookup is run at all.
+func TestIdentifyReportsIDLookup(t *testing.T) {
+	t.Run("usable movie id", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+		}, 2*time.Second)
+		id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.DUB.MKV")
+
+		rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+		}
+		body := decodeIdentify(t, rec)
+		if !body.IDLookup {
+			t.Errorf("id_lookup = false, want true: tmdb %d is a usable id", body.Parse.TmdbID)
+		}
+	})
+
+	t.Run("episode tvdb without coordinates", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{SeriesTitle: "Kraina Lodu", TvdbID: 500},
+		}, 2*time.Second)
+		h.enableArrConnections(t,
+			settings.ArrConnection{Kind: "sonarr", BaseURL: h.sonarr.URL, Enabled: true},
+		)
+		// An unusable id must not reach the identity read at all. The stub fails
+		// the test loudly when invoked — a bare counter stays 0 both when the
+		// route skips the lookup and when it bypasses the seam — and returns a
+		// hit so a bypass cannot hide behind an empty result.
+		h.svc.matchesByExternalID = func(context.Context, int64, string, store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+			t.Error("an unusable id was looked up: the route bypassed the identity seam")
+			return []store.LibraryCandidate{{
+				ID: 1, Title: "unexpected", Year: 2026, MediaType: "episode",
+			}}, nil
+		}
+		id := h.seedUnmatchedCandidate(t, "Kraina.Lodu.PL.DUB.mkv")
+
+		rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+		}
+		body := decodeIdentify(t, rec)
+		if body.Parse.TvdbID != 500 {
+			t.Errorf("parse.tvdb_id = %d, want 500: the id is still reported", body.Parse.TvdbID)
+		}
+		if body.IDLookup {
+			t.Error("id_lookup = true, want false: tvdb alone names a series, not an episode")
+		}
+		if len(body.Candidates) != 0 {
+			t.Errorf("candidates = %+v, want none: an unusable id queries nothing", body.Candidates)
+		}
+	})
 }
 
 // TestIdentifyOverrideSteersTheMirror pins that an operator's override is also

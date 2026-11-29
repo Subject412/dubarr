@@ -6,6 +6,7 @@ import {
   type DonorState,
   type LibrarySearchItem,
   type QueueIdentifyCandidate,
+  type QueueIdentifyParse,
   type QueueIdentifyResponse,
   type WatchFile,
   type WatchFileCandidate,
@@ -364,6 +365,29 @@ function IdentifyFailure({
   return <p className="mt-2 text-xs text-red-400">Identify failed: {error.message}</p>
 }
 
+/**
+ * The ids arr resolved, in the order the identify sentence names them. An
+ * absent id is not "id 0", so only what arr actually reported is listed.
+ */
+function parseIdEvidence(parse: QueueIdentifyParse): string[] {
+  const ids: string[] = []
+  if (parse.tmdb_id) ids.push(`tmdb ${parse.tmdb_id}`)
+  if (parse.tvdb_id) ids.push(`tvdb ${parse.tvdb_id}`)
+  if (parse.imdb_id) ids.push(`imdb ${parse.imdb_id}`)
+  return ids
+}
+
+/** How a candidate was found, in the operator's words; unknown values stay raw. */
+const matchedByLabel: Record<string, string> = {
+  parse_id: 'arr id',
+  parse: 'arr title',
+  mirror: 'library search',
+}
+
+function evidenceLabel(matchedBy: string): string {
+  return matchedByLabel[matchedBy] ?? (matchedBy.trim() === '' ? 'unknown' : matchedBy)
+}
+
 /** The identify result: what arr thought of the release name and the library rows it matched. */
 function IdentifyResult({
   result,
@@ -376,6 +400,8 @@ function IdentifyResult({
   onPick: (candidate: QueueIdentifyCandidate) => void
   pickError: Error | null
 }) {
+  const idEvidence = parseIdEvidence(result.parse)
+  const idLookup = result.id_lookup === true
   return (
     <div className="mt-2" data-testid="identify-result">
       {result.parse.parsed && (
@@ -387,9 +413,16 @@ function IdentifyResult({
           </span>
           {result.parse.quality ? ` · ${result.parse.quality}` : ''}
           {result.parse.confidence ? ` · ${Math.round(result.parse.confidence * 100)}%` : ''}
+          {idEvidence.length > 0 ? ` · ${idEvidence.join(', ')}` : ''}
         </p>
       )}
-      {!result.parse.parsed && !result.parse.error && (
+      {!result.parse.parsed && !result.parse.error && idEvidence.length > 0 && (
+        <p className="text-xs text-zinc-400" data-testid="identify-id-only">
+          arr could not read a title from this release name, but resolved{' '}
+          <span className="font-medium text-zinc-200">{idEvidence.join(', ')}</span>.
+        </p>
+      )}
+      {!result.parse.parsed && !result.parse.error && idEvidence.length === 0 && (
         <p className="text-xs text-amber-300/90" data-testid="identify-unparsable">
           arr could not parse this release name. Enter a title and try again.
         </p>
@@ -403,7 +436,19 @@ function IdentifyResult({
         <p className="mt-2 text-xs text-zinc-400">From your synced library</p>
       )}
       {result.candidates.length === 0 ? (
-        result.parse.parsed ? (
+        idLookup && idEvidence.length > 0 ? (
+          <p className="mt-1 text-xs text-zinc-500" data-testid="identify-id-not-in-library">
+            arr resolved <span className="font-medium text-zinc-300">{idEvidence.join(', ')}</span>,
+            an id that is not in the synced library. Refresh the Library so the row is mirrored,
+            then identify again.
+          </p>
+        ) : idEvidence.length > 0 ? (
+          <p className="mt-1 text-xs text-zinc-500" data-testid="identify-id-unusable">
+            arr resolved <span className="font-medium text-zinc-300">{idEvidence.join(', ')}</span>,
+            but that id alone does not identify one library item (an episode needs its season and
+            episode). Match the row by hand below.
+          </p>
+        ) : result.parse.parsed ? (
           <p className="mt-1 text-xs text-zinc-500">
             No library candidates — sync the arr library, or search it manually below.
           </p>
@@ -421,10 +466,10 @@ function IdentifyResult({
                 <span className="truncate">
                   {candidate.year ? `${candidate.title} (${candidate.year})` : candidate.title}
                 </span>
-                <span className="shrink-0 text-xs text-zinc-500">
+                <span className="shrink-0 text-xs text-zinc-500" data-testid="candidate-evidence">
                   {pickingId === candidate.library_cache_id
                     ? 'matching…'
-                    : `${Math.round(candidate.confidence * 100)}% · ${candidate.media_type}`}
+                    : `${Math.round(candidate.confidence * 100)}% · ${candidate.media_type} · ${evidenceLabel(candidate.matched_by)}`}
                 </span>
               </button>
             </li>

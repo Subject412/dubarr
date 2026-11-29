@@ -116,7 +116,11 @@ export function SonarrPage() {
                   <Alert tone="warning">{invisibleRootMessage('sonarr')}</Alert>
                 </div>
               )}
-              <SeriesTab root={active?.path ?? ''} health={health.data} />
+              <SeriesTab
+                root={active?.path ?? ''}
+                health={health.data}
+                configured={instance.configured}
+              />
             </div>
           </>
         )

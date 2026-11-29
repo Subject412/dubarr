@@ -160,12 +160,20 @@ describe('library page empty states (#29)', () => {
     expect(screen.queryByText('Nothing in the library yet')).not.toBeInTheDocument()
   })
 
-  it('never_synced: points at Settings when no instance is configured at all', async () => {
+  it('never_synced: a configured library with an unreadable connection list still says it has not polled', async () => {
+    // GET /api/library/health swallows a settings read failure and answers with
+    // no instances; GET /api/library/roots still says configured:true. "No
+    // connection is configured" would be false, so the roots read decides.
     mockLibrary({ instances: [], movies: (url) => pageOf([], url) })
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('No sync has run yet')).toBeInTheDocument()
-    expect(screen.getByText(/Add one under Settings, then run a sync/)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Dubarr has not polled Radarr or Sonarr. Run a sync, or check the connections under Settings.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Add one under Settings, then run a sync/)).toBeNull()
   })
 
   it('sync_failed: every instance failed its last attempt and shows the error', async () => {

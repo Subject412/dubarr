@@ -118,7 +118,11 @@ export function RadarrPage() {
                   <Alert tone="warning">{invisibleRootMessage('radarr')}</Alert>
                 </div>
               )}
-              <MoviesTab health={health.data} root={active?.path ?? ''} />
+              <MoviesTab
+                health={health.data}
+                root={active?.path ?? ''}
+                configured={instance.configured}
+              />
             </div>
           </>
         )

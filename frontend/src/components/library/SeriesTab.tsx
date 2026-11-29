@@ -9,6 +9,7 @@ import {
   emptyRootDetail,
   emptyRootMessage,
   libraryItemHref,
+  noConnectionMessage,
   rescanLibraryItem,
   rescanLibrarySeries,
   type LibraryHealthResponse,
@@ -256,14 +257,22 @@ function SeasonsPanel({ seriesId }: { seriesId: number }) {
  *
  * `health` is the page's own read (the same query the strip shows). It says
  * whether the rest of the library holds series, so an empty root tab is not
- * mistaken for an empty (or unconfigured) Sonarr.
+ * mistaken for an empty (or unconfigured) Sonarr. Until it arrives no empty
+ * state renders: `undefined` is not zero series, and "nothing has been
+ * mirrored" would flash before the answer lands.
+ *
+ * `configured` is the roots read's word on whether a connection is saved; the
+ * health route swallows a settings read failure, so its instances cannot say.
  */
 export function SeriesTab({
   root,
   health,
+  configured,
 }: {
   root: string
   health: LibraryHealthResponse | undefined
+  /** From GET /api/library/roots: whether Sonarr has a saved connection. */
+  configured: boolean
 }) {
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
@@ -346,7 +355,7 @@ export function SeriesTab({
         {series.isLoading && <Spinner label="Loading TV shows" />}
         {series.error && <Alert>Could not load the TV shows: {series.error.message}</Alert>}
 
-        {!series.isLoading && !series.error && rows.length === 0 && (
+        {!series.isLoading && !series.error && rows.length === 0 && series.data && health && (
           <div className="py-8 text-center">
             {query ? (
               <>
@@ -360,18 +369,27 @@ export function SeriesTab({
                   </Button>
                 </div>
               </>
-            ) : (health?.cache_series ?? 0) > 0 ? (
+            ) : health.cache_series > 0 ? (
               <>
                 <p className="text-sm font-medium text-zinc-200">
                   {emptyRootMessage('sonarr', root)}
                 </p>
                 <p className="mt-1 text-sm text-zinc-500">{emptyRootDetail('sonarr')}</p>
               </>
-            ) : (
+            ) : configured ? (
               <>
                 <p className="text-sm font-medium text-zinc-200">Nothing here yet</p>
                 <p className="mt-1 text-sm text-zinc-500">
                   No series have been mirrored from Sonarr yet. Run a sync to read this library.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-medium text-zinc-200">
+                  {noConnectionMessage('sonarr')}
+                </p>
+                <p className="mt-1 text-sm text-zinc-500">
+                  Add one under Settings, then run a sync to read this library.
                 </p>
               </>
             )}

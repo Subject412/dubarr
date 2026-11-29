@@ -84,11 +84,14 @@ function EmptyState({
   state,
   root,
   instances,
+  configured,
   onClearFilters,
 }: {
   state: MovieEmptyState
   root: string
   instances: LibraryHealthInstance[]
+  /** The roots read says a connection is saved; health alone cannot. */
+  configured: boolean
   onClearFilters: () => void
 }) {
   if (state === 'filtered_page') {
@@ -163,7 +166,9 @@ function EmptyState({
     <div className="py-8 text-center">
       <p className="text-sm font-medium text-zinc-200">No sync has run yet</p>
       <p className="mt-1 text-sm text-zinc-500">
-        {instances.length === 0
+        {/* An empty health list is not proof of no connection: the health route
+            swallows a settings read failure. The roots read is the signal. */}
+        {!configured
           ? 'No Radarr or Sonarr connection is configured. Add one under Settings, then run a sync.'
           : 'Dubarr has not polled Radarr or Sonarr. Run a sync, or check the connections under Settings.'}
       </p>
@@ -261,15 +266,20 @@ function MovieTableRow({
  * Searching and paging go to the server. Health is read and refreshed by the
  * page shell, which passes it down so the empty state can tell "never synced"
  * from "nothing matched" — and, while it is still loading, shows no empty state
- * at all rather than the wrong one.
+ * at all rather than the wrong one. `configured` comes from the roots read: the
+ * health route swallows a settings read failure, so an empty `instances` list
+ * cannot speak for whether a connection exists.
  */
 export function MoviesTab({
   health,
   root,
+  configured,
 }: {
   health: LibraryHealthResponse | undefined
   /** The selected root folder's path; "" is the no-recorded-root bucket. */
   root: string
+  /** From GET /api/library/roots: whether this kind has a saved connection. */
+  configured: boolean
 }) {
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
@@ -410,6 +420,7 @@ export function MoviesTab({
             state={emptyState}
             root={root}
             instances={instances}
+            configured={configured}
             onClearFilters={clearFilters}
           />
         )}

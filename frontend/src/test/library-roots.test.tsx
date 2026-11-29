@@ -429,6 +429,46 @@ describe('Sonarr page root folders (#193)', () => {
     expect(link).toHaveAttribute('href', '/settings?section=arr.sonarr')
   })
 
+  it('waits for health before saying no series were mirrored', async () => {
+    let releaseHealth: (() => void) | undefined
+    const healthGate = new Promise<void>((resolve) => {
+      releaseHealth = resolve
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname === '/api/library/roots') {
+        return jsonResponse(libraryRootsResponse({ sonarr: {} }))
+      }
+      if (url.pathname === '/api/library/health') {
+        await healthGate
+        return jsonResponse({
+          instances: [],
+          cache_items: 0,
+          cache_movies: 0,
+          cache_series: 0,
+          syncing: false,
+        })
+      }
+      if (url.pathname === '/api/library/series') {
+        return jsonResponse({ page: 1, pageSize: 50, total: 0, items: [] })
+      }
+      return jsonResponse({ error: 'unexpected', code: 'not_found' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    // The list answered, health has not: `undefined` is not zero series, so the
+    // empty state must wait instead of flashing the wrong copy.
+    await waitFor(() =>
+      expect(listReads(fetchMock, '/api/library/series').length).toBeGreaterThan(0),
+    )
+    expect(screen.queryByText(/No series have been mirrored from Sonarr yet/)).toBeNull()
+    expect(screen.getByText('Loading sync health')).toBeInTheDocument()
+
+    releaseHealth?.()
+    expect(await screen.findByText('Nothing here yet')).toBeInTheDocument()
+  })
+
   it('says an empty Sonarr root tab is empty, not that no connection exists', async () => {
     const user = userEvent.setup()
     mockMirror({

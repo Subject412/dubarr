@@ -179,7 +179,11 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	cacheIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		byPath[row.SourceFilePath] = row
-		if row.Status == "pending_approval" && row.Matched && row.MatchedLibraryCacheID > 0 {
+		// Every matched row contributes its library id, whatever its status: an
+		// approved, completed or failed row still shows the languages the vault
+		// holds for the title it produced. The batched read is idempotent, so a
+		// repeated id across two donors of one title costs nothing.
+		if row.Matched && row.MatchedLibraryCacheID > 0 {
 			cacheIDs = append(cacheIDs, row.MatchedLibraryCacheID)
 		}
 	}
@@ -274,12 +278,10 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 // donorStateFor projects the donor state of one row. It is the one shared
 // projection handleMatch and the listing use, so the two can never disagree.
 //
-// Precedence is the state model's: persisted status first (terminal and
-// approved are final projections), then pending identity, series, target,
-// probe, wanted. The probe runs only for a matched movie whose target is a
-// regular file; every other pending row is answered without touching ffprobe.
-// vault is the languages the vault already holds for this row's title, keyed by
-// language; it is empty for an unmatched row.
+// It builds one donor.Observation, probes only when donor.NeedsProbe says the
+// answer depends on the probe, and calls donor.Derive exactly once. vault is the
+// languages the vault already holds for this row's title, keyed by language; it
+// is empty for an unmatched row.
 func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) donorView {
 	view := donorView{
 		Tracks:          []WatchFileTrack{},
@@ -288,68 +290,58 @@ func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSu
 	}
 	view.TargetLanguagesKnown = len(view.TargetLanguages) > 0
 
-	if row.Status != "pending_approval" {
-		state := donor.Derive(donor.Observation{HasRow: true, Status: row.Status})
-		view.State, view.Reason = state, statusReason(state, row)
-		return view
+	observation := donor.Observation{
+		HasRow:       true,
+		Status:       store.ImportStatus(row.Status),
+		Matched:      row.Matched,
+		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
+		MediaType:    matchedOrParsedMediaType(row),
+		TargetExists: row.Matched && isRegularFile(row.TargetPath),
 	}
-
-	parsedType := row.ParsedMediaType
-	if parsedType == "" {
-		parsedType = row.MediaType
-	}
-	if !row.Matched {
-		if donor.IdentityOutcome(row.IdentityOutcome) == donor.IdentityNotInLibrary {
-			view.State = donor.StateNotInLibrary
-			view.Reason = "Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item."
-			return view
+	var decisions []donor.TrackDecision
+	if donor.NeedsProbe(observation) {
+		probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
+		defer cancel()
+		media, err := s.prober.Probe(probeCtx, row.SourceFilePath)
+		if err != nil {
+			// The donor is the one input the read could not supply: the
+			// projection says so and every track stays absent.
+			slog.Default().Debug("queue: donor probe failed",
+				"component", "queue", "queue_id", row.ID, "path", row.SourceFilePath, "error", err)
+			observation.DonorUnreadable = true
+		} else {
+			decisions = donor.Decide(media.Tracks, policy, row.OriginalLanguage,
+				view.TargetLanguages, view.TargetLanguagesKnown, vault)
+			observation.Tracks = decisions
+			view.Tracks = watchTracks(decisions)
 		}
-		// No match yet: whether arr never parsed the name, was ambiguous or is
-		// unavailable, the way forward is identify or a manual match.
-		view.State = donor.StateNotIdentified
-		view.Reason = "arr has not proved a title; identify it or match it manually."
-		return view
-	}
-	if parsedType == "episode" || parsedType == "series" {
-		view.State = donor.StateSeriesUnsupported
-		view.Reason = "Series donors are not yet supported. This file stays in the queue; reject it to clear it."
-		return view
-	}
-	if !isRegularFile(row.TargetPath) {
-		view.State = donor.StateTargetMissing
-		view.Reason = "The matched target file is missing; refresh the library."
-		return view
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
-	defer cancel()
-	media, err := s.prober.Probe(probeCtx, row.SourceFilePath)
-	if err != nil {
-		slog.Default().Debug("queue: donor probe failed",
-			"component", "queue", "queue_id", row.ID, "path", row.SourceFilePath, "error", err)
-		view.State = donor.StateDonorUnreadable
-		view.Reason = "ffprobe could not read this donor file."
-		return view
-	}
-
-	decisions := donor.Decide(media.Tracks, policy, row.OriginalLanguage,
-		view.TargetLanguages, view.TargetLanguagesKnown, vault)
-	view.Tracks = watchTracks(decisions)
-	view.State = donor.Derive(donor.Observation{
-		HasRow:          true,
-		Status:          row.Status,
-		Identity:        donor.IdentityExact,
-		ParsedMediaType: parsedType,
-		TargetExists:    true,
-		Tracks:          decisions,
-	})
-	view.Reason = probedReason(view.State, row, decisions)
+	view.State = donor.Derive(observation)
+	view.Reason = donorReason(view.State, row, decisions)
 	return view
 }
 
-// probedReason words the two states only a probe can produce. Every other
-// state was answered with its sentence before the probe ran.
-func probedReason(state donor.State, row store.ImportCandidateSummary, decisions []donor.TrackDecision) string {
+// matchedOrParsedMediaType resolves which media type decides a row's park. A
+// matched row's library media type wins over the persisted parse type (#188):
+// the library row the operator matched to is the truth, and a stale parse of the
+// dropped filename decides only while the row is unmatched.
+//
+// A matched row whose library media type is empty does not fall back to the
+// parse: the cache row is the media identity, so an empty type is simply not a
+// series and the match's own target decides (an absent target reads
+// target_missing).
+func matchedOrParsedMediaType(row store.ImportCandidateSummary) string {
+	if row.Matched {
+		return row.MediaType
+	}
+	return row.ParsedMediaType
+}
+
+// donorReason is the one sentence for a projected donor state. Every state the
+// listing can produce is worded here, so a state can never be answered twice
+// with two different sentences.
+func donorReason(state donor.State, row store.ImportCandidateSummary, decisions []donor.TrackDecision) string {
 	switch state {
 	case donor.StateReady:
 		wanted := 0
@@ -365,8 +357,28 @@ func probedReason(state donor.State, row store.ImportCandidateSummary, decisions
 		return fmt.Sprintf("%d of %d donor tracks %s wanted.", wanted, len(decisions), verb)
 	case donor.StateNothingWanted:
 		return "Nothing to take: " + nothingWantedDetail(decisions) + "."
+	case donor.StateNotInLibrary:
+		return "Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item."
+	case donor.StateSeriesUnsupported:
+		return "Series donors are not yet supported. This file stays in the queue; reject it to clear it."
+	case donor.StateTargetMissing:
+		return "The matched target file is missing; refresh the library."
+	case donor.StateDonorUnreadable:
+		return "ffprobe could not read this donor file."
+	case donor.StateApproved:
+		return "Approved; the extraction worker is acting on it."
+	case donor.StateCompleted:
+		return "Completed."
+	case donor.StateFailed:
+		if strings.TrimSpace(row.ErrorMessage) != "" {
+			return row.ErrorMessage
+		}
+		return "Failed."
+	case donor.StateRejected:
+		return "Rejected."
 	default:
-		return statusReason(state, row)
+		// not_identified, and the UI-only not_picked_up a row never reaches.
+		return "arr has not proved a title; identify it or match it manually."
 	}
 }
 
@@ -411,25 +423,6 @@ func reasonPhrase(decision donor.TrackDecision) string {
 		return "a duplicate " + name + " track"
 	default:
 		return ""
-	}
-}
-
-// statusReason is the short sentence for a post-approval or terminal state.
-func statusReason(state donor.State, row store.ImportCandidateSummary) string {
-	switch state {
-	case donor.StateApproved:
-		return "Approved; the extraction worker is acting on it."
-	case donor.StateCompleted:
-		return "Completed."
-	case donor.StateFailed:
-		if strings.TrimSpace(row.ErrorMessage) != "" {
-			return row.ErrorMessage
-		}
-		return "Failed."
-	case donor.StateRejected:
-		return "Rejected."
-	default:
-		return "arr has not proved a title; identify it or match it manually."
 	}
 }
 

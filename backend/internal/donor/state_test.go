@@ -2,6 +2,8 @@ package donor
 
 import (
 	"testing"
+
+	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
 func wanted(n int) []TrackDecision {
@@ -24,149 +26,186 @@ func TestDeriveStates(t *testing.T) {
 			want: StateNotPickedUp,
 		},
 		{
-			name: "ignored row is rejected even with a proved identity",
+			name: "ignored row is rejected even with a matched identity",
 			obs: Observation{
-				HasRow: true, Status: "ignored", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportIgnored, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateRejected,
 		},
 		{
 			name: "completed is terminal regardless of the rest",
 			obs: Observation{
-				HasRow: true, Status: "completed", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportCompleted, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateCompleted,
 		},
 		{
 			name: "failed is terminal",
 			obs: Observation{
-				HasRow: true, Status: "failed", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportFailed, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateFailed,
 		},
 		{
 			name: "extracting is approved",
 			obs: Observation{
-				HasRow: true, Status: "extracting", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportExtracting, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateApproved,
 		},
 		{
 			name: "scanning is treated as not identified",
 			obs: Observation{
-				HasRow: true, Status: "scanning", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportScanning, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateNotIdentified,
+		},
+		{
+			name: "unknown status is treated as not identified",
+			obs: Observation{
+				HasRow: true, Status: "bogus", Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateNotIdentified,
 		},
 		{
 			name: "pending row with no identity is not identified",
-			obs:  Observation{HasRow: true, Status: "pending_approval"},
+			obs:  Observation{HasRow: true, Status: store.ImportPendingApproval},
 			want: StateNotIdentified,
 		},
 		{
 			name: "unparsed identity is not identified",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityUnparsed,
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityUnparsed,
 			},
 			want: StateNotIdentified,
 		},
 		{
 			name: "ambiguous identity is not identified",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityAmbiguous,
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityAmbiguous,
+			},
+			want: StateNotIdentified,
+		},
+		{
+			name: "unmatched row with an exact identity is not identified",
+			obs: Observation{
+				// The auto-match writes the identity before it records the
+				// match: an exact parse alone is not proof of one.
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateNotIdentified,
 		},
 		{
 			name: "proved title absent from the mirror is not in library",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityNotInLibrary,
-				ParsedMediaType: "movie", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateNotInLibrary,
 		},
 		{
-			name: "identity precedes series: an episode absent from the mirror is not in library",
+			name: "identity precedes series: an unmatched episode absent from the mirror is not in library",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityNotInLibrary,
-				ParsedMediaType: "episode",
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
+				MediaType: "episode",
 			},
 			want: StateNotInLibrary,
 		},
 		{
-			name: "episode identity parks",
+			name: "matched episode parks",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "episode", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "episode", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateSeriesUnsupported,
 		},
 		{
-			name: "series identity parks",
+			name: "matched series parks",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "series", TargetExists: true, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "series", TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateSeriesUnsupported,
 		},
 		{
 			name: "series precedes a missing target",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "episode", TargetExists: false,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "episode", TargetExists: false,
 			},
 			want: StateSeriesUnsupported,
 		},
 		{
+			name: "matched row with an unparsed identity reaches ready",
+			obs: Observation{
+				// A manual match after an unparsable name: Matched is the proof.
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityUnparsed,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateReady,
+		},
+		{
+			name: "matched row with a not_in_library identity proceeds",
+			obs: Observation{
+				// A later manual match healed the row: the match is not gated
+				// by the stale parse outcome.
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityNotInLibrary,
+				MediaType: "movie", TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateReady,
+		},
+		{
 			name: "movie without a target file is target missing",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: false, Tracks: wanted(1),
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: false, Tracks: wanted(1),
 			},
 			want: StateTargetMissing,
 		},
 		{
 			name: "target precedes probe: target missing wins over an unreadable donor",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: false, DonorUnreadable: true,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: false, DonorUnreadable: true,
 			},
 			want: StateTargetMissing,
 		},
 		{
 			name: "unreadable donor",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, DonorUnreadable: true,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, DonorUnreadable: true,
 			},
 			want: StateDonorUnreadable,
 		},
 		{
 			name: "probe precedes wanted: an unreadable donor is not nothing wanted",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true, DonorUnreadable: true,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true, DonorUnreadable: true,
 			},
 			want: StateDonorUnreadable,
 		},
 		{
 			name: "no tracks is nothing wanted",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true,
 			},
 			want: StateNothingWanted,
 		},
 		{
 			name: "all tracks unwanted is nothing wanted",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true,
 				Tracks: []TrackDecision{{Reason: ReasonTargetAndVaultHaveIt}, {Reason: ReasonCommentary}},
 			},
 			want: StateNothingWanted,
@@ -174,8 +213,8 @@ func TestDeriveStates(t *testing.T) {
 		{
 			name: "one wanted track with a target is ready",
 			obs: Observation{
-				HasRow: true, Status: "pending_approval", Identity: IdentityExact,
-				ParsedMediaType: "movie", TargetExists: true,
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true,
 				Tracks: []TrackDecision{{Reason: ReasonTargetAndVaultHaveIt}, {Wanted: true, Reason: ReasonWantedVaultOnly}},
 			},
 			want: StateReady,
@@ -190,106 +229,90 @@ func TestDeriveStates(t *testing.T) {
 	}
 }
 
-// TestStateTransitions is the table test the lifecycle promises: every legal
-// move in the transition table, a sample of illegal ones, and the terminal
-// guarantee that no state writes back into a finished row.
-func TestStateTransitions(t *testing.T) {
-	legal := []struct{ from, to State }{
-		{StateNotPickedUp, StateNotIdentified},
-
-		{StateNotIdentified, StateNotInLibrary},
-		{StateNotIdentified, StateSeriesUnsupported},
-		{StateNotIdentified, StateTargetMissing},
-		{StateNotIdentified, StateDonorUnreadable},
-		{StateNotIdentified, StateNothingWanted},
-		{StateNotIdentified, StateReady},
-		{StateNotIdentified, StateRejected},
-
-		{StateNotInLibrary, StateReady},
-		{StateNotInLibrary, StateNothingWanted},
-		{StateNotInLibrary, StateTargetMissing},
-		{StateNotInLibrary, StateRejected},
-
-		{StateSeriesUnsupported, StateRejected},
-
-		{StateTargetMissing, StateReady},
-		{StateTargetMissing, StateNothingWanted},
-		{StateTargetMissing, StateRejected},
-
-		{StateDonorUnreadable, StateReady},
-		{StateDonorUnreadable, StateNothingWanted},
-		{StateDonorUnreadable, StateRejected},
-
-		{StateNothingWanted, StateReady},
-		{StateNothingWanted, StateRejected},
-
-		{StateReady, StateApproved},
-		{StateReady, StateRejected},
-
-		{StateApproved, StateCompleted},
-		{StateApproved, StateFailed},
+// TestNeedsProbe pins the I/O predicate against the projection: it is true
+// exactly where Derive's answer would change with the probe.
+func TestNeedsProbe(t *testing.T) {
+	tests := []struct {
+		name string
+		obs  Observation
+		want bool
+	}{
+		{
+			name: "unrecorded file needs no probe",
+			obs:  Observation{},
+			want: false,
+		},
+		{
+			name: "extracting row needs no probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportExtracting, Matched: true,
+				MediaType: "movie", TargetExists: true,
+			},
+			want: false,
+		},
+		{
+			name: "completed row needs no probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportCompleted, Matched: true,
+				MediaType: "movie", TargetExists: true,
+			},
+			want: false,
+		},
+		{
+			name: "unknown status needs no probe",
+			obs: Observation{
+				HasRow: true, Status: "bogus", Matched: true,
+				MediaType: "movie", TargetExists: true,
+			},
+			want: false,
+		},
+		{
+			name: "unmatched pending row needs no probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityExact,
+				MediaType: "movie", TargetExists: true,
+			},
+			want: false,
+		},
+		{
+			name: "matched episode needs no probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				MediaType: "episode", TargetExists: true,
+			},
+			want: false,
+		},
+		{
+			name: "matched movie with a missing target needs no probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				MediaType: "movie", TargetExists: false,
+			},
+			want: false,
+		},
+		{
+			name: "already unreadable donor needs no second probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				MediaType: "movie", TargetExists: true, DonorUnreadable: true,
+			},
+			want: false,
+		},
+		{
+			name: "matched movie with a target needs the probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				MediaType: "movie", TargetExists: true,
+			},
+			want: true,
+		},
 	}
-	for _, move := range legal {
-		if !CanTransition(move.from, move.to) {
-			t.Errorf("CanTransition(%q, %q) = false, want true", move.from, move.to)
-		}
-	}
-
-	illegal := []struct{ from, to State }{
-		// Terminal is terminal: nothing re-enters or leaves it.
-		{StateCompleted, StateReady},
-		{StateCompleted, StateApproved},
-		{StateFailed, StateReady},
-		{StateRejected, StateReady},
-		{StateRejected, StateApproved},
-		// No skipping the match or the worker.
-		{StateNotPickedUp, StateApproved},
-		{StateNotIdentified, StateApproved},
-		{StateReady, StateCompleted},
-		{StateReady, StateFailed},
-		// An approved row cannot be rejected or re-derived as pending.
-		{StateApproved, StateRejected},
-		{StateApproved, StateReady},
-		// Wrong-direction projection moves.
-		{StateReady, StateNothingWanted},
-		{StateReady, StateNotIdentified},
-		{StateNothingWanted, StateNotIdentified},
-		// Self-moves are not transitions.
-		{StateReady, StateReady},
-		{StateCompleted, StateCompleted},
-		// Unknown states have no legality.
-		{State("bogus"), StateReady},
-	}
-	for _, move := range illegal {
-		if CanTransition(move.from, move.to) {
-			t.Errorf("CanTransition(%q, %q) = true, want false", move.from, move.to)
-		}
-	}
-
-	// The table and the constant list cannot drift apart: every state is a key,
-	// every key is a state, and the three terminal states have no moves at all.
-	seen := make(map[State]bool, len(allStates))
-	for _, s := range allStates {
-		if seen[s] {
-			t.Errorf("state %q declared twice in allStates", s)
-		}
-		seen[s] = true
-		if _, ok := legalMoves[s]; !ok {
-			t.Errorf("state %q is missing from the transition table", s)
-		}
-	}
-	for from := range legalMoves {
-		if !seen[from] {
-			t.Errorf("transition table has unknown state %q", from)
-		}
-	}
-	for _, s := range allStates {
-		if s.Terminal() && len(legalMoves[s]) != 0 {
-			t.Errorf("terminal state %q has outgoing moves", s)
-		}
-		if !s.Terminal() && s != StateReady && s != StateApproved && len(legalMoves[s]) == 0 {
-			t.Errorf("non-terminal state %q cannot move", s)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NeedsProbe(tt.obs); got != tt.want {
+				t.Fatalf("NeedsProbe() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

@@ -1,11 +1,14 @@
 package donor
 
+import "github.com/Subject412/dubarr/backend/internal/store"
+
 // State is the resting state of a donor row. It is a projection of the stored
 // row, the arr mirror and the vault: no column holds it and no setter writes it.
 //
 // One lifecycle, one owner: these constants are the only place the donor state
 // vocabulary is declared. Callers compare against them instead of retyping
-// strings.
+// strings. The persisted import_queue status vocabulary is not declared here;
+// it is store.ImportStatus, which [Observation] carries and [Derive] projects.
 type State string
 
 const (
@@ -120,13 +123,21 @@ const (
 type Observation struct {
 	// HasRow is false for a media file the scanner has not recorded yet.
 	HasRow bool
-	// Status is import_queue.status: scanning, pending_approval, extracting,
-	// completed, ignored or failed. Empty when the row has no status.
-	Status string
-	// Identity is the persisted parse outcome; empty when never attempted.
+	// Status is the persisted import_queue status. Empty when the row has no
+	// status.
+	Status store.ImportStatus
+	// Matched reports whether the row carries an arr library match. It, not the
+	// parse outcome, is the proof of a media identity: a manual match after an
+	// unparsed, ambiguous or not-in-library parse is a matched row.
+	Matched bool
+	// Identity is the persisted parse outcome; empty when never attempted. It
+	// is only a gate when !Matched.
 	Identity IdentityOutcome
-	// ParsedMediaType is "movie", "episode" or "series", empty when unknown.
-	ParsedMediaType string
+	// MediaType is the media type of the row's media identity: "movie",
+	// "episode" or "series", empty when unknown. The caller resolves the
+	// precedence — a matched row's library media type beats the persisted parse
+	// type — so the projection never has two candidates to choose between.
+	MediaType string
 	// TargetExists reports whether the matched target path is a regular file.
 	TargetExists bool
 	// DonorUnreadable reports that ffprobe could not read the donor.
@@ -135,51 +146,43 @@ type Observation struct {
 	Tracks []TrackDecision
 }
 
-// Status values Derive projects. They are the database's frozen vocabulary,
-// spelled here so the derivation does not import store; internal/store owns the
-// constants and the guarded writes.
-const (
-	statusScanning        = "scanning"
-	statusPendingApproval = "pending_approval"
-	statusExtracting      = "extracting"
-	statusCompleted       = "completed"
-	statusIgnored         = "ignored"
-	statusFailed          = "failed"
-)
-
 // Derive projects the resting state of a donor. It is pure: same observation,
 // same state. Precedence is persisted status first (terminal and approved are
-// final projections), then pending: identity -> series -> target -> probe ->
+// final projections), then pending: match -> series -> target -> probe ->
 // wanted.
 func Derive(o Observation) State {
 	if !o.HasRow {
 		return StateNotPickedUp
 	}
 	switch o.Status {
-	case statusIgnored:
+	case store.ImportIgnored:
 		return StateRejected
-	case statusCompleted:
+	case store.ImportCompleted:
 		return StateCompleted
-	case statusFailed:
+	case store.ImportFailed:
 		return StateFailed
-	case statusExtracting:
+	case store.ImportExtracting:
 		return StateApproved
-	case statusPendingApproval:
-		// The row is still waiting for identity or approval; project below.
+	case store.ImportPendingApproval:
+		// The row is still waiting for a match or approval; project below.
 	default:
-		// "scanning" was never used for a real row; it and any unknown status
-		// read as "identity not proved".
+		// store.ImportScanning was never used for a real row; it and any
+		// unknown status read as "identity not proved".
 		return StateNotIdentified
 	}
-	switch o.Identity {
-	case IdentityNotInLibrary:
-		return StateNotInLibrary
-	case IdentityExact:
-		// Identity proved; the remaining questions are about the match.
-	default:
+	if !o.Matched {
+		// Before a match exists the parse outcome is the only evidence there
+		// is. An exact parse is not proof of a match: the auto-match writes the
+		// identity before it records the match, so Matched decides, not
+		// IdentityExact.
+		if o.Identity == IdentityNotInLibrary {
+			return StateNotInLibrary
+		}
 		return StateNotIdentified
 	}
-	if o.ParsedMediaType == "episode" || o.ParsedMediaType == "series" {
+	// A match is not gated by the parse: a later manual match heals a row whose
+	// parse was unparsed, ambiguous or not_in_library.
+	if o.MediaType == "episode" || o.MediaType == "series" {
 		return StateSeriesUnsupported
 	}
 	if !o.TargetExists {
@@ -194,6 +197,22 @@ func Derive(o Observation) State {
 	return StateReady
 }
 
+// NeedsProbe reports whether [Derive]'s answer for o depends on the donor's
+// probe. It is true exactly for a pending, matched, non-series row with a
+// regular target that is not already known unreadable: every other observation
+// is answered by the persisted status, the match, the media type or the target
+// stat alone. Callers use it to decide whether to do I/O; Derive is still called
+// exactly once, after the probe.
+func NeedsProbe(o Observation) bool {
+	if !o.HasRow || o.Status != store.ImportPendingApproval || !o.Matched {
+		return false
+	}
+	if o.MediaType == "episode" || o.MediaType == "series" {
+		return false
+	}
+	return o.TargetExists && !o.DonorUnreadable
+}
+
 func wantedTracks(tracks []TrackDecision) int {
 	n := 0
 	for _, d := range tracks {
@@ -202,53 +221,4 @@ func wantedTracks(tracks []TrackDecision) int {
 		}
 	}
 	return n
-}
-
-// legalMoves is the transition table. Every entry is a move the lifecycle
-// allows; anything absent is illegal, and the three terminal states have no
-// entries at all. The store's guarded UPDATEs (pending_approval -> extracting,
-// pending_approval -> ignored, extracting -> completed|failed) enforce the
-// persisted subset; the rest are projections that change without a write.
-var legalMoves = map[State][]State{
-	// The scanner records a stable file: the UI-only row becomes real.
-	StateNotPickedUp: {StateNotIdentified},
-	// arr proves a title and the row is projected after a match, or the
-	// operator rejects it while it waits.
-	StateNotIdentified: {
-		StateNotInLibrary, StateSeriesUnsupported, StateTargetMissing,
-		StateDonorUnreadable, StateNothingWanted, StateReady, StateRejected,
-	},
-	// A library pass finds the title; the retry projects the match.
-	StateNotInLibrary: {StateReady, StateNothingWanted, StateTargetMissing, StateRejected},
-	// A series donor is parked until episode support exists.
-	StateSeriesUnsupported: {StateRejected},
-	// A refreshed library brings the target file back.
-	StateTargetMissing: {StateReady, StateNothingWanted, StateRejected},
-	// The probe is retried after ffprobe is fixed, or the row is rejected.
-	StateDonorUnreadable: {StateReady, StateNothingWanted, StateRejected},
-	// Changed settings, target audio or vault contents can make a track wanted.
-	StateNothingWanted: {StateReady, StateRejected},
-	// Approving records the operator's intent; rejecting a ready row is legal.
-	StateReady: {StateApproved, StateRejected},
-	// The worker finishes.
-	StateApproved: {StateCompleted, StateFailed},
-	// Terminal.
-	StateCompleted: nil,
-	StateFailed:    nil,
-	StateRejected:  nil,
-}
-
-// CanTransition reports whether the lifecycle allows from -> to. The caller
-// does the I/O; this only answers whether the move is legal. Self-moves are not
-// transitions and are refused.
-func CanTransition(from, to State) bool {
-	if from == to {
-		return false
-	}
-	for _, candidate := range legalMoves[from] {
-		if candidate == to {
-			return true
-		}
-	}
-	return false
 }

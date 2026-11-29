@@ -380,11 +380,12 @@ func TestRetryUnmatchedRotatesThroughWindows(t *testing.T) {
 // shape the listing projection builds: no probe here, so Tracks stays nil.
 func donorObservation(summary store.ImportCandidateSummary) donor.Observation {
 	return donor.Observation{
-		HasRow:          true,
-		Status:          summary.Status,
-		Identity:        donor.IdentityOutcome(summary.IdentityOutcome),
-		ParsedMediaType: summary.ParsedMediaType,
-		TargetExists:    summary.TargetPath != "",
+		HasRow:       true,
+		Status:       store.ImportStatus(summary.Status),
+		Matched:      summary.Matched,
+		Identity:     donor.IdentityOutcome(summary.IdentityOutcome),
+		MediaType:    matchedOrParsedMediaType(summary),
+		TargetExists: summary.Matched && summary.TargetPath != "",
 	}
 }
 

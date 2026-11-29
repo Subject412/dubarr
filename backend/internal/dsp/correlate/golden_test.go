@@ -3,6 +3,7 @@ package correlate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -90,6 +91,9 @@ func TestGoldenExcerpts(t *testing.T) {
 	}
 
 	if err := fixtures.RequireExcerptDir(testdataDir); err != nil {
+		if !errors.Is(err, fixtures.ErrExcerptsAbsent) {
+			t.Fatalf("excerpt fixtures: %v", err)
+		}
 		t.Skip(err)
 	}
 
@@ -199,6 +203,9 @@ func TestGoldenExcerptsCarryAPlausibleMatchZ(t *testing.T) {
 	}
 
 	if err := fixtures.RequireExcerptDir(testdataDir); err != nil {
+		if !errors.Is(err, fixtures.ErrExcerptsAbsent) {
+			t.Fatalf("excerpt fixtures: %v", err)
+		}
 		t.Skip(err)
 	}
 

@@ -3,6 +3,7 @@ package mfcc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -79,6 +80,9 @@ func TestMFCCAgreesWithWaveformOnCommittedExcerpts(t *testing.T) {
 	}
 
 	if err := fixtures.RequireExcerptDir(mfccGoldenDir); err != nil {
+		if !errors.Is(err, fixtures.ErrExcerptsAbsent) {
+			t.Fatalf("excerpt fixtures: %v", err)
+		}
 		t.Skip(err)
 	}
 

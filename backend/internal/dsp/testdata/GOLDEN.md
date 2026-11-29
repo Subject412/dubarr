@@ -103,19 +103,19 @@ reference engine measured them, and the 40 % row is **thin**.
 | `minions@70%` | 7841.000 | 0.373 | +0.273 |
 | `minions@85%` | 8536.625 | 0.202 | +0.102 |
 
-## Excerpt length and the committed-size budget
+## Excerpt length and the local-size budget
 
-The plan asks for 30 s excerpts and `<= 8 MB` of committed testdata with each WAV
+The plan asks for 30 s excerpts and `<= 8 MB` of testdata with each WAV
 `<= 640 KB`. Those do not fit together. A 30 s 8 kHz mono file is 480,044 B at
 16-bit and 960,044 B at 32-bit float; the 24 Tier B excerpts alone would weigh
-11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is committed.
+11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is added.
 The excerpt set therefore uses:
 
 - Tier B: 10 s excerpts, 8 kHz mono 16-bit — 24 files, 160,044 B each,
   ~3.67 MiB total.
 - Tier A: the generator's own samples, truncated to the region the harness
   analyses (`[0, 15 s)` = 240,044 B per 16-bit mono file); the stereo case,
-  which the harness writes as 32-bit float stereo, is committed as 16-bit
+  which the harness writes as 32-bit float stereo, is written as 16-bit
   stereo (480,044 B for the same 15 s) because a float copy of the analysed
   region is 960,068 B and breaks the 640 KB per-file cap. The quantisation is
   the harness's own rounding rule (`round(clamp(s,-1,1) * 32767)`).
@@ -133,7 +133,7 @@ describes the excerpt's 16-bit bytes (that is also what exercises U-DSP.3's
 `/32768` divisor). The consequences are recorded rather than hidden: excerpt
 numbers are not the production 190 s checkpoint numbers (they never were), and
 the quality values above are the ones the Go port must reproduce on these files.
-The capture tool prints the measured committed total on every run.
+The capture tool prints the measured testdata total on every run.
 
 ## Reading the table
 

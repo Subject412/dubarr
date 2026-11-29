@@ -10,7 +10,9 @@
 package fixtures
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,25 +23,15 @@ import (
 // group, IMDb id, resolution and real filename are not.
 const localMediaPrefix = "testfiles/<local-media>"
 
-// mediaExts are the container extensions a testfiles/ source can carry. A path
-// under testfiles/ with any other extension is not a media source and passes
-// through SanitizeSource unchanged.
-var mediaExts = map[string]bool{
-	".mkv":  true,
-	".mp4":  true,
-	".avi":  true,
-	".mov":  true,
-	".webm": true,
-	".m4v":  true,
-	".mpg":  true,
-	".mpeg": true,
-	".wmv":  true,
-	".m2ts": true,
-}
+// ErrExcerptsAbsent reports that the developer-only excerpt directory does not
+// exist at all. Callers skip on it and treat any other error from
+// RequireExcerptDir as a broken checkout.
+var ErrExcerptsAbsent = errors.New("excerpt WAVs are absent")
 
 // RequireExcerptDir is nil when the developer-only excerpt directory exists.
-// Otherwise it returns an explanation naming the directory and GOLDEN.md, so a
-// caller can turn it straight into t.Skip.
+// An absent directory wraps [ErrExcerptsAbsent] with an explanation naming the
+// directory and GOLDEN.md; every other stat failure (a permuted parent, EACCES,
+// a regular file named wav) is an ordinary error.
 //
 // Only the directory is checked. A present directory with a missing or
 // truncated file is a broken checkout, not a reason to skip, and the callers
@@ -48,9 +40,9 @@ func RequireExcerptDir(testdataDir string) error {
 	dir := filepath.Join(testdataDir, "wav")
 	info, err := os.Stat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("excerpt WAVs are absent from %s: they are developer-only film audio and are not committed; "+
-				"see backend/internal/dsp/testdata/GOLDEN.md — capture them locally to run this replay", dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w from %s: they are developer-only film audio and are not committed; "+
+				"see backend/internal/dsp/testdata/GOLDEN.md — capture them locally to run this replay", ErrExcerptsAbsent, dir)
 		}
 		return fmt.Errorf("excerpt WAVs: %s: %w", dir, err)
 	}
@@ -61,23 +53,22 @@ func RequireExcerptDir(testdataDir string) error {
 	return nil
 }
 
-// SanitizeSource replaces a repository-relative media path under testfiles/ with
-// a neutral placeholder, so a committed golden or GOLDEN.md never names the
+// SanitizeSource replaces a repository-relative path under testfiles/ with a
+// neutral placeholder, so a committed golden or GOLDEN.md never names the
 // release it was captured from.
 //
-// Any other path, including one that is already sanitised, is returned
-// unchanged. That makes the function safe to apply twice and safe to call on the
-// synthetic argv, which names no local media.
+// Everything after the testfiles/ prefix is replaced by `<local-media>` plus the
+// original extension: the release group, IMDb id, resolution and real filename
+// never survive, whatever the container. A path outside testfiles/, or one that
+// is already sanitised, is returned unchanged, so the function is idempotent and
+// safe on the synthetic argv.
 func SanitizeSource(source string) string {
+	const prefix = "testfiles/"
 	if source == "" {
 		return source
 	}
-	if !strings.HasPrefix(filepath.ToSlash(source), "testfiles/") {
+	if !strings.HasPrefix(filepath.ToSlash(source), prefix) {
 		return source
 	}
-	ext := strings.ToLower(filepath.Ext(source))
-	if !mediaExts[ext] {
-		return source
-	}
-	return localMediaPrefix + ext
+	return localMediaPrefix + filepath.Ext(source)
 }

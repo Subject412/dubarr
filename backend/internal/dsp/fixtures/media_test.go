@@ -1,6 +1,7 @@
 package fixtures
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,11 +26,14 @@ func TestMatchMedia(t *testing.T) {
 		wantPath string
 		// wantErr is checked as substrings of the error text.
 		wantErr []string
+		// wantNoMatch says the error must wrap ErrNoMediaMatch.
+		wantNoMatch bool
 	}{
 		{
-			name:    "no match",
-			pattern: "Missing.Film*",
-			wantErr: []string{"Missing.Film*", root, "matches no file"},
+			name:        "no match",
+			pattern:     "Missing.Film*",
+			wantErr:     []string{"Missing.Film*", root, "matches no file"},
+			wantNoMatch: true,
 		},
 		{
 			name:     "one match",
@@ -75,6 +79,9 @@ func TestMatchMedia(t *testing.T) {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q does not contain %q", err, want)
 				}
+			}
+			if got := errors.Is(err, ErrNoMediaMatch); got != tc.wantNoMatch {
+				t.Errorf("errors.Is(err, ErrNoMediaMatch) = %v, want %v", got, tc.wantNoMatch)
 			}
 		})
 	}

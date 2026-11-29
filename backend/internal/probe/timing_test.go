@@ -2,11 +2,14 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 )
 
 // shrekTargetProbeJSON is the shape a captured `ffprobe -show_streams
@@ -177,19 +180,25 @@ func TestStartTimeZeroIsKnown(t *testing.T) {
 // percentages must be taken over min(target, donor).
 func TestShrekSourceTimings(t *testing.T) {
 	const (
-		targetName = "Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-9999999]-EXAMPLE.mkv"
-		donorName  = "Shrek.2001.1080p.EXAMPLE.WEB-DL.MULTi.DDP5.1.H.264-EXAMPLE.mkv"
+		targetPattern = "Shrek (2001)*2160p*"
+		donorPattern  = "Shrek.2001*1080p*"
 		// Tolerances the acceptance contract states, in seconds.
 		tolerance = 0.05
 	)
 	root := filepath.Join("..", "..", "..", "testfiles")
-	targetPath := filepath.Join(root, targetName)
-	donorPath := filepath.Join(root, donorName)
-	if _, err := os.Stat(targetPath); err != nil {
-		t.Skipf("media fixtures unavailable (%v); this test needs testfiles/ at the repository root", err)
+	targetPath, err := fixtures.MatchMedia(root, targetPattern)
+	if err != nil {
+		if errors.Is(err, fixtures.ErrNoMediaMatch) {
+			t.Skipf("%v; this test needs testfiles/ at the repository root", err)
+		}
+		t.Fatalf("target fixture: %v", err)
 	}
-	if _, err := os.Stat(donorPath); err != nil {
-		t.Skipf("media fixtures unavailable (%v); this test needs testfiles/ at the repository root", err)
+	donorPath, err := fixtures.MatchMedia(root, donorPattern)
+	if err != nil {
+		if errors.Is(err, fixtures.ErrNoMediaMatch) {
+			t.Skipf("%v; this test needs testfiles/ at the repository root", err)
+		}
+		t.Fatalf("donor fixture: %v", err)
 	}
 
 	p := New(Dependencies{})

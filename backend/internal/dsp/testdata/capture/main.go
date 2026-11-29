@@ -1341,17 +1341,17 @@ func renderGoldenMD(goldens []golden) string {
 		}
 	}
 
-	b.WriteString("\n## Excerpt length and the committed-size budget\n\n")
-	b.WriteString("The plan asks for 30 s excerpts and `<= 8 MB` of committed testdata with each WAV\n")
+	b.WriteString("\n## Excerpt length and the local-size budget\n\n")
+	b.WriteString("The plan asks for 30 s excerpts and `<= 8 MB` of testdata with each WAV\n")
 	b.WriteString("`<= 640 KB`. Those do not fit together. A 30 s 8 kHz mono file is 480,044 B at\n")
 	b.WriteString("16-bit and 960,044 B at 32-bit float; the 24 Tier B excerpts alone would weigh\n")
-	b.WriteString("11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is committed.\n")
+	b.WriteString("11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is added.\n")
 	b.WriteString("The excerpt set therefore uses:\n\n")
 	fmt.Fprintf(&b, "- Tier B: %.0f s excerpts, 8 kHz mono 16-bit — %d files, 160,044 B each,\n", defaultExcerptSec, 2*len(checkpointPcts)*len(fixtures))
 	b.WriteString("  ~3.67 MiB total.\n")
 	b.WriteString("- Tier A: the generator's own samples, truncated to the region the harness\n")
 	b.WriteString("  analyses (`[0, 15 s)` = 240,044 B per 16-bit mono file); the stereo case,\n")
-	b.WriteString("  which the harness writes as 32-bit float stereo, is committed as 16-bit\n")
+	b.WriteString("  which the harness writes as 32-bit float stereo, is written as 16-bit\n")
 	b.WriteString("  stereo (480,044 B for the same 15 s) because a float copy of the analysed\n")
 	b.WriteString("  region is 960,068 B and breaks the 640 KB per-file cap. The quantisation is\n")
 	b.WriteString("  the harness's own rounding rule (`round(clamp(s,-1,1) * 32767)`).\n")
@@ -1367,7 +1367,7 @@ func renderGoldenMD(goldens []golden) string {
 	b.WriteString("`/32768` divisor). The consequences are recorded rather than hidden: excerpt\n")
 	b.WriteString("numbers are not the production 190 s checkpoint numbers (they never were), and\n")
 	b.WriteString("the quality values above are the ones the Go port must reproduce on these files.\n")
-	b.WriteString("The capture tool prints the measured committed total on every run.\n")
+	b.WriteString("The capture tool prints the measured testdata total on every run.\n")
 
 	b.WriteString("\n## Reading the table\n\n")
 	b.WriteString("- `offset_ms = t_target - t_donor` (`main.rs`), so a positive value means the\n")

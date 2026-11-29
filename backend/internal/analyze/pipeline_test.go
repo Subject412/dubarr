@@ -3,6 +3,7 @@ package analyze
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -681,6 +682,9 @@ func TestMFCCIsGatedByQualityNotZ(t *testing.T) {
 	const oldBand = 8.0 // the min_match_z the shipped step used to carry
 
 	if err := fixtures.RequireExcerptDir(filepath.Join("..", "dsp", "testdata")); err != nil {
+		if !errors.Is(err, fixtures.ErrExcerptsAbsent) {
+			t.Fatalf("excerpt fixtures: %v", err)
+		}
 		t.Skip(err)
 	}
 

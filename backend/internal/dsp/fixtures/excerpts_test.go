@@ -1,6 +1,7 @@
 package fixtures
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,11 +36,13 @@ func TestRequireExcerptDir(t *testing.T) {
 		name    string
 		base    string
 		wantErr bool
+		// wantAbsent says the error must wrap ErrExcerptsAbsent.
+		wantAbsent bool
 		// wantDir is the directory the message must name.
 		wantDir string
 	}{
-		{name: "excerpt directory present", base: base, wantErr: false},
-		{name: "excerpt directory absent", base: emptyBase, wantErr: true, wantDir: filepath.Join(emptyBase, "wav")},
+		{name: "excerpt directory present", base: base},
+		{name: "excerpt directory absent", base: emptyBase, wantErr: true, wantAbsent: true, wantDir: filepath.Join(emptyBase, "wav")},
 		{name: "wav is a regular file", base: fileBase, wantErr: true, wantDir: filepath.Join(fileBase, "wav")},
 	}
 
@@ -61,6 +64,9 @@ func TestRequireExcerptDir(t *testing.T) {
 			if !strings.Contains(err.Error(), "GOLDEN.md") {
 				t.Errorf("error %q does not point at GOLDEN.md", err)
 			}
+			if got := errors.Is(err, ErrExcerptsAbsent); got != tc.wantAbsent {
+				t.Errorf("errors.Is(err, ErrExcerptsAbsent) = %v, want %v", got, tc.wantAbsent)
+			}
 		})
 	}
 }
@@ -76,6 +82,8 @@ func TestSanitizeSource(t *testing.T) {
 		{name: "minions target", in: minionsTarget, want: "testfiles/<local-media>.mkv"},
 		{name: "minions donor", in: minionsDonor, want: "testfiles/<local-media>.mp4"},
 		{name: "plain path passes through", in: "backend/internal/dsp/testdata/wav/shrek-cp40-target.wav", want: "backend/internal/dsp/testdata/wav/shrek-cp40-target.wav"},
+		{name: "unknown extension", in: "testfiles/Example.Film.1999.EXAMPLE.ogg", want: "testfiles/<local-media>.ogg"},
+		{name: "extensionless path", in: "testfiles/Example Film 1999", want: "testfiles/<local-media>"},
 		{name: "already sanitised is idempotent", in: "testfiles/<local-media>.mkv", want: "testfiles/<local-media>.mkv"},
 		{name: "empty", in: "", want: ""},
 	}

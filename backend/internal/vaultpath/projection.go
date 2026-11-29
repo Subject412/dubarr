@@ -62,49 +62,75 @@ func Folder(targetPath, mediaFolderPath string, roots []string) (Projection, Fai
 
 	title := folder
 	if media := strings.TrimSpace(mediaFolderPath); media != "" {
-		if derived, ok := deriveFolder(media, roots); ok {
+		// media_folder_path is a folder, not a file: its own last segment is
+		// part of the title folder ("tvseries/Show"), so it must not be
+		// dropped the way a file's directory is.
+		if derived, ok := deriveDirFolder(media, roots); ok {
 			title = derived
 		}
 	}
 	return Projection{Folder: folder, TitleFolder: title}, FailureNone
 }
 
-// deriveFolder applies the derivation algorithm to one absolute path: clean
-// each configured root, accept the ones the path is inside, choose the most
-// specific, then prefix the media root's own folder name.
+// deriveFolder projects a file path: the media root's folder name plus the
+// directory the file sits in.
 func deriveFolder(target string, roots []string) (string, bool) {
+	root, rel, ok := matchRoot(target, roots)
+	if !ok {
+		return "", false
+	}
+	return usableFilepath(filepath.Join(filepath.Base(root), filepath.Dir(rel)))
+}
+
+// deriveDirFolder projects a directory path: the media root's folder name plus
+// the directory itself, last segment included.
+func deriveDirFolder(target string, roots []string) (string, bool) {
+	root, rel, ok := matchRoot(target, roots)
+	if !ok {
+		return "", false
+	}
+	return usableFilepath(filepath.Join(filepath.Base(root), rel))
+}
+
+// matchRoot applies steps 3-4 of the derivation algorithm: clean each
+// configured root, accept the ones the path is inside, and choose the most
+// specific.
+func matchRoot(target string, roots []string) (root, rel string, ok bool) {
 	// arr_library_cache.target_file_path is local and absolute (arrsync applies
 	// the path mapping), so a relative value is never resolved against the
 	// process CWD.
 	if !filepath.IsAbs(target) {
-		return "", false
+		return "", "", false
 	}
 
 	bestRoot, bestRel := "", ""
 	found := false
 	for _, raw := range roots {
-		root := filepath.Clean(raw)
-		base := filepath.Base(root)
+		candidate := filepath.Clean(raw)
+		base := filepath.Base(candidate)
 		// A root of /, "", "." or ".." has no folder name to project under;
 		// accepting it would derive "//..." or a CWD-relative folder.
 		if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 			continue
 		}
-		rel, err := filepath.Rel(root, target)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		candidateRel, err := filepath.Rel(candidate, target)
+		if err != nil || candidateRel == ".." || strings.HasPrefix(candidateRel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		// The longest cleaned root is the most specific; ties break on the
 		// lexicographically smaller root so the answer is stable.
-		if !found || len(root) > len(bestRoot) || (len(root) == len(bestRoot) && root < bestRoot) {
-			bestRoot, bestRel, found = root, rel, true
+		if !found || len(candidate) > len(bestRoot) || (len(candidate) == len(bestRoot) && candidate < bestRoot) {
+			bestRoot, bestRel, found = candidate, candidateRel, true
 		}
 	}
 	if !found {
-		return "", false
+		return "", "", false
 	}
+	return bestRoot, bestRel, true
+}
 
-	folder := filepath.Join(filepath.Base(bestRoot), filepath.Dir(bestRel))
+// usableFilepath runs the belt-and-braces guard on a derived value.
+func usableFilepath(folder string) (string, bool) {
 	if !usableFolder(folder) {
 		// Derivation cannot produce an escape, but the check is belt and
 		// braces: no empty, absolute or ".." value ever reaches a caller.

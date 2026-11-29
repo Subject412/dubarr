@@ -306,7 +306,8 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 	// stem. The settled policy exports the Polish dub and keeps the English
 	// reference, so the vault holds one file per selected track.
 	rows, err := rig.store.DB.Query(`
-		SELECT t.file_path, t.lang_iso2, t.variant, t.codec, t.channels, m.vault_folder_path
+		SELECT t.file_path, t.lang_iso2, t.variant, t.codec, t.channels, t.sha256,
+		       m.vault_folder_path
 		  FROM audio_tracks t JOIN vault_media m ON m.id = t.vault_media_id
 		 ORDER BY t.id`)
 	if err != nil {
@@ -320,8 +321,8 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 	seen := map[string]bool{}
 	count := 0
 	for rows.Next() {
-		var filePath, lang, variant, codec, channels, mediaFolder string
-		if err := rows.Scan(&filePath, &lang, &variant, &codec, &channels, &mediaFolder); err != nil {
+		var filePath, lang, variant, codec, channels, recorded, mediaFolder string
+		if err := rows.Scan(&filePath, &lang, &variant, &codec, &channels, &recorded, &mediaFolder); err != nil {
 			t.Fatalf("scan archived track: %v", err)
 		}
 		count++
@@ -364,11 +365,6 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 			t.Errorf("%s is empty", filePath)
 		}
 		sum := sha256.Sum256(data)
-		var recorded string
-		if err := rig.store.DB.QueryRow(
-			`SELECT sha256 FROM audio_tracks WHERE file_path = ?`, filePath).Scan(&recorded); err != nil {
-			t.Fatalf("read recorded sha256 for %s: %v", filePath, err)
-		}
 		if got := hex.EncodeToString(sum[:]); got != recorded {
 			t.Errorf("%s recorded sha256 = %s, want hash of file content %s", filePath, recorded, got)
 		}

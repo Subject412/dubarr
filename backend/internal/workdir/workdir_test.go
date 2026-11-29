@@ -498,7 +498,7 @@ func TestStageResolvesRelativeAndLegacyAbsoluteSources(t *testing.T) {
 			t.Fatalf("read staged %s copy: %v", tc.name, err)
 		}
 		if string(data) != tc.want {
-			t.Errorf("%s copy = %q, want %q", tc.name, tc.want)
+			t.Errorf("%s copy = %q, want %q", tc.name, string(data), tc.want)
 		}
 	}
 	assertVaultUnchanged(t, before, snapshotVault(t, f.vaultDir))

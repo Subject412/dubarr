@@ -14,6 +14,7 @@ import (
 func TestFolderDerivesTheProjectedFolder(t *testing.T) {
 	tests := []struct {
 		name    string
+		vault   string
 		target  string
 		media   string
 		roots   []string
@@ -65,10 +66,75 @@ func TestFolderDerivesTheProjectedFolder(t *testing.T) {
 		},
 		{
 			name:   "the longest matching root wins",
+			vault:  "/vault",
 			target: "/content/movies/4K/f.mkv",
 			roots:  []string{"/content/movies", "/content/movies/4K"},
 			folder: "4K",
 			title:  "4K",
+		},
+		{
+			// #192.1: a skipped root must not disturb the longest-match rule
+			// for the roots that remain.
+			name:   "a root nested with the vault does not disturb the longest match",
+			vault:  "/vault",
+			target: "/content/movies/4K/f.mkv",
+			roots:  []string{"/content/movies", "/content/movies/4K", "/vault/library"},
+			folder: "4K",
+			title:  "4K",
+		},
+		{
+			name:    "a root inside the vault is skipped",
+			vault:   "/vault",
+			target:  "/vault/library/Shrek (2001)/f.mkv",
+			roots:   []string{"/vault/library"},
+			failure: FailureOutsideRoots,
+		},
+		{
+			name:    "a root that is the vault is skipped",
+			vault:   "/vault",
+			target:  "/vault/Shrek (2001)/f.mkv",
+			roots:   []string{"/vault/"},
+			failure: FailureOutsideRoots,
+		},
+		{
+			name:    "a root that contains the vault is skipped",
+			vault:   "/content/vault",
+			target:  "/content/movies/Shrek (2001)/f.mkv",
+			roots:   []string{"/content"},
+			failure: FailureOutsideRoots,
+		},
+		{
+			name:   "the valid root wins when a nested one is skipped",
+			vault:  "/vault",
+			target: "/content/movies/Shrek (2001)/f.mkv",
+			roots:  []string{"/vault/library", "/content/movies"},
+			folder: "movies/Shrek (2001)",
+			title:  "movies/Shrek (2001)",
+		},
+		{
+			// The vault itself sits under one configured root and equals the
+			// other: every candidate overlaps it, so there is no projection.
+			name:    "every root overlapping the vault leaves nothing to project",
+			vault:   "/content/movies/4K",
+			target:  "/content/movies/Shrek (2001)/f.mkv",
+			roots:   []string{"/content/movies", "/content/movies/4K"},
+			failure: FailureOutsideRoots,
+		},
+		{
+			name:   "an unset vault drops nothing",
+			vault:  "",
+			target: "/content/movies/Shrek (2001)/f.mkv",
+			roots:  []string{"/content/movies"},
+			folder: "movies/Shrek (2001)",
+			title:  "movies/Shrek (2001)",
+		},
+		{
+			name:   "a vault sibling sharing a prefix drops nothing",
+			vault:  "/vaulted",
+			target: "/content/movies/Shrek (2001)/f.mkv",
+			roots:  []string{"/content/movies"},
+			folder: "movies/Shrek (2001)",
+			title:  "movies/Shrek (2001)",
 		},
 		{
 			name:    "an empty target has no arr target",
@@ -173,7 +239,7 @@ func TestFolderDerivesTheProjectedFolder(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, failure := Folder(tc.target, tc.media, tc.roots)
+			got, failure := Folder(tc.vault, tc.target, tc.media, tc.roots)
 			if failure != tc.failure {
 				t.Fatalf("Folder(%q) failure = %q, want %q", tc.target, failure, tc.failure)
 			}
@@ -196,7 +262,7 @@ func TestFolderDerivesTheProjectedFolder(t *testing.T) {
 // TestFolderDerivedFoldersNeverEscape pins the belt-and-braces guard on the
 // derived value, not just on the relative path it came from.
 func TestFolderDerivedFoldersNeverEscape(t *testing.T) {
-	_, failure := Folder("/content/movies/f.mkv", "", []string{"/content/movies/../../.."})
+	_, failure := Folder("", "/content/movies/f.mkv", "", []string{"/content/movies/../../.."})
 	// The root cleans to "/" and is unusable, so nothing is derived at all.
 	if failure != FailureOutsideRoots {
 		t.Fatalf("failure = %q, want %q", failure, FailureOutsideRoots)

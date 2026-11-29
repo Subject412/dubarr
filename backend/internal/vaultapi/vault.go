@@ -163,7 +163,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			tr.Episode = *row.EpisodeNumber
 		}
 
-		proj, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
+		proj, failure := vaultpath.Folder(cfg.vaultDir, row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
 		if failure == vaultpath.FailureNone {
 			if rendered, rerr := vaultpath.Expected(tr, row.MediaType, proj, cfg.movie, cfg.episode); rerr == nil {
 				expected = rendered

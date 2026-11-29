@@ -888,7 +888,7 @@ func projectRow(cfg namingConfig, row store.VaultTrackPlanRow) (vaultpath.Projec
 		tr.Episode = *row.Episode
 	}
 
-	projected, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
+	projected, failure := vaultpath.Folder(cfg.vaultDir, row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
 	if failure != vaultpath.FailureNone {
 		return vaultpath.Projection{}, "", failure, nil
 	}

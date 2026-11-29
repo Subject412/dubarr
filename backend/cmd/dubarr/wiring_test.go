@@ -600,6 +600,81 @@ func TestArchivePlanForProjectsTheArrFolder(t *testing.T) {
 	}
 }
 
+// TestArchivePlanForSkipsARootInsideTheVault is the #192.1 defence at the write
+// path: a stored media root nested with the vault must never project. The
+// archive falls back to the vault root (decision 4) rather than filing audio in
+// a library folder inside the vault; a valid root beside it still wins.
+func TestArchivePlanForSkipsARootInsideTheVault(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(ctx, dir); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	vaultDir := filepath.Join(dir, "vault")
+	nested := filepath.Join(vaultDir, "library")
+	movies := filepath.Join(t.TempDir(), "movies")
+	for _, p := range []string{nested, movies} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	// Written straight to the row: Set refuses the nested shape since #192.1,
+	// and a row stored before that rule must still project safely.
+	row := func(roots ...string) {
+		raw, err := json.Marshal(settings.StoragePaths{
+			VaultDir: vaultDir, WorkDir: filepath.Join(dir, "work"), MediaRoots: roots,
+		})
+		if err != nil {
+			t.Fatalf("marshal storage.paths: %v", err)
+		}
+		if _, err := st.DB.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, string(raw), settings.KeyStoragePaths); err != nil {
+			t.Fatalf("write storage.paths: %v", err)
+		}
+	}
+
+	row(nested)
+	nestedFolder := filepath.Join(nested, "Shrek (2001)")
+	job := store.ImportExtractionJob{
+		ID: 1, MediaType: "movie", Title: "Shrek", Year: 2001,
+		TargetVideoPath: filepath.Join(nestedFolder, "f.mkv"),
+		MediaFolderPath: nestedFolder,
+	}
+	media, folder, stems, err := archivePlanFor(ctx, ss, job, []extract.StagedTrack{
+		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
+	})
+	if err != nil {
+		t.Fatalf("archivePlanFor(nested root): %v", err)
+	}
+	if folder != "" || media.FolderPath != "" {
+		t.Errorf("archived into %q / hint %q, want the vault root", folder, media.FolderPath)
+	}
+	if len(stems) != 1 || stems[0] != "Shrek (2001) [Dubbing EAC3 5.1]" {
+		t.Errorf("nested-root stems = %v, want the template stem", stems)
+	}
+
+	// The nested root is skipped, not the whole setting: an untainted root
+	// still projects its folder.
+	row(nested, movies)
+	movieFolder := filepath.Join(movies, "Shrek (2001)")
+	job.TargetVideoPath = filepath.Join(movieFolder, "f.mkv")
+	job.MediaFolderPath = movieFolder
+	media, folder, _, err = archivePlanFor(ctx, ss, job, []extract.StagedTrack{
+		{Variant: "dubbing", Codec: "eac3", Channels: "5.1"},
+	})
+	if err != nil {
+		t.Fatalf("archivePlanFor(valid root): %v", err)
+	}
+	if folder != "movies/Shrek (2001)" || media.FolderPath != "movies/Shrek (2001)" {
+		t.Errorf("folder = %q / hint %q, want the valid root's projection", folder, media.FolderPath)
+	}
+}
+
 // TestArchivePlanForRendersTheImdbIDAtTheProjectedPath is the write-path half
 // of the {ImdbId} contract. A template that uses the token must land the archive
 // at exactly the path the Vault projection (vaultpath.Expected) derives,
@@ -698,7 +773,7 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse the episode template: %v", err)
 	}
-	projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, []string{movies})
+	projection, failure := vaultpath.Folder(vaultDir, job.TargetVideoPath, job.MediaFolderPath, []string{movies})
 	if failure != vaultpath.FailureNone {
 		t.Fatalf("Folder: %q", failure)
 	}

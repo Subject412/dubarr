@@ -1015,11 +1015,13 @@ func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, error
 }
 
 // writeNaming is what the write path reads from settings: the archive templates
-// and the configured media roots.
+// and the configured media roots, plus the vault folder so a root that overlaps
+// it is skipped instead of being projected into.
 type writeNaming struct {
-	movie   naming.Template
-	episode naming.Template
-	roots   []string
+	movie    naming.Template
+	episode  naming.Template
+	roots    []string
+	vaultDir string
 }
 
 // loadWriteNaming reads vault.naming and storage.paths once for one archive
@@ -1064,6 +1066,7 @@ func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeN
 			return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
 		}
 		out.roots = paths.MediaRoots
+		out.vaultDir = paths.VaultDir
 	}
 	return out, nil
 }
@@ -1088,7 +1091,7 @@ func archivePlanFor(
 	}
 
 	folder := ""
-	if projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
+	if projection, failure := vaultpath.Folder(cfg.vaultDir, job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
 		folder = projection.Folder
 		media.FolderPath = projection.TitleFolder
 	}

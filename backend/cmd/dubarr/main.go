@@ -922,6 +922,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				SampleRate:        track.SampleRate,
 				DurationMS:        track.Duration.Milliseconds(),
 				SourceReleaseName: job.Filename,
+				ImportQueueID:     job.ID,
 			})
 			if err != nil {
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)

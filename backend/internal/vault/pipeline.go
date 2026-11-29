@@ -80,6 +80,11 @@ type Request struct {
 
 	// Media identifies the vault_media parent row.
 	Media store.VaultMediaRecord
+	// ImportQueueID is the import_queue row this archive was approved from; 0
+	// when the write has no queue row. It is stored on the track so the
+	// organisers can resolve the episode title from the row the approval named
+	// rather than from a survivor rule (#192.2).
+	ImportQueueID int64
 	// SeasonNumber/EpisodeNumber are set for series episodes.
 	SeasonNumber  *int
 	EpisodeNumber *int
@@ -293,6 +298,7 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 		DurationMS:        req.DurationMS,
 		SourceReleaseName: req.SourceReleaseName,
 		Notes:             req.Notes,
+		ImportQueueID:     req.ImportQueueID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: record track %s (file durable, sha256 %s): %w",

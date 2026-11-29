@@ -1237,8 +1237,27 @@ func TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle(t *testing.T) {
 	}
 	// The other instance's row is the survivor the projection would prefer; the
 	// matched row is the one the archive must name.
-	insertRow("sonarr-1", "Show", "Epilogue")
+	survivorID := insertRow("sonarr-1", "Show", "Epilogue")
 	matchedID := insertRow("sonarr-2", "Show", "Nights Out")
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET last_seen_at = '2030-01-01 00:00:00' WHERE id = ?`,
+		survivorID); err != nil {
+		t.Fatalf("stamp the survivor row: %v", err)
+	}
+
+	// An archive-only approval still has its queue row; the hook records it on
+	// the track, which is the link the readers resolve without a sync job.
+	res, err := st.DB.ExecContext(ctx,
+		`INSERT INTO import_queue
+		 (source_file_path, filename, file_size, status, matched_library_cache_id)
+		 VALUES ('/w/donor.mkv', 'donor.mkv', 1024, 'extracting', ?)`, matchedID)
+	if err != nil {
+		t.Fatalf("insert the approving queue row: %v", err)
+	}
+	queueID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("queue id: %v", err)
+	}
 
 	stagedDir := filepath.Join(workDir, "extract", "1")
 	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
@@ -1251,7 +1270,7 @@ func TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle(t *testing.T) {
 
 	season, episode := 1, 2
 	job := store.ImportExtractionJob{
-		ID: 1, Filename: "donor.mkv", MediaType: "episode", Title: "Show", Year: 2005,
+		ID: queueID, Filename: "donor.mkv", MediaType: "episode", Title: "Show", Year: 2005,
 		TVDBID: tvdbID, MatchedLibraryCacheID: matchedID,
 		TargetVideoPath: target,
 		MediaFolderPath: filepath.Join(mediaDir, "tvseries", "Show"),
@@ -1288,6 +1307,35 @@ func TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle(t *testing.T) {
 	}
 	if len(found) != 1 || found[0] != want {
 		t.Fatalf("archived files = %v, want [%s]", found, want)
+	}
+
+	// The hook recorded the queue row it wrote for, so both readers name the
+	// same title the archive did — not the other instance's survivor row.
+	var trackID, linkedQueue int64
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT id, COALESCE(import_queue_id, 0) FROM audio_tracks`).Scan(&trackID, &linkedQueue); err != nil {
+		t.Fatalf("read the archived track: %v", err)
+	}
+	if linkedQueue != queueID {
+		t.Fatalf("track import_queue_id = %d, want %d", linkedQueue, queueID)
+	}
+	listing, err := st.ListVaultTracks(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultTracks: %v", err)
+	}
+	if len(listing) != 1 || listing[0].EpisodeTitle != "Nights Out" {
+		t.Fatalf("listing = %+v, want the queue row's Nights Out", listing)
+	}
+	planRows, err := st.VaultTrackPlanRows(ctx, "series", []int64{trackID})
+	if err != nil {
+		t.Fatalf("VaultTrackPlanRows: %v", err)
+	}
+	if len(planRows) != 1 || planRows[0].EpisodeTitle != "Nights Out" {
+		t.Fatalf("plan rows = %+v, want the queue row's Nights Out", planRows)
+	}
+	if planRows[0].EpisodeTitle != listing[0].EpisodeTitle {
+		t.Fatalf("the two readers disagree: plan %q, listing %q",
+			planRows[0].EpisodeTitle, listing[0].EpisodeTitle)
 	}
 }
 

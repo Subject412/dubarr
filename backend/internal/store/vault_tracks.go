@@ -49,6 +49,11 @@ type VaultTrackRecord struct {
 	DurationMS        int64
 	SourceReleaseName string
 	Notes             string
+	// ImportQueueID is the import_queue row the approval that produced this
+	// track named (0 for a movie, a legacy row or a track with no queue row).
+	// It is the direct link the organisers resolve an episode title through,
+	// so a track archived before a sync job was born still names its own row.
+	ImportQueueID int64
 }
 
 // EnsureVaultMedia returns the id of the vault_media row for the record,
@@ -110,13 +115,15 @@ func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64
 		`INSERT INTO audio_tracks
 		   (vault_media_id, season_number, episode_number, group_uuid, lang_iso2, lang_iso3,
 		    variant, is_original_lang, file_path, sha256, codec, channels, channel_count,
-		    bitrate_bps, sample_rate, source_fps, duration_ms, source_release_name, notes)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    bitrate_bps, sample_rate, source_fps, duration_ms, source_release_name, notes,
+		    import_queue_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.VaultMediaID, t.SeasonNumber, t.EpisodeNumber, t.GroupUUID, t.LangISO2,
 		nullableText(t.LangISO3), t.Variant, t.IsOriginalLang, t.FilePath, t.SHA256,
 		t.Codec, t.Channels, t.ChannelCount, nullableInt(t.BitrateBPS),
 		nullableInt(t.SampleRate), t.SourceFPS, t.DurationMS,
-		nullableText(t.SourceReleaseName), nullableText(t.Notes))
+		nullableText(t.SourceReleaseName), nullableText(t.Notes),
+		nullableID(t.ImportQueueID))
 	if err != nil {
 		return 0, fmt.Errorf("store: record vault track %s: %w", t.FilePath, err)
 	}

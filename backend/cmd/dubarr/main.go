@@ -35,6 +35,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/library"
 	"github.com/Subject412/dubarr/backend/internal/logs"
 	"github.com/Subject412/dubarr/backend/internal/mux"
+	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -43,6 +44,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/syncworker"
 	"github.com/Subject412/dubarr/backend/internal/vault"
 	"github.com/Subject412/dubarr/backend/internal/vaultapi"
+	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 	"github.com/Subject412/dubarr/backend/internal/watch"
 	"github.com/Subject412/dubarr/backend/web"
 )
@@ -888,7 +890,7 @@ func loadArrSyncInterval(ctx context.Context, st *settings.Store) (time.Duration
 // muxed on their own.
 func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings.Store) extract.VaultHook {
 	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
-		media, baseName, err := vaultMediaFor(job)
+		media, folder, stems, err := archivePlanFor(ctx, settingsStore, job, tracks)
 		if err != nil {
 			return err
 		}
@@ -897,10 +899,11 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 			return err
 		}
 		var first *vault.Entry
-		for _, track := range tracks {
+		for i, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
 				StagedPath:        track.Path,
-				BaseName:          baseName,
+				BaseName:          stems[i],
+				Folder:            folder,
 				Language:          track.Language,
 				Media:             media,
 				SeasonNumber:      job.SeasonNumber,
@@ -939,13 +942,14 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 	}
 }
 
-// vaultMediaFor derives the vault catalogue row and archive stem from the
-// queue row's matched arr target. An unmatched donor cannot be catalogued and
-// fails the row with a reason rather than archiving anonymously.
-func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, string, error) {
+// vaultMediaFor derives the vault catalogue row from the queue row's matched
+// arr target. An unmatched donor cannot be catalogued and fails the row with a
+// reason rather than archiving anonymously. The folder hint is filled in by
+// archivePlanFor.
+func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, error) {
 	title := strings.TrimSpace(job.Title)
 	if title == "" {
-		return store.VaultMediaRecord{}, "", fmt.Errorf("queue row %d has no matched library target", job.ID)
+		return store.VaultMediaRecord{}, fmt.Errorf("queue row %d has no matched library target", job.ID)
 	}
 	var mediaType string
 	switch job.MediaType {
@@ -954,21 +958,133 @@ func vaultMediaFor(job store.ImportExtractionJob) (store.VaultMediaRecord, strin
 	case "episode":
 		mediaType = "series"
 	default:
-		return store.VaultMediaRecord{}, "", fmt.Errorf("queue row %d has unsupported media type %q", job.ID, job.MediaType)
+		return store.VaultMediaRecord{}, fmt.Errorf("queue row %d has unsupported media type %q", job.ID, job.MediaType)
 	}
-	baseName := title
-	if job.Year > 0 {
-		baseName = fmt.Sprintf("%s (%d)", title, job.Year)
-	}
-	media := store.VaultMediaRecord{
+	return store.VaultMediaRecord{
 		MediaType:            mediaType,
 		Title:                title,
 		Year:                 job.Year,
 		TMDBID:               job.TMDBID,
 		TVDBID:               job.TVDBID,
 		OriginalLanguageISO2: job.OriginalLanguage,
+	}, nil
+}
+
+// writeNaming is what the write path reads from settings: the archive templates
+// and the configured media roots.
+type writeNaming struct {
+	movie   naming.Template
+	episode naming.Template
+	roots   []string
+}
+
+// loadWriteNaming reads vault.naming and storage.paths once for one archive
+// hook call. A missing section keeps the shipped defaults; an unreadable or
+// invalid row is an error, because archiving with a name nobody configured is
+// worse than failing the queue row with a reason.
+func loadWriteNaming(ctx context.Context, settingsStore *settings.Store) (writeNaming, error) {
+	var out writeNaming
+	movie, err := naming.Parse(settings.DefaultMovieTemplate)
+	if err != nil {
+		return out, fmt.Errorf("default movie template: %w", err)
 	}
-	return media, baseName, nil
+	episode, err := naming.Parse(settings.DefaultEpisodeTemplate)
+	if err != nil {
+		return out, fmt.Errorf("default episode template: %w", err)
+	}
+	out.movie, out.episode = movie, episode
+	if settingsStore == nil {
+		return out, nil
+	}
+
+	if raw, ok, err := settingsStore.Get(ctx, settings.KeyVaultNaming); err != nil {
+		return out, fmt.Errorf("read %s: %w", settings.KeyVaultNaming, err)
+	} else if ok {
+		var section settings.VaultNaming
+		if err := json.Unmarshal(raw, &section); err != nil {
+			return out, fmt.Errorf("read %s: %w", settings.KeyVaultNaming, err)
+		}
+		if out.movie, err = naming.Parse(section.MovieTemplate); err != nil {
+			return out, fmt.Errorf("%s.movie_template: %w", settings.KeyVaultNaming, err)
+		}
+		if out.episode, err = naming.Parse(section.EpisodeTemplate); err != nil {
+			return out, fmt.Errorf("%s.episode_template: %w", settings.KeyVaultNaming, err)
+		}
+	}
+
+	if raw, ok, err := settingsStore.Get(ctx, settings.KeyStoragePaths); err != nil {
+		return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
+	} else if ok {
+		var paths settings.StoragePaths
+		if err := json.Unmarshal(raw, &paths); err != nil {
+			return out, fmt.Errorf("read %s: %w", settings.KeyStoragePaths, err)
+		}
+		out.roots = paths.MediaRoots
+	}
+	return out, nil
+}
+
+// archivePlanFor derives the vault media row, the vault-relative folder and one
+// template-rendered stem per staged track. The folder comes from the arr target
+// path under the configured media roots; a target that cannot be projected
+// archives at the vault root (decision 4), never blocks the archive.
+func archivePlanFor(
+	ctx context.Context,
+	settingsStore *settings.Store,
+	job store.ImportExtractionJob,
+	tracks []extract.StagedTrack,
+) (store.VaultMediaRecord, string, []string, error) {
+	media, err := vaultMediaFor(job)
+	if err != nil {
+		return store.VaultMediaRecord{}, "", nil, err
+	}
+	cfg, err := loadWriteNaming(ctx, settingsStore)
+	if err != nil {
+		return store.VaultMediaRecord{}, "", nil, fmt.Errorf("queue row %d: %w", job.ID, err)
+	}
+
+	folder := ""
+	if projection, failure := vaultpath.Folder(job.TargetVideoPath, job.MediaFolderPath, cfg.roots); failure == vaultpath.FailureNone {
+		folder = projection.Folder
+		media.FolderPath = projection.TitleFolder
+	}
+
+	tmpl := cfg.movie
+	if media.MediaType == "series" {
+		tmpl = cfg.episode
+	}
+	stems := make([]string, len(tracks))
+	for i, track := range tracks {
+		// The writer normalizes an empty variant to "standard" before storing
+		// it; the stem renders the same value so the name and the row agree.
+		variant := strings.TrimSpace(track.Variant)
+		if variant == "" {
+			variant = "standard"
+		}
+		tr := naming.Track{
+			Title:        media.Title,
+			Year:         media.Year,
+			Variant:      variant,
+			Codec:        track.Codec,
+			Channels:     track.Channels,
+			LangISO2:     track.Language,
+			EpisodeTitle: job.EpisodeTitle,
+			TMDBID:       int(job.TMDBID),
+			TVDBID:       int(job.TVDBID),
+		}
+		if job.SeasonNumber != nil {
+			tr.Season = *job.SeasonNumber
+		}
+		if job.EpisodeNumber != nil {
+			tr.Episode = *job.EpisodeNumber
+		}
+		stem, err := tmpl.Render(tr)
+		if err != nil {
+			return store.VaultMediaRecord{}, "", nil, fmt.Errorf("queue row %d: render the archive name: %w", job.ID, err)
+		}
+		stems[i] = stem
+	}
+	return media, folder, stems, nil
 }
 
 // newDonorGroupUUID returns a random hex id linking the tracks archived from

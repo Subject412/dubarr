@@ -763,7 +763,7 @@ func TestMeasureSyncResources(t *testing.T) {
 	jobDir := filepath.Join(h.work, "jobs", strconv.FormatInt(recRow.ID, 10))
 
 	// ---- Stage (Copy-on-Work) ----
-	stager, err := workdir.New(h.work, h.st)
+	stager, err := workdir.New(h.work, h.st, h.ss)
 	if err != nil {
 		t.Fatalf("workdir.New: %v", err)
 	}

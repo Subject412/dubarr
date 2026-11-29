@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,12 +24,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
 // TrackReader is the store surface staging needs. *store.Store satisfies it.
 type TrackReader interface {
 	VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error)
+}
+
+// SettingsReader reads storage.paths so a relative audio_tracks.file_path can
+// be resolved against vault_dir. *settings.Store satisfies it.
+type SettingsReader interface {
+	Get(ctx context.Context, key string) (json.RawMessage, bool, error)
 }
 
 // Job identifies the vault tracks one job must stage.
@@ -78,6 +86,9 @@ var (
 	// ErrStagingExists reports that the job directory already exists. Stage
 	// never overwrites a directory that may belong to an active job.
 	ErrStagingExists = errors.New("workdir: job staging directory already exists")
+	// ErrVaultNotConfigured reports a relative audio_tracks.file_path when
+	// storage.paths.vault_dir is unset: the path cannot be resolved without it.
+	ErrVaultNotConfigured = errors.New("workdir: vault directory is not configured")
 )
 
 // ChecksumError describes a failed integrity check on a staged copy.
@@ -98,8 +109,9 @@ func (e *ChecksumError) Is(target error) bool { return target == ErrChecksumMism
 
 // Stager copies vault tracks into per-job temp folders.
 type Stager struct {
-	workDir string
-	tracks  TrackReader
+	workDir  string
+	tracks   TrackReader
+	settings SettingsReader
 }
 
 // EnsureRoot creates the staging root with 0700 and proves it is usable: a path
@@ -140,19 +152,23 @@ func EnsureRoot(path string) error {
 }
 
 // New validates deps and builds a Stager rooted at workDir. workDir is the
-// storage.paths.work_dir setting; the package never guesses it.
-func New(workDir string, tracks TrackReader) (*Stager, error) {
+// storage.paths.work_dir setting; the package never guesses it. settings
+// supplies vault_dir, against which a relative track path is resolved.
+func New(workDir string, tracks TrackReader, settingsReader SettingsReader) (*Stager, error) {
 	if strings.TrimSpace(workDir) == "" {
 		return nil, ErrNoWorkDir
 	}
 	if tracks == nil {
 		return nil, errors.New("workdir: vault track reader is required")
 	}
+	if settingsReader == nil {
+		return nil, errors.New("workdir: settings reader is required")
+	}
 	abs, err := filepath.Abs(workDir)
 	if err != nil {
 		return nil, fmt.Errorf("workdir: resolve work dir %s: %w", workDir, err)
 	}
-	return &Stager{workDir: filepath.Clean(abs), tracks: tracks}, nil
+	return &Stager{workDir: filepath.Clean(abs), tracks: tracks, settings: settingsReader}, nil
 }
 
 func (j Job) validate() error {
@@ -190,7 +206,15 @@ func (s *Stager) Stage(ctx context.Context, job Job) (*Staging, error) {
 		return nil, fmt.Errorf("workdir: create staging dir %s: %w", dir, err)
 	}
 
-	staging, err := s.stageTracks(ctx, job, dir)
+	vaultDir, err := s.vaultDir(ctx)
+	if err != nil {
+		if wipeErr := os.RemoveAll(dir); wipeErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("workdir: wipe staging %s: %w", dir, wipeErr))
+		}
+		return nil, err
+	}
+
+	staging, err := s.stageTracks(ctx, job, dir, vaultDir)
 	if err != nil {
 		if wipeErr := os.RemoveAll(dir); wipeErr != nil {
 			return nil, errors.Join(err, fmt.Errorf("workdir: wipe staging %s: %w", dir, wipeErr))
@@ -200,8 +224,8 @@ func (s *Stager) Stage(ctx context.Context, job Job) (*Staging, error) {
 	return staging, nil
 }
 
-func (s *Stager) stageTracks(ctx context.Context, job Job, dir string) (*Staging, error) {
-	target, err := s.stageOne(ctx, "target", job.TargetTrackID, dir)
+func (s *Stager) stageTracks(ctx context.Context, job Job, dir, vaultDir string) (*Staging, error) {
+	target, err := s.stageOne(ctx, "target", job.TargetTrackID, dir, vaultDir)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +237,7 @@ func (s *Stager) stageTracks(ctx context.Context, job Job, dir string) (*Staging
 			continue
 		}
 		seen[id] = true
-		ref, err := s.stageOne(ctx, "ref", id, dir)
+		ref, err := s.stageOne(ctx, "ref", id, dir, vaultDir)
 		if err != nil {
 			return nil, err
 		}
@@ -222,8 +246,9 @@ func (s *Stager) stageTracks(ctx context.Context, job Job, dir string) (*Staging
 	return staging, nil
 }
 
-// stageOne looks up one vault track, copies it into dir and hashes the copy.
-func (s *Stager) stageOne(ctx context.Context, kind string, id int64, dir string) (StagedTrack, error) {
+// stageOne looks up one vault track, resolves its stored path (relative to
+// vault_dir, or a legacy absolute path) and copies it into dir.
+func (s *Stager) stageOne(ctx context.Context, kind string, id int64, dir, vaultDir string) (StagedTrack, error) {
 	rec, found, err := s.tracks.VaultTrackByID(ctx, id)
 	if err != nil {
 		return StagedTrack{}, fmt.Errorf("workdir: read vault track %d: %w", id, err)
@@ -234,12 +259,47 @@ func (s *Stager) stageOne(ctx context.Context, kind string, id int64, dir string
 	if strings.TrimSpace(rec.FilePath) == "" {
 		return StagedTrack{}, fmt.Errorf("%w: track %d has no file path", ErrTrackNotFound, id)
 	}
-	base := filepath.Base(rec.FilePath)
+	source, err := resolveStoredPath(vaultDir, rec.FilePath)
+	if err != nil {
+		return StagedTrack{}, err
+	}
+	base := filepath.Base(source)
 	if !strings.EqualFold(filepath.Ext(base), ".mka") {
 		return StagedTrack{}, fmt.Errorf("%w: track %d is not a .mka file: %s", ErrInvalidJob, id, rec.FilePath)
 	}
 	dst := filepath.Join(dir, fmt.Sprintf("%s-%d-%s", kind, id, base))
-	return copyVerified(id, rec.FilePath, dst, rec.SHA256)
+	return copyVerified(id, source, dst, rec.SHA256)
+}
+
+// vaultDir reads storage.paths.vault_dir. A missing section or empty value is
+// not an error here: a legacy absolute track path still stages without it, and
+// resolveStoredPath refuses only the relative shape that needs it.
+func (s *Stager) vaultDir(ctx context.Context) (string, error) {
+	raw, ok, err := s.settings.Get(ctx, settings.KeyStoragePaths)
+	if err != nil {
+		return "", fmt.Errorf("workdir: read storage.paths: %w", err)
+	}
+	if !ok {
+		return "", nil
+	}
+	var paths settings.StoragePaths
+	if err := json.Unmarshal(raw, &paths); err != nil {
+		return "", fmt.Errorf("workdir: decode storage.paths: %w", err)
+	}
+	return strings.TrimSpace(paths.VaultDir), nil
+}
+
+// resolveStoredPath maps a stored audio_tracks.file_path to the path to open.
+// Both shapes are read until the Organise Run converts a legacy row: a relative
+// path is joined to vault_dir, an absolute path is used unchanged.
+func resolveStoredPath(vaultDir, stored string) (string, error) {
+	if filepath.IsAbs(stored) {
+		return filepath.Clean(stored), nil
+	}
+	if strings.TrimSpace(vaultDir) == "" {
+		return "", fmt.Errorf("%w: track path %q is relative", ErrVaultNotConfigured, stored)
+	}
+	return filepath.Join(vaultDir, stored), nil
 }
 
 // copyVerified streams src into dst (which must not exist), hashing the bytes

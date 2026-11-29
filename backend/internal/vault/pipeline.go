@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -68,6 +69,10 @@ type Request struct {
 	// BaseName is the archived file's stem, e.g. "Spirited Away (2001)".
 	// The suffix ".<iso2>.mka" is appended by the writer.
 	BaseName string
+	// Folder is the vault-relative folder the archive belongs in, e.g.
+	// "movies/Shrek (2001)". Empty means the vault root. It comes from the arr
+	// projection, never from a naming template.
+	Folder string
 	// Language is the extracted track's language as ISO 639-1 or ISO 639-2/B
 	// (pol, pl, eng, en, ...). It is normalized to the ISO 639-1 filename
 	// suffix; a rare 3-letter code is kept when no 2-letter form exists.
@@ -169,9 +174,15 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 		return nil, fmt.Errorf("%w: staged path %s is not a regular file", ErrInvalidRequest, staged)
 	}
 
-	finalPath := filepath.Join(vaultDir, req.BaseName+"."+iso2+".mka")
-	if media.FolderPath == "" {
-		media.FolderPath = vaultDir
+	finalPath := naming.VaultPath(
+		filepath.Join(vaultDir, filepath.FromSlash(strings.TrimSpace(req.Folder))),
+		naming.Track{LangISO2: iso2},
+		req.BaseName,
+	)
+	archiveDir := filepath.Dir(finalPath)
+	storedPath, err := filepath.Rel(vaultDir, finalPath)
+	if err != nil || !within(vaultDir, finalPath) {
+		return nil, fmt.Errorf("%w: archive folder %q is outside %s", ErrInvalidRequest, req.Folder, vaultDir)
 	}
 
 	// Write-once: refuse an existing destination before copying anything, so a
@@ -186,7 +197,23 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 		return nil, err
 	}
 
-	digest, size, tempPath, err := w.copyToTemp(staged, vaultDir, info.Size())
+	// The destination folder is created before the temp copy, and the temp file
+	// lives in it so the publish is a same-directory rename. The containment
+	// check runs on the EvalSymlinks-resolved folder: a pre-existing symlinked
+	// subfolder must not publish outside VAULT_DIR (ADR-0024).
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		return nil, fmt.Errorf("vault: create archive folder %s: %w", archiveDir, err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(archiveDir)
+	if err != nil {
+		return nil, fmt.Errorf("vault: resolve archive folder %s: %w", archiveDir, err)
+	}
+	if !within(vaultDir, resolvedDir) {
+		return nil, fmt.Errorf("%w: archive folder %q resolves to %s, outside %s",
+			ErrInvalidRequest, req.Folder, resolvedDir, vaultDir)
+	}
+
+	digest, size, tempPath, err := w.copyToTemp(staged, archiveDir, info.Size())
 	if err != nil {
 		return nil, err
 	}
@@ -213,9 +240,9 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 	published = true
 	w.mu.Unlock()
 
-	if err := syncDir(vaultDir); err != nil {
+	if err := syncDir(archiveDir); err != nil {
 		return nil, fmt.Errorf("vault: fsync %s after publishing %s (sha256 %s): %w",
-			vaultDir, finalPath, digest, err)
+			archiveDir, finalPath, digest, err)
 	}
 	if err := os.Chmod(finalPath, 0o444); err != nil {
 		return nil, fmt.Errorf("vault: chmod 0444 %s (sha256 %s): %w", finalPath, digest, err)
@@ -243,7 +270,7 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 		LangISO3:          iso3,
 		Variant:           variantOrDefault(req.Variant),
 		IsOriginalLang:    req.IsOriginalLang,
-		FilePath:          finalPath,
+		FilePath:          storedPath,
 		SHA256:            digest,
 		Codec:             req.Codec,
 		Channels:          req.Channels,
@@ -433,6 +460,9 @@ func validateRequest(req Request, media store.VaultMediaRecord) error {
 	if err := validateBaseName(req.BaseName); err != nil {
 		return err
 	}
+	if err := validateFolder(req.Folder); err != nil {
+		return err
+	}
 	if strings.TrimSpace(req.Language) == "" {
 		return fmt.Errorf("%w: language is required", ErrInvalidRequest)
 	}
@@ -455,6 +485,29 @@ func validateRequest(req Request, media store.VaultMediaRecord) error {
 	case "dubbing", "lektor", "original", "standard", "commentary":
 	default:
 		return fmt.Errorf("%w: variant %q", ErrInvalidRequest, req.Variant)
+	}
+	return nil
+}
+
+// validateFolder accepts a vault-relative folder only. "" (and ".") mean the
+// vault root; an absolute path or a ".." escape is refused before anything is
+// created.
+func validateFolder(folder string) error {
+	folder = strings.TrimSpace(folder)
+	if folder == "" || folder == "." {
+		return nil
+	}
+	if filepath.IsAbs(folder) {
+		return fmt.Errorf("%w: folder %q must be vault-relative", ErrInvalidRequest, folder)
+	}
+	cleaned := filepath.Clean(folder)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: folder %q escapes the vault", ErrInvalidRequest, folder)
+	}
+	for _, part := range strings.Split(cleaned, string(filepath.Separator)) {
+		if part == ".." {
+			return fmt.Errorf("%w: folder %q escapes the vault", ErrInvalidRequest, folder)
+		}
 	}
 	return nil
 }

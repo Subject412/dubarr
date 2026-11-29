@@ -467,6 +467,14 @@ type ImportExtractionJob struct {
 	// TargetVideoPath is the file the extracted dub is destined for: the
 	// matched arr_library_cache row's target.
 	TargetVideoPath string
+	// MediaFolderPath is the matched arr_library_cache row's folder: the movie
+	// folder, or the show folder for an episode. The write path projects the
+	// vault folder from TargetVideoPath and uses this only as the title-folder
+	// hint. Empty when unmatched.
+	MediaFolderPath string
+	// EpisodeTitle is the matched episode's title, used by {Episode Title} in
+	// the archive stem. Empty when unmatched (a name is never invented).
+	EpisodeTitle string
 	// ForceIgnoreTagFilter is the operator's "approve without waiting for tags"
 	// intent, recorded on the queue row at approval. It wins over the gate where
 	// the sync job is born.
@@ -489,7 +497,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 	var (
 		job                               ImportExtractionJob
 		orig, title, mediaType, raw       sql.NullString
-		cacheTarget                       sql.NullString
+		cacheTarget, cacheFolder, epTitle sql.NullString
 		cacheID                           sql.NullInt64
 		year, tmdb, tvdb, season, episode sql.NullInt64
 	)
@@ -498,6 +506,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		       iq.selected_exports_json, iq.parsed_raw_json, alc.original_language_iso2,
 		       alc.title, alc.media_type, alc.year, alc.tmdb_id, alc.tvdb_id,
 		       alc.season_number, alc.episode_number, alc.target_file_path,
+		       alc.media_folder_path, alc.episode_title,
 		       iq.matched_library_cache_id
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
@@ -505,7 +514,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		ORDER BY iq.created_at, iq.id
 		LIMIT 1`).Scan(&job.ID, &job.SourceFilePath, &job.Filename, &job.FileSize,
 		&job.SelectedExports, &raw, &orig, &title, &mediaType, &year, &tmdb, &tvdb,
-		&season, &episode, &cacheTarget, &cacheID)
+		&season, &episode, &cacheTarget, &cacheFolder, &epTitle, &cacheID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ImportExtractionJob{}, false, nil
 	}
@@ -513,6 +522,8 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction: %w", err)
 	}
 	job.TargetVideoPath = cacheTarget.String
+	job.MediaFolderPath = cacheFolder.String
+	job.EpisodeTitle = epTitle.String
 	job.MatchedLibraryCacheID = cacheID.Int64
 	if payload := strings.TrimSpace(raw.String); raw.Valid && payload != "" && payload != "null" {
 		var doc map[string]json.RawMessage

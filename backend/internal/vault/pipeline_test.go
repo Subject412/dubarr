@@ -191,7 +191,7 @@ func TestWriteArchivesAtomicallyAndRecords(t *testing.T) {
 	).Scan(&mediaID, &filePath, &sum, &iso2, &iso3, &variant, &codec, &channels, &channelCount); err != nil {
 		t.Fatalf("read audio_tracks: %v", err)
 	}
-	if filePath != wantPath || sum != wantDigest || iso2 != "pl" || iso3 != "pol" ||
+	if filePath != "Spirited Away (2001).pl.mka" || sum != wantDigest || iso2 != "pl" || iso3 != "pol" ||
 		variant != "standard" || codec != "eac3" || channels != "5.1" || channelCount != 6 {
 		t.Errorf("audio_tracks row = (%q,%q,%q,%q,%q,%q,%q,%d), unexpected",
 			filePath, sum, iso2, iso3, variant, codec, channels, channelCount)
@@ -486,6 +486,186 @@ func TestWriteRealMatroskaIntegration(t *testing.T) {
 	}
 	if _, err := os.Stat(entry.Path); err != nil {
 		t.Errorf("archived real .mka missing: %v", err)
+	}
+}
+
+// TestWriteArchivesIntoTheProjectedFolder is the P5 write path: the folder
+// comes from the arr projection, the file name from the template stem, the
+// database records the vault-relative path, and the media row carries the
+// relative title-folder hint.
+func TestWriteArchivesIntoTheProjectedFolder(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "donor.pl.1.mka", []byte("foldered payload"))
+	req := baseRequest(staged)
+	req.Folder = "movies/Spirited Away (2001)"
+	req.BaseName = "Spirited Away (2001) [Dubbing EAC3 5.1]"
+	req.Media.FolderPath = "movies/Spirited Away (2001)"
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	wantRel := "movies/Spirited Away (2001)/Spirited Away (2001) [Dubbing EAC3 5.1].pl.mka"
+	wantPath := filepath.Join(h.vault, wantRel)
+	if entry.Path != wantPath {
+		t.Errorf("entry.Path = %q, want %q", entry.Path, wantPath)
+	}
+	if _, err := os.Stat(wantPath); err != nil {
+		t.Fatalf("archived file missing at the projected path: %v", err)
+	}
+
+	var filePath, mediaFolder string
+	if err := h.db.DB.QueryRow(`SELECT file_path FROM audio_tracks WHERE id = ?`, entry.ID).Scan(&filePath); err != nil {
+		t.Fatalf("read audio_tracks.file_path: %v", err)
+	}
+	if filePath != wantRel {
+		t.Errorf("file_path = %q, want the vault-relative %q", filePath, wantRel)
+	}
+	if err := h.db.DB.QueryRow(`SELECT vault_folder_path FROM vault_media`).Scan(&mediaFolder); err != nil {
+		t.Fatalf("read vault_media.vault_folder_path: %v", err)
+	}
+	if mediaFolder != "movies/Spirited Away (2001)" {
+		t.Errorf("vault_folder_path = %q, want the relative title folder", mediaFolder)
+	}
+	assertNoTemps(t, filepath.Dir(wantPath))
+}
+
+// TestWriteFallsBackToTheVaultRoot pins decision 4: a track whose arr target
+// cannot be derived is still archived, with its template stem, at the vault
+// root, and both stored paths stay vault-relative.
+func TestWriteFallsBackToTheVaultRoot(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "donor.pl.1.mka", []byte("root payload"))
+	req := baseRequest(staged)
+	req.Folder = ""
+	req.Media.FolderPath = ""
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	wantRel := "Spirited Away (2001).pl.mka"
+	if entry.Path != filepath.Join(h.vault, wantRel) {
+		t.Errorf("entry.Path = %q, want the vault root", entry.Path)
+	}
+	var filePath, mediaFolder string
+	if err := h.db.DB.QueryRow(`SELECT file_path FROM audio_tracks WHERE id = ?`, entry.ID).Scan(&filePath); err != nil {
+		t.Fatalf("read audio_tracks.file_path: %v", err)
+	}
+	if filePath != wantRel {
+		t.Errorf("file_path = %q, want %q", filePath, wantRel)
+	}
+	if err := h.db.DB.QueryRow(`SELECT vault_folder_path FROM vault_media`).Scan(&mediaFolder); err != nil {
+		t.Fatalf("read vault_media.vault_folder_path: %v", err)
+	}
+	if mediaFolder != "" {
+		t.Errorf("vault_folder_path = %q, want empty for the vault root", mediaFolder)
+	}
+	assertNoTemps(t, h.vault)
+}
+
+// TestWriteRefusesAFolderOutsideTheVault covers both escape shapes: a lexical
+// ../ path is refused before anything is made, and a pre-existing symlinked
+// folder that resolves outside the vault is refused before the temp copy.
+func TestWriteRefusesAFolderOutsideTheVault(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "donor.pl.1.mka", []byte("escape payload"))
+	for _, folder := range []string{"../outside", "movies/../../outside", "/absolute/path"} {
+		req := baseRequest(staged)
+		req.Folder = folder
+		if _, err := h.writer.Write(h.ctx, req); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("Write(folder %q) error = %v, want ErrInvalidRequest", folder, err)
+		}
+	}
+	var tracks int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
+		t.Fatalf("count tracks: %v", err)
+	}
+	if tracks != 0 {
+		t.Fatalf("audio_tracks rows = %d, want 0 after refused writes", tracks)
+	}
+
+	outside := t.TempDir()
+	if err := os.MkdirAll(h.vault, 0o755); err != nil {
+		t.Fatalf("create vault dir: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(h.vault, "escape")); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	req := baseRequest(staged)
+	req.Folder = "escape/Shrek (2001)"
+	if _, err := h.writer.Write(h.ctx, req); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Write(symlinked folder) error = %v, want ErrInvalidRequest", err)
+	}
+	final := filepath.Join(outside, "Shrek (2001)", req.BaseName+".pl.mka")
+	if _, err := os.Stat(final); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a symlinked folder published a file outside the vault: %v", err)
+	}
+	assertNoTemps(t, filepath.Join(outside, "Shrek (2001)"))
+}
+
+// TestWriteRefusesACollisionInsideTheProjectedFolder keeps write-once true in
+// a subfolder too: the existing archived file is never replaced.
+func TestWriteRefusesACollisionInsideTheProjectedFolder(t *testing.T) {
+	h := newHarness(t)
+	folder := "movies/Spirited Away (2001)"
+	first := h.stage(1, "first.pl.1.mka", []byte("first payload"))
+	req := baseRequest(first)
+	req.Folder = folder
+	if _, err := h.writer.Write(h.ctx, req); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	second := h.stage(2, "second.pl.1.mka", []byte("second payload"))
+	req2 := baseRequest(second)
+	req2.Folder = folder
+	if _, err := h.writer.Write(h.ctx, req2); !errors.Is(err, ErrCollision) {
+		t.Fatalf("second Write error = %v, want ErrCollision", err)
+	}
+	got, err := os.ReadFile(filepath.Join(h.vault, folder, "Spirited Away (2001).pl.mka"))
+	if err != nil || string(got) != "first payload" {
+		t.Fatalf("the archived file was replaced: %q %v", got, err)
+	}
+	var tracks int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
+		t.Fatalf("count tracks: %v", err)
+	}
+	if tracks != 1 {
+		t.Fatalf("audio_tracks rows = %d, want 1", tracks)
+	}
+	assertNoTemps(t, filepath.Join(h.vault, folder))
+}
+
+// TestWriteTempsBesideTheDestinationAndCleansThem pins the same-directory
+// rename: the temp file is created in the projected folder, and a failed
+// publish leaves no .dubarr-* file behind.
+func TestWriteTempsBesideTheDestinationAndCleansThem(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "donor.pl.1.mka", []byte("temp payload"))
+	req := baseRequest(staged)
+	req.Folder = "movies/Spirited Away (2001)"
+	folder := filepath.Join(h.vault, req.Folder)
+
+	var tempPath string
+	h.writer.renameFile = func(oldPath, newPath string) error {
+		tempPath = oldPath
+		return errors.New("injected rename failure")
+	}
+	if _, err := h.writer.Write(h.ctx, req); err == nil {
+		t.Fatal("Write succeeded despite the injected rename failure")
+	}
+	if tempPath == "" || filepath.Dir(tempPath) != folder {
+		t.Fatalf("temp file = %q, want it beside the destination in %s", tempPath, folder)
+	}
+	assertNoTemps(t, folder)
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatalf("read projected folder: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("projected folder holds %d entries after the failure, want none", len(entries))
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Fatalf("staged file removed on publish failure: %v", err)
 	}
 }
 

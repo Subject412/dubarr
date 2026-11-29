@@ -61,6 +61,13 @@ type parser interface {
 // real store.
 type identifyPoolFunc func(ctx context.Context, instanceID int64, mediaType, term string) ([]store.LibraryCandidate, error)
 
+// matchesByExternalIDFunc is the identity read beside the mirror ladder: at most
+// one lookup per identify, and only when arr's parse carries a usable id. It is
+// a field on Service for the same reason as identifyPoolFunc — the bound is a
+// promise, and only an injected counter can see a call that was never made
+// twice. Nil means the real store.
+type matchesByExternalIDFunc func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error)
+
 // candidatePool reads the synced library through the injected lookup, falling
 // back to the store itself.
 func (s *Service) candidatePool(ctx context.Context, instanceID int64, mediaType, term string) ([]store.LibraryCandidate, error) {
@@ -68,6 +75,15 @@ func (s *Service) candidatePool(ctx context.Context, instanceID int64, mediaType
 		return s.identifyPool(ctx, instanceID, mediaType, term)
 	}
 	return s.store.IdentifyCandidatePool(ctx, instanceID, mediaType, term)
+}
+
+// externalIDMatches reads the synced library by an arr-returned id through the
+// injected lookup, falling back to the store itself.
+func (s *Service) externalIDMatches(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+	if s.matchesByExternalID != nil {
+		return s.matchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+	return s.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 }
 
 // identifyRequest is the optional identify body: an operator-supplied release
@@ -95,9 +111,10 @@ type identifyCandidate struct {
 	MediaType      string  `json:"media_type"`
 	ExternalItemID int64   `json:"external_item_id"`
 	Confidence     float64 `json:"confidence"`
-	// MatchedBy names how the candidate was found: "parse" when arr's own
-	// parser named the title, "mirror" when the synced library was searched
-	// on the release's words alone.
+	// MatchedBy names how the candidate was found: "parse_id" when the row was
+	// found by an id arr returned, "parse" when arr's own parser named the
+	// title, "mirror" when the synced library was searched on the release's
+	// words alone.
 	MatchedBy string `json:"matched_by"`
 }
 
@@ -105,11 +122,18 @@ type identifyCandidate struct {
 // the instance recognised no title: an unparsable release, not a cold cache.
 // Error carries the human arr failure class when the parse call itself failed;
 // a name arr simply could not read is parsed=false with no error.
+//
+// TmdbID, TvdbID and ImdbID are the identifiers arr resolved for the media, so
+// the operator can see what the appliance knows. Zero and "" mean arr reported
+// none and are omitted from the JSON: an absent id is not "id 0".
 type identifyParse struct {
 	Parsed     bool    `json:"parsed"`
 	Title      string  `json:"title"`
 	Year       int     `json:"year"`
 	Quality    string  `json:"quality"`
+	TmdbID     int     `json:"tmdb_id,omitempty"`
+	TvdbID     int     `json:"tvdb_id,omitempty"`
+	ImdbID     string  `json:"imdb_id,omitempty"`
 	Confidence float64 `json:"confidence"`
 	Error      string  `json:"error,omitempty"`
 }
@@ -117,6 +141,12 @@ type identifyParse struct {
 type identifyResponse struct {
 	Parse      identifyParse       `json:"parse"`
 	Candidates []identifyCandidate `json:"candidates"`
+	// IDLookup is the lookup verdict, not the id presence: true means arr
+	// returned an id the mirror can be read by, so an empty candidate list is
+	// "not synced". Ids present with IDLookup false means the ids cannot
+	// identify one library item (an episode with no coordinates). Without it
+	// the UI cannot tell those two apart.
+	IDLookup bool `json:"id_lookup"`
 }
 
 type matchResponse struct {
@@ -151,7 +181,7 @@ func writeAPIKindsError(w http.ResponseWriter, status int, message, code string,
 
 // handleIdentify parses the release with arr and returns the ranked candidates.
 //
-//	200 {"parse": {...}, "candidates": [...]}
+//	200 {"parse": {...}, "candidates": [...], "id_lookup": false}
 //	400 the {id} is not a positive integer, the body is malformed, code
 //	    "invalid_kind" the body kind is not radarr|sonarr, or there is no
 //	    release name to parse
@@ -258,6 +288,9 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 		Title:      parsed.Title,
 		Year:       parsed.Year,
 		Quality:    parsed.Quality,
+		TmdbID:     parsed.TmdbID,
+		TvdbID:     parsed.TvdbID,
+		ImdbID:     parsed.ImdbID,
 		Confidence: parsed.Confidence,
 	}
 	var (
@@ -273,9 +306,32 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The mirror is searched whether or not arr could parse the release, because
-	// the unparsable names are the ones the operator needs help with. Parse wins
-	// a tie: it matched the release, the mirror matched a substring.
+	// the unparsable names are the ones the operator needs help with. An arr id
+	// outranks the parser's own title, and the title outranks the mirror: the id
+	// identifies the media, the parse matched the release, the mirror matched a
+	// substring.
 	mediaType := s.identifyMediaType(row, kind)
+
+	// An id arr returned is an identifier, not a spelling (ADR-0014), so it is
+	// looked up in the synced mirror before any title is compared. The lookup is
+	// skipped when the parse call failed: the verdict is then unknown, and a
+	// partly-read id would be a guess dressed up as evidence.
+	idCandidates := []identifyCandidate{}
+	idLookup := false
+	if parseErr == nil {
+		if externalID := identityFromParse(parsed, mediaType); identityPresent(externalID) {
+			idLookup = true
+			rows, err := s.externalIDMatches(ctx, row.InstanceID, mediaType, externalID)
+			if err != nil {
+				// arr answered, so this is the mirror failing to answer: a
+				// server fault, never a 502.
+				writeError(w, http.StatusInternalServerError, "could not search the library")
+				return
+			}
+			idCandidates = identityCandidates(rows)
+		}
+	}
+
 	parseCandidates := []identifyCandidate{}
 	if parsed.Parsed {
 		pool, err := s.candidatePool(ctx, row.InstanceID, mediaType, poolTerm(parsed.Title))
@@ -290,7 +346,7 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not search the library")
 		return
 	}
-	candidates := mergeIdentifyCandidates(parseCandidates, mirrorCandidates)
+	candidates := mergeIdentifyCandidates(idCandidates, parseCandidates, mirrorCandidates)
 
 	// An arr failure is the answer only when the mirror had nothing to offer: a
 	// response that carries a usable match is never a 502, and an empty one is
@@ -300,7 +356,7 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, identifyResponse{Parse: parseView, Candidates: candidates})
+	writeJSON(w, http.StatusOK, identifyResponse{Parse: parseView, Candidates: candidates, IDLookup: idLookup})
 }
 
 // handleMatch persists the operator's pick and reports the donor state the donor
@@ -725,19 +781,84 @@ func (s *Service) rankMirrorCandidates(ctx context.Context, instanceID int64, me
 	return []identifyCandidate{}, nil
 }
 
-// mergeIdentifyCandidates puts the parse hits first, in their ranked order, then
-// the mirror hits the parse did not already offer, and caps the total.
+// identityFromParse builds the mirror lookup key from an arr parse verdict. It is
+// the one place "what counts as an id" is decided, so identify and auto-match
+// cannot drift: the ids are borrowed from arr (ADR-0014), never re-derived from
+// the release name.
+//
+// A movie is keyed by tmdb, then imdb. An episode is keyed by tvdb plus the
+// coordinates arr named, and carries no imdb id: a series imdb id identifies no
+// episode even when the coordinates are known, so it is reported but never
+// looked up.
+func identityFromParse(parsed arr.ParseResult, mediaType string) store.LibraryExternalID {
+	switch mediaType {
+	case "movie":
+		return store.LibraryExternalID{
+			TmdbID: int64(parsed.TmdbID),
+			ImdbID: strings.TrimSpace(parsed.ImdbID),
+		}
+	case "episode":
+		return store.LibraryExternalID{
+			TvdbID:  int64(parsed.TvdbID),
+			Season:  parsed.SeasonNumber,
+			Episode: parsed.EpisodeNumber,
+		}
+	default:
+		return store.LibraryExternalID{}
+	}
+}
+
+// identityPresent reports whether id names something the mirror can be looked up
+// by, which is a stricter question than "the verdict has one of the fields": a
+// movie needs a tmdb or an imdb id, and an episode needs a tvdb id plus a named
+// coordinate (season 0 is a real coordinate — specials; 0/0 is "arr named none").
+func identityPresent(id store.LibraryExternalID) bool {
+	if id.TmdbID > 0 || strings.TrimSpace(id.ImdbID) != "" {
+		return true
+	}
+	return id.TvdbID > 0 && (id.Season > 0 || id.Episode > 0)
+}
+
+// identityCandidates turns the mirror rows an arr id named into candidates. An id
+// is an identifier, not a spelling, so every hit scores 1 and skips
+// scoreCandidate: a row arr named cannot be dropped because its title disagrees
+// with the release name.
+func identityCandidates(rows []store.LibraryCandidate) []identifyCandidate {
+	out := make([]identifyCandidate, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, identifyCandidate{
+			LibraryCacheID: row.ID,
+			Title:          row.Title,
+			Year:           row.Year,
+			MediaType:      row.MediaType,
+			ExternalItemID: row.ExternalItemID,
+			Confidence:     1,
+			MatchedBy:      "parse_id",
+		})
+	}
+	return out
+}
+
+// mergeIdentifyCandidates merges the candidate lists in evidence order — the
+// arr-id hits, then the parse hits, then the mirror hits — dedupes by library
+// cache id and caps the total. The first list to offer a row wins it, so a row an
+// arr-returned id named keeps its confidence 1 and its parse_id label even when a
+// later search found it too.
 //
 // The limit is the first thing the loop body checks, not the last: a check after
-// the append only leaves the call that filled the list, so a parse that already
-// returned the whole cap would still receive one mirror row on top of it.
-func mergeIdentifyCandidates(parse, mirror []identifyCandidate) []identifyCandidate {
-	out := make([]identifyCandidate, 0, len(parse)+len(mirror))
-	seen := make(map[int64]struct{}, len(parse))
-	appendAll := func(items []identifyCandidate) {
-		for _, item := range items {
+// the append only leaves the call that filled the list, so a list that already
+// returned the whole cap would still receive one row per later list on top of it.
+func mergeIdentifyCandidates(lists ...[]identifyCandidate) []identifyCandidate {
+	total := 0
+	for _, list := range lists {
+		total += len(list)
+	}
+	out := make([]identifyCandidate, 0, total)
+	seen := make(map[int64]struct{}, total)
+	for _, list := range lists {
+		for _, item := range list {
 			if len(out) >= identifyCandidateLimit {
-				return
+				return out
 			}
 			if _, ok := seen[item.LibraryCacheID]; ok {
 				continue
@@ -746,8 +867,6 @@ func mergeIdentifyCandidates(parse, mirror []identifyCandidate) []identifyCandid
 			out = append(out, item)
 		}
 	}
-	appendAll(parse)
-	appendAll(mirror)
 	return out
 }
 

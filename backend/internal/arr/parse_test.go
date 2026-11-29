@@ -247,6 +247,159 @@ func TestParseSonarrNormalisesShape(t *testing.T) {
 	}
 }
 
+// TestParseRadarrRetainsMovieIDs pins the live Minions and Monsters case: the
+// resolved movie object carries the ids even though the release-name parser
+// spelled the title differently, so the identifiers are what identity can use.
+func TestParseRadarrRetainsMovieIDs(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:      "Minions and Monsters",
+			MovieTitle: "Minions & Monsters",
+			Year:       2026,
+			TmdbID:     1315772,
+			ImdbID:     " tt1234567 ",
+			Quality:    "Bluray-1080p",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewRadarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRadarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if res.Title != "Minions and Monsters" || res.Year != 2026 {
+		t.Errorf("title/year = %q (%d), want the parsed Minions and Monsters (2026)", res.Title, res.Year)
+	}
+	if res.TmdbID != 1315772 {
+		t.Errorf("TmdbID = %d, want 1315772", res.TmdbID)
+	}
+	if res.ImdbID != "tt1234567" {
+		t.Errorf("ImdbID = %q, want the trimmed tt1234567", res.ImdbID)
+	}
+	if !res.Parsed || res.Confidence != 1 {
+		t.Errorf("Parsed/Confidence = %v/%v, want true/1", res.Parsed, res.Confidence)
+	}
+	if len(res.Raw) == 0 {
+		t.Error("Raw is empty, want the untouched body")
+	}
+}
+
+// TestParseRadarrRetainsIDsWithoutParsedMovieInfo pins a payload where only the
+// resolved movie is present: the title fallback still names the media, and the
+// ids are kept alongside.
+func TestParseRadarrRetainsIDsWithoutParsedMovieInfo(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			MovieTitle: "Minions & Monsters",
+			Year:       2026,
+			TmdbID:     1315772,
+			ImdbID:     "tt1234567",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewRadarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRadarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Minions.and.Monsters.2026.PL.DUB.1080p.mkv")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if res.Title != "Minions & Monsters" || res.Year != 2026 {
+		t.Errorf("title/year = %q (%d), want the movie fallback Minions & Monsters (2026)", res.Title, res.Year)
+	}
+	if res.TmdbID != 1315772 || res.ImdbID != "tt1234567" {
+		t.Errorf("ids = tmdb %d / imdb %q, want 1315772 / tt1234567", res.TmdbID, res.ImdbID)
+	}
+}
+
+// TestParseSonarrRetainsSeriesTvdbID pins Sonarr's resolved series object: the
+// tvdb id and the diagnostic imdb id ride along with the episode coordinates.
+func TestParseSonarrRetainsSeriesTvdbID(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   "The Expanse",
+			SeriesYear:    2015,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+			TvdbID:        280619,
+			ImdbID:        "tt3230854",
+			Quality:       "WEBDL-1080p",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "The.Expanse.S01E02.1080p.WEB-DL")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if res.Title != "The Expanse" || res.Year != 2015 {
+		t.Errorf("title/year = %q (%d), want The Expanse (2015)", res.Title, res.Year)
+	}
+	if res.TvdbID != 280619 {
+		t.Errorf("TvdbID = %d, want 280619", res.TvdbID)
+	}
+	if res.ImdbID != "tt3230854" {
+		t.Errorf("ImdbID = %q, want tt3230854", res.ImdbID)
+	}
+	if res.SeasonNumber != 1 || res.EpisodeNumber != 2 {
+		t.Errorf("coordinates = S%dE%d, want S1E2", res.SeasonNumber, res.EpisodeNumber)
+	}
+}
+
+// TestParseWithoutIDsStaysZero pins that no id is invented and that the
+// confidence scale is untouched: title 0.5, +0.3 year, +0.2 quality.
+func TestParseWithoutIDsStaysZero(t *testing.T) {
+	cases := []struct {
+		name  string
+		fx    arrmock.ParseResponse
+		conf  float64
+		title string
+	}{
+		{name: "empty verdict", fx: arrmock.ParseResponse{}, conf: 0, title: ""},
+		{name: "title only", fx: arrmock.ParseResponse{Title: "Shrek"}, conf: 0.5, title: "Shrek"},
+		{name: "title and year", fx: arrmock.ParseResponse{Title: "Shrek", Year: 2001}, conf: 0.8, title: "Shrek"},
+		{name: "title, year and quality", fx: arrmock.ParseResponse{Title: "Shrek", Year: 2001, Quality: "Bluray-1080p"}, conf: 1, title: "Shrek"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			srv := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{Parse: tc.fx})
+			defer srv.Close()
+
+			c, err := arr.NewRadarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("NewRadarrClient: %v", err)
+			}
+			res, err := c.Parse(ctx, "Shrek.2001.1080p.BluRay.x264-GRP")
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if res.Title != tc.title {
+				t.Errorf("Title = %q, want %q", res.Title, tc.title)
+			}
+			if res.Confidence != tc.conf {
+				t.Errorf("Confidence = %v, want %v", res.Confidence, tc.conf)
+			}
+			if res.TmdbID != 0 || res.TvdbID != 0 || res.ImdbID != "" {
+				t.Errorf("ids = %d/%d/%q, want 0/0/\"\"", res.TmdbID, res.TvdbID, res.ImdbID)
+			}
+		})
+	}
+}
+
 // TestParseErrorModel pins that parse fails through the shared error model on
 // both products, each at its own base, so the identify route can classify it,
 // and that the API key never appears in an error.

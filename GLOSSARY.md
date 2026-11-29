@@ -182,11 +182,15 @@ The machine-readable reason a card is not ready: no match, no target file, missi
 _Avoid_: reason, error code
 
 **Identify**:
-An operator-initiated lookup that returns ranked candidates for a queue card: first what the card's own arr instance parses from the release name, then what dubarr's own mirror matches by name. Identify only suggests; a separate explicit pick persists the match, and the server never chooses on the operator's behalf. A name the parser cannot read still yields mirror candidates — a release-name convention the parser rejects must not leave the operator with an empty screen.
+An operator-initiated lookup that returns ranked candidates for a queue card. The order is: the mirror item carrying the identifier the arr's parse returned (`tmdbId`, then `imdbId`; `tvdbId` plus season/episode), then what the parser's title matches, then what dubarr's own mirror matches by name. Identify only suggests; a separate explicit pick persists the match, and the server never chooses on the operator's behalf. A name the parser cannot read still yields mirror candidates — a release-name convention the parser rejects must not leave the operator with an empty screen.
 _Avoid_: guess
 
+**Parse ID Match**:
+An identify candidate found by the identifier the arr returned, recorded as `matched_by: parse_id` and scored 1. It is offered first, cannot be displaced by a title score, and can be picked even when the parsed title and the mirrored title are spelled differently — `Minions and Monsters` pairs with `Minions & Monsters` through `tmdbId 1315772`.
+_Avoid_: tmdb match, id match
+
 **Automatic Match**:
-A match written without the operator, only when exactly one candidate is exact: movie title and year, or episode title and season/episode (with the parsed year absent or equal to the series year). It is recorded as `exact`, never overwrites a manual match, never picks a tie, and an operator pick may replace it — approval stays explicit.
+A match written without the operator. When the arr returned an identifier it pairs by it — movie `tmdbId` then `imdbId`, episode `tvdbId` plus season/episode — and only falls back to movie title and year or episode title and season/episode when no identifier is present. It requires exactly one candidate, never overwrites a manual match, never picks a tie, and an operator pick may replace it — approval stays explicit.
 _Avoid_: auto-identify, fuzzy match
 
 **Mirror Match**:

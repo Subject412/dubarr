@@ -304,14 +304,7 @@ func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSu
 	}
 	view.TargetLanguagesKnown = len(view.TargetLanguages) > 0
 
-	observation := donor.Observation{
-		HasRow:       true,
-		Status:       store.ImportStatus(row.Status),
-		Matched:      row.Matched,
-		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
-		MediaType:    matchedOrParsedMediaType(row),
-		TargetExists: row.Matched && isRegularFile(row.TargetPath),
-	}
+	observation := donorObservationFor(row)
 	var decisions []donor.TrackDecision
 	if donor.NeedsProbe(observation) {
 		probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
@@ -334,6 +327,22 @@ func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSu
 	view.State = donor.Derive(observation)
 	view.Reason = donorReason(view.State, row, decisions)
 	return view
+}
+
+// donorObservationFor builds the one donor.Observation for a queue row: the
+// persisted status, whether it carries a library identity, the media type that
+// decides its park, and whether the matched target is a real file. Everything
+// the probe supplies (Tracks, DonorUnreadable) is left to the caller, so a test
+// and the listing project the same row the same way.
+func donorObservationFor(row store.ImportCandidateSummary) donor.Observation {
+	return donor.Observation{
+		HasRow:       true,
+		Status:       store.ImportStatus(row.Status),
+		Matched:      row.Matched,
+		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
+		MediaType:    matchedOrParsedMediaType(row),
+		TargetExists: row.Matched && isRegularFile(row.TargetPath),
+	}
 }
 
 // matchedOrParsedMediaType resolves which media type decides a row's park. A

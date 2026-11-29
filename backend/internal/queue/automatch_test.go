@@ -376,19 +376,6 @@ func TestRetryUnmatchedRotatesThroughWindows(t *testing.T) {
 	}
 }
 
-// donorObservation folds a queue summary into the donor observation, the same
-// shape the listing projection builds: no probe here, so Tracks stays nil.
-func donorObservation(summary store.ImportCandidateSummary) donor.Observation {
-	return donor.Observation{
-		HasRow:       true,
-		Status:       store.ImportStatus(summary.Status),
-		Matched:      summary.Matched,
-		Identity:     donor.IdentityOutcome(summary.IdentityOutcome),
-		MediaType:    matchedOrParsedMediaType(summary),
-		TargetExists: summary.Matched && summary.TargetPath != "",
-	}
-}
-
 // TestAutoMatchRecordsNotInLibrary is the resting case the Donors page shows:
 // arr proved a title+year, the synced mirror has no row for it, and the row
 // stays pending and unmatched with the parsed identity recorded.
@@ -414,7 +401,7 @@ func TestAutoMatchRecordsNotInLibrary(t *testing.T) {
 		got.ParsedMediaType != "movie" {
 		t.Fatalf("identity = %+v, want not_in_library with the parsed title/year", got)
 	}
-	if state := donor.Derive(donorObservation(got)); state != donor.StateNotInLibrary {
+	if state := donor.Derive(donorObservationFor(got)); state != donor.StateNotInLibrary {
 		t.Errorf("Derive = %q, want %q", state, donor.StateNotInLibrary)
 	}
 }
@@ -440,7 +427,7 @@ func TestAutoMatchRecordsAmbiguous(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityAmbiguous) || got.ParsedTitle != "Shrek" {
 		t.Fatalf("identity = %+v, want ambiguous with the parsed title", got)
 	}
-	if state := donor.Derive(donorObservation(got)); state != donor.StateNotIdentified {
+	if state := donor.Derive(donorObservationFor(got)); state != donor.StateNotIdentified {
 		t.Errorf("Derive = %q, want %q (a tie still needs the operator)", state, donor.StateNotIdentified)
 	}
 }
@@ -534,7 +521,7 @@ func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "episode" || got.ParsedTitle != "The Show" {
 		t.Fatalf("identity = %+v, want exact/episode with the series title", got)
 	}
-	if state := donor.Derive(donorObservation(got)); state != donor.StateSeriesUnsupported {
+	if state := donor.Derive(donorObservationFor(got)); state != donor.StateSeriesUnsupported {
 		t.Errorf("Derive = %q, want %q", state, donor.StateSeriesUnsupported)
 	}
 }
@@ -619,7 +606,7 @@ func TestRetryUnmatchedHealsNotInLibrary(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityExact) {
 		t.Errorf("identity outcome = %q, want exact after the heal", got.IdentityOutcome)
 	}
-	if state := donor.Derive(donorObservation(got)); state == donor.StateNotInLibrary {
+	if state := donor.Derive(donorObservationFor(got)); state == donor.StateNotInLibrary {
 		t.Errorf("Derive = %q, the healed row is still resting as not_in_library", state)
 	}
 }

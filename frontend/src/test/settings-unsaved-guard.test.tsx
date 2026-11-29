@@ -1,0 +1,298 @@
+import { act, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { Route, Routes } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AppShell } from '../components/AppShell'
+import { SettingsPage } from '../pages/Settings'
+import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+
+const OUTPUT_DIR = '/deliver'
+
+const SETTINGS = {
+  'storage.paths': {
+    watch_dir: '/watch',
+    vault_dir: '/vault',
+    work_dir: '/work',
+    output_dir: OUTPUT_DIR,
+    media_roots: [],
+  },
+  'mux.options': { output_mode: 'replace' },
+}
+
+/**
+ * `current` is echoed back on PUT, the way the real endpoint applies the map
+ * and replaces the whole envelope, so a save re-seeds every card.
+ */
+function mockFetch(): ReturnType<typeof vi.fn> {
+  let current: Record<string, unknown> = { ...SETTINGS }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/api/auth/me')) {
+      return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+    }
+    if (url.includes('/api/settings/arr')) {
+      return jsonResponse({ instances: [] })
+    }
+    if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
+      const body = JSON.parse(String(init?.body)) as { settings: Record<string, unknown> }
+      current = { ...current, ...body.settings }
+      return jsonResponse({ settings: current })
+    }
+    if (url.includes('/api/settings')) {
+      return jsonResponse({ settings: current })
+    }
+    return jsonResponse({ error: 'unexpected' }, 404)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+function renderShell(route = '/settings') {
+  return renderWithProviders(
+    <Routes>
+      <Route element={<AppShell />}>
+        <Route path="/" element={<p>home page</p>} />
+        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/library" element={<p>library page</p>} />
+      </Route>
+    </Routes>,
+    { route },
+  )
+}
+
+function submenu() {
+  const element = document.getElementById('settings-submenu')
+  expect(element).not.toBeNull()
+  return element as HTMLElement
+}
+
+/** Sidebar and mobile nav both render a Library link; either is a route link. */
+function libraryLink(): HTMLElement {
+  const links = screen.getAllByRole('link', { name: 'Library' })
+  expect(links.length).toBeGreaterThan(0)
+  return links[0]
+}
+
+async function waitForSettings() {
+  expect(await screen.findByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+  expect(await screen.findByLabelText('Watch folder')).toBeInTheDocument()
+}
+
+async function typeWatchFolder(user: ReturnType<typeof userEvent.setup>) {
+  const watch = await screen.findByLabelText('Watch folder')
+  await user.clear(watch)
+  await user.type(watch, '/draft/watch')
+  return watch
+}
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return []
+      }
+    },
+  )
+  Element.prototype.scrollIntoView = vi.fn()
+})
+
+afterEach(() => {
+  window.history.replaceState({}, '', '/')
+})
+
+describe('settings unsaved-changes guard', () => {
+  it('navigates freely while nothing is dirty', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    await user.click(libraryLink())
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('asks before leaving a dirty page and Stay keeps the draft', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.queryByText('library page')).toBeNull()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+
+    await user.click(screen.getByRole('button', { name: 'Stay' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+  })
+
+  it('treats both Enter and Escape as Stay', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+  })
+
+  it('Leave discards the drafts and completes the navigation', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
+  })
+
+  it('keeps the flag when another card is saved', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(screen.getByLabelText('Save Mux options'))
+    await waitFor(() => expect(screen.getByText('saved')).toBeInTheDocument())
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+  })
+
+  it('clears the flag when the dirty card is saved', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(screen.getByLabelText('Save Storage paths'))
+    await waitFor(() => expect(screen.getByText('saved')).toBeInTheDocument())
+
+    await user.click(libraryLink())
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('never blocks the category links on the same page', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(within(submenu()).getByRole('link', { name: 'Mux options' }))
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await waitFor(() =>
+      expect(within(submenu()).getByRole('link', { name: 'Mux options' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      ),
+    )
+    expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
+  })
+
+  it('counts an unsaved *arr API key as an unsaved edit', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    // A typed API key is the most valuable unsaved text on the page.
+    const radarrKey = screen.getAllByLabelText('API key')[0]
+    await user.type(radarrKey, 'secret-draft-key')
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.queryByText('library page')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Stay' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getAllByLabelText('API key')[0]).toHaveValue('secret-draft-key')
+  })
+
+  it('warns the browser only while dirty', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    const dirtyEvent = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(dirtyEvent)
+    expect(dirtyEvent.defaultPrevented).toBe(true)
+
+    await user.click(screen.getByLabelText('Save Storage paths'))
+    await waitFor(() => expect(screen.getByText('saved')).toBeInTheDocument())
+
+    const cleanEvent = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(cleanEvent)
+    expect(cleanEvent.defaultPrevented).toBe(false)
+  })
+
+  it('undoes browser back while dirty, and Stay keeps the page', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Stay' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+  })
+
+  it('Leave after browser back lands on the destination', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Leave' }))
+
+    expect(await screen.findByText('home page')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
+  })
+})

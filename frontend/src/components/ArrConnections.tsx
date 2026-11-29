@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ArrConnection,
   ArrConnectionKind,
@@ -48,9 +48,12 @@ function arrSaveNeedsTest(baseUrl: string, apiKey: string, storedBaseUrl?: strin
 function ArrConnectionCard({
   kind,
   connection,
+  onDirtyChange,
 }: {
   kind: ArrConnectionKind
   connection?: ArrConnection
+  /** Reports this card's dirty transitions to the panel's aggregate. */
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const label = arrKindLabel(kind)
   const port = ARR_DEFAULT_PORT[kind]
@@ -79,6 +82,13 @@ function ArrConnectionCard({
     setApiKey('')
   }, [connection, dirty])
   // oxlint-enable react/set-state-in-effect
+
+  // Typing a base URL, an API key or flipping `enabled` marks the card dirty;
+  // a successful save or remove clears it. Report the transition so the panel
+  // can aggregate both cards into one page-level flag.
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
 
   const onSave = async () => {
     if (saveStep !== 'idle') return
@@ -306,10 +316,40 @@ function ArrConnectionCard({
 
 /**
  * Both connection cards plus the list query. The two cards share one cached
- * query, so a save in either refreshes both masks.
+ * query, so a save in either refreshes both masks. Each card reports its own
+ * dirty state; the panel reports `count > 0`, so saving one card cannot clear
+ * the other's flag.
  */
-export function ArrConnectionsPanel() {
+export function ArrConnectionsPanel({
+  onDirtyChange,
+}: {
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const connections = useArrConnections()
+  const [dirtyKinds, setDirtyKinds] = useState<ReadonlySet<ArrConnectionKind>>(() => new Set())
+
+  const markDirty = useCallback((kind: ArrConnectionKind, dirty: boolean) => {
+    setDirtyKinds((current) => {
+      if (current.has(kind) === dirty) return current
+      const next = new Set(current)
+      if (dirty) next.add(kind)
+      else next.delete(kind)
+      return next
+    })
+  }, [])
+
+  // One stable handler per card, so a re-render does not re-report.
+  const cardDirtyHandlers = useMemo(
+    () =>
+      Object.fromEntries(
+        ARR_KINDS.map((kind) => [kind, (dirty: boolean) => markDirty(kind, dirty)] as const),
+      ) as Record<ArrConnectionKind, (dirty: boolean) => void>,
+    [markDirty],
+  )
+
+  useEffect(() => {
+    onDirtyChange?.(dirtyKinds.size > 0)
+  }, [dirtyKinds, onDirtyChange])
 
   // Be tolerant of a proxy/mocked body without `instances`. The cards render
   // while the list is still in flight so their fields and help are available
@@ -325,6 +365,7 @@ export function ArrConnectionsPanel() {
             key={kind}
             kind={kind}
             connection={instances.find((candidate) => candidate.kind === kind)}
+            onDirtyChange={cardDirtyHandlers[kind]}
           />
         ))}
       </div>
@@ -333,11 +374,15 @@ export function ArrConnectionsPanel() {
 }
 
 /** Settings card for the shared section registry (nav + page title). */
-export function ArrConnectionsSection() {
+export function ArrConnectionsSection({
+  onDirtyChange,
+}: {
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const { title, description } = settingsSection('arr.connections')
   return (
     <Card id={settingsSectionId('arr.connections')} title={title} description={description}>
-      <ArrConnectionsPanel />
+      <ArrConnectionsPanel onDirtyChange={onDirtyChange} />
     </Card>
   )
 }

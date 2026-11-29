@@ -1111,6 +1111,44 @@ func TestWatchFilesDedupesCanonicalAlias(t *testing.T) {
 	}
 }
 
+// TestWatchFilesSharesOneVaultReadPerTitle pins the shape of the page's one
+// batched vault read: two queue rows matched to the same library target
+// contribute a single id, so the IN list binds one placeholder for the title and
+// both donors still report its languages.
+func TestWatchFilesSharesOneVaultReadPerTitle(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+
+	for _, name := range []string{"first-donor.mkv", "second-donor.mkv"} {
+		path := writeWatchFile(t, watchDir, name, 1)
+		h.linkCandidate(t, h.insertCandidate(t, path, "completed", 1), cacheID)
+	}
+
+	rows, err := (&store.Store{DB: h.db}).ListImportCandidates(context.Background())
+	if err != nil {
+		t.Fatalf("ListImportCandidates: %v", err)
+	}
+	if got := vaultCacheIDs(rows); !slices.Equal(got, []int64{cacheID}) {
+		t.Fatalf("vault cache ids = %v, want one id for the shared title", got)
+	}
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	if len(body.Items) != 2 {
+		t.Fatalf("items = %d, want both donors", len(body.Items))
+	}
+	for _, item := range body.Items {
+		if item.Candidate == nil {
+			t.Fatalf("%s: candidate = nil", item.Path)
+		}
+		if !slices.Equal(item.Candidate.VaultLanguages, []string{"en", "pl"}) {
+			t.Errorf("%s vault languages = %v, want the shared title's tracks", item.Path, item.Candidate.VaultLanguages)
+		}
+	}
+}
+
 // TestWatchFilesScanErrorIsHuman pins each root failure to one short sentence,
 // never a Go error chain. The per-file case reports a count.
 func TestWatchFilesScanErrorIsHuman(t *testing.T) {

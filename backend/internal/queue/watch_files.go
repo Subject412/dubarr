@@ -176,20 +176,12 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	// canonical path. Rows for paths that no longer exist are simply never
 	// looked up: the walk decides what is rendered.
 	byPath := make(map[string]store.ImportCandidateSummary, len(rows))
-	cacheIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		byPath[row.SourceFilePath] = row
-		// Every matched row contributes its library id, whatever its status: an
-		// approved, completed or failed row still shows the languages the vault
-		// holds for the title it produced. The batched read is idempotent, so a
-		// repeated id across two donors of one title costs nothing.
-		if row.Matched && row.MatchedLibraryCacheID > 0 {
-			cacheIDs = append(cacheIDs, row.MatchedLibraryCacheID)
-		}
 	}
 	// One batched vault read for the whole page, never one per file: the
 	// selection only needs the languages the vault holds for each title.
-	vault, err := s.store.VaultTracksForLibraryIDs(r.Context(), cacheIDs)
+	vault, err := s.store.VaultTracksForLibraryIDs(r.Context(), vaultCacheIDs(rows))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
 		return
@@ -231,6 +223,28 @@ func (s *Service) watchDir(r *http.Request) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(paths.WatchDir), nil
+}
+
+// vaultCacheIDs is the arr_library_cache id list the page's one batched vault
+// read needs: one id per matched row, in first-seen order and without
+// duplicates. Every status contributes, because an approved, completed or failed
+// row still shows the languages the vault holds for the title it produced (#190
+// part 2). Two donors of one title share an id, and binding it twice would spend
+// a second SQL variable for an answer the map merges anyway.
+func vaultCacheIDs(rows []store.ImportCandidateSummary) []int64 {
+	ids := make([]int64, 0, len(rows))
+	seen := make(map[int64]struct{}, len(rows))
+	for _, row := range rows {
+		if !row.Matched || row.MatchedLibraryCacheID <= 0 {
+			continue
+		}
+		if _, duplicate := seen[row.MatchedLibraryCacheID]; duplicate {
+			continue
+		}
+		seen[row.MatchedLibraryCacheID] = struct{}{}
+		ids = append(ids, row.MatchedLibraryCacheID)
+	}
+	return ids
 }
 
 // donorView is the shared projection of one queue row: the donor state, its

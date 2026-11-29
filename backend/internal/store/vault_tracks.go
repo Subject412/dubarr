@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // VaultMediaRecord identifies the movie/series row an archived audio track
@@ -281,13 +280,30 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 // parked today, so the map may be empty for them.
 func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) (map[int64]map[string]int64, error) {
 	out := make(map[int64]map[string]int64, len(cacheIDs))
-	if len(cacheIDs) == 0 {
+	ids := uniqueIDs(cacheIDs)
+	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, 0, len(cacheIDs))
+	// Chunked so a page never approaches SQLite's bind-variable ceiling; each
+	// chunk adds to the same map, so the answer is independent of the splits.
+	const chunk = 300
+	for start := 0; start < len(ids); start += chunk {
+		end := start + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := s.readVaultTracksForLibraryIDs(ctx, ids[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// readVaultTracksForLibraryIDs runs the batched read for one chunk of ids and
+// merges the rows into out.
+func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64, out map[int64]map[string]int64) error {
 	args := make([]any, 0, len(cacheIDs))
 	for _, id := range cacheIDs {
-		placeholders = append(placeholders, "?")
 		args = append(args, id)
 	}
 	query := `
@@ -314,11 +330,11 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 		       OR (alc.media_type = 'episode'
 		           AND at.season_number = alc.season_number
 		           AND at.episode_number = alc.episode_number))
-		WHERE alc.id IN (` + strings.Join(placeholders, ", ") + `)
+		WHERE alc.id IN (` + placeholders(len(cacheIDs)) + `)
 		ORDER BY at.id`
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: read vault tracks for library ids: %w", err)
+		return fmt.Errorf("store: read vault tracks for library ids: %w", err)
 	}
 	defer rows.Close()
 
@@ -329,7 +345,7 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 			trackID int64
 		)
 		if err := rows.Scan(&cacheID, &lang, &trackID); err != nil {
-			return nil, fmt.Errorf("store: scan vault track for library ids: %w", err)
+			return fmt.Errorf("store: scan vault track for library ids: %w", err)
 		}
 		langs := out[cacheID]
 		if langs == nil {
@@ -340,9 +356,9 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 		langs[lang] = trackID
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: iterate vault tracks for library ids: %w", err)
+		return fmt.Errorf("store: iterate vault tracks for library ids: %w", err)
 	}
-	return out, nil
+	return nil
 }
 
 // VaultTracksForTarget is the single-title convenience over the batched read,

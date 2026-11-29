@@ -9,7 +9,9 @@ import {
 import { useOrganiseApply, useOrganisePreview, useOrganiseRuns, useVault } from '../lib/hooks'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 
-function formatBytes(bytes: number): string {
+/** Human bytes; an unknown size (null on the wire) is an em dash, not "0 B". */
+function formatBytes(bytes: number | null): string {
+  if (bytes === null) return '—'
   if (bytes < 1024) return `${bytes} B`
   const units = ['KiB', 'MiB', 'GiB', 'TiB']
   let value = bytes / 1024

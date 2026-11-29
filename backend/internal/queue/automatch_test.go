@@ -538,6 +538,56 @@ func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
 	}
 }
 
+// TestEnqueueAutoMatchCarriesEveryScanTrigger is one scan pass recording two
+// files: the first trigger starts the worker, the second arrives while it is
+// still running, and both rows must still end with an identity. The old
+// single-flight latch dropped the second trigger silently, leaving that row
+// not_identified until the next library pass — or for ever if the operator
+// matched it by hand meanwhile.
+func TestEnqueueAutoMatchCarriesEveryScanTrigger(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	minions := h.seedUnmatchedCandidate(t, "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4")
+	shrek := h.seedUnmatchedCandidate(t, "Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv")
+
+	source := func(id int64) string {
+		var path string
+		if err := h.db.QueryRow(`SELECT source_file_path FROM import_queue WHERE id = ?`, id).Scan(&path); err != nil {
+			t.Fatalf("read source path for %d: %v", id, err)
+		}
+		return path
+	}
+	// Hold the first match open so the second trigger definitely arrives while
+	// the worker is running: that is the shape a scan pass produces.
+	h.srv.SetDelay(50 * time.Millisecond)
+	h.svc.EnqueueAutoMatch(context.Background(), source(minions))
+	h.svc.EnqueueAutoMatch(context.Background(), source(shrek))
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		minionsSummary := h.queueSummary(t, minions)
+		shrekSummary := h.queueSummary(t, shrek)
+		if minionsSummary.IdentityOutcome != "" && shrekSummary.IdentityOutcome != "" {
+			if minionsSummary.IdentityOutcome != string(donor.IdentityNotInLibrary) ||
+				shrekSummary.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+				t.Errorf("identities = minions:%q shrek:%q, want both %q",
+					minionsSummary.IdentityOutcome, shrekSummary.IdentityOutcome, donor.IdentityNotInLibrary)
+			}
+			if got := len(h.srv.ParseRequests()); got != 2 {
+				t.Errorf("parse requests = %d, want one per new row", got)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("identity after the deadline: minions=%q shrek=%q (parse requests %v)",
+				minionsSummary.IdentityOutcome, shrekSummary.IdentityOutcome, h.srv.ParseRequests())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestRetryUnmatchedHealsNotInLibrary is the recovery path: the title is absent
 // from the mirror on the first pass, then a library pass adds it and the retry
 // persists the exact match, moving the row out of not_in_library.

@@ -210,36 +210,73 @@ func (s *Service) AutoMatchPath(ctx context.Context, sourcePath string) error {
 	return s.AutoMatch(ctx, id)
 }
 
+// autoMatchQueueCap bounds the ingest triggers waiting behind a running match.
+// Files arrive at human rates, so the cap is a runaway guard rather than a
+// throughput knob: past it, the trigger is logged and left to RetryUnmatched.
+const autoMatchQueueCap = 64
+
 // EnqueueAutoMatch runs AutoMatchPath as a single-flight background task and
 // returns immediately, so the ingest hook (the watch scan loop) never waits on
 // an arr parse: a slow instance would otherwise delay recording the next
 // dropped file.
 //
-// At most one match runs at a time. A trigger that arrives while one is running
-// is dropped, not queued: the next library pass retries every unmatched pending
-// row anyway (RetryUnmatched), so a dropped ingest is covered without an
-// unbounded goroutine fan-out. Errors and panics are logged; they never reach
-// the scanner.
+// At most one match runs at a time, but a trigger that arrives while one is
+// running is queued, not dropped: a scan pass commonly records several files,
+// and losing every trigger after the first would leave those rows without an
+// identity until the next library pass — or for ever if the operator matched
+// one manually in the meantime. The one worker drains the queue in order, so
+// there is still no goroutine fan-out. Errors and panics are logged; they never
+// reach the scanner.
 //
-// The task runs on ctx as passed: the scan loop's context cancels it at
+// The worker runs on ctx as passed: the scan loop's context cancels it at
 // shutdown, which is the desired lifetime for this best-effort work.
 func (s *Service) EnqueueAutoMatch(ctx context.Context, sourcePath string) {
-	if !s.autoMatchRunning.CompareAndSwap(false, true) {
+	s.autoMatchMu.Lock()
+	if s.autoMatchRunning {
+		if len(s.autoMatchQueue) >= autoMatchQueueCap {
+			s.autoMatchMu.Unlock()
+			slog.Default().Warn("queue auto-match: trigger queue full, leaving this row to the library-pass retry",
+				"component", "queue", "source_path", sourcePath, "cap", autoMatchQueueCap)
+			return
+		}
+		s.autoMatchQueue = append(s.autoMatchQueue, sourcePath)
+		s.autoMatchMu.Unlock()
 		return
 	}
-	go func() {
-		defer s.autoMatchRunning.Store(false)
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Default().Warn("queue auto-match: background task panicked",
-					"component", "queue", "source_path", sourcePath, "panic", r)
-			}
-		}()
+	s.autoMatchRunning = true
+	s.autoMatchMu.Unlock()
+	go s.drainAutoMatches(ctx, sourcePath)
+}
+
+// drainAutoMatches is the single worker behind EnqueueAutoMatch: it matches the
+// path it was started with, then every trigger queued meanwhile. The mutex
+// covers the running flag and the queue together, so a trigger either joins the
+// queue or starts a new worker, never both and never neither.
+func (s *Service) drainAutoMatches(ctx context.Context, sourcePath string) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Default().Warn("queue auto-match: background task panicked",
+				"component", "queue", "source_path", sourcePath, "panic", r)
+		}
+		s.autoMatchMu.Lock()
+		s.autoMatchRunning = false
+		s.autoMatchMu.Unlock()
+	}()
+	for {
 		if err := s.AutoMatchPath(ctx, sourcePath); err != nil {
 			slog.Default().Warn("queue auto-match: background task failed",
 				"component", "queue", "source_path", sourcePath, "error", err)
 		}
-	}()
+		s.autoMatchMu.Lock()
+		if len(s.autoMatchQueue) == 0 {
+			s.autoMatchRunning = false
+			s.autoMatchMu.Unlock()
+			return
+		}
+		sourcePath = s.autoMatchQueue[0]
+		s.autoMatchQueue = s.autoMatchQueue[1:]
+		s.autoMatchMu.Unlock()
+	}
 }
 
 // RetryUnmatched re-runs AutoMatch over one bounded window of pending rows that

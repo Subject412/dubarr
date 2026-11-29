@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,10 +56,13 @@ type Service struct {
 	// with. Nil means the store; a test injects a counter to observe the
 	// mirror ladder's bound.
 	identifyPool identifyPoolFunc
-	// autoMatchRunning is the single-flight latch of EnqueueAutoMatch: at most
-	// one background ingest match runs at a time, so a scan pass never piles up
-	// goroutines behind a slow arr.
-	autoMatchRunning atomic.Bool
+	// autoMatchMu guards the ingest-match worker: autoMatchRunning says one is
+	// draining, and autoMatchQueue holds the triggers that arrived while it ran.
+	// One worker processes them in order, so a scan pass never piles up
+	// goroutines behind a slow arr and no trigger is silently dropped.
+	autoMatchMu      sync.Mutex
+	autoMatchRunning bool
+	autoMatchQueue   []string
 	// retryCursor is the last unmatched row id RetryUnmatched visited, so the
 	// post-pass retry rotates through a large backlog instead of re-examining
 	// the same oldest window. Process-local by design (no migration): a restart

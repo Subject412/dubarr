@@ -14,7 +14,7 @@
 //	watch.options      watch-folder scan cadence and stability window
 //	arr.options        Radarr/Sonarr polling cadence
 //	arr.connections    Radarr/Sonarr instances (API keys live in internal/secrets)
-//	vault.naming       arr-style vault file name patterns and the season folder
+//	vault.naming       arr-style vault file name patterns
 //
 // mux/watch/arr sections are an extension of the original key list: the spec
 // only names the first five, but the settled defaults for the mux output mode,
@@ -463,9 +463,6 @@ type ArrConnections struct {
 const (
 	DefaultMovieTemplate   = "{Title} ({Year}) [{Variant} {Codec} {Channels}]"
 	DefaultEpisodeTemplate = "{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}]"
-	// DefaultSeasonFolder is the season subfolder inside a show's folder. A
-	// blank value means "keep episodes beside the show folder".
-	DefaultSeasonFolder = "Season {Season:00}"
 )
 
 // VaultNaming is the vault.naming section: the patterns that decide the *stem*
@@ -481,8 +478,30 @@ const (
 type VaultNaming struct {
 	MovieTemplate   string `json:"movie_template"`
 	EpisodeTemplate string `json:"episode_template"`
-	// SeasonFolder is rendered per episode; blank disables the subfolder.
-	SeasonFolder string `json:"season_folder"`
+}
+
+// UnmarshalJSON refuses the retired season_folder by name before the strict
+// decode: the vault folder now follows the arr library, whose path already
+// carries "Season 01", so a second knob could only disagree with it.
+//
+// The plain decode still runs with DisallowUnknownFields, because an
+// UnmarshalJSON method on the field type would otherwise let every other
+// unknown key through.
+func (v *VaultNaming) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for name := range fields {
+		if strings.EqualFold(name, "season_folder") {
+			return errors.New("season_folder is no longer a setting: the vault folder now follows the arr library, whose path already carries the season; remove the key")
+		}
+	}
+	type plain VaultNaming
+	aux := struct{ *plain }{plain: (*plain)(v)}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	return dec.Decode(&aux)
 }
 
 // Store reads and writes settings sections on the shared database handle.
@@ -594,7 +613,6 @@ func Defaults(dataDir string) map[string]any {
 		KeyVaultNaming: VaultNaming{
 			MovieTemplate:   DefaultMovieTemplate,
 			EpisodeTemplate: DefaultEpisodeTemplate,
-			SeasonFolder:    DefaultSeasonFolder,
 		},
 	}
 }
@@ -654,8 +672,8 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, err
 // absence has to be materialized as the agreed default here too.
 //
 // It also canonicalises sections that lost a field: languages.policy,
-// security.options and mux.options must not keep serving a retired key from a
-// row stored before it was deleted.
+// security.options, mux.options and vault.naming must not keep serving a
+// retired key from a row stored before it was deleted.
 func serveable(key, value string) json.RawMessage {
 	raw := json.RawMessage(value)
 	switch key {
@@ -728,6 +746,34 @@ func serveable(key, value string) json.RawMessage {
 			return raw
 		}
 		var p MuxOptions
+		if err := json.Unmarshal(cleaned, &p); err != nil {
+			return raw
+		}
+		blob, err := json.Marshal(p)
+		if err != nil {
+			return raw
+		}
+		return blob
+	case KeyVaultNaming:
+		// A row written before season_folder was retired still carries it,
+		// and VaultNaming.UnmarshalJSON refuses it by name, so the key is
+		// dropped before decoding. Re-marshalling the current schema then
+		// guarantees the API never serves a setting that no longer exists.
+		// The stored row is left untouched.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return raw // a malformed legacy row keeps its raw bytes
+		}
+		for name := range fields {
+			if strings.EqualFold(name, "season_folder") {
+				delete(fields, name)
+			}
+		}
+		cleaned, err := json.Marshal(fields)
+		if err != nil {
+			return raw
+		}
+		var p VaultNaming
 		if err := json.Unmarshal(cleaned, &p); err != nil {
 			return raw
 		}
@@ -1652,32 +1698,17 @@ func validateArrConnections(p *ArrConnections) error {
 // naming.Validate is refused here, with the section and field named, and the
 // stored row is left untouched.
 //
-// Trimming is the only rewriting performed: a blank season folder is a
-// meaningful value ("no subfolder"), so it is preserved as blank rather than
-// defaulted, while the two file patterns must be present and render something.
+// Trimming is the only rewriting performed. The two patterns must be present
+// and render something; the folder is not derived from a template any more.
 func validateVaultNaming(p *VaultNaming) error {
 	p.MovieTemplate = strings.TrimSpace(p.MovieTemplate)
 	p.EpisodeTemplate = strings.TrimSpace(p.EpisodeTemplate)
-	p.SeasonFolder = strings.TrimSpace(p.SeasonFolder)
 
 	if err := naming.Validate(p.MovieTemplate); err != nil {
 		return fmt.Errorf("movie_template: %w", err)
 	}
 	if err := naming.Validate(p.EpisodeTemplate); err != nil {
 		return fmt.Errorf("episode_template: %w", err)
-	}
-	if p.SeasonFolder == "" {
-		// Blank = "keep episodes beside the show folder".
-		return nil
-	}
-	// A season folder is one directory name, never a path: a separator here
-	// would either escape the media folder or be silently flattened by the
-	// cleaner, and both are surprises an operator should not get on save.
-	if strings.ContainsAny(p.SeasonFolder, `/\`) {
-		return errors.New("season_folder must be a single folder name, not a path")
-	}
-	if err := naming.Validate(p.SeasonFolder); err != nil {
-		return fmt.Errorf("season_folder: %w", err)
 	}
 	return nil
 }

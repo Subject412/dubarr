@@ -41,12 +41,12 @@ var (
 const organiseTimeLayout = "2006-01-02 15:04:05"
 
 // VaultTrackPlanRow is one archived track as the organiser sees it: the track
-// row, its vault_media catalog row, and the episode title the arr mirror knows
-// for (season, episode).
+// row, its vault_media catalog row, and the arr mirror row that names the same
+// title (target video path, arr media folder, episode title).
 //
-// EpisodeTitle is empty when the mirror has no row — a name is never invented
-// from the release name (ADR-0014), so the token renders empty and the cleanup
-// removes the separator it leaves behind.
+// The arr target is empty when the mirror has no matching row or that row has
+// no local file path; the organiser then reports no_arr_target and moves
+// nothing rather than guessing a layout (ADR-0014).
 type VaultTrackPlanRow struct {
 	TrackID   int64
 	MediaID   int64
@@ -60,10 +60,15 @@ type VaultTrackPlanRow struct {
 	Channels  string
 	LangISO2  string
 	FilePath  string
-	// MediaFolderPath is vault_media.vault_folder_path: the folder Dubarr
-	// already owns, never re-derived from a template.
-	MediaFolderPath string
-	EpisodeTitle    string
+	// ArrTargetPath is the matched arr_library_cache.target_file_path: the
+	// local target video the vault folder is projected from. It is never a
+	// substitute for the archived track's own path.
+	ArrTargetPath string
+	// ArrMediaFolderPath is the matched arr_library_cache.media_folder_path:
+	// the movie folder, or the show folder for an episode. It is only the
+	// TitleFolder hint; the projected track folder comes from ArrTargetPath.
+	ArrMediaFolderPath string
+	EpisodeTitle       string
 	// TMDBID and TVDBID come from vault_media (the row the organiser already
 	// reads); IMDBID comes from the arr mirror, scoped to the media's own kind
 	// (movie rows for a movie, episode rows for a series) and preferring the
@@ -98,20 +103,10 @@ func (s *Store) VaultTrackPlanRows(ctx context.Context, mediaType string, ids []
 	sb.WriteString(`
 		SELECT t.id, m.id, m.media_type, m.title, COALESCE(m.year, 0),
 		       t.season_number, t.episode_number, t.variant, t.codec, t.channels,
-		       t.lang_iso2, t.file_path, m.vault_folder_path,
+		       t.lang_iso2, t.file_path,
+		       COALESCE(alc.target_file_path, ''), COALESCE(alc.media_folder_path, ''),
 		       COALESCE(m.tmdb_id, 0), COALESCE(m.tvdb_id, 0),
-		       COALESCE((
-		           SELECT c.episode_title
-		             FROM arr_library_cache c
-		            WHERE c.media_type = 'episode'
-		              AND c.season_number = t.season_number
-		              AND c.episode_number = t.episode_number
-		              AND c.episode_title IS NOT NULL
-		              AND c.episode_title <> ''
-		              AND ((m.tvdb_id IS NOT NULL AND c.tvdb_id = m.tvdb_id)
-		                OR (m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id))
-		            ORDER BY c.id DESC
-		            LIMIT 1), '') AS episode_title,
+		       COALESCE(alc.episode_title, ''),
 		       -- The IMDb id is scoped to the row's own kind and its own id pair. The
 		       -- media's type decides which cache rows can own its id (vault_media
 		       -- 'series' is mirrored as 'episode' rows, never 'series'), so a movie
@@ -135,7 +130,24 @@ func (s *Store) VaultTrackPlanRows(ctx context.Context, mediaType string, ids []
 		                     c.id DESC
 		            LIMIT 1), '') AS imdb_id
 		  FROM audio_tracks t
-		  JOIN vault_media m ON m.id = t.vault_media_id`)
+		  JOIN vault_media m ON m.id = t.vault_media_id
+		  -- The one mirror row a track's projection may read: same kind, same
+		  -- id pair, and (for an episode) the same season and episode. The
+		  -- survivor rule is migration 0006's: the newest observation first, a
+		  -- row never observed last, then the highest cache id. A NULL
+		  -- season_number compares as NULL and matches nothing, which is the
+		  -- documented "no_arr_target rather than guess" answer.
+		  LEFT JOIN arr_library_cache alc ON alc.id = (
+		      SELECT c.id
+		        FROM arr_library_cache c
+		       WHERE c.media_type = CASE m.media_type WHEN 'movie' THEN 'movie' ELSE 'episode' END
+		         AND ((m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id)
+		           OR (m.tvdb_id IS NOT NULL AND c.tvdb_id = m.tvdb_id))
+		         AND (m.media_type = 'movie'
+		              OR (c.season_number = t.season_number
+		                  AND c.episode_number = t.episode_number))
+		       ORDER BY c.last_seen_at IS NULL, c.last_seen_at DESC, c.id DESC
+		       LIMIT 1)`)
 	if mediaType != "all" {
 		sb.WriteString(` WHERE m.media_type = ?`)
 		args = append(args, mediaType)
@@ -169,7 +181,7 @@ func (s *Store) VaultTrackPlanRows(ctx context.Context, mediaType string, ids []
 		)
 		if err := rows.Scan(&row.TrackID, &row.MediaID, &row.MediaType, &row.Title,
 			&row.Year, &season, &episode, &row.Variant, &row.Codec, &row.Channels,
-			&row.LangISO2, &row.FilePath, &row.MediaFolderPath,
+			&row.LangISO2, &row.FilePath, &row.ArrTargetPath, &row.ArrMediaFolderPath,
 			&row.TMDBID, &row.TVDBID, &row.EpisodeTitle, &row.IMDBID); err != nil {
 			return nil, fmt.Errorf("store: scan vault organise plan row: %w", err)
 		}
@@ -217,6 +229,27 @@ func UpdateTrackPathsTx(ctx context.Context, tx *sql.Tx, updates []TrackPathUpda
 		}
 		if n != 1 {
 			return fmt.Errorf("%w: track %d", ErrTrackPathChanged, u.TrackID)
+		}
+	}
+	return nil
+}
+
+// VaultMediaFolderUpdate is one vault_media.vault_folder_path refresh: the
+// relative title-folder hint an apply records after re-deriving it from arr.
+type VaultMediaFolderUpdate struct {
+	MediaID int64
+	Folder  string
+}
+
+// UpdateVaultMediaFoldersTx refreshes the diagnostic folder hint inside the
+// caller's transaction. It is never an input to naming: the next plan derives
+// the destination from the arr target again and only the display hint changes.
+func UpdateVaultMediaFoldersTx(ctx context.Context, tx *sql.Tx, updates []VaultMediaFolderUpdate) error {
+	for _, u := range updates {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE vault_media SET vault_folder_path = ? WHERE id = ?`,
+			u.Folder, u.MediaID); err != nil {
+			return fmt.Errorf("store: refresh vault media %d folder: %w", u.MediaID, err)
 		}
 	}
 	return nil

@@ -245,7 +245,7 @@ func (w *Worker) Start(ctx context.Context) {
 // reapStale removes sync staging directories older than boot. Failures are
 // logged: a leftover directory must never keep the worker from draining.
 func (w *Worker) reapStale(boot time.Time) {
-	stager, err := workdir.New(w.workDir, w.store)
+	stager, err := workdir.New(w.workDir, w.store, w.settings)
 	if err != nil {
 		w.logf("syncworker: startup reap skipped: %v", err)
 		return
@@ -1209,7 +1209,7 @@ func withinDir(root, target string) bool {
 // cleanup removes {WORK_DIR}/jobs/{id}/ once a job finishes. Cleanup errors are
 // logged; the job outcome is already recorded.
 func (w *Worker) cleanup(jobID int64) {
-	stager, err := workdir.New(w.workDir, w.store)
+	stager, err := workdir.New(w.workDir, w.store, w.settings)
 	if err != nil {
 		w.logf("syncworker: job %d cleanup: %v", jobID, err)
 		return

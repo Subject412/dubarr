@@ -533,7 +533,7 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 		ids = append(ids, sib.ID)
 	}
 
-	stager, err := workdir.New(workDir, s.store)
+	stager, err := workdir.New(workDir, s.store, s.settings)
 	if err != nil {
 		return analysisRun{}, err
 	}

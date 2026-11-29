@@ -8,7 +8,6 @@ import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 const NAMING = {
   movie_template: '{Title} ({Year}) [{Variant} {Codec} {Channels}]',
   episode_template: '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}]',
-  season_folder: 'Season {Season:00}',
 }
 
 const SETTINGS = { 'vault.naming': NAMING }
@@ -43,7 +42,10 @@ describe('vault naming settings (#47)', () => {
     const movie = screen.getByLabelText('Movie file name')
     expect(movie).toHaveValue(NAMING.movie_template)
     expect(screen.getByLabelText('Episode file name')).toHaveValue(NAMING.episode_template)
-    expect(screen.getByLabelText('Season folder')).toHaveValue(NAMING.season_folder)
+    expect(screen.queryByLabelText('Season folder')).toBeNull()
+    expect(screen.getByTestId('vault-naming-preview')).toHaveTextContent(
+      'The folder comes from your Radarr or Sonarr library',
+    )
     expect(screen.getByLabelText('Naming style')).toHaveValue('arr')
 
     fireEvent.change(movie, { target: { value: '{Title} ({Year})' } })
@@ -57,7 +59,6 @@ describe('vault naming settings (#47)', () => {
     expect(body.settings['vault.naming']).toEqual({
       movie_template: '{Title} ({Year})',
       episode_template: NAMING.episode_template,
-      season_folder: NAMING.season_folder,
     })
   })
 
@@ -108,16 +109,6 @@ describe('vault naming settings (#47)', () => {
     expect(within(screen.getByTestId('vault-naming-episode')).queryByRole('alert')).toBeNull()
   })
 
-  it('refuses a season folder that is a path, against the season folder field', async () => {
-    await renderSettings()
-
-    fireEvent.change(screen.getByLabelText('Season folder'), { target: { value: 'Season/02' } })
-
-    expect(within(screen.getByTestId('vault-naming-season')).getByRole('alert')).toHaveTextContent(
-      'single folder name',
-    )
-  })
-
   it('TestCustomIsNotASelectablePreset: the default patterns offer exactly the three presets', async () => {
     await renderSettings()
 
@@ -157,7 +148,6 @@ describe('vault naming settings (#47)', () => {
     expect(screen.getByLabelText('Episode file name')).toHaveValue(
       '{Title} - S{Season:00}E{Episode:00}',
     )
-    expect(screen.getByLabelText('Season folder')).toHaveValue('Season {Season:00}')
     expect(select).toHaveValue('title_year')
     expect(within(select).queryByRole('option', { name: 'Custom (edited)' })).toBeNull()
   })
@@ -175,7 +165,6 @@ describe('vault naming settings (#47)', () => {
     expect(screen.getByLabelText('Episode file name')).toHaveValue(
       '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}] [{TvdbId} {ImdbId}]',
     )
-    expect(screen.getByLabelText('Season folder')).toHaveValue('Season {Season:00}')
 
     // The movie sample carries TMDB and IMDb ids but no TVDB id; the episode
     // sample carries TVDB and IMDb. Both render the ids they have.
@@ -183,8 +172,7 @@ describe('vault naming settings (#47)', () => {
       'Spirited Away (2001) [Dubbing EAC3 5.1] [129 tt0245429].pl.mka',
     )
     const episodePreview = screen.getByTestId('vault-naming-preview-episode')
-    expect(episodePreview).toHaveTextContent('Season 02/')
-    expect(episodePreview).toHaveTextContent(
+    expect(episodePreview.textContent).toBe(
       'The Office - S02E03 - Office Olympics [Lektor EAC3 2.0] [81189 tt0386676].pl.mka',
     )
 

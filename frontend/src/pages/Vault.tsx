@@ -1,5 +1,11 @@
-import { useState } from 'react'
-import { ApiError, type VaultItem, type VaultOrganiseRunFile, type VaultPlanFile, type VaultPlanResponse } from '../lib/api'
+import { Fragment, useState } from 'react'
+import {
+  ApiError,
+  type VaultItem,
+  type VaultOrganiseRunFile,
+  type VaultPlanFile,
+  type VaultPlanResponse,
+} from '../lib/api'
 import { useOrganiseApply, useOrganisePreview, useOrganiseRuns, useVault } from '../lib/hooks'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 
@@ -27,7 +33,58 @@ function createdLabel(created: string): string {
   return created.replace('T', ' ').replace(/\.\d+Z?$/, '')
 }
 
+/**
+ * The four location states, translated. An unknown code (a newer server) shows
+ * no badge rather than a raw identifier; `in_place` is the quiet case.
+ */
+const LOCATION_TEXT: Record<
+  string,
+  { label: string; tone: 'success' | 'warning' | 'neutral' }
+> = {
+  in_place: { label: 'In place', tone: 'success' },
+  needs_organise: { label: 'Needs organising', tone: 'warning' },
+  no_arr_target: { label: 'No arr target', tone: 'neutral' },
+  outside_media_roots: { label: 'Outside media roots', tone: 'neutral' },
+}
+
+/**
+ * Where one archived track sits relative to its projected path. Paths are
+ * vault-relative; the legacy-absolute note is the `path_shape` diagnostic.
+ */
+function VaultLocation({ item }: { item: VaultItem }) {
+  const state = item.location_state
+  const known = state ? LOCATION_TEXT[state] : undefined
+  return (
+    <div className="space-y-1">
+      {known && <Badge tone={known.tone}>{known.label}</Badge>}
+      {state === 'needs_organise' && item.expected_path && (
+        <p className="break-all font-mono text-[11px] text-zinc-400">
+          <span aria-hidden="true">→ </span>
+          <span>{item.expected_path}</span>
+        </p>
+      )}
+      {state === 'no_arr_target' && (
+        <p className="text-[11px] text-zinc-500">
+          The arr library has no file for this track, so it will not be moved.
+        </p>
+      )}
+      {state === 'outside_media_roots' && (
+        <p className="text-[11px] text-zinc-500">
+          The arr target is outside your media roots. Add the folder in Settings → Storage paths,
+          then preview again.
+        </p>
+      )}
+      {item.path_shape === 'legacy_absolute' && (
+        <p className="text-[11px] text-amber-300/80">
+          Stored path is legacy absolute; the next apply rewrites it relative.
+        </p>
+      )}
+    </div>
+  )
+}
+
 function VaultRow({ item }: { item: VaultItem }) {
+  const storedPath = item.path ?? ''
   return (
     <tr
       data-testid={`vault-item-${item.id}`}
@@ -37,6 +94,11 @@ function VaultRow({ item }: { item: VaultItem }) {
         <p className="truncate font-mono text-xs text-zinc-200" title={item.filename}>
           {item.filename}
         </p>
+        {storedPath !== '' && (
+          <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500" title={storedPath}>
+            {storedPath}
+          </p>
+        )}
         {item.source_release_name && (
           <p className="mt-1 truncate text-[11px] text-zinc-500" title={item.source_release_name}>
             donor {item.source_release_name}
@@ -50,6 +112,9 @@ function VaultRow({ item }: { item: VaultItem }) {
         <p className="mt-0.5 text-[11px] uppercase tracking-wider text-zinc-500">
           {mediaHeading(item)}
         </p>
+      </td>
+      <td className="max-w-[18rem] px-4 py-3 align-top">
+        <VaultLocation item={item} />
       </td>
       <td className="px-4 py-3 align-top">
         <div className="flex flex-wrap gap-1">
@@ -91,6 +156,10 @@ function countRenames(count: number): string {
   return `${count} ${count === 1 ? 'rename' : 'renames'}`
 }
 
+function countRewrites(count: number): string {
+  return `${count} ${count === 1 ? 'path fix' : 'path fixes'}`
+}
+
 /**
  * The plan's conflicts in words. `kind` is a machine name (`PlanConflict.Kind`),
  * so the UI never parses the server's sentence; an unknown kind still gets a
@@ -118,7 +187,7 @@ const CONFLICT_TEXT: Record<string, { plan: string; row: string }> = {
 /** What one plan row would do, in the operator's words. */
 function rowOutcome(file: VaultPlanFile): {
   label: string
-  tone: 'accent' | 'neutral' | 'danger'
+  tone: 'accent' | 'neutral' | 'danger' | 'warning'
   detail: string
 } {
   if (file.conflict) {
@@ -128,10 +197,69 @@ function rowOutcome(file: VaultPlanFile): {
       detail: CONFLICT_TEXT[file.conflict]?.row ?? 'This name cannot be used.',
     }
   }
+  // The reason vocabulary is closed; a row that is not a move says why.
+  switch (file.reason) {
+    case 'no_arr_target':
+      return {
+        label: 'No arr target',
+        tone: 'neutral',
+        detail: 'The arr library has no file for this track, so it will not be moved.',
+      }
+    case 'outside_media_roots':
+      return {
+        label: 'Outside media roots',
+        tone: 'neutral',
+        detail:
+          'The arr target is outside your media roots, so this track will not be moved. Add the folder in Settings → Storage paths.',
+      }
+    case 'path_shape':
+      return {
+        label: 'Path only',
+        tone: 'neutral',
+        detail:
+          'Already in place: the stored path is rewritten relative to the vault folder; the file does not move.',
+      }
+  }
   if (!file.changed) {
     return { label: 'will not move', tone: 'neutral', detail: 'Already matches the pattern.' }
   }
+  if (file.reason === 'folder_and_stem') {
+    return {
+      label: 'will move',
+      tone: 'accent',
+      detail: 'The arr folder and the naming pattern both change the path.',
+    }
+  }
+  if (file.reason === 'folder_moved') {
+    return {
+      label: 'will move',
+      tone: 'accent',
+      detail: 'The arr folder moved; the file name stays the same.',
+    }
+  }
   return { label: 'will move', tone: 'accent', detail: 'The name comes from your pattern.' }
+}
+
+/** One planned rename row: now, after, and what happens. */
+function PlanRow({ file }: { file: VaultPlanFile }) {
+  const outcome = rowOutcome(file)
+  return (
+    <tr
+      data-testid={`plan-row-${file.track_id}`}
+      className="border-b border-ink-800/70 last:border-0"
+    >
+      <td className="max-w-[18rem] px-4 py-3 align-top">
+        <p className="break-all font-mono text-xs text-zinc-200">{file.source}</p>
+      </td>
+      <td className="max-w-[22rem] px-4 py-3 align-top">
+        <p className="break-all font-mono text-xs text-zinc-200">{file.destination}</p>
+      </td>
+      <td className="px-4 py-3 align-top">
+        <Badge tone={outcome.tone}>{outcome.label}</Badge>
+        <p className="mt-1 text-xs text-zinc-500">{outcome.detail}</p>
+      </td>
+    </tr>
+  )
 }
 
 /** The deepest folder every destination shares — the confirmation's "inside …". */
@@ -353,6 +481,9 @@ export function VaultPage() {
 
   const items = vault.data?.items ?? []
   const runRows = runs.data?.items ?? []
+  const needsOrganise = vault.data?.needs_organise ?? 0
+  const noArrTarget = vault.data?.no_arr_target ?? 0
+  const outsideMediaRoots = vault.data?.outside_media_roots ?? 0
 
   const runPreview = () => {
     setDone('')
@@ -375,6 +506,18 @@ export function VaultPage() {
   }
 
   const planId = plan?.plan_id
+  const planTitles = plan?.titles ?? []
+  const planWarnings = plan?.warnings ?? []
+  const planFiles = plan?.files ?? []
+  const rewrittenPaths = plan?.impact.rewritten_paths ?? 0
+  const skippedTracks = plan?.impact.skipped ?? 0
+  const groupedTrackIDs = new Set(planTitles.flatMap((title) => title.track_ids))
+  const filesByTrack = new Map(planFiles.map((file) => [file.track_id, file]))
+  const applyLabel = plan
+    ? plan.impact.renamed > 0
+      ? `Apply ${countRenames(plan.impact.renamed)}`
+      : `Apply ${countRewrites(rewrittenPaths)}`
+    : 'Apply changes'
   const blockedReason = !plan
     ? 'Preview first — nothing here is a plan yet.'
     : plan.conflicts.length > 0
@@ -382,8 +525,8 @@ export function VaultPage() {
       : planId === undefined
         ? // No plan_id means the server will not accept this plan: preview again.
           'This preview cannot be applied. Press Preview changes again.'
-        : plan.impact.renamed === 0
-          ? 'Every file already matches the pattern, so there is nothing to move.'
+        : plan.impact.renamed === 0 && rewrittenPaths === 0
+          ? 'Nothing would move or be rewritten, so there is nothing to apply.'
           : null
 
   const applyPlan = () => {
@@ -395,7 +538,11 @@ export function VaultPage() {
         setApplyFailure(null)
         const unchanged =
           result.unchanged > 0 ? ` ${countFiles(result.unchanged)} already matched the pattern.` : ''
-        setDone(`Done: ${countFiles(result.renamed)} moved.${unchanged}`)
+        setDone(
+          result.renamed > 0
+            ? `Done: ${countFiles(result.renamed)} moved.${unchanged}`
+            : `Done: ${countRewrites(rewrittenPaths)} applied; no file moved.`,
+        )
       },
       onError: (error) => {
         setApplyFailure(describeFailure(error))
@@ -474,6 +621,18 @@ export function VaultPage() {
                   {countFiles(plan.impact.renamed)} will move and {countFiles(plan.impact.unchanged)}{' '}
                   will stay where they are.
                 </p>
+                {skippedTracks > 0 && (
+                  <p className="text-xs text-zinc-500">
+                    {skippedTracks} {skippedTracks === 1 ? 'track is' : 'tracks are'} skipped: no arr
+                    target, outside the media roots, or already in place.
+                  </p>
+                )}
+                {rewrittenPaths > 0 && (
+                  <p className="text-xs text-zinc-500">
+                    {rewrittenPaths} stored {rewrittenPaths === 1 ? 'path' : 'paths'} will be
+                    rewritten relative to the vault folder without moving the file.
+                  </p>
+                )}
                 {plan.impact.jobs_referencing_tracks > 0 && (
                   <p className="text-xs text-zinc-500">
                     {plan.impact.jobs_referencing_tracks}{' '}
@@ -490,6 +649,20 @@ export function VaultPage() {
                   A sync job is analysing or muxing right now, so the plan cannot be applied yet.
                   Nothing was changed.
                 </Alert>
+              )}
+
+              {planWarnings.length > 0 && (
+                <div data-testid="organise-warnings" className="space-y-2">
+                  {planWarnings.map((warning) => (
+                    <Alert key={`${warning.kind}-${warning.folder}`} tone="warning">
+                      {warning.kind === 'shared_folder'
+                        ? `${warning.folder} is the projected folder for more than one title (media ${warning.media_ids.join(
+                            ', ',
+                          )}). Sharing a folder is allowed; only an exact file-name clash blocks the plan.`
+                        : `${warning.kind}: ${warning.folder}`}
+                    </Alert>
+                  ))}
+                </div>
               )}
 
               {plan.conflicts.length > 0 && (
@@ -530,31 +703,41 @@ export function VaultPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {plan.files.map((file) => {
-                        const outcome = rowOutcome(file)
-                        return (
+                      {planTitles.map((title) => (
+                        <Fragment
+                          key={`title-${title.media_id}-${title.from_folder}-${title.to_folder}`}
+                        >
                           <tr
-                            key={file.track_id}
-                            data-testid={`plan-row-${file.track_id}`}
-                            className="border-b border-ink-800/70 last:border-0"
+                            data-testid={`plan-title-${title.media_id}`}
+                            className="border-b border-ink-800/70 bg-ink-900/70"
                           >
-                            <td className="max-w-[18rem] px-4 py-3 align-top">
-                              <p className="break-all font-mono text-xs text-zinc-200">
-                                {file.source}
+                            <td colSpan={3} className="px-4 py-2">
+                              <p className="font-mono text-xs text-zinc-300">
+                                <span>{title.from_folder || 'vault root'}</span>
+                                <span className="text-zinc-500"> → </span>
+                                <span>{title.to_folder}</span>
                               </p>
-                            </td>
-                            <td className="max-w-[22rem] px-4 py-3 align-top">
-                              <p className="break-all font-mono text-xs text-zinc-200">
-                                {file.destination}
+                              <p className="mt-0.5 text-[11px] text-zinc-500">
+                                {title.title}
+                                {' · '}
+                                {title.state === 'folder_and_stem'
+                                  ? 'The folder and the file names change.'
+                                  : 'The folder moves; the file names stay the same.'}
+                                {' · '}Tracks {title.track_ids.join(', ')}
                               </p>
-                            </td>
-                            <td className="px-4 py-3 align-top">
-                              <Badge tone={outcome.tone}>{outcome.label}</Badge>
-                              <p className="mt-1 text-xs text-zinc-500">{outcome.detail}</p>
                             </td>
                           </tr>
-                        )
-                      })}
+                          {title.track_ids.map((trackID) => {
+                            const file = filesByTrack.get(trackID)
+                            return file ? <PlanRow key={file.track_id} file={file} /> : null
+                          })}
+                        </Fragment>
+                      ))}
+                      {planFiles
+                        .filter((file) => !groupedTrackIDs.has(file.track_id))
+                        .map((file) => (
+                          <PlanRow key={file.track_id} file={file} />
+                        ))}
                     </tbody>
                   </table>
                 </div>
@@ -570,7 +753,7 @@ export function VaultPage() {
 
           <div className="flex flex-wrap items-center gap-3 border-t border-ink-800 pt-4">
             <Button onClick={() => setConfirming(true)} disabled={Boolean(blockedReason) || apply.isPending}>
-              {apply.isPending ? 'Moving files…' : plan ? `Apply ${countRenames(plan.impact.renamed)}` : 'Apply changes'}
+              {apply.isPending ? 'Moving files…' : applyLabel}
             </Button>
             {blockedReason ? (
               <p className="text-xs text-zinc-500">{blockedReason}</p>
@@ -591,15 +774,25 @@ export function VaultPage() {
               className="space-y-3 rounded-lg border border-amber-700/60 bg-amber-950/30 px-4 py-3"
             >
               <h3 id="vault-apply-title" className="text-sm font-semibold text-zinc-100">
-                Apply {countRenames(plan.impact.renamed)}?
+                Apply{' '}
+                {plan.impact.renamed > 0
+                  ? countRenames(plan.impact.renamed)
+                  : countRewrites(rewrittenPaths)}
+                ?
               </h3>
               <p className="text-sm text-zinc-300">
-                {countFiles(plan.impact.renamed)} will move inside {root}. No file contents change
-                and nothing outside the Audio Vault is touched.
+                {plan.impact.renamed > 0
+                  ? `${countFiles(plan.impact.renamed)} will move inside ${root}.`
+                  : `${rewrittenPaths} stored ${
+                      rewrittenPaths === 1 ? 'path' : 'paths'
+                    } will be rewritten relative to ${root || 'the vault'}.`}{' '}
+                No file contents change and nothing outside the Audio Vault is touched.
               </p>
               <div className="flex flex-wrap gap-2">
                 <Button onClick={applyPlan} disabled={apply.isPending}>
-                  Yes, move {countFiles(plan.impact.renamed)}
+                  {plan.impact.renamed > 0
+                    ? `Yes, move ${countFiles(plan.impact.renamed)}`
+                    : 'Yes, rewrite the stored paths'}
                 </Button>
                 <Button variant="secondary" onClick={() => setConfirming(false)}>
                   Cancel
@@ -609,6 +802,31 @@ export function VaultPage() {
           )}
         </div>
       </Card>
+
+      {(needsOrganise > 0 || noArrTarget > 0 || outsideMediaRoots > 0) && (
+        <div
+          data-testid="vault-location-summary"
+          className="mt-5 space-y-1 rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-300"
+        >
+          {needsOrganise > 0 && (
+            <p>
+              {needsOrganise} {needsOrganise === 1 ? 'track needs' : 'tracks need'} organising.
+            </p>
+          )}
+          {noArrTarget > 0 && (
+            <p>
+              {noArrTarget} {noArrTarget === 1 ? 'track has' : 'tracks have'} no arr target and will
+              not be moved.
+            </p>
+          )}
+          {outsideMediaRoots > 0 && (
+            <p>
+              {outsideMediaRoots} {outsideMediaRoots === 1 ? 'track is' : 'tracks are'} outside your
+              media roots.
+            </p>
+          )}
+        </div>
+      )}
 
       {!vault.isLoading && !vault.error && items.length === 0 && (
         <div className="mt-5">
@@ -632,6 +850,7 @@ export function VaultPage() {
                 <tr className="border-b border-ink-800 bg-ink-900/60 text-[11px] uppercase tracking-wider text-zinc-500">
                   <th scope="col" className="px-4 py-3 font-medium">File</th>
                   <th scope="col" className="px-4 py-3 font-medium">Media</th>
+                  <th scope="col" className="px-4 py-3 font-medium">Location</th>
                   <th scope="col" className="px-4 py-3 font-medium">Language</th>
                   <th scope="col" className="px-4 py-3 font-medium">Audio</th>
                   <th scope="col" className="px-4 py-3 font-medium">Size</th>

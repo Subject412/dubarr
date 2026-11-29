@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
@@ -23,26 +25,42 @@ type vaultFileSig struct {
 	size  int64
 }
 
-// snapshotVault records every entry directly under dir, so a test can prove the
-// vault was not created in, written to, deleted from or touched.
+// snapshotVault records every entry under dir, keyed by its path relative to
+// dir, so a test can prove the vault was not created in, written to, deleted
+// from or touched. The vault is a tree (the arr projection nests folders), so
+// the walk is recursive and directories are recorded too: creating one is a
+// vault write like any other.
 func snapshotVault(t *testing.T, dir string) map[string]vaultFileSig {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
+	out := map[string]vaultFileSig{}
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == dir {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		sig := vaultFileSig{mode: info.Mode(), mtime: info.ModTime(), size: info.Size()}
+		if !entry.IsDir() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sig.data = string(data)
+		}
+		out[rel] = sig
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("read vault dir: %v", err)
-	}
-	out := make(map[string]vaultFileSig, len(entries))
-	for _, entry := range entries {
-		path := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read vault file %s: %v", path, err)
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatalf("stat vault file %s: %v", path, err)
-		}
-		out[entry.Name()] = vaultFileSig{data: string(data), mode: info.Mode(), mtime: info.ModTime(), size: info.Size()}
+		t.Fatalf("snapshot vault %s: %v", dir, err)
 	}
 	return out
 }
@@ -121,6 +139,7 @@ func recordTrack(t *testing.T, s *store.Store, ctx context.Context, path, digest
 
 type fixture struct {
 	store    *store.Store
+	settings *settings.Store
 	ctx      context.Context
 	stager   *Stager
 	vaultDir string
@@ -140,11 +159,22 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	stager, err := New(workDir, s)
+	settingsStore := settings.New(s.DB)
+	if err := settingsStore.Seed(context.Background(), root); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	raw, err := json.Marshal(settings.StoragePaths{VaultDir: vaultDir, WorkDir: workDir})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := settingsStore.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
+	}
+	stager, err := New(workDir, s, settingsStore)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	return &fixture{store: s, ctx: context.Background(), stager: stager, vaultDir: vaultDir, workDir: workDir}
+	return &fixture{store: s, settings: settingsStore, ctx: context.Background(), stager: stager, vaultDir: vaultDir, workDir: workDir}
 }
 
 func jobDir(workDir string, id int64) string {
@@ -281,12 +311,21 @@ func TestStageValidatesJob(t *testing.T) {
 	}
 }
 
+type stubReader struct{}
+
+func (stubReader) VaultTrackByID(context.Context, int64) (store.VaultTrackRecord, bool, error) {
+	return store.VaultTrackRecord{}, false, nil
+}
+
 func TestNewValidatesWorkDirAndStore(t *testing.T) {
-	if _, err := New("   ", nil); !errors.Is(err, ErrNoWorkDir) {
+	if _, err := New("   ", nil, nil); !errors.Is(err, ErrNoWorkDir) {
 		t.Fatalf("New(empty) = %v, want ErrNoWorkDir", err)
 	}
-	if _, err := New(t.TempDir(), nil); err == nil {
+	if _, err := New(t.TempDir(), nil, nil); err == nil {
 		t.Fatal("New with nil track reader succeeded")
+	}
+	if _, err := New(t.TempDir(), stubReader{}, nil); err == nil {
+		t.Fatal("New with nil settings reader succeeded")
 	}
 }
 
@@ -427,6 +466,116 @@ func TestStageRefusesExistingJobDir(t *testing.T) {
 	}
 	if data, err := os.ReadFile(marker); err != nil || string(data) != "keep" {
 		t.Fatalf("existing job dir was disturbed: data=%q err=%v", data, err)
+	}
+}
+
+// TestStageResolvesRelativeAndLegacyAbsoluteSources pins the P5 path contract:
+// audio_tracks.file_path may be relative to vault_dir or a legacy absolute path,
+// and both must stage the same way without touching the vault.
+func TestStageResolvesRelativeAndLegacyAbsoluteSources(t *testing.T) {
+	f := newFixture(t)
+
+	relAbs := filepath.Join(f.vaultDir, "movies", "Shrek (2001)", "Shrek.pl.mka")
+	if err := os.MkdirAll(filepath.Dir(relAbs), 0o755); err != nil {
+		t.Fatalf("mkdir relative source: %v", err)
+	}
+	if err := os.WriteFile(relAbs, []byte("relative payload"), 0o444); err != nil {
+		t.Fatalf("write relative source: %v", err)
+	}
+	sum := sha256.Sum256([]byte("relative payload"))
+	relID := recordTrack(t, f.store, f.ctx, "movies/Shrek (2001)/Shrek.pl.mka", hex.EncodeToString(sum[:]))
+
+	absPath, absSHA := writeVaultFile(t, f.vaultDir, "Legacy.pl.mka", "legacy payload")
+	absID := recordTrack(t, f.store, f.ctx, absPath, absSHA)
+	before := snapshotVault(t, f.vaultDir)
+
+	staging, err := f.stager.Stage(f.ctx, Job{
+		ID: 11, TargetTrackID: relID, ReferenceTrackIDs: []int64{absID},
+	})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if staging.Target.SourcePath != relAbs {
+		t.Errorf("relative source = %q, want the resolved %q", staging.Target.SourcePath, relAbs)
+	}
+	if staging.References[0].SourcePath != absPath {
+		t.Errorf("legacy source = %q, want the stored absolute %q", staging.References[0].SourcePath, absPath)
+	}
+	for _, tc := range []struct {
+		name string
+		got  StagedTrack
+		want string
+	}{
+		{"relative", staging.Target, "relative payload"},
+		{"legacy", staging.References[0], "legacy payload"},
+	} {
+		data, err := os.ReadFile(tc.got.Path)
+		if err != nil {
+			t.Fatalf("read staged %s copy: %v", tc.name, err)
+		}
+		if string(data) != tc.want {
+			t.Errorf("%s copy = %q, want %q", tc.name, string(data), tc.want)
+		}
+	}
+	assertVaultUnchanged(t, before, snapshotVault(t, f.vaultDir))
+}
+
+// TestStageRefusesARelativeSourceThatEscapesTheVault pins the containment side
+// of the path contract: a relative audio_tracks.file_path that climbs out of
+// vault_dir is never opened, even though the file exists and its digest matches.
+func TestStageRefusesARelativeSourceThatEscapesTheVault(t *testing.T) {
+	f := newFixture(t)
+	outside := t.TempDir()
+	outsidePath := filepath.Join(outside, "Outside.pl.mka")
+	if err := os.WriteFile(outsidePath, []byte("outside payload"), 0o444); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	stored, err := filepath.Rel(f.vaultDir, outsidePath)
+	if err != nil {
+		t.Fatalf("rel: %v", err)
+	}
+	if !strings.HasPrefix(stored, "..") {
+		t.Fatalf("fixture path %q does not escape %s", stored, f.vaultDir)
+	}
+	id := recordTrack(t, f.store, f.ctx, stored, sha256Hex("outside payload"))
+
+	_, err = f.stager.Stage(f.ctx, Job{ID: 12, TargetTrackID: id})
+	if !errors.Is(err, ErrVaultPathEscape) {
+		t.Fatalf("Stage error = %v, want ErrVaultPathEscape", err)
+	}
+	if _, statErr := os.Stat(jobDir(f.workDir, 12)); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("refused staging left a job directory: %v", statErr)
+	}
+}
+
+// TestStageRefusesARelativeSourceWithoutAVaultDir covers the one shape that
+// cannot be resolved: a relative row on a fresh install whose vault_dir is not
+// configured. Guessing the process CWD would stage the wrong file.
+func TestStageRefusesARelativeSourceWithoutAVaultDir(t *testing.T) {
+	f := newFixture(t)
+	relAbs := filepath.Join(f.vaultDir, "movies", "Shrek.pl.mka")
+	if err := os.MkdirAll(filepath.Dir(relAbs), 0o755); err != nil {
+		t.Fatalf("mkdir relative source: %v", err)
+	}
+	if err := os.WriteFile(relAbs, []byte("payload"), 0o444); err != nil {
+		t.Fatalf("write relative source: %v", err)
+	}
+	sum := sha256.Sum256([]byte("payload"))
+	relID := recordTrack(t, f.store, f.ctx, "movies/Shrek.pl.mka", hex.EncodeToString(sum[:]))
+
+	raw, err := json.Marshal(settings.StoragePaths{WorkDir: f.workDir})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := f.settings.Set(f.ctx, settings.KeyStoragePaths, raw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
+	}
+
+	if _, err := f.stager.Stage(f.ctx, Job{ID: 12, TargetTrackID: relID}); !errors.Is(err, ErrVaultNotConfigured) {
+		t.Fatalf("Stage error = %v, want ErrVaultNotConfigured", err)
+	}
+	if _, err := os.Stat(jobDir(f.workDir, 12)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed stage left a staging dir: %v", err)
 	}
 }
 

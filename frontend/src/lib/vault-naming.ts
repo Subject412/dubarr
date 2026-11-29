@@ -9,8 +9,8 @@
 // (`naming.sampleTrack`) plus the movie example the plan documents, so the two
 // preview lines read exactly like the acceptance paths.
 //
-// This module only ever produces text: nothing here writes a file, and the
-// season folder is validated as one folder name, never a path.
+// This module only ever produces text: nothing here writes a file. The folder
+// comes from the arr library, so a pattern decides the file name stem only.
 
 import type { VaultNaming } from './api'
 
@@ -36,7 +36,6 @@ export const VAULT_NAMING_DEFAULTS: VaultNaming = {
   movie_template: '{Title} ({Year}) [{Variant} {Codec} {Channels}]',
   episode_template:
     '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}]',
-  season_folder: 'Season {Season:00}',
 }
 
 /** A movie row: the example path in the plan (`Spirited Away (2001)`). */
@@ -323,28 +322,6 @@ export function renderVaultStem(pattern: string, sample: VaultNameSample): { ste
   return { stem }
 }
 
-/** Render the season folder, or say why it cannot be one directory name. */
-export function renderSeasonFolder(
-  pattern: string,
-  sample: VaultNameSample,
-): { folder: string } | { error: string } {
-  if (pattern.trim() === '') return { folder: '' }
-  if (/[/\\]/.test(pattern)) {
-    return { error: 'The season folder must be a single folder name, not a path.' }
-  }
-  const parsed = parsePattern(pattern)
-  if ('error' in parsed) return parsed
-  const folder = cleanVaultTitle(renderParts(parsed.parts, sample))
-  if (folder === '') return { error: 'This season folder pattern produces an empty name.' }
-  if (RESERVED_NAMES.test(folder.split('.')[0])) {
-    return { error: `"${folder}" is a name Windows reserves, so a shared vault cannot carry it.` }
-  }
-  if (byteLength(folder) > MAX_NAME_BYTES) {
-    return { error: `The folder name is ${byteLength(folder)} bytes; the limit is ${MAX_NAME_BYTES}.` }
-  }
-  return { folder }
-}
-
 /** Validation for one pattern field: `null` when it is usable. */
 export function validateMovieTemplate(raw: string): string | null {
   const result = renderVaultStem(raw, MOVIE_SAMPLE)
@@ -356,11 +333,6 @@ export function validateEpisodeTemplate(raw: string): string | null {
   return 'error' in result ? result.error : null
 }
 
-export function validateSeasonFolder(raw: string): string | null {
-  const result = renderSeasonFolder(raw, EPISODE_SAMPLE)
-  return 'error' in result ? result.error : null
-}
-
 /** One line: the movie file name with the language suffix the vault adds. */
 export function previewMovieFile(value: VaultNaming): string | null {
   const rendered = renderVaultStem(value.movie_template, MOVIE_SAMPLE)
@@ -368,14 +340,11 @@ export function previewMovieFile(value: VaultNaming): string | null {
   return `${rendered.stem}.${MOVIE_SAMPLE.lang_iso2}.mka`
 }
 
-/** The episode line: season folder (when set) plus the file name. */
+/** The episode line: the file name. The folder comes from the arr library. */
 export function previewEpisodeFile(value: VaultNaming): string | null {
   const rendered = renderVaultStem(value.episode_template, EPISODE_SAMPLE)
   if ('error' in rendered) return null
-  const season = renderSeasonFolder(value.season_folder, EPISODE_SAMPLE)
-  if ('error' in season) return null
-  const file = `${rendered.stem}.${EPISODE_SAMPLE.lang_iso2}.mka`
-  return season.folder === '' ? file : `${season.folder}/${file}`
+  return `${rendered.stem}.${EPISODE_SAMPLE.lang_iso2}.mka`
 }
 
 /** The starting points the "Naming style" select offers, by name. */
@@ -384,7 +353,6 @@ export const VAULT_NAMING_PRESETS: Record<'arr' | 'title_year' | 'full', VaultNa
   title_year: {
     movie_template: '{Title} ({Year})',
     episode_template: '{Title} - S{Season:00}E{Episode:00}',
-    season_folder: 'Season {Season:00}',
   },
   // Every mirrored field. The id tokens render bare, so `{TmdbId} {ImdbId}`
   // with one id known collapses to `[129]`, and with neither known the whole
@@ -393,7 +361,6 @@ export const VAULT_NAMING_PRESETS: Record<'arr' | 'title_year' | 'full', VaultNa
     movie_template: '{Title} ({Year}) [{Variant} {Codec} {Channels}] [{TmdbId} {ImdbId}]',
     episode_template:
       '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}] [{TvdbId} {ImdbId}]',
-    season_folder: 'Season {Season:00}',
   },
 }
 
@@ -409,8 +376,7 @@ export function namingPresetFor(value: VaultNaming): VaultNamingPreset {
   for (const [preset, patterns] of Object.entries(VAULT_NAMING_PRESETS)) {
     if (
       patterns.movie_template === value.movie_template &&
-      patterns.episode_template === value.episode_template &&
-      patterns.season_folder === value.season_folder
+      patterns.episode_template === value.episode_template
     ) {
       return preset as keyof typeof VAULT_NAMING_PRESETS
     }

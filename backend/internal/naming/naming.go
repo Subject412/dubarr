@@ -85,10 +85,6 @@ type Track struct {
 	TMDBID int
 	TVDBID int
 	IMDBID string
-	// MediaFolderPath is the folder Dubarr already owns (vault_media.
-	// vault_folder_path). Directory choice is never re-derived from a
-	// template, so this is only carried for [VaultPath].
-	MediaFolderPath string
 }
 
 type token int
@@ -296,19 +292,10 @@ func isZeroPad(modifier string) bool {
 // Parse already refused an unknown token, and Render refuses whatever the
 // resulting name cannot be.
 func (t Template) Render(tr Track) (string, error) {
-	return t.render(tr, false)
+	return t.render(tr)
 }
 
-// RenderFolder renders a template as a single directory name (the season
-// folder). A blank pattern means "no subfolder" and renders as "".
-func (t Template) RenderFolder(tr Track) (string, error) {
-	if strings.TrimSpace(t.raw) == "" {
-		return "", nil
-	}
-	return t.render(tr, true)
-}
-
-func (t Template) render(tr Track, folder bool) (string, error) {
+func (t Template) render(tr Track) (string, error) {
 	pieces := make([]piece, 0, len(t.parts))
 	for _, p := range t.parts {
 		if p.tok == tokenLiteral {
@@ -343,13 +330,6 @@ func (t Template) render(tr Track, folder bool) (string, error) {
 	}
 	rendered := collapse(b.String())
 
-	if folder {
-		name, err := CleanFileName(rendered)
-		if err != nil {
-			return "", fmt.Errorf("folder name: %w", err)
-		}
-		return name, nil
-	}
 	return cleanStem(rendered)
 }
 
@@ -612,16 +592,13 @@ func Validate(raw string) error {
 	return nil
 }
 
-// VaultPath joins the media folder, the optional season folder and the suffixed
-// file name. It is the only function allowed to append ".<iso2>.mka"; a unit
-// test pins it against vault.Writer's own append so the two cannot drift.
+// VaultPath joins the vault-relative folder and the suffixed file name. It is
+// the only function allowed to append ".<iso2>.mka"; a unit test pins it
+// against vault.Writer's own append so the two cannot drift.
 //
-// The caller supplies the stem from [Template.Render] and the track's ISO 639-1
-// code (NOT NULL in audio_tracks). A blank season folder means "no subfolder".
-func VaultPath(mediaFolder, seasonFolder string, tr Track, stem string) string {
-	dir := mediaFolder
-	if folder := strings.TrimSpace(seasonFolder); folder != "" {
-		dir = filepath.Join(dir, folder)
-	}
-	return filepath.Join(dir, stem+"."+tr.LangISO2+VaultSuffix)
+// The caller supplies the folder (from the arr library, e.g. "movies/Shrek
+// (2001)"; empty means the vault root), the stem from [Template.Render] and the
+// track's ISO 639-1 code (NOT NULL in audio_tracks).
+func VaultPath(mediaFolder string, tr Track, stem string) string {
+	return filepath.Join(mediaFolder, stem+"."+tr.LangISO2+VaultSuffix)
 }

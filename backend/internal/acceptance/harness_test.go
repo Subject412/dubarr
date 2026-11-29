@@ -305,6 +305,11 @@ func (h *harness) vaultTracks(t *testing.T) []vaultTrack {
 		if err := rows.Scan(&tr.ID, &tr.LangISO2, &tr.Path, &tr.SHA256); err != nil {
 			t.Fatalf("scan audio_tracks: %v", err)
 		}
+		// audio_tracks.file_path is relative to vault_dir now; a legacy row is
+		// still absolute. Assertions hash the file, so resolve both shapes.
+		if !filepath.IsAbs(tr.Path) {
+			tr.Path = filepath.Join(h.vault, tr.Path)
+		}
 		out = append(out, tr)
 	}
 	if err := rows.Err(); err != nil {

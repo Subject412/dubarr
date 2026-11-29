@@ -181,6 +181,61 @@ func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	}
 }
 
+// TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle pins the columns
+// the write path needs to project the archive folder and render the episode
+// stem, including the IMDb id the {ImdbId} token reads. The read joins the same
+// matched cache row it already used for the target, so all values describe the
+// same arr entry.
+func TestNextImportExtractionCarriesTheArrFolderAndEpisodeTitle(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{
+		"/w/matched.mkv":   "pending_approval",
+		"/w/unmatched.mkv": "extracting",
+	})
+	id := ids["/w/matched.mkv"]
+	libraryID := libraryFixture(t, s, ctx, "The Office")[0]
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache
+		    SET media_type = 'episode', media_folder_path = ?, episode_title = ?,
+		        imdb_id = ?, season_number = 2, episode_number = 3
+		  WHERE id = ?`,
+		"/tv/The Office (2005)", "Office Olympics", "tt0386676", libraryID); err != nil {
+		t.Fatalf("shape the cache row: %v", err)
+	}
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}}
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks, LibraryCacheID: libraryID}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
+	}
+	if job.MediaFolderPath != "/tv/The Office (2005)" {
+		t.Errorf("MediaFolderPath = %q, want the arr show folder", job.MediaFolderPath)
+	}
+	if job.EpisodeTitle != "Office Olympics" {
+		t.Errorf("EpisodeTitle = %q, want the matched episode title", job.EpisodeTitle)
+	}
+	if job.IMDBID != "tt0386676" {
+		t.Errorf("IMDBID = %q, want the matched arr IMDb id", job.IMDBID)
+	}
+	if job.TargetVideoPath == "" {
+		t.Error("TargetVideoPath is empty; the fields must come from the same row")
+	}
+
+	// An unmatched row keeps both fields empty rather than inventing a folder.
+	if err := s.FinishImportExtraction(ctx, job.ID, "completed", ""); err != nil {
+		t.Fatalf("drain matched row: %v", err)
+	}
+	job, ok, err = s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction(unmatched) = (ok=%v, err=%v)", ok, err)
+	}
+	if job.MediaFolderPath != "" || job.EpisodeTitle != "" || job.IMDBID != "" {
+		t.Errorf("unmatched job = %+v, want empty folder, title and IMDb id", job)
+	}
+}
+
 func TestSetImportCandidateApprovalRejectsBadMatch(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{
 		"/w/a.mkv": "pending_approval",

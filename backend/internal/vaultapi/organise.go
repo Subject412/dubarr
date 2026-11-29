@@ -49,6 +49,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
 
 const (
@@ -86,6 +87,24 @@ const (
 	conflictDestParent  = "destination_parent"
 )
 
+// The closed reason vocabulary of a plan row. A move says which half of the
+// path changed; a row that is not a move says why it stays put. The UI
+// translates these and never parses prose.
+const (
+	reasonFolderAndStem = "folder_and_stem"
+	reasonFolderMoved   = "folder_moved"
+	reasonStemChanged   = "stem_changed"
+	reasonUnchanged     = "unchanged"
+	reasonPathShape     = "path_shape"
+	reasonNoArrTarget   = string(vaultpath.FailureNoTarget)
+	reasonOutsideRoots  = string(vaultpath.FailureOutsideRoots)
+)
+
+// warningSharedFolder names two titles that project into one folder. It is a
+// warning, never a conflict: sharing a folder is legal and exact file
+// collisions are caught separately.
+const warningSharedFolder = "shared_folder"
+
 // organiseScope selects which archived tracks a plan covers.
 type organiseScope struct {
 	MediaType string  `json:"media_type"`
@@ -108,21 +127,46 @@ type PlanConflict struct {
 	TrackIDs    []int64 `json:"track_ids"`
 }
 
-// PlanFile is one row of the preview table: exactly what the UI renders.
+// PlanFile is one row of the preview table. Source and Destination are
+// vault-relative. A skipped row (no arr target, outside the roots, already in
+// place) carries no destination; a path-shape rewrite carries the relative
+// spelling it will store without moving the file.
 type PlanFile struct {
 	TrackID     int64   `json:"track_id"`
 	MediaID     int64   `json:"media_id"`
 	Source      string  `json:"source"`
 	Destination string  `json:"destination"`
 	Changed     bool    `json:"changed"`
+	Skip        bool    `json:"skip"`
 	Reason      string  `json:"reason"`
 	Conflict    *string `json:"conflict"`
+}
+
+// PlanTitle is one title-level folder move, rendered as a group but executed
+// per file. It is cosmetic: a sibling track with no arr target can stay behind.
+type PlanTitle struct {
+	MediaID    int64   `json:"media_id"`
+	Title      string  `json:"title"`
+	MediaType  string  `json:"media_type"`
+	FromFolder string  `json:"from_folder"`
+	ToFolder   string  `json:"to_folder"`
+	TrackIDs   []int64 `json:"track_ids"`
+	State      string  `json:"state"`
+}
+
+// PlanWarning is a non-blocking observation about the plan.
+type PlanWarning struct {
+	Kind     string  `json:"kind"`
+	Folder   string  `json:"folder"`
+	MediaIDs []int64 `json:"media_ids"`
 }
 
 // PlanImpact is the operator-facing summary of what an apply would touch.
 type PlanImpact struct {
 	Renamed               int `json:"renamed"`
 	Unchanged             int `json:"unchanged"`
+	Skipped               int `json:"skipped"`
+	RewrittenPaths        int `json:"rewritten_paths"`
 	JobsReferencingTracks int `json:"jobs_referencing_tracks"`
 	// JobsBlocked is non-zero exactly when apply would be refused for a job in
 	// analyzing/muxing. A held/queued job references tracks but cannot be
@@ -134,11 +178,13 @@ type PlanImpact struct {
 }
 
 // PlanResponse is the preview payload. plan_id is absent when the plan carries
-// any conflict: apply takes a plan_id, so a conflicted plan cannot be applied.
+// any conflict, and when nothing is movable or rewritable.
 type PlanResponse struct {
 	PlanID    string         `json:"plan_id,omitempty"`
 	ExpiresAt string         `json:"expires_at,omitempty"`
 	Files     []PlanFile     `json:"files"`
+	Titles    []PlanTitle    `json:"titles"`
+	Warnings  []PlanWarning  `json:"warnings"`
 	Conflicts []PlanConflict `json:"conflicts"`
 	Impact    PlanImpact     `json:"impact"`
 }
@@ -229,42 +275,74 @@ func internalFailure(err error) *organiseFailure {
 	}
 }
 
-// planFile is the internal, already-resolved form of one row.
+// planFile is the internal, already-resolved form of one row. source is absolute
+// for every filesystem operation; destination is vault-relative and empty when
+// the row is not a move. stored is the value the database holds (absolute for a
+// legacy row), which is both the guarded UPDATE key and part of the plan hash.
 type planFile struct {
-	trackID     int64
-	mediaID     int64
-	source      string
-	destination string
-	changed     bool
-	size        int64
-	mtimeNS     int64
+	trackID   int64
+	mediaID   int64
+	mediaType string
+	title     string
+	stored    string
+	source    string
+	// displaySource is the vault-relative spelling served to the client (the
+	// absolute stored path when it lies outside the vault and has no relative
+	// form).
+	displaySource string
+	destination   string
+	changed       bool
+	skip          bool
+	rewrite       bool
+	reason        string
+	size          int64
+	mtimeNS       int64
+	// currentFolder and projectedFolder are vault-relative and exist for the
+	// title grouping; the leaf folder of currentFolder is not compared.
+	currentFolder   string
+	projectedFolder string
+	titleFolder     string
 }
 
 // organisePlan is a previewed plan. It is the only state apply consumes, and it
 // is deliberately disposable: the database and the filesystem are the record.
 type organisePlan struct {
-	hash    string
-	scope   organiseScope
-	cfg     namingConfig
-	files   []planFile
-	moves   []move
-	impact  PlanImpact
-	expires time.Time
+	hash     string
+	scope    organiseScope
+	cfg      namingConfig
+	files    []planFile
+	moves    []move
+	rewrites []rewrite
+	impact   PlanImpact
+	expires  time.Time
 }
 
+// move is one file rename. source is absolute; destination is vault-relative
+// and is what the database records. stored is the defended file_path the plan
+// read.
 type move struct {
 	trackID     int64
+	stored      string
 	source      string
 	destination string
 }
 
-// namingConfig is the parsed form of vault.naming plus the vault root.
+// rewrite is a database-only path-shape conversion: the file is already at its
+// projected path, only the stored spelling becomes relative.
+type rewrite struct {
+	trackID  int64
+	stored   string
+	relative string
+}
+
+// namingConfig is the parsed form of vault.naming plus the vault root and the
+// configured media roots.
 type namingConfig struct {
-	movie     naming.Template
-	episode   naming.Template
-	season    naming.Template
-	vaultDir  string
-	vaultRoot string
+	movie      naming.Template
+	episode    naming.Template
+	vaultDir   string
+	vaultRoot  string
+	mediaRoots []string
 }
 
 // planCache holds previewed plans for planTTL. It is a cache, not state:
@@ -332,11 +410,19 @@ func (s *Service) handleOrganisePreview(w http.ResponseWriter, r *http.Request) 
 
 	resp := PlanResponse{
 		Files:     make([]PlanFile, 0, len(plan.files)),
+		Titles:    plan.titles(),
+		Warnings:  plan.warnings(),
 		Conflicts: plan.conflicts(),
 		Impact:    plan.impact,
 	}
 	if resp.Conflicts == nil {
 		resp.Conflicts = []PlanConflict{}
+	}
+	if resp.Titles == nil {
+		resp.Titles = []PlanTitle{}
+	}
+	if resp.Warnings == nil {
+		resp.Warnings = []PlanWarning{}
 	}
 	byTrack := make(map[int64]string, len(resp.Conflicts))
 	for _, c := range resp.Conflicts {
@@ -350,13 +436,11 @@ func (s *Service) handleOrganisePreview(w http.ResponseWriter, r *http.Request) 
 		row := PlanFile{
 			TrackID:     f.trackID,
 			MediaID:     f.mediaID,
-			Source:      f.source,
+			Source:      f.displaySource,
 			Destination: f.destination,
 			Changed:     f.changed,
-			Reason:      "template_change",
-		}
-		if !f.changed {
-			row.Reason = "unchanged"
+			Skip:        f.skip,
+			Reason:      f.reason,
 		}
 		if kind, ok := byTrack[f.trackID]; ok {
 			k := kind
@@ -365,7 +449,7 @@ func (s *Service) handleOrganisePreview(w http.ResponseWriter, r *http.Request) 
 		resp.Files = append(resp.Files, row)
 	}
 
-	if len(resp.Conflicts) == 0 {
+	if len(resp.Conflicts) == 0 && plan.applicable() {
 		s.plans.put(plan)
 		resp.PlanID = plan.hash
 		resp.ExpiresAt = plan.expires.UTC().Format(time.RFC3339)
@@ -583,28 +667,76 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 		files:   make([]planFile, 0, len(rows)),
 		expires: time.Now().Add(planTTL),
 	}
-	sources := make(map[string]int64, len(rows))
-	for _, row := range rows {
-		sources[filepath.Clean(row.FilePath)] = row.TrackID
-	}
 
 	for _, row := range rows {
-		destination, rerr := renderDestination(cfg, row)
-		if rerr != nil {
+		projected, expected, failure, rerr := projectRow(cfg, row)
+		source, contained := vaultpath.ResolveWithin(cfg.vaultDir, row.FilePath)
+		if !contained {
+			// A relative stored path that leaves the vault is never read or
+			// moved: refuse the whole plan rather than let apply pull a file
+			// from outside into the vault.
+			return nil, &organiseFailure{
+				status:  http.StatusConflict,
+				code:    codePathEscape,
+				files:   []string{row.FilePath},
+				message: fmt.Sprintf("track %d: the stored path leaves %s; nothing was changed", row.TrackID, cfg.vaultDir),
+			}
+		}
+		displaySource, inside := vaultRelative(cfg.vaultDir, source)
+		if !inside {
+			// A legacy absolute row outside the vault has no relative
+			// spelling; it keeps its stored path in the response and is moved
+			// in when the projection says so.
+			displaySource = filepath.Clean(row.FilePath)
+		}
+
+		f := planFile{
+			trackID:       row.TrackID,
+			mediaID:       row.MediaID,
+			mediaType:     row.MediaType,
+			title:         row.Title,
+			stored:        row.FilePath,
+			source:        filepath.Clean(source),
+			displaySource: displaySource,
+		}
+		switch {
+		case rerr != nil:
 			return nil, &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codeNameInvalid,
 				message: fmt.Sprintf("track %d (%s): %v", row.TrackID, filepath.Base(row.FilePath), rerr),
 				files:   []string{row.FilePath},
 			}
+		case failure != vaultpath.FailureNone:
+			f.skip = true
+			f.reason = string(failure)
+		default:
+			f.projectedFolder = projected.Folder
+			f.titleFolder = projected.TitleFolder
+			if inside {
+				f.currentFolder = filepath.Dir(displaySource)
+				if f.currentFolder == "." {
+					f.currentFolder = ""
+				}
+			}
+			f.reason, f.changed, f.rewrite = classifyPlacement(cfg.vaultDir, row.FilePath, source, expected)
+			if f.changed {
+				f.destination = filepath.Clean(expected)
+			} else if f.rewrite {
+				// A path-shape conversion is a real (database-only) action: it
+				// carries the relative destination so the hash covers it and
+				// the operator sees the spelling that will be stored.
+				f.destination = filepath.Clean(expected)
+				plan.rewrites = append(plan.rewrites, rewrite{
+					trackID:  row.TrackID,
+					stored:   row.FilePath,
+					relative: filepath.Clean(expected),
+				})
+			} else {
+				f.skip = true
+			}
 		}
-		plan.files = append(plan.files, planFile{
-			trackID:     row.TrackID,
-			mediaID:     row.MediaID,
-			source:      filepath.Clean(row.FilePath),
-			destination: filepath.Clean(destination),
-			changed:     filepath.Clean(destination) != filepath.Clean(row.FilePath),
-		})
+		plan.files = append(plan.files, f)
 	}
 
 	for i := range plan.files {
@@ -625,8 +757,15 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 		ids = append(ids, f.trackID)
 		if f.changed {
 			impact.Renamed++
-		} else {
+		}
+		if f.skip {
+			impact.Skipped++
+		}
+		if f.reason == reasonUnchanged {
 			impact.Unchanged++
+		}
+		if f.rewrite {
+			impact.RewrittenPaths++
 		}
 	}
 	counts, err := s.store.JobsInFlight(ctx, ids)
@@ -640,24 +779,44 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 	plan.hash = hashPlan(plan.files)
 	for _, f := range plan.files {
 		if f.changed {
-			plan.moves = append(plan.moves, move{trackID: f.trackID, source: f.source, destination: f.destination})
+			plan.moves = append(plan.moves, move{
+				trackID:     f.trackID,
+				stored:      f.stored,
+				source:      f.source,
+				destination: f.destination,
+			})
 		}
 	}
 	return plan, nil
 }
 
+// applicable reports whether the plan is worth an id: something would move, or
+// a path-shape rewrite would convert a stored row. A plan of only unchanged or
+// untargeted rows writes nothing.
+func (p *organisePlan) applicable() bool {
+	return len(p.moves) > 0 || p.impact.RewrittenPaths > 0
+}
+
 // conflicts re-derives the plan's conflicts from the filesystem. It is called
 // twice on purpose (preview renders them, apply refuses on them) so a file that
 // appeared between the two cannot slip through.
+//
+// A skipped row never creates a conflict: a track with no arr target (or one
+// outside the roots) is reported, not treated as a broken plan. Only rows that
+// would move are checked, and the destination's relative spelling is what the
+// operator sees.
 func (p *organisePlan) conflicts() []PlanConflict {
 	sources := make(map[string]int64, len(p.files))
 	for _, f := range p.files {
+		if !f.changed {
+			continue
+		}
 		sources[f.source] = f.trackID
 	}
 
 	byDestination := make(map[string][]int64)
 	for _, f := range p.files {
-		if !f.changed {
+		if !f.changed || f.skip {
 			continue
 		}
 		byDestination[f.destination] = append(byDestination[f.destination], f.trackID)
@@ -671,9 +830,12 @@ func (p *organisePlan) conflicts() []PlanConflict {
 		}
 	}
 	for _, f := range p.files {
+		if f.skip {
+			continue
+		}
 		info, err := os.Lstat(f.source)
 		if err != nil || !info.Mode().IsRegular() {
-			out = append(out, PlanConflict{Kind: conflictSourceGone, Destination: f.source, TrackIDs: []int64{f.trackID}})
+			out = append(out, PlanConflict{Kind: conflictSourceGone, Destination: f.displaySource, TrackIDs: []int64{f.trackID}})
 			continue
 		}
 		if !f.changed {
@@ -681,10 +843,11 @@ func (p *organisePlan) conflicts() []PlanConflict {
 		}
 		// A destination that is another planned track's source is a swap: the
 		// only safe answer is path_cycle at apply, not "the name is taken".
-		if owner, ok := sources[f.destination]; ok && owner != f.trackID {
+		absoluteDestination := filepath.Join(p.cfg.vaultRoot, f.destination)
+		if owner, ok := sources[absoluteDestination]; ok && owner != f.trackID {
 			continue
 		}
-		if _, err := os.Lstat(f.destination); err == nil {
+		if _, err := os.Lstat(absoluteDestination); err == nil {
 			out = append(out, PlanConflict{Kind: conflictDestExists, Destination: f.destination, TrackIDs: []int64{f.trackID}})
 		}
 	}
@@ -697,10 +860,10 @@ func (p *organisePlan) conflicts() []PlanConflict {
 	return out
 }
 
-// renderDestination turns one plan row into its destination path. The media
-// folder is taken from vault_media (Dubarr already owns it); the only directory
-// a template may add is the season subfolder.
-func renderDestination(cfg namingConfig, row store.VaultTrackPlanRow) (string, error) {
+// projectRow derives one row's projection: the arr folder, its rendered stem,
+// and the failure that stops the derivation. A failure is data (the row is
+// reported), not an error; only an unusable template is an error.
+func projectRow(cfg namingConfig, row store.VaultTrackPlanRow) (vaultpath.Projection, string, vaultpath.Failure, error) {
 	tr := naming.Track{
 		Title:        row.Title,
 		Year:         row.Year,
@@ -720,46 +883,162 @@ func renderDestination(cfg namingConfig, row store.VaultTrackPlanRow) (string, e
 		tr.Episode = *row.Episode
 	}
 
-	seasonFolder := ""
-	if row.Season != nil && *row.Season > 0 {
-		folder, err := cfg.season.RenderFolder(tr)
-		if err != nil {
-			return "", err
-		}
-		seasonFolder = folder
+	projected, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
+	if failure != vaultpath.FailureNone {
+		return vaultpath.Projection{}, "", failure, nil
 	}
-
-	tmpl := cfg.movie
-	if row.MediaType == "series" {
-		tmpl = cfg.episode
-	}
-	stem, err := tmpl.Render(tr)
+	expected, err := vaultpath.Expected(tr, row.MediaType, projected, cfg.movie, cfg.episode)
 	if err != nil {
-		return "", err
+		return projected, "", failure, err
 	}
-	destination := naming.VaultPath(row.MediaFolderPath, seasonFolder, tr, stem)
-	if len(destination) > naming.MaxPathBytes {
-		return "", fmt.Errorf("destination path is %d bytes; the limit is %d", len(destination), naming.MaxPathBytes)
-	}
-	return destination, nil
+	return projected, expected, failure, nil
 }
 
-// hashPlan is sha256 over the sorted tuple list (track_id, source, destination,
-// size, mtime_ns) — the TOCTOU guard apply re-derives.
+// vaultRelative maps an absolute path to its cleaned vault-relative spelling.
+// ok is false when the path is not inside the vault (a legacy row pointing
+// somewhere else).
+func vaultRelative(vaultDir, path string) (string, bool) {
+	rel, err := filepath.Rel(vaultDir, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.Clean(rel), true
+}
+
+// classifyPlacement decides whether the stored row is already at the projected
+// path, and if not which half of the path differs. A legacy absolute row that
+// is already in place is a path-shape rewrite: the file does not move, only its
+// stored spelling changes.
+func classifyPlacement(vaultDir, stored, source, expected string) (reason string, changed, rewrite bool) {
+	current, inside := vaultRelative(vaultDir, source)
+	if inside && filepath.Clean(current) == filepath.Clean(expected) {
+		if filepath.IsAbs(stored) {
+			return reasonPathShape, false, true
+		}
+		return reasonUnchanged, false, false
+	}
+	sameFolder := inside && filepath.Dir(current) == filepath.Dir(filepath.Clean(expected))
+	sameStem := filepath.Base(source) == filepath.Base(expected)
+	switch {
+	case !sameFolder && !sameStem:
+		return reasonFolderAndStem, true, false
+	case !sameFolder:
+		return reasonFolderMoved, true, false
+	default:
+		return reasonStemChanged, true, false
+	}
+}
+
+// titles groups folder-level moves by title for display. A group is cosmetic:
+// a sibling track with no arr target can stay behind, so the group is never
+// atomic. A stem-only change is not a folder move and gets no group.
+func (p *organisePlan) titles() []PlanTitle {
+	type key struct {
+		mediaID int64
+		from    string
+		to      string
+	}
+	order := make([]key, 0, len(p.files))
+	groups := make(map[key]*PlanTitle, len(p.files))
+	folderAndStem := make(map[key]bool, len(p.files))
+
+	for _, f := range p.files {
+		if !f.changed || (f.reason != reasonFolderMoved && f.reason != reasonFolderAndStem) {
+			continue
+		}
+		k := key{mediaID: f.mediaID, from: f.currentFolder, to: f.projectedFolder}
+		group, ok := groups[k]
+		if !ok {
+			order = append(order, k)
+			group = &PlanTitle{
+				MediaID:    f.mediaID,
+				Title:      f.title,
+				MediaType:  f.mediaType,
+				FromFolder: f.currentFolder,
+				ToFolder:   f.projectedFolder,
+				State:      reasonFolderMoved,
+			}
+			groups[k] = group
+		}
+		group.TrackIDs = append(group.TrackIDs, f.trackID)
+		if f.reason == reasonFolderAndStem {
+			folderAndStem[k] = true
+		}
+	}
+
+	out := make([]PlanTitle, 0, len(order))
+	for _, k := range order {
+		group := groups[k]
+		if folderAndStem[k] {
+			group.State = reasonFolderAndStem
+		}
+		out = append(out, *group)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MediaID != out[j].MediaID {
+			return out[i].MediaID < out[j].MediaID
+		}
+		if out[i].FromFolder != out[j].FromFolder {
+			return out[i].FromFolder < out[j].FromFolder
+		}
+		return out[i].ToFolder < out[j].ToFolder
+	})
+	return out
+}
+
+// warnings reports the non-blocking observations a plan raises: right now only
+// two distinct titles projecting into one folder (legal, but worth saying).
+func (p *organisePlan) warnings() []PlanWarning {
+	media := make(map[string]map[int64]struct{})
+	for _, f := range p.files {
+		if f.titleFolder == "" {
+			continue
+		}
+		if media[f.titleFolder] == nil {
+			media[f.titleFolder] = make(map[int64]struct{})
+		}
+		media[f.titleFolder][f.mediaID] = struct{}{}
+	}
+
+	folders := make([]string, 0, len(media))
+	for folder, ids := range media {
+		if len(ids) > 1 {
+			folders = append(folders, folder)
+		}
+	}
+	sort.Strings(folders)
+
+	out := make([]PlanWarning, 0, len(folders))
+	for _, folder := range folders {
+		ids := make([]int64, 0, len(media[folder]))
+		for id := range media[folder] {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		out = append(out, PlanWarning{Kind: warningSharedFolder, Folder: folder, MediaIDs: ids})
+	}
+	return out
+}
+
+// hashPlan is sha256 over the sorted tuple list (track_id, stored source,
+// relative destination, size, mtime_ns) — the TOCTOU guard apply re-derives.
+// Every row is covered, skipped rows included, so a target that appears between
+// preview and apply changes the hash instead of slipping past the plan.
 func hashPlan(files []planFile) string {
 	lines := make([]string, 0, len(files))
 	for _, f := range files {
 		lines = append(lines, fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%d",
-			f.trackID, f.source, f.destination, f.size, f.mtimeNS))
+			f.trackID, f.stored, f.destination, f.size, f.mtimeNS))
 	}
 	sort.Strings(lines)
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// namingConfig reads the templates and the vault root. A template that no
-// longer validates is refused here rather than half-applied: settings refuses
-// such a write, but a hand-edited row is still possible.
+// namingConfig reads the templates, the vault root and the configured media
+// roots. A template that no longer validates is refused here rather than
+// half-applied: settings refuses such a write, but a hand-edited row is still
+// possible.
 func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFailure) {
 	var cfg namingConfig
 	if s.settings == nil {
@@ -773,7 +1052,6 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 	section := settings.VaultNaming{
 		MovieTemplate:   settings.DefaultMovieTemplate,
 		EpisodeTemplate: settings.DefaultEpisodeTemplate,
-		SeasonFolder:    settings.DefaultSeasonFolder,
 	}
 	if raw, ok, err := s.settings.Get(ctx, settings.KeyVaultNaming); err != nil {
 		return cfg, internalFailure(err)
@@ -794,9 +1072,8 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 	}{
 		{"movie_template", section.MovieTemplate, &cfg.movie},
 		{"episode_template", section.EpisodeTemplate, &cfg.episode},
-		{"season_folder", section.SeasonFolder, &cfg.season},
 	} {
-		if field.name != "season_folder" && strings.TrimSpace(field.raw) == "" {
+		if strings.TrimSpace(field.raw) == "" {
 			return cfg, &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codeInvalidTemplate,
@@ -834,6 +1111,7 @@ func (s *Service) namingConfig(ctx context.Context) (namingConfig, *organiseFail
 		}
 	}
 	cfg.vaultDir = paths.VaultDir
+	cfg.mediaRoots = paths.MediaRoots
 	root, err := filepath.EvalSymlinks(paths.VaultDir)
 	if err != nil {
 		return cfg, &organiseFailure{
@@ -852,15 +1130,19 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 	root := plan.cfg.vaultRoot
 	sources := make(map[string]int64, len(plan.files))
 	for _, f := range plan.files {
+		if !f.changed {
+			continue
+		}
 		sources[f.source] = f.trackID
 	}
 
 	seenDestination := make(map[string]int64, len(plan.moves))
 	for _, m := range plan.moves {
+		destination := filepath.Join(root, m.destination)
 		// Containment: the destination must stay inside the vault root, after
 		// both sides are resolved, so neither a symlinked VAULT_DIR nor a
 		// symlinked folder inside it can redirect a file out of the vault.
-		resolved, err := resolvePath(m.destination)
+		resolved, err := resolvePath(destination)
 		if err != nil {
 			return &organiseFailure{
 				status:  http.StatusConflict,
@@ -886,12 +1168,12 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 				status:  http.StatusConflict,
 				code:    codeConflict,
 				kind:    conflictSourceGone,
-				files:   []string{m.source},
+				files:   []string{m.stored},
 				message: "a track's file is missing from the vault; nothing was changed",
 			}
 		}
 
-		if other, dup := seenDestination[m.destination]; dup {
+		if other, dup := seenDestination[destination]; dup {
 			return &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codeConflict,
@@ -900,11 +1182,11 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 				message: fmt.Sprintf("tracks %d and %d would get the same name; nothing was changed", other, m.trackID),
 			}
 		}
-		seenDestination[m.destination] = m.trackID
+		seenDestination[destination] = m.trackID
 
 		// A destination that is another track's source is a swap. audio_tracks
 		// .file_path is UNIQUE, so it cannot be done in one pass — refuse.
-		if owner, ok := sources[m.destination]; ok && owner != m.trackID {
+		if owner, ok := sources[destination]; ok && owner != m.trackID {
 			return &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codePathCycle,
@@ -913,7 +1195,7 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 			}
 		}
 
-		if _, err := os.Lstat(m.destination); err == nil {
+		if _, err := os.Lstat(destination); err == nil {
 			return &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codeConflict,
@@ -925,14 +1207,14 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 
 		// Same device: a rename across filesystems would fail halfway (EXDEV is
 		// only discoverable by trying, so the device numbers are compared).
-		parent := filepath.Dir(m.destination)
+		parent := filepath.Dir(destination)
 		existingParent, err := nearestExistingDir(parent)
 		if err != nil {
 			return &organiseFailure{
 				status:  http.StatusConflict,
 				code:    codeConflict,
 				kind:    conflictDestParent,
-				files:   []string{parent},
+				files:   []string{m.destination},
 				message: fmt.Sprintf("the destination folder %s is not usable: %v", parent, err),
 			}
 		}
@@ -950,9 +1232,9 @@ func preflightApply(plan *organisePlan) *organiseFailure {
 
 // resolvePath returns the canonical form of path, resolving every symlink in
 // the deepest ancestor that exists. A plan's destination usually does not exist
-// yet (phase A creates a season folder), so EvalSymlinks on the whole path is
-// not enough — and a VAULT_DIR that is itself a symlink must still compare equal
-// against the paths built from it.
+// yet (phase A creates the destination parent), so EvalSymlinks on the whole
+// path is not enough — and a VAULT_DIR that is itself a symlink must still
+// compare equal against the paths built from it.
 func resolvePath(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err == nil {
@@ -1007,9 +1289,10 @@ func sameDevice(a, b os.FileInfo) bool {
 	return sa.Dev == sb.Dev
 }
 
-// runApply performs the two-phase apply and its compensation.
+// runApply performs the two-phase apply and its compensation. Rewrites are
+// database-only and need no phase A or B.
 func (s *Service) runApply(ctx context.Context, plan *organisePlan) (RunResponse, *organiseFailure) {
-	if len(plan.moves) == 0 {
+	if len(plan.moves) == 0 && plan.impact.RewrittenPaths == 0 {
 		runID, err := s.recordRun(ctx, plan, nil, store.OrganiseStatusApplied, "no changes")
 		if err != nil {
 			return RunResponse{}, internalFailure(err)
@@ -1022,7 +1305,7 @@ func (s *Service) runApply(ctx context.Context, plan *organisePlan) (RunResponse
 		}, nil
 	}
 
-	created, ferr := ensureDirs(plan.moves)
+	created, ferr := ensureDirs(plan.moves, plan.cfg.vaultRoot)
 	if ferr != nil {
 		removeEmptyDirs(created)
 		return RunResponse{}, ferr
@@ -1031,8 +1314,8 @@ func (s *Service) runApply(ctx context.Context, plan *organisePlan) (RunResponse
 	// Phase B — rename. Every rename is undone, in reverse, on the first error.
 	renamed := make([]move, 0, len(plan.moves))
 	for _, m := range plan.moves {
-		if err := s.renamer()(m.source, m.destination); err != nil {
-			undone, ok := s.undoRenames(renamed)
+		if err := s.renamer()(m.source, filepath.Join(plan.cfg.vaultRoot, m.destination)); err != nil {
+			undone, ok := s.undoRenames(renamed, plan.cfg.vaultRoot)
 			if !ok {
 				return s.reconcile(ctx, plan, renamed, plan.moves[len(renamed):], fmt.Sprintf("stage=rename: %v", err))
 			}
@@ -1044,7 +1327,7 @@ func (s *Service) runApply(ctx context.Context, plan *organisePlan) (RunResponse
 				code:    codeApplyFailed,
 				stage:   "rename",
 				undone:  undone,
-				files:   []string{m.source},
+				files:   []string{m.stored},
 				message: fmt.Sprintf("renaming %s failed and the earlier renames were undone: %v", filepath.Base(m.source), err),
 			}
 		}
@@ -1055,7 +1338,7 @@ func (s *Service) runApply(ctx context.Context, plan *organisePlan) (RunResponse
 	// makes a concurrent apply (or a changed row) abort instead of overwrite.
 	runID, err := s.commitPaths(ctx, plan, renamed)
 	if err != nil {
-		undone, ok := s.undoRenames(renamed)
+		undone, ok := s.undoRenames(renamed, plan.cfg.vaultRoot)
 		if !ok {
 			return s.reconcile(ctx, plan, renamed, nil, fmt.Sprintf("stage=sql: %v", err))
 		}
@@ -1090,17 +1373,17 @@ func (s *Service) renamer() func(string, string) error {
 
 // ensureDirs creates every destination parent, recording only the directories
 // this call created so an undo can remove exactly those.
-func ensureDirs(moves []move) ([]string, *organiseFailure) {
+func ensureDirs(moves []move, vaultRoot string) ([]string, *organiseFailure) {
 	created := make([]string, 0, len(moves))
 	for _, m := range moves {
-		parent := filepath.Dir(m.destination)
+		parent := filepath.Dir(filepath.Join(vaultRoot, m.destination))
 		if err := mkdirAll(parent, &created); err != nil {
 			return created, &organiseFailure{
 				status:  http.StatusInternalServerError,
 				code:    codeApplyFailed,
 				stage:   "mkdir",
 				undone:  true,
-				files:   []string{parent},
+				files:   []string{m.destination},
 				message: fmt.Sprintf("creating %s failed; nothing was changed: %v", parent, err),
 			}
 		}
@@ -1145,10 +1428,11 @@ func mkdirAll(dir string, created *[]string) error {
 
 // undoRenames renames the applied moves back, newest first. ok is false when at
 // least one rename could not be undone, which is the only path to reconcile.
-func (s *Service) undoRenames(done []move) (undone bool, ok bool) {
+func (s *Service) undoRenames(done []move, vaultRoot string) (undone bool, ok bool) {
 	ok = true
 	for i := len(done) - 1; i >= 0; i-- {
-		if err := s.renamer()(done[i].destination, done[i].source); err != nil {
+		destination := filepath.Join(vaultRoot, done[i].destination)
+		if err := s.renamer()(destination, done[i].source); err != nil {
 			slog.Error("vault organise: rename-back failed",
 				"track_id", done[i].trackID,
 				"from", done[i].destination,
@@ -1171,8 +1455,11 @@ func removeEmptyDirs(created []string) {
 	}
 }
 
-// commitPaths is phase C: guarded path updates plus the audit rows, in one
-// transaction. A zero-row UPDATE aborts it (store.ErrTrackPathChanged).
+// commitPaths is phase C: guarded path updates, the media hint refresh and the
+// audit rows, in one transaction. A zero-row UPDATE aborts it
+// (store.ErrTrackPathChanged). A path-shape rewrite is a database-only change:
+// it writes no vault_organise_files row, and the run's file_count stays a count
+// of moved files.
 func (s *Service) commitPaths(ctx context.Context, plan *organisePlan, moves []move) (int64, error) {
 	tx, err := s.store.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -1187,24 +1474,39 @@ func (s *Service) commitPaths(ctx context.Context, plan *organisePlan, moves []m
 		return 0, fmt.Errorf("acquire the write lock: %w", err)
 	}
 
-	updates := make([]store.TrackPathUpdate, 0, len(moves))
+	updates := make([]store.TrackPathUpdate, 0, len(moves)+len(plan.rewrites))
 	files := make([]store.OrganiseFileRecord, 0, len(moves))
 	for _, m := range moves {
 		updates = append(updates, store.TrackPathUpdate{
 			TrackID: m.trackID,
-			From:    m.source,
+			From:    m.stored,
 			To:      m.destination,
 		})
 		files = append(files, store.OrganiseFileRecord{
 			TrackID:         m.trackID,
-			SourcePath:      m.source,
+			SourcePath:      m.stored,
 			DestinationPath: m.destination,
 			Result:          store.OrganiseResultRenamed,
 		})
 	}
+	for _, r := range plan.rewrites {
+		updates = append(updates, store.TrackPathUpdate{
+			TrackID: r.trackID,
+			From:    r.stored,
+			To:      r.relative,
+		})
+	}
+	// Deterministic order so two applies over the same plan take the same locks
+	// in the same order.
+	sort.Slice(updates, func(i, j int) bool { return updates[i].TrackID < updates[j].TrackID })
 	if err := store.UpdateTrackPathsTx(ctx, tx, updates); err != nil {
 		return 0, err
 	}
+
+	if err := store.UpdateVaultMediaFoldersTx(ctx, tx, plan.mediaHints()); err != nil {
+		return 0, err
+	}
+
 	runID, err := store.InsertOrganiseRunTx(ctx, tx, store.OrganiseRunRecord{
 		PlanHash:  plan.hash,
 		FileCount: len(moves),
@@ -1219,6 +1521,32 @@ func (s *Service) commitPaths(ctx context.Context, plan *organisePlan, moves []m
 		return 0, fmt.Errorf("commit: %w", err)
 	}
 	return runID, nil
+}
+
+// mediaHints is the relative title-folder hint per media, derived from the same
+// projection the destinations came from. It is sorted by media id so the write
+// order is deterministic. A media whose projection failed contributes nothing:
+// the old hint is the best information there is.
+func (p *organisePlan) mediaHints() []store.VaultMediaFolderUpdate {
+	folderByMedia := make(map[int64]string, len(p.files))
+	for _, f := range p.files {
+		if f.titleFolder == "" {
+			continue
+		}
+		if _, seen := folderByMedia[f.mediaID]; !seen {
+			folderByMedia[f.mediaID] = f.titleFolder
+		}
+	}
+	ids := make([]int64, 0, len(folderByMedia))
+	for id := range folderByMedia {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]store.VaultMediaFolderUpdate, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, store.VaultMediaFolderUpdate{MediaID: id, Folder: folderByMedia[id]})
+	}
+	return out
 }
 
 // recordRun writes an audit run in its own transaction. A failure to audit is
@@ -1251,7 +1579,7 @@ func (s *Service) recordRolledBack(ctx context.Context, plan *organisePlan, rena
 		}
 		files = append(files, store.OrganiseFileRecord{
 			TrackID:         m.trackID,
-			SourcePath:      m.source,
+			SourcePath:      m.stored,
 			DestinationPath: m.destination,
 			Result:          result,
 		})
@@ -1274,17 +1602,19 @@ func (s *Service) reconcile(ctx context.Context, plan *organisePlan, attempted, 
 
 	for _, m := range attempted {
 		result := store.OrganiseResultFailed
+		absoluteDestination := filepath.Join(plan.cfg.vaultRoot, m.destination)
 		actual := m.source
-		if _, err := os.Lstat(m.destination); err == nil {
+		if _, err := os.Lstat(absoluteDestination); err == nil {
 			// The file is at its destination: the database follows the disk.
-			actual = m.destination
+			// The stored value is vault-relative, the filesystem value is not.
+			actual = absoluteDestination
 			current, pathErr := s.store.TrackPath(ctx, m.trackID)
 			switch {
 			case pathErr != nil:
 				slog.Error("vault organise: reconcile could not read the track path",
 					"track_id", m.trackID, "error", pathErr)
-			case current != actual:
-				if err := s.updateTrackPath(ctx, m.trackID, current, actual); err != nil {
+			case current != m.destination:
+				if err := s.updateTrackPath(ctx, m.trackID, current, m.destination); err != nil {
 					slog.Error("vault organise: reconcile could not update the track path",
 						"track_id", m.trackID, "error", err)
 				} else {
@@ -1302,20 +1632,20 @@ func (s *Service) reconcile(ctx context.Context, plan *organisePlan, attempted, 
 		}
 		files = append(files, store.OrganiseFileRecord{
 			TrackID:         m.trackID,
-			SourcePath:      m.source,
+			SourcePath:      m.stored,
 			DestinationPath: m.destination,
 			Result:          result,
 		})
 	}
 
 	for _, m := range untouched {
-		if _, err := os.Lstat(m.destination); err == nil {
+		if _, err := os.Lstat(filepath.Join(plan.cfg.vaultRoot, m.destination)); err == nil {
 			// Nothing should be at the destination of a move never made.
 			inspect = append(inspect, m.destination)
 		}
 		files = append(files, store.OrganiseFileRecord{
 			TrackID:         m.trackID,
-			SourcePath:      m.source,
+			SourcePath:      m.stored,
 			DestinationPath: m.destination,
 			Result:          store.OrganiseResultFailed,
 		})

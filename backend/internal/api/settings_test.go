@@ -449,7 +449,6 @@ func TestBrowseListsAnyAbsoluteDirectory(t *testing.T) {
 	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
 		"settings": map[string]any{settings.KeyStoragePaths: map[string]any{
 			"watch_dir": root, "vault_dir": "", "work_dir": filepath.Join(h.dataDir, "work"),
-			"media_roots": []string{root},
 		}},
 	})
 	if code != http.StatusOK {
@@ -574,18 +573,17 @@ func TestBrowseConfiguredRootsDoNotRestrict(t *testing.T) {
 	h.setupAdmin()
 
 	base := t.TempDir()
-	for _, name := range []string{"watch", "vault", "work", "output", "media"} {
+	for _, name := range []string{"watch", "vault", "work", "output"} {
 		if err := os.MkdirAll(filepath.Join(base, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
 		"settings": map[string]any{settings.KeyStoragePaths: map[string]any{
-			"watch_dir":   filepath.Join(base, "watch"),
-			"vault_dir":   filepath.Join(base, "vault"),
-			"work_dir":    filepath.Join(base, "work"),
-			"output_dir":  filepath.Join(base, "output"),
-			"media_roots": []string{filepath.Join(base, "media")},
+			"watch_dir":  filepath.Join(base, "watch"),
+			"vault_dir":  filepath.Join(base, "vault"),
+			"work_dir":   filepath.Join(base, "work"),
+			"output_dir": filepath.Join(base, "output"),
 		}},
 	})
 	if code != http.StatusOK {
@@ -669,7 +667,7 @@ func TestBrowseStartSkipsMissingRoots(t *testing.T) {
 	put(map[string]any{
 		"watch_dir": filepath.Join(base, "missing-watch"),
 		"vault_dir": vault,
-		"work_dir":  "", "output_dir": "", "media_roots": []string{},
+		"work_dir":  "", "output_dir": "",
 	})
 	want, err := filepath.EvalSymlinks(vault)
 	if err != nil {
@@ -681,11 +679,10 @@ func TestBrowseStartSkipsMissingRoots(t *testing.T) {
 
 	// Every configured root is missing: fall back to the filesystem root.
 	put(map[string]any{
-		"watch_dir":   filepath.Join(base, "gone-watch"),
-		"vault_dir":   filepath.Join(base, "gone-vault"),
-		"work_dir":    filepath.Join(base, "gone-work"),
-		"output_dir":  filepath.Join(base, "gone-output"),
-		"media_roots": []string{filepath.Join(base, "gone-media")},
+		"watch_dir":  filepath.Join(base, "gone-watch"),
+		"vault_dir":  filepath.Join(base, "gone-vault"),
+		"work_dir":   filepath.Join(base, "gone-work"),
+		"output_dir": filepath.Join(base, "gone-output"),
 	})
 	got, parent := start()
 	if got != string(filepath.Separator) {
@@ -697,8 +694,8 @@ func TestBrowseStartSkipsMissingRoots(t *testing.T) {
 }
 
 // TestBrowseStartOrderAndSkippedEntries pins the documented candidate order
-// (watch_dir, vault_dir, work_dir, output_dir, media_roots) when more than one
-// root exists, and that empty or relative entries are skipped rather than used.
+// (watch_dir, vault_dir, work_dir, output_dir) when more than one root exists,
+// and that empty or relative entries are skipped rather than used.
 func TestBrowseStartOrderAndSkippedEntries(t *testing.T) {
 	existing := func(t *testing.T, base, name string) string {
 		t.Helper()
@@ -723,26 +720,25 @@ func TestBrowseStartOrderAndSkippedEntries(t *testing.T) {
 		paths func(t *testing.T, base string) (settings.StoragePaths, string)
 	}{
 		{
-			name: "watch_dir wins over an existing media root",
+			name: "watch_dir wins over an existing output root",
 			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
 				watch := existing(t, base, "watch")
 				return settings.StoragePaths{
-					WatchDir:   watch,
-					MediaRoots: []string{existing(t, base, "media")},
+					WatchDir:  watch,
+					OutputDir: existing(t, base, "output"),
 				}, watch
 			},
 		},
 		{
-			name: "the media root is used after the single roots are missing",
+			name: "the output root is used after the single roots are missing",
 			paths: func(t *testing.T, base string) (settings.StoragePaths, string) {
-				media := existing(t, base, "media")
+				output := existing(t, base, "output")
 				return settings.StoragePaths{
-					WatchDir:   missing(base, "gone-watch"),
-					VaultDir:   missing(base, "gone-vault"),
-					WorkDir:    missing(base, "gone-work"),
-					OutputDir:  missing(base, "gone-output"),
-					MediaRoots: []string{media},
-				}, media
+					WatchDir:  missing(base, "gone-watch"),
+					VaultDir:  missing(base, "gone-vault"),
+					WorkDir:   missing(base, "gone-work"),
+					OutputDir: output,
+				}, output
 			},
 		},
 		{
@@ -943,6 +939,76 @@ func TestSettingsServesLegacyArrOptionsWithoutManualSync(t *testing.T) {
 	}
 }
 
+// TestSettingsServesLegacyStoragePathsWithoutMediaRoots pins the read path of
+// ADR-0025: a row stored before storage.paths.media_roots was retired still
+// loads (200) and is served without the key, the stored row stays untouched,
+// the served section still saves, and a PUT that sends the retired key is a 400
+// naming it (strict decode) rather than a silent write.
+func TestSettingsServesLegacyStoragePathsWithoutMediaRoots(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+	legacy := `{"watch_dir":"/watch","vault_dir":"/vault","work_dir":"/work","output_dir":"/out","media_roots":["/media/movies"]}`
+	if _, err := h.db.Exec(
+		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
+		settings.KeyStoragePaths, legacy,
+	); err != nil {
+		t.Fatalf("seed legacy storage.paths: %v", err)
+	}
+
+	env := h.getSettings() // fails on any non-200
+	raw, ok := env.Settings[settings.KeyStoragePaths]
+	if !ok {
+		t.Fatal("GET /api/settings dropped storage.paths")
+	}
+	var opts map[string]any
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		t.Fatalf("decode storage.paths: %v (%s)", err, raw)
+	}
+	if _, ok := opts["media_roots"]; ok {
+		t.Errorf("storage.paths still serves media_roots: %s", raw)
+	}
+	if got, _ := opts["watch_dir"].(string); got != "/watch" {
+		t.Errorf("watch_dir = %v, want the stored /watch", opts["watch_dir"])
+	}
+
+	// Serving is not rewriting: the legacy bytes are still in the row.
+	var stored string
+	if err := h.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, settings.KeyStoragePaths).Scan(&stored); err != nil {
+		t.Fatalf("read stored storage.paths: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row was rewritten: %s, want %s", stored, legacy)
+	}
+
+	// The served section is what the SPA sends back: it must save, and the
+	// write must drop the retired key.
+	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeyStoragePaths: opts},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT served storage.paths = %d: %s", code, body)
+	}
+	if err := h.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, settings.KeyStoragePaths).Scan(&stored); err != nil {
+		t.Fatalf("read saved storage.paths: %v", err)
+	}
+	if strings.Contains(stored, "media_roots") {
+		t.Errorf("saved row kept media_roots: %s", stored)
+	}
+
+	// A client that still sends it is told, not silently ignored.
+	code, body = h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeyStoragePaths: map[string]any{
+			"watch_dir": "/watch", "media_roots": []string{"/media/movies"},
+		}},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT storage.paths with media_roots = %d, want 400: %s", code, body)
+	}
+	if !bytes.Contains(body, []byte("media_roots")) {
+		t.Errorf("400 body does not name the retired field: %s", body)
+	}
+}
+
 // TestSettingsPutRejectsLegacyManualSync pins the write path: the retired key
 // is not silently ignored, the API answers 400 and names the unknown field, so
 // a client cannot keep writing a setting that no longer exists.
@@ -1045,7 +1111,6 @@ func TestBrowseRejectsNULAndUnreadableDirs(t *testing.T) {
 	if code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
 		"settings": map[string]any{settings.KeyStoragePaths: map[string]any{
 			"watch_dir": "", "vault_dir": "", "work_dir": filepath.Join(h.dataDir, "work"),
-			"media_roots": []string{root},
 		}},
 	}); code != http.StatusOK {
 		t.Fatalf("configure storage = %d: %s", code, body)
@@ -1103,7 +1168,7 @@ func TestMuxOutputDirIsBrowsableAndGuarded(t *testing.T) {
 	}
 	code, body := put(map[string]any{
 		"watch_dir": "", "vault_dir": "", "work_dir": filepath.Join(h.dataDir, "work"),
-		"output_dir": outDir, "media_roots": []string{},
+		"output_dir": outDir,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("configure output_dir = %d: %s", code, body)
@@ -1119,7 +1184,7 @@ func TestMuxOutputDirIsBrowsableAndGuarded(t *testing.T) {
 	}
 	code, body = put(map[string]any{
 		"watch_dir": "", "vault_dir": vault, "work_dir": filepath.Join(h.dataDir, "work"),
-		"output_dir": filepath.Join(vault, "inside"), "media_roots": []string{},
+		"output_dir": filepath.Join(vault, "inside"),
 	})
 	if code != http.StatusBadRequest {
 		t.Fatalf("output_dir inside the vault = %d: %s, want 400", code, body)

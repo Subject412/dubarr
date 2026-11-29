@@ -117,9 +117,9 @@ func (s *Service) handleBrowse(w http.ResponseWriter, r *http.Request) {
 
 // browseStart picks the default browse directory for a request that omits
 // ?path=: the first configured storage path that exists, in watch, vault, work,
-// output, media-roots order, resolved with EvalSymlinks; "/" when none does. A
-// configured root that does not exist (or is not absolute) is skipped. The roots
-// only seed the start -- they do not restrict what the picker may list.
+// output order, resolved with EvalSymlinks; "/" when none does. A configured
+// root that does not exist (or is not absolute) is skipped. The roots only seed
+// the start -- they do not restrict what the picker may list.
 func (s *Service) browseStart(r *http.Request) (string, error) {
 	raw, ok, err := s.store.Get(r.Context(), settings.KeyStoragePaths)
 	if err != nil {
@@ -132,7 +132,7 @@ func (s *Service) browseStart(r *http.Request) (string, error) {
 	if err := json.Unmarshal(raw, &paths); err != nil {
 		return "", err
 	}
-	candidates := append([]string{paths.WatchDir, paths.VaultDir, paths.WorkDir, paths.OutputDir}, paths.MediaRoots...)
+	candidates := []string{paths.WatchDir, paths.VaultDir, paths.WorkDir, paths.OutputDir}
 	for _, candidate := range candidates {
 		if candidate == "" || !filepath.IsAbs(candidate) {
 			continue

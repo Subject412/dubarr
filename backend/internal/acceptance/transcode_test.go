@@ -70,7 +70,7 @@ func TestTranscodeRulePublishesRequestedStream(t *testing.T) {
 	if err := ss.Seed(ctx, data); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	storageRaw, _ := json.Marshal(settings.StoragePaths{WorkDir: work, VaultDir: vault, MediaRoots: []string{media}})
+	storageRaw, _ := json.Marshal(settings.StoragePaths{WorkDir: work, VaultDir: vault})
 	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
 		t.Fatalf("set storage: %v", err)
 	}

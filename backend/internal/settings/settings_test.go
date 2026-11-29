@@ -103,9 +103,6 @@ func TestSeedDefaults(t *testing.T) {
 	if sp.WorkDir != filepath.Join(dir, "temp") {
 		t.Errorf("work dir = %q, want %q", sp.WorkDir, filepath.Join(dir, "temp"))
 	}
-	if sp.MediaRoots == nil {
-		t.Errorf("media_roots should be an empty slice, not null")
-	}
 
 	w := decode[WatchOptions](t, all[KeyWatchOptions])
 	if w.ScanIntervalSec != 60 || w.StabilityCheckIntervalSec < 4 {
@@ -880,7 +877,7 @@ func TestSetRejectsInvalidValues(t *testing.T) {
 		KeySyncDefaults:    `{"max_offset_sec":-5}`,
 		KeyWatchOptions:    `{"scan_interval_sec":0}`,
 		KeySecurityOptions: `{"allow_force_tag_override":"yes"}`,
-		KeyStoragePaths:    `{"media_roots":"not-a-list"}`,
+		KeyStoragePaths:    `{"watch_dir":"relative/watch"}`,
 		KeyMuxOptions:      `{"output_mode":"elsewhere"}`,
 	}
 	for key, body := range cases {
@@ -947,7 +944,7 @@ func mustGet(t *testing.T, s *Store, ctx context.Context, key string) json.RawMe
 
 // A null JSON token decodes into a struct as a no-op, so without an explicit
 // object check it would persist an all-zero section: mux.options would lose its
-// output mode and storage.paths would lose its roots.
+// output mode and storage.paths would lose its paths.
 func TestSetRejectsNullAndNonObjectSections(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
@@ -968,11 +965,8 @@ func TestSetRejectsNullAndNonObjectSections(t *testing.T) {
 		t.Errorf("security.options changed by a rejected write: %+v", sec)
 	}
 	sp := decode[StoragePaths](t, mustGet(t, s, ctx, KeyStoragePaths))
-	if sp.WorkDir != filepath.Join(dir, "temp") || len(sp.MediaRoots) != 0 {
+	if sp.WorkDir != filepath.Join(dir, "temp") {
 		t.Errorf("storage.paths changed by a rejected write: %+v", sp)
-	}
-	if sp.MediaRoots == nil {
-		t.Error("media_roots became null")
 	}
 }
 
@@ -1161,7 +1155,7 @@ func TestStorageOutputDirValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := json.Marshal(StoragePaths{
 				WatchDir: "/watch", VaultDir: "/vault", WorkDir: "/work",
-				OutputDir: tc.dir, MediaRoots: []string{},
+				OutputDir: tc.dir,
 			})
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
@@ -1174,6 +1168,71 @@ func TestStorageOutputDirValidation(t *testing.T) {
 				t.Fatalf("Set(%q): %v", tc.dir, err)
 			}
 		})
+	}
+}
+
+// TestStoragePathsRetiredMediaRoots pins the ADR-0025 retirement of
+// storage.paths.media_roots: a row stored before it was retired still loads and
+// is served without the key (Get, All and Export agree), the stored row is left
+// untouched, the served section still saves, and a payload that sends the
+// retired key is refused rather than silently ignored.
+func TestStoragePathsRetiredMediaRoots(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	legacy := `{"watch_dir":"/watch","vault_dir":"/vault","work_dir":"/work","output_dir":"/out","media_roots":["/media/movies"]}`
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, KeyStoragePaths, legacy); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	served := mustGet(t, s, ctx, KeyStoragePaths)
+	if strings.Contains(string(served), "media_roots") {
+		t.Errorf("served storage.paths still exposes media_roots: %s", served)
+	}
+	if got := decode[StoragePaths](t, served); got.WatchDir != "/watch" || got.OutputDir != "/out" {
+		t.Errorf("served storage.paths lost a live field: %+v", got)
+	}
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if strings.Contains(string(all[KeyStoragePaths]), "media_roots") {
+		t.Errorf("All still exposes media_roots: %s", all[KeyStoragePaths])
+	}
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if strings.Contains(string(exp.Settings[KeyStoragePaths]), "media_roots") {
+		t.Errorf("Export still exposes media_roots: %s", exp.Settings[KeyStoragePaths])
+	}
+
+	var stored string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeyStoragePaths).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row = %s, want it untouched at %s", stored, legacy)
+	}
+
+	// Serving is not rewriting, but the served section is what the SPA sends
+	// back: saving it must work and must drop the retired key.
+	if err := s.Set(ctx, KeyStoragePaths, served); err != nil {
+		t.Fatalf("Set(served storage.paths): %v", err)
+	}
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeyStoragePaths).Scan(&stored); err != nil {
+		t.Fatalf("read saved row: %v", err)
+	}
+	if strings.Contains(stored, "media_roots") {
+		t.Errorf("saved row kept media_roots: %s", stored)
+	}
+
+	if err := s.Set(ctx, KeyStoragePaths, json.RawMessage(legacy)); err == nil {
+		t.Fatal("Set accepted the retired media_roots field")
+	} else if !strings.Contains(err.Error(), "media_roots") {
+		t.Errorf("Set error %q should name media_roots", err)
 	}
 }
 

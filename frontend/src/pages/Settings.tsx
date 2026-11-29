@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import type {
   ArrOptions,
@@ -40,6 +40,7 @@ import { PathField, PathListEditor } from '../components/PathPicker'
 import { StrategyEditor } from '../components/StrategyEditor'
 import { ThemeSelector } from '../components/ThemeSelector'
 import { TranscodeRulesEditor } from '../components/TranscodeRulesEditor'
+import { UnsavedChangesGuard } from '../components/UnsavedChangesGuard'
 import { VaultNamingSettings } from '../components/VaultNamingSettings'
 import {
   Alert,
@@ -183,6 +184,7 @@ function Section<T extends object>({
   value,
   save,
   onSaved,
+  onDirtyChange,
   errorInBody = false,
   children,
 }: {
@@ -191,6 +193,12 @@ function Section<T extends object>({
   save: (key: SettingsKey, value: T) => Promise<unknown>
   /** Runs after a successful save with the saved and pre-save values. */
   onSaved?: (saved: T, previous: T) => void
+  /**
+   * Reports the card's dirty transitions to the page, which aggregates them
+   * into one unsaved-changes flag. Only real transitions are reported — never a
+   * mirrored `dirty` effect — so a save elsewhere cannot clear this card's key.
+   */
+  onDirtyChange?: (sectionKey: SettingsKey, dirty: boolean) => void
   /**
    * Hand the save error to the card body (a third `children` argument) instead
    * of rendering the generic alert below the form, for editors that place the
@@ -219,6 +227,7 @@ function Section<T extends object>({
 
   const update = (patch: Partial<T>) => {
     setDirty(true)
+    onDirtyChange?.(sectionKey, true)
     setDraft((current) => ({ ...current, ...patch }))
   }
 
@@ -228,6 +237,7 @@ function Section<T extends object>({
     try {
       await save(sectionKey, draft)
       setDirty(false)
+      onDirtyChange?.(sectionKey, false)
       setStatus('saved')
       onSaved?.(draft, value)
     } catch (err) {
@@ -439,6 +449,29 @@ export function SettingsPage() {
   const [exporting, setExporting] = useState(false)
   const [watchRestartNotice, setWatchRestartNotice] = useState(false)
 
+  // Every card reports its own dirty transitions by section key. The page owns
+  // the aggregate because it already owns every other cross-card concern; a
+  // save elsewhere re-seeds the other cards but reports nothing, so a card that
+  // is still dirty keeps its key.
+  const [dirtySections, setDirtySections] = useState<ReadonlySet<SettingsSectionKey>>(
+    () => new Set(),
+  )
+  const markSectionDirty = useCallback((key: SettingsSectionKey, dirty: boolean) => {
+    setDirtySections((current) => {
+      if (current.has(key) === dirty) return current
+      const next = new Set(current)
+      if (dirty) next.add(key)
+      else next.delete(key)
+      return next
+    })
+  }, [])
+  const dirtyProps = { onDirtyChange: markSectionDirty }
+  const markArrConnectionsDirty = useCallback(
+    (next: boolean) => markSectionDirty('arr.connections', next),
+    [markSectionDirty],
+  )
+  const dirty = dirtySections.size > 0
+
   const flagWatchRestart = () => setWatchRestartNotice(true)
 
   const data = settings.data?.settings
@@ -476,14 +509,6 @@ export function SettingsPage() {
         : syncDefaultsBase,
     [syncDefaultsBase, presetPress],
   )
-
-  // The Mux output folder is a `storage.paths` setting, but it only applies
-  // when the SAVED mux options write to a separate folder, so its control sits
-  // in the Mux card beside Output mode. The mode is read from the page data
-  // (what every card is seeded from), never from the mux card's unsaved draft:
-  // switching the mode hides or reveals the folder only after the Mux options
-  // card is saved, and hiding it never clears the stored value.
-  const savedOutputMode = (data?.['mux.options'] as MuxOptions | undefined)?.output_mode ?? 'replace'
 
   // Both sections the Mux card writes. The memo keeps the object identity
   // stable: Section re-seeds its draft whenever the value prop changes.
@@ -656,6 +681,7 @@ export function SettingsPage() {
             sectionKey="storage.paths"
             value={(data['storage.paths'] as StoragePaths) ?? DEFAULTS['storage.paths']}
             save={save}
+            {...dirtyProps}
             onSaved={(saved, previous) => {
               if (saved.watch_dir !== previous.watch_dir) flagWatchRestart()
             }}
@@ -696,6 +722,7 @@ export function SettingsPage() {
             sectionKey="vault.naming"
             value={(data['vault.naming'] as VaultNaming) ?? DEFAULTS['vault.naming']}
             save={save}
+            {...dirtyProps}
             errorInBody
           >
             {(draft, update, error) => (
@@ -707,6 +734,7 @@ export function SettingsPage() {
             sectionKey="languages.policy"
             value={(data['languages.policy'] as LanguagesPolicy) ?? DEFAULTS['languages.policy']}
             save={save}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <>
@@ -763,6 +791,7 @@ export function SettingsPage() {
             sectionKey="target.tag_filter"
             value={(data['target.tag_filter'] as TargetTagFilter) ?? DEFAULTS['target.tag_filter']}
             save={save}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <>
@@ -823,6 +852,7 @@ export function SettingsPage() {
             sectionKey="security.options"
             value={(data['security.options'] as SecurityOptions) ?? DEFAULTS['security.options']}
             save={save}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <>
@@ -841,6 +871,7 @@ export function SettingsPage() {
             value={syncDefaults}
             save={savePresetSection}
             onSaved={() => setPresetPress(null)}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <>
@@ -912,6 +943,7 @@ export function SettingsPage() {
             save={savePresetSection}
             onSaved={() => setPresetPress(null)}
             errorInBody
+            {...dirtyProps}
           >
             {(draft, update, error) => (
               <StrategyEditor
@@ -928,6 +960,7 @@ export function SettingsPage() {
             sectionKey="mux.options"
             value={muxSection}
             save={saveMuxSection}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <>
@@ -953,13 +986,14 @@ export function SettingsPage() {
                     <option value="separate">Write to the mux output folder</option>
                   </Select>
                 </Field>
-                {/* Keyed off the SAVED mode, so the control only appears once
-                    `separate` is persisted. It is part of storage.paths and its
-                    draft value survives being hidden. */}
+                {/* The control follows the card's draft mode, so picking
+                    `separate` reveals it before Save. Hiding it never clears
+                    `draft.paths.output_dir`, which is still what one Save
+                    sends. */}
                 <PathField
                   label="Mux output folder"
                   help={settingsHelp('storage.paths', 'output_dir')}
-                  hidden={savedOutputMode !== 'separate'}
+                  hidden={(draft.mux.output_mode ?? 'replace') !== 'separate'}
                   value={draft.paths.output_dir ?? ''}
                   onChange={(output_dir) => update({ paths: { ...draft.paths, output_dir } })}
                 />
@@ -977,6 +1011,7 @@ export function SettingsPage() {
             sectionKey="audio.options"
             value={(data['audio.options'] as AudioOptions) ?? DEFAULTS['audio.options']}
             save={save}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <TranscodeRulesEditor value={draft} onChange={(next) => update(next)} />
@@ -987,6 +1022,7 @@ export function SettingsPage() {
             sectionKey="watch.options"
             value={(data['watch.options'] as WatchOptions) ?? DEFAULTS['watch.options']}
             save={save}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <div className="grid gap-4 md:grid-cols-2">
@@ -1007,12 +1043,13 @@ export function SettingsPage() {
             )}
           </Section>
 
-          <ArrConnectionsSection />
+          <ArrConnectionsSection onDirtyChange={markArrConnectionsDirty} />
 
           <Section<ArrOptions>
             sectionKey="arr.options"
             value={(data['arr.options'] as ArrOptions) ?? DEFAULTS['arr.options']}
             save={save}
+            {...dirtyProps}
           >
             {(draft, update) => (
               <NumberField
@@ -1025,6 +1062,8 @@ export function SettingsPage() {
           </Section>
         </div>
       )}
+
+      <UnsavedChangesGuard dirty={dirty} />
     </div>
   )
 }

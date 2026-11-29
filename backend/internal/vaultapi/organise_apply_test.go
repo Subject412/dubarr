@@ -2,6 +2,7 @@ package vaultapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,15 +19,19 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
-// organiseHarness is one vault API service over a temporary database and a
-// temporary vault directory. Nothing here ever touches a configured VAULT_DIR.
+// organiseHarness is one vault API service over a temporary database, a
+// temporary vault directory and two configured media roots (movies, tvseries).
+// Nothing here ever touches a configured VAULT_DIR or a real media library.
 type organiseHarness struct {
-	t     *testing.T
-	svc   *Service
-	mux   *http.ServeMux
-	st    *store.Store
-	vault string
-	seq   int
+	t          *testing.T
+	svc        *Service
+	mux        *http.ServeMux
+	st         *store.Store
+	vault      string
+	moviesRoot string
+	tvRoot     string
+	instanceID int64
+	seq        int
 }
 
 func newOrganiseHarness(t *testing.T) *organiseHarness {
@@ -42,21 +47,50 @@ func newOrganiseHarness(t *testing.T) *organiseHarness {
 	if err := ss.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("settings.Seed: %v", err)
 	}
-	vault := t.TempDir()
-	paths, err := json.Marshal(map[string]any{"vault_dir": vault})
-	if err != nil {
-		t.Fatalf("marshal storage paths: %v", err)
+	h := &organiseHarness{t: t, st: st}
+	h.vault = filepath.Join(t.TempDir(), "vault")
+	content := t.TempDir()
+	h.moviesRoot = filepath.Join(content, "movies")
+	h.tvRoot = filepath.Join(content, "tvseries")
+	for _, dir := range []string{h.vault, h.moviesRoot, h.tvRoot} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
 	}
-	if err := ss.Set(ctx, settings.KeyStoragePaths, paths); err != nil {
-		t.Fatalf("set storage.paths: %v", err)
+	h.setRoots(h.moviesRoot, h.tvRoot)
+
+	res, err := st.DB.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
+		 VALUES ('arr', 'radarr', 'http://radarr:7878', 'enc', '0000', 1)`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	h.instanceID, err = res.LastInsertId()
+	if err != nil {
+		t.Fatalf("arr instance id: %v", err)
 	}
 
-	mux := http.NewServeMux()
-	svc := RegisterRoutes(mux, Dependencies{
+	h.mux = http.NewServeMux()
+	h.svc = RegisterRoutes(h.mux, Dependencies{
 		DB:           st.DB,
-		RequireAdmin: func(h http.Handler) http.Handler { return h },
+		RequireAdmin: func(next http.Handler) http.Handler { return next },
 	})
-	return &organiseHarness{t: t, svc: svc, mux: mux, st: st, vault: vault}
+	return h
+}
+
+// setRoots writes storage.paths with the given media roots, keeping the vault.
+func (h *organiseHarness) setRoots(roots ...string) {
+	h.t.Helper()
+	paths, err := json.Marshal(map[string]any{
+		"vault_dir":   h.vault,
+		"media_roots": roots,
+	})
+	if err != nil {
+		h.t.Fatalf("marshal storage paths: %v", err)
+	}
+	if err := settings.New(h.st.DB).Set(context.Background(), settings.KeyStoragePaths, paths); err != nil {
+		h.t.Fatalf("set storage.paths: %v", err)
+	}
 }
 
 // setNaming writes the vault.naming section through the settings validator, so
@@ -75,10 +109,32 @@ func (h *organiseHarness) setNaming(movie, episode string) {
 	}
 }
 
-// media seeds one vault_media row with a real folder inside the vault.
+// rel is the vault-relative spelling of an absolute path inside the vault.
+func (h *organiseHarness) rel(path string) string {
+	h.t.Helper()
+	rel, err := filepath.Rel(h.vault, path)
+	if err != nil {
+		h.t.Fatalf("rel(%s): %v", path, err)
+	}
+	return rel
+}
+
+// abs resolves a vault-relative path against the vault.
+func (h *organiseHarness) abs(rel string) string {
+	h.t.Helper()
+	return filepath.Join(h.vault, rel)
+}
+
+// media seeds one vault_media row and its current vault folder. The folder is
+// kept where the arr projection would put it, so a test that only changes the
+// stem exercises stem_changed rather than a folder move.
 func (h *organiseHarness) media(kind, title string, year int, externalID int64) (int64, string) {
 	h.t.Helper()
-	folder := filepath.Join(h.vault, fmt.Sprintf("%s (%d)", title, year))
+	root := "movies"
+	if kind == "series" {
+		root = "tvseries"
+	}
+	folder := filepath.Join(h.vault, root, fmt.Sprintf("%s (%d)", title, year))
 	if err := os.MkdirAll(folder, 0o755); err != nil {
 		h.t.Fatalf("mkdir %s: %v", folder, err)
 	}
@@ -93,6 +149,82 @@ func (h *organiseHarness) media(kind, title string, year int, externalID int64) 
 		h.t.Fatalf("EnsureVaultMedia(%s): %v", title, err)
 	}
 	return id, folder
+}
+
+// arrTarget seeds the arr mirror row a track's projection reads. Movies use the
+// movie row; an episode needs its season and episode so the same episode file
+// is matched. The target films do not have to exist: derivation is string work.
+func (h *organiseHarness) arrTarget(mediaID int64, season, episode *int) string {
+	h.t.Helper()
+	return h.arrTargetTitled(mediaID, season, episode, "")
+}
+
+func (h *organiseHarness) arrTargetTitled(mediaID int64, season, episode *int, episodeTitle string) string {
+	h.t.Helper()
+	var (
+		kind, title string
+		year        int
+		tmdb, tvdb  sql.NullInt64
+	)
+	if err := h.st.DB.QueryRow(
+		`SELECT media_type, title, COALESCE(year, 0), tmdb_id, tvdb_id
+		   FROM vault_media WHERE id = ?`, mediaID).
+		Scan(&kind, &title, &year, &tmdb, &tvdb); err != nil {
+		h.t.Fatalf("read vault media %d: %v", mediaID, err)
+	}
+
+	h.seq++
+	var (
+		cacheKind   string
+		mediaFolder string
+		target      string
+		seasonVal   any
+		episodeVal  any
+		titleVal    any
+		tmdbVal     any
+		tvdbVal     any
+	)
+	if kind == "movie" {
+		cacheKind = "movie"
+		mediaFolder = filepath.Join(h.moviesRoot, fmt.Sprintf("%s (%d)", title, year))
+		target = filepath.Join(mediaFolder, "target.mkv")
+		if tmdb.Valid {
+			tmdbVal = tmdb.Int64
+		}
+		if tvdb.Valid {
+			tvdbVal = tvdb.Int64
+		}
+	} else {
+		if season == nil || episode == nil {
+			h.t.Fatalf("an episode target needs a season and episode")
+		}
+		cacheKind = "episode"
+		mediaFolder = filepath.Join(h.tvRoot, fmt.Sprintf("%s (%d)", title, year))
+		target = filepath.Join(mediaFolder,
+			fmt.Sprintf("Season %02d", *season), fmt.Sprintf("S%02dE%02d.mkv", *season, *episode))
+		seasonVal, episodeVal = *season, *episode
+		if episodeTitle != "" {
+			titleVal = episodeTitle
+		}
+		if tmdb.Valid {
+			tmdbVal = tmdb.Int64
+		}
+		if tvdb.Valid {
+			tvdbVal = tvdb.Int64
+		}
+	}
+
+	if _, err := h.st.DB.Exec(
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, tmdb_id, tvdb_id, title, year,
+		  season_number, episode_number, episode_title, media_folder_path, target_file_path,
+		  eligibility_status, last_seen_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'eligible', CURRENT_TIMESTAMP)`,
+		h.instanceID, cacheKind, h.seq, tmdbVal, tvdbVal, title, year,
+		seasonVal, episodeVal, titleVal, mediaFolder, target); err != nil {
+		h.t.Fatalf("insert arr cache row: %v", err)
+	}
+	return target
 }
 
 // track writes an archived .mka at legacyName and records it.
@@ -124,6 +256,25 @@ func (h *organiseHarness) track(mediaID int64, folder, legacyName, variant, code
 		h.t.Fatalf("RecordVaultTrack(%s): %v", path, err)
 	}
 	return id, path
+}
+
+// setStoredPath rewrites one track's file_path without touching the file, as a
+// legacy absolute row or a converted relative row can both be recorded.
+func (h *organiseHarness) setStoredPath(trackID int64, path string) {
+	h.t.Helper()
+	if _, err := h.st.DB.Exec(`UPDATE audio_tracks SET file_path = ? WHERE id = ?`, path, trackID); err != nil {
+		h.t.Fatalf("rewrite stored path: %v", err)
+	}
+}
+
+// mediaFolder is the vault_media hint an apply refreshes.
+func (h *organiseHarness) mediaFolder(mediaID int64) string {
+	h.t.Helper()
+	var folder string
+	if err := h.st.DB.QueryRow(`SELECT vault_folder_path FROM vault_media WHERE id = ?`, mediaID).Scan(&folder); err != nil {
+		h.t.Fatalf("read vault media folder: %v", err)
+	}
+	return folder
 }
 
 func (h *organiseHarness) post(path string, body any) (int, []byte) {
@@ -271,25 +422,24 @@ func fileRowCount(t *testing.T, st *store.Store, runID int64) map[string]int {
 	return out
 }
 
+// planFileByID indexes a preview's rows by track id.
+func planFileByID(plan PlanResponse) map[int64]PlanFile {
+	out := make(map[int64]PlanFile, len(plan.Files))
+	for _, f := range plan.Files {
+		out[f.TrackID] = f
+	}
+	return out
+}
+
 func TestPreviewReturnsEverySourceToDestination(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, movieFolder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, movieFolder, "legacy name.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 
 	seriesID, showFolder := h.media("series", "The Office", 2005, 42)
 	season, episode := 2, 3
-	if _, err := h.st.DB.Exec(
-		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
-		 VALUES ('sonarr', 'sonarr', 'http://sonarr:8989', 'enc', '0000', 1)`); err != nil {
-		t.Fatalf("insert instance: %v", err)
-	}
-	if _, err := h.st.DB.Exec(
-		`INSERT INTO arr_library_cache
-		 (arr_instance_id, media_type, external_item_id, series_id, tvdb_id, title,
-		  year, season_number, episode_number, episode_title, eligibility_status)
-		 VALUES (1, 'episode', 900, 42, 42, 'The Office', 2005, 2, 3, 'Office Olympics', 'eligible')`); err != nil {
-		t.Fatalf("insert episode: %v", err)
-	}
+	h.arrTargetTitled(seriesID, &season, &episode, "Office Olympics")
 	episodeID, episodeSource := h.track(seriesID, showFolder, "ep.pl.mka", "lektor", "eac3", "2.0", "pl", &season, &episode)
 
 	status, plan, body := h.previewAll()
@@ -309,42 +459,288 @@ func TestPreviewReturnsEverySourceToDestination(t *testing.T) {
 		t.Fatalf("files = %d, want 2 (one row per track)", len(plan.Files))
 	}
 
-	byID := map[int64]PlanFile{}
-	for _, f := range plan.Files {
-		byID[f.TrackID] = f
-	}
+	byID := planFileByID(plan)
 	movie := byID[trackID]
-	wantMovie := filepath.Join(movieFolder, "Spirited Away (2001) [Dubbing EAC3 5.1].pl.mka")
-	if movie.Source != source || movie.Destination != wantMovie || !movie.Changed {
-		t.Fatalf("movie row = %+v, want source %q destination %q", movie, source, wantMovie)
+	wantMovie := "movies/Spirited Away (2001)/Spirited Away (2001) [Dubbing EAC3 5.1].pl.mka"
+	if movie.Source != h.rel(source) || movie.Destination != wantMovie || !movie.Changed || movie.Skip {
+		t.Fatalf("movie row = %+v, want source %q destination %q", movie, h.rel(source), wantMovie)
+	}
+	if movie.Reason != reasonStemChanged {
+		t.Fatalf("movie reason = %q, want %q", movie.Reason, reasonStemChanged)
 	}
 	if movie.Conflict != nil {
 		t.Fatalf("movie conflict = %v, want null", *movie.Conflict)
 	}
 
 	episodeRow := byID[episodeID]
-	// Until the organiser derives the folder from arr (P3), the season
-	// subfolder is gone: the template only contributes the stem.
-	wantEpisode := filepath.Join(showFolder, "The Office - S02E03 - Office Olympics [Lektor EAC3 2.0].pl.mka")
-	if episodeRow.Destination != wantEpisode {
-		t.Fatalf("episode destination = %q, want %q", episodeRow.Destination, wantEpisode)
+	wantEpisode := "tvseries/The Office (2005)/Season 02/The Office - S02E03 - Office Olympics [Lektor EAC3 2.0].pl.mka"
+	if episodeRow.Source != h.rel(episodeSource) || episodeRow.Destination != wantEpisode || !episodeRow.Changed {
+		t.Fatalf("episode row = %+v, want source %q destination %q", episodeRow, h.rel(episodeSource), wantEpisode)
 	}
-	if episodeRow.Source != episodeSource {
-		t.Fatalf("episode source = %q, want %q", episodeRow.Source, episodeSource)
+	if episodeRow.Reason != reasonFolderAndStem {
+		t.Fatalf("episode reason = %q, want %q", episodeRow.Reason, reasonFolderAndStem)
 	}
 
-	if plan.Impact.Renamed != 2 || plan.Impact.Unchanged != 0 {
+	if plan.Impact.Renamed != 2 || plan.Impact.Unchanged != 0 || plan.Impact.Skipped != 0 {
 		t.Fatalf("impact = %+v, want 2 renamed", plan.Impact)
 	}
 	// Preview writes nothing at all.
 	if _, err := os.Stat(source); err != nil {
 		t.Fatalf("preview moved the source: %v", err)
 	}
-	if _, err := os.Stat(wantMovie); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(h.abs(wantMovie)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("preview created %q", wantMovie)
 	}
-	if _, err := os.Stat(wantEpisode); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(h.abs(wantEpisode)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("preview created the episode destination")
+	}
+}
+
+func TestPreviewSkipsTracksWithoutAnArrTarget(t *testing.T) {
+	h := newOrganiseHarness(t)
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s", status, body)
+	}
+	if plan.PlanID != "" {
+		t.Fatalf("plan_id = %q, want absent: nothing is movable", plan.PlanID)
+	}
+	if len(plan.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none: a missing target is reported, not a conflict", plan.Conflicts)
+	}
+	if len(plan.Files) != 1 {
+		t.Fatalf("files = %d, want the skipped row", len(plan.Files))
+	}
+	row := plan.Files[0]
+	if row.TrackID != trackID || !row.Skip || row.Changed || row.Destination != "" {
+		t.Fatalf("row = %+v, want an unchanged skipped row with no destination", row)
+	}
+	if row.Reason != reasonNoArrTarget {
+		t.Fatalf("reason = %q, want %q", row.Reason, reasonNoArrTarget)
+	}
+	if row.Conflict != nil {
+		t.Fatalf("conflict = %v, want null", *row.Conflict)
+	}
+	if plan.Impact.Skipped != 1 || plan.Impact.Renamed != 0 || plan.Impact.Unchanged != 0 {
+		t.Fatalf("impact = %+v", plan.Impact)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("preview moved the source: %v", err)
+	}
+}
+
+func TestPreviewSkipsTargetsOutsideTheMediaRoots(t *testing.T) {
+	h := newOrganiseHarness(t)
+	movieID, folder := h.media("movie", "Akira", 1988, 300)
+	h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	if _, err := h.st.DB.Exec(
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, tmdb_id, title, year,
+		  media_folder_path, target_file_path, eligibility_status)
+		 VALUES (?, 'movie', 901, 300, 'Akira', 1988,
+		         '/elsewhere/animemovies/Akira (1988)', '/elsewhere/animemovies/Akira (1988)/f.mkv', 'eligible')`,
+		h.instanceID); err != nil {
+		t.Fatalf("insert arr row: %v", err)
+	}
+
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s", status, body)
+	}
+	if plan.PlanID != "" {
+		t.Fatalf("plan_id = %q, want absent", plan.PlanID)
+	}
+	if len(plan.Files) != 1 || !plan.Files[0].Skip || plan.Files[0].Reason != reasonOutsideRoots {
+		t.Fatalf("files = %+v, want one outside_media_roots row", plan.Files)
+	}
+	if len(plan.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none", plan.Conflicts)
+	}
+}
+
+func TestPreviewNoPlanIDWhenEverythingIsInPlace(t *testing.T) {
+	h := newOrganiseHarness(t)
+	h.setNaming("{Title}", "{Title}")
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
+	trackID, absolute := h.track(movieID, folder, "Spirited Away.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	// A legacy absolute row already at its projected path is a path-shape
+	// rewrite: the only thing left to do is store the relative spelling.
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s", status, body)
+	}
+	row := plan.Files[0]
+	if row.Reason != reasonPathShape || row.Skip || row.Changed {
+		t.Fatalf("row = %+v, want a path_shape row", row)
+	}
+	if want := "movies/Spirited Away (2001)/Spirited Away.pl.mka"; row.Destination != want {
+		t.Fatalf("destination = %q, want the relative spelling %q", row.Destination, want)
+	}
+	if plan.PlanID == "" {
+		t.Fatal("a rewrite-only plan must carry a plan_id so the row can convert")
+	}
+	if plan.Impact.RewrittenPaths != 1 || plan.Impact.Renamed != 0 || plan.Impact.Unchanged != 0 {
+		t.Fatalf("impact = %+v", plan.Impact)
+	}
+	if got := h.paths()[trackID]; got != absolute {
+		t.Fatalf("preview rewrote the stored path to %q", got)
+	}
+
+	// Once the row is already relative, the same projection is untouched and
+	// there is nothing to apply at all.
+	h.setStoredPath(trackID, h.rel(absolute))
+	status, plan, body = h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview after conversion = %d %s", status, body)
+	}
+	if plan.PlanID != "" {
+		t.Fatalf("plan_id = %q, want absent when the only row is unchanged", plan.PlanID)
+	}
+	row = plan.Files[0]
+	if row.Reason != reasonUnchanged || !row.Skip || row.Changed {
+		t.Fatalf("row = %+v, want an unchanged row", row)
+	}
+	if plan.Impact.Unchanged != 1 || plan.Impact.RewrittenPaths != 0 {
+		t.Fatalf("impact = %+v", plan.Impact)
+	}
+}
+
+// TestPreviewHashChangesWhenASkippedTargetAppears pins that the hash covers
+// every row, skipped rows included: an arr target that appears between preview
+// and apply makes the old plan stale instead of silently leaving the track
+// behind.
+func TestPreviewHashChangesWhenASkippedTargetAppears(t *testing.T) {
+	h := newOrganiseHarness(t)
+	firstID, firstFolder := h.media("movie", "Alpha", 2000, 501)
+	h.arrTarget(firstID, nil, nil)
+	h.track(firstID, firstFolder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	secondID, secondFolder := h.media("movie", "Beta", 2001, 502)
+	secondTrack, secondSource := h.track(secondID, secondFolder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	plan := h.mustPreview()
+	byID := planFileByID(plan)
+	if !byID[secondTrack].Skip || byID[secondTrack].Reason != reasonNoArrTarget {
+		t.Fatalf("second row = %+v, want it skipped for now", byID[secondTrack])
+	}
+
+	// The mirror gains a file for Beta between preview and apply.
+	h.arrTarget(secondID, nil, nil)
+
+	status, body := h.apply(plan.PlanID)
+	if status != http.StatusConflict {
+		t.Fatalf("apply = %d %s, want 409 stale_plan", status, body)
+	}
+	if failure := decodeFailure(t, body); failure.Code != codeStalePlan {
+		t.Fatalf("failure = %+v, want %s", failure, codeStalePlan)
+	}
+	if _, err := os.Stat(secondSource); err != nil {
+		t.Fatalf("a stale apply moved the previously skipped source: %v", err)
+	}
+	if got := h.paths()[secondTrack]; got != secondSource {
+		t.Fatalf("file_path = %q, want %q", got, secondSource)
+	}
+}
+
+func TestPreviewGroupsFolderMovesByTitle(t *testing.T) {
+	h := newOrganiseHarness(t)
+	h.setNaming("{Title} ({Year})", "{Title} - S{Season:00}E{Episode:00} - {Variant}")
+
+	// A movie whose file is already named correctly but sits in the old
+	// (pre-arr) folder: only the folder changed.
+	movieID, _ := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
+	legacyMovieFolder := filepath.Join(h.vault, "Spirited Away (2001)")
+	if err := os.MkdirAll(legacyMovieFolder, 0o755); err != nil {
+		t.Fatalf("mkdir legacy folder: %v", err)
+	}
+	h.track(movieID, legacyMovieFolder, "Spirited Away (2001).pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	// Two episodes moving into the arr season folder: the stem changes too.
+	seriesID, showFolder := h.media("series", "The Office", 2005, 42)
+	season, episode := 2, 3
+	h.arrTarget(seriesID, &season, &episode)
+	first, _ := h.track(seriesID, showFolder, "one.pl.mka", "lektor", "eac3", "2.0", "pl", &season, &episode)
+	second, _ := h.track(seriesID, showFolder, "two.pl.mka", "dubbing", "ac3", "5.1", "pl", &season, &episode)
+
+	plan := h.mustPreview()
+	if len(plan.Titles) != 2 {
+		t.Fatalf("titles = %+v, want two folder-move groups", plan.Titles)
+	}
+	movie := plan.Titles[0]
+	if movie.MediaID != movieID || movie.State != reasonFolderMoved {
+		t.Fatalf("movie title = %+v", movie)
+	}
+	if movie.FromFolder != "Spirited Away (2001)" || movie.ToFolder != "movies/Spirited Away (2001)" {
+		t.Fatalf("movie folders = %q -> %q", movie.FromFolder, movie.ToFolder)
+	}
+	if len(movie.TrackIDs) != 1 {
+		t.Fatalf("movie track ids = %v", movie.TrackIDs)
+	}
+
+	series := plan.Titles[1]
+	if series.MediaID != seriesID || series.Title != "The Office" || series.MediaType != "series" {
+		t.Fatalf("series title = %+v", series)
+	}
+	if series.FromFolder != "tvseries/The Office (2005)" ||
+		series.ToFolder != "tvseries/The Office (2005)/Season 02" {
+		t.Fatalf("series folders = %q -> %q", series.FromFolder, series.ToFolder)
+	}
+	if series.State != reasonFolderAndStem {
+		t.Fatalf("series state = %q, want %q", series.State, reasonFolderAndStem)
+	}
+	if len(series.TrackIDs) != 2 || series.TrackIDs[0] != first || series.TrackIDs[1] != second {
+		t.Fatalf("series track ids = %v, want [%d %d]", series.TrackIDs, first, second)
+	}
+}
+
+func TestPreviewWarnsWhenTwoTitlesShareAFolder(t *testing.T) {
+	h := newOrganiseHarness(t)
+	altContent := t.TempDir()
+	altRoot := filepath.Join(altContent, "movies")
+	if err := os.MkdirAll(altRoot, 0o755); err != nil {
+		t.Fatalf("mkdir alt root: %v", err)
+	}
+	h.setRoots(h.moviesRoot, h.tvRoot, altRoot)
+
+	firstID, firstFolder := h.media("movie", "Twin", 2000, 601)
+	h.track(firstID, firstFolder, "one.pl.mka", "lektor", "eac3", "2.0", "pl", nil, nil)
+	secondID, secondFolder := h.media("movie", "Twin", 2000, 602)
+	h.track(secondID, secondFolder, "two.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	insert := func(tmdb int64, target string) {
+		t.Helper()
+		if _, err := h.st.DB.Exec(
+			`INSERT INTO arr_library_cache
+			 (arr_instance_id, media_type, external_item_id, tmdb_id, title, year,
+			  media_folder_path, target_file_path, eligibility_status)
+			 VALUES (?, 'movie', ?, ?, 'Twin', 2000, ?, ?, 'eligible')`,
+			h.instanceID, tmdb, tmdb, filepath.Dir(target), target); err != nil {
+			t.Fatalf("insert arr row: %v", err)
+		}
+	}
+	insert(601, filepath.Join(h.moviesRoot, "Twin (2000)", "target.mkv"))
+	insert(602, filepath.Join(altRoot, "Twin (2000)", "target.mkv"))
+
+	plan := h.mustPreview()
+	if len(plan.Warnings) != 1 {
+		t.Fatalf("warnings = %+v, want one shared_folder warning", plan.Warnings)
+	}
+	warning := plan.Warnings[0]
+	if warning.Kind != "shared_folder" || warning.Folder != "movies/Twin (2000)" {
+		t.Fatalf("warning = %+v", warning)
+	}
+	if len(warning.MediaIDs) != 2 || warning.MediaIDs[0] != firstID || warning.MediaIDs[1] != secondID {
+		t.Fatalf("media ids = %v, want [%d %d]", warning.MediaIDs, firstID, secondID)
+	}
+	// The warning is not a conflict and does not block the moves.
+	if len(plan.Conflicts) != 0 || plan.PlanID == "" {
+		t.Fatalf("plan = %+v, want an applicable plan with a warning", plan)
 	}
 }
 
@@ -352,6 +748,7 @@ func TestPreviewRefusesDuplicateDestination(t *testing.T) {
 	h := newOrganiseHarness(t)
 	seriesID, showFolder := h.media("series", "The Office", 2005, 7)
 	season, episode := 2, 3
+	h.arrTarget(seriesID, &season, &episode)
 	first, sourceA := h.track(seriesID, showFolder, "one.pl.mka", "lektor", "eac3", "2.0", "pl", &season, &episode)
 	second, sourceB := h.track(seriesID, showFolder, "two.pl.mka", "lektor", "eac3", "2.0", "pl", &season, &episode)
 
@@ -391,6 +788,7 @@ func TestPreviewRefusesDuplicateDestination(t *testing.T) {
 func TestPreviewReportsJobsReferencingTracks(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	if _, err := h.st.DB.Exec(
 		`INSERT INTO sync_mux_jobs (target_track_id, target_video_path, target_lang_iso2, status)
@@ -423,12 +821,16 @@ func TestPreviewReportsJobsReferencingTracks(t *testing.T) {
 func TestApplyRenamesAndRewritesPathsInOneTransaction(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 
 	plan := h.mustPreview()
 	destination := plan.Files[0].Destination
 	if plan.Files[0].TrackID != trackID {
 		t.Fatalf("planned track = %d, want %d", plan.Files[0].TrackID, trackID)
+	}
+	if strings.HasPrefix(destination, "/") {
+		t.Fatalf("destination = %q, want a vault-relative path", destination)
 	}
 
 	status, body := h.apply(plan.PlanID)
@@ -443,14 +845,17 @@ func TestApplyRenamesAndRewritesPathsInOneTransaction(t *testing.T) {
 		t.Fatalf("run = %+v", run)
 	}
 
-	if _, err := os.Stat(destination); err != nil {
+	if _, err := os.Stat(h.abs(destination)); err != nil {
 		t.Fatalf("destination missing after apply: %v", err)
 	}
 	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("source still exists after apply: %v", err)
 	}
 	if got := h.paths()[trackID]; got != destination {
-		t.Fatalf("file_path = %q, want %q", got, destination)
+		t.Fatalf("file_path = %q, want the relative %q", got, destination)
+	}
+	if got, want := h.mediaFolder(movieID), "movies/Spirited Away (2001)"; got != want {
+		t.Fatalf("vault_media hint = %q, want %q", got, want)
 	}
 
 	runs := h.runs()
@@ -476,6 +881,7 @@ func TestApplyCollisionRefusesWholePlan(t *testing.T) {
 	titles := []string{"Alpha", "Beta", "Gamma", "Delta", "Epsilon"}
 	for i, title := range titles {
 		mediaID, folder := h.media("movie", title, 2000+i, int64(100+i))
+		h.arrTarget(mediaID, nil, nil)
 		h.track(mediaID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	}
 	plan := h.mustPreview()
@@ -484,7 +890,7 @@ func TestApplyCollisionRefusesWholePlan(t *testing.T) {
 	}
 
 	// A file appears at one destination between preview and apply.
-	taken := plan.Files[2].Destination
+	taken := h.abs(plan.Files[2].Destination)
 	if err := os.WriteFile(taken, []byte("someone else's file"), 0o444); err != nil {
 		t.Fatalf("write colliding file: %v", err)
 	}
@@ -502,7 +908,7 @@ func TestApplyCollisionRefusesWholePlan(t *testing.T) {
 		t.Fatal("a refused apply rewrote a track path")
 	}
 	for _, f := range plan.Files {
-		if _, err := os.Stat(f.Source); err != nil {
+		if _, err := os.Stat(h.abs(f.Source)); err != nil {
 			t.Fatalf("a refused apply moved %s: %v", f.Source, err)
 		}
 	}
@@ -517,6 +923,7 @@ func TestApplyCollisionRefusesWholePlan(t *testing.T) {
 func TestApplyRefusesWhileJobMuxing(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	plan := h.mustPreview()
 	before := h.paths()
@@ -562,6 +969,7 @@ func TestApplyRefusesWhileJobMuxing(t *testing.T) {
 func TestApplyStalePlanAfterFileChanges(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	plan := h.mustPreview()
 	before := h.paths()
@@ -584,7 +992,7 @@ func TestApplyStalePlanAfterFileChanges(t *testing.T) {
 	if _, err := os.Stat(source); err != nil {
 		t.Fatalf("a stale apply moved the source: %v", err)
 	}
-	if _, err := os.Stat(plan.Files[0].Destination); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(h.abs(plan.Files[0].Destination)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a stale apply created the destination")
 	}
 	if got := h.paths()[trackID]; got != source {
@@ -597,16 +1005,17 @@ func TestApplyRefusesPathCycle(t *testing.T) {
 	// The template is {Variant}, and both rows are named after the *other*
 	// variant, so each destination is the other track's source.
 	h.setNaming("{Variant}", "{Title} - {Episode Title}")
-	mediaID, folder := h.media("movie", "Swapped", 2020, 9)
-	first, firstSource := h.track(mediaID, folder, "Lektor.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
-	second, secondSource := h.track(mediaID, folder, "Dubbing.pl.mka", "lektor", "eac3", "2.0", "pl", nil, nil)
+	movieID, folder := h.media("movie", "Swapped", 2020, 9)
+	h.arrTarget(movieID, nil, nil)
+	first, firstSource := h.track(movieID, folder, "Lektor.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	second, secondSource := h.track(movieID, folder, "Dubbing.pl.mka", "lektor", "eac3", "2.0", "pl", nil, nil)
 
 	plan := h.mustPreview()
 	destinations := map[string]int64{}
 	for _, f := range plan.Files {
 		destinations[f.Destination] = f.TrackID
 	}
-	if destinations[firstSource] != second || destinations[secondSource] != first {
+	if destinations[h.rel(firstSource)] != second || destinations[h.rel(secondSource)] != first {
 		t.Fatalf("plan is not a swap: %+v", plan.Files)
 	}
 	before := h.paths()
@@ -631,8 +1040,10 @@ func TestApplyRefusesPathCycle(t *testing.T) {
 func TestApplyRollsBackRenamesWhenSQLFails(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	plan := h.mustPreview()
+	destination := h.abs(plan.Files[0].Destination)
 	before := h.paths()
 
 	// The audited outcome cannot be written, so phase C fails after the
@@ -656,7 +1067,7 @@ func TestApplyRollsBackRenamesWhenSQLFails(t *testing.T) {
 	if _, err := os.Stat(source); err != nil {
 		t.Fatalf("the source was not restored: %v", err)
 	}
-	if _, err := os.Stat(plan.Files[0].Destination); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the destination survived the rollback")
 	}
 	if !equalPaths(before, h.paths()) {
@@ -678,9 +1089,11 @@ func TestApplyRollsBackRenamesWhenSQLFails(t *testing.T) {
 func TestApplyReconcilesWhenRollbackAlsoFails(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	plan := h.mustPreview()
 	destination := plan.Files[0].Destination
+	absoluteDestination := h.abs(destination)
 
 	if _, err := h.st.DB.Exec(`
 		CREATE TRIGGER fail_applied BEFORE INSERT ON vault_organise_runs
@@ -704,15 +1117,15 @@ func TestApplyReconcilesWhenRollbackAlsoFails(t *testing.T) {
 	if failure.Code != codeManualAttention {
 		t.Fatalf("failure = %+v, want %s", failure, codeManualAttention)
 	}
-	if len(failure.Files) != 1 || failure.Files[0] != destination {
-		t.Fatalf("files = %v, want [%q]", failure.Files, destination)
+	if len(failure.Files) != 1 || failure.Files[0] != absoluteDestination {
+		t.Fatalf("files = %v, want [%q]", failure.Files, absoluteDestination)
 	}
 
-	// The database now points at the file that actually exists.
+	// The database now points at the relative path of the file that exists.
 	if got := h.paths()[trackID]; got != destination {
 		t.Fatalf("file_path = %q, want the destination %q", got, destination)
 	}
-	if _, err := os.Stat(destination); err != nil {
+	if _, err := os.Stat(absoluteDestination); err != nil {
 		t.Fatalf("the file is not at the destination: %v", err)
 	}
 	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
@@ -732,6 +1145,7 @@ func TestApplyRenameFailureMidwayUndoesEarlierRenames(t *testing.T) {
 	h := newOrganiseHarness(t)
 	for i, title := range []string{"Alpha", "Beta", "Gamma"} {
 		mediaID, folder := h.media("movie", title, 2000+i, int64(200+i))
+		h.arrTarget(mediaID, nil, nil)
 		h.track(mediaID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	}
 	plan := h.mustPreview()
@@ -756,10 +1170,10 @@ func TestApplyRenameFailureMidwayUndoesEarlierRenames(t *testing.T) {
 	}
 
 	for _, f := range plan.Files {
-		if _, err := os.Stat(f.Source); err != nil {
+		if _, err := os.Stat(h.abs(f.Source)); err != nil {
 			t.Fatalf("source %s was not restored: %v", f.Source, err)
 		}
-		if _, err := os.Stat(f.Destination); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(h.abs(f.Destination)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("destination %s survived the undo", f.Destination)
 		}
 	}
@@ -781,6 +1195,7 @@ func TestApplyNeverDeletesMedia(t *testing.T) {
 	h := newOrganiseHarness(t)
 	seriesID, showFolder := h.media("series", "The Office", 2005, 42)
 	season, episode := 2, 3
+	h.arrTarget(seriesID, &season, &episode)
 	h.track(seriesID, showFolder, "one.pl.mka", "lektor", "eac3", "2.0", "pl", &season, &episode)
 	h.track(seriesID, showFolder, "two.pl.mka", "dubbing", "ac3", "5.1", "pl", &season, &episode)
 
@@ -797,7 +1212,96 @@ func TestApplyNeverDeletesMedia(t *testing.T) {
 	}
 }
 
-func TestApplyRefusesPathOutsideVault(t *testing.T) {
+// TestApplyMovesFilesIndividuallyAndLeavesForeignFilesAlone is acceptance
+// criterion 6: a folder is never renamed, so a file Dubarr does not own in the
+// title folder is untouched.
+func TestApplyMovesFilesIndividuallyAndLeavesForeignFilesAlone(t *testing.T) {
+	h := newOrganiseHarness(t)
+	seriesID, showFolder := h.media("series", "The Office", 2005, 42)
+	season, episode := 2, 3
+	h.arrTarget(seriesID, &season, &episode)
+	h.track(seriesID, showFolder, "one.pl.mka", "lektor", "eac3", "2.0", "pl", &season, &episode)
+	h.track(seriesID, showFolder, "two.pl.mka", "dubbing", "ac3", "5.1", "pl", &season, &episode)
+
+	foreign := filepath.Join(showFolder, "hand-dropped.mka")
+	if err := os.WriteFile(foreign, []byte("not dubarr's"), 0o444); err != nil {
+		t.Fatalf("write foreign file: %v", err)
+	}
+
+	plan := h.mustPreview()
+	if status, body := h.apply(plan.PlanID); status != http.StatusOK {
+		t.Fatalf("apply = %d %s", status, body)
+	}
+
+	// The foreign file and the old (unrenamed) folder both still exist.
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "not dubarr's" {
+		t.Fatalf("the foreign file was touched: %q %v", data, err)
+	}
+	if info, err := os.Stat(showFolder); err != nil || !info.IsDir() {
+		t.Fatalf("the show folder was renamed or removed: %v", err)
+	}
+	// Only the two planned tracks moved into the season folder.
+	seasonFolder := filepath.Join(showFolder, "Season 02")
+	entries, err := os.ReadDir(seasonFolder)
+	if err != nil {
+		t.Fatalf("read season folder: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("season folder entries = %d, want the two moved tracks only", len(entries))
+	}
+}
+
+// TestApplyConvertsALegacyAbsoluteRowInPlace is acceptance criterion 9's second
+// half: a legacy absolute row already where it belongs is re-recorded relative
+// by the run without its file being touched, and the media hint becomes the
+// relative title folder.
+func TestApplyConvertsALegacyAbsoluteRowInPlace(t *testing.T) {
+	h := newOrganiseHarness(t)
+	h.setNaming("{Title}", "{Title}")
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
+	trackID, absolute := h.track(movieID, folder, "Spirited Away.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	payload, err := os.ReadFile(absolute)
+	if err != nil {
+		t.Fatalf("read track: %v", err)
+	}
+
+	plan := h.mustPreview()
+	wantRelative := "movies/Spirited Away (2001)/Spirited Away.pl.mka"
+	if plan.Files[0].Reason != reasonPathShape || plan.Files[0].Skip || plan.Files[0].Destination != wantRelative {
+		t.Fatalf("row = %+v, want path_shape heading to %q", plan.Files[0], wantRelative)
+	}
+
+	status, body := h.apply(plan.PlanID)
+	if status != http.StatusOK {
+		t.Fatalf("apply = %d %s", status, body)
+	}
+	var run RunResponse
+	if err := json.Unmarshal(body, &run); err != nil {
+		t.Fatalf("decode run: %v", err)
+	}
+	if run.Status != store.OrganiseStatusApplied || run.Renamed != 0 || run.FileCount != 0 {
+		t.Fatalf("run = %+v, want a rewrite with no rename", run)
+	}
+	if got := h.paths()[trackID]; got != wantRelative {
+		t.Fatalf("file_path = %q, want %q", got, wantRelative)
+	}
+	if got, want := h.mediaFolder(movieID), "movies/Spirited Away (2001)"; got != want {
+		t.Fatalf("vault_media hint = %q, want %q", got, want)
+	}
+	// The file itself was not touched.
+	if data, err := os.ReadFile(absolute); err != nil || string(data) != string(payload) {
+		t.Fatalf("the file changed: %q %v", data, err)
+	}
+	if results := fileRowCount(t, h.st, run.RunID); len(results) != 0 {
+		t.Fatalf("a rewrite wrote audit file rows: %v", results)
+	}
+}
+
+// TestApplyMovesALegacyAbsoluteRowFromOutsideTheVault covers the old
+// path_escape case under the projection: the destination is always built inside
+// the vault, so a legacy source outside it is moved in rather than refused.
+func TestApplyMovesALegacyAbsoluteRowFromOutsideTheVault(t *testing.T) {
 	h := newOrganiseHarness(t)
 	outside := t.TempDir()
 	mediaID, err := h.st.EnsureVaultMedia(context.Background(), store.VaultMediaRecord{
@@ -807,31 +1311,33 @@ func TestApplyRefusesPathOutsideVault(t *testing.T) {
 		t.Fatalf("EnsureVaultMedia: %v", err)
 	}
 	trackID, source := h.track(mediaID, outside, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	h.arrTarget(mediaID, nil, nil)
 
 	plan := h.mustPreview()
-	before := h.paths()
+	destination := plan.Files[0].Destination
+	if strings.HasPrefix(destination, "/") {
+		t.Fatalf("destination = %q, want vault-relative", destination)
+	}
 
 	status, body := h.apply(plan.PlanID)
-	if status != http.StatusConflict {
-		t.Fatalf("apply = %d %s, want 409", status, body)
+	if status != http.StatusOK {
+		t.Fatalf("apply = %d %s", status, body)
 	}
-	if failure := decodeFailure(t, body); failure.Code != codePathEscape {
-		t.Fatalf("failure = %+v, want %s", failure, codePathEscape)
+	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the source was not moved: %v", err)
 	}
-	if !equalPaths(before, h.paths()) {
-		t.Fatal("an escaping apply rewrote a track path")
+	if _, err := os.Stat(h.abs(destination)); err != nil {
+		t.Fatalf("the destination is missing: %v", err)
 	}
-	if _, err := os.Stat(source); err != nil {
-		t.Fatalf("an escaping apply moved the source: %v", err)
-	}
-	if got := h.paths()[trackID]; got != source {
-		t.Fatalf("file_path = %q, want %q", got, source)
+	if got := h.paths()[trackID]; got != destination {
+		t.Fatalf("file_path = %q, want %q", got, destination)
 	}
 }
 
 func TestApplyRequiresConfirm(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	_, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	plan := h.mustPreview()
 
@@ -850,6 +1356,7 @@ func TestApplyRequiresConfirm(t *testing.T) {
 func TestOrganiseSurvivesRestart(t *testing.T) {
 	h := newOrganiseHarness(t)
 	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
 	h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	plan := h.mustPreview()
 	if status, body := h.apply(plan.PlanID); status != http.StatusOK {
@@ -892,6 +1399,7 @@ func TestApplyWritesAuditRunForEveryOutcome(t *testing.T) {
 
 	// 1. applied
 	appliedMedia, appliedFolder := h.media("movie", "Applied", 2001, 401)
+	h.arrTarget(appliedMedia, nil, nil)
 	appliedTrack, _ := h.track(appliedMedia, appliedFolder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	appliedPlan := h.mustPreview()
 	if status, body := h.apply(appliedPlan.PlanID); status != http.StatusOK {
@@ -900,6 +1408,7 @@ func TestApplyWritesAuditRunForEveryOutcome(t *testing.T) {
 
 	// 2. rolled_back
 	rolledMedia, rolledFolder := h.media("movie", "Rolled Back", 2002, 402)
+	h.arrTarget(rolledMedia, nil, nil)
 	rolledTrack, rolledSource := h.track(rolledMedia, rolledFolder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	if _, err := h.st.DB.Exec(failApplied); err != nil {
 		t.Fatalf("create trigger: %v", err)
@@ -915,6 +1424,7 @@ func TestApplyWritesAuditRunForEveryOutcome(t *testing.T) {
 
 	// 3. needs_attention: the same SQL failure, with the rename-back refused.
 	attentionMedia, attentionFolder := h.media("movie", "Needs Attention", 2003, 403)
+	h.arrTarget(attentionMedia, nil, nil)
 	attentionTrack, attentionSource := h.track(attentionMedia, attentionFolder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
 	h.svc.renameFile = func(oldpath, newpath string) error {
 		if newpath == attentionSource {

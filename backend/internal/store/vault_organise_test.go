@@ -81,8 +81,10 @@ func seedOrganiseFixture(t *testing.T) *organiseFixture {
 	if _, err := st.DB.ExecContext(ctx,
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, tvdb_id, title,
-		  year, season_number, episode_number, episode_title, eligibility_status)
-		 VALUES (?, 'episode', 900, 42, 42, 'The Office', 2005, 2, 3, 'Office Olympics', 'eligible')`,
+		  year, season_number, episode_number, episode_title, media_folder_path,
+		  target_file_path, eligibility_status)
+		 VALUES (?, 'episode', 900, 42, 42, 'The Office', 2005, 2, 3, 'Office Olympics',
+		         '/tv/The Office (2005)', '/tv/The Office (2005)/Season 02/S02E03.mkv', 'eligible')`,
 		instanceID); err != nil {
 		t.Fatalf("insert episode cache row: %v", err)
 	}
@@ -117,8 +119,14 @@ func TestVaultTrackPlanRowsJoinsEpisodeTitle(t *testing.T) {
 	if ep.Season == nil || *ep.Season != 2 || ep.Episode == nil || *ep.Episode != 3 {
 		t.Fatalf("season/episode = %v/%v", ep.Season, ep.Episode)
 	}
-	if ep.MediaFolderPath != "/vault/The Office (2005)" || ep.FilePath != f.episode1.FilePath {
-		t.Fatalf("paths = %q / %q", ep.MediaFolderPath, ep.FilePath)
+	if ep.ArrTargetPath != "/tv/The Office (2005)/Season 02/S02E03.mkv" {
+		t.Fatalf("arr target = %q, want the mirror's target file", ep.ArrTargetPath)
+	}
+	if ep.ArrMediaFolderPath != "/tv/The Office (2005)" {
+		t.Fatalf("arr media folder = %q, want the show folder", ep.ArrMediaFolderPath)
+	}
+	if ep.FilePath != f.episode1.FilePath {
+		t.Fatalf("track path = %q, want %q", ep.FilePath, f.episode1.FilePath)
 	}
 	if ep.Variant != "lektor" || ep.Codec != "eac3" || ep.Channels != "2.0" || ep.LangISO2 != "pl" {
 		t.Fatalf("track fields = %+v", ep)
@@ -130,6 +138,11 @@ func TestVaultTrackPlanRowsJoinsEpisodeTitle(t *testing.T) {
 	}
 	if movie.Season != nil || movie.Episode != nil {
 		t.Fatalf("movie season/episode = %v/%v, want nil", movie.Season, movie.Episode)
+	}
+	// The fixture has no movie mirror row and no target-less series track, so
+	// both project as no_arr_target rather than being guessed.
+	if movie.ArrTargetPath != "" || movie.ArrMediaFolderPath != "" {
+		t.Fatalf("movie arr paths = %q / %q, want empty", movie.ArrTargetPath, movie.ArrMediaFolderPath)
 	}
 
 	// Scope: media type and explicit ids.
@@ -203,7 +216,81 @@ func TestPlanRowCarriesIDs(t *testing.T) {
 	}
 }
 
-// TestPlanRowIMDBIDResolvesToTheOwningMirrorRow pins U07's imdb scoping: the
+// TestPlanRowPicksTheDeterministicArrTarget pins the survivor rule the plan
+// documents: the newest observation wins, a row never observed loses to any
+// observed one, and the cache id settles exact ties. Two which mirror the same
+// title must produce one answer on every read.
+func TestPlanRowPicksTheDeterministicArrTarget(t *testing.T) {
+	f := seedOrganiseFixture(t)
+	ctx := context.Background()
+
+	nextExternal := int64(901)
+	insert := func(target string, lastSeen any) {
+		t.Helper()
+		external := nextExternal
+		nextExternal++
+		if _, err := f.store.DB.ExecContext(ctx,
+			`INSERT INTO arr_library_cache
+			 (arr_instance_id, media_type, external_item_id, series_id, tvdb_id, title,
+			  year, season_number, episode_number, media_folder_path, target_file_path,
+			  last_seen_at, eligibility_status)
+			 VALUES (?, 'episode', ?, 42, 42, 'The Office', 2005, 2, 3,
+			         '/tv/The Office (2005)', ?, ?, 'eligible')`,
+			f.instanceID, external, target, lastSeen); err != nil {
+			t.Fatalf("insert cache row %q: %v", target, err)
+		}
+	}
+	target := func() string {
+		t.Helper()
+		rows, err := f.store.VaultTrackPlanRows(ctx, "series", []int64{f.episode1.ID})
+		if err != nil {
+			t.Fatalf("VaultTrackPlanRows: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("rows = %d, want 1", len(rows))
+		}
+		return rows[0].ArrTargetPath
+	}
+	clear := func() {
+		t.Helper()
+		if _, err := f.store.DB.ExecContext(ctx, `DELETE FROM arr_library_cache`); err != nil {
+			t.Fatalf("clear cache: %v", err)
+		}
+	}
+
+	clear()
+	// Two observations of the same episode: the older one loses to the newer.
+	insert("/tv/old.mkv", "2020-01-01 00:00:00")
+	insert("/tv/new.mkv", "2030-01-01 00:00:00")
+	if got := target(); got != "/tv/new.mkv" {
+		t.Fatalf("target = %q, want the newest observation", got)
+	}
+
+	// A never-observed row (NULL last_seen_at) sorts after every observed row,
+	// even when it is the highest cache id.
+	insert("/tv/never-seen.mkv", nil)
+	if got := target(); got != "/tv/new.mkv" {
+		t.Fatalf("target with a NULL last_seen_at row = %q, want the observed row", got)
+	}
+
+	// Two observed rows with the same stamp fall back to the highest cache id.
+	if _, err := f.store.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET last_seen_at = '2030-01-01 00:00:00' WHERE target_file_path = '/tv/never-seen.mkv'`); err != nil {
+		t.Fatalf("restamp row: %v", err)
+	}
+	if got := target(); got != "/tv/never-seen.mkv" {
+		t.Fatalf("target with tied observations = %q, want the highest cache id", got)
+	}
+
+	// A mirror row with no target path still answers with the empty target:
+	// the plan then reports no_arr_target rather than guessing a path.
+	clear()
+	insert("", "2030-01-01 00:00:00")
+	if got := target(); got != "" {
+		t.Fatalf("target = %q, want empty for a row without a file", got)
+	}
+}
+
 // media's own kind decides which cache rows may answer, the row agreeing with
 // vault_media's tmdb id beats a newer tvdb-only row, and two rows that both
 // agree resolve by the documented tiebreak (highest cache id) rather than by

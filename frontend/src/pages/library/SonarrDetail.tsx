@@ -29,10 +29,13 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 export function SonarrDetailPage() {
   const { id } = useParams()
   const seriesId = Number(id)
+  // A non-numeric or zero `:id` addresses nothing, so it is the 404 card (plan
+  // edge 12) rather than "Could not load…".
+  const validId = Number.isInteger(seriesId) && seriesId > 0
   const series = useQuery({
     queryKey: ['library', 'tv', 'detail', seriesId],
     queryFn: () => api.librarySeriesDetail(seriesId),
-    enabled: Number.isInteger(seriesId) && seriesId > 0,
+    enabled: validId,
     retry: false,
     staleTime: 10_000,
   })
@@ -58,7 +61,7 @@ export function SonarrDetailPage() {
     )
   }
 
-  if (loadError instanceof ApiError && loadError.status === 404) {
+  if (!validId || (loadError instanceof ApiError && loadError.status === 404)) {
     return (
       <div>
         {back}

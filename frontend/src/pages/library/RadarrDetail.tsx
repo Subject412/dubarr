@@ -53,6 +53,10 @@ function MovieFacts({ movie }: { movie: LibraryMovieResource }) {
 export function RadarrDetailPage() {
   const { id } = useParams()
   const movieId = Number(id)
+  // A non-numeric or zero `:id` is not a row that could be missing: it never
+  // addresses anything, so it is the 404 card (plan edge 12), never a blank
+  // page and never a request.
+  const validId = Number.isInteger(movieId) && movieId > 0
   const movie = useLibraryMovie(movieId)
   // The saved connection's base URL is the only source of the deep link, and it
   // is admin-scoped like every library route. A failed read just hides the
@@ -79,7 +83,7 @@ export function RadarrDetailPage() {
     )
   }
 
-  if (loadError instanceof ApiError && loadError.status === 404) {
+  if (!validId || (loadError instanceof ApiError && loadError.status === 404)) {
     return (
       <div>
         {back}

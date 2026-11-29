@@ -320,4 +320,47 @@ describe('media detail header facts', () => {
 
     expect(await screen.findByText('No series with this id.')).toBeInTheDocument()
   })
+
+  it('a non-numeric or zero movie id is the 404 card, never a load error', async () => {
+    const fetchMock = mockDetail({ movie: movieResource() })
+    for (const route of ['/library/radarr/not-a-number', '/library/radarr/0']) {
+      const view = renderWithProviders(
+        <Routes>
+          <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
+        </Routes>,
+        { route },
+      )
+      expect(await screen.findByText('No movie with this id.')).toBeInTheDocument()
+      expect(screen.queryByText(/Could not load this movie/)).toBeNull()
+      view.unmount()
+    }
+    // An id that cannot address a row never reaches the server.
+    const reads = (
+      fetchMock.mock.calls as unknown as Array<[RequestInfo | URL]>
+    )
+      .map(([input]) => new URL(String(input), 'http://localhost').pathname)
+      .filter((path) => path.startsWith('/api/library/movies/'))
+    expect(reads).toHaveLength(0)
+  })
+
+  it('a non-numeric or zero series id is the 404 card, never a load error', async () => {
+    const fetchMock = mockDetail({ series: seriesResource() })
+    for (const route of ['/library/sonarr/not-a-number', '/library/sonarr/0']) {
+      const view = renderWithProviders(
+        <Routes>
+          <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
+        </Routes>,
+        { route },
+      )
+      expect(await screen.findByText('No series with this id.')).toBeInTheDocument()
+      expect(screen.queryByText(/Could not load this series/)).toBeNull()
+      view.unmount()
+    }
+    const reads = (
+      fetchMock.mock.calls as unknown as Array<[RequestInfo | URL]>
+    )
+      .map(([input]) => new URL(String(input), 'http://localhost').pathname)
+      .filter((path) => /^\/api\/library\/series\/\d+$/.test(path))
+    expect(reads).toHaveLength(0)
+  })
 })

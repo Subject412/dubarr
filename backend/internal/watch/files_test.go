@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func writeFile(t *testing.T, path string, size int) {
+func writeWatchFile(t *testing.T, path string, size int) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
@@ -31,8 +31,8 @@ func pathsOf(entries []FileEntry) []string {
 // supported container, at any depth, is one item.
 func TestListFilesWalksRootAndSubdirectories(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "Shrek (2001) PL.DUB.mkv"), 10)
-	writeFile(t, filepath.Join(root, "nested", "deeper", "Shrek 2 (2004) PL.DUB.mp4"), 20)
+	writeWatchFile(t, filepath.Join(root, "Shrek (2001) PL.DUB.mkv"), 10)
+	writeWatchFile(t, filepath.Join(root, "nested", "deeper", "Shrek 2 (2004) PL.DUB.mp4"), 20)
 
 	entries, errs, err := ListFiles(context.Background(), root)
 	if err != nil {
@@ -57,11 +57,11 @@ func TestListFilesWalksRootAndSubdirectories(t *testing.T) {
 // record.
 func TestListFilesSkipsUnsupportedHiddenAndPartialFiles(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "kept.mkv"), 1)
-	writeFile(t, filepath.Join(root, "movie.txt"), 1)
-	writeFile(t, filepath.Join(root, ".hidden.mkv"), 1)
+	writeWatchFile(t, filepath.Join(root, "kept.mkv"), 1)
+	writeWatchFile(t, filepath.Join(root, "movie.txt"), 1)
+	writeWatchFile(t, filepath.Join(root, ".hidden.mkv"), 1)
 	for _, suffix := range []string{".!qb", ".part", ".tmp", ".crdownload", ".tdarr"} {
-		writeFile(t, filepath.Join(root, "movie.mkv"+suffix), 1)
+		writeWatchFile(t, filepath.Join(root, "movie.mkv"+suffix), 1)
 	}
 
 	entries, errs, err := ListFiles(context.Background(), root)
@@ -79,8 +79,8 @@ func TestListFilesSkipsUnsupportedHiddenAndPartialFiles(t *testing.T) {
 func TestListFilesReturnsCanonicalSortedPaths(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "watch")
-	writeFile(t, filepath.Join(root, "b.mkv"), 1)
-	writeFile(t, filepath.Join(root, "a.mkv"), 1)
+	writeWatchFile(t, filepath.Join(root, "b.mkv"), 1)
+	writeWatchFile(t, filepath.Join(root, "a.mkv"), 1)
 	link := filepath.Join(dir, "watch-link")
 	if err := os.Symlink(root, link); err != nil {
 		t.Fatalf("symlink root: %v", err)
@@ -114,9 +114,9 @@ func TestListFilesReturnsCanonicalSortedPaths(t *testing.T) {
 // escape is reported, and the rest of the folder is not dropped.
 func TestListFilesSkipsEscapingSymlink(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "kept.mkv"), 1)
+	writeWatchFile(t, filepath.Join(root, "kept.mkv"), 1)
 	outside := filepath.Join(t.TempDir(), "outside.mkv")
-	writeFile(t, outside, 1)
+	writeWatchFile(t, outside, 1)
 	if err := os.Symlink(outside, filepath.Join(root, "escape.mkv")); err != nil {
 		t.Fatalf("symlink escape: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestListFilesRootErrors(t *testing.T) {
 		t.Error("a blank root was accepted")
 	}
 	file := filepath.Join(t.TempDir(), "file.mkv")
-	writeFile(t, file, 1)
+	writeWatchFile(t, file, 1)
 	if _, _, err := ListFiles(context.Background(), file); err == nil {
 		t.Error("a file was accepted as a root")
 	}
@@ -170,7 +170,7 @@ func TestListFilesRootErrors(t *testing.T) {
 // request context, not by the size of the watch folder.
 func TestListFilesStopsOnCancelledContext(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "kept.mkv"), 1)
+	writeWatchFile(t, filepath.Join(root, "kept.mkv"), 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

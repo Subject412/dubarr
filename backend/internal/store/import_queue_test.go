@@ -192,10 +192,12 @@ func TestListImportCandidatesIncludesEveryStatus(t *testing.T) {
 			status, cacheID, source); err != nil {
 			t.Fatalf("set status %s: %v", source, err)
 		}
+		var id int64
 		if err := s.DB.QueryRowContext(ctx,
-			`SELECT id FROM import_queue WHERE source_file_path = ?`, source).Scan(&ids[source]); err != nil {
+			`SELECT id FROM import_queue WHERE source_file_path = ?`, source).Scan(&id); err != nil {
 			t.Fatalf("read id %s: %v", source, err)
 		}
+		ids[source] = id
 	}
 
 	list, err := s.ListImportCandidates(ctx)

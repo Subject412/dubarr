@@ -159,6 +159,9 @@ describe('Settings roots panel (#194)', () => {
 
     expect(await screen.findByText('No root folder recorded')).toBeInTheDocument()
     expect(screen.queryByText(/mount this path in the Dubarr container/)).toBeNull()
+    // The backend marks the bucket stale like any row whose arr root went
+    // missing; no arr ever reported it, so the stale line would be a contradiction.
+    expect(screen.queryByText(/Not reported by the arr since the last sync/)).toBeNull()
     // The bucket is still shown: its titles are real, only its root is unrecorded.
     expect(screen.getByText(/3 titles/)).toBeInTheDocument()
   })

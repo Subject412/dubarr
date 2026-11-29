@@ -28,7 +28,8 @@ function titlesLabel(count: number): string {
  * folder Dubarr cannot see is a mount fact, not a preference to edit away — so
  * it keeps its row and gets the line naming the mount. The "" bucket is not a
  * folder: it keeps only its "No root folder recorded" label, never the mount
- * line or a warning dot.
+ * line, the stale line (the backend marks the bucket stale, but no arr ever
+ * reported it) or a warning dot.
  */
 function RootRow({ root }: { root: LibraryRoot }) {
   return (
@@ -46,7 +47,7 @@ function RootRow({ root }: { root: LibraryRoot }) {
           Not visible to Dubarr — mount this path in the Dubarr container
         </p>
       )}
-      {root.stale && (
+      {root.path !== '' && root.stale && (
         <p className="text-xs text-zinc-500">
           Not reported by the arr since the last sync
         </p>

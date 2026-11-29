@@ -198,13 +198,25 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 	}
 
 	// The destination folder is created before the temp copy, and the temp file
-	// lives in it so the publish is a same-directory rename. The containment
-	// check runs on the EvalSymlinks-resolved folder: a pre-existing symlinked
-	// subfolder must not publish outside VAULT_DIR (ADR-0024).
+	// lives in it so the publish is a same-directory rename. Containment is
+	// checked on the nearest existing ancestor BEFORE MkdirAll: otherwise a
+	// symlinked subfolder inside VAULT_DIR makes the writer create directories
+	// outside the vault and only then refuse (ADR-0024).
+	resolvedDir, err := resolveExistingPath(archiveDir)
+	if err != nil {
+		return nil, fmt.Errorf("vault: resolve archive folder %s: %w", archiveDir, err)
+	}
+	if !within(vaultDir, resolvedDir) {
+		return nil, fmt.Errorf("%w: archive folder %q resolves to %s, outside %s",
+			ErrInvalidRequest, req.Folder, resolvedDir, vaultDir)
+	}
 	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
 		return nil, fmt.Errorf("vault: create archive folder %s: %w", archiveDir, err)
 	}
-	resolvedDir, err := filepath.EvalSymlinks(archiveDir)
+	// Re-check after creation: the folder now exists, so EvalSymlinks covers
+	// every component and a symlink swapped in since the pre-check cannot
+	// redirect the publish.
+	resolvedDir, err = filepath.EvalSymlinks(archiveDir)
 	if err != nil {
 		return nil, fmt.Errorf("vault: resolve archive folder %s: %w", archiveDir, err)
 	}
@@ -445,6 +457,30 @@ func canonicalStaged(path, extractRoot string) (string, error) {
 		return "", fmt.Errorf("%w: staged file %s is outside %s", ErrInvalidRequest, canonical, extractRoot)
 	}
 	return canonical, nil
+}
+
+// resolveExistingPath resolves every symlink in the deepest ancestor of path
+// that exists and appends the not-yet-created suffix unchanged. The archive
+// folder usually does not exist yet, so EvalSymlinks on the whole path is not
+// enough; a pre-existing symlinked ancestor must still be caught before any
+// directory is created (ADR-0024).
+func resolveExistingPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return "", err
+	}
+	resolvedParent, err := resolveExistingPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(path)), nil
 }
 
 // within reports whether path is root or below it.

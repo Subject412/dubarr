@@ -601,6 +601,11 @@ func TestWriteRefusesAFolderOutsideTheVault(t *testing.T) {
 	if _, err := os.Stat(final); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a symlinked folder published a file outside the vault: %v", err)
 	}
+	// Containment is checked on the nearest existing ancestor before MkdirAll:
+	// the refusal must not leave the archive folder behind outside the vault.
+	if _, err := os.Stat(filepath.Join(outside, "Shrek (2001)")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the writer created a folder outside the vault before refusing: %v", err)
+	}
 	assertNoTemps(t, filepath.Join(outside, "Shrek (2001)"))
 }
 

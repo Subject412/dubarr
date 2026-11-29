@@ -91,6 +91,12 @@ When the tester returns a line starting with `QUESTION:`, answer it and resume
 the same child session (pass its `sessionID`); a fresh child throws away the
 context and the gates already run.
 
+Each unit runs in its own fresh subagent session. The orchestrator never resumes
+a subagent that reached its step limit — a resumed session replays its whole
+transcript and dies mid-file. Every run ends with its work committed, so the next
+session is briefed with the branch, the HEAD sha and an explicit file list, and
+never with a description of what was in progress.
+
 ## 6. Protected files
 
 `AGENTS.md`, `PLAN.md`, `GLOSSARY.md`, `docs/adr/*.md`, `backend/schema.sql`,

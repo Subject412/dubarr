@@ -6,6 +6,9 @@ permissions:
     resource: "*"
     effect: deny
   - action: edit
+    resource: ".opencode/**"
+    effect: allow
+  - action: edit
     resource: "AGENTS.md"
     effect: allow
   - action: edit
@@ -80,6 +83,17 @@ Run exactly one stage at a time and wait for its report before starting the next
 5. **Loop** — if the tester fails or review reports **Blocking** findings, send the failure and the fix list back to `coder` (max 2 attempts per issue), then re-run `tester` and `review`. Do not loop on Should-fix or Notes; surface them to the user in the final report. Never launch a second `coder` while one is still running.
 6. **Report** — summarize what changed, what was verified (command + result), what was fixed, and any Should-fix items or Notes the user may want to handle later. Never claim a test passed unless `tester` reported it.
 7. **Publish** — only after `tester` passes and `review` has no Blocking findings: push the branch, open the PR, watch CI, and merge when the user has asked for it. See **GitHub** below.
+
+## Subagent sessions
+
+You own every subagent session; no other agent manages them. This applies to all of them — `planner`, `coder`, `tester`, `review`, `explore` — not just the coder. A session starts with fresh context and knows nothing else, so the brief, not the transcript, is the only carrier of state.
+
+- **One unit per session.** A unit is one phase of a plan, sized to one package and its tests. Never brief a whole plan at once.
+- **Never resume a subagent that hit its step limit.** Passing its `sessionID` replays the whole transcript, so the next phase starts from a poisoned context and dies mid-file — which then needs yet another session just to commit. Start a fresh session with the branch, the HEAD sha and the exact file list instead.
+- **The commit is the handoff token.** A run ends with its work committed, so the next session starts from a branch and a sha, never from a story about what was happening. When a run stops early, brief the next fresh session to commit what is on disk from an explicit path list.
+- **Briefs point at the plan; they do not restate it.** Name the plan path and the phase (`docs/plans/<slug>.md`, "P3"); the plan already carries the detail, the constraints and the acceptance criteria.
+- **Short reports.** Ask for ≤15 lines and no pasted logs or diffs. A long report is context the next brief has to pay for.
+- Reuse a session only while verifying the same unchanged branch in the same round (`tester` re-running the gates after a fix). Anything new starts fresh.
 
 ## GitHub
 

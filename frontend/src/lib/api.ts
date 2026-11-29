@@ -629,10 +629,24 @@ export type VaultItem = {
   channel_count: number
   source_release_name: string
   created_at: string
+  /** The vault-relative folder the file lives in ("" at the vault root). */
+  folder: string
+  /** The vault-relative stored path. */
+  path: string
+  /** Where the arr layout and the naming template would put it; empty when no folder can be derived. */
+  expected_path: string
+  /** The four-value closed set; the UI translates it and never parses prose. */
+  location_state: 'in_place' | 'needs_organise' | 'no_arr_target' | 'outside_media_roots'
+  /** How the row is stored today: relative to the vault, or a legacy absolute path. */
+  path_shape: 'relative' | 'legacy_absolute'
 }
 
 export type VaultResponse = {
   items: VaultItem[]
+  /** Tracks whose projected path differs from where the file is. */
+  needs_organise: number
+  no_arr_target: number
+  outside_media_roots: number
 }
 
 /** Which archived tracks a rename plan covers (#47). */
@@ -642,11 +656,12 @@ export type VaultOrganiseScope = {
 }
 
 /**
- * One row of the plan table: the file where it is now and where the naming
- * pattern would put it. `conflict` is the machine name of the plan-wide
- * conflict this row takes part in (`destination_duplicate`,
- * `destination_exists`, `source_missing`, `destination_parent`) — the UI
- * translates it and never parses the free text.
+ * One row of the plan table: the file where it is now and where the arr layout
+ * and naming template would put it. Both paths are vault-relative. `reason` is
+ * the closed vocabulary (`folder_and_stem`, `folder_moved`, `stem_changed`,
+ * `unchanged`, `path_shape`, `no_arr_target`, `outside_media_roots`); the UI
+ * translates it and never parses prose. `skip` marks a row that is not a move:
+ * no arr target, outside the roots, already in place, or a path-shape rewrite.
  */
 export type VaultPlanFile = {
   track_id: number
@@ -654,8 +669,28 @@ export type VaultPlanFile = {
   source: string
   destination: string
   changed: boolean
+  skip: boolean
   reason: string
   conflict: string | null
+}
+
+/** One title-level folder move, rendered as a group and executed per file. */
+export type VaultPlanTitle = {
+  media_id: number
+  title: string
+  media_type: string
+  from_folder: string
+  to_folder: string
+  track_ids: number[]
+  /** `folder_moved` or `folder_and_stem`; kept loose for the future. */
+  state: string
+}
+
+/** A non-blocking observation: currently only `shared_folder`. */
+export type VaultPlanWarning = {
+  kind: string
+  folder: string
+  media_ids: number[]
 }
 
 /** One name a plan cannot produce, with every track involved. */
@@ -668,6 +703,10 @@ export type VaultPlanConflict = {
 export type VaultPlanImpact = {
   renamed: number
   unchanged: number
+  /** Rows that will not move (no arr target, outside the roots, already in place). */
+  skipped: number
+  /** Legacy absolute rows whose stored path is rewritten relative without moving the file. */
+  rewritten_paths: number
   /** Jobs referencing these tracks by id; a rename does not break them. */
   jobs_referencing_tracks: number
   /** Non-zero exactly when apply would be refused for a job in analyzing/muxing. */
@@ -677,13 +716,15 @@ export type VaultPlanImpact = {
 
 /**
  * POST /api/vault/organise/preview response. `plan_id` is absent whenever the
- * plan carries any conflict: apply takes a plan_id, so a conflicted plan
- * cannot be applied at all.
+ * plan carries any conflict, and when nothing would move or be rewritten:
+ * apply takes a plan_id, so such a plan cannot be applied at all.
  */
 export type VaultPlanResponse = {
   plan_id?: string
   expires_at?: string
   files: VaultPlanFile[]
+  titles: VaultPlanTitle[]
+  warnings: VaultPlanWarning[]
   conflicts: VaultPlanConflict[]
   impact: VaultPlanImpact
 }

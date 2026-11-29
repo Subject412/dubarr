@@ -6,15 +6,19 @@
 package vaultapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
+	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
 
 // Dependencies are the collaborators the vault API needs.
@@ -68,7 +72,17 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	return svc
 }
 
-// VaultItem is one archived .mka card/row.
+// Vault-item path shapes. The stored audio_tracks.file_path is relative to
+// vault_dir now; a row written before the change is still absolute and is read
+// until an Organise Run converts it.
+const (
+	vaultPathShapeRelative       = "relative"
+	vaultPathShapeLegacyAbsolute = "legacy_absolute"
+)
+
+// VaultItem is one archived .mka card/row. Path, Folder and ExpectedPath are
+// vault-relative; a legacy absolute row outside the vault has no relative
+// spelling and keeps its stored path.
 type VaultItem struct {
 	ID                int64  `json:"id"`
 	Title             string `json:"title"`
@@ -86,10 +100,26 @@ type VaultItem struct {
 	ChannelCount      int    `json:"channel_count"`
 	SourceReleaseName string `json:"source_release_name"`
 	CreatedAt         string `json:"created_at"`
+	// Folder is the vault-relative folder the file lives in ("" at the root).
+	Folder string `json:"folder"`
+	// Path is the vault-relative stored path.
+	Path string `json:"path"`
+	// ExpectedPath is the projection of the arr layout and the naming template.
+	// It is empty when no folder can be derived.
+	ExpectedPath string `json:"expected_path"`
+	// LocationState is the four-value closed set from vaultpath.Location.
+	LocationState string `json:"location_state"`
+	// PathShape is "relative" or "legacy_absolute".
+	PathShape string `json:"path_shape"`
 }
 
 type listResponse struct {
 	Items []VaultItem `json:"items"`
+	// Counts of the states an operator has to act on. in_place is deliberately
+	// not counted: it is the quiet case.
+	NeedsOrganise     int `json:"needs_organise"`
+	NoArrTarget       int `json:"no_arr_target"`
+	OutsideMediaRoots int `json:"outside_media_roots"`
 }
 
 func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
@@ -102,16 +132,73 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read the vault")
 		return
 	}
-	items := make([]VaultItem, 0, len(rows))
+	cfg := s.listingConfig(r.Context())
+	resp := listResponse{Items: make([]VaultItem, 0, len(rows))}
 	for _, row := range rows {
-		items = append(items, VaultItem{
+		absolute := vaultpath.Resolve(cfg.vaultDir, row.FilePath)
+		served := displayVaultPath(cfg.vaultDir, row.FilePath)
+		shape := vaultPathShapeRelative
+		if filepath.IsAbs(row.FilePath) {
+			shape = vaultPathShapeLegacyAbsolute
+		}
+
+		expected := ""
+		state := ""
+		tr := naming.Track{
+			Title:        row.Title,
+			Year:         row.Year,
+			Variant:      row.Variant,
+			Codec:        row.Codec,
+			Channels:     row.Channels,
+			LangISO2:     row.LangISO2,
+			EpisodeTitle: row.EpisodeTitle,
+			TMDBID:       row.TMDBID,
+			TVDBID:       row.TVDBID,
+			IMDBID:       row.IMDBID,
+		}
+		if row.SeasonNumber != nil {
+			tr.Season = *row.SeasonNumber
+		}
+		if row.EpisodeNumber != nil {
+			tr.Episode = *row.EpisodeNumber
+		}
+
+		proj, failure := vaultpath.Folder(row.ArrTargetPath, row.ArrMediaFolderPath, cfg.mediaRoots)
+		if failure == vaultpath.FailureNone {
+			if rendered, rerr := vaultpath.Expected(tr, row.MediaType, proj, cfg.movie, cfg.episode); rerr == nil {
+				expected = rendered
+			} else {
+				// An unusable stem has no location state of its own: the row
+				// cannot be proven in place, so it is reported as needing an
+				// organise (the preview refuses with name_invalid and names it).
+				state = string(vaultpath.LocationNeedsOrganise)
+			}
+		}
+		if state == "" {
+			state = string(vaultpath.Locate(cfg.vaultDir, row.FilePath, expected, failure))
+		}
+
+		switch vaultpath.Location(state) {
+		case vaultpath.LocationNeedsOrganise:
+			resp.NeedsOrganise++
+		case vaultpath.LocationNoArrTarget:
+			resp.NoArrTarget++
+		case vaultpath.LocationOutsideMediaRoots:
+			resp.OutsideMediaRoots++
+		}
+
+		var size int64
+		if filepath.IsAbs(absolute) {
+			size = fileSize(absolute)
+		}
+		resp.Items = append(resp.Items, VaultItem{
 			ID:                row.ID,
 			Title:             row.Title,
 			MediaType:         row.MediaType,
 			SeasonNumber:      row.SeasonNumber,
 			EpisodeNumber:     row.EpisodeNumber,
-			Filename:          filepath.Base(row.FilePath),
-			FileSize:          fileSize(row.FilePath),
+			Filename:          filepath.Base(absolute),
+			FileSize:          size,
 			SHA256:            row.SHA256,
 			Language:          row.LangISO2,
 			LanguageISO3:      row.LangISO3,
@@ -121,9 +208,84 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			ChannelCount:      row.ChannelCount,
 			SourceReleaseName: row.SourceReleaseName,
 			CreatedAt:         row.CreatedAt,
+			Folder:            vaultFolder(served),
+			Path:              served,
+			ExpectedPath:      expected,
+			LocationState:     state,
+			PathShape:         shape,
 		})
 	}
-	writeJSON(w, http.StatusOK, listResponse{Items: items})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// listingConfig reads what the projection needs for the listing and degrades to
+// the shipped defaults when a section is missing or unusable. Unlike the
+// organiser (which refuses an unreadable section), a read-only page must still
+// render on a fresh install whose wizard has not run yet.
+func (s *Service) listingConfig(ctx context.Context) namingConfig {
+	cfg := namingConfig{}
+	if tmpl, err := naming.Parse(settings.DefaultMovieTemplate); err == nil {
+		cfg.movie = tmpl
+	}
+	if tmpl, err := naming.Parse(settings.DefaultEpisodeTemplate); err == nil {
+		cfg.episode = tmpl
+	}
+	if s.settings == nil {
+		return cfg
+	}
+	if raw, ok, err := s.settings.Get(ctx, settings.KeyVaultNaming); err == nil && ok {
+		var section settings.VaultNaming
+		if json.Unmarshal(raw, &section) == nil {
+			if tmpl, err := naming.Parse(section.MovieTemplate); err == nil {
+				cfg.movie = tmpl
+			}
+			if tmpl, err := naming.Parse(section.EpisodeTemplate); err == nil {
+				cfg.episode = tmpl
+			}
+		}
+	}
+	if raw, ok, err := s.settings.Get(ctx, settings.KeyStoragePaths); err == nil && ok {
+		var paths settings.StoragePaths
+		if json.Unmarshal(raw, &paths) == nil {
+			cfg.vaultDir = paths.VaultDir
+			cfg.mediaRoots = paths.MediaRoots
+			if paths.VaultDir != "" {
+				if root, err := filepath.EvalSymlinks(paths.VaultDir); err == nil {
+					cfg.vaultRoot = root
+				} else {
+					cfg.vaultRoot = paths.VaultDir
+				}
+			}
+		}
+	}
+	return cfg
+}
+
+// displayVaultPath is the vault-relative spelling of a stored path. A relative
+// row is already in that shape; a legacy absolute row inside the vault is
+// expressed relative to it. A legacy row outside the vault has no relative
+// spelling and keeps its absolute path.
+func displayVaultPath(vaultDir, stored string) string {
+	if !filepath.IsAbs(stored) {
+		return filepath.Clean(stored)
+	}
+	if vaultDir == "" {
+		return filepath.Clean(stored)
+	}
+	rel, err := filepath.Rel(filepath.Clean(vaultDir), filepath.Clean(stored))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.Clean(stored)
+	}
+	return filepath.Clean(rel)
+}
+
+// vaultFolder is the stored path's folder, with "" for the vault root.
+func vaultFolder(path string) string {
+	dir := filepath.Dir(path)
+	if dir == "." || dir == string(filepath.Separator) {
+		return ""
+	}
+	return dir
 }
 
 // fileSize reports the archived file size, or 0 when it cannot be stat'ed

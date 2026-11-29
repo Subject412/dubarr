@@ -132,6 +132,7 @@ type VaultTrackListing struct {
 	ID                int64
 	MediaType         string
 	Title             string
+	Year              int
 	SeasonNumber      *int
 	EpisodeNumber     *int
 	FilePath          string
@@ -144,19 +145,57 @@ type VaultTrackListing struct {
 	ChannelCount      int
 	SourceReleaseName string
 	CreatedAt         string
+	// The arr mirror row the projection reads: the matched target path, the
+	// arr folder (movie folder / show folder) and the tokens a naming template
+	// may use. Empty when the mirror has no matching row.
+	ArrTargetPath      string
+	ArrMediaFolderPath string
+	EpisodeTitle       string
+	TMDBID             int
+	TVDBID             int
+	IMDBID             string
 }
 
 // ListVaultTracks returns every archived audio track, newest first, with the
-// vault_media catalog row attached. It is strictly read-only: the vault itself
-// is write-once and never modified through this path.
+// vault_media catalog row attached. The arr mirror is joined with the same
+// deterministic survivor rule the organiser uses (newest observation first,
+// never-observed last, then highest cache id), so the Vault page and an
+// Organise preview project one answer from one row.
+//
+// It is strictly read-only: the vault itself is write-once and never modified
+// through this path.
 func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT t.id, m.media_type, m.title, t.season_number, t.episode_number,
+		SELECT t.id, m.media_type, m.title, COALESCE(m.year, 0),
+		       t.season_number, t.episode_number,
 		       t.file_path, t.sha256, t.lang_iso2, COALESCE(t.lang_iso3, ''),
 		       t.variant, t.codec, t.channels, t.channel_count,
-		       COALESCE(t.source_release_name, ''), CAST(t.created_at AS TEXT)
-		FROM audio_tracks t
-		JOIN vault_media m ON m.id = t.vault_media_id
+		       COALESCE(t.source_release_name, ''), CAST(t.created_at AS TEXT),
+		       COALESCE(alc.target_file_path, ''), COALESCE(alc.media_folder_path, ''),
+		       COALESCE(alc.episode_title, ''), COALESCE(m.tmdb_id, 0), COALESCE(m.tvdb_id, 0),
+		       COALESCE((
+		           SELECT c.imdb_id
+		             FROM arr_library_cache c
+		            WHERE c.media_type = CASE m.media_type WHEN 'movie' THEN 'movie' ELSE 'episode' END
+		              AND c.imdb_id IS NOT NULL AND c.imdb_id <> ''
+		              AND ((m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id)
+		                OR (m.tvdb_id IS NOT NULL AND c.tvdb_id = m.tvdb_id))
+		            ORDER BY CASE WHEN m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id THEN 0 ELSE 1 END,
+		                     c.id DESC
+		            LIMIT 1), '') AS imdb_id
+		  FROM audio_tracks t
+		  JOIN vault_media m ON m.id = t.vault_media_id
+		  LEFT JOIN arr_library_cache alc ON alc.id = (
+		      SELECT c.id
+		        FROM arr_library_cache c
+		       WHERE c.media_type = CASE m.media_type WHEN 'movie' THEN 'movie' ELSE 'episode' END
+		         AND ((m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id)
+		           OR (m.tvdb_id IS NOT NULL AND c.tvdb_id = m.tvdb_id))
+		         AND (m.media_type = 'movie'
+		              OR (c.season_number = t.season_number
+		                  AND c.episode_number = t.episode_number))
+		       ORDER BY c.last_seen_at IS NULL, c.last_seen_at DESC, c.id DESC
+		       LIMIT 1)
 		ORDER BY t.created_at DESC, t.id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list vault tracks: %w", err)
@@ -169,10 +208,12 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 			l               VaultTrackListing
 			season, episode sql.NullInt64
 		)
-		if err := rows.Scan(&l.ID, &l.MediaType, &l.Title, &season, &episode,
+		if err := rows.Scan(&l.ID, &l.MediaType, &l.Title, &l.Year, &season, &episode,
 			&l.FilePath, &l.SHA256, &l.LangISO2, &l.LangISO3,
 			&l.Variant, &l.Codec, &l.Channels, &l.ChannelCount,
-			&l.SourceReleaseName, &l.CreatedAt); err != nil {
+			&l.SourceReleaseName, &l.CreatedAt,
+			&l.ArrTargetPath, &l.ArrMediaFolderPath, &l.EpisodeTitle,
+			&l.TMDBID, &l.TVDBID, &l.IMDBID); err != nil {
 			return nil, fmt.Errorf("store: scan vault track: %w", err)
 		}
 		if season.Valid {

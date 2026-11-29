@@ -12,8 +12,9 @@ import { queryKeys } from '../../lib/hooks'
  *   "Refresh & Scan", the button says Rescan. Its verdict is the honest
  *   `reread` answer: an accepted command whose re-read failed is a note, not
  *   an error.
- * - `open_in_arr` — a real link into the product's own UI, built from the saved
- *   connection's `base_url`.
+ * - `open_in_arr` — a real link into the product's own UI: the saved
+ *   connection's `base_url`. The products route a title by a slug, not by the
+ *   numeric id Dubarr mirrors, so no item path is built until #207.
  *
  * Deliberately NOT rendered, and never as a disabled or inert button:
  * Search, Interactive Search, Preview Rename, Manage Files, Edit and Delete.
@@ -25,14 +26,11 @@ import { queryKeys } from '../../lib/hooks'
 export function ArrActions({
   kind,
   rescanId,
-  arrId,
   baseUrl,
 }: {
   kind: LibraryKind
   /** The id the rescan route takes: a cache row id (movie) or a series id. */
   rescanId: number
-  /** The product's own id for the deep link: Radarr movieId / Sonarr series id. */
-  arrId?: number | null
   /** The saved connection's base URL; "" when it could not be read. */
   baseUrl: string
 }) {
@@ -44,7 +42,7 @@ export function ArrActions({
   ])
   const inFlight = rescan.inFlight.has(rescanId)
   const note = rescan.notes[rescanId]
-  const link = openInArrUrl({ kind, baseUrl, arrId })
+  const link = openInArrUrl(baseUrl)
   const product = kind === 'radarr' ? 'Radarr' : 'Sonarr'
 
   return (

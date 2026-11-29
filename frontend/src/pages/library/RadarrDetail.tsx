@@ -137,7 +137,6 @@ export function RadarrDetailPage() {
             <ArrActions
               kind="radarr"
               rescanId={data.id}
-              arrId={data.arr_id}
               baseUrl={baseUrl}
             />
           }

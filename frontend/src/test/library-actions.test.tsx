@@ -136,7 +136,7 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
     expect(screen.queryByRole('button', { name: /disabled/i })).toBeNull()
   })
 
-  it('opens the movie in Radarr at the saved base URL and the product title route', async () => {
+  it('opens the movie in Radarr at the saved base URL, never a guessed item path', async () => {
     mockDetail({
       movie: movieResource({ arr_id: 318 }),
       connections: [arrConnection('radarr', { base_url: 'http://radarr.lan:7878/' })],
@@ -148,12 +148,18 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
       { route: '/library/radarr/1' })
 
     const link = await screen.findByRole('link', { name: 'Open in Radarr' })
-    expect(link).toHaveAttribute('href', 'http://radarr.lan:7878/movie/318')
+    // Radarr routes movies by slug, not by the numeric movieId Dubarr mirrors,
+    // so the link is the normalised base URL (#207 adds a slug; until then no
+    // item path is constructed).
+    const href = link.getAttribute('href') ?? ''
+    expect(href).toBe('http://radarr.lan:7878')
+    expect(href).not.toContain('/movie/')
+    expect(new URL(href).pathname).toBe('/')
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute('rel', expect.stringContaining('noreferrer'))
   })
 
-  it('falls back to the base URL when the mirror carries no product id', async () => {
+  it('keeps the base URL when the mirror carries no product id', async () => {
     mockDetail({
       movie: movieResource({ arr_id: undefined }),
       connections: [arrConnection('radarr')],
@@ -209,7 +215,7 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
     expect(posts).toHaveLength(1)
   })
 
-  it('opens the series in Sonarr and rescans by the series id', async () => {
+  it('opens the series in Sonarr at the base URL and rescans by the series id', async () => {
     const user = userEvent.setup()
     const fetchMock = mockDetail({
       series: seriesResource(),
@@ -224,7 +230,8 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
     const actions = await screen.findByRole('group', { name: 'Actions' })
     expect(within(actions).getAllByRole('button')).toHaveLength(1)
     const open = within(actions).getByRole('link', { name: 'Open in Sonarr' })
-    expect(open).toHaveAttribute('href', 'http://sonarr.lan:8989/series/7')
+    expect(open.getAttribute('href')).toBe('http://sonarr.lan:8989')
+    expect(open.getAttribute('href')).not.toContain('/series/')
 
     await user.click(within(actions).getByRole('button', { name: 'Rescan' }))
     await waitFor(() =>

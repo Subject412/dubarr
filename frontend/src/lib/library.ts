@@ -187,24 +187,16 @@ export function noRootsMessage(kind: LibraryKind): string {
 }
 
 /**
- * The product's own title page, for "Open in Radarr/Sonarr". Built from the
- * saved connection's `base_url` plus the id the product routes by: Radarr's
- * movieId (`arr_id`) and Sonarr's series id. Without an id the base URL is the
- * honest fallback — the product's home page, never a guessed title path.
+ * "Open in Radarr/Sonarr": the saved connection's `base_url`, normalised.
+ *
+ * No item path is built. Both products route a title by a slug
+ * (`/movie/arrival-2016`, `/series/the-office`), not by the numeric id Dubarr
+ * mirrors, so a guessed `/movie/<id>` link lands on a 404. The mirror carries
+ * no slug yet, so the product's own home page is the honest link; it stays that
+ * way until #207 adds a mirrored slug.
  */
-export function openInArrUrl({
-  kind,
-  baseUrl,
-  arrId,
-}: {
-  kind: LibraryKind
-  baseUrl: string
-  arrId?: number | null
-}): string {
-  const base = baseUrl.trim().replace(/\/+$/, '')
-  if (base === '') return ''
-  if (arrId == null || !Number.isInteger(arrId) || arrId <= 0) return base
-  return `${base}/${kind === 'radarr' ? 'movie' : 'series'}/${arrId}`
+export function openInArrUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '')
 }
 
 /**

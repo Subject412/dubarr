@@ -6,6 +6,9 @@ permissions:
     resource: "*"
     effect: deny
   - action: edit
+    resource: ".opencode/**"
+    effect: allow
+  - action: edit
     resource: "AGENTS.md"
     effect: allow
   - action: edit

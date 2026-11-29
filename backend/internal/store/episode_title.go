@@ -81,11 +81,13 @@ func (s *Store) EpisodeTitlesForCacheRows(ctx context.Context, ids []int64) (map
 // A track records the import_queue row that produced it
 // (audio_tracks.import_queue_id), so the queue row's matched_library_cache_id
 // is the direct answer and an archive-only approval — which never births a sync
-// job — still names its own row. The derivation is the earliest non-cancelled
-// job's origin queue row, or the job's own target_library_cache_id. A track
-// with no link at all, and a link whose cache row arr later deleted (ON DELETE
-// SET NULL across the chain), are absent from the map, so the caller keeps its
-// survivor join.
+// job — still names its own row. The derivation takes the per-track job with
+// the lowest id, ranking cancelled last rather than filtering it out, so a live
+// job wins but an all-cancelled track keeps the provenance of its earliest job;
+// that job then answers its origin queue row's match, or its own
+// target_library_cache_id. A track with no link at all, and a link whose cache
+// row arr later deleted (ON DELETE SET NULL across the chain), are absent from
+// the map, so the caller keeps its survivor join.
 func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[int64]int64, error) {
 	out := make(map[int64]int64, len(trackIDs))
 	unique := uniqueIDs(trackIDs)
@@ -97,7 +99,10 @@ func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[i
 			end = len(unique)
 		}
 		part := unique[start:end]
-		args := make([]any, 0, len(part))
+		// The cancelled status is bound, not retyped, so the ranking below can
+		// never drift from the lifecycle vocabulary.
+		args := make([]any, 0, len(part)+1)
+		args = append(args, SyncJobCancelled)
 		for _, id := range part {
 			args = append(args, id)
 		}
@@ -118,10 +123,11 @@ func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[i
 				                             WHERE iq.id = j.origin_queue_id),
 				                           j.target_library_cache_id)
 				              FROM sync_mux_jobs j
-				             WHERE j.id = (SELECT MIN(id)
+				             WHERE j.id = (SELECT id
 				                             FROM sync_mux_jobs
 				                            WHERE target_track_id = t.id
-				                              AND status <> 'cancelled'))
+				                            ORDER BY (status = ?), id
+				                            LIMIT 1))
 				       ) AS cache_id
 				  FROM audio_tracks t
 				 WHERE t.id IN (`+placeholders(len(part))+`)`, args...)

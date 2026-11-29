@@ -156,49 +156,90 @@ func TestVaultTrackCacheIDsFallsThroughToTheJobWhenTheQueueRowLostItsMatch(t *te
 	}
 }
 
-// TestVaultTrackCacheIDsIgnoresACancelledJob covers a rejected job: it stays in
-// the table as cancelled, so the fallback link must skip it. The same episode
-// is re-approved from the second instance, whose queue row names the other
-// cache row; the resolver answers that row's title.
-func TestVaultTrackCacheIDsIgnoresACancelledJob(t *testing.T) {
-	f := seedEpisodeTitleFixture(t)
-	ctx := context.Background()
+// TestVaultTrackCacheIDsRanksACancelledJobLast covers a rejected job: it stays
+// in the table as cancelled, so it is ranked last and loses to a live job.
+// Cancelled is a rank, not a filter: a track whose only jobs were cancelled
+// keeps the provenance of its earliest job instead of drifting to the survivor.
+func TestVaultTrackCacheIDsRanksACancelledJobLast(t *testing.T) {
+	t.Run("a live job beats a cancelled one", func(t *testing.T) {
+		f := seedEpisodeTitleFixture(t)
+		ctx := context.Background()
 
-	res, err := f.store.DB.ExecContext(ctx,
-		`INSERT INTO import_queue
-		 (source_file_path, filename, file_size, status, matched_library_cache_id)
-		 VALUES ('/w/first.mkv', 'first.mkv', 1024, 'ignored', ?)`, f.survivor)
-	if err != nil {
-		t.Fatalf("insert the rejected queue row: %v", err)
-	}
-	rejectedQueue, err := res.LastInsertId()
-	if err != nil {
-		t.Fatalf("rejected queue id: %v", err)
-	}
-	f.birthJob(t, rejectedQueue)
-	// The re-approval is the fixture's queue row, matched to the second
-	// instance's cache row.
-	f.birthJob(t, f.queueID)
+		res, err := f.store.DB.ExecContext(ctx,
+			`INSERT INTO import_queue
+			 (source_file_path, filename, file_size, status, matched_library_cache_id)
+			 VALUES ('/w/first.mkv', 'first.mkv', 1024, 'ignored', ?)`, f.survivor)
+		if err != nil {
+			t.Fatalf("insert the rejected queue row: %v", err)
+		}
+		rejectedQueue, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("rejected queue id: %v", err)
+		}
+		f.birthJob(t, rejectedQueue)
+		// The re-approval is the fixture's queue row, matched to the second
+		// instance's cache row.
+		f.birthJob(t, f.queueID)
 
-	if _, err := f.store.DB.ExecContext(ctx,
-		`UPDATE sync_mux_jobs SET status = 'cancelled' WHERE origin_queue_id = ?`,
-		rejectedQueue); err != nil {
-		t.Fatalf("cancel the rejected job: %v", err)
-	}
+		if _, err := f.store.DB.ExecContext(ctx,
+			`UPDATE sync_mux_jobs SET status = 'cancelled' WHERE origin_queue_id = ?`,
+			rejectedQueue); err != nil {
+			t.Fatalf("cancel the rejected job: %v", err)
+		}
 
-	// The cancelled job has the lower id and still names the survivor row; a
-	// resolver that reads it would answer "Office Olympics".
-	links, err := f.store.VaultTrackCacheIDs(ctx, []int64{f.trackID})
-	if err != nil {
-		t.Fatalf("VaultTrackCacheIDs: %v", err)
-	}
-	if links[f.trackID] != f.linked {
-		t.Fatalf("link = %d, want the live job's %d", links[f.trackID], f.linked)
-	}
-	planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
-	if planTitle != "Nights Out" || listTitle != "Nights Out" {
-		t.Fatalf("titles = plan %q, listing %q; want the re-approved Nights Out in both", planTitle, listTitle)
-	}
+		// The cancelled job has the lower id and still names the survivor row;
+		// a resolver that reads it would answer "Office Olympics".
+		links, err := f.store.VaultTrackCacheIDs(ctx, []int64{f.trackID})
+		if err != nil {
+			t.Fatalf("VaultTrackCacheIDs: %v", err)
+		}
+		if links[f.trackID] != f.linked {
+			t.Fatalf("link = %d, want the live job's %d", links[f.trackID], f.linked)
+		}
+		planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+		if planTitle != "Nights Out" || listTitle != "Nights Out" {
+			t.Fatalf("titles = plan %q, listing %q; want the re-approved Nights Out in both", planTitle, listTitle)
+		}
+	})
+
+	t.Run("all cancelled keeps the earliest job's provenance", func(t *testing.T) {
+		f := seedEpisodeTitleFixture(t)
+		ctx := context.Background()
+
+		res, err := f.store.DB.ExecContext(ctx,
+			`INSERT INTO import_queue
+			 (source_file_path, filename, file_size, status, matched_library_cache_id)
+			 VALUES ('/w/first.mkv', 'first.mkv', 1024, 'ignored', ?)`, f.survivor)
+		if err != nil {
+			t.Fatalf("insert the rejected queue row: %v", err)
+		}
+		rejectedQueue, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("rejected queue id: %v", err)
+		}
+		// The earliest job is the one that names the linked row; the later one
+		// names the survivor, so a reader that filtered every cancelled job out
+		// would still answer "Office Olympics" by the survivor rule.
+		f.birthJob(t, f.queueID)
+		f.birthJob(t, rejectedQueue)
+		if _, err := f.store.DB.ExecContext(ctx,
+			`UPDATE sync_mux_jobs SET status = 'cancelled' WHERE target_track_id = ?`,
+			f.trackID); err != nil {
+			t.Fatalf("cancel both jobs: %v", err)
+		}
+
+		links, err := f.store.VaultTrackCacheIDs(ctx, []int64{f.trackID})
+		if err != nil {
+			t.Fatalf("VaultTrackCacheIDs: %v", err)
+		}
+		if links[f.trackID] != f.linked {
+			t.Fatalf("link = %d, want the earliest cancelled job's %d", links[f.trackID], f.linked)
+		}
+		planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+		if planTitle != "Nights Out" || listTitle != "Nights Out" {
+			t.Fatalf("titles = plan %q, listing %q; want the earliest job's Nights Out in both", planTitle, listTitle)
+		}
+	})
 }
 
 // TestEpisodeTitleLegacyRowWithoutTheDirectLink covers the pre-migration shape:

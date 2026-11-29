@@ -253,13 +253,49 @@ func NormaliseTitle(title string) string {
 const IdentifyPoolLimit = 200
 
 // LibraryCandidate is one arr_library_cache row the identify route offers as a
-// possible match for a parsed release.
+// possible match for a parsed release. TMDBID/TVDBID/IMDBID are the identifiers
+// arr reported for that row (naming matches LibraryTarget); zero and "" mean
+// "arr reported none", never "unknown, ask again" — dubarr resolves no metadata
+// of its own (ADR-0014).
 type LibraryCandidate struct {
 	ID             int64
 	Title          string
 	Year           int
 	MediaType      string
 	ExternalItemID int64
+	TMDBID         int64
+	TVDBID         int64
+	IMDBID         string
+}
+
+// libraryCandidateColumns is the one projection behind every LibraryCandidate
+// query: the candidate fields plus the coordinates as stored, NULL included.
+// IdentifyCandidatePool, ExactLibraryMatches and MatchesByExternalID select and
+// scan through it, so an identity column cannot be added to one path and
+// forgotten in the others.
+const libraryCandidateColumns = `id, title, COALESCE(year, 0), media_type, external_item_id,
+		       COALESCE(tmdb_id, 0), COALESCE(tvdb_id, 0), COALESCE(imdb_id, ''),
+		       season_number, episode_number`
+
+// libraryCandidateRow is one projected row: the candidate the caller consumes
+// plus the nullable coordinates. The coordinates stay off LibraryCandidate
+// because they are not part of the identity a caller acts on — only the
+// exact-title predicate re-checks them.
+type libraryCandidateRow struct {
+	LibraryCandidate
+	seasonNumber  sql.NullInt64
+	episodeNumber sql.NullInt64
+}
+
+// scanLibraryCandidate scans libraryCandidateColumns in order, using the
+// package's shared rowScanner so the projection has exactly one scan function.
+func scanLibraryCandidate(row rowScanner) (libraryCandidateRow, error) {
+	var item libraryCandidateRow
+	if err := row.Scan(&item.ID, &item.Title, &item.Year, &item.MediaType, &item.ExternalItemID,
+		&item.TMDBID, &item.TVDBID, &item.IMDBID, &item.seasonNumber, &item.episodeNumber); err != nil {
+		return libraryCandidateRow{}, err
+	}
+	return item, nil
 }
 
 // IdentifyCandidatePool returns the cache rows a parsed title can be scored
@@ -279,7 +315,7 @@ func (s *Store) IdentifyCandidatePool(ctx context.Context, instanceID int64, med
 		pattern = likeContainsPattern(term)
 	}
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, title, COALESCE(year, 0), media_type, external_item_id
+		SELECT `+libraryCandidateColumns+`
 		FROM arr_library_cache
 		WHERE (? = '' OR media_type = ?)
 		  AND (? = 0 OR arr_instance_id = ?)
@@ -293,11 +329,11 @@ func (s *Store) IdentifyCandidatePool(ctx context.Context, instanceID int64, med
 
 	out := []LibraryCandidate{}
 	for rows.Next() {
-		var item LibraryCandidate
-		if err := rows.Scan(&item.ID, &item.Title, &item.Year, &item.MediaType, &item.ExternalItemID); err != nil {
+		item, err := scanLibraryCandidate(rows)
+		if err != nil {
 			return nil, fmt.Errorf("store: scan identify candidate: %w", err)
 		}
-		out = append(out, item)
+		out = append(out, item.LibraryCandidate)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate identify candidates: %w", err)
@@ -339,8 +375,7 @@ func (s *Store) ExactLibraryMatches(ctx context.Context, instanceID int64, media
 		return []LibraryCandidate{}, nil
 	}
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, title, COALESCE(year, 0), media_type, external_item_id,
-		       season_number, episode_number
+		SELECT `+libraryCandidateColumns+`
 		FROM arr_library_cache
 		WHERE title = ? COLLATE NOCASE
 		  AND (? = '' OR media_type = ?)
@@ -354,22 +389,17 @@ func (s *Store) ExactLibraryMatches(ctx context.Context, instanceID int64, media
 	want := NormaliseTitle(term)
 	out := []LibraryCandidate{}
 	for rows.Next() {
-		var (
-			item       LibraryCandidate
-			seasonNum  sql.NullInt64
-			episodeNum sql.NullInt64
-		)
-		if err := rows.Scan(&item.ID, &item.Title, &item.Year, &item.MediaType,
-			&item.ExternalItemID, &seasonNum, &episodeNum); err != nil {
+		item, err := scanLibraryCandidate(rows)
+		if err != nil {
 			return nil, fmt.Errorf("store: scan exact library match: %w", err)
 		}
 		if NormaliseTitle(item.Title) != want {
 			continue
 		}
-		if !exactIdentity(item.MediaType, item.Year, seasonNum, episodeNum, year, season, episode) {
+		if !exactIdentity(item.MediaType, item.Year, item.seasonNumber, item.episodeNumber, year, season, episode) {
 			continue
 		}
-		out = append(out, item)
+		out = append(out, item.LibraryCandidate)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate exact library matches: %w", err)
@@ -400,6 +430,106 @@ func exactIdentity(itemType string, itemYear int, seasonNum, episodeNum sql.Null
 	default:
 		return false
 	}
+}
+
+// LibraryExternalID is the identity arr returned for one release: the ids plus
+// the coordinates that name one episode. Zero and "" mean "arr reported none",
+// exactly like arr.ParseResult, so the struct is built from a parse verdict and
+// nothing else — dubarr borrows identifiers, it never re-derives one
+// (ADR-0014).
+type LibraryExternalID struct {
+	TmdbID  int64
+	TvdbID  int64
+	ImdbID  string
+	Season  int
+	Episode int
+}
+
+// MatchesByExternalID returns the arr_library_cache rows that are the identity
+// of one release. It has no title predicate anywhere: an id arr returned is an
+// identifier, not a spelling, so "Minions & Monsters" and "Minions and
+// Monsters" agree by their tmdb id and disagree by their text.
+//
+// The lookup is a ladder, never a union:
+//
+//	movie:   tmdb_id = TmdbID when TmdbID > 0; imdb_id = ImdbID
+//	         (COLLATE NOCASE) only when the tmdb query found nothing and ImdbID
+//	         is not blank. A union could match one row by tmdb and another by
+//	         imdb and manufacture a tie out of a certain match.
+//	episode: tvdb_id = TvdbID AND season_number = Season AND episode_number =
+//	         Episode, and only when TvdbID > 0 and a coordinate is named. A
+//	         tvdb id alone names a series, not an episode. Season 0 is a real
+//	         coordinate (specials); 0/0 is "arr named none", so it can never
+//	         equal a row whose coordinates happen to be NULL.
+//
+// An empty or unknown mediaType, or an id with nothing usable, returns an empty
+// slice and a nil error: that is a caller precondition, not a query failure.
+// instanceID narrows to one arr instance when nonzero, the same
+// (? = 0 OR arr_instance_id = ?) contract the candidate pool uses.
+//
+// There is no LIMIT and the order is by id: this is an identity query, not a
+// search, and the caller counts the rows to decide uniqueness — truncating
+// could turn a tie into a lone match. Ties are returned, not resolved.
+//
+// Cost: imdb_id has no index in schema.sql, so the imdb fallback scans the
+// mirror. It runs only when tmdb is absent or missed, which is why this path
+// accepts the scan instead of asking for a migration.
+func (s *Store) MatchesByExternalID(ctx context.Context, instanceID int64, mediaType string, id LibraryExternalID) ([]LibraryCandidate, error) {
+	switch mediaType {
+	case "movie":
+		if id.TmdbID > 0 {
+			rows, err := s.libraryCandidatesMatching(ctx, instanceID, mediaType, "tmdb_id = ?", id.TmdbID)
+			if err != nil || len(rows) > 0 {
+				return rows, err
+			}
+		}
+		if imdb := strings.TrimSpace(id.ImdbID); imdb != "" {
+			return s.libraryCandidatesMatching(ctx, instanceID, mediaType, "imdb_id = ? COLLATE NOCASE", imdb)
+		}
+		return []LibraryCandidate{}, nil
+	case "episode":
+		if id.TvdbID <= 0 || (id.Season <= 0 && id.Episode <= 0) {
+			return []LibraryCandidate{}, nil
+		}
+		return s.libraryCandidatesMatching(ctx, instanceID, mediaType,
+			"tvdb_id = ? AND season_number = ? AND episode_number = ?",
+			id.TvdbID, id.Season, id.Episode)
+	default:
+		return []LibraryCandidate{}, nil
+	}
+}
+
+// libraryCandidatesMatching runs one fixed identity predicate over the shared
+// projection: the media kind, the caller's instance narrowing and a stable id
+// order. predicate is a fragment written in this file, never operator input.
+func (s *Store) libraryCandidatesMatching(ctx context.Context, instanceID int64, mediaType, predicate string, args ...any) ([]LibraryCandidate, error) {
+	bind := make([]any, 0, len(args)+3)
+	bind = append(bind, mediaType)
+	bind = append(bind, args...)
+	bind = append(bind, instanceID, instanceID)
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT `+libraryCandidateColumns+`
+		FROM arr_library_cache
+		WHERE media_type = ? AND `+predicate+`
+		  AND (? = 0 OR arr_instance_id = ?)
+		ORDER BY id`, bind...)
+	if err != nil {
+		return nil, fmt.Errorf("store: match library by external id: %w", err)
+	}
+	defer rows.Close()
+
+	out := []LibraryCandidate{}
+	for rows.Next() {
+		item, err := scanLibraryCandidate(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan external id match: %w", err)
+		}
+		out = append(out, item.LibraryCandidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate external id matches: %w", err)
+	}
+	return out, nil
 }
 
 // SetImportCandidateExactMatch records an automatic match: the conditional

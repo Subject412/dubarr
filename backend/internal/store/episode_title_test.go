@@ -283,3 +283,41 @@ func TestEpisodeTitleLegacyRowWithoutTheDirectLink(t *testing.T) {
 		t.Fatalf("titles after the job left = plan %q, listing %q; want the survivor's Office Olympics", planTitle, listTitle)
 	}
 }
+
+// TestEpisodeTitleBlankLinkKeepsTheSurvivorTitle covers the precedence's last
+// rule: only a non-empty linked title overwrites. A blank in the linked row is
+// a blank, not an erasure of a name the survivor knows, and a blank in both
+// answers "". Both readers stay equal because the fall-through lives in the
+// shared resolver, not in either caller.
+func TestEpisodeTitleBlankLinkKeepsTheSurvivorTitle(t *testing.T) {
+	f := seedEpisodeTitleFixture(t)
+	ctx := context.Background()
+
+	if _, err := f.store.DB.ExecContext(ctx,
+		`UPDATE audio_tracks SET import_queue_id = ? WHERE id = ?`,
+		f.queueID, f.trackID); err != nil {
+		t.Fatalf("record the queue row on the track: %v", err)
+	}
+	if _, err := f.store.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET episode_title = '' WHERE id = ?`, f.linked); err != nil {
+		t.Fatalf("blank the linked row's title: %v", err)
+	}
+
+	t.Run("the survivor title is kept", func(t *testing.T) {
+		planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+		if planTitle != "Office Olympics" || listTitle != "Office Olympics" {
+			t.Fatalf("titles = plan %q, listing %q; want the survivor's Office Olympics, not a blank link", planTitle, listTitle)
+		}
+	})
+
+	t.Run("both blank answers empty", func(t *testing.T) {
+		if _, err := f.store.DB.ExecContext(ctx,
+			`UPDATE arr_library_cache SET episode_title = '' WHERE id = ?`, f.survivor); err != nil {
+			t.Fatalf("blank the survivor row's title: %v", err)
+		}
+		planTitle, listTitle := pairedTitles(t, f.store, f.trackID)
+		if planTitle != "" || listTitle != "" {
+			t.Fatalf("titles = plan %q, listing %q; want empty in both", planTitle, listTitle)
+		}
+	})
+}

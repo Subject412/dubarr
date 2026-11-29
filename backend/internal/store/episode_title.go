@@ -161,7 +161,9 @@ func (s *Store) VaultTrackCacheIDs(ctx context.Context, trackIDs []int64) (map[i
 
 // linkedEpisodeTitles resolves, per track, the title of the cache row that
 // track was archived from. Tracks without a link are absent, so the caller
-// keeps the survivor title it already read.
+// keeps the survivor title it already read. A link whose row carries an empty
+// episode_title is absent too: a blank never erases a name the survivor knows,
+// and when the survivor is blank as well the answer is "".
 func (s *Store) linkedEpisodeTitles(ctx context.Context, trackIDs []int64) (map[int64]string, error) {
 	links, err := s.VaultTrackCacheIDs(ctx, trackIDs)
 	if err != nil {
@@ -180,9 +182,9 @@ func (s *Store) linkedEpisodeTitles(ctx context.Context, trackIDs []int64) (map[
 	}
 	out := make(map[int64]string, len(links))
 	for trackID, cacheID := range links {
-		// A row that still exists owns the answer even when its title is empty:
-		// the linked row is the truth, the survivor join only a fallback.
-		if title, ok := titles[cacheID]; ok {
+		// Only a non-empty title overwrites the survivor. Blank is handled here,
+		// once, so both readers fall through to the same survivor answer.
+		if title, ok := titles[cacheID]; ok && title != "" {
 			out[trackID] = title
 		}
 	}

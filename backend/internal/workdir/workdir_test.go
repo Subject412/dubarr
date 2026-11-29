@@ -25,26 +25,42 @@ type vaultFileSig struct {
 	size  int64
 }
 
-// snapshotVault records every entry directly under dir, so a test can prove the
-// vault was not created in, written to, deleted from or touched.
+// snapshotVault records every entry under dir, keyed by its path relative to
+// dir, so a test can prove the vault was not created in, written to, deleted
+// from or touched. The vault is a tree (the arr projection nests folders), so
+// the walk is recursive and directories are recorded too: creating one is a
+// vault write like any other.
 func snapshotVault(t *testing.T, dir string) map[string]vaultFileSig {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
+	out := map[string]vaultFileSig{}
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == dir {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		sig := vaultFileSig{mode: info.Mode(), mtime: info.ModTime(), size: info.Size()}
+		if !entry.IsDir() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sig.data = string(data)
+		}
+		out[rel] = sig
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("read vault dir: %v", err)
-	}
-	out := make(map[string]vaultFileSig, len(entries))
-	for _, entry := range entries {
-		path := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read vault file %s: %v", path, err)
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatalf("stat vault file %s: %v", path, err)
-		}
-		out[entry.Name()] = vaultFileSig{data: string(data), mode: info.Mode(), mtime: info.ModTime(), size: info.Size()}
+		t.Fatalf("snapshot vault %s: %v", dir, err)
 	}
 	return out
 }

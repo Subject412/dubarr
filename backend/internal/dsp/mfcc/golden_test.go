@@ -9,15 +9,18 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 )
 
-// This file replays the committed capture of U-DSP.1 through the mel-cepstral
-// matcher: #83's "reproduces the waveform matcher's offset within a few ms"
-// measured on real audio, with a tolerance the 10 ms hop can actually meet.
+// This file replays the U-DSP.1 capture through the mel-cepstral matcher:
+// #83's "reproduces the waveform matcher's offset within a few ms" measured on
+// real audio, with a tolerance the 10 ms hop can actually meet.
 //
-// It reads the excerpts under internal/dsp/testdata and adds nothing there;
-// TestGoldenExcerpts in internal/dsp/correlate stays the 0.4.0 parity record.
+// It reads the developer-local excerpts under internal/dsp/testdata/wav and adds
+// nothing there; those WAVs are copyrighted film audio and are not committed, so
+// the test skips explicitly when the directory is absent. TestGoldenExcerpts in
+// internal/dsp/correlate stays the 0.4.0 parity record.
 const (
 	mfccGoldenDir = "../testdata"
 
@@ -32,7 +35,7 @@ const (
 // plus one grid step of slack, as Fixture design and the test plan state — so a
 // regeneration changes it in one place.
 
-// mfccGoldenFile is one committed capture.
+// mfccGoldenFile is one recorded capture.
 type mfccGoldenFile struct {
 	Case    string            `json:"case"`
 	Entries []mfccGoldenEntry `json:"entries"`
@@ -60,7 +63,8 @@ type mfccGoldenPayload struct {
 
 // TestMFCCAgreesWithWaveformOnCommittedExcerpts asserts the mel-cepstral offset
 // is within 20 ms of the waveform matcher's recorded offset on every clean
-// committed excerpt.
+// recorded excerpt. (The name keeps "committed" for history; the WAVs it reads
+// are developer-local and uncommitted.)
 //
 // It must not pass by finding nothing: if the capture yields no entry above
 // mfccGoldenCleanQuality the test fails, so a broken glob cannot turn the gate
@@ -72,6 +76,10 @@ func TestMFCCAgreesWithWaveformOnCommittedExcerpts(t *testing.T) {
 	}
 	if len(paths) == 0 {
 		t.Fatalf("no goldens under %s", filepath.Join(mfccGoldenDir, "golden"))
+	}
+
+	if err := fixtures.RequireExcerptDir(mfccGoldenDir); err != nil {
+		t.Skip(err)
 	}
 
 	compared, skipped := 0, 0
@@ -148,7 +156,7 @@ func replayMFCCGolden(t *testing.T, entry mfccGoldenEntry) float64 {
 }
 
 // readExcerptMono reads the frames a recorded job asked for, out of the
-// committed excerpt. The golden stores repository-relative paths; the file
+// developer-local excerpt. The golden stores repository-relative paths; the file
 // lives next to the goldens, under internal/dsp/testdata/wav.
 func readExcerptMono(recordedPath string, startSec, lenSec float64, rate uint32) ([]float32, error) {
 	if recordedPath == "" {

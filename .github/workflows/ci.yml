@@ -18,6 +18,20 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # Media is copyrighted and must never be tracked; see AGENTS.md and
+      # backend/internal/dsp/testdata/GOLDEN.md. The list is explicit
+      # extensions, never a bare .ts (that is also TypeScript) and no allowlist
+      # is needed: the committed PNG icons and golden JSONs never match it.
+      - name: No committed media
+        run: |
+          set -euo pipefail
+          media=$(git ls-files -z | tr '\0' '\n' |
+            grep -Ei '\.(wav|flac|mp3|m4a|aac|opus|mkv|mp4|avi|srt|ass)$' || true)
+          if [ -n "$media" ]; then
+            echo "::error::audio/video/subtitle files must not be committed:"
+            echo "$media"
+            exit 1
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version-file: backend/go.mod

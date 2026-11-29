@@ -9,12 +9,16 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 )
 
-// The committed goldens of U-DSP.1, replayed through this package. This is the
-// numeric gate that cannot skip: it needs no media, no toolchain and no
-// network, only the excerpts under internal/dsp/testdata.
+// The goldens of U-DSP.1, replayed through this package. This is the numeric
+// port gate: it needs no toolchain and no network, but it does need the
+// developer-local excerpt WAVs under internal/dsp/testdata/wav, which are not
+// committed. When that directory is absent the replay tests skip explicitly
+// (naming it and GOLDEN.md); a present directory with a missing or truncated
+// file is still a hard failure.
 const (
 	testdataDir = "../testdata"
 
@@ -26,7 +30,7 @@ const (
 	// goldenCleanQuality is the recorded prominence at or above which an entry
 	// belongs to the clean excerpt set: the goldens whose content really
 	// matches, as opposed to the Minions checkpoints that sit on spurious
-	// peaks. It is a property of the committed capture, not a verdict limit.
+	// peaks. It is a property of the recorded capture, not a verdict limit.
 	goldenCleanQuality = 0.5
 
 	// goldenMatchZGood mirrors analyze.DefaultThresholds.MatchZGood. It is a
@@ -64,8 +68,10 @@ type goldenPayload struct {
 	WindowSec     float64 `json:"window_sec"`
 }
 
-// TestGoldenExcerpts replays every committed golden entry: the same frames the
-// reference engine analysed, through this package.
+// TestGoldenExcerpts replays every recorded golden entry: the same frames the
+// reference engine analysed, through this package. It skips when the
+// developer-local excerpt directory is absent, as it is on a clean clone and in
+// CI.
 //
 // The rules, from the unit contract: the offset must be exactly the recorded
 // one (converted back to samples, losslessly), the quality must be within
@@ -81,6 +87,10 @@ func TestGoldenExcerpts(t *testing.T) {
 	if len(paths) == 0 {
 		t.Fatalf("no goldens under %s; the numeric gate must not pass by finding nothing",
 			filepath.Join(testdataDir, "golden"))
+	}
+
+	if err := fixtures.RequireExcerptDir(testdataDir); err != nil {
+		t.Skip(err)
 	}
 
 	// One pool for the whole run, as a job shares one across checkpoints.
@@ -174,7 +184,7 @@ func replayGolden(t *testing.T, scratch *Scratch, entry goldenEntry) Analysis {
 
 // TestGoldenExcerptsCarryAPlausibleMatchZ guards the lag-curve accumulator
 // against a sign or overflow error without pinning numbers the float32 sums may
-// move: every committed entry reports a finite, positive z, and the clean
+// move: every recorded entry reports a finite, positive z, and the clean
 // excerpt set (recorded prominence >= goldenCleanQuality) clears the "likely
 // correct" band. The goldens themselves are never regenerated — TestGoldenExcerpts
 // stays the 0.4.0 parity record.
@@ -186,6 +196,10 @@ func TestGoldenExcerptsCarryAPlausibleMatchZ(t *testing.T) {
 	if len(paths) == 0 {
 		t.Fatalf("no goldens under %s; this guard must not pass by finding nothing",
 			filepath.Join(testdataDir, "golden"))
+	}
+
+	if err := fixtures.RequireExcerptDir(testdataDir); err != nil {
+		t.Skip(err)
 	}
 
 	scratch := NewScratch()
@@ -220,9 +234,9 @@ func TestGoldenExcerptsCarryAPlausibleMatchZ(t *testing.T) {
 	}
 }
 
-// readExcerpt reads the frames the recorded job asked for, out of the committed
-// excerpt. The golden stores repository-relative paths; the file itself lives
-// next to this package's testdata.
+// readExcerpt reads the frames the recorded job asked for, out of the
+// developer-local excerpt. The golden stores repository-relative paths; the file
+// itself lives next to this package's testdata.
 func readExcerpt(recordedPath string, startSec, lenSec float64, rate uint32) ([]float32, error) {
 	if recordedPath == "" {
 		return nil, fmt.Errorf("the golden records no WAV path")

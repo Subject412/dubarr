@@ -51,11 +51,12 @@ const testJobTimeout = 10 * time.Minute
 //
 // The skip is the design, not a gap: testfiles/ is tens of GiB of real media
 // and is not in the repository, so these suites cannot run on a bare checkout
-// or in CI. The numeric gate that *cannot* skip is internal/dsp/correlate's
-// golden test over the committed excerpts in internal/dsp/testdata/wav (a few
-// MiB, in-repo, no external tool but the Go toolchain) — that is what CI runs,
-// and where a port regression must be caught. Never "fix" a skip here by
-// deleting that test or its goldens; it is the only branch that always runs.
+// or in CI. The numeric port gate is internal/dsp/correlate's golden replay over
+// the developer-local excerpts in internal/dsp/testdata/wav (a few MiB, no
+// external tool but the Go toolchain); those WAVs are copyrighted film audio and
+// are not committed either, so the replay skips explicitly when they are absent
+// and runs for real whenever a developer has them. Where a port regression must
+// be caught, never "fix" a skip here by deleting that test or its goldens.
 func requireAcceptanceTools(t *testing.T) {
 	t.Helper()
 	for _, tool := range []string{"ffmpeg", "ffprobe", "mkvmerge", "mkvextract"} {

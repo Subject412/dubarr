@@ -17,11 +17,17 @@ against the historical tree and unchanged by the deletion.
 Prerequisites, and only inside that historical checkout: a built reference
 engine (`cd sync-engine && cargo build --release`), `cargo` with the harness's
 crates in the local registry cache (the emitter builds offline), `ffmpeg`, and
-`testfiles/` (Tier B needs the four real fixtures). Tier A needs no media. The
-synthetic tier is produced by the Rust harness's own generator: the tool copies
-`sync-engine/` into a scratch directory, drops the sibling `capture/emit.rs` in
-as `tests/emit.rs` and runs `cargo test --test emit`, so `tests/common/mod.rs`
-is compiled, not re-implemented.
+`testfiles/` (Tier B needs the four local media files). Tier A needs no media.
+The synthetic tier is produced by the Rust harness's own generator: the tool
+copies `sync-engine/` into a scratch directory, drops the sibling
+`capture/emit.rs` in as `tests/emit.rs` and runs `cargo test --test emit`, so
+`tests/common/mod.rs` is compiled, not re-implemented.
+
+The excerpt WAVs are **not committed**. They are copyrighted film audio and
+live only in a developer's working copy — a local `testfiles/` and the ignored
+excerpt directory — so a clean clone and CI skip the excerpt replays explicitly
+(the golden JSON is the frozen parity record) and `capture -check` skips only
+the WAV byte comparison.
 
 Every number below is the reference engine's own output (`SyncResult` rounded to
 three decimals by `job.rs:121-123`), copied verbatim from the golden JSON.
@@ -40,12 +46,12 @@ three decimals by `job.rs:121-123`), copied verbatim from the golden JSON.
 | host | `CiastekLT Linux 7.3.6-1-cachyos x86_64` |
 | date | `2026-11-26T22:59:38Z` |
 
-Decode argv (production `syncjob.decodeAudio`, verbatim):
+Decode argv shape (production `syncjob.decodeAudio`; source filenames withheld — they are local media):
 
-- `testfiles/Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv` (stream 1): `-v error -nostdin -y -i testfiles/Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv -map 0:1 -ac 1 -ar 8000 -af highpass=f=80,lowpass=f=3500 -c:a pcm_f32le <scratch>/full/shrek-target.wav`
-- `testfiles/Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv` (stream 2): `-v error -nostdin -y -i testfiles/Shrek.2001.1080p.SKST.WEB-DL.MULTi.DDP5.1.H.264-KIFR.mkv -map 0:2 -ac 1 -ar 8000 -af highpass=f=80,lowpass=f=3500 -c:a pcm_f32le <scratch>/full/shrek-donor.wav`
-- `testfiles/Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv` (stream 1): `-v error -nostdin -y -i testfiles/Minions and Monsters (2026) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt32890033]-FraMeSToR.mkv -map 0:1 -ac 1 -ar 8000 -af highpass=f=30,lowpass=f=200 -c:a pcm_f32le <scratch>/full/minions-target.wav`
-- `testfiles/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4` (stream 1): `-v error -nostdin -y -i testfiles/Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4 -map 0:1 -ac 1 -ar 8000 -af highpass=f=30,lowpass=f=200 -c:a pcm_f32le <scratch>/full/minions-donor.wav`
+- `testfiles/<local-media>.mkv` (stream 1): `-v error -nostdin -y -i testfiles/<local-media>.mkv -map 0:1 -ac 1 -ar 8000 -af highpass=f=80,lowpass=f=3500 -c:a pcm_f32le <scratch>/full/shrek-target.wav`
+- `testfiles/<local-media>.mkv` (stream 2): `-v error -nostdin -y -i testfiles/<local-media>.mkv -map 0:2 -ac 1 -ar 8000 -af highpass=f=80,lowpass=f=3500 -c:a pcm_f32le <scratch>/full/shrek-donor.wav`
+- `testfiles/<local-media>.mkv` (stream 1): `-v error -nostdin -y -i testfiles/<local-media>.mkv -map 0:1 -ac 1 -ar 8000 -af highpass=f=30,lowpass=f=200 -c:a pcm_f32le <scratch>/full/minions-target.wav`
+- `testfiles/<local-media>.mp4` (stream 1): `-v error -nostdin -y -i testfiles/<local-media>.mp4 -map 0:1 -ac 1 -ar 8000 -af highpass=f=30,lowpass=f=200 -c:a pcm_f32le <scratch>/full/minions-donor.wav`
 
 Excerpt argv: `ffmpeg -v error -nostdin -y -i <full-decode>/<source>.wav -ss <checkpoint_start_sec> -t <excerpt_sec> -c:a pcm_s16le <testdata>/wav/<fixture>-cp<pct>-<side>.wav`
 
@@ -62,7 +68,7 @@ Engine: `sync-engine/target/release/dubarr-sync`
 | `noise6db` (expect 1500.000 ±20.0 ms, q >= 0.15) | 1500.000 | 0.801 | +0.701 |
 | `stereo` (expect 1000.000 ±2.0 ms, q >= 0.40) | 1000.000 | 1.000 | +0.900 |
 
-## Tier B — real material (committed excerpts)
+## Tier B — real material (developer-local excerpts)
 
 Each row is one checkpoint of `analyze.DefaultCheckpointPositionsPct`
 (10/25/40/55/70/85 %), cut from the production decode of the fixture pair at
@@ -103,7 +109,7 @@ The plan asks for 30 s excerpts and `<= 8 MB` of committed testdata with each WA
 `<= 640 KB`. Those do not fit together. A 30 s 8 kHz mono file is 480,044 B at
 16-bit and 960,044 B at 32-bit float; the 24 Tier B excerpts alone would weigh
 11.5 MB (16-bit) or 23 MB (float) before a single synthetic file is committed.
-The committed set therefore uses:
+The excerpt set therefore uses:
 
 - Tier B: 10 s excerpts, 8 kHz mono 16-bit — 24 files, 160,044 B each,
   ~3.67 MiB total.
@@ -114,7 +120,7 @@ The committed set therefore uses:
   region is 960,068 B and breaks the 640 KB per-file cap. The quantisation is
   the harness's own rounding rule (`round(clamp(s,-1,1) * 32767)`).
 
-Every committed file is therefore 16-bit PCM (`U-DSP.3`'s `/32768` divisor); the
+Every excerpt file is therefore 16-bit PCM (`U-DSP.3`'s `/32768` divisor); the
 32-bit float decode path is covered by that unit's own table tests, not here.
 
 The truncation cannot move a number: the payload still asks for
@@ -123,7 +129,7 @@ The truncation cannot move a number: the payload still asks for
 Tier B is re-encoded to 16-bit by ffmpeg because 32-bit float excerpts do not
 fit the per-file cap at any useful length; the production decode that feeds
 them is still `pcm_f32le` and the band filter is verbatim, and the golden
-describes the committed 16-bit bytes (that is also what exercises U-DSP.3's
+describes the excerpt's 16-bit bytes (that is also what exercises U-DSP.3's
 `/32768` divisor). The consequences are recorded rather than hidden: excerpt
 numbers are not the production 190 s checkpoint numbers (they never were), and
 the quality values above are the ones the Go port must reproduce on these files.

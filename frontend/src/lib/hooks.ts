@@ -10,6 +10,7 @@ import {
   api,
   type ApiTokenCreated,
   type ApiTokensResponse,
+  type ApproveQueueTrack,
   type ArrConnection,
   type ArrConnectionKind,
   type ArrConnectionPayload,
@@ -27,7 +28,6 @@ import {
   type QueueApproveResponse,
   type QueueIdentifyResponse,
   type QueueMatchResponse,
-  type QueueResponse,
   type QueueTransition,
   type SettingsEnvelope,
   type SyncJob,
@@ -39,6 +39,8 @@ import {
   type VaultOrganiseScope,
   type VaultPlanResponse,
   type VaultResponse,
+  type WatchFilesResponse,
+  type WatchOptions,
 } from './api'
 import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
 
@@ -47,7 +49,7 @@ export const queryKeys = {
   me: ['auth', 'me'] as const,
   settings: ['settings'] as const,
   health: ['health'] as const,
-  queue: ['queue'] as const,
+  watchFiles: ['watch', 'files'] as const,
   vault: ['vault'] as const,
   organiseRuns: ['vault', 'organise', 'runs'] as const,
   syncJobs: ['sync', 'jobs'] as const,
@@ -196,11 +198,32 @@ export function useLibraryHealth(): UseQueryResult<LibraryHealthResponse> {
   return query
 }
 
-export function useQueue(): UseQueryResult<QueueResponse> {
+/**
+ * The Donor Queue listing: every media file currently in the Watch Folder,
+ * joined to its candidate row when the scanner has recorded one.
+ */
+export function useWatchFiles(): UseQueryResult<WatchFilesResponse> {
   return useQuery({
-    queryKey: queryKeys.queue,
-    queryFn: api.queue,
+    queryKey: queryKeys.watchFiles,
+    queryFn: api.watchFiles,
     staleTime: 5_000,
+  })
+}
+
+/**
+ * Saves the Watch Folder's process mode. The settings decoder is strict, so the
+ * caller passes the complete `watch.options` section (cadence + stability +
+ * mode); the returned envelope replaces the settings cache and the donor list is
+ * invalidated because a reload should re-read the same stored value.
+ */
+export function useSaveWatchOptions(): UseMutationResult<SettingsEnvelope, Error, WatchOptions> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (section) => api.saveSettings({ 'watch.options': section }),
+    onSuccess: (data) => {
+      client.setQueryData(queryKeys.settings, data)
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    },
   })
 }
 
@@ -289,6 +312,8 @@ export function useCreateSyncJob(): UseMutationResult<SyncJob, Error, CreateSync
 
 export type ApproveQueueVariables = {
   id: number
+  /** The explicit donor track selection; the server re-validates every entry. */
+  tracks: ApproveQueueTrack[]
   /** Manual arr library match for a queue row the automatic parse could not identify. */
   libraryCacheId?: number
   /** "Start now": skip the tag gate for this one job (setting-gated server-side). */
@@ -302,13 +327,13 @@ export function useApproveQueueItem(): UseMutationResult<
 > {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, libraryCacheId, forceIgnoreTagFilter }) =>
-      api.approveQueueItem(id, { libraryCacheId, forceIgnoreTagFilter }),
+    mutationFn: ({ id, tracks, libraryCacheId, forceIgnoreTagFilter }) =>
+      api.approveQueueItem(id, { tracks, libraryCacheId, forceIgnoreTagFilter }),
     onSuccess: () => {
       // No job id comes back any more: the row leaves the pending list and the
-      // job is born during extraction, so the list is refreshed and the Studio's
-      // cache is dropped rather than holding a stale "no job yet" read.
-      void client.invalidateQueries({ queryKey: queryKeys.queue })
+      // job is born during extraction, so the donor list is refreshed and the
+      // Studio's cache is dropped rather than holding a stale "no job yet" read.
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
       void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
     },
   })
@@ -319,7 +344,7 @@ export function useRejectQueueItem(): UseMutationResult<QueueTransition, Error, 
   return useMutation({
     mutationFn: (id) => api.rejectQueueItem(id),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.queue })
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
     },
   })
 }
@@ -340,8 +365,14 @@ export function useIdentifyQueueItem(): UseMutationResult<
   Error,
   IdentifyQueueVariables
 > {
+  const client = useQueryClient()
   return useMutation({
     mutationFn: ({ id, kind }) => api.identifyQueueItem(id, { kind }),
+    onSuccess: () => {
+      // Identify writes nothing, but a caller that picks a candidate in the same
+      // flow expects the donor list to reflect the refreshed row.
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    },
   })
 }
 
@@ -363,7 +394,7 @@ export function useMatchQueueItem(): UseMutationResult<
     mutationFn: ({ id, libraryCacheId, confidence }) =>
       api.matchQueueItem(id, libraryCacheId, confidence),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.queue })
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
     },
   })
 }

@@ -404,8 +404,8 @@ func (h *harness) languagesPolicy(t *testing.T, ctx context.Context) reflang.Lan
 		t.Fatalf("decode languages policy: %v", err)
 	}
 	return reflang.Languages{
-		Targets:                 append([]string(nil), lp.TargetImportLanguages...),
-		References:              append([]string(nil), lp.ExtraReferenceLanguages...),
+		Targets:                 append([]string(nil), lp.TargetLanguages...),
+		References:              append([]string(nil), lp.ReferenceLanguages...),
 		PreferOriginalLanguage:  lp.PreferOriginalLanguage,
 		OriginalLanguageFromArr: lp.OriginalLanguageFromArr,
 	}

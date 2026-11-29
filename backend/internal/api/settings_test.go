@@ -204,6 +204,131 @@ func TestSettingsGetPutRoundtrip(t *testing.T) {
 	}
 }
 
+// TestSettingsPutWatchProcessModeRoundtrip is the HTTP half of D3: the switch
+// sends the complete watch.options section (the decoder is strict), the mode
+// round-trips, and switching back is an ordinary save.
+func TestSettingsPutWatchProcessModeRoundtrip(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	put := func(mode string) {
+		t.Helper()
+		code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{
+				settings.KeyWatchOptions: map[string]any{
+					"scan_interval_sec":            10,
+					"stability_check_interval_sec": 4,
+					"process_mode":                 mode,
+				},
+			},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("PUT watch.options %s = %d: %s", mode, code, body)
+		}
+	}
+
+	put(settings.WatchProcessAutomatic)
+	env := h.getSettings()
+	var w settings.WatchOptions
+	if err := json.Unmarshal(env.Settings[settings.KeyWatchOptions], &w); err != nil {
+		t.Fatalf("decode watch.options: %v", err)
+	}
+	if w.ProcessMode != settings.WatchProcessAutomatic {
+		t.Fatalf("served process_mode = %q, want automatic", w.ProcessMode)
+	}
+	if w.ScanIntervalSec != 10 {
+		t.Fatalf("served scan_interval_sec = %d, want 10", w.ScanIntervalSec)
+	}
+
+	put(settings.WatchProcessManual)
+	env = h.getSettings()
+	if err := json.Unmarshal(env.Settings[settings.KeyWatchOptions], &w); err != nil {
+		t.Fatalf("decode watch.options: %v", err)
+	}
+	if w.ProcessMode != settings.WatchProcessManual {
+		t.Fatalf("served process_mode = %q, want manual", w.ProcessMode)
+	}
+}
+
+// TestSettingsPutLanguagesPolicyRoundtrip is the HTTP half of the three-group
+// policy: the card PUTs the complete section, it round-trips, switching a value
+// is an ordinary save, and a client still sending the retired names is refused
+// by the strict decoder.
+func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	put := func(p map[string]any) (int, []byte) {
+		t.Helper()
+		return h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{settings.KeyLanguagesPolicy: p},
+		})
+	}
+	section := func() settings.LanguagesPolicy {
+		t.Helper()
+		var lp settings.LanguagesPolicy
+		if err := json.Unmarshal(h.getSettings().Settings[settings.KeyLanguagesPolicy], &lp); err != nil {
+			t.Fatalf("decode languages.policy: %v", err)
+		}
+		return lp
+	}
+
+	body := map[string]any{
+		"donor_languages":            []string{"pl", "en", "org"},
+		"target_languages":           []string{"pl", "org"},
+		"reference_languages":        []string{"en", "org"},
+		"original_language_from_arr": true,
+		"prefer_original_language":   true,
+		"export_mode":                "rule_based",
+	}
+	if code, resp := put(body); code != http.StatusOK {
+		t.Fatalf("PUT languages.policy = %d: %s", code, resp)
+	}
+	got := section()
+	if len(got.DonorLanguages) != 3 || got.DonorLanguages[2] != "org" ||
+		len(got.TargetLanguages) != 2 || got.TargetLanguages[1] != "org" ||
+		len(got.ReferenceLanguages) != 2 || got.ReferenceLanguages[0] != "en" {
+		t.Fatalf("served policy = %+v", got)
+	}
+
+	// Switching one value is an ordinary save of the whole section.
+	body["reference_languages"] = []string{"en"}
+	if code, resp := put(body); code != http.StatusOK {
+		t.Fatalf("second PUT languages.policy = %d: %s", code, resp)
+	}
+	got = section()
+	if len(got.ReferenceLanguages) != 1 || got.ReferenceLanguages[0] != "en" {
+		t.Fatalf("served reference languages = %v, want [en]", got.ReferenceLanguages)
+	}
+
+	// The retired names are unknown fields, not silently translated.
+	legacy := map[string]any{
+		"target_import_languages":   []string{"pl"},
+		"extra_reference_languages": []string{"en"},
+		"export_mode":               "rule_based",
+	}
+	if code, resp := put(legacy); code != http.StatusBadRequest {
+		t.Fatalf("PUT retired languages.policy names = %d, want 400: %s", code, resp)
+	}
+	// The retired commentary toggle is an unknown field, and the refusal names
+	// it so an old client knows which key to drop.
+	retiredToggle := map[string]any{
+		"donor_languages":     []string{"pl", "en", "org"},
+		"target_languages":    []string{"pl", "org"},
+		"reference_languages": []string{"en"},
+		"exclude_commentary":  true,
+		"export_mode":         "rule_based",
+	}
+	if code, resp := put(retiredToggle); code != http.StatusBadRequest {
+		t.Fatalf("PUT retired exclude_commentary = %d, want 400: %s", code, resp)
+	} else if !strings.Contains(string(resp), "exclude_commentary") {
+		t.Errorf("refusal %s does not name exclude_commentary", resp)
+	}
+	if got := section(); len(got.ReferenceLanguages) != 1 || got.ReferenceLanguages[0] != "en" {
+		t.Fatalf("rejected PUT changed the stored policy: %+v", got)
+	}
+}
+
 func TestSettingsPutRejectsProtectedAndUnknown(t *testing.T) {
 	h := newHarness(t)
 	h.setupAdmin()

@@ -1,5 +1,5 @@
 // Package gate implements the Processing Gate (GLOSSARY.md; ADR-0005 and
-// ADR-0009) and the rule-based export-policy split.
+// ADR-0009).
 //
 // The gate decides whether a target video is eligible for sync/mux. It has two
 // sources: the processed-marker tag on the target filename (ADR-0005) and the
@@ -26,10 +26,8 @@
 // an operator editing target.tag_filter changes the next verdict without a
 // restart.
 //
-// The export-policy split (SplitExportTracks) is likewise pure: it partitions
-// probed audio tracks into the policy import set (dub + original + reference
-// languages) and the beyond-policy extras that the user must opt into
-// (Q14b). Commentary and untagged (und) tracks are never policy-selected.
+// Donor track selection lives in internal/donor and internal/extract, from the
+// explicit approval selection; this package no longer owns an export policy.
 //
 // Force tag override is intentionally absent in M2: settings already default
 // settings.security.allow_force_tag_override to false and M2 ships without the

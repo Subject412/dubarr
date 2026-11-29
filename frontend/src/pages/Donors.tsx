@@ -1,0 +1,956 @@
+import { useEffect, useId, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import {
+  ApiError,
+  type ApproveQueueTrack,
+  type DonorState,
+  type LibrarySearchItem,
+  type QueueIdentifyCandidate,
+  type QueueIdentifyResponse,
+  type WatchFile,
+  type WatchFileCandidate,
+  type WatchFileTrack,
+  type WatchOptions,
+  type WatchProcessMode,
+} from '../lib/api'
+import { DEFAULT_SETTINGS } from '../lib/defaults'
+import { cn } from '../lib/cn'
+import {
+  useApproveQueueItem,
+  useDebouncedValue,
+  useIdentifyQueueItem,
+  useLibrarySearch,
+  useMatchQueueItem,
+  useRejectQueueItem,
+  useSaveWatchOptions,
+  useSettings,
+  useWatchFiles,
+} from '../lib/hooks'
+import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
+
+/** Distinct treatment per donor state, so a parked row never looks approvable. */
+const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | 'neutral'; label: string }> = {
+  not_picked_up: { tone: 'neutral', label: 'Not picked up' },
+  not_identified: { tone: 'warning', label: 'Not identified' },
+  not_in_library: { tone: 'warning', label: 'Not in library' },
+  series_unsupported: { tone: 'warning', label: 'Series not supported' },
+  target_missing: { tone: 'warning', label: 'Target missing' },
+  donor_unreadable: { tone: 'danger', label: 'Donor unreadable' },
+  nothing_wanted: { tone: 'neutral', label: 'Nothing to take' },
+  ready: { tone: 'success', label: 'Ready' },
+  approved: { tone: 'warning', label: 'Approved' },
+  completed: { tone: 'success', label: 'Completed' },
+  failed: { tone: 'danger', label: 'Failed' },
+  rejected: { tone: 'neutral', label: 'Rejected' },
+}
+
+/** The badge for a state; an unknown server value degrades to a neutral badge. */
+function viewOf(state: string): (typeof stateView)[DonorState] {
+  return stateView[state as DonorState] ?? { tone: 'neutral', label: state }
+}
+
+/**
+ * A short next-step sentence for the states whose server sentence only names
+ * the condition. The server's `state_reason` stays the one source of "why".
+ */
+function stateHint(state: DonorState): string | null {
+  switch (state) {
+    case 'target_missing':
+      return 'Refresh the library once the target file is in place.'
+    case 'donor_unreadable':
+      return 'Check that ffprobe can read this file, then refresh.'
+    case 'approved':
+      return 'The extraction worker is acting on this row.'
+    default:
+      return null
+  }
+}
+
+/** Every pending state can be rejected; `not_picked_up` has no row to move. */
+const pendingStates: DonorState[] = [
+  'not_identified',
+  'not_in_library',
+  'series_unsupported',
+  'target_missing',
+  'donor_unreadable',
+  'nothing_wanted',
+  'ready',
+]
+
+function canReject(state: DonorState): boolean {
+  return pendingStates.includes(state)
+}
+
+/** Identify and the manual library search are the way out of these two states. */
+function canIdentify(state: DonorState): boolean {
+  return state === 'not_identified' || state === 'not_in_library'
+}
+
+/** The only states that show an Approve control; only `ready` can enable it. */
+function showsApprove(state: DonorState): boolean {
+  return state === 'ready' || state === 'nothing_wanted'
+}
+
+/** Per-track verdict labels, keyed by the server's closed reason vocabulary. */
+const trackReasonLabel: Record<string, string> = {
+  wanted_target_and_vault: 'Wanted · target and vault need it',
+  wanted_target_only: 'Wanted · target needs it; the vault has it',
+  wanted_vault_only: 'Wanted · archive only',
+  wanted_mux_later: 'Wanted · muxed in a later run',
+  target_and_vault_have_it: 'Already in the target and the vault',
+  already_in_vault_not_target: 'Already in the vault; not a target language',
+  not_in_donor_languages: 'Outside donor languages',
+  commentary: 'Commentary',
+  untagged: 'Untagged',
+  duplicate_language: 'Duplicate language',
+}
+
+function reasonLabel(reason: string): string {
+  return trackReasonLabel[reason] ?? reason
+}
+
+/**
+ * Reasons no explicit selection may contain, whatever the server said. The
+ * wanted flag already excludes them; this is the page's own guard so a payload
+ * cannot make an outside-policy, commentary or untagged track selectable.
+ */
+const neverSelectable = new Set([
+  'not_in_donor_languages',
+  'commentary',
+  'untagged',
+  'duplicate_language',
+])
+
+function trackSelectable(track: WatchFileTrack): boolean {
+  return track.wanted && track.language !== '' && !neverSelectable.has(track.reason)
+}
+
+/** What approving (or not) does with one track. */
+function dispositionLabel(track: WatchFileTrack): string {
+  const held = [track.target_has ? 'target' : null, track.vault_has ? 'vault' : null].filter(Boolean)
+  if (track.mux) return track.reuse_vault_track_id > 0 ? 'Mux · reuse vault' : 'Mux'
+  if (track.wanted) return 'Archive'
+  return held.length > 0 ? `Held: ${held.join(' + ')}` : '—'
+}
+
+function parseIndexList(key: string): number[] {
+  if (!key) return []
+  return key
+    .split(',')
+    .map((part) => Number.parseInt(part, 10))
+    .filter((index) => Number.isFinite(index) && index >= 0)
+}
+
+function wantedKey(tracks: WatchFileTrack[]): string {
+  return tracks
+    .filter((track) => trackSelectable(track))
+    .map((track) => track.stream_index)
+    .join(',')
+}
+
+function languageList(codes: string[]): string {
+  return codes.length > 0 ? codes.join(', ') : 'none'
+}
+
+/**
+ * The donor's probed tracks with their verdicts. Only a wanted track can be
+ * ticked: the server refuses a selection it would not take, so the page never
+ * offers one that can only fail.
+ */
+function TrackTable({
+  tracks,
+  selected,
+  onToggle,
+}: {
+  tracks: WatchFileTrack[]
+  selected: number[]
+  onToggle: (track: WatchFileTrack) => void
+}) {
+  return (
+    <div className="mt-4 overflow-x-auto">
+      <table className="w-full text-left text-xs" data-testid="donor-tracks">
+        <thead className="text-[11px] uppercase tracking-wider text-zinc-500">
+          <tr>
+            <th className="py-1 pr-3 font-medium">Language</th>
+            <th className="py-1 pr-3 font-medium">Codec</th>
+            <th className="py-1 pr-3 font-medium">Disposition</th>
+            <th className="py-1 pr-3 font-medium">Take</th>
+            <th className="py-1 font-medium">Reason</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-ink-800">
+          {tracks.map((track) => {
+            const selectable = trackSelectable(track)
+            const label = track.language || 'untagged'
+            return (
+              <tr key={track.stream_index} data-testid={`donor-track-${track.stream_index}`}>
+                <td className="py-1.5 pr-3 text-zinc-300">
+                  {track.language_raw || '—'}
+                  <span className="ml-1 text-zinc-500">({label})</span>
+                </td>
+                <td className="py-1.5 pr-3 text-zinc-400">
+                  {track.codec || '—'} · {track.channels}ch
+                  {track.channel_layout ? ` (${track.channel_layout})` : ''}
+                </td>
+                <td className="py-1.5 pr-3 text-zinc-400">{dispositionLabel(track)}</td>
+                <td className="py-1.5 pr-3">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-accent-500 disabled:opacity-40"
+                    checked={selectable && selected.includes(track.stream_index)}
+                    disabled={!selectable}
+                    onChange={() => onToggle(track)}
+                    aria-label={`Select track ${track.stream_index} (${label})`}
+                  />
+                </td>
+                <td className="py-1.5 text-zinc-400">{reasonLabel(track.reason)}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value.toFixed(1)} ${units[unit]}`
+}
+
+/** The row heading: the library title, the parsed title, or the watch filename. */
+function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
+  if (candidate.library_title) {
+    return candidate.year ? `${candidate.library_title} (${candidate.year})` : candidate.library_title
+  }
+  if (candidate.parsed_title) {
+    return candidate.parsed_year
+      ? `${candidate.parsed_title} (${candidate.parsed_year})`
+      : candidate.parsed_title
+  }
+  return filename
+}
+
+function episodeLabel(candidate: WatchFileCandidate): string | null {
+  if (candidate.season_number == null || candidate.episode_number == null) return null
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `S${pad(candidate.season_number)}E${pad(candidate.episode_number)}`
+}
+
+function libraryLabel(entry: LibrarySearchItem): string {
+  const title = entry.year ? `${entry.title} (${entry.year})` : entry.title
+  if (entry.season_number == null || entry.episode_number == null) return title
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${title} S${pad(entry.season_number)}E${pad(entry.episode_number)}`
+}
+
+/** Inline typeahead over the arr-synced library for the manual match fallback. */
+function LibrarySearchBox({ onSelect }: { onSelect: (entry: LibrarySearchItem) => void }) {
+  const [query, setQuery] = useState('')
+  const debounced = useDebouncedValue(query, 300)
+  const search = useLibrarySearch(debounced)
+  const tooShort = debounced.trim().length < 2
+
+  return (
+    <div className="mt-2">
+      <Input
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        placeholder="Search the arr library…"
+        aria-label="Search the arr library"
+        autoComplete="off"
+      />
+      {search.isFetching && <p className="mt-1 text-xs text-zinc-500">Searching…</p>}
+      {search.error && (
+        <p className="mt-1 text-xs text-red-400">Library search failed: {search.error.message}</p>
+      )}
+      {!tooShort && !search.isFetching && search.data && search.data.items.length === 0 && (
+        <p className="mt-1 text-xs text-zinc-500">No library matches.</p>
+      )}
+      {!tooShort && search.data && search.data.items.length > 0 && (
+        <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
+          {search.data.items.map((entry) => (
+            <li key={entry.id}>
+              <button
+                type="button"
+                onClick={() => onSelect(entry)}
+                className="flex w-full items-center justify-between gap-2 rounded-md border border-ink-700 bg-ink-950/60 px-3 py-1.5 text-left text-sm text-zinc-200 hover:border-accent-500 hover:bg-ink-800"
+              >
+                <span className="truncate">{libraryLabel(entry)}</span>
+                <span className="shrink-0 text-xs text-zinc-500">
+                  {entry.media_type}
+                  {entry.original_language_iso2 ? ` · ${entry.original_language_iso2}` : ''}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+/** Capitalises a server-named arr kind for its button: radarr → Radarr. */
+function kindLabel(kind: string): string {
+  return kind.charAt(0).toUpperCase() + kind.slice(1)
+}
+
+/**
+ * Explains an identify failure in the operator's terms, not arr's. An ambiguous
+ * appliance is a choice, not a dead end: the server names the libraries and the
+ * panel offers exactly those, so the UI can never invent one.
+ */
+function IdentifyFailure({
+  error,
+  identifyingKind,
+  onChooseKind,
+}: {
+  error: Error
+  identifyingKind?: string
+  onChooseKind: (kind: string) => void
+}) {
+  const notConfigured = error instanceof ApiError && error.code === 'not_configured'
+  if (notConfigured) {
+    return (
+      <p className="mt-2 text-xs text-amber-300/90">
+        arr is not configured for this release — add the instance under Settings → Connections.{' '}
+        <span className="text-zinc-500">({error.message})</span>
+      </p>
+    )
+  }
+  if (error instanceof ApiError && error.code === 'ambiguous_kind') {
+    const kinds = error.kinds ?? []
+    return (
+      <div
+        className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3"
+        data-testid="identify-ambiguous"
+      >
+        <p className="text-xs text-amber-300/90">{error.message}</p>
+        {kinds.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {kinds.map((kind) => (
+              <Button
+                key={kind}
+                variant="secondary"
+                size="sm"
+                disabled={identifyingKind !== undefined}
+                onClick={() => onChooseKind(kind)}
+              >
+                {kindLabel(kind)}
+              </Button>
+            ))}
+          </div>
+        )}
+        {identifyingKind && (
+          <p className="mt-2 text-xs text-zinc-400" data-testid="identify-kind-in-flight">
+            Identifying against {kindLabel(identifyingKind)}…
+          </p>
+        )}
+      </div>
+    )
+  }
+  const refusal =
+    error instanceof ApiError && (error.code === 'kind_conflict' || error.code === 'invalid_kind')
+  if (refusal) {
+    return <p className="mt-2 text-xs text-amber-300/90">{error.message}</p>
+  }
+  return <p className="mt-2 text-xs text-red-400">Identify failed: {error.message}</p>
+}
+
+/** The identify result: what arr thought of the release name and the library rows it matched. */
+function IdentifyResult({
+  result,
+  pickingId,
+  onPick,
+  pickError,
+}: {
+  result: QueueIdentifyResponse
+  pickingId: number | null
+  onPick: (candidate: QueueIdentifyCandidate) => void
+  pickError: Error | null
+}) {
+  return (
+    <div className="mt-2" data-testid="identify-result">
+      {result.parse.parsed && (
+        <p className="text-xs text-zinc-400">
+          arr parsed{' '}
+          <span className="font-medium text-zinc-200">
+            {result.parse.title}
+            {result.parse.year ? ` (${result.parse.year})` : ''}
+          </span>
+          {result.parse.quality ? ` · ${result.parse.quality}` : ''}
+          {result.parse.confidence ? ` · ${Math.round(result.parse.confidence * 100)}%` : ''}
+        </p>
+      )}
+      {!result.parse.parsed && !result.parse.error && (
+        <p className="text-xs text-amber-300/90" data-testid="identify-unparsable">
+          arr could not parse this release name. Enter a title and try again.
+        </p>
+      )}
+      {result.parse.error ? (
+        <p className="mt-1 text-xs text-red-400" data-testid="identify-parse-error">
+          {result.parse.error}
+        </p>
+      ) : null}
+      {!result.parse.parsed && result.candidates.length > 0 && (
+        <p className="mt-2 text-xs text-zinc-400">From your synced library</p>
+      )}
+      {result.candidates.length === 0 ? (
+        result.parse.parsed ? (
+          <p className="mt-1 text-xs text-zinc-500">
+            No library candidates — sync the arr library, or search it manually below.
+          </p>
+        ) : null
+      ) : (
+        <ul className="mt-2 space-y-1">
+          {result.candidates.map((candidate) => (
+            <li key={candidate.library_cache_id}>
+              <button
+                type="button"
+                onClick={() => onPick(candidate)}
+                disabled={pickingId !== null}
+                className="flex w-full items-center justify-between gap-2 rounded-md border border-ink-700 bg-ink-950/60 px-3 py-1.5 text-left text-sm text-zinc-200 hover:border-accent-500 hover:bg-ink-800 disabled:opacity-60"
+              >
+                <span className="truncate">
+                  {candidate.year ? `${candidate.title} (${candidate.year})` : candidate.title}
+                </span>
+                <span className="shrink-0 text-xs text-zinc-500">
+                  {pickingId === candidate.library_cache_id
+                    ? 'matching…'
+                    : `${Math.round(candidate.confidence * 100)}% · ${candidate.media_type}`}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {pickError && <p className="mt-1 text-xs text-red-400">Could not match: {pickError.message}</p>}
+    </div>
+  )
+}
+
+/**
+ * How the row's match was made, as one line under the target. `exact` is the
+ * automatic match, `manual` is the operator's pick; a match without provenance
+ * claims nothing.
+ */
+function matchProvenance(candidate: WatchFileCandidate): string | null {
+  if (!candidate.matched) return null
+  switch (candidate.parse_confidence) {
+    case 'exact':
+      return 'Matched automatically — exactly one library candidate matched this release.'
+    case 'manual':
+      return 'Matched manually.'
+    default:
+      return null
+  }
+}
+
+/** The panel tint for the state sentence. */
+function statePanelClass(state: DonorState): string {
+  switch (state) {
+    case 'ready':
+    case 'completed':
+      return 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300/90'
+    case 'failed':
+    case 'donor_unreadable':
+      return 'border-red-500/30 bg-red-500/5 text-red-300/90'
+    case 'rejected':
+      return 'border-ink-700 bg-ink-950/60 text-zinc-400'
+    default:
+      return 'border-amber-500/30 bg-amber-500/5 text-amber-300/90'
+  }
+}
+
+function DonorRow({
+  file,
+  onApprove,
+  onReject,
+  onIdentify,
+  onMatch,
+  approving,
+  rejecting,
+  identifying,
+  identifyingKind,
+}: {
+  file: WatchFile
+  onApprove: (id: number, tracks: ApproveQueueTrack[]) => void
+  onReject: (id: number) => void
+  onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
+  onMatch: (id: number, libraryCacheId: number) => Promise<unknown>
+  approving: boolean
+  rejecting: boolean
+  identifying: boolean
+  identifyingKind?: string
+}) {
+  const candidate = file.candidate
+  const episode = candidate ? episodeLabel(candidate) : null
+  const tracks = candidate?.tracks ?? []
+  const currentWantedKey = wantedKey(tracks)
+  // The selection starts from the server's wanted tracks and is re-seeded from
+  // them whenever that selectable set changes: a manual match or a refresh can
+  // add tracks after the first render (a not-identified row has none). A
+  // response that leaves the set unchanged only clamps the current selection,
+  // so a refetch never undoes the operator's own unticking.
+  const [selected, setSelected] = useState<number[]>(() => parseIndexList(currentWantedKey))
+  const seededWantedKey = useRef(currentWantedKey)
+  useEffect(() => {
+    const allowed = new Set(parseIndexList(currentWantedKey))
+    if (seededWantedKey.current !== currentWantedKey) {
+      seededWantedKey.current = currentWantedKey
+      setSelected(Array.from(allowed))
+      return
+    }
+    setSelected((current) => current.filter((index) => allowed.has(index)))
+  }, [currentWantedKey])
+  const [identified, setIdentified] = useState<QueueIdentifyResponse | null>(null)
+  const [identifyError, setIdentifyError] = useState<Error | null>(null)
+  const [pickingId, setPickingId] = useState<number | null>(null)
+  const [matchingLabel, setMatchingLabel] = useState<string | null>(null)
+  const [pickError, setPickError] = useState<Error | null>(null)
+  const blockHintId = useId()
+
+  const state = candidate?.state ?? 'not_picked_up'
+  const stateBadge = viewOf(state)
+  const hint = stateHint(state)
+  const actionable = candidate !== null && canReject(state)
+  const busy = approving || rejecting
+  const blockReason =
+    candidate === null
+      ? null
+      : state === 'nothing_wanted'
+        ? candidate.state_reason || 'The donor has no track to take.'
+        : state === 'ready' && selected.length === 0
+          ? 'Select at least one donor track to approve.'
+          : null
+  const selectedTracks = tracks.filter(
+    (track) => trackSelectable(track) && selected.includes(track.stream_index),
+  )
+  const provenance = candidate ? matchProvenance(candidate) : null
+  const targetLanguageText =
+    candidate && !candidate.target_languages_known
+      ? "arr did not report the target's audio"
+      : languageList(candidate?.target_languages ?? [])
+
+  const toggleTrack = (track: WatchFileTrack) => {
+    if (!trackSelectable(track)) return
+    setSelected((current) =>
+      current.includes(track.stream_index)
+        ? current.filter((index) => index !== track.stream_index)
+        : [...current, track.stream_index].sort((a, b) => a - b),
+    )
+  }
+
+  const runIdentify = () => {
+    if (!candidate) return
+    setIdentifyError(null)
+    setPickError(null)
+    onIdentify(candidate.id)
+      .then(setIdentified)
+      .catch(setIdentifyError)
+  }
+
+  const runIdentifyAs = (kind: string) => {
+    if (!candidate) return
+    setPickError(null)
+    onIdentify(candidate.id, kind)
+      .then((result) => {
+        setIdentifyError(null)
+        setIdentified(result)
+      })
+      .catch(setIdentifyError)
+  }
+
+  const pickCandidate = (picked: QueueIdentifyCandidate) => {
+    if (!candidate) return
+    setPickError(null)
+    setPickingId(picked.library_cache_id)
+    setMatchingLabel(picked.title)
+    onMatch(candidate.id, picked.library_cache_id)
+      .then(() => setIdentified(null))
+      .catch(setPickError)
+      .finally(() => {
+        setPickingId(null)
+        setMatchingLabel(null)
+      })
+  }
+
+  const pickLibraryEntry = (entry: LibrarySearchItem) => {
+    if (!candidate) return
+    setPickError(null)
+    setPickingId(entry.id)
+    setMatchingLabel(libraryLabel(entry))
+    onMatch(candidate.id, entry.id)
+      .catch((error: Error) => setPickError(error))
+      .finally(() => {
+        setPickingId(null)
+        setMatchingLabel(null)
+      })
+  }
+
+  const approve = () => {
+    if (!candidate) return
+    onApprove(
+      candidate.id,
+      selectedTracks.map((track) => ({
+        stream_index: track.stream_index,
+        lang_iso2: track.language,
+      })),
+    )
+  }
+
+  return (
+    <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
+      <Card className="overflow-hidden">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2
+              className="truncate text-base font-semibold text-zinc-100"
+              title={candidate ? mediaHeading(candidate, file.filename) : file.filename}
+            >
+              {candidate ? mediaHeading(candidate, file.filename) : file.filename}
+            </h2>
+            <p className="mt-1 text-xs text-zinc-500">
+              watch file <span className="font-mono text-zinc-400">{file.filename}</span>
+              {episode && <span className="ml-2 text-zinc-400">{episode}</span>}
+            </p>
+            <p className="mt-1 text-xs text-zinc-500">
+              {formatBytes(file.file_size)} · added {new Date(file.modified_at).toLocaleString()}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {candidate ? (
+              <span data-testid="donor-state">
+                <Badge tone={stateBadge.tone}>{stateBadge.label}</Badge>
+              </span>
+            ) : (
+              <Badge tone="warning">not picked up yet</Badge>
+            )}
+          </div>
+        </div>
+
+        {candidate && candidate.state_reason && (
+          <div
+            data-testid="donor-state-reason"
+            className={cn('mt-3 rounded-lg border p-3 text-xs', statePanelClass(state))}
+          >
+            {candidate.state_reason}
+            {hint && <p className="mt-1 text-zinc-400">{hint}</p>}
+          </div>
+        )}
+
+        {candidate && candidate.matched && (
+          <dl className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Matched target file</dt>
+              <dd
+                data-testid="donor-target"
+                className="mt-1 truncate font-mono text-xs text-zinc-300"
+                title={candidate.target_path}
+              >
+                {candidate.target_filename || 'No matched target file'}
+              </dd>
+              {provenance && (
+                <p className="mt-1 text-xs text-zinc-500" data-testid="donor-match-source">
+                  {provenance}
+                </p>
+              )}
+            </div>
+            <div>
+              <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                Target audio languages
+              </dt>
+              <dd data-testid="donor-target-languages" className="mt-1 text-xs text-zinc-300">
+                {targetLanguageText}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Vault languages</dt>
+              <dd data-testid="donor-vault-languages" className="mt-1 text-xs text-zinc-300">
+                {languageList(candidate.vault_languages)}
+              </dd>
+            </div>
+          </dl>
+        )}
+
+        {candidate && tracks.length > 0 && (
+          <TrackTable tracks={tracks} selected={selected} onToggle={toggleTrack} />
+        )}
+
+        {candidate && canIdentify(state) && (
+          <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
+                {identifying ? 'Identifying…' : 'Identify with arr'}
+              </Button>
+              {matchingLabel && (
+                <span className="text-xs text-zinc-400">Matching to {matchingLabel}…</span>
+              )}
+            </div>
+            {identifyError && (
+              <IdentifyFailure
+                error={identifyError}
+                identifyingKind={identifyingKind}
+                onChooseKind={runIdentifyAs}
+              />
+            )}
+            {identified && (
+              <IdentifyResult
+                result={identified}
+                pickingId={pickingId}
+                onPick={pickCandidate}
+                pickError={pickError}
+              />
+            )}
+            <p className="mt-3 text-xs text-zinc-500">Or pick the library item by hand.</p>
+            <LibrarySearchBox onSelect={pickLibraryEntry} />
+            {pickError && !identified && (
+              <p className="mt-1 text-xs text-red-400">Could not match: {pickError.message}</p>
+            )}
+          </div>
+        )}
+
+        {candidate === null && (
+          <p className="mt-3 text-xs text-zinc-500">
+            The scanner records a stable file after the stability window; until then this file has no
+            approval row yet.
+          </p>
+        )}
+
+        {candidate && (actionable || showsApprove(state)) && (
+          <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-ink-800 pt-4">
+            {blockReason && showsApprove(state) && (
+              <p
+                id={blockHintId}
+                data-testid="donor-approve-blocked"
+                className="mr-auto text-xs text-amber-300/90"
+              >
+                Approve unavailable: {blockReason}
+              </p>
+            )}
+            {actionable && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={() => candidate && onReject(candidate.id)}
+              >
+                {rejecting ? 'Rejecting…' : 'Reject'}
+              </Button>
+            )}
+            {showsApprove(state) && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy || state !== 'ready' || selectedTracks.length === 0}
+                aria-describedby={blockReason ? blockHintId : undefined}
+                onClick={approve}
+              >
+                {approving ? 'Approving…' : 'Approve'}
+              </Button>
+            )}
+          </div>
+        )}
+      </Card>
+    </div>
+  )
+}
+
+/**
+ * The Manual/Automatic posture. Reads the stored value (Manual when the legacy
+ * payload omits it), saves the complete `watch.options` section because the
+ * settings decoder is strict, and says plainly that Automatic is inert.
+ */
+function ProcessModeSwitch() {
+  const settings = useSettings()
+  const save = useSaveWatchOptions()
+  const loaded = settings.data?.settings['watch.options'] as WatchOptions | undefined
+  const loadedMode: WatchProcessMode =
+    loaded?.process_mode ?? DEFAULT_SETTINGS['watch.options'].process_mode
+  // While a save is in flight show the chosen value; on failure the pending
+  // state ends and the displayed mode falls back to what the server still
+  // holds, so the UI never claims a mode that was not stored.
+  const displayedMode: WatchProcessMode = save.isPending
+    ? (save.variables?.process_mode ?? loadedMode)
+    : loadedMode
+  const settingsReady = !settings.isLoading && !settings.isError
+  const disabled = !settingsReady || save.isPending
+
+  const choose = (next: WatchProcessMode) => {
+    if (next === displayedMode || disabled) return
+    save.mutate({
+      ...DEFAULT_SETTINGS['watch.options'],
+      ...(loaded ?? {}),
+      process_mode: next,
+    })
+  }
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="text-sm font-medium text-zinc-200">Process mode</p>
+          <p className="mt-1 text-xs text-zinc-500">
+            Manual means nothing is processed without an operator approval.
+          </p>
+        </div>
+        <div
+          role="group"
+          aria-label="Process mode"
+          data-testid="process-mode-switch"
+          className="flex rounded-lg border border-ink-700 p-0.5"
+        >
+          {(['manual', 'automatic'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={displayedMode === mode}
+              disabled={disabled}
+              onClick={() => choose(mode)}
+              className={cn(
+                'rounded-md px-3 py-1 text-xs capitalize transition-colors disabled:opacity-60',
+                displayedMode === mode
+                  ? 'bg-accent-500/15 text-accent-300'
+                  : 'text-zinc-400 hover:bg-ink-800 hover:text-zinc-100',
+              )}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
+      </div>
+      {settings.isError && (
+        <p className="mt-3 text-xs text-red-400" data-testid="process-mode-error">
+          Could not load the process mode: {settings.error.message}
+        </p>
+      )}
+      {save.error && (
+        <p className="mt-3 text-xs text-red-400" data-testid="process-mode-save-error">
+          Could not save the process mode: {save.error.message}
+        </p>
+      )}
+      {displayedMode === 'automatic' && (
+        <p
+          className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-300/90"
+          data-testid="process-mode-notice"
+        >
+          Automatic is saved only — in this release it does not approve or process any donor
+          automatically.
+        </p>
+      )}
+    </Card>
+  )
+}
+
+/**
+ * An empty donor list has two shapes: no Watch Folder is configured, or the
+ * folder is configured and holds no media file. Each names the next step
+ * instead of inviting a pointless retry.
+ */
+function EmptyDonors({ configured }: { configured: boolean }) {
+  return (
+    <Card>
+      <div className="py-8 text-center" data-testid="donors-empty">
+        <p className="text-sm font-medium text-zinc-200">No donor files in the Watch Folder</p>
+        <p className="mt-1 text-sm text-zinc-500">
+          {configured
+            ? 'The Watch Folder is empty. Drop a donor video into it; stable files appear here, with a candidate row once the scanner records them.'
+            : 'No Watch Folder is configured, so there is nothing to list. Set storage.paths.watch_dir first.'}
+        </p>
+        <p className="mt-3">
+          <Link
+            to="/settings?section=storage.paths"
+            className="text-sm text-accent-400 underline underline-offset-2 hover:text-accent-300"
+          >
+            Settings → Storage paths
+          </Link>
+        </p>
+      </div>
+    </Card>
+  )
+}
+
+export function DonorsPage() {
+  const files = useWatchFiles()
+  const approve = useApproveQueueItem()
+  const reject = useRejectQueueItem()
+  const identify = useIdentifyQueueItem()
+  const match = useMatchQueueItem()
+  const items = files.data?.items ?? []
+  const actionError = approve.error ?? reject.error
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="Donor Queue"
+        description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
+        actions={
+          <>
+            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>
+              {items.length} in Watch Folder
+            </Badge>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void files.refetch()}
+              disabled={files.isFetching}
+            >
+              {files.isFetching ? 'Refreshing…' : 'Refresh'}
+            </Button>
+          </>
+        }
+      />
+
+      <ProcessModeSwitch />
+
+      {files.isLoading && <Spinner label="Loading donor queue" />}
+      {files.error && <Alert>Could not load the donor queue: {files.error.message}</Alert>}
+      {actionError && <Alert>Could not update the donor: {actionError.message}</Alert>}
+      {files.data?.scan_error && (
+        <div data-testid="donors-scan-error">
+          <Alert>{files.data.scan_error}</Alert>
+        </div>
+      )}
+      {files.data?.policy_error && (
+        <div data-testid="donors-policy-error">
+          <Alert tone="warning">{files.data.policy_error}</Alert>
+        </div>
+      )}
+
+      {!files.isLoading && !files.error && items.length === 0 && (
+        <EmptyDonors configured={files.data?.configured === true} />
+      )}
+
+      <div className="space-y-4">
+        {items.map((file) => {
+          const candidate = file.candidate
+          return (
+            <DonorRow
+              key={candidate ? `candidate-${candidate.id}` : file.path}
+              file={file}
+              onApprove={(id, tracks) => approve.mutate({ id, tracks })}
+              onReject={(id) => reject.mutate(id)}
+              onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
+              onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}
+              approving={approve.isPending && approve.variables?.id === candidate?.id}
+              rejecting={reject.isPending && reject.variables === candidate?.id}
+              identifying={identify.isPending && identify.variables?.id === candidate?.id}
+              identifyingKind={
+                identify.isPending && identify.variables?.id === candidate?.id
+                  ? identify.variables?.kind
+                  : undefined
+              }
+            />
+          )
+        })}
+      </div>
+    </div>
+  )
+}

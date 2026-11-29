@@ -1,9 +1,9 @@
 // Package langtoken defines the reserved Reference Language tokens that the
-// Extra reference languages setting may contain, and expands them into concrete
+// Reference languages setting may contain, and expands them into concrete
 // ISO 639-1 languages.
 //
 // The tokens are defined here once so every consumer — the sync resolver
-// (reflang.Resolve) and the export policy (gate.SplitExportTracks) — cannot
+// (reflang.Resolve) and the donor language selection (donor.Decide) — cannot
 // diverge on their spelling or meaning:
 //
 //	org — the arr-reported Original Language

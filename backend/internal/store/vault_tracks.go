@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // VaultMediaRecord identifies the movie/series row an archived audio track
@@ -268,6 +269,93 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 		rec.EpisodeNumber = &v
 	}
 	return rec, true, nil
+}
+
+// VaultTracksForLibraryIDs returns, for each arr_library_cache id, the vault's
+// languages for that title as a lang -> newest audio_tracks.id map. It is one
+// batched read for a whole page (never N+1); an unknown id is simply absent.
+//
+// Movie rows match vault_media by tmdb_id, then tvdb_id when tmdb is absent,
+// then title+year, and only tracks with no season/episode. Episode rows match
+// the series vault_media and the exact season/episode track; series donors are
+// parked today, so the map may be empty for them.
+func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) (map[int64]map[string]int64, error) {
+	out := make(map[int64]map[string]int64, len(cacheIDs))
+	if len(cacheIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, 0, len(cacheIDs))
+	args := make([]any, 0, len(cacheIDs))
+	for _, id := range cacheIDs {
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	query := `
+		SELECT alc.id, at.lang_iso2, at.id
+		FROM arr_library_cache alc
+		JOIN vault_media vm ON
+		  (alc.media_type = 'movie' AND vm.media_type = 'movie' AND (
+		     (COALESCE(alc.tmdb_id, 0) > 0 AND vm.tmdb_id = alc.tmdb_id)
+		     OR (COALESCE(alc.tmdb_id, 0) = 0 AND COALESCE(alc.tvdb_id, 0) > 0 AND vm.tvdb_id = alc.tvdb_id)
+		     OR (COALESCE(alc.tmdb_id, 0) = 0 AND COALESCE(alc.tvdb_id, 0) = 0
+		         AND vm.title = alc.title COLLATE NOCASE
+		         AND COALESCE(vm.year, 0) = COALESCE(alc.year, 0))
+		  ))
+		  OR
+		  (alc.media_type = 'episode' AND vm.media_type = 'series' AND (
+		     (COALESCE(alc.tvdb_id, 0) > 0 AND vm.tvdb_id = alc.tvdb_id)
+		     OR (COALESCE(alc.tvdb_id, 0) = 0 AND COALESCE(alc.tmdb_id, 0) > 0 AND vm.tmdb_id = alc.tmdb_id)
+		     OR (COALESCE(alc.tvdb_id, 0) = 0 AND COALESCE(alc.tmdb_id, 0) = 0
+		         AND vm.title = alc.title COLLATE NOCASE)
+		  ))
+		JOIN audio_tracks at ON at.vault_media_id = vm.id
+		  AND ((alc.media_type = 'movie'
+		        AND at.season_number IS NULL AND at.episode_number IS NULL)
+		       OR (alc.media_type = 'episode'
+		           AND at.season_number = alc.season_number
+		           AND at.episode_number = alc.episode_number))
+		WHERE alc.id IN (` + strings.Join(placeholders, ", ") + `)
+		ORDER BY at.id`
+	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: read vault tracks for library ids: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cacheID int64
+			lang    string
+			trackID int64
+		)
+		if err := rows.Scan(&cacheID, &lang, &trackID); err != nil {
+			return nil, fmt.Errorf("store: scan vault track for library ids: %w", err)
+		}
+		langs := out[cacheID]
+		if langs == nil {
+			langs = make(map[string]int64)
+			out[cacheID] = langs
+		}
+		// Rows are ordered by id, so a later row is the newer track.
+		langs[lang] = trackID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate vault tracks for library ids: %w", err)
+	}
+	return out, nil
+}
+
+// VaultTracksForTarget is the single-title convenience over the batched read,
+// used by approve for one matched row.
+func (s *Store) VaultTracksForTarget(ctx context.Context, cacheID int64) (map[string]int64, error) {
+	all, err := s.VaultTracksForLibraryIDs(ctx, []int64{cacheID})
+	if err != nil {
+		return nil, err
+	}
+	if tracks, ok := all[cacheID]; ok {
+		return tracks, nil
+	}
+	return map[string]int64{}, nil
 }
 
 func nullableID(id int64) any {

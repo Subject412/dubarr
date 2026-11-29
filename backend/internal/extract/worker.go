@@ -47,9 +47,12 @@ type SettingsReader interface {
 }
 
 // StagedTrack is one validated extraction output handed to the vault hook.
-// Language is the donor track's language token (ISO 639-1 when known), and
-// Codec/Channels describe the staged file that was just re-probed.
+// StreamIndex is the donor container index the approval recorded, so the hook
+// can map it to the selection entry. Language is the donor track's language
+// token (ISO 639-1 when known), and Codec/Channels describe the staged file that
+// was just re-probed.
 type StagedTrack struct {
+	StreamIndex  int
 	Path         string
 	Language     string
 	Variant      string
@@ -270,7 +273,7 @@ func (w *Worker) ProcessOnce(ctx context.Context) (processed bool, err error) {
 		// Another actor finished the row between the read and the claim.
 		return true, nil
 	}
-	w.logf("extract: job %d claimed: donor %s", job.ID, job.DonorPath)
+	w.logf("extract: job %d claimed: donor %s", job.ID, job.SourceFilePath)
 
 	// A panic in extraction must not kill the loop; record it as a failure.
 	func() {

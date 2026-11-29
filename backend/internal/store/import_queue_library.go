@@ -108,6 +108,68 @@ func (s *Store) ListLibrarySearch(ctx context.Context, q string) ([]LibrarySearc
 	return out, nil
 }
 
+// LibraryTarget is the arr mirror identity the donor selection and the shared
+// state projection need: the target file, what kind of media it is, the title
+// used for the vault and the languages the target already carries.
+type LibraryTarget struct {
+	ID               int64
+	TargetPath       string
+	MediaType        string
+	Title            string
+	Year             int
+	TMDBID           int64
+	TVDBID           int64
+	SeasonNumber     *int
+	EpisodeNumber    *int
+	OriginalLanguage string
+	AudioLanguages   []string
+}
+
+// LibraryTargetByID reads one arr_library_cache row in the shape approve needs.
+// found is false for an unknown id. A missing target path is returned as an
+// empty string, so the caller words "no file yet" separately from "unknown id".
+func (s *Store) LibraryTargetByID(ctx context.Context, id int64) (LibraryTarget, bool, error) {
+	var (
+		target                         LibraryTarget
+		mediaType, title, orig, audios sql.NullString
+		year, tmdb, tvdb               sql.NullInt64
+		season, episode                sql.NullInt64
+	)
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT id, COALESCE(target_file_path, ''), media_type, title, COALESCE(year, 0),
+		       COALESCE(tmdb_id, 0), COALESCE(tvdb_id, 0), season_number, episode_number,
+		       COALESCE(original_language_iso2, ''), COALESCE(audio_languages_json, '[]')
+		FROM arr_library_cache WHERE id = ?`, id).
+		Scan(&target.ID, &target.TargetPath, &mediaType, &title, &year,
+			&tmdb, &tvdb, &season, &episode, &orig, &audios)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LibraryTarget{}, false, nil
+	}
+	if err != nil {
+		return LibraryTarget{}, false, fmt.Errorf("store: read library target %d: %w", id, err)
+	}
+	target.MediaType = mediaType.String
+	target.Title = title.String
+	target.Year = int(year.Int64)
+	target.TMDBID = tmdb.Int64
+	target.TVDBID = tvdb.Int64
+	target.OriginalLanguage = orig.String
+	langs, err := decodeAudioLanguages(audios.String)
+	if err != nil {
+		return LibraryTarget{}, false, fmt.Errorf("store: read library target %d audio languages: %w", id, err)
+	}
+	target.AudioLanguages = langs
+	if season.Valid {
+		v := int(season.Int64)
+		target.SeasonNumber = &v
+	}
+	if episode.Valid {
+		v := int(episode.Int64)
+		target.EpisodeNumber = &v
+	}
+	return target, true, nil
+}
+
 // LibraryCacheTarget reports whether the arr_library_cache row exists and, when
 // it does, its target file path (possibly empty: an arr item whose file is not
 // on disk yet). It lets approve validate a manually supplied library id before

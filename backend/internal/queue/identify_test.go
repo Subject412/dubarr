@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
+	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -103,6 +105,17 @@ func newIdentifyHarness(t *testing.T, fx arrmock.Fixtures, timeout time.Duration
 			string(sonarrBlob): sonarrSrv.APIKey(),
 		},
 		IdentifyTimeout: timeout,
+		// Match returns the donor listing's state, which probes an identified
+		// movie donor. A deterministic fake keeps the route off the host's
+		// ffprobe.
+		Prober: probe.New(probe.Dependencies{
+			FFprobePath: "ffprobe",
+			LookPath:    func(string) (string, error) { return "ffprobe", nil },
+			Run: func(context.Context, string, ...string) ([]byte, error) {
+				return []byte(harnessProbeJSON), nil
+			},
+			CacheSize: -1,
+		}),
 		RequireAdmin: func(h http.Handler) http.Handler {
 			return h
 		},
@@ -187,6 +200,11 @@ func (h *identifyHarness) linkCandidate(t *testing.T, queueID, cacheID int64) {
 func (h *identifyHarness) seedCandidateWithTarget(t *testing.T, filename string) int64 {
 	t.Helper()
 	source := filepath.Join(t.TempDir(), filename)
+	// The shared donor projection probes the dropped file, so the donor has to
+	// exist on disk for a matched movie to reach a probed state.
+	if err := os.WriteFile(source, []byte("donor"), 0o644); err != nil {
+		t.Fatalf("write donor source: %v", err)
+	}
 	st := &store.Store{DB: h.db}
 	created, err := st.RecordImportCandidate(context.Background(), source, filename, 42)
 	if err != nil || !created {
@@ -769,14 +787,15 @@ func TestIdentifyPersistsPick(t *testing.T) {
 		t.Fatalf("match = %d, body %s", rec.Code, rec.Body.String())
 	}
 	var matched struct {
-		MatchState string `json:"match_state"`
+		State       string `json:"state"`
+		StateReason string `json:"state_reason"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &matched); err != nil {
 		t.Fatalf("decode match body: %v", err)
 	}
-	// A matched target with no sibling donor is exactly matched_no_donor.
-	if matched.MatchState != MatchStateMatchedNoDonor {
-		t.Errorf("match_state = %q, want %q", matched.MatchState, MatchStateMatchedNoDonor)
+	// A matched movie with a real target is ready to approve.
+	if matched.State != string(donor.StateReady) {
+		t.Errorf("state = %q, want %q (%s)", matched.State, donor.StateReady, matched.StateReason)
 	}
 
 	var (
@@ -800,23 +819,6 @@ func TestIdentifyPersistsPick(t *testing.T) {
 	}
 	if status != "pending_approval" {
 		t.Errorf("status = %q, want pending_approval (matching must not approve)", status)
-	}
-
-	// The list now reports the same state the match response did.
-	list := httptest.NewRecorder()
-	h.mux.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/api/queue", nil))
-	var listed struct {
-		Items []struct {
-			ID         int64  `json:"id"`
-			MatchState string `json:"match_state"`
-			Matched    bool   `json:"matched"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal(list.Body.Bytes(), &listed); err != nil {
-		t.Fatalf("decode queue list: %v", err)
-	}
-	if len(listed.Items) != 1 || !listed.Items[0].Matched || listed.Items[0].MatchState != MatchStateMatchedNoDonor {
-		t.Errorf("queue list = %+v", listed.Items)
 	}
 }
 

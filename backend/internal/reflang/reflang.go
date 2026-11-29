@@ -21,9 +21,9 @@
 //     stream.
 //
 // Tracks tagged "und" or with no usable language are never selected as a
-// language reference (settled: und never policy, see gate.SplitExportTracks).
-// Commentary tracks (disposition flag or a commentary title, see
-// probe.AudioTrack.IsCommentary) are never references.
+// language reference (settled: und never policy, see
+// probe.AudioTrack.IsCommentary). Commentary tracks (disposition flag or a
+// commentary title) are never references.
 //
 // The package performs no I/O and executes no processes; callers own the
 // actual copying and FFmpeg slicing.
@@ -46,7 +46,7 @@ type Languages struct {
 	// are the languages being synchronized and therefore never references.
 	Targets []string
 	// References are extra reference languages in user priority order, e.g.
-	// ["en"] (settings.ExtraReferenceLanguages). They may contain the reserved
+	// ["en"] (settings.ReferenceLanguages). They may contain the reserved
 	// tokens "org" and "all" (see internal/langtoken).
 	References []string
 	// PreferOriginalLanguage makes the arr-reported original language the

@@ -1,0 +1,793 @@
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import App from '../App'
+import { DonorsPage } from '../pages/Donors'
+import { queryKeys } from '../lib/hooks'
+import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+
+const readyCandidate = {
+  id: 7,
+  status: 'pending_approval',
+  matched: true,
+  state: 'ready',
+  state_reason: '1 of 3 donor tracks is wanted.',
+  library_title: 'Minions and Monsters',
+  year: 2026,
+  media_type: 'movie',
+  season_number: null,
+  episode_number: null,
+  target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
+  target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+  parse_confidence: 'exact',
+  parsed_title: 'Minions and Monsters',
+  parsed_year: 2026,
+  target_languages: ['pl', 'en'],
+  target_languages_known: true,
+  vault_languages: ['pl'],
+  tracks: [
+    {
+      stream_index: 1,
+      language: 'pl',
+      language_raw: 'pol',
+      title: 'Polski dubbing',
+      codec: 'eac3',
+      channels: 6,
+      channel_layout: '5.1',
+      wanted: true,
+      mux: true,
+      reuse_vault_track_id: 0,
+      target_has: true,
+      vault_has: true,
+      reason: 'wanted_target_and_vault',
+    },
+    {
+      stream_index: 2,
+      language: 'en',
+      language_raw: 'eng',
+      title: 'English',
+      codec: 'ac3',
+      channels: 2,
+      channel_layout: 'stereo',
+      wanted: false,
+      mux: false,
+      reuse_vault_track_id: 0,
+      target_has: true,
+      vault_has: true,
+      reason: 'target_and_vault_have_it',
+    },
+    {
+      stream_index: 3,
+      language: 'pl',
+      language_raw: 'pol',
+      title: 'Director commentary',
+      codec: 'aac',
+      channels: 2,
+      channel_layout: 'stereo',
+      wanted: false,
+      mux: false,
+      reuse_vault_track_id: 0,
+      target_has: false,
+      vault_has: false,
+      reason: 'commentary',
+    },
+  ],
+}
+
+const readyFile = {
+  path: '/watch/Minions and Monsters 2026 1080p.mp4',
+  filename: 'Minions and Monsters 2026 1080p.mp4',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:11:12Z',
+  candidate: readyCandidate,
+}
+
+const shrekFile = {
+  path: '/watch/Shrek 2001.mkv',
+  filename: 'Shrek 2001.mkv',
+  file_size: 512,
+  modified_at: '2026-11-29T10:12:00Z',
+  candidate: null,
+}
+
+const nothingWantedCandidate = {
+  ...readyCandidate,
+  id: 8,
+  state: 'nothing_wanted',
+  state_reason:
+    'Nothing to take: the target and the vault already have Polish; the Polish track is commentary.',
+  tracks: [
+    { ...readyCandidate.tracks[1] },
+    { ...readyCandidate.tracks[2] },
+  ],
+}
+
+const nothingWantedFile = {
+  path: '/watch/Nothing Wanted 2026.mkv',
+  filename: 'Nothing Wanted 2026.mkv',
+  file_size: 900,
+  modified_at: '2026-11-29T10:14:00Z',
+  candidate: nothingWantedCandidate,
+}
+
+const notInLibraryFile = {
+  path: '/watch/Kraina Lodu 2013.mkv',
+  filename: 'Kraina Lodu 2013.mkv',
+  file_size: 256,
+  modified_at: '2026-11-29T10:13:00Z',
+  candidate: {
+    id: 3,
+    status: 'pending_approval',
+    matched: false,
+    state: 'not_in_library',
+    state_reason:
+      'Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item.',
+    library_title: '',
+    year: 0,
+    media_type: 'movie',
+    season_number: null,
+    episode_number: null,
+    target_filename: '',
+    target_path: '',
+    parsed_title: 'Kraina Lodu',
+    parsed_year: 2013,
+    target_languages: [],
+    target_languages_known: false,
+    vault_languages: [],
+    tracks: [],
+  },
+}
+
+const notIdentifiedFile = {
+  path: '/watch/Unknown Release 2024.mkv',
+  filename: 'Unknown Release 2024.mkv',
+  file_size: 300,
+  modified_at: '2026-11-29T10:15:00Z',
+  candidate: {
+    ...notInLibraryFile.candidate,
+    id: 4,
+    state: 'not_identified',
+    state_reason: 'arr has not proved a title; identify it or match it manually.',
+    parsed_title: '',
+    parsed_year: 0,
+  },
+}
+
+const seriesFile = {
+  path: '/watch/Show S01E02 1080p.mkv',
+  filename: 'Show S01E02 1080p.mkv',
+  file_size: 700,
+  modified_at: '2026-11-29T10:16:00Z',
+  candidate: {
+    ...notInLibraryFile.candidate,
+    id: 5,
+    matched: true,
+    media_type: 'episode',
+    season_number: 1,
+    episode_number: 2,
+    state: 'series_unsupported',
+    state_reason:
+      'Series donors are not yet supported. This file stays in the queue; reject it to clear it.',
+    library_title: 'Show',
+    year: 2020,
+    target_filename: 'Show S01E02.mkv',
+    target_path: '/media/Shows/Show/S01/Show S01E02.mkv',
+    parsed_title: 'Show',
+    parsed_year: 2020,
+    tracks: [],
+  },
+}
+
+const targetMissingFile = {
+  path: '/watch/Target Missing 2019.mkv',
+  filename: 'Target Missing 2019.mkv',
+  file_size: 600,
+  modified_at: '2026-11-29T10:17:00Z',
+  candidate: {
+    ...readyCandidate,
+    id: 11,
+    state: 'target_missing',
+    state_reason: 'The matched target file is missing; refresh the library.',
+    target_filename: '',
+    target_path: '',
+    tracks: [],
+  },
+}
+
+const donorUnreadableFile = {
+  path: '/watch/Unreadable 2018.mkv',
+  filename: 'Unreadable 2018.mkv',
+  file_size: 500,
+  modified_at: '2026-11-29T10:18:00Z',
+  candidate: {
+    ...readyCandidate,
+    id: 12,
+    state: 'donor_unreadable',
+    state_reason: 'ffprobe could not read this donor file.',
+    tracks: [],
+  },
+}
+
+const approvedFile = {
+  path: '/watch/Approved 2021.mkv',
+  filename: 'Approved 2021.mkv',
+  file_size: 400,
+  modified_at: '2026-11-28T09:00:00Z',
+  candidate: {
+    ...readyCandidate,
+    id: 13,
+    status: 'extracting',
+    state: 'approved',
+    state_reason: 'Approved; the extraction worker is acting on it.',
+    tracks: [],
+  },
+}
+
+const completedFile = {
+  path: '/watch/Completed 2020.mkv',
+  filename: 'Completed 2020.mkv',
+  file_size: 100,
+  modified_at: '2026-11-28T09:00:00Z',
+  candidate: {
+    ...readyCandidate,
+    id: 9,
+    status: 'completed',
+    state: 'completed',
+    state_reason: 'Completed.',
+    tracks: [],
+  },
+}
+
+const failedFile = {
+  path: '/watch/Failed 2022.mkv',
+  filename: 'Failed 2022.mkv',
+  file_size: 100,
+  modified_at: '2026-11-28T09:00:00Z',
+  candidate: {
+    ...readyCandidate,
+    id: 14,
+    status: 'failed',
+    state: 'failed',
+    state_reason: 'no donor tracks were recorded for this approval',
+    error_message: 'no donor tracks were recorded for this approval',
+    tracks: [],
+  },
+}
+
+const rejectedFile = {
+  path: '/watch/Rejected 2023.mkv',
+  filename: 'Rejected 2023.mkv',
+  file_size: 100,
+  modified_at: '2026-11-28T09:00:00Z',
+  candidate: {
+    ...readyCandidate,
+    id: 10,
+    status: 'ignored',
+    state: 'rejected',
+    state_reason: 'Rejected.',
+    tracks: [],
+  },
+}
+
+const libraryResults = [
+  { id: 21, title: 'Kraina Lodu', year: 2013, media_type: 'movie', original_language_iso2: 'en' },
+]
+
+const identifiedRelease = {
+  parse: { parsed: true, title: 'Kraina Lodu', year: 2013, quality: 'Bluray-1080p', confidence: 1 },
+  candidates: [
+    {
+      library_cache_id: 21,
+      title: 'Kraina Lodu',
+      year: 2013,
+      media_type: 'movie',
+      external_item_id: 812,
+      confidence: 1,
+      matched_by: 'parse',
+    },
+  ],
+}
+
+function settingsBody(mode?: 'manual' | 'automatic') {
+  return {
+    settings: {
+      'watch.options': {
+        scan_interval_sec: 10,
+        stability_check_interval_sec: 5,
+        ...(mode ? { process_mode: mode } : {}),
+      },
+    },
+  }
+}
+
+type DonorsFetchOptions = {
+  files?: unknown[]
+  /** The listing served after a successful match, so a test can model a row that gains tracks. */
+  filesAfterMatch?: unknown[]
+  settings?: Record<string, unknown>
+  settingsStatus?: number
+  putStatus?: number
+  scanError?: string
+  policyError?: string
+  onPut?: (body: { settings: Record<string, unknown> }) => void
+}
+
+/**
+ * One fetch mock for the page: the donor listing, the settings section the
+ * switch reads, and the identify/match/approve/reject routes.
+ */
+function donorsFetch(options: DonorsFetchOptions = {}) {
+  const files = options.files ?? [readyFile, shrekFile]
+  const settings = options.settings ?? settingsBody('manual')
+  let matched = false
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/api/watch/files') && isMethod(init, 'GET')) {
+      return jsonResponse({
+        watch_dir: '/watch',
+        configured: true,
+        scan_error: options.scanError ?? '',
+        policy_error: options.policyError ?? '',
+        items: matched && options.filesAfterMatch ? options.filesAfterMatch : files,
+      })
+    }
+    if (url.includes('/api/settings') && isMethod(init, 'GET')) {
+      return jsonResponse(settings, options.settingsStatus ?? 200)
+    }
+    if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
+      const body = JSON.parse(String(init?.body)) as {
+        settings: Record<string, unknown>
+      }
+      if (options.onPut) options.onPut(body)
+      if (options.putStatus && options.putStatus !== 200) {
+        return jsonResponse({ error: 'could not save' }, options.putStatus)
+      }
+      // Echo what was stored, so a successful save updates the loaded mode the
+      // way the real PUT's envelope does.
+      return jsonResponse({ settings: body.settings })
+    }
+    if (url.includes('/api/imports/search-library')) {
+      return jsonResponse({ items: libraryResults })
+    }
+    if (url.includes('/api/queue/3/identify') || url.includes('/api/queue/4/identify')) {
+      return jsonResponse(identifiedRelease)
+    }
+    if (url.includes('/api/queue/3/match') || url.includes('/api/queue/4/match')) {
+      matched = true
+      return jsonResponse({ state: 'ready', state_reason: '1 of 2 donor tracks is wanted.' })
+    }
+    if (/\/api\/queue\/\d+\/approve/.test(url)) {
+      return jsonResponse({ approved: true })
+    }
+    if (/\/api\/queue\/\d+\/reject/.test(url)) {
+      return jsonResponse({ id: 7, status: 'ignored' })
+    }
+    if (url.includes('/api/auth/status')) {
+      return jsonResponse({ initialized: true, authenticated: true, keyring_available: true })
+    }
+    if (url.includes('/api/auth/me')) {
+      return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+    }
+    return jsonResponse({ error: 'unexpected' }, 404)
+  })
+}
+
+function calls(fetchMock: ReturnType<typeof vi.fn>, fragment: string, method: string) {
+  return fetchMock.mock.calls.filter(
+    ([url, init]) => String(url).includes(fragment) && isMethod(init as RequestInit | undefined, method),
+  )
+}
+
+describe('donor queue navigation and routes', () => {
+  it('redirects /queue to /donors and renders the Donor Queue', async () => {
+    vi.stubGlobal('fetch', donorsFetch())
+    renderWithProviders(<App />, { route: '/queue' })
+
+    expect(await screen.findByRole('heading', { name: 'Donor Queue' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Approval Queue' })).not.toBeInTheDocument()
+  })
+})
+
+describe('donor page states, tracks and explicit approval', () => {
+  it('shows a ready row with its identity, languages and track table, and approves explicit indexes', async () => {
+    const fetchMock = donorsFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(within(row).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
+    expect(within(row).getByText('Minions and Monsters (2026) [ArcA310].mkv')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-target-languages')).toHaveTextContent('pl, en')
+    expect(within(row).getByTestId('donor-vault-languages')).toHaveTextContent('pl')
+    expect(within(row).getByTestId('donor-tracks')).toBeInTheDocument()
+
+    const polish = within(row).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })
+    expect(polish).toBeChecked()
+    expect(within(row).getByRole('checkbox', { name: /Select track 2 \(en\)/ })).toBeDisabled()
+    expect(within(row).getByRole('checkbox', { name: /Select track 3 \(pl\)/ })).toBeDisabled()
+    expect(within(row).getByText('Wanted · target and vault need it')).toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl' }],
+      })
+    })
+  })
+
+  it('disables Approve when the only wanted track is unticked and enables it again', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const polish = within(row).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })
+    const approve = within(row).getByRole('button', { name: 'Approve' })
+    expect(approve).toBeEnabled()
+
+    await user.click(polish)
+    expect(polish).not.toBeChecked()
+    expect(approve).toBeDisabled()
+    expect(within(row).getByTestId('donor-approve-blocked')).toHaveTextContent(
+      /Select at least one donor track/,
+    )
+
+    await user.click(polish)
+    expect(approve).toBeEnabled()
+  })
+
+  it('explains a nothing-wanted row per track and disables Approve but keeps Reject', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [nothingWantedFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-8')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /Nothing to take: the target and the vault already have Polish/,
+    )
+    expect(within(row).getByTestId('donor-track-2')).toHaveTextContent(
+      /Already in the target and the vault/,
+    )
+    expect(within(row).getByTestId('donor-track-3')).toHaveTextContent(/Commentary/)
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('shows a not-in-library row with its parsed title, the arr note and the match path but no Approve', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [notInLibraryFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-3')
+    expect(within(row).getByText('Kraina Lodu (2013)')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /Add it in Radarr\/Sonarr and refresh the library/,
+    )
+    expect(within(row).getByRole('button', { name: /Identify with arr/ })).toBeInTheDocument()
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('keeps identify and manual match for a not-identified row and offers no Approve', async () => {
+    const fetchMock = donorsFetch({ files: [notIdentifiedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+    await user.click(within(result).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(1))
+    expect(calls(fetchMock, '/api/queue/4/identify', 'POST')).toHaveLength(1)
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'kraina')
+    const searchHit = await within(row).findByRole(
+      'button',
+      { name: /Kraina Lodu \(2013\)/i },
+      { timeout: 2000 },
+    )
+    await user.click(searchHit)
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(2))
+  })
+
+  it('seeds the track selection from the tracks a manual match brings in', async () => {
+    // The row starts not_identified with no tracks, then the manual match turns
+    // it ready with two wanted tracks. The selection must follow the server's
+    // wanted set, not stay stuck at the empty one the first render saw.
+    const matchedCandidate = {
+      ...readyCandidate,
+      id: 4,
+      state: 'ready',
+      state_reason: '2 of 2 donor tracks are wanted.',
+      library_title: 'Kraina Lodu',
+      year: 2013,
+      target_filename: 'Kraina Lodu (2013) [ArcA310].mkv',
+      target_path: '/media/Movies/Kraina Lodu (2013) [ArcA310].mkv',
+      parsed_title: 'Kraina Lodu',
+      parsed_year: 2013,
+      tracks: [
+        { ...readyCandidate.tracks[0] },
+        { ...readyCandidate.tracks[1], wanted: true, mux: false, reason: 'wanted_vault_only' },
+      ],
+    }
+    const matchedFile = { ...notIdentifiedFile, candidate: matchedCandidate }
+    const fetchMock = donorsFetch({
+      files: [notIdentifiedFile],
+      filesAfterMatch: [matchedFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+    await user.click(within(result).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(1))
+
+    const readyRow = await screen.findByTestId('donor-item-4')
+    const polish = within(readyRow).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })
+    const english = within(readyRow).getByRole('checkbox', { name: /Select track 2 \(en\)/ })
+    await waitFor(() => expect(polish).toBeChecked())
+    expect(english).toBeChecked()
+    const approve = within(readyRow).getByRole('button', { name: 'Approve' })
+    expect(approve).toBeEnabled()
+
+    await user.click(approve)
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/4/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [
+          { stream_index: 1, lang_iso2: 'pl' },
+          { stream_index: 2, lang_iso2: 'en' },
+        ],
+      })
+    })
+  })
+
+  it('shows a series donor parked with a plain reason and Reject only', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [seriesFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-5')
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Series not supported')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /Series donors are not yet supported/,
+    )
+    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('shows the target-missing and donor-unreadable sentences without an Approve', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [targetMissingFile, donorUnreadableFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const missing = await screen.findByTestId('donor-item-11')
+    expect(within(missing).getByTestId('donor-state-reason')).toHaveTextContent(
+      /The matched target file is missing/,
+    )
+    expect(within(missing).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+
+    const unreadable = screen.getByTestId('donor-item-12')
+    expect(within(unreadable).getByTestId('donor-state-reason')).toHaveTextContent(
+      /ffprobe could not read this donor file/,
+    )
+    expect(within(unreadable).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+  })
+
+  it('shows post-approval and terminal rows with no actions, and a failed row with its error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [approvedFile, completedFile, failedFile, rejectedFile] }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    for (const [id, label] of [
+      [13, 'Approved'],
+      [9, 'Completed'],
+      [14, 'Failed'],
+      [10, 'Rejected'],
+    ] as const) {
+      const row = await screen.findByTestId(`donor-item-${id}`)
+      expect(within(row).getByTestId('donor-state')).toHaveTextContent(label)
+      expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+    }
+
+    expect(await screen.findByTestId('donor-item-14')).toHaveTextContent(
+      'no donor tracks were recorded for this approval',
+    )
+  })
+
+  it('says a file with no candidate is not picked up yet and offers no actions', async () => {
+    vi.stubGlobal('fetch', donorsFetch())
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId(`donor-item-${shrekFile.path}`)
+    expect(within(row).getByText('not picked up yet')).toBeInTheDocument()
+    expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+  })
+
+  it('renders scan and policy alerts above a list that still renders', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        scanError: 'Watch folder /watch is not readable.',
+        policyError: 'languages.policy could not be read; the selection uses the default languages.',
+      }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    expect(await screen.findByTestId('donors-scan-error')).toHaveTextContent(
+      /Watch folder \/watch is not readable/,
+    )
+    expect(screen.getByTestId('donors-policy-error')).toHaveTextContent(
+      /languages.policy could not be read/,
+    )
+    expect(screen.getByTestId('donor-item-7')).toBeInTheDocument()
+  })
+
+  it('carries no gate, eligibility, missing-tag, force or filename-marker surface', async () => {
+    vi.stubGlobal('fetch', donorsFetch())
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    expect(screen.queryByText(/Processing Gate/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/eligibility/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Missing filename tags/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Start without waiting for tags/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/force/i)).not.toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(
+      /PL\.DUB|LEKTOR\.PL|DUB\.PL|matched_no_donor|sibling donor/i,
+    )
+  })
+
+  it('keeps the Manual/Automatic switch and the empty states', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const empty = await screen.findByTestId('donors-empty')
+    expect(within(empty).getByText('No donor files in the Watch Folder')).toBeInTheDocument()
+    expect(within(empty).getByRole('link', { name: /Storage paths/ })).toHaveAttribute(
+      'href',
+      '/settings?section=storage.paths',
+    )
+
+    const manual = screen.getByRole('button', { name: 'manual' })
+    expect(manual).toHaveAttribute('aria-pressed', 'true')
+    await user.click(screen.getByRole('button', { name: 'automatic' }))
+    expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(/saved only/i)
+  })
+
+  it('invalidates the watch-file query after approve, reject and match, and has no queue key', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before))
+
+    await user.click(within(row).getByRole('button', { name: 'Reject' }))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before + 1),
+    )
+
+    expect(Object.keys(queryKeys)).not.toContain('queue')
+    expect(Object.values(queryKeys)).not.toContainEqual(['queue'])
+  })
+})
+
+describe('process mode switch', () => {
+  it('reads Manual when the legacy payload omits process_mode', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ settings: settingsBody() }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const manual = await screen.findByRole('button', { name: 'manual' })
+    expect(manual).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('saves the complete watch.options section when Automatic is chosen', async () => {
+    const fetched: unknown[] = []
+    const fetchMock = donorsFetch({
+      onPut: (body) => fetched.push(body),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByRole('button', { name: 'automatic' }))
+
+    await waitFor(() => expect(calls(fetchMock, '/api/settings', 'PUT')).toHaveLength(1))
+    expect(fetched[0]).toEqual({
+      settings: {
+        'watch.options': {
+          scan_interval_sec: 10,
+          stability_check_interval_sec: 5,
+          process_mode: 'automatic',
+        },
+      },
+    })
+    // The mock echoes the response envelope, so the control reads Automatic.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      ),
+    )
+  })
+
+  it('reverts the visible selection when the save fails', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ putStatus: 500 }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByRole('button', { name: 'automatic' }))
+
+    expect(await screen.findByTestId('process-mode-save-error')).toHaveTextContent(
+      /Could not save the process mode/,
+    )
+    expect(screen.getByRole('button', { name: 'manual' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByTestId('process-mode-notice')).not.toBeInTheDocument()
+  })
+
+  it('disables the switch on a settings load failure without blocking the file list', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ settingsStatus: 500 }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    expect(await screen.findByTestId('process-mode-error')).toHaveTextContent(
+      /Could not load the process mode/,
+    )
+    expect(screen.getByRole('button', { name: 'manual' })).toBeDisabled()
+    expect(screen.getByTestId('donor-item-7')).toBeInTheDocument()
+  })
+})
+
+describe('empty donor states', () => {
+  it('names a missing watch_dir in the empty state', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/watch/files')) {
+          return jsonResponse({
+            watch_dir: '',
+            configured: false,
+            scan_error: '',
+            policy_error: '',
+            items: [],
+          })
+        }
+        if (url.includes('/api/settings')) return jsonResponse(settingsBody('manual'), 200)
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const empty = await screen.findByTestId('donors-empty')
+    expect(within(empty).getByText(/watch_dir/)).toBeInTheDocument()
+    expect(within(empty).getByRole('link', { name: /Storage paths/ })).toHaveAttribute(
+      'href',
+      '/settings?section=storage.paths',
+    )
+  })
+})

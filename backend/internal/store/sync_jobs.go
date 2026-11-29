@@ -22,6 +22,17 @@ const (
 	SyncJobCancelled      = "cancelled"
 )
 
+// Errors reported by guarded sync-job writes. A marker write (dismiss, mux
+// request, mux start) refuses a row whose status or marker no longer matches,
+// so a repeated click is a state conflict and never a silent success.
+var (
+	// ErrSyncJobNotFound reports an unknown sync_mux_jobs id.
+	ErrSyncJobNotFound = errors.New("store: sync job not found")
+	// ErrSyncJobState reports a guarded write refused because the row is not in
+	// the status the write requires (or already carries the marker).
+	ErrSyncJobState = errors.New("store: sync job is not in the required state")
+)
+
 // The held/cancel reason vocabulary is closed on purpose: the UI translates the
 // code, so a free-text error string must never reach held_reason.
 const (
@@ -92,6 +103,14 @@ type SyncJobRecord struct {
 	// OriginQueueID is the import_queue row approval created this job for; 0
 	// for a manual Studio job.
 	OriginQueueID int64
+	// MuxRequestedAt records the operator's durable start request (migration
+	// 0013). It means something only on a ready_for_review row: StartSyncJobMux
+	// clears it when the job moves to muxing. Empty means no request.
+	MuxRequestedAt string
+	// DismissedAt records the operator's acknowledgement of a failed row
+	// (migration 0013). It is written only on a failed row and never cleared;
+	// empty means undismissed.
+	DismissedAt string
 }
 
 // HeldJob is one held row plus everything the eligibility projection needs,
@@ -218,7 +237,8 @@ const syncJobColumns = `
 	       COALESCE(work_dir_path, ''), COALESCE(output_path, ''),
 	       COALESCE(analysis_source, ''), COALESCE(analysis_fallback, ''),
 	       COALESCE(force_ignore_tag_filter, 0), COALESCE(held_reason, ''),
-	       COALESCE(origin_queue_id, 0)
+	       COALESCE(origin_queue_id, 0),
+	       COALESCE(mux_requested_at, ''), COALESCE(dismissed_at, '')
 	FROM sync_mux_jobs`
 
 func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error) {
@@ -228,7 +248,8 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.CalculatedOffsetMS, &rec.CheckpointsJSON, &rec.ErrorMessage,
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.WorkDirPath, &rec.OutputPath,
 		&rec.AnalysisSource, &rec.AnalysisFallback,
-		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID)
+		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
+		&rec.MuxRequestedAt, &rec.DismissedAt)
 	return rec, err
 }
 
@@ -438,6 +459,117 @@ func (s *Store) CancelSyncJobsByOrigin(ctx context.Context, queueID int64, reaso
 		return 0, fmt.Errorf("store: cancel sync jobs of queue row %d rows: %w", queueID, err)
 	}
 	return int(n), nil
+}
+
+// The column names below are package constants, never caller input: the
+// zero-row classifier builds its re-read with one of them.
+const (
+	syncJobDismissedColumn    = "dismissed_at"
+	syncJobMuxRequestedColumn = "mux_requested_at"
+)
+
+// DismissFailedSyncJob records the operator's acknowledgement of a failed job:
+// it sets dismissed_at and leaves the terminal status and its recorded error
+// untouched. Dismissal is not a status move (failed is terminal), so it is a
+// marker on the one state where it means anything.
+//
+// The UPDATE is guarded on failed and on an unset marker, so only a failed,
+// undismissed row is written. A second dismiss (or a row in any other status)
+// writes nothing and is reported as ErrSyncJobState with the current status
+// rather than as a silent success; an unknown id is ErrSyncJobNotFound.
+func (s *Store) DismissFailedSyncJob(ctx context.Context, id int64) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET dismissed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND status = ? AND dismissed_at IS NULL`,
+		id, SyncJobFailed)
+	if err != nil {
+		return fmt.Errorf("store: dismiss sync job %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: dismiss sync job %d rows: %w", id, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	return s.syncJobMarkerMiss(ctx, id, syncJobDismissedColumn)
+}
+
+// RequestSyncJobMux records the operator's durable request to mux a job parked
+// at ready_for_review. The request is a marker, not a status: the job stays
+// ready until the worker starts it (or Automatic mode does), and the marker
+// makes the click survive a restart.
+//
+// The UPDATE is guarded on ready_for_review and on an unset marker, so a second
+// click is ErrSyncJobState, never a duplicate request; an unknown id is
+// ErrSyncJobNotFound.
+func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET mux_requested_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND status = ? AND mux_requested_at IS NULL`,
+		id, SyncJobReadyForReview)
+	if err != nil {
+		return fmt.Errorf("store: request sync job %d mux: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: request sync job %d mux rows: %w", id, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	return s.syncJobMarkerMiss(ctx, id, syncJobMuxRequestedColumn)
+}
+
+// StartSyncJobMux claims a requested job for the mux: it moves
+// ready_for_review -> muxing and clears the request marker in the same guarded
+// UPDATE. Only a job whose operator request is recorded may start, so an
+// unrequested or already-started job is ErrSyncJobState; an unknown id is
+// ErrSyncJobNotFound. The status table's ownership of sync-job moves lands in a
+// later phase; this method is phase 1's guarded start.
+func (s *Store) StartSyncJobMux(ctx context.Context, id int64) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET status = ?, mux_requested_at = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND status = ? AND mux_requested_at IS NOT NULL`,
+		SyncJobMuxing, id, SyncJobReadyForReview)
+	if err != nil {
+		return fmt.Errorf("store: start sync job %d mux: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: start sync job %d mux rows: %w", id, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	return s.syncJobMarkerMiss(ctx, id, syncJobMuxRequestedColumn)
+}
+
+// syncJobMarkerMiss classifies a zero-row marker write by re-reading the row on
+// the pool: a vanished row is ErrSyncJobNotFound, otherwise ErrSyncJobState
+// names the current status and whether the marker is already set. marker is one
+// of the package constants above, never caller input.
+func (s *Store) syncJobMarkerMiss(ctx context.Context, id int64, marker string) error {
+	var (
+		current  string
+		recorded sql.NullString
+	)
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT status, `+marker+` FROM sync_mux_jobs WHERE id = ?`, id).
+		Scan(&current, &recorded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrSyncJobNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: read sync job %d: %w", id, err)
+	}
+	if recorded.Valid {
+		return fmt.Errorf("%w (status %q, %s already set)", ErrSyncJobState, current, marker)
+	}
+	return fmt.Errorf("%w (status %q)", ErrSyncJobState, current)
 }
 
 // OriginHasLiveSyncJob reports whether an approval already owns a job that can

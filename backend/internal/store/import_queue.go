@@ -385,6 +385,11 @@ type ImportCandidateSummary struct {
 	// ErrorMessage is the recorded extraction error for a failed row; empty
 	// otherwise.
 	ErrorMessage string
+	// DismissedAt records the operator's acknowledgement of a failed row
+	// (migration 0013). It is written only on a failed row and never cleared,
+	// so the failed status and its error survive a dismissal; empty means the
+	// row is still undismissed.
+	DismissedAt string
 }
 
 // importCandidateSummarySelect is the column list and joins both summary reads
@@ -396,7 +401,8 @@ const importCandidateSummarySelect = `
 		       alc.title, alc.media_type, alc.year, alc.season_number, alc.episode_number,
 		       alc.target_file_path, alc.original_language_iso2,
 		       alc.audio_languages_json, alc.eligibility_status,
-		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, '')
+		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, ''),
+		       COALESCE(iq.dismissed_at, '')
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
 
@@ -415,14 +421,17 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		audioLangs, eligib sql.NullString
 		parseConfidence    string
 		errorMessage       string
+		dismissedAt        string
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
-		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage); err != nil {
+		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage,
+		&dismissedAt); err != nil {
 		return ImportCandidateSummary{}, err
 	}
 	c.ParseConfidence = parseConfidence
 	c.ErrorMessage = errorMessage
+	c.DismissedAt = dismissedAt
 	c.Matched = matchedID.Valid
 	c.MatchedLibraryCacheID = matchedID.Int64
 	c.LibraryTitle = title.String
@@ -674,6 +683,52 @@ func assertImportMove(from, to ImportStatus) error {
 		return nil
 	}
 	return fmt.Errorf("import transition %q -> %q is not declared", from, to)
+}
+
+// DismissFailedImportCandidate records the operator's acknowledgement of a
+// failed row: it sets dismissed_at and leaves the terminal status and its
+// recorded error untouched. Dismissal is not a status move — importTransitions
+// deliberately has no move out of failed — so it is a marker on the one state
+// where it means anything.
+//
+// The UPDATE is guarded on failed and on an unset marker, so only a failed,
+// undismissed row is written. A second dismiss (or a row in any other status)
+// writes nothing and is reported as ErrImportCandidateState with the row's
+// current status rather than as a silent success; an unknown id is
+// ErrImportCandidateNotFound.
+func (s *Store) DismissFailedImportCandidate(ctx context.Context, id int64) error {
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE import_queue
+		SET dismissed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND status = ? AND dismissed_at IS NULL`,
+		id, string(ImportFailed))
+	if err != nil {
+		return fmt.Errorf("store: dismiss import candidate %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: dismiss import candidate %d rows: %w", id, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	var (
+		current   string
+		dismissed sql.NullString
+	)
+	qerr := s.DB.QueryRowContext(ctx,
+		`SELECT status, dismissed_at FROM import_queue WHERE id = ?`, id).
+		Scan(&current, &dismissed)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return ErrImportCandidateNotFound
+	}
+	if qerr != nil {
+		return fmt.Errorf("store: read import candidate %d: %w", id, qerr)
+	}
+	if dismissed.Valid {
+		return fmt.Errorf("%w (status %q, already dismissed)", ErrImportCandidateState, current)
+	}
+	return fmt.Errorf("%w (status %q)", ErrImportCandidateState, current)
 }
 
 // ImportExtractionJob is the extraction worker's view of an approved row: the

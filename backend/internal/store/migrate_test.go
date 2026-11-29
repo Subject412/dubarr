@@ -261,6 +261,153 @@ func TestLoadMigrationsInvalidNames(t *testing.T) {
 	}
 }
 
+// TestMigration0013AddsQueueDismissalMarkers applies 0013 to a COPY of a
+// database seeded at the 0001-0012 baseline. It pins that the upgrade is
+// additive and lossless: the three nullable markers exist afterwards, rows
+// written before them keep their status and error, and every marker reads NULL
+// so the upgrade itself hides nothing from a queue.
+func TestMigration0013AddsQueueDismissalMarkers(t *testing.T) {
+	db := openPreMigrationsDB(t, 13) // every revision below 0013
+
+	if columnExists(t, db, "import_queue", "dismissed_at") {
+		t.Fatal("baseline already has import_queue.dismissed_at; it was not built pre-0013")
+	}
+
+	// Seed the rows the previous release would have persisted: a failed donor
+	// row and a failed mux job, both with their error recorded.
+	res, err := db.Exec(
+		`INSERT INTO import_queue (source_file_path, filename, file_size, status, error_message)
+		 VALUES ('/watch/Donor.mkv', 'Donor.mkv', 2048, ?, 'mkvextract: boom')`,
+		string(ImportFailed))
+	if err != nil {
+		t.Fatalf("insert the pre-0013 queue row: %v", err)
+	}
+	queueID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("queue id: %v", err)
+	}
+
+	res, err = db.Exec(
+		`INSERT INTO vault_media (media_type, title, vault_folder_path)
+		 VALUES ('movie', 'Donor', '/vault/Donor')`)
+	if err != nil {
+		t.Fatalf("insert vault media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault media id: %v", err)
+	}
+	res, err = db.Exec(
+		`INSERT INTO audio_tracks
+		 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count)
+		 VALUES (?, 'g1', 'pl', '/vault/Donor/Donor.pl.mka', 'sha', 'eac3', '2.0', 2)`,
+		mediaID)
+	if err != nil {
+		t.Fatalf("insert the pre-0013 track: %v", err)
+	}
+	trackID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("track id: %v", err)
+	}
+	res, err = db.Exec(
+		`INSERT INTO sync_mux_jobs
+		 (target_track_id, target_video_path, target_lang_iso2, status, error_message)
+		 VALUES (?, '/media/Donor/Donor.mkv', 'pl', ?, 'mkvmerge: boom')`,
+		trackID, SyncJobFailed)
+	if err != nil {
+		t.Fatalf("insert the pre-0013 job: %v", err)
+	}
+	jobID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("job id: %v", err)
+	}
+
+	// Migrate a copy, never the seeded source.
+	copyPath := filepath.Join(t.TempDir(), "copy.db")
+	if _, err := db.Exec(`VACUUM INTO ?`, copyPath); err != nil {
+		t.Fatalf("copy database: %v", err)
+	}
+	copied, err := sql.Open("sqlite", dsn(copyPath))
+	if err != nil {
+		t.Fatalf("open copied db: %v", err)
+	}
+	defer copied.Close()
+	copied.SetMaxOpenConns(1)
+
+	all, err := loadMigrations(embeddedMigrations)
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	var target migration
+	found := false
+	for _, m := range all {
+		if m.Version == 13 {
+			target, found = m, true
+		}
+	}
+	if !found {
+		t.Fatal("migration 0013 is not embedded; the file must be migrations/0013_<name>.sql")
+	}
+	if target.Name != "queue_dismissal" {
+		t.Errorf("migration 13 name = %q, want %q", target.Name, "queue_dismissal")
+	}
+
+	latest, err := migrate(copied, embeddedMigrations)
+	if err != nil {
+		t.Fatalf("migrate copy: %v", err)
+	}
+	if want := latestMigrationVersion(t); latest != want {
+		t.Fatalf("migrated copy version = %d, want %d", latest, want)
+	}
+
+	for _, tc := range []struct{ table, column string }{
+		{"import_queue", "dismissed_at"},
+		{"sync_mux_jobs", "dismissed_at"},
+		{"sync_mux_jobs", "mux_requested_at"},
+	} {
+		if !columnExists(t, copied, tc.table, tc.column) {
+			t.Errorf("%s.%s missing after 0013", tc.table, tc.column)
+		}
+	}
+
+	// The pre-0013 rows survive the upgrade; both markers stay NULL, so nothing
+	// is dismissed and no mux is requested by the migration.
+	var (
+		status, message string
+		dismissed       sql.NullString
+	)
+	if err := copied.QueryRow(
+		`SELECT status, COALESCE(error_message, ''), dismissed_at FROM import_queue WHERE id = ?`,
+		queueID,
+	).Scan(&status, &message, &dismissed); err != nil {
+		t.Fatalf("read the migrated queue row: %v", err)
+	}
+	if status != string(ImportFailed) || message != "mkvextract: boom" {
+		t.Errorf("queue row = %q/%q, want failed with the stored error", status, message)
+	}
+	if dismissed.Valid {
+		t.Errorf("queue row dismissed_at = %q, want NULL", dismissed.String)
+	}
+
+	var (
+		jobStatus                  string
+		jobMessage                 string
+		jobDismissed, jobRequested sql.NullString
+	)
+	if err := copied.QueryRow(
+		`SELECT status, COALESCE(error_message, ''), dismissed_at, mux_requested_at
+		 FROM sync_mux_jobs WHERE id = ?`, jobID,
+	).Scan(&jobStatus, &jobMessage, &jobDismissed, &jobRequested); err != nil {
+		t.Fatalf("read the migrated job: %v", err)
+	}
+	if jobStatus != SyncJobFailed || jobMessage != "mkvmerge: boom" {
+		t.Errorf("job = %q/%q, want failed with the stored error", jobStatus, jobMessage)
+	}
+	if jobDismissed.Valid || jobRequested.Valid {
+		t.Errorf("job markers = (%v, %v), want both NULL", jobDismissed, jobRequested)
+	}
+}
+
 // TestMigrateRejectsGapFill covers forward-only semantics: an unapplied
 // migration below the highest recorded version must be rejected rather than
 // silently applied out of order.

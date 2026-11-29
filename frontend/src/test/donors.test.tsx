@@ -300,6 +300,7 @@ const arrIdIdentify = {
     tvdb_id: 4242,
     imdb_id: 'tt1234567',
   },
+  id_lookup: true,
   candidates: [
     {
       library_cache_id: 42,
@@ -366,6 +367,38 @@ const idOnlyIdentify = {
     confidence: 1,
     tmdb_id: 1315772,
   },
+  id_lookup: true,
+  candidates: [],
+}
+
+/** An id-only verdict: arr resolved the id and named no title at all. */
+const idOnlyVerdictIdentify = {
+  parse: { parsed: false, title: '', year: 0, quality: '', confidence: 0, tmdb_id: 1315772 },
+  id_lookup: true,
+  candidates: [
+    {
+      library_cache_id: 42,
+      title: 'Minions & Monsters',
+      year: 2026,
+      media_type: 'movie',
+      external_item_id: 912,
+      confidence: 1,
+      matched_by: 'parse_id',
+    },
+  ],
+}
+
+/** An id that cannot identify one row: a series tvdb id names no episode. */
+const unusableIdIdentify = {
+  parse: {
+    parsed: true,
+    title: 'Kraina Lodu',
+    year: 2013,
+    quality: 'Bluray-1080p',
+    confidence: 1,
+    tvdb_id: 4242,
+  },
+  id_lookup: false,
   candidates: [],
 }
 
@@ -874,6 +907,43 @@ describe('donor identify evidence', () => {
     expect(result).toHaveTextContent(/tmdb 1315772/)
     expect(result).toHaveTextContent(/Refresh the Library/)
     expect(result).not.toHaveTextContent(/could not parse/)
+  })
+
+  it('an id-only verdict is not an unparsable release', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [notIdentifiedFile], identify: { body: idOnlyVerdictIdentify } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+
+    // arr named no title but resolved an id: that is evidence, not a failure.
+    expect(within(result).queryByTestId('identify-unparsable')).not.toBeInTheDocument()
+    expect(result).not.toHaveTextContent(/could not parse/)
+    expect(within(result).getByTestId('identify-id-only')).toHaveTextContent(/tmdb 1315772/)
+    expect(within(result).getByRole('button', { name: /Minions & Monsters \(2026\)/ })).toBeEnabled()
+  })
+
+  it('an unusable id does not claim the library is missing the row', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [notIdentifiedFile], identify: { body: unusableIdIdentify } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
+    const result = await within(row).findByTestId('identify-result')
+
+    expect(within(result).getByTestId('identify-id-unusable')).toHaveTextContent(/tvdb 4242/)
+    expect(within(result).queryByTestId('identify-id-not-in-library')).not.toBeInTheDocument()
+    expect(result).not.toHaveTextContent(/not in the synced library/)
+    expect(result).not.toHaveTextContent(/Refresh the Library/)
   })
 
   it('keeps not_identified, not_in_library, ambiguous-kind and pick-error behaviour', async () => {

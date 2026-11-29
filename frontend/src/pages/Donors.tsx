@@ -401,6 +401,7 @@ function IdentifyResult({
   pickError: Error | null
 }) {
   const idEvidence = parseIdEvidence(result.parse)
+  const idLookup = result.id_lookup === true
   return (
     <div className="mt-2" data-testid="identify-result">
       {result.parse.parsed && (
@@ -415,7 +416,13 @@ function IdentifyResult({
           {idEvidence.length > 0 ? ` · ${idEvidence.join(', ')}` : ''}
         </p>
       )}
-      {!result.parse.parsed && !result.parse.error && (
+      {!result.parse.parsed && !result.parse.error && idEvidence.length > 0 && (
+        <p className="text-xs text-zinc-400" data-testid="identify-id-only">
+          arr could not read a title from this release name, but resolved{' '}
+          <span className="font-medium text-zinc-200">{idEvidence.join(', ')}</span>.
+        </p>
+      )}
+      {!result.parse.parsed && !result.parse.error && idEvidence.length === 0 && (
         <p className="text-xs text-amber-300/90" data-testid="identify-unparsable">
           arr could not parse this release name. Enter a title and try again.
         </p>
@@ -429,11 +436,17 @@ function IdentifyResult({
         <p className="mt-2 text-xs text-zinc-400">From your synced library</p>
       )}
       {result.candidates.length === 0 ? (
-        idEvidence.length > 0 ? (
+        idLookup && idEvidence.length > 0 ? (
           <p className="mt-1 text-xs text-zinc-500" data-testid="identify-id-not-in-library">
             arr resolved <span className="font-medium text-zinc-300">{idEvidence.join(', ')}</span>,
             an id that is not in the synced library. Refresh the Library so the row is mirrored,
             then identify again.
+          </p>
+        ) : idEvidence.length > 0 ? (
+          <p className="mt-1 text-xs text-zinc-500" data-testid="identify-id-unusable">
+            arr resolved <span className="font-medium text-zinc-300">{idEvidence.join(', ')}</span>,
+            but that id alone does not identify one library item (an episode needs its season and
+            episode). Match the row by hand below.
           </p>
         ) : result.parse.parsed ? (
           <p className="mt-1 text-xs text-zinc-500">

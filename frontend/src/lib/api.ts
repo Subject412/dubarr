@@ -418,6 +418,12 @@ export type QueueIdentifyParse = {
 export type QueueIdentifyResponse = {
   parse: QueueIdentifyParse
   candidates: QueueIdentifyCandidate[]
+  /** True when arr's ids were usable and the mirror was searched by one: with no
+   * candidates that means "not synced". False with ids present means the ids
+   * cannot identify one library item (an episode needs its season and episode).
+   * Absent from an older backend, which never promised the distinction; the
+   * page then treats it as "no lookup". */
+  id_lookup?: boolean
 }
 
 /** The donor state a match produced, from the same projection the listing uses. */

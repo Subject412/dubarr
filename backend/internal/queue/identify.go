@@ -120,7 +120,8 @@ type identifyResponse struct {
 }
 
 type matchResponse struct {
-	MatchState string `json:"match_state"`
+	State       string `json:"state"`
+	StateReason string `json:"state_reason"`
 }
 
 // apiError carries the machine-readable reason beside the human message so the
@@ -302,10 +303,10 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, identifyResponse{Parse: parseView, Candidates: candidates})
 }
 
-// handleMatch persists the operator's pick and reports the match state the queue
-// list would show for the row.
+// handleMatch persists the operator's pick and reports the donor state the donor
+// listing would show for the row.
 //
-//	200 {"match_state": "unmatched"|"matched_no_donor"|"ready"}
+//	200 {"state": "ready", "state_reason": "..."}
 //	400 invalid id or body
 //	404 unknown queue row or unknown candidate
 //	409 already matched to a different id, the kinds disagree, or the target row
@@ -344,10 +345,8 @@ func (s *Service) handleMatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queue item not found")
 		return
 	}
-	patterns := DonorPatterns()
-	donors, donorErr := pairDonors(row.TargetPath, patterns)
-	state, _, _ := deriveMatchState(row, donors, donorErr, patterns)
-	writeJSON(w, http.StatusOK, matchResponse{MatchState: state})
+	state, reason := s.donorStateFor(row)
+	writeJSON(w, http.StatusOK, matchResponse{State: string(state), StateReason: reason})
 }
 
 // writeMatchError maps the match store sentinels onto the route's statuses. The

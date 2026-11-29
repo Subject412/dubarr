@@ -66,11 +66,12 @@ const (
 	KeyVaultNaming     = "vault.naming"
 )
 
-// KeyImportsOptions was the donor-pattern section. It is retired (U11): the
-// three markers are fixed in queue.DonorPatterns(), so this section is neither
-// served nor writable. The name stays only so the orphan row a pre-0.6.0
-// install left in the kv table can be named; All and Export skip it because it
-// is not a known key, and the row itself is never deleted or rewritten.
+// KeyImportsOptions was the donor-pattern section. It is retired: donor
+// discovery no longer uses filename markers (the donor is always the dropped
+// file), so this section is neither served nor writable. The name stays only so
+// the orphan row a pre-0.6.0 install left in the kv table can be named; All and
+// Export skip it because it is not a known key, and the row itself is never
+// deleted or rewritten.
 const KeyImportsOptions = "imports.options"
 
 var knownKeys = []string{

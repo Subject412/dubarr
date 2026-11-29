@@ -22,6 +22,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/dsp/fixtures"
 	"github.com/Subject412/dubarr/backend/internal/extract"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	syncengine "github.com/Subject412/dubarr/backend/internal/sync"
@@ -388,13 +389,35 @@ func audioStreamTags(t *testing.T, path string) []string {
 	return tags
 }
 
-// setImportApproved drives the store seam behind POST /api/import/approve: the
-// pending candidate is paired with the donor and matched library row, which
-// transitions it to 'extracting' for the extraction worker.
+// approveImport drives the store seam behind POST /api/queue/{id}/approve: the
+// donor is probed and every audio track is recorded as the explicit selection,
+// with the library match, so the row moves to 'extracting' for the worker.
 func (h *harness) approveImport(t *testing.T, id, libraryID int64, donor string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := h.st.SetImportCandidateApproval(ctx, id, donor, libraryID); err != nil {
+	media, err := probe.New(probe.Dependencies{}).Probe(ctx, donor)
+	if err != nil {
+		t.Fatalf("probe donor %s: %v", donor, err)
+	}
+	tracks := make([]store.ImportTrackSelection, 0, len(media.Tracks))
+	for i, track := range media.Tracks {
+		lang := track.LanguageISO1
+		if lang == "" {
+			lang = probe.ISO639_1(track.Language)
+		}
+		if lang == "" {
+			continue
+		}
+		tracks = append(tracks, store.ImportTrackSelection{
+			StreamIndex: track.Index,
+			LangISO2:    lang,
+			Mux:         i == 0,
+		})
+	}
+	if err := h.st.ApproveImportCandidate(ctx, id, store.ImportApproval{
+		Tracks:         tracks,
+		LibraryCacheID: libraryID,
+	}); err != nil {
 		t.Fatalf("approve import candidate %d: %v", id, err)
 	}
 }

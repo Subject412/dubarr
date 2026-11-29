@@ -60,16 +60,16 @@ func (s *Store) RecordImportCandidate(ctx context.Context, sourcePath, filename 
 	return n == 1, nil
 }
 
-// donorJSONKey is the parsed_raw_json member holding the donor file path
-// selected at approval time. import_queue has no column for it and M2 is
-// deliberately additive (no migration), so the member needs no schema.
-const donorJSONKey = "donor"
-
 // forceJSONKey is the parsed_raw_json member holding the approval's "approve
 // without waiting for tags" intent. import_queue has no column for it and its
-// status CHECK is frozen, so the intent rides in the same document as the
-// donor: it belongs to one approval, not to the queue state.
+// status CHECK is frozen, so the intent belongs to one approval, not to the
+// queue state.
 const forceJSONKey = "force_ignore_tag_filter"
+
+// ErrImportCandidateNoTracks reports an approval that selected no donor
+// tracks. An approval is an explicit selection: there is no export-policy
+// fallback, so an empty selection is refused and the row stays pending.
+var ErrImportCandidateNoTracks = errors.New("store: import candidate approval has no selected tracks")
 
 // ImportCandidateTarget returns the target path paired with a pending_approval
 // candidate: the matched arr library row's target. An unknown id reports
@@ -107,24 +107,26 @@ func (s *Store) ImportCandidateMatchTarget(ctx context.Context, id int64) (strin
 	return cacheTarget.String, cacheID.Int64, nil
 }
 
-// SetImportCandidateDonor persists the donor selection and moves the candidate
-// from pending_approval to extracting in one transaction.
-//
-// The donor path is stored as a "donor" member inside parsed_raw_json (see
-// donorJSONKey for why no migration is involved), so the extraction worker reads
-// exactly the donor the approval card showed instead of falling back to the
-// candidate file. The conditional status guard means a racing approve/reject
-// cannot attach a donor to a row that already left pending_approval.
-func (s *Store) SetImportCandidateDonor(ctx context.Context, id int64, donorPath string) error {
-	return s.SetImportCandidateApproval(ctx, id, donorPath, 0)
+// ImportTrackSelection is one donor track an approval records: ffprobe's
+// container-wide audio stream index, its normalised language, whether it is the
+// one track the sync job muxes, and the existing vault track to reuse instead of
+// extracting a duplicate.
+type ImportTrackSelection struct {
+	StreamIndex int    `json:"stream_index"`
+	LangISO2    string `json:"lang_iso2"`
+	Mux         bool   `json:"mux"`
+	// ReuseVaultTrackID is the audio_tracks.id the worker reuses when the
+	// vault already holds this language; 0 means extract it.
+	ReuseVaultTrackID int64 `json:"reuse_vault_track_id"`
 }
 
 // ImportApproval is the intent one approval records on a queue row. Approve no
 // longer creates the sync job — its target track does not exist until the
 // extraction writes it — so everything the birth needs travels here.
 type ImportApproval struct {
-	// DonorPath is the donor the operator paired with the target.
-	DonorPath string
+	// Tracks is the explicit selection the operator made. It must be non-empty:
+	// there is no export-policy fallback.
+	Tracks []ImportTrackSelection
 	// LibraryCacheID is the manual arr match the operator picked; 0 keeps the
 	// row's existing match.
 	LibraryCacheID int64
@@ -133,36 +135,26 @@ type ImportApproval struct {
 	ForceIgnoreTagFilter bool
 }
 
-// SetImportCandidateApproval is SetImportCandidateDonor plus an optional manual
-// library match: when libraryCacheID is positive it is validated against
-// arr_library_cache and persisted into import_queue.matched_library_cache_id in
-// the same transaction as the donor and the status transition, so the
-// extraction→vault hand-off always sees a media identity.
+// ApproveImportCandidate records an approval's explicit track selection, the
+// optional manual match and the force-tag override, and moves the candidate
+// from pending_approval to extracting in one transaction. It never consults the
+// gate and never creates a sync job: the job is born where its target track is,
+// and that is after this row has been extracted and archived.
 //
-// A supplied id that contradicts a match already on the row is
-// ErrImportCandidateMatchMismatch; an unknown id is ErrLibraryCacheNotFound.
-// Both leave the row pending_approval.
-func (s *Store) SetImportCandidateApproval(ctx context.Context, id int64, donorPath string, libraryCacheID int64) error {
-	return s.ApproveImportCandidate(ctx, id, ImportApproval{DonorPath: donorPath, LibraryCacheID: libraryCacheID})
-}
-
-// ApproveImportCandidate records an approval's intent — donor, optional manual
-// match and the force-tag override — and moves the candidate from
-// pending_approval to extracting in one transaction. It never consults the gate
-// and never creates a sync job: the job is born where its target track is, and
-// that is after this row has been extracted and archived.
+// The selection is persisted in selected_exports_json; the legacy `donor`
+// member is removed, because the donor is always the row's source_file_path.
+// An empty selection is ErrImportCandidateNoTracks and leaves the row pending.
 func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval ImportApproval) error {
-	donorPath := approval.DonorPath
 	libraryCacheID := approval.LibraryCacheID
-	if strings.TrimSpace(donorPath) == "" {
-		return fmt.Errorf("store: import candidate %d: donor path is empty", id)
-	}
 	if libraryCacheID < 0 {
 		return fmt.Errorf("store: import candidate %d: library cache id must be positive", id)
 	}
-	donorRaw, err := json.Marshal(donorPath)
+	if err := validateImportTrackSelection(approval.Tracks); err != nil {
+		return fmt.Errorf("store: import candidate %d: %w", id, err)
+	}
+	selectionRaw, err := json.Marshal(approval.Tracks)
 	if err != nil {
-		return fmt.Errorf("store: encode import candidate donor: %w", err)
+		return fmt.Errorf("store: encode import candidate selection: %w", err)
 	}
 
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -215,26 +207,29 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 			doc = map[string]json.RawMessage{}
 		}
 	}
-	doc[donorJSONKey] = donorRaw
+	// The donor is the row's source_file_path now; drop a legacy member so no
+	// second donor path can survive an approval.
+	delete(doc, "donor")
 	if approval.ForceIgnoreTagFilter {
 		doc[forceJSONKey] = json.RawMessage("true")
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {
-		return fmt.Errorf("store: encode import candidate donor: %w", err)
+		return fmt.Errorf("store: encode import candidate document: %w", err)
 	}
 
 	res, err := tx.ExecContext(ctx,
 		`UPDATE import_queue
-		 SET parsed_raw_json = ?, matched_library_cache_id = COALESCE(?, matched_library_cache_id),
+		 SET selected_exports_json = ?, parsed_raw_json = ?,
+		     matched_library_cache_id = COALESCE(?, matched_library_cache_id),
 		     status = 'extracting', updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'pending_approval'`, string(encoded), match, id)
+		 WHERE id = ? AND status = 'pending_approval'`, string(selectionRaw), string(encoded), match, id)
 	if err != nil {
-		return fmt.Errorf("store: record import candidate %d donor: %w", id, err)
+		return fmt.Errorf("store: record import candidate %d approval: %w", id, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("store: record import candidate %d donor rows: %w", id, err)
+		return fmt.Errorf("store: record import candidate %d approval rows: %w", id, err)
 	}
 	if n != 1 {
 		var current string
@@ -248,7 +243,26 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 		return ErrImportCandidateState
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: commit import candidate donor: %w", err)
+		return fmt.Errorf("store: commit import candidate approval: %w", err)
+	}
+	return nil
+}
+
+// validateImportTrackSelection refuses an approval that names no usable track.
+// A stream index is ffprobe's container-wide index and is non-negative; a
+// language is the normalised ISO 639-1 code the route matched against a fresh
+// probe.
+func validateImportTrackSelection(tracks []ImportTrackSelection) error {
+	if len(tracks) == 0 {
+		return ErrImportCandidateNoTracks
+	}
+	for _, track := range tracks {
+		if track.StreamIndex < 0 {
+			return fmt.Errorf("stream index must not be negative")
+		}
+		if strings.TrimSpace(track.LangISO2) == "" {
+			return fmt.Errorf("track %d has no language", track.StreamIndex)
+		}
 	}
 	return nil
 }
@@ -370,9 +384,10 @@ type ImportCandidateSummary struct {
 	MatchedTags []string
 	MissingTags []string
 	GateReason  string
-	// DonorPath is the donor persisted at approval time (empty for rows that
-	// never stored a selection).
-	DonorPath string
+	// MatchedLibraryCacheID is the arr_library_cache row this row is matched
+	// to; 0 when unmatched. The donor selection and the shared state projection
+	// both need the identity, not just the flag.
+	MatchedLibraryCacheID int64
 	// Matched reports whether the row is linked to an arr_library_cache row;
 	// LibraryTitle is that row's title. An unmatched row needs a manual match
 	// before approve can hand media identity to extraction.
@@ -435,6 +450,7 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 	c.ParseConfidence = parseConfidence
 	c.ErrorMessage = errorMessage
 	c.Matched = matchedID.Valid
+	c.MatchedLibraryCacheID = matchedID.Int64
 	c.LibraryTitle = title.String
 	c.Title = title.String
 	c.MediaType = mediaType.String
@@ -455,11 +471,6 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		var doc map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(raw.String), &doc); err != nil {
 			return ImportCandidateSummary{}, fmt.Errorf("import candidate %d: parsed_raw_json is not an object: %w", c.ID, err)
-		}
-		if blob, ok := doc[donorJSONKey]; ok {
-			if err := json.Unmarshal(blob, &c.DonorPath); err != nil {
-				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d donor: %w", c.ID, err)
-			}
 		}
 		if blob, ok := doc[identityJSONKey]; ok {
 			var identity ImportIdentity
@@ -576,9 +587,10 @@ func (s *Store) TransitionImportCandidate(ctx context.Context, id int64, to stri
 }
 
 // ImportExtractionJob is the extraction worker's view of an approved row: the
-// donor file to extract from and the arr original language used to build the
-// export policy. SelectedExportsJSON is the persisted approval choice (empty
-// in M2; the worker falls back to the export policy when it is empty).
+// donor file to extract from and the explicit track selection the approval
+// recorded. SelectedTracks is decoded from selected_exports_json; malformed JSON
+// yields an empty selection, which the worker fails the row for rather than
+// stalls on.
 //
 // Match metadata is joined from arr_library_cache so the vault hand-off can
 // name and catalogue the published track; those fields are empty/zero when the
@@ -588,12 +600,8 @@ type ImportExtractionJob struct {
 	SourceFilePath   string
 	Filename         string
 	FileSize         int64
-	SelectedExports  string
+	SelectedTracks   []ImportTrackSelection
 	OriginalLanguage string
-	// DonorPath is the donor file persisted by the approval step. The worker
-	// extracts from it; an empty value is a row that was never paired and must
-	// not fall back to SourceFilePath.
-	DonorPath string
 	// MatchedLibraryCacheID is the arr_library_cache row this approval targets
 	// (0 when the row has no match). The extraction→sync-job step needs it: the
 	// job is keyed by the target track and the library identity together.
@@ -623,6 +631,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 	var (
 		job                               ImportExtractionJob
 		orig, title, mediaType, raw       sql.NullString
+		selection                         sql.NullString
 		cacheTarget                       sql.NullString
 		cacheID                           sql.NullInt64
 		year, tmdb, tvdb, season, episode sql.NullInt64
@@ -638,7 +647,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		WHERE iq.status = 'extracting'
 		ORDER BY iq.created_at, iq.id
 		LIMIT 1`).Scan(&job.ID, &job.SourceFilePath, &job.Filename, &job.FileSize,
-		&job.SelectedExports, &raw, &orig, &title, &mediaType, &year, &tmdb, &tvdb,
+		&selection, &raw, &orig, &title, &mediaType, &year, &tmdb, &tvdb,
 		&season, &episode, &cacheTarget, &cacheID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ImportExtractionJob{}, false, nil
@@ -646,17 +655,15 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 	if err != nil {
 		return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction: %w", err)
 	}
+	// A malformed selection is not fatal here: the worker fails that row with a
+	// clear reason instead of the read stalling the queue forever.
+	job.SelectedTracks = decodeImportTrackSelection(selection.String)
 	job.TargetVideoPath = cacheTarget.String
 	job.MatchedLibraryCacheID = cacheID.Int64
 	if payload := strings.TrimSpace(raw.String); raw.Valid && payload != "" && payload != "null" {
 		var doc map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
 			return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction %d: parsed_raw_json is not a JSON object: %w", job.ID, err)
-		}
-		if blob, ok := doc[donorJSONKey]; ok {
-			if err := json.Unmarshal(blob, &job.DonorPath); err != nil {
-				return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction %d: decode donor: %w", job.ID, err)
-			}
 		}
 		if blob, ok := doc[forceJSONKey]; ok {
 			if err := json.Unmarshal(blob, &job.ForceIgnoreTagFilter); err != nil {
@@ -679,6 +686,21 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		job.EpisodeNumber = &v
 	}
 	return job, true, nil
+}
+
+// decodeImportTrackSelection decodes selected_exports_json. A blank or
+// malformed value yields an empty selection: the worker fails the row with a
+// clear reason, and the read itself never blocks the queue.
+func decodeImportTrackSelection(raw string) []ImportTrackSelection {
+	payload := strings.TrimSpace(raw)
+	if payload == "" || payload == "null" {
+		return nil
+	}
+	var tracks []ImportTrackSelection
+	if err := json.Unmarshal([]byte(payload), &tracks); err != nil {
+		return nil
+	}
+	return tracks
 }
 
 // ClaimImportExtraction atomically claims an extracting row for this worker.

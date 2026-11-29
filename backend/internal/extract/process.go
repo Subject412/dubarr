@@ -12,29 +12,62 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Subject412/dubarr/backend/internal/gate"
 	"github.com/Subject412/dubarr/backend/internal/probe"
-	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
-// processJob extracts and validates one donor row into its staging directory.
-// The staging directory is wiped on every failure and left in place on
-// success for M3-2.
+// processJob extracts and validates the approved donor tracks into a staging
+// directory and hands them to the vault hook. Reuse entries are not extracted:
+// the hook births the mux job from the existing vault track. When every entry is
+// a reuse there is no donor probe and no staging directory at all.
 func (w *Worker) processJob(ctx context.Context, job store.ImportExtractionJob) (err error) {
+	if len(job.SelectedTracks) == 0 {
+		return fmt.Errorf("extract: job %d: no donor tracks were recorded for this approval", job.ID)
+	}
+	extracts := make([]store.ImportTrackSelection, 0, len(job.SelectedTracks))
+	for _, selection := range job.SelectedTracks {
+		if selection.ReuseVaultTrackID == 0 {
+			extracts = append(extracts, selection)
+		}
+	}
+
+	staged := []StagedTrack{}
+	if len(extracts) > 0 {
+		staged, err = w.extractTracks(ctx, job, extracts)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Hand the validated staging output to the vault pipeline (M3-4). The hook
+	// owns the staged files on success; on failure the deferred cleanup inside
+	// extractTracks wipes the job directory, matching the extraction failure
+	// contract.
+	if w.vaultHook != nil {
+		if err := w.vaultHook(ctx, job, staged); err != nil {
+			return fmt.Errorf("extract: vault: %w", err)
+		}
+	}
+	return nil
+}
+
+// extractTracks probes the donor once, extracts exactly the recorded stream
+// indexes and validates each output. It owns the staging directory: created
+// before the first extraction and wiped on any failure.
+func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJob, extracts []store.ImportTrackSelection) (staged []StagedTrack, err error) {
 	root, err := w.stagingRoot(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	jobDir := filepath.Join(root, strconv.FormatInt(job.ID, 10))
 
 	// A stale directory for this id can only be a leftover from an interrupted
 	// run; start from a clean slate.
 	if err := os.RemoveAll(jobDir); err != nil {
-		return fmt.Errorf("extract: clear staging %s: %w", jobDir, err)
+		return nil, fmt.Errorf("extract: clear staging %s: %w", jobDir, err)
 	}
 	if err := os.MkdirAll(jobDir, 0o700); err != nil {
-		return fmt.Errorf("extract: create staging %s: %w", jobDir, err)
+		return nil, fmt.Errorf("extract: create staging %s: %w", jobDir, err)
 	}
 	ok := false
 	defer func() {
@@ -45,44 +78,43 @@ func (w *Worker) processJob(ctx context.Context, job store.ImportExtractionJob) 
 		}
 	}()
 
-	// The donor is the file selected at approval time; the queue row's
-	// source_file_path is the candidate drop and must never stand in for it.
-	donor := job.DonorPath
+	// The donor is always the dropped file the row records.
+	donor := job.SourceFilePath
 	if strings.TrimSpace(donor) == "" {
-		return fmt.Errorf("extract: job %d: no donor paired", job.ID)
+		return nil, fmt.Errorf("extract: job %d: no donor file", job.ID)
 	}
 	info, err := os.Stat(donor)
 	if err != nil {
-		return fmt.Errorf("extract: donor %s: %w", donor, err)
+		return nil, fmt.Errorf("extract: donor %s: %w", donor, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("extract: donor %s is not a regular file", donor)
+		return nil, fmt.Errorf("extract: donor %s is not a regular file", donor)
 	}
 
 	media, err := w.prober.Probe(ctx, donor)
 	if err != nil {
-		return fmt.Errorf("extract: probe donor: %w", err)
+		return nil, fmt.Errorf("extract: probe donor: %w", err)
 	}
 	w.debugf("extract: job %d probed donor %s: %d audio track(s), duration %v",
 		job.ID, donor, len(media.Tracks), media.Duration)
-	tracks, err := w.selectTracks(ctx, job, media)
+	tracks, err := selectTracks(job, extracts, media)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	w.debugf("extract: job %d export policy selected %d of %d donor track(s)", job.ID, len(tracks), len(media.Tracks))
+	w.debugf("extract: job %d selected %d of %d donor track(s)", job.ID, len(tracks), len(media.Tracks))
 
 	mkvTracks, err := w.audioTracks(ctx, donor)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(mkvTracks) != len(media.Tracks) {
-		return fmt.Errorf("extract: donor %s: mkvmerge reports %d audio tracks, probe reports %d",
+		return nil, fmt.Errorf("extract: donor %s: mkvmerge reports %d audio tracks, probe reports %d",
 			donor, len(mkvTracks), len(media.Tracks))
 	}
 
 	bin, err := w.mkvextractBinary()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	base := strings.TrimSuffix(job.Filename, filepath.Ext(job.Filename))
 	args := []string{"tracks", donor}
@@ -94,7 +126,7 @@ func (w *Worker) processJob(ctx context.Context, job store.ImportExtractionJob) 
 		// entry at the same position among the audio streams instead.
 		pos, err := audioPosition(media.Tracks, track.Index)
 		if err != nil {
-			return fmt.Errorf("extract: donor %s: %w", donor, err)
+			return nil, fmt.Errorf("extract: donor %s: %w", donor, err)
 		}
 		lang := track.LanguageISO1
 		if lang == "" {
@@ -115,7 +147,7 @@ func (w *Worker) processJob(ctx context.Context, job store.ImportExtractionJob) 
 		if duration <= 0 {
 			measured, merr := w.measureDonorTrack(ctx, donor, mkvTracks[pos].ID)
 			if merr != nil {
-				return fmt.Errorf("extract: donor %s track %d: %w", donor, mkvTracks[pos].ID, merr)
+				return nil, fmt.Errorf("extract: donor %s track %d: %w", donor, mkvTracks[pos].ID, merr)
 			}
 			duration = measured
 		}
@@ -125,45 +157,38 @@ func (w *Worker) processJob(ctx context.Context, job store.ImportExtractionJob) 
 		durations = append(durations, duration)
 	}
 	if outp, err := w.run(ctx, bin, args...); err != nil {
-		return fmt.Errorf("extract: mkvextract %s: %w: %s", donor, err, firstLine(outp))
+		return nil, fmt.Errorf("extract: mkvextract %s: %w: %s", donor, err, firstLine(outp))
 	}
 
 	for i, out := range outputs {
 		if err := validateExtraction(ctx, w.prober, out, tracks[i], durations[i]); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	// Hand the validated staging output to the vault pipeline (M3-4). The hook
-	// owns the staged files on success; on failure the deferred cleanup below
-	// wipes the job directory, matching the extraction failure contract.
-	if w.vaultHook != nil {
-		staged := make([]StagedTrack, 0, len(outputs))
-		for i, out := range outputs {
-			info, err := w.prober.Probe(ctx, out)
-			if err != nil {
-				return fmt.Errorf("extract: probe staged output %s: %w", out, err)
-			}
-			got := info.Tracks[0]
-			w.debugf("extract: job %d probed staged %s: codec=%s channels=%d duration=%v",
-				job.ID, out, got.Codec, got.Channels, info.Duration)
-			staged = append(staged, StagedTrack{
-				Path:         out,
-				Language:     trackLanguage(tracks[i]),
-				Codec:        got.Codec,
-				Channels:     channelLayout(got),
-				ChannelCount: got.Channels,
-				BitrateBPS:   got.BitrateBPS,
-				SampleRate:   got.SampleRate,
-				Duration:     info.Duration,
-			})
+	staged = make([]StagedTrack, 0, len(outputs))
+	for i, out := range outputs {
+		info, err := w.prober.Probe(ctx, out)
+		if err != nil {
+			return nil, fmt.Errorf("extract: probe staged output %s: %w", out, err)
 		}
-		if err := w.vaultHook(ctx, job, staged); err != nil {
-			return fmt.Errorf("extract: vault: %w", err)
-		}
+		got := info.Tracks[0]
+		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d duration=%v",
+			job.ID, out, got.Codec, got.Channels, info.Duration)
+		staged = append(staged, StagedTrack{
+			StreamIndex:  tracks[i].Index,
+			Path:         out,
+			Language:     trackLanguage(tracks[i]),
+			Codec:        got.Codec,
+			Channels:     channelLayout(got),
+			ChannelCount: got.Channels,
+			BitrateBPS:   got.BitrateBPS,
+			SampleRate:   got.SampleRate,
+			Duration:     info.Duration,
+		})
 	}
 	ok = true
-	return nil
+	return staged, nil
 }
 
 // trackLanguage is the token the vault uses to name the archived file: the
@@ -192,35 +217,46 @@ func channelLayout(track probe.AudioTrack) string {
 	return track.ChannelLayout
 }
 
-// selectTracks applies the settled export policy to the donor's probed audio
-// tracks. export_mode "all" additionally keeps extra tracks that carry a real
-// language; untagged tracks stay manual-pick only (glossary) and commentary is
-// already removed by SplitExportTracks when excluded.
-func (w *Worker) selectTracks(ctx context.Context, job store.ImportExtractionJob, media *probe.MediaInfo) ([]probe.AudioTrack, error) {
+// selectTracks resolves the recorded stream indexes against a fresh probe and
+// returns the tracks in selection order. It never consults languages.policy:
+// the operator's explicit approval is the selection, and the policy was applied
+// when that approval was validated.
+//
+// A recorded index that is no longer present, a commentary track, an untagged
+// track or a language that no longer matches the recorded one is a clear row
+// failure — never a silent fallback to a different track.
+func selectTracks(job store.ImportExtractionJob, selections []store.ImportTrackSelection, media *probe.MediaInfo) ([]probe.AudioTrack, error) {
+	if len(selections) == 0 {
+		return nil, fmt.Errorf("extract: job %d: no donor tracks were recorded for this approval", job.ID)
+	}
 	if len(media.Tracks) == 0 {
-		return nil, fmt.Errorf("extract: donor %s has no audio tracks", job.DonorPath)
+		return nil, fmt.Errorf("extract: donor %s has no audio tracks", job.SourceFilePath)
 	}
-	policy := settings.LanguagesPolicy{}
-	if w.settings != nil {
-		if raw, ok, err := w.settings.Get(ctx, settings.KeyLanguagesPolicy); err == nil && ok {
-			if err := json.Unmarshal(raw, &policy); err != nil {
-				return nil, fmt.Errorf("extract: decode languages.policy: %w", err)
+	selected := make([]probe.AudioTrack, 0, len(selections))
+	for _, selection := range selections {
+		var track *probe.AudioTrack
+		for i := range media.Tracks {
+			if media.Tracks[i].Index == selection.StreamIndex {
+				track = &media.Tracks[i]
+				break
 			}
 		}
-	}
-	exp := gate.PolicyFromLanguages(policy, job.OriginalLanguage)
-	split := gate.SplitExportTracks(media.Tracks, exp)
-
-	selected := split.Policy
-	if policy.ExportMode == "all" {
-		for _, track := range split.Extras {
-			if strings.TrimSpace(track.Language) != "" && !strings.EqualFold(track.Language, "und") {
-				selected = append(selected, track)
-			}
+		if track == nil {
+			return nil, fmt.Errorf("extract: job %d: recorded stream index %d is not in the donor", job.ID, selection.StreamIndex)
 		}
-	}
-	if len(selected) == 0 {
-		return nil, fmt.Errorf("extract: donor %s: no audio track matches the export policy", job.DonorPath)
+		if track.IsCommentary() {
+			return nil, fmt.Errorf("extract: job %d: stream index %d is commentary", job.ID, selection.StreamIndex)
+		}
+		lang := trackLanguage(*track)
+		if lang == "" || strings.EqualFold(lang, "und") {
+			return nil, fmt.Errorf("extract: job %d: stream index %d has no usable language", job.ID, selection.StreamIndex)
+		}
+		recorded := probe.ISO639_1(selection.LangISO2)
+		if recorded == "" || !strings.EqualFold(lang, recorded) {
+			return nil, fmt.Errorf("extract: job %d: stream index %d is now %s, not the recorded %s",
+				job.ID, selection.StreamIndex, lang, selection.LangISO2)
+		}
+		selected = append(selected, *track)
 	}
 	return selected, nil
 }

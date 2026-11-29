@@ -1,9 +1,7 @@
-// Package queue exposes the M2 approval queue: pending donor candidates with
-// their matched arr target, donor pairing and Processing Gate verdict, plus the
-// approve/reject status transitions.
-//
-// M2 is approval-only: approve marks the row extracting for the M3 extraction
-// worker; no ffmpeg/mkvmerge work happens here.
+// Package queue exposes the donor approval routes: explicit track selection,
+// the approve/reject status transitions, and manual identify/match. The donor
+// is always the dropped file (import_queue.source_file_path); there is no
+// sibling scan and no filename marker.
 package queue
 
 import (
@@ -16,44 +14,16 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path"
-	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/Subject412/dubarr/backend/internal/arr"
-	"github.com/Subject412/dubarr/backend/internal/gate"
+	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
-
-// donorPatterns are the substrings that mark a sibling file as a donor for the
-// target in the same folder. They are a property of how Polish dubs are named in
-// a library, not a per-install preference: a typo in a free-text setting used to
-// mean "no donor" with no error anywhere, so the list is hardcoded (U11) and
-// kept in one place so the pairing and the blocked reason can never disagree.
-//
-// The matching itself is pairDonors': a pattern without '*' is a substring of
-// the basename, compared case-insensitively, so "pl.dub" and "PL.DUB" are the
-// same marker and "PL.DUBB" still pairs. Pairing on release identity instead of
-// filenames is #130, not a change to this list.
-//
-// The markers live in an unexported array and are only ever handed out by
-// DonorPatterns(), which copies: no caller can alias the backing storage, so a
-// slice it mutates cannot rewrite the markers for every other caller.
-var donorPatterns = [...]string{"PL.DUB", "LEKTOR.PL", "DUB.PL"}
-
-// DonorPatterns returns a copy of the fixed donor markers, in declaration order.
-// It copies on every call so callers (and tests) observe the list by value and
-// cannot mutate the markers the pairing and the blocked reason read.
-func DonorPatterns() []string {
-	out := make([]string, len(donorPatterns))
-	copy(out, donorPatterns[:])
-	return out
-}
 
 // Dependencies are the collaborators the queue API needs.
 type Dependencies struct {
@@ -66,6 +36,8 @@ type Dependencies struct {
 	// IdentifyTimeout bounds one /api/v3/parse call. Zero uses identifyTimeout
 	// (30 s); tests wire a short one.
 	IdentifyTimeout time.Duration
+	// Prober inspects the donor file at approve. Nil builds a default Prober.
+	Prober *probe.Prober
 	// RequireAdmin wraps every route. When nil the API answers 503 rather than
 	// running unauthenticated.
 	RequireAdmin func(http.Handler) http.Handler
@@ -77,6 +49,7 @@ type Service struct {
 	settings        *settings.Store
 	secrets         Decrypter
 	identifyTimeout time.Duration
+	prober          *probe.Prober
 	requireAdmin    func(http.Handler) http.Handler
 	// identifyPool overrides the store lookup identify searches the library
 	// with. Nil means the store; a test injects a counter to observe the
@@ -95,22 +68,27 @@ type Service struct {
 
 // RegisterRoutes mounts:
 //
-//	GET  /api/queue                 pending_approval candidates
 //	GET  /api/watch/files           every media file currently in the watch folder,
 //	                                joined to its candidate row when one exists
 //	GET  /api/imports/search-library  manual arr_library_cache search
-//	POST /api/queue/{id}/approve    pending_approval -> extracting
+//	POST /api/queue/{id}/approve    pending_approval -> extracting with an
+//	                                explicit track selection
 //	POST /api/queue/{id}/reject     pending_approval -> ignored
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
 //	POST /api/queue/{id}/match      persist the operator's library pick
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
+	prober := deps.Prober
+	if prober == nil {
+		prober = probe.New(probe.Dependencies{})
+	}
 	svc := &Service{
 		store:           &store.Store{DB: deps.DB},
 		settings:        deps.Settings,
 		secrets:         deps.Secrets,
 		identifyTimeout: deps.IdentifyTimeout,
+		prober:          prober,
 		requireAdmin:    deps.RequireAdmin,
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
@@ -121,7 +99,6 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		}
 		return svc.requireAdmin(h)
 	}
-	mux.Handle("GET /api/queue", admin(svc.handleList))
 	mux.Handle("GET /api/watch/files", admin(svc.handleWatchFiles))
 	mux.Handle("GET /api/imports/search-library", admin(svc.handleSearchLibrary))
 	mux.Handle("POST /api/queue/{id}/approve", admin(svc.handleApprove))
@@ -131,426 +108,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	return svc
 }
 
-// DonorCandidate is a sibling file that can serve as the donor for a target.
-type DonorCandidate struct {
-	Filename string `json:"filename"`
-	Path     string `json:"path"`
-	Size     int64  `json:"file_size"`
-	// Selected marks the first matched donor: the card arrives pre-selected.
-	Selected bool `json:"selected"`
-}
-
-// QueueItem is one approval card.
-type QueueItem struct {
-	ID               int64    `json:"id"`
-	SourceFile       string   `json:"source_file_path"`
-	Filename         string   `json:"filename"`
-	FileSize         int64    `json:"file_size"`
-	Status           string   `json:"status"`
-	Title            string   `json:"title"`
-	Year             int      `json:"year,omitempty"`
-	MediaType        string   `json:"media_type,omitempty"`
-	SeasonNumber     *int     `json:"season_number,omitempty"`
-	EpisodeNumber    *int     `json:"episode_number,omitempty"`
-	TargetPath       string   `json:"target_path"`
-	OriginalLanguage string   `json:"original_language,omitempty"`
-	AudioLanguages   []string `json:"audio_languages"`
-	Eligibility      string   `json:"eligibility"`
-	MatchedTags      []string `json:"matched_tags"`
-	MissingTags      []string `json:"missing_tags"`
-	// GateReason explains why no filename tag can ever satisfy the gate: the
-	// configured pattern does not compile (#155). Empty when every pattern
-	// compiled, so the card only shows it when the wait cannot end.
-	GateReason      string           `json:"gate_reason,omitempty"`
-	DonorCandidates []DonorCandidate `json:"donor_candidates"`
-	// Matched reports whether the row carries an arr library identity; when
-	// false the UI must ask the operator to pick one via search-library.
-	Matched      bool   `json:"matched"`
-	LibraryTitle string `json:"library_title"`
-	// ParseConfidence is how the match was made: "exact" for the automatic
-	// single-exact-candidate match, "manual" for an operator's pick. Empty for
-	// an unmatched row. It is provenance, not a match state: the match state
-	// above stays exactly the same for both.
-	ParseConfidence string `json:"parse_confidence,omitempty"`
-	// MatchState is the operator-facing split of Matched: unmatched (no arr
-	// target), matched_no_donor (a target exists but the row is not actionable)
-	// or ready (approvable right now). Invariant: MatchState is
-	// MatchStateUnmatched iff Matched is false.
-	MatchState string `json:"match_state"`
-	// MatchReason is short human prose for the UI explaining MatchState.
-	MatchReason string `json:"match_reason"`
-	// MatchBlocker is the machine-readable cause behind MatchReason, one of
-	// the MatchBlocker* values. Clients branch on this and never parse
-	// MatchReason, so rewording the prose cannot change what the UI offers.
-	MatchBlocker string `json:"match_blocker"`
-	// DonorPatterns is the marker list the pairing used (blank entries
-	// dropped), so the UI can tell "nothing was searched for" from "no sibling
-	// matched the marker" without reading MatchReason. Since U11 the list is
-	// the fixed donorPatterns, so the API always reports it non-empty; the
-	// field stays because clients branch on it.
-	DonorPatterns []string `json:"donor_patterns"`
-}
-
-// Match states reported in QueueItem.MatchState.
-const (
-	// MatchStateUnmatched means the release has no arr target at all.
-	MatchStateUnmatched = "unmatched"
-	// MatchStateMatchedNoDonor means a target exists but the row is not
-	// actionable: matched yet not approvable. MatchReason carries the actual
-	// blocker — no target path, an unreadable target folder or a missing donor
-	// candidate. A Processing Gate verdict is not a blocker here (#48): an
-	// ineligible pair approves fine and its job is born held.
-	MatchStateMatchedNoDonor = "matched_no_donor"
-	// MatchStateReady means the row is approvable right now: an arr target with
-	// a target path exists and at least one donor candidate is available. The
-	// target's gate verdict does not decide this; it decides how the job born
-	// after the extraction starts (queued or held).
-	MatchStateReady = "ready"
-)
-
-// Blockers reported in QueueItem.MatchBlocker. The set is closed: a cause the
-// derivation cannot prove maps to MatchBlockerUnknown rather than a guess, so a
-// client never has to fall back on the prose in MatchReason.
-const (
-	// MatchBlockerNone means ready: nothing blocks approval.
-	MatchBlockerNone = "none"
-	// MatchBlockerNoMatch means no arr title matched the release.
-	MatchBlockerNoMatch = "no_match"
-	// MatchBlockerNoTarget means the matched title has no target file to pair
-	// a donor with.
-	MatchBlockerNoTarget = "no_target"
-	// MatchBlockerGateTags and MatchBlockerGateExcluded are the gate verdicts
-	// the derivation used to report. Since #48 an ineligible pair is approvable
-	// and its job is born held, so the queue no longer emits either: they stay
-	// in the closed set only because the client still names them, and no branch
-	// below produces one.
-	MatchBlockerGateTags     = "gate_tags"
-	MatchBlockerGateExcluded = "gate_excluded"
-	// MatchBlockerMount means the target folder could not be read at all.
-	MatchBlockerMount = "mount"
-	// MatchBlockerNoDonor means the target folder is readable but no sibling is
-	// a donor.
-	MatchBlockerNoDonor = "no_donor"
-	// MatchBlockerUnknown means a blocker exists that this derivation cannot
-	// classify. Never guess.
-	MatchBlockerUnknown = "unknown"
-)
-
-// deriveMatchState splits a loaded queue row into the tri-state match state and
-// the reason shown to the operator. It reads only what handleList already has:
-// the arr match flag, the target path and the donor listing of this row (with
-// that listing's error) — no extra query.
-//
-// ready means approvable now: an arr match, a target path and at least one donor
-// candidate. Those are exactly the preconditions handleApprove derives from the
-// row, so a row is never advertised as ready when approve would refuse it, and
-// never merely "not ready" when approve would accept it.
-//
-// Eligibility is deliberately not one of them (#48). Approve records intent and
-// never consults the gate, and the sync job is born after the extraction —
-// queued or held from the gate verdict of that moment — so an ineligible pair is
-// approvable and simply waits for the release projection. The row's Eligibility
-// field still reports the verdict, which is what the card shows beside the
-// button; what it must not do is withhold the button.
-//
-// Approve additionally rejects cases deriveMatchState cannot see from the row —
-// a client-supplied library_cache_id that disagrees with the row's match, and a
-// status race that moves the row out of pending before the transition. A row
-// that is matched but has no target path, no readable folder or no donor reports
-// matched_no_donor (matched, not actionable) and the reason names the actual
-// blocker. The invariant "unmatched iff !matched" still holds: only the
-// !matched case reports unmatched.
-//
-// The reason never claims a cause the row does not prove: a donor-less row has
-// two (no matching sibling file, or a folder that could not be read at all), so
-// each branch words only what it can see.
-//
-// The blocker is derived on the same branches as the reason, from the same
-// inputs, and is never re-read from the reason text: it is the machine-readable
-// half of the same verdict. A cause these inputs cannot tell apart reports
-// MatchBlockerUnknown instead of guessing, so a client branching on it can never
-// be wrong about what the row proves.
-func deriveMatchState(row store.ImportCandidateSummary, donors []DonorCandidate, donorErr error, patterns []string) (state, reason, blocker string) {
-	if !row.Matched {
-		return MatchStateUnmatched, "No arr title matched this release.", MatchBlockerNoMatch
-	}
-	if hasTarget := strings.TrimSpace(row.TargetPath) != ""; hasTarget && len(donors) > 0 {
-		return MatchStateReady, "Ready to approve.", MatchBlockerNone
-	}
-	state = MatchStateMatchedNoDonor
-	switch {
-	case strings.TrimSpace(row.TargetPath) == "":
-		return state, "The matched title has no target file to pair a donor with.", MatchBlockerNoTarget
-	case donorErr != nil:
-		// The folder itself is unreadable (unmounted library, permission
-		// denial): don't claim anything about the siblings it would contain.
-		return state, "The target folder could not be read - check the library mount.", MatchBlockerMount
-	case !hasDonorPattern(patterns):
-		// Nothing to look for, so a marker claim would be empty prose.
-		return state, "No sibling file is eligible as a donor.", MatchBlockerNoDonor
-	default:
-		// Readable folder, a configured marker, no match.
-		return state, "No sibling release carries the dubbing marker" + markerHint(patterns) + ".", MatchBlockerNoDonor
-	}
-}
-
-// nonBlankValues drops blank entries so a stray empty pattern or tag never
-// counts as content.
-func nonBlankValues(values []string) []string {
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
-// hasDonorPattern reports whether at least one non-blank donor pattern is
-// configured, i.e. whether a marker claim is meaningful at all.
-func hasDonorPattern(patterns []string) bool {
-	return len(nonBlankValues(patterns)) > 0
-}
-
-// markerHint renders the configured donor patterns for MatchReason, e.g.
-// " (PL.DUB)". It returns "" when no pattern is configured.
-func markerHint(patterns []string) string {
-	names := nonBlankValues(patterns)
-	if len(names) == 0 {
-		return ""
-	}
-	return " (" + strings.Join(names, ", ") + ")"
-}
-
-type listResponse struct {
-	Items []QueueItem `json:"items"`
-	// Diagnostics explains an empty list: whether any arr instance is
-	// configured at all, whether it has ever been synced and whether the last
-	// pass failed. Existing fields stay untouched; this is a sibling key.
-	Diagnostics queueDiagnostics `json:"diagnostics"`
-}
-
-// queueDiagnostics tells an empty approval queue apart from an unconfigured,
-// never-synced or failing appliance.
-//
-// Every value comes from ONE ArrLibraryHealth read — the same store read the
-// library health endpoint uses — plus the arr.connections union the library
-// endpoint also applies, so the queue issues no HTTP call to arr and no extra
-// query per field. A freshly saved connection only gets its arr_instances row
-// on the first poll (arrsync.ensureInstance), so without that union "configured
-// but never synced" would be indistinguishable from "no instances configured".
-type queueDiagnostics struct {
-	// InstancesConfigured counts the merged arr instances: arr_instances rows
-	// plus configured arr.connections entries not yet polled, deduped by kind
-	// like the library health payload.
-	InstancesConfigured int64 `json:"instances_configured"`
-	// NeverSynced counts instances with no recorded attempt (last_attempt_at
-	// NULL): configured, but no sync pass has ever run.
-	NeverSynced int64 `json:"never_synced"`
-	// SyncFailed counts instances whose last attempt failed (last_sync_ok 0).
-	SyncFailed int64 `json:"sync_failed"`
-	// LastPassAt is the most recent SUCCESSFUL sync attempt across instances,
-	// RFC 3339 UTC, or null when nothing has ever succeeded. A failed attempt
-	// is not a pass, and a failure leaves last_sync_at (the last success)
-	// untouched, so an instance that only ever failed leaves this null.
-	LastPassAt *string `json:"last_pass_at"`
-	// CacheItems is the total cached arr library rows across all instances and
-	// both media kinds: synced but nothing matched shows up as a non-zero count
-	// with an empty queue.
-	CacheItems int64 `json:"cache_items"`
-	// HealthAvailable is false only when the health read itself failed. The
-	// counts above are then zeroed, and a client must not read that as "no
-	// instance is configured": it means nothing about the installation is
-	// known. Additive: a payload without it (older server) asserts nothing.
-	HealthAvailable bool `json:"sync_health_available"`
-	// ForceTagOverride mirrors settings.security.options
-	// .allow_force_tag_override, read through forceTagOverrideAllowed so it
-	// cannot drift from the approval gate it describes. It is a global
-	// setting, not a per-row fact, which is why it lives here rather than on
-	// QueueItem. Additive: a payload without it asserts nothing.
-	ForceTagOverride bool `json:"force_tag_override"`
-}
-
-// syncTimestampLayout is how the store writes arr_instances timestamps
-// (arr_library_sync.go): UTC, second precision, sortable as plain text.
-const syncTimestampLayout = "2006-01-02 15:04:05"
-
-// zeroedQueueDiagnostics is the shape emitted when the health read fails: the
-// queue must stay usable when the library cache is unreadable, so diagnostics
-// degrade to "nothing known" instead of failing the list. HealthAvailable stays
-// false so the UI says it could not read the health rather than asserting that
-// no arr instance is configured.
-func zeroedQueueDiagnostics() queueDiagnostics {
-	return queueDiagnostics{LastPassAt: nil}
-}
-
-// queueDiagnosticsFor derives the diagnostics from the health rows, the
-// reported cache total and the configured connection kinds.
-func queueDiagnosticsFor(rows []store.ArrInstanceHealth, cacheItems int64, configuredKinds []string) queueDiagnostics {
-	diag := queueDiagnostics{CacheItems: cacheItems, HealthAvailable: true}
-	seen := make(map[string]struct{}, len(rows)+len(configuredKinds))
-	// Timestamps compare as text: the store writes one fixed sortable layout.
-	lastPass := ""
-	for _, row := range rows {
-		seen[row.Kind] = struct{}{}
-		diag.InstancesConfigured++
-		switch {
-		case !row.LastAttemptAt.Valid:
-			diag.NeverSynced++
-		case row.LastOK.Valid && !row.LastOK.Bool:
-			// A failure is not a pass: last_sync_at still holds the last
-			// success (or NULL when there never was one).
-			diag.SyncFailed++
-		}
-		if row.LastSyncAt.Valid && row.LastSyncAt.String > lastPass {
-			lastPass = row.LastSyncAt.String
-		}
-	}
-	// Configured-but-unpolled connections: no arr_instances row yet, so no
-	// attempt and nothing cached — the never-synced shape.
-	for _, kind := range configuredKinds {
-		if _, ok := seen[kind]; ok {
-			continue
-		}
-		seen[kind] = struct{}{}
-		diag.InstancesConfigured++
-		diag.NeverSynced++
-	}
-	if lastPass != "" {
-		formatted := formatSyncTimestamp(lastPass)
-		diag.LastPassAt = &formatted
-	}
-	return diag
-}
-
-// formatSyncTimestamp renders a stored timestamp as RFC 3339 UTC so the UI can
-// parse it as a time. A value in an unexpected layout is passed through rather
-// than dropped, so no history is invented or lost.
-func formatSyncTimestamp(raw string) string {
-	ts, err := time.ParseInLocation(syncTimestampLayout, raw, time.UTC)
-	if err != nil {
-		return raw
-	}
-	return ts.UTC().Format(time.RFC3339)
-}
-
-// diagnostics reads the sync health of the library cache for the queue list.
-// A store error is logged and zeroed: an unreadable library cache must not
-// make the approval queue unavailable.
-//
-// forceOverride is the caller's already-read escape-hatch value (see
-// forceTagOverrideAllowed): it is a settings fact, not a health one, so it is
-// reported even when the health read failed rather than being zeroed with the
-// counts.
-func (s *Service) diagnostics(ctx context.Context, forceOverride bool) queueDiagnostics {
-	rows, cacheItems, err := s.store.ArrLibraryHealth(ctx)
-	if err != nil {
-		slog.Default().Warn("queue list: read arr sync health",
-			"component", "queue", "error", err)
-		diag := zeroedQueueDiagnostics()
-		diag.ForceTagOverride = forceOverride
-		return diag
-	}
-	diag := queueDiagnosticsFor(rows, cacheItems, s.configuredArrKinds(ctx))
-	diag.ForceTagOverride = forceOverride
-	return diag
-}
-
-// configuredArrKinds returns the arr kinds saved in arr.connections, via the
-// same union the library health endpoint applies (arr.ConfiguredConnections),
-// so "configured" cannot mean two different things on two screens. A read or
-// decode failure is logged and swallowed for the same reason as a health read
-// failure: diagnostics are never allowed to break the queue.
-func (s *Service) configuredArrKinds(ctx context.Context) []string {
-	conns, err := arr.ConfiguredConnections(ctx, s.settings)
-	if err != nil {
-		slog.Default().Warn("queue list: read arr connections",
-			"component", "queue", "error", err)
-		return nil
-	}
-	kinds := make([]string, 0, len(conns))
-	for _, conn := range conns {
-		kinds = append(kinds, conn.Kind)
-	}
-	return kinds
-}
-
 type transitionResponse struct {
 	ID     int64  `json:"id"`
 	Status string `json:"status"`
-}
-
-func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil || s.store.DB == nil {
-		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
-		return
-	}
-	rows, err := s.store.ListPendingImportCandidates(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the approval queue")
-		return
-	}
-	// The markers are fixed (U11): the pairing, the item's donor_patterns report
-	// and the blocked reason all read the same list, taken by value so nothing
-	// in this handler can alias the package's markers.
-	patterns := DonorPatterns()
-	// Read the escape hatch once: the diagnostics report it once and the card
-	// uses it to decide whether to offer the override, so one read keeps the
-	// list and the badge on the same value. The derivation itself no longer
-	// takes it: eligibility stopped being a blocker (#48).
-	forceOverride := s.forceTagOverrideAllowed(r.Context())
-	// Read the live rule once for the whole page: a stale reason is only worth
-	// re-proving against one rule, and one read keeps every card on the same
-	// settings snapshot.
-	gateRule := s.currentGateRule(r.Context())
-	items := make([]QueueItem, 0, len(rows))
-	for _, row := range rows {
-		row = s.projectTargetEligibility(gateRule, row)
-		donors, donorErr := pairDonors(row.TargetPath, patterns)
-		matchState, matchReason, matchBlocker := deriveMatchState(row, donors, donorErr, patterns)
-		item := QueueItem{
-			ID:               row.ID,
-			SourceFile:       row.SourceFilePath,
-			Filename:         row.Filename,
-			FileSize:         row.FileSize,
-			Status:           row.Status,
-			Title:            row.Title,
-			Year:             row.Year,
-			MediaType:        row.MediaType,
-			SeasonNumber:     row.SeasonNumber,
-			EpisodeNumber:    row.EpisodeNumber,
-			TargetPath:       row.TargetPath,
-			OriginalLanguage: row.OriginalLanguage,
-			AudioLanguages:   decodeLanguages(row.AudioLanguages),
-			Eligibility:      row.Eligibility,
-			MatchedTags:      row.MatchedTags,
-			MissingTags:      row.MissingTags,
-			GateReason:       row.GateReason,
-			DonorCandidates:  donors,
-			Matched:          row.Matched,
-			LibraryTitle:     row.LibraryTitle,
-			ParseConfidence:  row.ParseConfidence,
-			MatchState:       matchState,
-			MatchReason:      matchReason,
-			MatchBlocker:     matchBlocker,
-			DonorPatterns:    nonBlankValues(patterns),
-		}
-		// Post-approval rows leave the list, but when a donor was persisted
-		// (e.g. re-listing before extraction) the card must agree with it.
-		if row.DonorPath != "" {
-			for i := range item.DonorCandidates {
-				item.DonorCandidates[i].Selected = item.DonorCandidates[i].Path == row.DonorPath
-			}
-		}
-		if item.MatchedTags == nil {
-			item.MatchedTags = []string{}
-		}
-		if item.MissingTags == nil {
-			item.MissingTags = []string{}
-		}
-		items = append(items, item)
-	}
-	writeJSON(w, http.StatusOK, listResponse{Items: items, Diagnostics: s.diagnostics(r.Context(), forceOverride)})
 }
 
 // handleSearchLibrary serves the manual-match lookup: a case-insensitive title
@@ -569,18 +129,27 @@ func (s *Service) handleSearchLibrary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-// approveRequest is the optional approve body. An empty or absent body keeps
-// the arr-matched behaviour; library_cache_id supplies a manual match for a
-// queue row the automatic parse could not identify, and
+// approveTrack is one requested donor track: ffprobe's container-wide stream
+// index and the normalised language the operator saw.
+type approveTrack struct {
+	StreamIndex int    `json:"stream_index"`
+	LangISO2    string `json:"lang_iso2"`
+}
+
+// approveRequest is the approve body. Tracks is required: approval records an
+// explicit selection and there is no export-policy fallback. library_cache_id
+// supplies a manual match for a row the automatic parse could not identify, and
 // force_ignore_tag_filter carries the operator's "approve without waiting for
 // tags" intent (recorded only when the settings allow forcing).
 type approveRequest struct {
-	LibraryCacheID       int64 `json:"library_cache_id"`
-	ForceIgnoreTagFilter bool  `json:"force_ignore_tag_filter"`
+	LibraryCacheID       int64          `json:"library_cache_id"`
+	Tracks               []approveTrack `json:"tracks"`
+	ForceIgnoreTagFilter bool           `json:"force_ignore_tag_filter"`
 }
 
 // decodeApproveBody tolerates an absent/empty body and rejects malformed JSON
-// so a bad request never looks like "no manual match".
+// so a bad request never looks like "no manual match". An absent body leaves
+// Tracks empty, which handleApprove refuses.
 func decodeApproveBody(r *http.Request) (approveRequest, error) {
 	var req approveRequest
 	if r.Body == nil {
@@ -600,21 +169,24 @@ type approvedResponse struct {
 	Approved bool `json:"approved"`
 }
 
-// handleApprove records the operator's intent for a queue row: pending_approval
-// -> extracting, with the donor, the optional manual arr match and the force
-// tag override.
+// approveProbeTimeout bounds the fresh ffprobe read at approve. The donor is a
+// local watch-folder file; a hung probe must become a readable 409, not a
+// request that never answers.
+const approveProbeTimeout = 30 * time.Second
+
+// handleApprove records the operator's explicit track selection for a queue row:
+// pending_approval -> extracting. The donor is the row's own source file; no
+// donor path is accepted or stored.
 //
-// It does NOT consult the Processing Gate. Eligibility is a projection: the
-// sync job is born after the extraction has written the vault track, and that
-// birth decides queued vs held from the gate verdict of that moment
-// (extract.BirthSyncJob). An ineligible target therefore approves fine — the
-// expensive part is extraction, and it is useful before the file is tagged. A
-// 409 is left for a pair that cannot be formed at all: no matched identity, no
-// target file, an unreadable target folder, or no donor track.
+// The server re-checks every requested stream index against a fresh probe, the
+// recorded language, the donor language policy and the target/vault set
+// difference. At most one selected track is marked mux (the first requested
+// track that the target still needs); a language the vault already holds is
+// attached as a reuse entry instead of being extracted again. An empty,
+// unknown or changed selection is a 409 and the row stays pending.
 //
-// Approval is idempotent in time: a row whose extraction already bred a live
-// job answers success without re-recording intent, so a retry neither breeds a
-// second job nor resets the first one's progress.
+// It does NOT consult the Processing Gate: the job is born after extraction and
+// that birth decides queued vs held (extract.BirthSyncJob).
 func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
@@ -634,76 +206,150 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid library_cache_id")
 		return
 	}
+	if len(req.Tracks) == 0 {
+		writeError(w, http.StatusConflict, "select at least one donor track")
+		return
+	}
 
-	// A live job already owns this origin: the intent is recorded and the job's
-	// progress belongs to the worker, so a retry is a no-op success.
-	live, err := s.store.OriginHasLiveSyncJob(r.Context(), id)
+	ctx := r.Context()
+	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
 		writeQueueMutationError(w, err, "could not read the queue item")
 		return
 	}
-	if live {
-		writeJSON(w, http.StatusOK, approvedResponse{Approved: true})
+	if !found {
+		writeError(w, http.StatusNotFound, "queue item not found")
+		return
+	}
+	if summary.Status != "pending_approval" {
+		writeError(w, http.StatusConflict, "queue item is no longer pending approval")
 		return
 	}
 
-	// Resolve the donor exactly as the approval card does, then persist it with
-	// the status transition so the extractor never has to re-pair (and never
-	// mistakes the candidate file for the donor).
-	target, currentMatch, err := s.store.ImportCandidateMatchTarget(r.Context(), id)
-	if err != nil {
-		writeQueueMutationError(w, err, "could not read the queue item")
-		return
-	}
-
-	// Extraction→vault needs a media identity. A row without one may be
-	// matched manually here; otherwise approve must not proceed.
-	if currentMatch == 0 && req.LibraryCacheID == 0 {
-		writeError(w, http.StatusConflict, "no matched library target")
-		return
-	}
+	cacheID := summary.MatchedLibraryCacheID
 	if req.LibraryCacheID != 0 {
-		if currentMatch != 0 && currentMatch != req.LibraryCacheID {
+		if cacheID != 0 && cacheID != req.LibraryCacheID {
 			writeError(w, http.StatusConflict, "library target does not match the queue item's matched library")
 			return
 		}
-		cacheTarget, ok, err := s.store.LibraryCacheTarget(r.Context(), req.LibraryCacheID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not read the library target")
-			return
-		}
-		if !ok {
-			writeError(w, http.StatusNotFound, "library target not found")
-			return
-		}
-		if strings.TrimSpace(target) == "" {
-			target = cacheTarget
-		}
+		cacheID = req.LibraryCacheID
 	}
-	if strings.TrimSpace(target) == "" {
+	if cacheID == 0 {
+		writeError(w, http.StatusConflict, "no matched library target")
+		return
+	}
+	target, targetFound, err := s.store.LibraryTargetByID(ctx, cacheID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the library target")
+		return
+	}
+	if !targetFound {
+		writeError(w, http.StatusNotFound, "library target not found")
+		return
+	}
+	if target.MediaType == "episode" {
+		writeError(w, http.StatusConflict, "series donors are not yet supported")
+		return
+	}
+	if strings.TrimSpace(target.TargetPath) == "" {
 		writeError(w, http.StatusConflict, "matched library target has no target file to pair a donor with")
 		return
 	}
-	// Pair the donor exactly as the list endpoint does. The listing error is a
-	// different failure from "no matching sibling": an unreadable folder must
-	// not be reported as a missing donor.
-	donors, donorErr := pairDonors(target, DonorPatterns())
-	if donorErr != nil {
-		writeError(w, http.StatusConflict, "the target folder could not be read - check the library mount")
+
+	donorPath := strings.TrimSpace(summary.SourceFilePath)
+	if donorPath == "" {
+		writeError(w, http.StatusConflict, "the queue item has no donor file")
 		return
 	}
-	if len(donors) == 0 {
-		writeError(w, http.StatusConflict, "no donor paired: no sibling file is eligible as a donor")
+	info, err := os.Stat(donorPath)
+	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, http.StatusConflict, "the donor file is missing or unreadable")
 		return
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, approveProbeTimeout)
+	defer cancel()
+	media, err := s.prober.Probe(probeCtx, donorPath)
+	if err != nil {
+		writeError(w, http.StatusConflict, "the donor file could not be probed")
+		return
+	}
+
+	policy := s.languagesPolicy(ctx)
+	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
+		return
+	}
+	targetKnown := len(target.AudioLanguages) > 0
+	decisions := donor.Decide(media.Tracks, policy, target.OriginalLanguage, target.AudioLanguages, targetKnown, vault)
+
+	selection := make([]store.ImportTrackSelection, 0, len(req.Tracks))
+	muxAssigned := false
+	seen := make(map[int]struct{}, len(req.Tracks))
+	for _, want := range req.Tracks {
+		if _, dup := seen[want.StreamIndex]; dup {
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d was requested twice", want.StreamIndex))
+			return
+		}
+		seen[want.StreamIndex] = struct{}{}
+
+		decision, ok := decisionFor(decisions, want.StreamIndex)
+		if !ok {
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is no longer present in the file", want.StreamIndex))
+			return
+		}
+		lang := probe.ISO639_1(want.LangISO2)
+		if lang == "" {
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no usable language", want.StreamIndex))
+			return
+		}
+		if decision.Language == "" {
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no language tag", want.StreamIndex))
+			return
+		}
+		if decision.Language != lang {
+			writeError(w, http.StatusConflict,
+				fmt.Sprintf("donor track %d is now %s, not %s; refresh the donor list", want.StreamIndex, decision.Language, lang))
+			return
+		}
+		switch decision.Reason {
+		case donor.ReasonCommentary:
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is commentary", want.StreamIndex))
+			return
+		case donor.ReasonNotInDonorLanguages:
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor language %q is not in donor_languages", decision.Language))
+			return
+		}
+		if !decision.Wanted {
+			writeError(w, http.StatusConflict,
+				fmt.Sprintf("donor track %d is not wanted (%s)", want.StreamIndex, decision.Reason))
+			return
+		}
+
+		mux := decision.Mux && !muxAssigned
+		if mux {
+			muxAssigned = true
+		}
+		selection = append(selection, store.ImportTrackSelection{
+			StreamIndex:       decision.Track.Index,
+			LangISO2:          decision.Language,
+			Mux:               mux,
+			ReuseVaultTrackID: decision.ReuseVaultTrackID,
+		})
+	}
+	if len(selection) == 0 {
+		writeError(w, http.StatusConflict, "select at least one donor track")
+		return
+	}
+
 	// The override is the operator's explicit "start now": it is recorded only
 	// when the settings allow forcing at all (security.options
 	// .allow_force_tag_override, ADR-0005), so a request cannot grant itself the
 	// escape hatch.
-	force := req.ForceIgnoreTagFilter && s.forceTagOverrideAllowed(r.Context())
-	if err := s.store.ApproveImportCandidate(r.Context(), id, store.ImportApproval{
-		DonorPath:            donors[0].Path,
-		LibraryCacheID:       req.LibraryCacheID,
+	force := req.ForceIgnoreTagFilter && s.forceTagOverrideAllowed(ctx)
+	if err := s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
+		Tracks:               selection,
+		LibraryCacheID:       cacheID,
 		ForceIgnoreTagFilter: force,
 	}); err != nil {
 		writeQueueMutationError(w, err, "could not update the queue item")
@@ -712,73 +358,30 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, approvedResponse{Approved: true})
 }
 
-// currentGateRule reads target.tag_filter as the live rule for the matched
-// target. It is not a donor classifier: discovery records donors ungated
-// (ADR-0005) and only sync-job birth and the muxer enforce the gate. The rule's
-// source_mode is kept as persisted, so the projection can tell a filename
-// source from an arr-only one. It returns nil when the section cannot be read
-// or decoded: a listing must never fail because an operator's settings row is
-// unreadable, and a reason this handler cannot re-derive is worse than none.
-func (s *Service) currentGateRule(ctx context.Context) *gate.Rule {
-	if s.settings == nil {
-		return nil
+// decisionFor finds the donor decision with the requested stream index.
+func decisionFor(decisions []donor.TrackDecision, streamIndex int) (donor.TrackDecision, bool) {
+	for _, decision := range decisions {
+		if decision.Track.Index == streamIndex {
+			return decision, true
+		}
 	}
-	raw, ok, err := s.settings.Get(ctx, settings.KeyTargetTagFilter)
-	if err != nil {
-		slog.Default().Warn("queue list: read target.tag_filter",
-			"component", "queue", "error", err)
-		return nil
-	}
-	var tf settings.TargetTagFilter
-	if !ok {
-		def, _ := settings.Defaults("")[settings.KeyTargetTagFilter].(settings.TargetTagFilter)
-		tf = def
-	} else if err := json.Unmarshal(raw, &tf); err != nil {
-		slog.Default().Warn("queue list: decode target.tag_filter",
-			"component", "queue", "error", err)
-		return nil
-	}
-	rule := gate.RuleFromTagFilter(tf)
-	return &rule
+	return donor.TrackDecision{}, false
 }
 
-// projectTargetEligibility projects a queue row's gate card from its matched
-// target, never from the donor (ADR-0005: targets are gated, donors are not).
-//
-// Eligibility is the arr_library_cache status the store already joined; this
-// function only degrades it to missing_target when there is no target to be
-// eligible, and derives the filename tag lists live so a broken pattern (#155)
-// explains itself on the card without a stored verdict. A target that is no
-// longer a regular file is missing_target with no tags and no reason, because
-// no verdict is evidence about a file that is gone.
-//
-// When the rule's source includes the filename, the tags and reason come from
-// classifying the matched target's basename. For source_mode=arr they are left
-// empty: the filename source is inactive, and a false "missing filename tag"
-// would misstate why the target waits. A nil rule (unreadable settings) leaves
-// the cache status in place and the tag lists empty.
-//
-// The table is never written from here: a GET does not persist.
-func (s *Service) projectTargetEligibility(rule *gate.Rule, row store.ImportCandidateSummary) store.ImportCandidateSummary {
-	row.MatchedTags = []string{}
-	row.MissingTags = []string{}
-	row.GateReason = ""
-	if !row.Matched || strings.TrimSpace(row.TargetPath) == "" {
-		row.Eligibility = string(gate.StatusMissingTarget)
-		return row
+// languagesPolicy reads languages.policy, falling back to the shipped defaults
+// when the section is missing or unreadable. The donor selection must never
+// become unavailable because a settings row cannot be decoded.
+func (s *Service) languagesPolicy(ctx context.Context) settings.LanguagesPolicy {
+	if s.settings != nil {
+		raw, ok, err := s.settings.Get(ctx, settings.KeyLanguagesPolicy)
+		if err == nil && ok {
+			var policy settings.LanguagesPolicy
+			if json.Unmarshal(raw, &policy) == nil {
+				return policy
+			}
+		}
 	}
-	if info, err := os.Stat(row.TargetPath); err != nil || !info.Mode().IsRegular() {
-		row.Eligibility = string(gate.StatusMissingTarget)
-		return row
-	}
-	if rule == nil || rule.SourceMode == gate.SourceArr {
-		return row
-	}
-	fresh := rule.FilenameOnly().Classify(filepath.Base(row.TargetPath))
-	row.MatchedTags = fresh.Matched
-	row.MissingTags = fresh.Missing
-	row.GateReason = fresh.Reason
-	return row
+	return settings.DefaultLanguagesPolicy()
 }
 
 // forceTagOverrideAllowed reports whether security.options.allow_force_tag_override
@@ -807,6 +410,8 @@ func writeQueueMutationError(w http.ResponseWriter, err error, message string) {
 	switch {
 	case errors.Is(err, store.ErrImportCandidateNotFound), errors.Is(err, store.ErrLibraryCacheNotFound):
 		writeError(w, http.StatusNotFound, "queue item not found")
+	case errors.Is(err, store.ErrImportCandidateNoTracks):
+		writeError(w, http.StatusConflict, "select at least one donor track")
 	case errors.Is(err, store.ErrImportCandidateState):
 		writeError(w, http.StatusConflict, "queue item is no longer pending approval")
 	case errors.Is(err, store.ErrImportCandidateMatchMismatch):
@@ -852,88 +457,6 @@ func (s *Service) handleReject(w http.ResponseWriter, r *http.Request) {
 			"component", "queue", "queue_id", id, "error", err)
 	}
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: "ignored"})
-}
-
-// pairDonors lists regular sibling files of targetPath whose basename matches
-// one of patterns. The first match (name order) is marked selected so the
-// approval card arrives pre-selected.
-//
-// A non-nil error means the containing folder could not be listed at all
-// (unmounted library, permission denial), which is not the same as listing it
-// and finding no matching sibling: callers must word the two cases differently
-// instead of blaming the absence of a donor. An empty target path or an empty
-// pattern list is not an error — there is simply nothing to pair.
-func pairDonors(targetPath string, patterns []string) ([]DonorCandidate, error) {
-	out := []DonorCandidate{}
-	if strings.TrimSpace(targetPath) == "" || len(patterns) == 0 {
-		return out, nil
-	}
-	dir := filepath.Dir(targetPath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return out, fmt.Errorf("queue: list donor folder %s: %w", dir, err)
-	}
-	targetName := filepath.Base(targetPath)
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || entry.Name() == targetName {
-			continue
-		}
-		if matchesDonorPattern(entry.Name(), patterns) {
-			names = append(names, entry.Name())
-		}
-	}
-	sort.Slice(names, func(i, j int) bool {
-		return strings.ToLower(names[i]) < strings.ToLower(names[j])
-	})
-	for i, name := range names {
-		full := filepath.Join(dir, name)
-		var size int64
-		if info, err := os.Stat(full); err == nil {
-			size = info.Size()
-		}
-		out = append(out, DonorCandidate{
-			Filename: name,
-			Path:     full,
-			Size:     size,
-			Selected: i == 0,
-		})
-	}
-	return out, nil
-}
-
-// matchesDonorPattern reports whether filename matches any pattern. Matching is
-// case-insensitive. A pattern containing '*' is treated as a glob, otherwise it
-// is a substring match, so the default "PL.DUB" finds release names reliably.
-func matchesDonorPattern(filename string, patterns []string) bool {
-	lower := strings.ToLower(filename)
-	for _, pattern := range patterns {
-		p := strings.ToLower(strings.TrimSpace(pattern))
-		if p == "" {
-			continue
-		}
-		if strings.Contains(p, "*") {
-			if ok, err := path.Match(p, lower); err == nil && ok {
-				return true
-			}
-			continue
-		}
-		if strings.Contains(lower, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func decodeLanguages(raw string) []string {
-	out := []string{}
-	if strings.TrimSpace(raw) == "" {
-		return out
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []string{}
-	}
-	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

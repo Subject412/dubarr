@@ -58,71 +58,104 @@ func queueRow(t *testing.T, s *Store, ctx context.Context, id int64) (status, me
 	return status, message
 }
 
-func TestSetImportCandidateDonor(t *testing.T) {
+func TestApproveImportCandidateRecordsExplicitTracks(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
-	donor := "/w/Minions PL.DUB 1080p.mkv"
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
+		`{"force_ignore_tag_filter":true,"donor":"/w/legacy.mkv"}`, id); err != nil {
+		t.Fatalf("seed parsed_raw_json: %v", err)
+	}
 
-	if err := s.SetImportCandidateDonor(ctx, id, donor); err != nil {
-		t.Fatalf("SetImportCandidateDonor: %v", err)
+	selection := []ImportTrackSelection{
+		{StreamIndex: 1, LangISO2: "pl", Mux: true},
+		{StreamIndex: 2, LangISO2: "en"},
+	}
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: selection}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
 	}
 	if status, _ := queueRow(t, s, ctx, id); status != "extracting" {
 		t.Fatalf("status = %q, want extracting", status)
 	}
-	job, ok, err := s.NextImportExtraction(ctx)
-	if err != nil || !ok {
-		t.Fatalf("NextImportExtraction = (ok=%v, err=%v), want a job", ok, err)
-	}
-	if job.DonorPath != donor {
-		t.Errorf("DonorPath = %q, want %q", job.DonorPath, donor)
-	}
 
-	// The transition is one-shot: a row that already left pending_approval
-	// cannot be re-paired.
-	if err := s.SetImportCandidateDonor(ctx, id, "/w/other.mkv"); !errors.Is(err, ErrImportCandidateState) {
-		t.Errorf("second SetImportCandidateDonor error = %v, want ErrImportCandidateState", err)
-	}
-	if err := s.SetImportCandidateDonor(ctx, 4242, donor); !errors.Is(err, ErrImportCandidateNotFound) {
-		t.Errorf("unknown id error = %v, want ErrImportCandidateNotFound", err)
-	}
-	if err := s.SetImportCandidateDonor(ctx, id, "  "); err == nil {
-		t.Error("empty donor path accepted")
-	}
-}
-
-// TestSetImportCandidateDonorPreservesParsePayload pins the additive JSON
-// contract: the donor member is written next to whatever an existing payload
-// already holds, and no unrelated member is lost.
-func TestSetImportCandidateDonorPreservesParsePayload(t *testing.T) {
-	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
-	id := ids["/w/candidate.mkv"]
-	if _, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`, `{"release":"x"}`, id); err != nil {
-		t.Fatalf("seed parsed_raw_json: %v", err)
-	}
-	if err := s.SetImportCandidateDonor(ctx, id, "/w/donor PL.DUB.mkv"); err != nil {
-		t.Fatalf("SetImportCandidateDonor: %v", err)
-	}
-
-	var raw string
+	var selectedRaw, raw string
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
-		t.Fatalf("read parsed_raw_json: %v", err)
+		`SELECT selected_exports_json, parsed_raw_json FROM import_queue WHERE id = ?`, id).
+		Scan(&selectedRaw, &raw); err != nil {
+		t.Fatalf("read row: %v", err)
 	}
+	var got []ImportTrackSelection
+	if err := json.Unmarshal([]byte(selectedRaw), &got); err != nil {
+		t.Fatalf("selected_exports_json is not an array: %v (%s)", err, selectedRaw)
+	}
+	if len(got) != 2 || got[0] != selection[0] || got[1] != selection[1] {
+		t.Errorf("selection = %+v, want %+v", got, selection)
+	}
+
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		t.Fatalf("parsed_raw_json is not an object: %v (%s)", err, raw)
 	}
-	if got := string(doc["release"]); got != `"x"` {
-		t.Errorf("release member = %s, want it preserved", got)
+	if _, ok := doc["donor"]; ok {
+		t.Errorf("donor member survived approval: %s", raw)
 	}
-	var donor string
-	if err := json.Unmarshal(doc["donor"], &donor); err != nil {
-		t.Fatalf("donor member missing: %v (%s)", err, raw)
+	if string(doc[forceJSONKey]) != "true" {
+		t.Errorf("force member = %s, want it preserved", doc[forceJSONKey])
 	}
-	if donor != "/w/donor PL.DUB.mkv" {
-		t.Errorf("donor = %q, want the approved donor", donor)
+
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v), want a job", ok, err)
 	}
+	if len(job.SelectedTracks) != 2 || job.SelectedTracks[0] != selection[0] || job.SelectedTracks[1] != selection[1] {
+		t.Errorf("job selection = %+v, want %+v", job.SelectedTracks, selection)
+	}
+}
+
+func TestApproveImportCandidateRejectsEmptyTracks(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
+	id := ids["/w/candidate.mkv"]
+
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{}); !errors.Is(err, ErrImportCandidateNoTracks) {
+		t.Fatalf("empty selection error = %v, want ErrImportCandidateNoTracks", err)
+	}
+	if status, _ := queueRow(t, s, ctx, id); status != "pending_approval" {
+		t.Errorf("status after rejected approval = %q, want pending_approval", status)
+	}
+}
+
+func TestApproveImportCandidateGuardIsUnchanged(t *testing.T) {
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}
+	for _, status := range []string{"completed", "ignored", "extracting"} {
+		t.Run(status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": status})
+			id := ids["/w/candidate.mkv"]
+			if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks}); !errors.Is(err, ErrImportCandidateState) {
+				t.Fatalf("error = %v, want ErrImportCandidateState", err)
+			}
+			if got, _ := queueRow(t, s, ctx, id); got != status {
+				t.Errorf("status = %q after refused approve, want %q", got, status)
+			}
+		})
+	}
+
+	t.Run("double approve is a conflict", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
+		id := ids["/w/candidate.mkv"]
+		if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks}); err != nil {
+			t.Fatalf("first approve: %v", err)
+		}
+		if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks}); !errors.Is(err, ErrImportCandidateState) {
+			t.Fatalf("second approve error = %v, want ErrImportCandidateState", err)
+		}
+	})
+
+	t.Run("unknown id is not found", func(t *testing.T) {
+		s, ctx, _ := extractionFixture(t, nil)
+		if err := s.ApproveImportCandidate(ctx, 4242, ImportApproval{Tracks: tracks}); !errors.Is(err, ErrImportCandidateNotFound) {
+			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+		}
+	})
 }
 
 func TestNextImportExtraction(t *testing.T) {
@@ -167,8 +200,8 @@ func TestNextImportExtraction(t *testing.T) {
 			if job.FileSize != 1024 {
 				t.Errorf("FileSize = %d, want 1024", job.FileSize)
 			}
-			if job.SelectedExports != "[]" {
-				t.Errorf("SelectedExports = %q, want the schema default []", job.SelectedExports)
+			if len(job.SelectedTracks) != 0 {
+				t.Errorf("SelectedTracks = %+v, want the schema default []", job.SelectedTracks)
 			}
 			// Drain the row so the next case sees the following one.
 			if err := s.FinishImportExtraction(ctx, job.ID, "completed", ""); err != nil {
@@ -176,6 +209,45 @@ func TestNextImportExtraction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNextImportExtractionDecodesSelectedTracks(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+	id := ids["/w/donor.mkv"]
+	want := `[{"stream_index":1,"lang_iso2":"pl","mux":true,"reuse_vault_track_id":0},{"stream_index":3,"lang_iso2":"en","mux":false,"reuse_vault_track_id":7}]`
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET selected_exports_json = ? WHERE id = ?`, want, id); err != nil {
+		t.Fatalf("seed selection: %v", err)
+	}
+
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
+	}
+	if len(job.SelectedTracks) != 2 {
+		t.Fatalf("SelectedTracks = %+v, want 2", job.SelectedTracks)
+	}
+	if got := job.SelectedTracks[0]; got.StreamIndex != 1 || got.LangISO2 != "pl" || !got.Mux {
+		t.Errorf("first selection = %+v", got)
+	}
+	if got := job.SelectedTracks[1]; got.StreamIndex != 3 || got.LangISO2 != "en" || got.Mux || got.ReuseVaultTrackID != 7 {
+		t.Errorf("second selection = %+v", got)
+	}
+
+	t.Run("malformed JSON yields an empty selection", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET selected_exports_json = '{not json' WHERE id = ?`, ids["/w/donor.mkv"]); err != nil {
+			t.Fatalf("seed malformed selection: %v", err)
+		}
+		job, ok, err := s.NextImportExtraction(ctx)
+		if err != nil || !ok {
+			t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
+		}
+		if len(job.SelectedTracks) != 0 {
+			t.Errorf("SelectedTracks = %+v, want an empty selection", job.SelectedTracks)
+		}
+	})
 }
 
 func TestClaimImportExtraction(t *testing.T) {

@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/Subject412/dubarr/backend/internal/gate"
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	"github.com/Subject412/dubarr/backend/internal/watch"
@@ -17,20 +18,17 @@ import (
 // WatchFileCandidate is the import_queue row attached to one watch-folder file.
 // Its ID is the candidate the existing approve/reject/match routes act on.
 //
-// MatchState/MatchReason/MatchBlocker are populated only for a pending_approval
-// row, using the same projection and derivation as GET /api/queue, so they
-// answer "would approve accept this row". For every other status they stay
-// empty: that row is not approvable and its match is not being re-derived.
+// State/StateReason are the donor state projection. Phase 4 keeps this
+// structural (status, identity, series, target); Phase 5 adds the probe and the
+// per-track table to this same listing.
 type WatchFileCandidate struct {
 	ID     int64  `json:"id"`
 	Status string `json:"status"`
 	// Matched reports whether the row carries an arr library identity.
 	Matched bool `json:"matched"`
-	// MatchState/MatchReason/MatchBlocker are the approve-readiness verdict,
-	// pending rows only.
-	MatchState   string `json:"match_state"`
-	MatchReason  string `json:"match_reason"`
-	MatchBlocker string `json:"match_blocker"`
+	// State/StateReason are the donor state and its short human sentence.
+	State       string `json:"state"`
+	StateReason string `json:"state_reason"`
 
 	LibraryTitle  string `json:"library_title"`
 	Year          int    `json:"year"`
@@ -117,11 +115,6 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 		byPath[row.SourceFilePath] = row
 	}
 
-	// The gate rule is read once for the whole response, exactly like
-	// GET /api/queue: one settings snapshot, no per-file settings read.
-	patterns := DonorPatterns()
-	gateRule := s.currentGateRule(r.Context())
-
 	items := make([]WatchFileItem, 0, len(files))
 	for _, file := range files {
 		item := WatchFileItem{
@@ -131,7 +124,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: file.ModTime.UTC().Format(time.RFC3339),
 		}
 		if row, ok := byPath[file.Path]; ok {
-			item.Candidate = s.watchFileCandidate(gateRule, patterns, row)
+			item.Candidate = s.watchFileCandidate(row)
 		}
 		items = append(items, item)
 	}
@@ -160,14 +153,15 @@ func (s *Service) watchDir(r *http.Request) (string, error) {
 	return strings.TrimSpace(paths.WatchDir), nil
 }
 
-// watchFileCandidate projects one queue row onto the listing shape. Only a
-// pending_approval row runs the gate/donor derivation; every other status shows
-// its own status without a match verdict, because approve would refuse it.
-func (s *Service) watchFileCandidate(rule *gate.Rule, patterns []string, row store.ImportCandidateSummary) *WatchFileCandidate {
+// watchFileCandidate projects one queue row onto the listing shape.
+func (s *Service) watchFileCandidate(row store.ImportCandidateSummary) *WatchFileCandidate {
+	state, reason := s.donorStateFor(row)
 	candidate := &WatchFileCandidate{
 		ID:              row.ID,
 		Status:          row.Status,
 		Matched:         row.Matched,
+		State:           string(state),
+		StateReason:     reason,
 		LibraryTitle:    row.LibraryTitle,
 		Year:            row.Year,
 		MediaType:       row.MediaType,
@@ -179,13 +173,65 @@ func (s *Service) watchFileCandidate(rule *gate.Rule, patterns []string, row sto
 	if strings.TrimSpace(row.TargetPath) != "" {
 		candidate.TargetFilename = filepath.Base(row.TargetPath)
 	}
-	if row.Status == "pending_approval" {
-		projected := s.projectTargetEligibility(rule, row)
-		donors, donorErr := pairDonors(projected.TargetPath, patterns)
-		candidate.MatchState, candidate.MatchReason, candidate.MatchBlocker =
-			deriveMatchState(projected, donors, donorErr, patterns)
-	}
 	return candidate
+}
+
+// donorStateFor projects the donor state of one row. It is the one shared
+// projection handleMatch and the listing use, so the two can never disagree.
+//
+// Phase 4 answer: persisted status is terminal/approved, otherwise identity,
+// series and target decide. The probe and the per-track table arrive with the
+// Phase 5 listing; a matched movie with a target is approvable now because the
+// donor is the dropped file.
+func (s *Service) donorStateFor(row store.ImportCandidateSummary) (donor.State, string) {
+	if row.Status != "pending_approval" {
+		state := donor.Derive(donor.Observation{HasRow: true, Status: row.Status})
+		return state, statusReason(state, row)
+	}
+	if !row.Matched {
+		switch donor.IdentityOutcome(row.IdentityOutcome) {
+		case donor.IdentityNotInLibrary:
+			return donor.StateNotInLibrary, "Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item."
+		case donor.IdentityExact:
+			// Identity proved but the row lost its match; the next read shows it.
+		default:
+			return donor.StateNotIdentified, "arr has not proved a title; identify it or match it manually."
+		}
+	}
+	parsedType := row.ParsedMediaType
+	if parsedType == "" {
+		parsedType = row.MediaType
+	}
+	if parsedType == "episode" || parsedType == "series" {
+		return donor.StateSeriesUnsupported, "Series donors are not yet supported. This file stays in the queue; reject it to clear it."
+	}
+	if strings.TrimSpace(row.TargetPath) == "" {
+		return donor.StateTargetMissing, "The matched target file is missing; refresh the library."
+	}
+	info, err := os.Stat(row.TargetPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return donor.StateTargetMissing, "The matched target file is missing; refresh the library."
+	}
+	return donor.StateReady, "Ready to approve."
+}
+
+// statusReason is the short sentence for a post-approval or terminal state.
+func statusReason(state donor.State, row store.ImportCandidateSummary) string {
+	switch state {
+	case donor.StateApproved:
+		return "Approved; the extraction worker is acting on it."
+	case donor.StateCompleted:
+		return "Completed."
+	case donor.StateFailed:
+		if strings.TrimSpace(row.ErrorMessage) != "" {
+			return row.ErrorMessage
+		}
+		return "Failed."
+	case donor.StateRejected:
+		return "Rejected."
+	default:
+		return "arr has not proved a title; identify it or match it manually."
+	}
 }
 
 // scanWarning renders per-file walk errors as one human sentence. The listing

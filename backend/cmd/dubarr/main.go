@@ -871,21 +871,19 @@ func loadArrSyncInterval(ctx context.Context, st *settings.Store) (time.Duration
 	return time.Duration(opts.PollIntervalSec) * time.Second, nil
 }
 
-// newVaultHook adapts vault.Writer to extract.VaultHook: one Write per staged
-// track, all sharing a Donor Group UUID so sibling tracks stay linked.
+// newVaultHook adapts vault.Writer to extract.VaultHook: one Write per extracted
+// staged track, all sharing a Donor Group UUID so sibling tracks stay linked.
 //
-// It is also the only place a sync job is born (#48). Approval records intent
-// and cannot create the row — sync_mux_jobs.target_track_id is NOT NULL and
-// references the vault track this hook has just archived — so the job is created
-// here, from the archived entry, with the queue row's force flag and matched
-// library target. The gate is consulted at that birth (extract.BirthSyncJob):
-// an eligible pair is born queued, an ineligible one born held with a reason and
-// promoted later by the release projection.
+// Reuse entries are not written again: the approval already found an existing
+// vault track for that language, so the hook only verifies it belongs to the same
+// vault_media and uses it to birth the job. Archive-only approvals (no mux entry)
+// archive what was extracted and return without a sync job.
 //
-// The approval pairs one donor with one target, so exactly one job is bred per
-// queue row: the first archived track is the one the export policy selected for
-// the target, and the sibling tracks it also archived are references, never
-// muxed on their own.
+// The job is created here, from the one mux entry (extracted or reused), with the
+// queue row's force flag and matched library target. The gate is consulted at
+// that birth (extract.BirthSyncJob): an eligible pair is born queued, an
+// ineligible one born held with a reason and promoted later by the release
+// projection.
 func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings.Store) extract.VaultHook {
 	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
 		media, baseName, err := vaultMediaFor(job)
@@ -896,7 +894,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		if err != nil {
 			return err
 		}
-		var first *vault.Entry
+		staged := make(map[int]*vault.Entry, len(tracks))
 		for _, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
 				StagedPath:        track.Path,
@@ -918,13 +916,48 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 			if err != nil {
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
 			}
-			if first == nil {
-				first = entry
-			}
+			staged[track.StreamIndex] = entry
 		}
-		if first == nil {
+
+		mux := muxSelection(job.SelectedTracks)
+		if mux == nil {
+			// Archive-only: every selected track is a vault reference and nothing
+			// is muxed. No sync job is born.
 			return nil
 		}
+
+		var (
+			vaultTrackID  int64
+			vaultLangISO2 string
+		)
+		if mux.ReuseVaultTrackID != 0 {
+			mediaID, err := st.EnsureVaultMedia(ctx, media)
+			if err != nil {
+				return fmt.Errorf("birth sync job for queue row %d: read vault media: %w", job.ID, err)
+			}
+			rec, ok, err := st.VaultTrackByID(ctx, mux.ReuseVaultTrackID)
+			if err != nil {
+				return fmt.Errorf("birth sync job for queue row %d: read reuse track: %w", job.ID, err)
+			}
+			if !ok {
+				return fmt.Errorf("birth sync job for queue row %d: reuse vault track %d is gone", job.ID, mux.ReuseVaultTrackID)
+			}
+			if rec.VaultMediaID != mediaID {
+				return fmt.Errorf("birth sync job for queue row %d: reuse vault track %d belongs to another media", job.ID, mux.ReuseVaultTrackID)
+			}
+			if !strings.EqualFold(rec.LangISO2, mux.LangISO2) {
+				return fmt.Errorf("birth sync job for queue row %d: reuse vault track %d is %s, not %s",
+					job.ID, mux.ReuseVaultTrackID, rec.LangISO2, mux.LangISO2)
+			}
+			vaultTrackID, vaultLangISO2 = rec.ID, rec.LangISO2
+		} else {
+			entry, ok := staged[mux.StreamIndex]
+			if !ok {
+				return fmt.Errorf("birth sync job for queue row %d: no staged track for stream index %d", job.ID, mux.StreamIndex)
+			}
+			vaultTrackID, vaultLangISO2 = entry.ID, entry.LanguageISO2
+		}
+
 		// A birth failure fails the queue row instead of leaving an archived
 		// track with no job to mux it: the intent was approved, and a silent
 		// half-import would only surface as a dub nobody can find.
@@ -932,11 +965,22 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		if err != nil {
 			return fmt.Errorf("birth sync job for queue row %d: %w", job.ID, err)
 		}
-		if _, err := extract.BirthSyncJob(ctx, st, rule, job, first.ID, first.LanguageISO2); err != nil {
+		if _, err := extract.BirthSyncJob(ctx, st, rule, job, vaultTrackID, vaultLangISO2); err != nil {
 			return err
 		}
 		return nil
 	}
+}
+
+// muxSelection returns the one selection entry marked for muxing, or nil for an
+// archive-only approval.
+func muxSelection(tracks []store.ImportTrackSelection) *store.ImportTrackSelection {
+	for i := range tracks {
+		if tracks[i].Mux {
+			return &tracks[i]
+		}
+	}
+	return nil
 }
 
 // vaultMediaFor derives the vault catalogue row and archive stem from the

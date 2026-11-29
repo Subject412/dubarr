@@ -179,8 +179,8 @@ func TestWatchFilesCandidateStatuses(t *testing.T) {
 		if item.Candidate.ID != wantID || item.Candidate.Status != wantStatus {
 			t.Errorf("%s candidate = %+v, want id %d status %q", item.Path, item.Candidate, wantID, wantStatus)
 		}
-		if item.Candidate.MatchState != "" || item.Candidate.MatchReason != "" || item.Candidate.MatchBlocker != "" {
-			t.Errorf("%s non-pending row carries a match verdict: %+v", item.Path, item.Candidate)
+		if item.Candidate.State == "" || item.Candidate.StateReason == "" {
+			t.Errorf("%s candidate lacks a donor state: %+v", item.Path, item.Candidate)
 		}
 	}
 }

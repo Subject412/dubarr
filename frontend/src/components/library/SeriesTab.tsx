@@ -4,7 +4,15 @@ import { useQuery } from '@tanstack/react-query'
 import { Alert, Button, Card, Input, Select, Spinner } from '../ui'
 import { cn } from '../../lib/cn'
 import { useDebouncedValue, queryKeys } from '../../lib/hooks'
-import { basename, libraryItemHref, rescanLibraryItem, rescanLibrarySeries } from '../../lib/library'
+import {
+  basename,
+  emptyRootDetail,
+  emptyRootMessage,
+  libraryItemHref,
+  rescanLibraryItem,
+  rescanLibrarySeries,
+  type LibraryHealthResponse,
+} from '../../lib/library'
 import { api } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
 import { useRowRescan } from './useRowRescan'
@@ -245,8 +253,18 @@ function SeasonsPanel({ seriesId }: { seriesId: number }) {
  * and a season into its episodes. Every level is its own request, paging is the
  * server's, and nothing is grouped in the browser — which is what keeps a
  * 12 000-episode library inside one screen's worth of data.
+ *
+ * `health` is the page's own read (the same query the strip shows). It says
+ * whether the rest of the library holds series, so an empty root tab is not
+ * mistaken for an empty (or unconfigured) Sonarr.
  */
-export function SeriesTab({ root }: { root: string }) {
+export function SeriesTab({
+  root,
+  health,
+}: {
+  root: string
+  health: LibraryHealthResponse | undefined
+}) {
   const [search, setSearch] = useState('')
   const debouncedSearch = useDebouncedValue(search, 250)
   const [pageSize, setPageSize] = useState(SERIES_PAGE_SIZE)
@@ -342,12 +360,18 @@ export function SeriesTab({ root }: { root: string }) {
                   </Button>
                 </div>
               </>
+            ) : (health?.cache_series ?? 0) > 0 ? (
+              <>
+                <p className="text-sm font-medium text-zinc-200">
+                  {emptyRootMessage('sonarr', root)}
+                </p>
+                <p className="mt-1 text-sm text-zinc-500">{emptyRootDetail('sonarr')}</p>
+              </>
             ) : (
               <>
                 <p className="text-sm font-medium text-zinc-200">Nothing here yet</p>
                 <p className="mt-1 text-sm text-zinc-500">
-                  No TV shows have been synced from Sonarr yet. Add a Sonarr connection under
-                  Settings and run a sync, and the series will appear here.
+                  No series have been mirrored from Sonarr yet. Run a sync to read this library.
                 </p>
               </>
             )}

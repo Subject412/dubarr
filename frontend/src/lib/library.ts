@@ -187,6 +187,25 @@ export function noRootsMessage(kind: LibraryKind): string {
 }
 
 /**
+ * The empty copy for one root tab. A root tab is a filter over the library, so
+ * an empty tab says "none here" — never "the library is empty" and never "no
+ * connection is configured". The page shell has already ruled both of those out
+ * before it renders a tab.
+ */
+export function emptyRootMessage(kind: LibraryKind, path: string): string {
+  const noun = kind === 'radarr' ? 'movies' : 'series'
+  return path === ''
+    ? `No ${noun} without a recorded root folder`
+    : `No ${noun} under this root folder`
+}
+
+/** The line under [emptyRootMessage]: the rest of the library is one tab away. */
+export function emptyRootDetail(kind: LibraryKind): string {
+  const noun = kind === 'radarr' ? 'movies' : 'series'
+  return `The library has ${noun} in another root folder — switch tabs to see them.`
+}
+
+/**
  * "Open in Radarr/Sonarr": the saved connection's `base_url`, normalised.
  *
  * No item path is built. Both products route a title by a slug

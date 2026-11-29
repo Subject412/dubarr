@@ -3,7 +3,7 @@ import { Alert, PageHeader, Spinner } from '../../components/ui'
 import { HealthStrip } from '../../components/library/HealthStrip'
 import { RootTabs } from '../../components/library/RootTabs'
 import { SeriesTab } from '../../components/library/SeriesTab'
-import { useLibraryRoots } from '../../lib/hooks'
+import { useLibraryHealth, useLibraryRoots } from '../../lib/hooks'
 import {
   arrSettingsHref,
   invisibleRootMessage,
@@ -18,6 +18,8 @@ import {
  */
 export function SonarrPage() {
   const roots = useLibraryRoots('sonarr')
+  // The tab below reads the same cache entry for its empty states; one query.
+  const health = useLibraryHealth()
   const [params, setParams] = useSearchParams()
 
   const instance = roots.data
@@ -113,7 +115,7 @@ export function SonarrPage() {
                   <Alert tone="warning">{invisibleRootMessage('sonarr')}</Alert>
                 </div>
               )}
-              <SeriesTab root={active?.path ?? ''} />
+              <SeriesTab root={active?.path ?? ''} health={health.data} />
             </div>
           </>
         )

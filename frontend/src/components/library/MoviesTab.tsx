@@ -8,6 +8,8 @@ import { EligibilityBadge } from './EligibilityBadge'
 import { useRowRescan } from './useRowRescan'
 import {
   basename,
+  emptyRootDetail,
+  emptyRootMessage,
   firstSyncError,
   libraryEligibilityOptions,
   libraryEmptyState,
@@ -66,23 +68,26 @@ function languagesText(codes: string[]): string {
 /**
  * Empty states the list can show. `filtered_page` is local to this tab: the
  * Eligibility control narrows the page the server already returned, so an
- * empty page says nothing about the rest of the library.
+ * empty page says nothing about the rest of the library. `empty_root` is the
+ * same idea for the tab: a root with no titles is not an empty library.
  */
-type MovieEmptyState = LibraryEmptyState | 'filtered_page'
+type MovieEmptyState = LibraryEmptyState | 'filtered_page' | 'empty_root'
 
 /**
  * Copy for the mutually exclusive empty states of the movie list. `state`
- * comes from [libraryEmptyState] plus the page-local `filtered_page`, so a
- * search that hides existing rows reads differently from a library that has
- * never been synced — and a page emptied by Eligibility never claims the
- * library has no matches.
+ * comes from [libraryEmptyState] plus the two page-local states, so a search
+ * that hides existing rows reads differently from a library that has never been
+ * synced — and a tab emptied by its root folder never claims the sync returned
+ * nothing.
  */
 function EmptyState({
   state,
+  root,
   instances,
   onClearFilters,
 }: {
   state: MovieEmptyState
+  root: string
   instances: LibraryHealthInstance[]
   onClearFilters: () => void
 }) {
@@ -130,6 +135,15 @@ function EmptyState({
         <p className="mt-1 text-sm text-zinc-500">
           {detail || 'Check the Radarr and Sonarr connections under Settings and run a sync again.'}
         </p>
+      </div>
+    )
+  }
+
+  if (state === 'empty_root') {
+    return (
+      <div className="py-8 text-center">
+        <p className="text-sm font-medium text-zinc-200">{emptyRootMessage('radarr', root)}</p>
+        <p className="mt-1 text-sm text-zinc-500">{emptyRootDetail('radarr')}</p>
       </div>
     )
   }
@@ -315,6 +329,12 @@ export function MoviesTab({
       filtersActive: query !== '',
       total,
     })
+    // The page always shows one root tab, so an empty list is an empty tab.
+    // When the mirror holds movies under another root, "the last sync returned
+    // no titles" would be false — say the tab is empty instead.
+    if (emptyState === 'empty_library' && health.cache_movies > 0) {
+      emptyState = 'empty_root'
+    }
   }
 
   const clearFilters = () => {
@@ -386,7 +406,12 @@ export function MoviesTab({
         {movies.error && <Alert>Could not load the library: {movies.error.message}</Alert>}
 
         {!movies.isLoading && !movies.error && rows.length === 0 && emptyState && (
-          <EmptyState state={emptyState} instances={instances} onClearFilters={clearFilters} />
+          <EmptyState
+            state={emptyState}
+            root={root}
+            instances={instances}
+            onClearFilters={clearFilters}
+          />
         )}
 
         {rows.length > 0 && (

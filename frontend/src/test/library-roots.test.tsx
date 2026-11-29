@@ -1,7 +1,13 @@
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import type { LibraryMovieResource, LibraryRootsResponse, LibrarySeriesResource } from '../lib/api'
+import type {
+  LibraryHealthInstance,
+  LibraryHealthResponse,
+  LibraryMovieResource,
+  LibraryRootsResponse,
+  LibrarySeriesResource,
+} from '../lib/api'
 import { RadarrPage } from '../pages/library/Radarr'
 import { SonarrPage } from '../pages/library/Sonarr'
 import {
@@ -51,8 +57,24 @@ function seriesResource(overrides: Partial<LibrarySeriesResource> = {}): Library
   }
 }
 
+/** One sync instance, last attempted and successful — the "synced" half of health. */
+function syncedInstance(kind: 'radarr' | 'sonarr'): LibraryHealthInstance {
+  return {
+    kind,
+    name: kind === 'radarr' ? 'Radarr' : 'Sonarr',
+    enabled: true,
+    last_sync_at: '2026-11-25 09:30:00',
+    last_attempt_at: '2026-11-25 09:30:00',
+    last_ok: true,
+    last_error: '',
+    items_seen: 1,
+  }
+}
+
 type RootsFixtures = {
   roots: LibraryRootsResponse
+  /** What GET /api/library/health serves; the default is an empty library. */
+  health?: Partial<LibraryHealthResponse>
   /** Movies the Radarr list serves, keyed by the tab's rootFolder value. */
   moviesByRoot?: Record<string, LibraryMovieResource[]>
   /** Series the Sonarr list serves, keyed by the tab's rootFolder value. */
@@ -60,7 +82,7 @@ type RootsFixtures = {
 }
 
 /** Fetch mock for the two mirror pages; anything else is a 404. */
-function mockMirror({ roots, moviesByRoot = {}, seriesByRoot = {} }: RootsFixtures) {
+function mockMirror({ roots, health, moviesByRoot = {}, seriesByRoot = {} }: RootsFixtures) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), 'http://localhost')
     if (url.pathname === '/api/library/roots') return jsonResponse(roots)
@@ -71,6 +93,7 @@ function mockMirror({ roots, moviesByRoot = {}, seriesByRoot = {} }: RootsFixtur
         cache_movies: 0,
         cache_series: 0,
         syncing: false,
+        ...health,
       })
     }
     if (url.pathname === '/api/library/movies') {
@@ -260,6 +283,36 @@ describe('Radarr page root folders (#193/#194)', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('says a root tab is empty instead of claiming the sync returned nothing', async () => {
+    const user = userEvent.setup()
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '/media/movies', titles: 1 }),
+            libraryRoot({ path: '/media/movies4k', titles: 0 }),
+          ],
+        },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+      // The library holds a movie under another root; this tab does not.
+      health: {
+        instances: [syncedInstance('radarr')],
+        cache_items: 1,
+        cache_movies: 1,
+      },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    await user.click(await screen.findByRole('tab', { name: /movies4k/ }))
+
+    expect(await screen.findByText('No movies under this root folder')).toBeInTheDocument()
+    expect(
+      screen.getByText('The library has movies in another root folder — switch tabs to see them.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('The last sync succeeded but returned no titles.')).toBeNull()
+  })
+
   it('names the no-recorded-root bucket instead of hiding its titles', async () => {
     mockMirror({
       roots: libraryRootsResponse({
@@ -286,6 +339,33 @@ describe('Sonarr page root folders (#193)', () => {
     expect(await screen.findByText('No Sonarr connection is configured')).toBeInTheDocument()
     const link = screen.getByRole('link', { name: 'Add a Sonarr connection in Settings' })
     expect(link).toHaveAttribute('href', '/settings?section=arr.sonarr')
+  })
+
+  it('says an empty Sonarr root tab is empty, not that no connection exists', async () => {
+    const user = userEvent.setup()
+    mockMirror({
+      roots: libraryRootsResponse({
+        sonarr: {
+          roots: [
+            libraryRoot({ path: '/media/tv', titles: 1 }),
+            libraryRoot({ path: '/media/tv4k', titles: 0 }),
+          ],
+        },
+      }),
+      seriesByRoot: { '/media/tv': [seriesResource()] },
+      // A connection exists and the library holds a series in another root.
+      health: {
+        instances: [syncedInstance('sonarr')],
+        cache_items: 1,
+        cache_series: 1,
+      },
+    })
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    await user.click(await screen.findByRole('tab', { name: /tv4k/ }))
+
+    expect(await screen.findByText('No series under this root folder')).toBeInTheDocument()
+    expect(screen.queryByText(/Add a Sonarr connection/)).toBeNull()
   })
 
   it('renders one tab per Sonarr root and says when there are none', async () => {

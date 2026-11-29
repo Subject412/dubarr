@@ -251,8 +251,12 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "series donors are not yet supported")
 		return
 	}
-	if strings.TrimSpace(target.TargetPath) == "" {
-		writeError(w, http.StatusConflict, "matched library target has no target file to pair a donor with")
+	// The listing parks this same row as target_missing, so approve must refuse
+	// it with the page's sentence before anything writes: a job for a target
+	// file that is gone or unmounted can only be held (ADR-0021). The shared
+	// helper keeps the approve boundary and the projection from disagreeing.
+	if !isRegularFile(target.TargetPath) {
+		writeError(w, http.StatusConflict, "The matched target file is missing; refresh the library.")
 		return
 	}
 

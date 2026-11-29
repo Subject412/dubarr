@@ -686,6 +686,49 @@ func TestApproveRejectsMissingDonorFile(t *testing.T) {
 	}
 }
 
+// TestApproveRejectsMissingTargetFile pins the target_missing boundary: the
+// listing parks a row whose target file is gone, so approve must refuse the same
+// row with the page's sentence and write nothing.
+func TestApproveRejectsMissingTargetFile(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	var targetPath string
+	if err := h.db.QueryRow(
+		`SELECT alc.target_file_path FROM arr_library_cache alc
+		 JOIN import_queue iq ON iq.matched_library_cache_id = alc.id
+		 WHERE iq.id = ?`, id).Scan(&targetPath); err != nil {
+		t.Fatalf("read target path: %v", err)
+	}
+	if err := os.Remove(targetPath); err != nil {
+		t.Fatalf("remove target: %v", err)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve missing target = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "target file is missing") {
+		t.Errorf("response %s does not say the target file is missing", rec.Body.String())
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	var jobs, vaultRows int
+	if err := h.db.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync_mux_jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want 0", jobs)
+	}
+	if err := h.db.QueryRow(`SELECT count(*) FROM vault_media`).Scan(&vaultRows); err != nil {
+		t.Fatalf("count vault_media: %v", err)
+	}
+	if vaultRows != 0 {
+		t.Errorf("vault_media rows = %d, want 0", vaultRows)
+	}
+}
+
 func TestApproveRejectsTrackThatChanged(t *testing.T) {
 	h := newHarness(t)
 	h.probeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[

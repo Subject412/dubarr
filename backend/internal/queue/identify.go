@@ -141,6 +141,12 @@ type identifyParse struct {
 type identifyResponse struct {
 	Parse      identifyParse       `json:"parse"`
 	Candidates []identifyCandidate `json:"candidates"`
+	// IDLookup is the lookup verdict, not the id presence: true means arr
+	// returned an id the mirror can be read by, so an empty candidate list is
+	// "not synced". Ids present with IDLookup false means the ids cannot
+	// identify one library item (an episode with no coordinates). Without it
+	// the UI cannot tell those two apart.
+	IDLookup bool `json:"id_lookup"`
 }
 
 type matchResponse struct {
@@ -175,7 +181,7 @@ func writeAPIKindsError(w http.ResponseWriter, status int, message, code string,
 
 // handleIdentify parses the release with arr and returns the ranked candidates.
 //
-//	200 {"parse": {...}, "candidates": [...]}
+//	200 {"parse": {...}, "candidates": [...], "id_lookup": false}
 //	400 the {id} is not a positive integer, the body is malformed, code
 //	    "invalid_kind" the body kind is not radarr|sonarr, or there is no
 //	    release name to parse
@@ -311,8 +317,10 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 	// skipped when the parse call failed: the verdict is then unknown, and a
 	// partly-read id would be a guess dressed up as evidence.
 	idCandidates := []identifyCandidate{}
+	idLookup := false
 	if parseErr == nil {
 		if externalID := identityFromParse(parsed, mediaType); identityPresent(externalID) {
+			idLookup = true
 			rows, err := s.externalIDMatches(ctx, row.InstanceID, mediaType, externalID)
 			if err != nil {
 				// arr answered, so this is the mirror failing to answer: a
@@ -348,7 +356,7 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, identifyResponse{Parse: parseView, Candidates: candidates})
+	writeJSON(w, http.StatusOK, identifyResponse{Parse: parseView, Candidates: candidates, IDLookup: idLookup})
 }
 
 // handleMatch persists the operator's pick and reports the donor state the donor

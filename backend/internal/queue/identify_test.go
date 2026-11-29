@@ -296,6 +296,7 @@ type identifyBody struct {
 		Confidence     float64 `json:"confidence"`
 		MatchedBy      string  `json:"matched_by"`
 	} `json:"candidates"`
+	IDLookup bool `json:"id_lookup"`
 }
 
 type errorBody struct {
@@ -1006,6 +1007,59 @@ func TestIdentifyMirrorSearchIsBounded(t *testing.T) {
 		}
 		if body.Candidates[0].MatchedBy != "parse_id" {
 			t.Errorf("matched_by = %q, want parse_id", body.Candidates[0].MatchedBy)
+		}
+	})
+}
+
+// TestIdentifyReportsIDLookup pins the wire verdict the page branches on:
+// id_lookup true means arr's ids were usable and the mirror was read (so no
+// candidates means "not synced"); false with ids present means the ids cannot
+// identify one library item (an episode needs its season and episode), and no
+// lookup is run at all.
+func TestIdentifyReportsIDLookup(t *testing.T) {
+	t.Run("usable movie id", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026, TmdbID: 1315772},
+		}, 2*time.Second)
+		id := h.seedCandidateWithTarget(t, "Minions.and.Monsters.2026.PL.DUB.MKV")
+
+		rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+		}
+		body := decodeIdentify(t, rec)
+		if !body.IDLookup {
+			t.Errorf("id_lookup = false, want true: tmdb %d is a usable id", body.Parse.TmdbID)
+		}
+	})
+
+	t.Run("episode tvdb without coordinates", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{SeriesTitle: "Kraina Lodu", TvdbID: 500},
+		}, 2*time.Second)
+		h.enableArrConnections(t,
+			settings.ArrConnection{Kind: "sonarr", BaseURL: h.sonarr.URL, Enabled: true},
+		)
+		var lookups int
+		h.svc.matchesByExternalID = func(context.Context, int64, string, store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+			lookups++
+			return nil, nil
+		}
+		id := h.seedUnmatchedCandidate(t, "Kraina.Lodu.PL.DUB.mkv")
+
+		rec := h.post("/api/queue/"+itoa(id)+"/identify", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("identify = %d, body %s", rec.Code, rec.Body.String())
+		}
+		body := decodeIdentify(t, rec)
+		if body.Parse.TvdbID != 500 {
+			t.Errorf("parse.tvdb_id = %d, want 500: the id is still reported", body.Parse.TvdbID)
+		}
+		if body.IDLookup {
+			t.Error("id_lookup = true, want false: tvdb alone names a series, not an episode")
+		}
+		if lookups != 0 {
+			t.Errorf("MatchesByExternalID calls = %d, want 0: an unusable id must not be looked up", lookups)
 		}
 	})
 }

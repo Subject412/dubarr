@@ -1410,6 +1410,13 @@ export const api = {
   },
   rejectQueueItem: (id: number) => request<QueueTransition>(`/api/queue/${id}/reject`, { method: 'POST' }),
   /**
+   * Acknowledges a failed queue row. It records the dismissal and leaves the
+   * failed status and its error untouched, so the row leaves the Donor Queue
+   * without hiding what went wrong and without deleting anything.
+   */
+  dismissQueueItem: (id: number) =>
+    request<QueueTransition>(`/api/queue/${id}/dismiss`, { method: 'POST' }),
+  /**
    * Asks arr's own parser to identify the release; title overrides the filename
    * stem, and kind names the arr library when the server asked the operator to
    * choose (409 ambiguous_kind). Absent keys are omitted, never sent as

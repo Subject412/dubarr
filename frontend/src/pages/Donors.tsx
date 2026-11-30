@@ -19,6 +19,7 @@ import { cn } from '../lib/cn'
 import {
   useApproveQueueItem,
   useDebouncedValue,
+  useDismissQueueItem,
   useIdentifyQueueItem,
   useLibrarySearch,
   useMatchQueueItem,
@@ -90,6 +91,14 @@ function canIdentify(state: DonorState): boolean {
 /** The only states that show an Approve control; only `ready` can enable it. */
 function showsApprove(state: DonorState): boolean {
   return state === 'ready' || state === 'nothing_wanted'
+}
+
+/**
+ * A failed row is terminal: it is never approved or rejected, only
+ * acknowledged. Dismiss hides it from the next listing and changes nothing else.
+ */
+function showsDismiss(state: DonorState): boolean {
+  return state === 'failed'
 }
 
 /** Per-track verdict labels, keyed by the server's closed reason vocabulary. */
@@ -518,20 +527,24 @@ function DonorRow({
   file,
   onApprove,
   onReject,
+  onDismiss,
   onIdentify,
   onMatch,
   approving,
   rejecting,
+  dismissing,
   identifying,
   identifyingKind,
 }: {
   file: WatchFile
   onApprove: (id: number, tracks: ApproveQueueTrack[]) => void
   onReject: (id: number) => void
+  onDismiss: (id: number) => void
   onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
   onMatch: (id: number, libraryCacheId: number) => Promise<unknown>
   approving: boolean
   rejecting: boolean
+  dismissing: boolean
   identifying: boolean
   identifyingKind?: string
 }) {
@@ -566,7 +579,7 @@ function DonorRow({
   const stateBadge = viewOf(state)
   const hint = stateHint(state)
   const actionable = candidate !== null && canReject(state)
-  const busy = approving || rejecting
+  const busy = approving || rejecting || dismissing
   const blockReason =
     candidate === null
       ? null
@@ -769,7 +782,7 @@ function DonorRow({
           </p>
         )}
 
-        {candidate && (actionable || showsApprove(state)) && (
+        {candidate && (actionable || showsApprove(state) || showsDismiss(state)) && (
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-ink-800 pt-4">
             {blockReason && showsApprove(state) && (
               <p
@@ -799,6 +812,16 @@ function DonorRow({
                 onClick={approve}
               >
                 {approving ? 'Approving…' : 'Approve'}
+              </Button>
+            )}
+            {showsDismiss(state) && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                onClick={() => candidate && onDismiss(candidate.id)}
+              >
+                {dismissing ? 'Dismissing…' : 'Dismiss'}
               </Button>
             )}
           </div>
@@ -895,15 +918,17 @@ function ProcessModeSwitch() {
 }
 
 /**
- * An empty donor list has two shapes: no Watch Folder is configured, or the
- * folder is configured and holds no media file. Each names the next step
- * instead of inviting a pointless retry.
+ * An empty donor list has two shapes: no Watch Folder is configured (the
+ * operator must set one first), or the folder is configured and holds no work
+ * for them. Each names the next step instead of inviting a pointless retry.
  */
 function EmptyDonors({ configured }: { configured: boolean }) {
   return (
     <Card>
       <div className="py-8 text-center" data-testid="donors-empty">
-        <p className="text-sm font-medium text-zinc-200">No donor files in the Watch Folder</p>
+        <p className="text-sm font-medium text-zinc-200">
+          {configured ? 'Nothing waiting' : 'No donor files in the Watch Folder'}
+        </p>
         <p className="mt-1 text-sm text-zinc-500">
           {configured
             ? 'The Watch Folder is empty. Drop a donor video into it; stable files appear here, with a candidate row once the scanner records them.'
@@ -926,10 +951,11 @@ export function DonorsPage() {
   const files = useWatchFiles()
   const approve = useApproveQueueItem()
   const reject = useRejectQueueItem()
+  const dismiss = useDismissQueueItem()
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
   const items = files.data?.items ?? []
-  const actionError = approve.error ?? reject.error
+  const actionError = approve.error ?? reject.error ?? dismiss.error
 
   return (
     <div className="space-y-4">
@@ -938,9 +964,7 @@ export function DonorsPage() {
         description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
         actions={
           <>
-            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>
-              {items.length} in Watch Folder
-            </Badge>
+            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} waiting</Badge>
             <Button
               variant="secondary"
               size="sm"
@@ -982,10 +1006,12 @@ export function DonorsPage() {
               file={file}
               onApprove={(id, tracks) => approve.mutate({ id, tracks })}
               onReject={(id) => reject.mutate(id)}
+              onDismiss={(id) => dismiss.mutate(id)}
               onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
               onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}
               approving={approve.isPending && approve.variables?.id === candidate?.id}
               rejecting={reject.isPending && reject.variables === candidate?.id}
+              dismissing={dismiss.isPending && dismiss.variables === candidate?.id}
               identifying={identify.isPending && identify.variables?.id === candidate?.id}
               identifyingKind={
                 identify.isPending && identify.variables?.id === candidate?.id

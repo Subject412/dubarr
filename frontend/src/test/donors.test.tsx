@@ -449,15 +449,24 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   const files = options.files ?? [readyFile, shrekFile]
   const settings = options.settings ?? settingsBody('manual')
   let matched = false
+  // A successful dismissal records the acknowledgement, so the next listing
+  // omits the failed row exactly as the server's visibility rule does.
+  let dismissed = false
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.endsWith('/api/watch/files') && isMethod(init, 'GET')) {
+      const listed = dismissed
+        ? files.filter(
+            (file) =>
+              (file as { candidate?: { status?: string } | null }).candidate?.status !== 'failed',
+          )
+        : files
       return jsonResponse({
         watch_dir: '/watch',
         configured: true,
         scan_error: options.scanError ?? '',
         policy_error: options.policyError ?? '',
-        items: matched && options.filesAfterMatch ? options.filesAfterMatch : files,
+        items: matched && options.filesAfterMatch ? options.filesAfterMatch : listed,
       })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -496,6 +505,10 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
     }
     if (/\/api\/queue\/\d+\/reject/.test(url)) {
       return jsonResponse({ id: 7, status: 'ignored' })
+    }
+    if (/\/api\/queue\/\d+\/dismiss/.test(url)) {
+      dismissed = true
+      return jsonResponse({ id: 14, status: 'failed' })
     }
     if (url.includes('/api/auth/status')) {
       return jsonResponse({ initialized: true, authenticated: true, keyring_available: true })
@@ -722,7 +735,7 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(unreadable).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   })
 
-  it('shows post-approval and terminal rows with no actions, and a failed row with its error', async () => {
+  it('shows post-approval and terminal rows with no actions, and a failed row with its error and Dismiss', async () => {
     vi.stubGlobal(
       'fetch',
       donorsFetch({ files: [approvedFile, completedFile, failedFile, rejectedFile] }),
@@ -732,7 +745,6 @@ describe('donor page states, tracks and explicit approval', () => {
     for (const [id, label] of [
       [13, 'Approved'],
       [9, 'Completed'],
-      [14, 'Failed'],
       [10, 'Rejected'],
     ] as const) {
       const row = await screen.findByTestId(`donor-item-${id}`)
@@ -740,9 +752,12 @@ describe('donor page states, tracks and explicit approval', () => {
       expect(within(row).queryByRole('button')).not.toBeInTheDocument()
     }
 
-    expect(await screen.findByTestId('donor-item-14')).toHaveTextContent(
-      'no donor tracks were recorded for this approval',
-    )
+    const failed = await screen.findByTestId('donor-item-14')
+    expect(within(failed).getByTestId('donor-state')).toHaveTextContent('Failed')
+    expect(failed).toHaveTextContent('no donor tracks were recorded for this approval')
+    expect(within(failed).getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+    expect(within(failed).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(failed).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -794,7 +809,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const empty = await screen.findByTestId('donors-empty')
-    expect(within(empty).getByText('No donor files in the Watch Folder')).toBeInTheDocument()
+    expect(within(empty).getByText('Nothing waiting')).toBeInTheDocument()
     expect(within(empty).getByRole('link', { name: /Storage paths/ })).toHaveAttribute(
       'href',
       '/settings?section=storage.paths',
@@ -825,6 +840,75 @@ describe('donor page states, tracks and explicit approval', () => {
 
     expect(Object.keys(queryKeys)).not.toContain('queue')
     expect(Object.values(queryKeys)).not.toContainEqual(['queue'])
+  })
+})
+
+describe('donor queue shows only waiting work (#196)', () => {
+  it('renders one row for the waiting item and counts it as 1 waiting', async () => {
+    // The server now omits completed rows (Phase 2), so the payload is the
+    // pending file alone; the completed fixture is the work the page must not
+    // resurrect from the listing.
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(within(row).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
+    expect(screen.getByText('1 waiting')).toBeInTheDocument()
+    expect(screen.queryByTestId('donor-item-9')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Completed 2020/)).not.toBeInTheDocument()
+  })
+
+  it('shows a failed row with its error and dismisses it through the server', async () => {
+    const fetchMock = donorsFetch({ files: [failedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-14')
+    expect(row).toHaveTextContent('no donor tracks were recorded for this approval')
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+
+    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/14/dismiss', 'POST')).toHaveLength(1))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+    // The refetched listing omits the acknowledged row.
+    await waitFor(() => expect(screen.queryByTestId('donor-item-14')).not.toBeInTheDocument())
+  })
+
+  it('says Nothing waiting when the queue is empty and keeps the set-watch-dir variant', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [] }))
+    const configured = renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const empty = await screen.findByTestId('donors-empty')
+    expect(within(empty).getByText('Nothing waiting')).toBeInTheDocument()
+    expect(within(empty).queryByText(/watch_dir/)).not.toBeInTheDocument()
+    configured.unmount()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/watch/files')) {
+          return jsonResponse({
+            watch_dir: '',
+            configured: false,
+            scan_error: '',
+            policy_error: '',
+            items: [],
+          })
+        }
+        if (url.includes('/api/settings')) return jsonResponse(settingsBody('manual'), 200)
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const unconfigured = await screen.findByTestId('donors-empty')
+    expect(within(unconfigured).getByText(/Set storage\.paths\.watch_dir first/)).toBeInTheDocument()
+    expect(within(unconfigured).queryByText('Nothing waiting')).not.toBeInTheDocument()
   })
 })
 

@@ -384,6 +384,20 @@ export function useRejectQueueItem(): UseMutationResult<QueueTransition, Error, 
   })
 }
 
+/**
+ * Acknowledges a failed donor row. Dismissal is not a status move — the row
+ * stays failed with its error — so the next listing simply omits it.
+ */
+export function useDismissQueueItem(): UseMutationResult<QueueTransition, Error, number> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.dismissQueueItem(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    },
+  })
+}
+
 export type IdentifyQueueVariables = {
   id: number
   /** The arr library the operator picked after a 409 ambiguous_kind. */

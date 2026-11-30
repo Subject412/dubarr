@@ -33,6 +33,10 @@
 // refuses at save time a pattern that is statically over the byte cap or that
 // ends in ".mka" itself.
 //
+// The other direction is [FilenameIDs]: an arr-style *release* name carries the
+// same ids as `{tmdb-808}`/`[tmdb-808]` tokens, and reading them is how a donor
+// file proves its identity without asking an arr to parse it.
+//
 // The cleaning rules are adapted from Sonarr's
 // NzbDrone.Core/Organizer/{FileNameBuilder,FileNameValidationService} and
 // Radarr's Organizer/FileNameBuilder — the behaviours, not the classes: Linux is
@@ -590,6 +594,129 @@ func Validate(raw string) error {
 		return err
 	}
 	return nil
+}
+
+// ReleaseIDs are the arr id tokens a release filename carries. A zero number or
+// an empty string means "no usable token": absent, malformed, or ambiguous
+// (see [FilenameIDs]).
+type ReleaseIDs struct {
+	TMDBID int64
+	TVDBID int64
+	IMDBID string
+}
+
+// reFilenameIDToken matches the shape of one id token: a delimiter, a kind, a
+// dash and a value. The shape is not the grammar — [FilenameIDs] then checks the
+// delimiter pair, the per-kind value and duplicates — because the same regexp
+// accepting `{tmdb-abc}` only to reject it is cheaper to read than three
+// near-identical patterns that cannot share a scanner.
+var reFilenameIDToken = regexp.MustCompile(`([\[{])(?i:(tmdb|imdb|tvdb))-([0-9A-Za-z]+)([\]}])`)
+
+// FilenameIDs reads the arr naming tokens a release filename carries:
+// {tmdb-808} / [tmdb-808], {imdb-tt0126029} / [imdb-tt0126029],
+// {tvdb-12345} / [tvdb-12345].
+//
+// Braces and square brackets are both accepted — a yearless donor renamed in
+// the ArcA310 style carries its id in brackets — and the pair must match:
+// `{tmdb-808]` is not a token. Kind and value are case-insensitive; a numeric
+// kind takes digits only and imdb takes `tt` + digits. `{tmdb-}`, `{tmdb-abc}`,
+// `{imdb-123}` and an unclosed delimiter yield no id for that kind.
+//
+// Two tokens of one kind with different values make that kind unusable
+// (reported as absent) rather than picking one at random; the same value in
+// both delimiter styles is one token, not a conflict. A conflict in one kind
+// leaves the other kinds untouched.
+//
+// The result is what the *filename* claims, not what any library holds: the
+// caller still has to look the id up and decide the media type the token is
+// allowed to speak for.
+func FilenameIDs(filename string) ReleaseIDs {
+	var (
+		ids                                      ReleaseIDs
+		haveTmdb, haveTvdb, haveImdb             bool
+		conflictTmdb, conflictTvdb, conflictImdb bool
+	)
+	for _, m := range reFilenameIDToken.FindAllStringSubmatch(filename, -1) {
+		open, close := m[1], m[4]
+		if (open == "{") != (close == "}") {
+			continue // the delimiter pair must match
+		}
+		value := m[3]
+		switch strings.ToLower(m[2]) {
+		case "tmdb":
+			id, ok := numericID(value)
+			if !ok {
+				continue
+			}
+			switch {
+			case !haveTmdb:
+				ids.TMDBID, haveTmdb = id, true
+			case ids.TMDBID != id:
+				conflictTmdb = true
+			}
+		case "tvdb":
+			id, ok := numericID(value)
+			if !ok {
+				continue
+			}
+			switch {
+			case !haveTvdb:
+				ids.TVDBID, haveTvdb = id, true
+			case ids.TVDBID != id:
+				conflictTvdb = true
+			}
+		case "imdb":
+			id, ok := imdbID(value)
+			if !ok {
+				continue
+			}
+			switch {
+			case !haveImdb:
+				ids.IMDBID, haveImdb = id, true
+			case ids.IMDBID != id:
+				conflictImdb = true
+			}
+		}
+	}
+	if conflictTmdb {
+		ids.TMDBID = 0
+	}
+	if conflictTvdb {
+		ids.TVDBID = 0
+	}
+	if conflictImdb {
+		ids.IMDBID = ""
+	}
+	return ids
+}
+
+// numericID accepts a tmdb/tvdb value: ASCII digits only, within int64. A value
+// that does not fit is not a usable id, so the token is refused like any other
+// malformed one.
+func numericID(value string) (int64, bool) {
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+// imdbID accepts an imdb value: `tt` + digits, in any case, returned in IMDb's
+// own lowercase spelling so the mirror comparison is the store's business.
+func imdbID(value string) (string, bool) {
+	lower := strings.ToLower(value)
+	if !strings.HasPrefix(lower, "tt") {
+		return "", false
+	}
+	if _, ok := numericID(lower[2:]); !ok {
+		return "", false
+	}
+	return lower, true
 }
 
 // VaultPath joins the vault-relative folder and the suffixed file name. It is

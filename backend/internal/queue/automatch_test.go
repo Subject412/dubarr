@@ -1001,3 +1001,199 @@ func TestAutoMatchIDOnlyVerdictIsNotSkipped(t *testing.T) {
 		t.Fatalf("identity = %+v, want exact with an empty title and media_type movie", got)
 	}
 }
+
+// TestAutoMatchUsesFilenameTmdbWhenArrHasNoID pins the second ladder rung: a
+// yearless release whose filename carries {tmdb-808} matches by that token even
+// though neither arr's parse nor the title path could place it.
+func TestAutoMatchUsesFilenameTmdbWhenArrHasNoID(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek"},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1,
+		store.LibraryExternalID{TmdbID: 808})
+	queueID := h.seedUnmatchedCandidate(t, "Shrek {tmdb-808}.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want the filename-token match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByTmdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTmdb)
+	}
+	if got.MatchedLibraryCacheID != cacheID {
+		t.Errorf("matched cache id = %d, want %d", got.MatchedLibraryCacheID, cacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "movie" {
+		t.Fatalf("identity = %+v, want exact with media_type movie", got)
+	}
+}
+
+// TestAutoMatchBracketedImdbTokenOnAYearlessName is the lab fixture shape: the
+// ArcA310-style release name carries its id in square brackets and arr parses
+// nothing at all, so the token is the only proof.
+func TestAutoMatchBracketedImdbTokenOnAYearlessName(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1,
+		store.LibraryExternalID{ImdbID: "tt0126029"})
+	queueID := h.seedUnmatchedCandidate(t,
+		"Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want the bracketed-imdb match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByImdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByImdb)
+	}
+	if got.MatchedLibraryCacheID != cacheID {
+		t.Errorf("matched cache id = %d, want %d", got.MatchedLibraryCacheID, cacheID)
+	}
+}
+
+// TestAutoMatchFilenameIDAbsentFromMirrorIsNotInLibrary pins the no-fallback
+// rule: the token names no mirror row, and a title+year the mirror does hold is
+// never used instead — the recovery is a library refresh, not a spelling guess.
+func TestAutoMatchFilenameIDAbsentFromMirrorIsNotInLibrary(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	// The title+year path would match this row; only the token's miss must stop it.
+	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 999})
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.{tmdb-808}.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a title row was matched after the token missed (confidence %q, by %q)",
+			got.ParseConfidence, got.MatchedBy)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+		t.Errorf("identity outcome = %q, want not_in_library", got.IdentityOutcome)
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want empty when nothing matched", got.MatchedBy)
+	}
+}
+
+// TestAutoMatchFilenameTokenDoesNotBeatArrID pins the precedence: the id arr
+// returned is the identity, so the conflicting filename token is never even
+// looked up.
+func TestAutoMatchFilenameTokenDoesNotBeatArrID(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001, TmdbID: 999},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	arrRow := h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1,
+		store.LibraryExternalID{TmdbID: 999})
+	h.seedCacheRowWithIDs(t, "movie", "Shrek Returns", 2002, 2,
+		store.LibraryExternalID{TmdbID: 808})
+	queueID := h.seedUnmatchedCandidate(t, "Shrek {tmdb-808}.PL.DUB.mkv")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 1 || keys[0].TmdbID != 999 {
+		t.Fatalf("identity lookups = %+v, want only the arr id 999", keys)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.MatchedLibraryCacheID != arrRow {
+		t.Fatalf("row = matched:%v cache:%d, want the arr-id row %d",
+			got.Matched, got.MatchedLibraryCacheID, arrRow)
+	}
+	if got.MatchedBy != MatchByTmdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTmdb)
+	}
+}
+
+// TestAutoMatchEpisodeTokenNeedsCoordinates pins that a tvdb token cannot
+// supply the coordinates an episode identity needs: without a parsed
+// season+episode the token is not looked up at all.
+func TestAutoMatchEpisodeTokenNeedsCoordinates(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show"},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 2})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.[tvdb-81189].PL.DUB.mkv")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("identity lookups = %+v, want none without parsed coordinates", keys)
+	}
+	if got := h.queueSummary(t, queueID); got.Matched {
+		t.Fatalf("a coordinate-less episode token matched (confidence %q)", got.ParseConfidence)
+	}
+}
+
+// TestAutoMatchMultiEpisodeNeverLooksUpASingleCoordinate pins the explicit
+// refusal: a multi-episode donor plus a series token is not a single episode,
+// so one of its coordinates is never handed to the identity lookup.
+func TestAutoMatchMultiEpisodeNeverLooksUpASingleCoordinate(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show"},
+	}, time.Second)
+	// The shared harness answers sonarr with the singular shape only, which
+	// cannot express a multi release. Point the stored sonarr instance at a
+	// fake that answers releaseType=multiEpisode with one coordinate pair: the
+	// shape a real Sonarr sends for S01E01E02, where the singular pair is 0/0
+	// but the release type alone marks it multi.
+	multi := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: arrmock.ParseResponse{
+		SeriesTitle:   "The Show",
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+		ReleaseType:   "multiEpisode",
+	}})
+	t.Cleanup(multi.Close)
+	if _, err := h.db.Exec(`UPDATE arr_instances SET base_url = ? WHERE id = ?`, multi.URL, h.sonarrID); err != nil {
+		t.Fatalf("point the sonarr instance at the multi fixture: %v", err)
+	}
+	h.svc.secrets = fakeDecrypter{"blob-2": multi.APIKey()}
+	h.enableKind(t, "sonarr")
+	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 1})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E01E02.[tvdb-81189].PL.DUB.mkv")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("identity lookups = %+v, want none for a multi-episode donor", keys)
+	}
+	if got := h.queueSummary(t, queueID); got.Matched {
+		t.Fatalf("a multi-episode donor was matched (confidence %q)", got.ParseConfidence)
+	}
+}

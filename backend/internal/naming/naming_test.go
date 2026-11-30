@@ -418,3 +418,108 @@ func TestRenderRenamesNoLanguageIntoTheSuffix(t *testing.T) {
 		t.Fatalf("paths = %q / %q, want distinct .<iso2>.mka names", pl, en)
 	}
 }
+
+// TestFilenameIDsParsesTmdbImdbTvdb pins the three token kinds in one release
+// name, brace style, each landing in its own field and nothing else.
+func TestFilenameIDsParsesTmdbImdbTvdb(t *testing.T) {
+	got := FilenameIDs("Shrek (2001) {tmdb-808} {imdb-tt0126029} {tvdb-81189}.mkv")
+	want := ReleaseIDs{TMDBID: 808, IMDBID: "tt0126029", TVDBID: 81189}
+	if got != want {
+		t.Fatalf("FilenameIDs = %+v, want %+v", got, want)
+	}
+}
+
+// TestFilenameIDsParsesBracketedImdbToken is the lab fixture, verbatim: a
+// yearless donor renamed in the ArcA310 style must carry its imdb id, because
+// square brackets are first-class here, not a tolerated accident.
+func TestFilenameIDsParsesBracketedImdbToken(t *testing.T) {
+	const name = "Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv"
+	got := FilenameIDs(name)
+	if got.IMDBID != "tt0126029" {
+		t.Fatalf("IMDBID = %q, want tt0126029 from the real fixture name", got.IMDBID)
+	}
+	if got.TMDBID != 0 || got.TVDBID != 0 {
+		t.Fatalf("FilenameIDs = %+v, want only the imdb token", got)
+	}
+}
+
+// TestFilenameIDsAcceptsBraceAndBracketForEveryKind pins both delimiter styles
+// and the case-insensitive kind; a brace token and a bracket token of the same
+// value are one token, not a conflict.
+func TestFilenameIDsAcceptsBraceAndBracketForEveryKind(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want ReleaseIDs
+	}{
+		{name: "tmdb brackets", in: "Shrek [tmdb-808]", want: ReleaseIDs{TMDBID: 808}},
+		{name: "tmdb braces", in: "Shrek {tmdb-808}", want: ReleaseIDs{TMDBID: 808}},
+		{name: "tvdb brackets", in: "Show [tvdb-81189]", want: ReleaseIDs{TVDBID: 81189}},
+		{name: "tvdb braces", in: "Show {tvdb-81189}", want: ReleaseIDs{TVDBID: 81189}},
+		{name: "imdb brackets", in: "Shrek [imdb-tt0126029]", want: ReleaseIDs{IMDBID: "tt0126029"}},
+		{name: "imdb braces", in: "Shrek {imdb-tt0126029}", want: ReleaseIDs{IMDBID: "tt0126029"}},
+		{name: "kind is case-insensitive", in: "Shrek [TMDB-808] {Imdb-TT0126029} [TvDb-81189]",
+			want: ReleaseIDs{TMDBID: 808, IMDBID: "tt0126029", TVDBID: 81189}},
+		{name: "same value in both styles", in: "Shrek {tmdb-808}[tmdb-808]",
+			want: ReleaseIDs{TMDBID: 808}},
+		{name: "same imdb value in both styles", in: "Shrek [imdb-TT0126029]{imdb-tt0126029}",
+			want: ReleaseIDs{IMDBID: "tt0126029"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FilenameIDs(tc.in); got != tc.want {
+				t.Fatalf("FilenameIDs(%q) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFilenameIDsRejectsMalformedAndConflictingTokens pins the grammar's
+// refusals: a mismatched delimiter pair, a non-digit value, an imdb id without
+// its tt prefix, an unclosed token, and two different values of one kind (which
+// makes that kind unusable rather than a coin toss). A conflict of one kind
+// never poisons another.
+func TestFilenameIDsRejectsMalformedAndConflictingTokens(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want ReleaseIDs
+	}{
+		{name: "mismatched pair", in: "Shrek {tmdb-808]", want: ReleaseIDs{}},
+		{name: "mismatched pair the other way", in: "Shrek [tmdb-808}", want: ReleaseIDs{}},
+		{name: "empty value", in: "Shrek {tmdb-}", want: ReleaseIDs{}},
+		{name: "non-digit value", in: "Shrek {tmdb-abc}", want: ReleaseIDs{}},
+		{name: "imdb without tt", in: "Shrek {imdb-123}", want: ReleaseIDs{}},
+		{name: "tvdb with tt", in: "Show {tvdb-tt123}", want: ReleaseIDs{}},
+		{name: "space instead of dash", in: "Shrek {tmdb 808}", want: ReleaseIDs{}},
+		{name: "no delimiter", in: "Shrek tmdb-808", want: ReleaseIDs{}},
+		{name: "unclosed brace", in: "Shrek {tmdb-808", want: ReleaseIDs{}},
+		{name: "conflicting tmdb", in: "Shrek {tmdb-808}[tmdb-809]", want: ReleaseIDs{}},
+		{name: "conflicting imdb", in: "Shrek {imdb-tt1}[imdb-tt2]", want: ReleaseIDs{}},
+		{name: "conflicting tvdb", in: "Show {tvdb-1}[tvdb-2]", want: ReleaseIDs{}},
+		{name: "one conflict leaves the other kinds", in: "Shrek {tmdb-808}[tmdb-809] [imdb-tt0126029]",
+			want: ReleaseIDs{IMDBID: "tt0126029"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FilenameIDs(tc.in); got != tc.want {
+				t.Fatalf("FilenameIDs(%q) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFilenameIDsIgnoresWrongKindTokens pins that a token fills its own field
+// only: an imdb-shaped value under tmdb is not a tmdb id, and a bare number
+// under imdb is not an imdb id.
+func TestFilenameIDsIgnoresWrongKindTokens(t *testing.T) {
+	if got := FilenameIDs("Shrek {imdb-808}"); got.TMDBID != 0 || got.IMDBID != "" {
+		t.Fatalf("FilenameIDs = %+v, want an imdb token to fill neither tmdb nor imdb", got)
+	}
+	if got := FilenameIDs("Shrek {tmdb-tt0126029}"); got.TMDBID != 0 || got.IMDBID != "" {
+		t.Fatalf("FilenameIDs = %+v, want a tmdb token with an imdb-shaped value to be refused", got)
+	}
+	if got := FilenameIDs("Shrek {imdb-tt0126029}"); got.TMDBID != 0 || got.TVDBID != 0 {
+		t.Fatalf("FilenameIDs = %+v, an imdb token must not fill the other numeric kinds", got)
+	}
+}

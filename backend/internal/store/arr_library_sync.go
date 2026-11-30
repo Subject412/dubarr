@@ -69,9 +69,16 @@ type LibraryCacheItem struct {
 	// file or named no language Dubarr can resolve; never a raw language
 	// name, because the column is documented as ISO-2.
 	AudioLanguages []string
-	// Monitored is arr's monitored flag for the item (for an episode row:
-	// for its series, which is the level Sonarr's library list shows).
+	// Monitored is arr's monitored flag for the item itself: the movie's for a
+	// movie, the episode's for an episode (migration 0015 separated the two
+	// levels after 0001-0014 stored the series flag on every episode row).
 	Monitored bool
+	// SeriesMonitored is the monitored flag of the episode's series, carried
+	// alongside the episode's own flag so the two levels are never conflated.
+	// It is nil for movies, which have no series level, and must be non-nil
+	// for an episode: validateLibraryItem rejects the nil instead of letting
+	// an episode row read as an unmonitored series.
+	SeriesMonitored *bool
 	// MediaFolderPath is the arr folder (movie.path / series.path).
 	MediaFolderPath string
 	// RootFolderPath is the canonical arr root folder containing
@@ -462,7 +469,7 @@ const libraryCacheRowColumns = `SELECT id, media_type, external_item_id, COALESC
 	        COALESCE(target_file_path, ''), matches_target_tags, eligibility_status,
 	        COALESCE(arr_tag_ids_json, '[]'), COALESCE(arr_tag_labels_json, '[]'),
 	        COALESCE(root_folder_path, ''), COALESCE(audio_languages_json, '[]'),
-	        COALESCE(monitored, 0)
+	        COALESCE(monitored, 0), series_monitored
 	 FROM arr_library_cache`
 
 // rowScanner is what *sql.Rows and *sql.Row both implement.
@@ -476,6 +483,7 @@ func scanLibraryCacheRow(row rowScanner) (libraryCacheRow, error) {
 		out      libraryCacheRow
 		season   sql.NullInt64
 		episode  sql.NullInt64
+		seriesM  sql.NullBool
 		media    string
 		external int64
 		idsJSON  string
@@ -486,7 +494,7 @@ func scanLibraryCacheRow(row rowScanner) (libraryCacheRow, error) {
 		&out.IMDBID, &out.Title, &out.TitleSlug, &out.OriginalTitle, &out.OriginalLanguageISO2, &out.Year,
 		&season, &episode, &out.EpisodeTitle, &out.MediaFolderPath, &out.TargetFilePath,
 		&out.MatchesTargetTags, &out.EligibilityStatus, &idsJSON, &lblJSON,
-		&out.RootFolderPath, &langJSON, &out.Monitored); err != nil {
+		&out.RootFolderPath, &langJSON, &out.Monitored, &seriesM); err != nil {
 		return libraryCacheRow{}, fmt.Errorf("store: scan library cache row: %w", err)
 	}
 	if err := decodeArrTagSnapshot(idsJSON, lblJSON, &out.LibraryCacheItem); err != nil {
@@ -506,6 +514,10 @@ func scanLibraryCacheRow(row rowScanner) (libraryCacheRow, error) {
 	if episode.Valid {
 		v := int(episode.Int64)
 		out.EpisodeNumber = &v
+	}
+	if seriesM.Valid {
+		v := seriesM.Bool
+		out.SeriesMonitored = &v
 	}
 	return out, nil
 }
@@ -537,8 +549,8 @@ func insertLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID int64, it
 		  title, title_slug, original_title, original_language_iso2, year, season_number, episode_number,
 		  episode_title, media_folder_path, root_folder_path, target_file_path,
 		  arr_tag_ids_json, arr_tag_labels_json, matches_target_tags,
-		  eligibility_status, audio_languages_json, monitored, updated_at, last_seen_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		  eligibility_status, audio_languages_json, monitored, series_monitored, updated_at, last_seen_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(arr_instance_id, media_type, external_item_id) DO UPDATE SET
 		     series_id = excluded.series_id,
 		     tmdb_id = excluded.tmdb_id,
@@ -561,6 +573,7 @@ func insertLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID int64, it
 		     eligibility_status = excluded.eligibility_status,
 		     audio_languages_json = excluded.audio_languages_json,
 		     monitored = excluded.monitored,
+		     series_monitored = excluded.series_monitored,
 		     updated_at = excluded.updated_at,
 		     last_seen_at = excluded.last_seen_at`,
 		instanceID, item.MediaType, item.ExternalItemID, nullInt(item.SeriesID),
@@ -572,7 +585,8 @@ func insertLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID int64, it
 		nullStr(item.TargetFilePath), encodeArrTagIDs(item.ArrTagIDs),
 		encodeArrTagLabels(item.ArrTagLabels),
 		item.MatchesTargetTags, item.EligibilityStatus,
-		encodeAudioLanguages(item.AudioLanguages), item.Monitored, now, now); err != nil {
+		encodeAudioLanguages(item.AudioLanguages), item.Monitored,
+		nullBoolPtr(item.SeriesMonitored), now, now); err != nil {
 		return fmt.Errorf("store: insert library row %s %d: %w", item.MediaType, item.ExternalItemID, err)
 	}
 	return nil
@@ -595,7 +609,7 @@ func updateLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID, id int64
 		     episode_title = ?, media_folder_path = ?, root_folder_path = ?, target_file_path = ?,
 		     arr_tag_ids_json = ?, arr_tag_labels_json = ?,
 		     matches_target_tags = ?, eligibility_status = ?,
-		     audio_languages_json = ?, monitored = ?, updated_at = ?, last_seen_at = ?
+		     audio_languages_json = ?, monitored = ?, series_monitored = ?, updated_at = ?, last_seen_at = ?
 		 WHERE id = ?`,
 		nullInt(item.SeriesID), nullInt(item.TMDBID), nullInt(item.TVDBID), nullStr(item.IMDBID),
 		item.Title, nullStr(item.TitleSlug),
@@ -605,7 +619,8 @@ func updateLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID, id int64
 		nullStr(item.TargetFilePath), encodeArrTagIDs(item.ArrTagIDs),
 		encodeArrTagLabels(item.ArrTagLabels),
 		item.MatchesTargetTags, item.EligibilityStatus,
-		encodeAudioLanguages(item.AudioLanguages), item.Monitored, now, now, id)
+		encodeAudioLanguages(item.AudioLanguages), item.Monitored,
+		nullBoolPtr(item.SeriesMonitored), now, now, id)
 	if err != nil {
 		return fmt.Errorf("store: update library row %d: %w", id, err)
 	}
@@ -660,6 +675,13 @@ func validateLibraryItem(item LibraryCacheItem) error {
 		return fmt.Errorf("%w: %s %d has %d arr tag ids but %d labels",
 			ErrInvalidLibraryItem, item.MediaType, item.ExternalItemID,
 			len(item.ArrTagIDs), len(item.ArrTagLabels))
+	}
+	// An episode's series flag is a different fact from the episode's own and
+	// cannot be derived from it (migration 0015). A nil here would write NULL
+	// and read back as an unmonitored series, so reject it at the boundary.
+	if item.MediaType == "episode" && item.SeriesMonitored == nil {
+		return fmt.Errorf("%w: episode %d has no series monitored flag",
+			ErrInvalidLibraryItem, item.ExternalItemID)
 	}
 	return nil
 }
@@ -801,6 +823,7 @@ func libraryItemEqual(row libraryCacheRow, item LibraryCacheItem) bool {
 		row.EpisodeTitle == item.EpisodeTitle &&
 		slices.Equal(row.AudioLanguages, item.AudioLanguages) &&
 		row.Monitored == item.Monitored &&
+		boolPtrEqual(row.SeriesMonitored, item.SeriesMonitored) &&
 		row.MediaFolderPath == item.MediaFolderPath &&
 		row.RootFolderPath == item.RootFolderPath &&
 		slices.Equal(row.ArrTagIDs, item.ArrTagIDs) &&
@@ -815,6 +838,20 @@ func intPtrEqual(a, b *int) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func nullBoolPtr(v *bool) any {
+	if v == nil {
+		return nil
+	}
+	return *v
 }
 
 func nullInt(v int64) any {

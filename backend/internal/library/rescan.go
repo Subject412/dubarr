@@ -160,7 +160,10 @@ func (s *Service) handleSeriesRescan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	series, found, err := s.store.SeriesByID(ctx, seriesID, hierarchyShowAll)
+	// The rescan route only needs the series' instance, not its visible
+	// counts: list every episode so a hidden series' row is still found.
+	series, found, err := s.store.SeriesByID(ctx, seriesID,
+		store.HierarchyFilter{IncludeUnmonitored: true})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the series")
 		return

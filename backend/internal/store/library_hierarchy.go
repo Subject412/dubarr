@@ -279,6 +279,29 @@ func (s *Store) MovieByID(ctx context.Context, id int64) (MovieRow, error) {
 	return row, nil
 }
 
+// UnmonitoredMovieCount counts the movies the flat list omits while hiding
+// unmonitored rows, under the same q/instance/root filters as the page. It is 0
+// when the caller lists every movie, so an envelope can ship the field in both
+// modes without the UI having to know the setting. The predicate is the mirror
+// of hierarchyMovieWhere's: that builder adds c.monitored = 1 while hiding, this
+// count adds its negation, so the two cannot disagree about which rows the page
+// left out.
+func (s *Store) UnmonitoredMovieCount(ctx context.Context, f HierarchyFilter) (int64, error) {
+	if f.IncludeUnmonitored {
+		return 0, nil
+	}
+	// Render every filter except the monitored predicate, then invert it.
+	f.IncludeUnmonitored = true
+	where, args := hierarchyMovieWhere(f)
+	var total int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM arr_library_cache c`+where+` AND c.monitored = 0`,
+		args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: count unmonitored movies: %w", err)
+	}
+	return total, nil
+}
+
 // hierarchyMovieScan reads the hierarchyMovieColumns projection from either
 // *sql.Rows or *sql.Row. HasFile/Available are derived from the target path, so
 // a single-row read applies the same rule as a page.

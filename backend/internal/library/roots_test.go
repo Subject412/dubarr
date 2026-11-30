@@ -56,8 +56,8 @@ func (e *rescanEnv) rootsCacheRow(instanceID int64, mediaType string, externalID
 	if _, err := e.db.DB.ExecContext(context.Background(),
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, title, year,
-		  media_folder_path, root_folder_path, matches_target_tags, eligibility_status)
-		 VALUES (?, ?, ?, ?, ?, 2001, '/media/x/T', ?, 0, 'missing_target')`,
+		  media_folder_path, root_folder_path, monitored, matches_target_tags, eligibility_status)
+		 VALUES (?, ?, ?, ?, ?, 2001, '/media/x/T', ?, 1, 0, 'missing_target')`,
 		instanceID, mediaType, externalID, series, mediaType+" row", root); err != nil {
 		e.t.Fatalf("insert %s row %d: %v", mediaType, externalID, err)
 	}

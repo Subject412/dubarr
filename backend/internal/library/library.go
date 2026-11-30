@@ -13,6 +13,7 @@
 package library
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -153,11 +154,41 @@ func writeError(w http.ResponseWriter, status int, message string) {
 // page. Every route below is a pure read of arr_library_cache — the mirror is
 // written by arrsync, never by the Library screen.
 
-// hierarchyShowAll is the hierarchy filter the routes pass while the per-product
-// visibility setting is not yet wired in (the store's zero value hides
-// unmonitored rows). Every row is listed, exactly as 0.8 did, until the setting
-// replaces this value with one read per request.
-var hierarchyShowAll = store.HierarchyFilter{IncludeUnmonitored: true}
+// libraryVisibility is the per-request answer to "does this product list the
+// rows arr does not monitor". Both toggles live under their own product's
+// options section; read them once at the top of a request and pass the result
+// down as HierarchyFilter.IncludeUnmonitored, so no page row can disagree with
+// its total about the setting.
+type libraryVisibility struct {
+	showMovies   bool
+	showEpisodes bool
+}
+
+// libraryVisibility decodes both product toggles once per request. A missing
+// section, an unreadable one or a malformed row hides: that is the shipped
+// default and the safe direction — a caller that forgets the setting hides an
+// unmonitored row rather than leaking it. Decoding through the product's own
+// struct materialises an absent toggle as true, so `{}` cannot read as "show
+// everything".
+func (s *Service) libraryVisibility(ctx context.Context) libraryVisibility {
+	visibility := libraryVisibility{}
+	if s.settings == nil {
+		return visibility
+	}
+	if raw, found, err := s.settings.Get(ctx, settings.KeyArrRadarrOptions); err == nil && found {
+		var options settings.ArrRadarrOptions
+		if json.Unmarshal(raw, &options) == nil {
+			visibility.showMovies = !options.HideUnmonitoredMovies
+		}
+	}
+	if raw, found, err := s.settings.Get(ctx, settings.KeyArrSonarrOptions); err == nil && found {
+		var options settings.ArrSonarrOptions
+		if json.Unmarshal(raw, &options) == nil {
+			visibility.showEpisodes = !options.HideUnmonitoredEpisodes
+		}
+	}
+	return visibility
+}
 
 // The hierarchy query parser's failures. Each maps to one documented 400 code;
 // a bad page/size/value is never silently clamped into something else.
@@ -209,6 +240,13 @@ type movieResource struct {
 
 // seriesResource is one aggregated Sonarr series. AudioLanguages are absent on
 // purpose: they are per file, and a series row must not invent one.
+//
+// Monitored is the series' own flag from series_monitored — never an episode's,
+// and never derived from the episode flags. The counts answer Decision 2's
+// denominators: EpisodeCount and EpisodeFileCount cover the episodes this read
+// lists, MonitoredEpisodeCount is the verdict's denominator, and
+// UnmonitoredEpisodeCount says how many episodes the setting is hiding (or
+// showing).
 type seriesResource struct {
 	ID         int64  `json:"id"`
 	InstanceID int64  `json:"instance_id"`
@@ -221,25 +259,30 @@ type seriesResource struct {
 	OriginalLanguage string `json:"original_language"`
 	// Monitored is arr's monitored flag for the series; Available means at
 	// least one episode of it has a file in the mirror.
-	Monitored        bool   `json:"monitored"`
-	Available        bool   `json:"available"`
-	Path             string `json:"path"`
-	RootFolderPath   string `json:"root_folder_path"`
-	SeasonCount      int    `json:"season_count"`
-	EpisodeCount     int    `json:"episode_count"`
-	EpisodeFileCount int    `json:"episode_file_count"`
-	// EligibleCount is how many episodes carry the eligible verdict; with
-	// EpisodeCount it is what makes a series `partial`.
+	Monitored               bool   `json:"monitored"`
+	Available               bool   `json:"available"`
+	Path                    string `json:"path"`
+	RootFolderPath          string `json:"root_folder_path"`
+	SeasonCount             int    `json:"season_count"`
+	EpisodeCount            int    `json:"episode_count"`
+	MonitoredEpisodeCount   int    `json:"monitored_episode_count"`
+	UnmonitoredEpisodeCount int    `json:"unmonitored_episode_count"`
+	EpisodeFileCount        int    `json:"episode_file_count"`
+	// EligibleCount is how many listed episodes are eligible *and* monitored;
+	// with MonitoredEpisodeCount it is what makes a series `partial`.
 	EligibleCount int    `json:"eligible_count"`
 	Eligibility   string `json:"eligibility"`
 	UpdatedAt     string `json:"updated_at"`
 }
 
 // seasonResource is one season with its statistics nested, mirroring Sonarr's
-// SeasonResource.
+// SeasonResource. UnmonitoredEpisodeCount is the season's unmonitored episodes
+// whether they are hidden (the default) or listed, so the tree can say what it
+// omits.
 type seasonResource struct {
-	SeasonNumber int              `json:"season_number"`
-	Statistics   seasonStatistics `json:"statistics"`
+	SeasonNumber            int              `json:"season_number"`
+	UnmonitoredEpisodeCount int              `json:"unmonitored_episode_count"`
+	Statistics              seasonStatistics `json:"statistics"`
 }
 
 // seasonStatistics is the per-season aggregate computed in SQL.
@@ -249,7 +292,8 @@ type seasonStatistics struct {
 	PercentEpisodes  float64 `json:"percent_of_episodes"`
 }
 
-// episodeResource is one episode of one season.
+// episodeResource is one episode of one season. Monitored is the episode's own
+// flag, never its series'.
 type episodeResource struct {
 	ID             int64  `json:"id"`
 	SeriesID       int64  `json:"series_id"`
@@ -257,18 +301,21 @@ type episodeResource struct {
 	SeasonNumber   int    `json:"season_number"`
 	EpisodeNumber  int    `json:"episode_number"`
 	Title          string `json:"title"`
+	Monitored      bool   `json:"monitored"`
 	HasFile        bool   `json:"has_file"`
 	TargetFilePath string `json:"target_file_path"`
 	Eligibility    string `json:"eligibility"`
 }
 
 // moviesResponse and seriesResponse are the paged envelopes; pageSize echoes
-// the size actually applied after clamping.
+// the size actually applied after clamping. UnmonitoredTotal is the number of
+// matching movies the setting is hiding, and 0 when they are listed.
 type moviesResponse struct {
-	Page     int             `json:"page"`
-	PageSize int             `json:"pageSize"`
-	Total    int64           `json:"total"`
-	Items    []movieResource `json:"items"`
+	Page             int             `json:"page"`
+	PageSize         int             `json:"pageSize"`
+	Total            int64           `json:"total"`
+	UnmonitoredTotal int64           `json:"unmonitored_total"`
+	Items            []movieResource `json:"items"`
 }
 
 type seriesResponse struct {
@@ -305,7 +352,13 @@ func (s *Service) handleMovies(w http.ResponseWriter, r *http.Request) {
 		writeHierarchyError(w, err)
 		return
 	}
+	filter.IncludeUnmonitored = s.libraryVisibility(r.Context()).showMovies
 	total, rows, err := s.store.ListMovies(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the library")
+		return
+	}
+	unmonitoredTotal, err := s.store.UnmonitoredMovieCount(r.Context(), filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
@@ -315,10 +368,11 @@ func (s *Service) handleMovies(w http.ResponseWriter, r *http.Request) {
 		items = append(items, movieResourceOf(row))
 	}
 	writeJSON(w, http.StatusOK, moviesResponse{
-		Page:     hierarchyPageNumber(filter.Page),
-		PageSize: clampHierarchyPageSize(filter.PageSize),
-		Total:    total,
-		Items:    items,
+		Page:             hierarchyPageNumber(filter.Page),
+		PageSize:         clampHierarchyPageSize(filter.PageSize),
+		Total:            total,
+		UnmonitoredTotal: unmonitoredTotal,
+		Items:            items,
 	})
 }
 
@@ -354,6 +408,7 @@ func (s *Service) handleSeries(w http.ResponseWriter, r *http.Request) {
 		writeHierarchyError(w, err)
 		return
 	}
+	filter.IncludeUnmonitored = s.libraryVisibility(r.Context()).showEpisodes
 	total, rows, err := s.store.ListSeries(r.Context(), filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
@@ -380,7 +435,8 @@ func (s *Service) handleSeriesByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	row, found, err := s.store.SeriesByID(r.Context(), seriesID, hierarchyShowAll)
+	filter := store.HierarchyFilter{IncludeUnmonitored: s.libraryVisibility(r.Context()).showEpisodes}
+	row, found, err := s.store.SeriesByID(r.Context(), seriesID, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
@@ -401,16 +457,17 @@ func (s *Service) handleSeriesSeasons(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	filter := store.HierarchyFilter{IncludeUnmonitored: s.libraryVisibility(r.Context()).showEpisodes}
 	// Only an unknown series is a 404: a known series with no cached seasons
 	// answers an empty list, because the series does exist.
-	if _, found, err := s.store.SeriesByID(r.Context(), seriesID, hierarchyShowAll); err != nil {
+	if _, found, err := s.store.SeriesByID(r.Context(), seriesID, filter); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
 	} else if !found {
 		writeSeriesNotFound(w)
 		return
 	}
-	seasons, err := s.store.SeasonsForSeries(r.Context(), seriesID, hierarchyShowAll)
+	seasons, err := s.store.SeasonsForSeries(r.Context(), seriesID, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
@@ -418,7 +475,8 @@ func (s *Service) handleSeriesSeasons(w http.ResponseWriter, r *http.Request) {
 	items := make([]seasonResource, 0, len(seasons))
 	for _, row := range seasons {
 		items = append(items, seasonResource{
-			SeasonNumber: row.SeasonNumber,
+			SeasonNumber:            row.SeasonNumber,
+			UnmonitoredEpisodeCount: row.UnmonitoredEpisodeCount,
 			Statistics: seasonStatistics{
 				EpisodeCount:     row.EpisodeCount,
 				EpisodeFileCount: row.EpisodeFileCount,
@@ -445,7 +503,8 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 		writeSeriesNotFound(w)
 		return
 	}
-	if _, found, err := s.store.SeriesByID(r.Context(), seriesID, hierarchyShowAll); err != nil {
+	filter := store.HierarchyFilter{IncludeUnmonitored: s.libraryVisibility(r.Context()).showEpisodes}
+	if _, found, err := s.store.SeriesByID(r.Context(), seriesID, filter); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
 	} else if !found {
@@ -457,12 +516,12 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 		writeHierarchyError(w, err)
 		return
 	}
-	total, err := s.store.SeasonEpisodeCount(r.Context(), seriesID, season, hierarchyShowAll)
+	total, err := s.store.SeasonEpisodeCount(r.Context(), seriesID, season, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
 	}
-	rows, err := s.store.EpisodesForSeasonPage(r.Context(), seriesID, season, page, pageSize, hierarchyShowAll)
+	rows, err := s.store.EpisodesForSeasonPage(r.Context(), seriesID, season, page, pageSize, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
@@ -476,6 +535,7 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 			SeasonNumber:   row.SeasonNumber,
 			EpisodeNumber:  row.EpisodeNumber,
 			Title:          row.EpisodeTitle,
+			Monitored:      row.Monitored,
 			HasFile:        row.HasFile,
 			TargetFilePath: row.TargetFilePath,
 			Eligibility:    row.Eligibility,
@@ -632,23 +692,25 @@ func movieResourceOf(row store.MovieRow) movieResource {
 // seriesResourceOf maps one aggregated store row onto the wire shape.
 func seriesResourceOf(row store.SeriesRow) seriesResource {
 	return seriesResource{
-		ID:               row.SeriesID,
-		InstanceID:       row.ArrInstanceID,
-		Instance:         row.InstanceName,
-		Title:            row.Title,
-		TitleSlug:        row.TitleSlug,
-		Year:             row.Year,
-		OriginalLanguage: row.OriginalLanguageISO2,
-		Monitored:        row.Monitored,
-		Available:        row.Available,
-		Path:             row.MediaFolderPath,
-		RootFolderPath:   row.RootFolderPath,
-		SeasonCount:      row.SeasonCount,
-		EpisodeCount:     row.EpisodeCount,
-		EpisodeFileCount: row.EpisodeFileCount,
-		EligibleCount:    row.EligibleCount,
-		Eligibility:      row.Eligibility,
-		UpdatedAt:        row.UpdatedAt,
+		ID:                      row.SeriesID,
+		InstanceID:              row.ArrInstanceID,
+		Instance:                row.InstanceName,
+		Title:                   row.Title,
+		TitleSlug:               row.TitleSlug,
+		Year:                    row.Year,
+		OriginalLanguage:        row.OriginalLanguageISO2,
+		Monitored:               row.Monitored,
+		Available:               row.Available,
+		Path:                    row.MediaFolderPath,
+		RootFolderPath:          row.RootFolderPath,
+		SeasonCount:             row.SeasonCount,
+		EpisodeCount:            row.EpisodeCount,
+		MonitoredEpisodeCount:   row.MonitoredEpisodeCount,
+		UnmonitoredEpisodeCount: row.UnmonitoredEpisodeCount,
+		EpisodeFileCount:        row.EpisodeFileCount,
+		EligibleCount:           row.EligibleCount,
+		Eligibility:             row.Eligibility,
+		UpdatedAt:               row.UpdatedAt,
 	}
 }
 

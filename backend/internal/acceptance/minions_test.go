@@ -66,10 +66,11 @@ func TestMinionsLoudFail(t *testing.T) {
 	}
 
 	// Two queued tracks for one target: an ambiguous pairing by construction.
-	if _, err := h.st.CreateSyncJob(ctx, store.SyncJobCreate{
+	first, err := h.st.CreateSyncJob(ctx, store.SyncJobCreate{
 		VaultTrackID: polDubbing.ID, TargetLibraryCacheID: libraryID,
 		TargetVideoPath: target, TargetLangISO2: "pl",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateSyncJob(dubbing): %v", err)
 	}
 	second, err := h.st.CreateSyncJob(ctx, store.SyncJobCreate{
@@ -96,8 +97,27 @@ func TestMinionsLoudFail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("syncworker.New: %v", err)
 	}
+	// Manual mode (mux.options.process_mode's default): analysis is its own
+	// pass. This fixture's report is itself unmuxable (lowpass fallback →
+	// drifting), so the loud failure happens here and the job never parks; in
+	// a run whose analysis does park, the operator's request drives the second
+	// pass, where the ambiguity check is the test's other documented reason.
+	// Either way the worker must fail with a typed reason before any write.
 	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
-		t.Fatalf("syncworker.ProcessOnce = %v/%v, want true/nil", processed, err)
+		t.Fatalf("syncworker.ProcessOnce (analysis) = %v/%v, want true/nil", processed, err)
+	}
+	if parked, ok, err := h.st.SyncJobByID(ctx, first.ID); err != nil || !ok {
+		t.Fatalf("SyncJobByID(%d) after analysis = %v/%v", first.ID, ok, err)
+	} else if parked.Status == store.SyncJobReadyForReview {
+		if strings.TrimSpace(parked.CheckpointsJSON) == "" {
+			t.Fatalf("analysis parked the job without a persisted report")
+		}
+		if err := h.st.RequestSyncJobMux(ctx, first.ID); err != nil {
+			t.Fatalf("RequestSyncJobMux(%d): %v", first.ID, err)
+		}
+		if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
+			t.Fatalf("syncworker.ProcessOnce (mux) = %v/%v, want true/nil", processed, err)
+		}
 	}
 
 	// The job failed loudly with a typed reason and nothing was published.

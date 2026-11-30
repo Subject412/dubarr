@@ -234,8 +234,32 @@ func TestPiecewiseEndToEndKeepsTailAndHead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("syncworker.New: %v", err)
 	}
+	// Manual mode (mux.options.process_mode's default): the analysis pass parks
+	// the job at ready_for_review with the recorded report and the piecewise
+	// plan; the mux is a second pass the operator requests. Both steps run here
+	// so the published artifact is still what this test measures.
 	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
-		t.Fatalf("syncworker.ProcessOnce = %v/%v, want true/nil; logs:\n%s", processed, err, h.logs.String())
+		t.Fatalf("syncworker.ProcessOnce (analysis) = %v/%v, want true/nil; logs:\n%s", processed, err, h.logs.String())
+	}
+	parked, ok, err := h.st.SyncJobByID(ctx, rec.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID(%d) after analysis = %v/%v", rec.ID, ok, err)
+	}
+	if parked.Status != store.SyncJobReadyForReview {
+		t.Fatalf("job status after analysis = %q (%s), want ready_for_review; logs:\n%s", parked.Status, parked.ErrorMessage, h.logs.String())
+	}
+	var parkedReport analyze.Report
+	if err := json.Unmarshal([]byte(parked.CheckpointsJSON), &parkedReport); err != nil {
+		t.Fatalf("decode parked report: %v", err)
+	}
+	if parkedReport.Piecewise == nil {
+		t.Fatalf("parked report carries no piecewise block, so the analysis did not record the plan; logs:\n%s", h.logs.String())
+	}
+	if err := h.st.RequestSyncJobMux(ctx, rec.ID); err != nil {
+		t.Fatalf("RequestSyncJobMux(%d): %v", rec.ID, err)
+	}
+	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
+		t.Fatalf("syncworker.ProcessOnce (mux) = %v/%v, want true/nil; logs:\n%s", processed, err, h.logs.String())
 	}
 
 	final, ok, err := h.st.SyncJobByID(ctx, rec.ID)

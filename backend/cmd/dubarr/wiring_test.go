@@ -26,6 +26,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/syncjob"
 	"github.com/Subject412/dubarr/backend/internal/vault"
 	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
@@ -1462,6 +1463,31 @@ func TestVaultHookFailsTheRowWhenTheTitleReadFails(t *testing.T) {
 	for _, want := range []string{"queue row 7", "episode title"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to name %q", err, want)
+		}
+	}
+}
+
+// TestWireSyncQueueRoutes checks the composition-root registration of the Mux
+// Queue slice: the three routes are mounted on the root mux. An unauthenticated
+// service (RequireAdmin nil) answers 503 on a registered path, so a 503 here
+// proves the route exists and a 404 would prove it does not.
+func TestWireSyncQueueRoutes(t *testing.T) {
+	mux := http.NewServeMux()
+	syncjob.RegisterRoutes(mux, syncjob.Dependencies{})
+
+	routes := []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/api/sync/queue"},
+		{http.MethodPost, "/api/sync/jobs/1/mux"},
+		{http.MethodPost, "/api/sync/jobs/1/dismiss"},
+	}
+	for _, route := range routes {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(route.method, route.path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s = %d, want 503: the route is not registered",
+				route.method, route.path, rec.Code)
 		}
 	}
 }

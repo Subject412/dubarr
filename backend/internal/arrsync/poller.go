@@ -551,6 +551,14 @@ func (p *Poller) ensureInstance(ctx context.Context, conn settings.ArrConnection
 	return p.store.SaveArrInstance(ctx, row)
 }
 
+// seriesMonitored takes the series' monitored flag once, as the pointer every
+// episode row of that series carries. The row's own Monitored is the episode's
+// flag; migration 0015 separated the two levels so a series toggle and an
+// episode toggle are never read as the same fact.
+func seriesMonitored(show arr.Series) *bool {
+	return &show.Monitored
+}
+
 // listItems lists one instance and turns it into cache items.
 func (p *Poller) listItems(ctx context.Context, conn settings.ArrConnection, apiKey string, rule gate.Rule) ([]store.LibraryCacheItem, error) {
 	// mirrorIMDBID is the only way an arr imdb id reaches the cache. arr's
@@ -658,6 +666,7 @@ func (p *Poller) listItems(ctx context.Context, conn settings.ArrConnection, api
 			// Sonarr tags live on the series; episodes inherit them.
 			arrIDs, arrLabels := resolveArrTags(show.Tags, labels)
 			root := rootFolderFor(show.Path, roots)
+			showMonitored := seriesMonitored(show)
 			for _, episode := range episodes {
 				target := ""
 				languages := []string{}
@@ -685,10 +694,12 @@ func (p *Poller) listItems(ctx context.Context, conn settings.ArrConnection, api
 					OriginalLanguageISO2: lang,
 					Year:                 show.Year,
 					AudioLanguages:       languages,
-					// Sonarr's monitored flag lives on the series; the
-					// episode rows repeat it so the series aggregate is
-					// unambiguous.
-					Monitored:         show.Monitored,
+					// Two levels, two columns: the episode's own flag and
+					// the series' alongside it. Storing the series flag as
+					// the episode's made every unmonitored special count as
+					// monitored (migration 0015).
+					Monitored:         episode.Monitored,
+					SeriesMonitored:   showMonitored,
 					SeasonNumber:      &season,
 					EpisodeNumber:     &number,
 					EpisodeTitle:      episode.Title,

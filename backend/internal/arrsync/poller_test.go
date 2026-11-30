@@ -272,6 +272,52 @@ func TestSyncCachesMoviesAndEpisodes(t *testing.T) {
 	}
 }
 
+// TestPollerSecondPassChangesOnlyWhatChanged ties the two-level write to the
+// Phase 4 comparator: flipping one episode's flag updates that row alone, while
+// the rest of the snapshot stays unchanged. A comparator that ignored the
+// episode flag would report an unchanged pass and never persist the toggle.
+func TestPollerSecondPassChangesOnlyWhatChanged(t *testing.T) {
+	r := languageRig(t, "sonarr")
+	src := &fakeSonarrLang{
+		series: []arr.Series{{ID: 3, Title: "The Expanse", Year: 2015, Monitored: true,
+			OriginalLanguage: arr.Language{ID: 2, Name: "English"}}},
+		episodes: map[int][]arr.Episode{3: {
+			{ID: 42, SeriesID: 3, SeasonNumber: 1, EpisodeNumber: 1, Title: "Dulcinea", Monitored: true},
+			{ID: 43, SeriesID: 3, SeasonNumber: 1, EpisodeNumber: 2, Title: "The Big Empty", Monitored: true},
+		}},
+	}
+	p := sonarrLanguagePoller(t, r, src)
+	first, err := p.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if first.Inserted != 2 {
+		t.Fatalf("first pass stats = %+v, want 2 inserted", first)
+	}
+
+	// Only the episode's own flag moves; the series stays monitored.
+	src.episodes[3][0].Monitored = false
+	second, err := p.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
+	if second.Updated != 1 || second.Unchanged != 1 || second.Inserted != 0 || second.Deleted != 0 {
+		t.Fatalf("second pass stats = %+v, want 1 updated / 1 unchanged (the flipped episode only)", second)
+	}
+
+	rows := readCache(t, r.store)
+	flipped := rows["episode|42"]
+	if flipped.Monitored || flipped.SeriesMonitored == nil || !*flipped.SeriesMonitored {
+		t.Errorf("episode 42 = monitored %t / series_monitored %v, want 0 / 1",
+			flipped.Monitored, flipped.SeriesMonitored)
+	}
+	untouched := rows["episode|43"]
+	if !untouched.Monitored || untouched.SeriesMonitored == nil || !*untouched.SeriesMonitored {
+		t.Errorf("episode 43 = monitored %t / series_monitored %v, want 1 / 1",
+			untouched.Monitored, untouched.SeriesMonitored)
+	}
+}
+
 // TestSyncSkipsDisabledInstancesAndMissingKeys documents the enable gate: a
 // disabled connection is never contacted, and an enabled instance without a
 // stored key fails alone instead of aborting the pass.
@@ -418,7 +464,7 @@ func readCache(t *testing.T, st *store.Store) map[string]cacheRow {
 		        matches_target_tags, eligibility_status,
 		        COALESCE(arr_tag_ids_json,'[]'), COALESCE(arr_tag_labels_json,'[]'),
 		        COALESCE(root_folder_path,''), COALESCE(audio_languages_json,'[]'),
-		        COALESCE(monitored,0)
+		        COALESCE(monitored,0), series_monitored
 		 FROM arr_library_cache`)
 	if err != nil {
 		t.Fatalf("query cache: %v", err)
@@ -436,14 +482,19 @@ func readCache(t *testing.T, st *store.Store) map[string]cacheRow {
 			idsJSON  string
 			lblJSON  string
 			langJSON string
+			seriesM  sql.NullBool
 		)
 		if err := rows.Scan(&row.ID, &row.InstanceID, &media, &ext, &row.SeriesID,
 			&row.TMDBID, &row.TVDBID, &row.Title, &row.TitleSlug,
 			&row.OriginalLanguageISO2, &row.Year,
 			&season, &episode, &row.EpisodeTitle, &row.MediaFolderPath, &row.TargetFilePath,
 			&row.MatchesTargetTags, &row.EligibilityStatus, &idsJSON, &lblJSON,
-			&row.RootFolderPath, &langJSON, &row.Monitored); err != nil {
+			&row.RootFolderPath, &langJSON, &row.Monitored, &seriesM); err != nil {
 			t.Fatalf("scan cache row: %v", err)
+		}
+		if seriesM.Valid {
+			v := seriesM.Bool
+			row.SeriesMonitored = &v
 		}
 		if err := json.Unmarshal([]byte(idsJSON), &row.ArrTagIDs); err != nil {
 			t.Fatalf("decode arr tag ids %q: %v", idsJSON, err)
@@ -494,10 +545,11 @@ type cacheRow struct {
 	ArrTagIDs            []int64
 	ArrTagLabels         []string
 	RootFolderPath       string
-	// AudioLanguages is the decoded audio_languages_json; Monitored the
-	// arr-reported flag.
-	AudioLanguages []string
-	Monitored      bool
+	// AudioLanguages is the decoded audio_languages_json; Monitored the item's
+	// own arr flag; SeriesMonitored the series' flag (nil for a movie).
+	AudioLanguages  []string
+	Monitored       bool
+	SeriesMonitored *bool
 }
 
 func cacheIDs(t *testing.T, st *store.Store) map[string]int64 {

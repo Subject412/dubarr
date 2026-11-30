@@ -5,11 +5,13 @@ package arrsync
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
+	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 )
 
@@ -87,6 +89,68 @@ func rawAudioLanguages(t *testing.T, r *rig, mediaType string, externalID int64)
 		t.Fatalf("read audio_languages_json of %s %d: %v", mediaType, externalID, err)
 	}
 	return raw
+}
+
+// TestPollerWritesEpisodeFlagAndSeriesFlag pins the two-level split migration
+// 0015 introduced: an episode row stores the episode's own flag in monitored
+// and its series' flag beside it in series_monitored, while a movie row keeps
+// its own flag and no series level at all. The special is the Alien Earth case:
+// unmonitored under a series that is monitored.
+func TestPollerWritesEpisodeFlagAndSeriesFlag(t *testing.T) {
+	r := newRig(t)
+	radarr := arrmock.New(arrmock.Radarr, "key-radarr", arrmock.Fixtures{
+		Movies: []arrmock.Movie{
+			{
+				ID: 7, Title: "Shrek", Year: 2001, HasFile: true, Monitored: true,
+				Path: "/media/movies/Shrek", OriginalLanguage: arrmock.Language{ID: 1, Name: "English"},
+				MovieFile: &arrmock.MovieFile{Path: "/media/movies/Shrek/Shrek.mkv"},
+			},
+			{
+				ID: 9, Title: "Minions", Year: 2015, HasFile: true, Monitored: false,
+				Path: "/media/movies/Minions", OriginalLanguage: arrmock.Language{ID: 1, Name: "English"},
+				MovieFile: &arrmock.MovieFile{Path: "/media/movies/Minions/Minions.mkv"},
+			},
+		},
+	})
+	t.Cleanup(radarr.Close)
+	sonarr := arrmock.New(arrmock.Sonarr, "key-sonarr", arrmock.MonitoredSeriesFixtures())
+	t.Cleanup(sonarr.Close)
+
+	r.configure(
+		settings.ArrConnection{Kind: "radarr", BaseURL: radarr.URL, Enabled: true},
+		settings.ArrConnection{Kind: "sonarr", BaseURL: sonarr.URL, Enabled: true},
+	)
+	r.key("radarr", radarr.APIKey())
+	r.key("sonarr", sonarr.APIKey())
+
+	if _, err := r.newPoller(time.Minute).Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	rows := readCache(t, r.store)
+	for _, movie := range []struct {
+		id        int64
+		monitored bool
+	}{{7, true}, {9, false}} {
+		row := rows[fmt.Sprintf("movie|%d", movie.id)]
+		if row.Monitored != movie.monitored {
+			t.Errorf("movie %d monitored = %t, want its own flag %t", movie.id, row.Monitored, movie.monitored)
+		}
+		if row.SeriesMonitored != nil {
+			t.Errorf("movie %d series_monitored = %t, want NULL (no series level)", movie.id, *row.SeriesMonitored)
+		}
+	}
+
+	episode := rows["episode|42"] // monitored episode under a monitored series
+	if !episode.Monitored || episode.SeriesMonitored == nil || !*episode.SeriesMonitored {
+		t.Errorf("episode 42 = monitored %t / series_monitored %v, want 1 / 1",
+			episode.Monitored, episode.SeriesMonitored)
+	}
+	special := rows["episode|43"] // unmonitored special under the same series
+	if special.Monitored || special.SeriesMonitored == nil || !*special.SeriesMonitored {
+		t.Errorf("special 43 = monitored %t / series_monitored %v, want 0 / 1",
+			special.Monitored, special.SeriesMonitored)
+	}
 }
 
 // TestMovieAudioLanguagesAreMirrored is the owner's case: Radarr reports

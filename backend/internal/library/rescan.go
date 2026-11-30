@@ -483,6 +483,11 @@ func episodeCacheItem(show arr.Series, episode *arr.Episode, labels map[int]stri
 		RootFolder: root,
 	})
 	season, number := episode.SeasonNumber, episode.EpisodeNumber
+	// Two levels, two columns (migration 0015): Monitored is the episode's own
+	// flag and SeriesMonitored the series'. The series flag is not a stand-in
+	// for the episode's — it no longer feeds the aggregate through this
+	// column, and writing it here made an unmonitored special read monitored.
+	seriesFlag := show.Monitored
 	return store.LibraryCacheItem{
 		MediaType:            "episode",
 		ExternalItemID:       int64(episode.ID),
@@ -494,20 +499,18 @@ func episodeCacheItem(show arr.Series, episode *arr.Episode, labels map[int]stri
 		OriginalLanguageISO2: probe.ISO639_1(show.OriginalLanguage.Name),
 		Year:                 show.Year,
 		AudioLanguages:       languages,
-		// The series' monitored flag, like the poller writes on every
-		// episode row: the aggregate must not depend on which episode the
-		// operator rescanned.
-		Monitored:         show.Monitored,
-		SeasonNumber:      &season,
-		EpisodeNumber:     &number,
-		EpisodeTitle:      episode.Title,
-		MediaFolderPath:   show.Path,
-		RootFolderPath:    root,
-		ArrTagIDs:         tagIDs,
-		ArrTagLabels:      tagLabels,
-		TargetFilePath:    target,
-		MatchesTargetTags: matches,
-		EligibilityStatus: status,
+		Monitored:            episode.Monitored,
+		SeriesMonitored:      &seriesFlag,
+		SeasonNumber:         &season,
+		EpisodeNumber:        &number,
+		EpisodeTitle:         episode.Title,
+		MediaFolderPath:      show.Path,
+		RootFolderPath:       root,
+		ArrTagIDs:            tagIDs,
+		ArrTagLabels:         tagLabels,
+		TargetFilePath:       target,
+		MatchesTargetTags:    matches,
+		EligibilityStatus:    status,
 	}
 }
 

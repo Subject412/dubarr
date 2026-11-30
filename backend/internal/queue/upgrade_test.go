@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -178,14 +180,32 @@ func upgradeBody(preview upgradePreview) string {
 	return string(raw)
 }
 
+// donorPathOf reads the queue row's donor file path.
+func (u *upgradeFixture) donorPathOf(t *testing.T, queueID int64) string {
+	t.Helper()
+	var path string
+	if err := u.db.QueryRowContext(context.Background(),
+		`SELECT source_file_path FROM import_queue WHERE id = ?`, queueID).Scan(&path); err != nil {
+		t.Fatalf("queue row %d donor path: %v", queueID, err)
+	}
+	return path
+}
+
 // wantUpgradeHash derives the preview token independently of the handler: the
-// documented formula over the operator's inputs. A change to either side alone
-// fails the comparison, which is the point of the token.
-func wantUpgradeHash(preview upgradePreview) string {
-	raw := fmt.Sprintf("%d|%d|%d|%s|%s|%s|%t|%s|%s|%d",
+// documented formula over the operator's inputs plus the donor file's observed
+// size and mtime. A change to either side alone fails the comparison, which is
+// the point of the token.
+func wantUpgradeHash(t *testing.T, preview upgradePreview, donorPath string) string {
+	t.Helper()
+	info, err := os.Stat(donorPath)
+	if err != nil {
+		t.Fatalf("stat donor %s: %v", donorPath, err)
+	}
+	raw := fmt.Sprintf("%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%d\x00%d",
 		preview.QueueID, preview.Old.TrackID, preview.New.StreamIndex, preview.Language,
 		preview.Old.SHA256, preview.TargetPath, preview.Mux,
-		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS)
+		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS,
+		info.Size(), info.ModTime().UnixNano())
 	sum := sha256.Sum256([]byte(raw))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
@@ -235,7 +255,7 @@ func TestUpgradePreviewListsOldNewAndAffectedTargets(t *testing.T) {
 		got.TargetPath != "/media/Minions and Monsters (2026).mkv" || got.Status != "completed" {
 		t.Errorf("affected target = %+v", got)
 	}
-	wantHash := wantUpgradeHash(preview)
+	wantHash := wantUpgradeHash(t, preview, u.donorPathOf(t, id))
 	if preview.PreviewHash != wantHash {
 		t.Errorf("preview_hash = %q, want %q (independent derivation)", preview.PreviewHash, wantHash)
 	}
@@ -629,4 +649,108 @@ func TestUpgradePreviewRefusesStreamsApproveWouldRefuse(t *testing.T) {
 			t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
 		}
 	})
+}
+
+// duplicateProbeJSON is a donor with two Polish tracks: index 1 is the better
+// one (5.1, 640k), index 2 the duplicate-language loser approve refuses.
+const duplicateProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"pol"}},
+ {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"pol"}}
+]}`
+
+// TestUpgradePreviewRefusesADuplicateLanguageLoser pins approve's third
+// selection refusal: the demoted stream of a language still previews as an
+// ordinary upgrade unless it is refused, which would apply the worse of two
+// same-language tracks archive-only.
+func TestUpgradePreviewRefusesADuplicateLanguageLoser(t *testing.T) {
+	u := newUpgradeFixture(t)
+	u.probeJSON = duplicateProbeJSON
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+	if winner := u.preview(t, id, "1"); !winner.Mux {
+		t.Fatalf("preview of the better pl stream: Mux = false, want true")
+	}
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=2")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview of the duplicate loser = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); msg != `donor language "pl" already has a better track; this one is not selected` {
+		t.Errorf("error = %q, want approve's duplicate-language sentence", msg)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradeApplyRefusesADonorRewrittenWithTheSameDescriptors is the stamp in
+// the token: the donor keeps its probed codec/layout/bitrate (the probe is
+// pinned) and its size, and only its bytes and mtime changed. Without the
+// size/mtime inputs the token would be identical and a worse stream would
+// replace better archived audio.
+func TestUpgradeApplyRefusesADonorRewrittenWithTheSameDescriptors(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	preview := u.preview(t, id, "1")
+
+	donorPath := u.donorPathOf(t, id)
+	info, err := os.Stat(donorPath)
+	if err != nil {
+		t.Fatalf("stat donor: %v", err)
+	}
+	if err := os.WriteFile(donorPath, bytes.Repeat([]byte("R"), int(info.Size())), 0o644); err != nil {
+		t.Fatalf("rewrite donor: %v", err)
+	}
+	rewritten := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(donorPath, rewritten, rewritten); err != nil {
+		t.Fatalf("restamp donor: %v", err)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("apply = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "stale") {
+		t.Errorf("error = %q, want the stale-preview sentence", msg)
+	}
+	fresh := u.preview(t, id, "1")
+	if fresh.New != preview.New {
+		t.Errorf("fresh new = %+v, want the unchanged descriptors %+v", fresh.New, preview.New)
+	}
+	if fresh.PreviewHash == preview.PreviewHash {
+		t.Errorf("preview_hash unchanged after the donor was rewritten: %q", fresh.PreviewHash)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradePreviewHashSeparatesFields pins the injective encoding: a target
+// path is library-supplied free text, so with a "|" join these two states
+// serialise identically ("...|aa|/media/x|y|true|...") and a stale preview
+// would apply.
+func TestUpgradePreviewHashSeparatesFields(t *testing.T) {
+	stamp := donorStamp{size: 1234, modTimeN: 42}
+	a := upgradePreview{
+		QueueID:    7,
+		Language:   "pl",
+		TargetPath: "/media/x|y",
+		Old:        upgradeOldTrack{TrackID: 41, SHA256: "aa"},
+		New: upgradeNewTrack{
+			StreamIndex: 1, Codec: "eac3", Channels: "5.1", BitrateBPS: 640000,
+		},
+		Mux: true,
+	}
+	b := a
+	b.Old.SHA256 = "aa|/media/x"
+	b.TargetPath = "y"
+
+	if upgradePreviewHash(a, stamp) == upgradePreviewHash(b, stamp) {
+		t.Error("different states hashed alike: a target path containing | shifted a field boundary")
+	}
+	if upgradePreviewHash(a, stamp) != upgradePreviewHash(a, stamp) {
+		t.Error("the same state hashed differently on two calls")
+	}
 }

@@ -872,8 +872,9 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 //
 // Every refusal is the approve vocabulary (409 conflict / 404 not found): a row
 // that left pending_approval, no matched target, a series donor, a missing
-// target file, an absent, untagged, commentary or policy-refused donor stream,
-// no vault track for the language, and a vault file that is no longer on disk.
+// target file, an absent, untagged, commentary, duplicate-language or
+// policy-refused donor stream, no vault track for the language, and a vault
+// file that is no longer on disk.
 func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex int, languageOverride string) (upgradePreview, string, error) {
 	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
@@ -906,6 +907,16 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if err != nil {
 		return upgradePreview{}, "", err
 	}
+	// The probe proves the file is readable and describes its streams; the
+	// stamp binds the exact bytes it read. Descriptors alone cannot tell a
+	// donor rewritten in place with the same codec/layout/bitrate, so the hash
+	// would let a worse stream replace better archived audio.
+	donorPath := strings.TrimSpace(summary.SourceFilePath)
+	donorInfo, err := os.Stat(donorPath)
+	if err != nil || !donorInfo.Mode().IsRegular() {
+		return upgradePreview{}, "", approveConflictf("the donor file is missing or unreadable")
+	}
+	stamp := donorStamp{size: donorInfo.Size(), modTimeN: donorInfo.ModTime().UnixNano()}
 	var track *probe.AudioTrack
 	for i := range media.Tracks {
 		if media.Tracks[i].Index == streamIndex {
@@ -958,6 +969,11 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 		return upgradePreview{}, "", approveConflictf("donor track %d is commentary", streamIndex)
 	case donor.ReasonNotInDonorLanguages:
 		return upgradePreview{}, "", approveConflictf("donor language %q is not in donor_languages", decision.Language)
+	case donor.ReasonDuplicateLanguage:
+		// A duplicate-language loser is demoted (its Mux is zeroed) but the
+		// stream still exists, so without this the preview would offer the
+		// worse of two same-language tracks and apply it archive-only.
+		return upgradePreview{}, "", approveConflictf("donor language %q already has a better track; this one is not selected", decision.Language)
 	}
 
 	oldID, ok := vault[language]
@@ -1030,21 +1046,37 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 		Mux:             mux,
 		AffectedTargets: affected,
 	}
-	preview.PreviewHash = upgradePreviewHash(preview)
+	preview.PreviewHash = upgradePreviewHash(preview, stamp)
 	return preview, probed, nil
 }
 
+// donorStamp is the donor file's observed size and modification time: the
+// content identity the preview hash binds in addition to the probed stream
+// descriptors.
+type donorStamp struct {
+	size     int64
+	modTimeN int64
+}
+
 // upgradePreviewHash is the confirmation token: the identity of everything the
-// operator saw and is about to write. It covers the mux verdict and the new
-// stream's shape as well as the row, track, language, digest and target, so a
-// target that gained or lost the language (flipping archive-only <-> mux) and a
-// donor rewritten in place at the same index and language both fail the POST's
-// recomputation instead of applying against a preview nobody re-checked.
-func upgradePreviewHash(preview upgradePreview) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d|%s|%s|%s|%t|%s|%s|%d",
+// operator saw and is about to write. It covers the mux verdict, the new
+// stream's shape and the donor file's size/mtime as well as the row, track,
+// language, digest and target, so a target that gained or lost the language
+// (flipping archive-only <-> mux), a donor rewritten in place at the same index
+// and language, or a donor swapped for different bytes behind identical
+// descriptors all fail the POST's recomputation instead of applying against a
+// preview nobody re-checked.
+//
+// Fields are joined with NUL, which cannot occur inside a path or a language
+// token, so target_path (library-supplied free text) cannot shift a field
+// boundary and make two different states hash alike.
+func upgradePreviewHash(preview upgradePreview, donor donorStamp) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf(
+		"%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%d\x00%d",
 		preview.QueueID, preview.Old.TrackID, preview.New.StreamIndex, preview.Language,
 		preview.Old.SHA256, preview.TargetPath, preview.Mux,
-		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS)))
+		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS,
+		donor.size, donor.modTimeN)))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 

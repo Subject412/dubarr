@@ -226,6 +226,12 @@ Idempotency and no loop:
   cannot approve twice.
 - `RetryUnmatched` lists **unmatched** pending rows only; a matched-but-refused
   row is never revisited by it. There is no auto-accept retry pass, by design.
+- **Contract (owner ruling, 2026-11-30):** auto-accept fires only on the ingest
+  path — a watched file matched as it enters the queue. `RetryUnmatched` never
+  auto-approves: an install switched to `automatic` later leaves its pre-existing
+  backlog for the operator, row by row. The gate is reached with an explicit
+  flag, or lives only in the function the ingest/match path owns; it is never
+  inferred from the row's state. Pinned by `TestRetryUnmatchedNeverAutoApproves`.
 - A transient probe/store failure is logged and the row stays pending; the
   operator can approve by hand. The gate never writes an error into the row.
 - A race with a manual match/reject/approve is resolved by the approval core's
@@ -637,6 +643,13 @@ Contract:
   `errApproveNotFound`) so the HTTP layer keeps its 409/404/500 mapping.
 - The gate is called from `AutoMatch` after `applied`; `AutoMatch` is not
   otherwise re-entered.
+- **Ingest-only contract (owner ruling, 2026-11-30):** auto-accept is a
+  capability of the ingest/match path, gated by an explicit flag (or by living
+  solely in the function that path owns); it is never inferred from the row's
+  state. `RetryUnmatched` re-runs the matcher on already-queued rows and must
+  never auto-approve — a later switch to `automatic` leaves the pre-existing
+  backlog for the operator, row by row. `TestRetryUnmatchedNeverAutoApproves`
+  is required.
 - `ImportApproval.AutoAccepted` is true only for the gate.
 
 Tests first: `TestPerfectMatchPredicate` (every clause, one table),
@@ -652,6 +665,7 @@ Tests first: `TestPerfectMatchPredicate` (every clause, one table),
 `TestAutoAcceptTransientProbeFailureLeavesRowPending`,
 `TestAutoAcceptRaceWithManualRejectLeavesRowRejected`,
 `TestAutoAcceptWritesAutoAcceptedBadge`,
+`TestRetryUnmatchedNeverAutoApproves`,
 `TestUnmatchedEpisodeParseProjectsSeriesUnsupported`,
 `TestAutomaticProcessModeDoesNotApproveDonors` (existing, keep).
 

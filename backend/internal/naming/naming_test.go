@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // the three shipped patterns, written out here so a change to settings cannot
@@ -521,5 +522,77 @@ func TestFilenameIDsIgnoresWrongKindTokens(t *testing.T) {
 	}
 	if got := FilenameIDs("Shrek {imdb-tt0126029}"); got.TMDBID != 0 || got.TVDBID != 0 {
 		t.Fatalf("FilenameIDs = %+v, an imdb token must not fill the other numeric kinds", got)
+	}
+}
+
+// TestTrashPathIsContainedAndUnique pins the Vault Trash name: one component
+// below .trash, dated, scoped to the track and the old digest so two
+// replacements cannot collide, and never able to escape the vault through the
+// basename.
+func TestTrashPathIsContainedAndUnique(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 34, 56, 0, time.UTC)
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	rel, err := TrashPath(41, sha, "Spirited Away (2001).pl.mka", now)
+	if err != nil {
+		t.Fatalf("TrashPath: %v", err)
+	}
+	want := ".trash/20261130T123456Z-41-01234567-Spirited Away (2001).pl.mka"
+	if rel != want {
+		t.Fatalf("TrashPath = %q, want %q", rel, want)
+	}
+	if filepath.IsAbs(rel) || filepath.Dir(rel) != ".trash" {
+		t.Fatalf("trash path %q is not one component below .trash", rel)
+	}
+
+	// A basename that tries to climb out is reduced to its last component.
+	escape, err := TrashPath(41, sha, "../../outside.pl.mka", now)
+	if err != nil {
+		t.Fatalf("TrashPath(escape): %v", err)
+	}
+	if filepath.Dir(escape) != ".trash" || strings.Contains(escape, "..") {
+		t.Fatalf("escape trash path = %q, want it confined to .trash", escape)
+	}
+
+	// Same inputs are deterministic; a different track, digest or second is a
+	// different name, so a later replacement never overwrites the trash.
+	again, err := TrashPath(41, sha, "Spirited Away (2001).pl.mka", now)
+	if err != nil || again != rel {
+		t.Fatalf("TrashPath is not deterministic: %q / %v", again, err)
+	}
+	otherTrack, _ := TrashPath(42, sha, "Spirited Away (2001).pl.mka", now)
+	otherSHA, _ := TrashPath(41, strings.Repeat("f", 64), "Spirited Away (2001).pl.mka", now)
+	otherSecond, _ := TrashPath(41, sha, "Spirited Away (2001).pl.mka", now.Add(time.Second))
+	for _, got := range []string{otherTrack, otherSHA, otherSecond} {
+		if got == rel {
+			t.Fatalf("TrashPath collision: %q", got)
+		}
+	}
+
+	if _, err := TrashPath(41, sha, "", now); err == nil {
+		t.Fatal("TrashPath(\"\") = nil error, want a refusal")
+	}
+	if _, err := TrashPath(0, sha, "x.pl.mka", now); err == nil {
+		t.Fatal("TrashPath(track 0) = nil error, want a refusal")
+	}
+	if _, err := TrashPath(41, "not-a-digest", "x.pl.mka", now); err == nil {
+		t.Fatal("TrashPath(short digest) = nil error, want a refusal")
+	}
+}
+
+// TestTrashPathAcceptsAMaximalVaultFilename pins the length rule: VaultPath can
+// legally emit a MaxStemBytes stem plus ".<iso2>.mka", and the trash must be
+// able to name that exact file. The cap is the filename's, not the stem's.
+func TestTrashPathAcceptsAMaximalVaultFilename(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	longest := strings.Repeat("a", MaxStemBytes) + ".pl.mka"
+	if _, err := TrashPath(1, sha, longest, now); err != nil {
+		t.Fatalf("TrashPath(maximal vault filename) = %v, want nil", err)
+	}
+	over := strings.Repeat("a", maxTrashBaseBytes+1)
+	if _, err := TrashPath(1, sha, over, now); err == nil {
+		t.Fatalf("TrashPath(%d-byte name) = nil error, want the %d-byte cap enforced", len(over), maxTrashBaseBytes)
 	}
 }

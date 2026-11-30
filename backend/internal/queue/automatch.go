@@ -10,7 +10,10 @@
 // The exactness rule is a ladder: an id arr returned is the identity, so a
 // verdict carrying one is looked up with store.MatchesByExternalID and never
 // falls back to the title (ADR-0014: identifiers are borrowed, not re-derived).
-// Only a verdict without a usable id uses store.ExactLibraryMatches, whose rule
+// A verdict with no usable id falls to the id the *filename* carries in an arr
+// naming token ({tmdb-808} / [imdb-tt0126029]), filtered to the kind's media
+// type — a token names the series, so it also needs the parse's coordinates.
+// Only when neither proves an id does store.ExactLibraryMatches run, whose rule
 // is title+year for a movie and title+season/episode (with the parsed year
 // absent or the series year) for an episode. Neither path uses the capped
 // identify pool, so a competing exact row cannot be truncated away and read as
@@ -20,7 +23,8 @@
 // it matched: not_in_library (a proved title absent from the synced mirror),
 // ambiguous (a tie) or unparsed (arr parsed nothing). A parser that could not be
 // asked records nothing, so a transient failure never overwrites a previous
-// outcome.
+// outcome. A filename token that resolves to no mirror row is not_in_library
+// too, and never falls back to the title: the token is an id, not a spelling.
 package queue
 
 import (
@@ -33,7 +37,25 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/store"
+)
+
+// Match evidence vocabulary: the one place the four matched_by values are
+// declared. A store reader only stores the string and the card only renders it;
+// no other package retypes these spellings.
+const (
+	// MatchByTmdb is an automatic match proved by a TMDB id.
+	MatchByTmdb = "tmdb"
+	// MatchByImdb is an automatic match proved by an IMDb id after the TMDB
+	// rung missed.
+	MatchByImdb = "imdb"
+	// MatchByTvdb is an automatic match proved by a TVDB id plus coordinates.
+	MatchByTvdb = "tvdb"
+	// MatchByTitleYear is an automatic match proved by the title path (a movie's
+	// title+year, or an episode's title+coordinates) because no usable id was
+	// present.
+	MatchByTitleYear = "title_year"
 )
 
 // autoMatchRowCap bounds how many unmatched rows one retry pass visits. A
@@ -89,6 +111,17 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 
 	hits := make([]store.LibraryCandidate, 0, 2)
 	seen := make(map[int64]struct{}, 2)
+	// filenameIDs is the release name's own arr id tokens, read once per row:
+	// both kinds may ask, and a token speaks only for one of them.
+	filenameIDs := naming.FilenameIDs(row.Filename)
+	// evidence records how each hit was proved, so the winning hit's matched_by
+	// is the ladder rung that produced it, not a guess after the fact.
+	evidence := make(map[int64]string, 2)
+	// hitParse records the verdict that produced each hit. The persisted
+	// identity must describe the winning hit's kind, never whichever kind
+	// happened to parse first: with both arrs configured, a movie parse that
+	// found nothing must not describe an episode match.
+	hitParse := make(map[int64]*parsedIdentity, 2)
 	// firstParsed is the first kind that proved anything — a title or an id.
 	// Its verdict is what the persisted identity records when the match is not
 	// unique; a tie or a title absent from the mirror still has an identity to
@@ -117,11 +150,32 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			return nil
 		}
 		mediaType := mediaTypeForKind(kind)
-		// The id is the identity when arr resolved one; the title is only the
-		// fallback for a verdict that carries no usable id. An id-only verdict
-		// (Parsed false, id present) is still a proof, never skipped.
+		// A multi-episode release names more than one episode, so neither rung
+		// may resolve one coordinate from it: the id rung cannot name this
+		// episode and the title rung must not match a single row for the set.
+		// The parse is still persisted so the card can show every number.
+		if parsed.MultiEpisode {
+			if firstParsed == nil && parsed.Parsed {
+				firstParsed = &parsedIdentity{result: parsed, mediaType: mediaType}
+			}
+			continue
+		}
+		// The lookup id is a three-rung ladder, per kind: the id arr resolved,
+		// then the id the release filename carries in its own arr naming token,
+		// then the title. The token rung is consulted only when the parse
+		// carried no usable id for this kind, and it is filtered to the kind's
+		// media type, because {tvdb-…} names no movie and {tmdb-…} no episode.
 		id := identityFromParse(parsed, mediaType)
-		if !parsed.Parsed && !identityPresent(id) {
+		arrIDProved := identityPresent(id)
+		tokenProved := false
+		if !arrIDProved {
+			if tokenID, ok := filenameIdentity(filenameIDs, mediaType, parsed); ok {
+				id, tokenProved = tokenID, true
+			}
+		}
+		// An id-only verdict (Parsed false, id present) is still a proof, never
+		// skipped, and a filename token is a proof in the same way.
+		if !parsed.Parsed && !arrIDProved && !tokenProved {
 			continue
 		}
 		if firstParsed == nil {
@@ -129,7 +183,7 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 		}
 
 		var matches []store.LibraryCandidate
-		if identityPresent(id) {
+		if arrIDProved || tokenProved {
 			// The same seam identify reads through: one identity lookup
 			// implementation, one counter, so the two paths cannot drift on
 			// which store query an arr id produces.
@@ -147,15 +201,26 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			}
 			seen[match.ID] = struct{}{}
 			hits = append(hits, match)
+			hitParse[match.ID] = &parsedIdentity{result: parsed, mediaType: mediaType}
+			if arrIDProved || tokenProved {
+				evidence[match.ID] = matchEvidence(id, mediaType, match)
+			} else {
+				evidence[match.ID] = MatchByTitleYear
+			}
 		}
 	}
 
 	switch len(hits) {
 	case 1:
-		// Record what arr proved before the match is written: the identity
-		// guard only accepts an unmatched row, and a manual match or approval
-		// that races this pass must win.
-		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, firstParsed); err != nil {
+		// Record the winning hit's own parse before the match is written: the
+		// identity guard only accepts an unmatched row, and a manual match or
+		// approval that races this pass must win. firstParsed is only the
+		// fallback for a hit the loop already saw under another kind.
+		winner := hitParse[hits[0].ID]
+		if winner == nil {
+			winner = firstParsed
+		}
+		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, winner, evidence[hits[0].ID]); err != nil {
 			return err
 		}
 		applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, hits[0].ID)
@@ -177,14 +242,14 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 		if firstParsed != nil {
 			outcome = donor.IdentityNotInLibrary
 		}
-		return s.recordIdentity(ctx, queueRowID, outcome, firstParsed)
+		return s.recordIdentity(ctx, queueRowID, outcome, firstParsed, "")
 	default:
 		// A tie is a decision the operator owns: two exact rows, or one exact
 		// row in each configured kind. Nothing is matched, but the tie is
 		// recorded so identify is the offered next step.
 		slog.Default().Info("queue auto-match: tie, leaving the row unmatched",
 			"component", "queue", "queue_id", queueRowID, "candidates", len(hits))
-		return s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed)
+		return s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed, "")
 	}
 }
 
@@ -195,20 +260,87 @@ type parsedIdentity struct {
 	mediaType string
 }
 
-// recordIdentity persists one parse outcome. A refused write (the row was
-// matched or left pending_approval meanwhile) is not an error: the racing
-// operator action is the truth.
-func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome donor.IdentityOutcome, parsed *parsedIdentity) error {
-	identity := store.ImportIdentity{Outcome: string(outcome)}
+// recordIdentity persists one parse outcome and, when the pass matched, the
+// evidence that produced the match. A refused write (the row was matched or left
+// pending_approval meanwhile) is not an error: the racing operator action is the
+// truth.
+func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome donor.IdentityOutcome, parsed *parsedIdentity, matchedBy string) error {
+	if matchedBy != "" && outcome != donor.IdentityExact {
+		return fmt.Errorf("queue: match evidence %q requires an exact outcome, got %q", matchedBy, outcome)
+	}
+	identity := store.ImportIdentity{Outcome: string(outcome), MatchedBy: matchedBy}
 	if parsed != nil {
 		identity.Title = parsed.result.Title
 		identity.Year = parsed.result.Year
 		identity.MediaType = parsed.mediaType
+		identity.SeasonNumbers = parsed.result.SeasonNumbers
+		identity.EpisodeNumbers = parsed.result.EpisodeNumbers
+		identity.MultiEpisode = parsed.result.MultiEpisode
 	}
 	if _, err := s.store.RecordImportIdentity(ctx, queueRowID, identity); err != nil {
 		return err
 	}
 	return nil
+}
+
+// filenameIdentity is the ladder's middle rung: the id a release filename
+// carries in its own arr naming token, filtered to the media type whose library
+// is being asked. A token names a media item, not a release, so a movie takes
+// its tmdb then imdb token (the store keeps that order) and an episode takes its
+// tvdb token plus the parse's single season+episode — the token cannot supply
+// coordinates. A multi-episode donor is refused before the lookup: one of its
+// coordinates is not this episode's identity.
+func filenameIdentity(ids naming.ReleaseIDs, mediaType string, parsed arr.ParseResult) (store.LibraryExternalID, bool) {
+	switch mediaType {
+	case "movie":
+		id := store.LibraryExternalID{TmdbID: ids.TMDBID, ImdbID: ids.IMDBID}
+		if !identityPresent(id) {
+			return store.LibraryExternalID{}, false
+		}
+		return id, true
+	case "episode":
+		if parsed.MultiEpisode || ids.TVDBID <= 0 {
+			return store.LibraryExternalID{}, false
+		}
+		// The arrays are the coordinate authority, not the singular pair: a
+		// season 0 in the array is a real specials season, while an absent
+		// season array is "unreported". Exactly one season and one episode are
+		// required, so an episode-only payload cannot be read as S00Exxx.
+		if len(parsed.SeasonNumbers) != 1 || len(parsed.EpisodeNumbers) != 1 {
+			return store.LibraryExternalID{}, false
+		}
+		return store.LibraryExternalID{
+			TvdbID:  ids.TVDBID,
+			Season:  parsed.SeasonNumbers[0],
+			Episode: parsed.EpisodeNumbers[0],
+		}, true
+	default:
+		return store.LibraryExternalID{}, false
+	}
+}
+
+// matchEvidence names the ladder rung that produced one external-id hit, from
+// whichever id was looked up — an arr-returned id or a filename token. The TMDB
+// rung only answers when the hit carries the tmdb id that was looked up; an IMDb
+// hit after a TMDB miss is therefore imdb, not tmdb. An episode hit is always
+// tvdb, because that is the only identity rung an episode has.
+func matchEvidence(id store.LibraryExternalID, mediaType string, hit store.LibraryCandidate) string {
+	switch mediaType {
+	case "movie":
+		if id.TmdbID > 0 && hit.TMDBID == id.TmdbID {
+			return MatchByTmdb
+		}
+		if imdb := strings.TrimSpace(id.ImdbID); imdb != "" &&
+			strings.EqualFold(strings.TrimSpace(hit.IMDBID), imdb) {
+			return MatchByImdb
+		}
+	case "episode":
+		return MatchByTvdb
+	}
+	// An id lookup whose hit carries neither id cannot name its rung. Returning
+	// title_year here would quietly weaken an evidence-bearing match, so the
+	// unknown case stays empty.
+	return ""
 }
 
 // AutoMatchPath resolves a newly recorded donor's queue row and auto-matches it.

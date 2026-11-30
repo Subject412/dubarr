@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -394,6 +395,254 @@ func TestRecordImportIdentityPreservesOtherMembers(t *testing.T) {
 	}
 	if _, ok := doc[identityJSONKey]; !ok {
 		t.Errorf("identity member missing: %v", doc)
+	}
+}
+
+// TestSummaryExposesMatchedByAndParseNumbers pins the identity document
+// round-trip the donor card reads: the match evidence and the parsed
+// coordinates survive the approval, and the auto-accepted badge is exposed
+// beside them.
+func TestSummaryExposesMatchedByAndParseNumbers(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/show.mkv", "show.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
+		Outcome:        "exact",
+		Title:          "The Show",
+		Year:           2020,
+		MediaType:      "episode",
+		MatchedBy:      "tvdb",
+		SeasonNumbers:  []int{1},
+		EpisodeNumbers: []int{1, 2},
+		MultiEpisode:   true,
+	}); err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+	}
+	// A real automatic match writes parse_confidence=exact beside the identity;
+	// the evidence gate reads both.
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parse_confidence = 'exact' WHERE id = 1`); err != nil {
+		t.Fatalf("set parse confidence: %v", err)
+	}
+	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{
+		Tracks:       []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
+		AutoAccepted: true,
+	}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+
+	got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("summary: ok=%v err=%v", ok, err)
+	}
+	if got.MatchedBy != "tvdb" {
+		t.Errorf("matched_by = %q, want tvdb", got.MatchedBy)
+	}
+	if !slices.Equal(got.ParsedSeasonNumbers, []int{1}) ||
+		!slices.Equal(got.ParsedEpisodeNumbers, []int{1, 2}) {
+		t.Errorf("parsed coordinates = %v/%v, want [1]/[1 2]",
+			got.ParsedSeasonNumbers, got.ParsedEpisodeNumbers)
+	}
+	if !got.ParsedMultiEpisode {
+		t.Error("multi_episode = false, want true")
+	}
+	if !got.AutoAccepted {
+		t.Error("auto_accepted = false, want true")
+	}
+}
+
+// TestSummaryHidesMatchedByWithoutExactMatch pins the evidence gate: a blob
+// that carries matched_by is not evidence unless both the column and the
+// persisted outcome say exact, so a manual pick and a stale blob read as empty.
+func TestSummaryHidesMatchedByWithoutExactMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		confidence    string
+		outcome       string
+		wantMatchedBy string
+	}{
+		{name: "exact and exact", confidence: "exact", outcome: "exact", wantMatchedBy: "tmdb"},
+		{name: "manual overrides evidence", confidence: "manual", outcome: "exact", wantMatchedBy: ""},
+		{name: "stale blob without exact outcome", confidence: "exact", outcome: "ambiguous", wantMatchedBy: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+			if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+				t.Fatalf("RecordImportCandidate: %v", err)
+			}
+			if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
+				Outcome: tc.outcome, Title: "Shrek", Year: 2001, MediaType: "movie", MatchedBy: "tmdb",
+			}); err != nil || !applied {
+				t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+			}
+			if _, err := s.DB.ExecContext(ctx,
+				`UPDATE import_queue SET parse_confidence = ? WHERE id = 1`, tc.confidence); err != nil {
+				t.Fatalf("set parse confidence: %v", err)
+			}
+
+			got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+			if err != nil || !ok {
+				t.Fatalf("summary: ok=%v err=%v", ok, err)
+			}
+			if got.MatchedBy != tc.wantMatchedBy {
+				t.Errorf("matched_by = %q, want %q", got.MatchedBy, tc.wantMatchedBy)
+			}
+		})
+	}
+}
+
+// TestManualMatchClearsMatchedByEvidence pins the provenance in the blob, not
+// just in the gated summary: a manual pick over an automatic match deletes the
+// matched_by member, so no later reader can rediscover the overridden source.
+func TestManualMatchClearsMatchedByEvidence(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
+		Outcome:        "exact",
+		Title:          "Shrek",
+		Year:           2001,
+		MediaType:      "movie",
+		MatchedBy:      "tmdb",
+		SeasonNumbers:  []int{1},
+		EpisodeNumbers: []int{2},
+	}); err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+	}
+	// The approval badge lives beside the identity in the same document, so a
+	// rewrite that removes evidence must not drop it either.
+	seed := readParsedDoc(t, s, 1)
+	seed[autoAcceptedJSONKey] = json.RawMessage("true")
+	seeded, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatalf("encode seeded document: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parse_confidence = 'exact', parsed_raw_json = ? WHERE id = 1`,
+		string(seeded)); err != nil {
+		t.Fatalf("set parse confidence and badge: %v", err)
+	}
+	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
+
+	if err := s.SetImportCandidateLibraryMatch(ctx, 1, cacheID); err != nil {
+		t.Fatalf("SetImportCandidateLibraryMatch: %v", err)
+	}
+	doc := readParsedDoc(t, s, 1)
+	var identity ImportIdentity
+	if err := json.Unmarshal(doc[identityJSONKey], &identity); err != nil {
+		t.Fatalf("decode identity: %v", err)
+	}
+	if identity.MatchedBy != "" {
+		t.Errorf("raw matched_by = %q, want the member cleared", identity.MatchedBy)
+	}
+	if identity.Outcome != "exact" {
+		t.Errorf("raw outcome = %q, want the parse outcome preserved", identity.Outcome)
+	}
+	if !slices.Equal(identity.SeasonNumbers, []int{1}) ||
+		!slices.Equal(identity.EpisodeNumbers, []int{2}) {
+		t.Errorf("raw coordinates = %v/%v, want [1]/[2] preserved",
+			identity.SeasonNumbers, identity.EpisodeNumbers)
+	}
+	var autoAccepted bool
+	if err := json.Unmarshal(doc[autoAcceptedJSONKey], &autoAccepted); err != nil || !autoAccepted {
+		t.Errorf("raw auto_accepted = %v (err=%v), want the badge preserved", autoAccepted, err)
+	}
+	var confidence string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT parse_confidence FROM import_queue WHERE id = 1`).Scan(&confidence); err != nil {
+		t.Fatalf("read parse_confidence: %v", err)
+	}
+	if confidence != "manual" {
+		t.Errorf("parse_confidence = %q, want manual", confidence)
+	}
+}
+
+// TestRequeueClearsAutoAccepted pins the badge's lifetime: an approval writes
+// auto_accepted, and withdrawing it back to the queue deletes the member so a
+// requeued row cannot keep the badge.
+func TestRequeueClearsAutoAccepted(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{
+		Tracks:       []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
+		AutoAccepted: true,
+	}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+	if got, ok, err := s.ImportCandidateSummaryByID(ctx, 1); err != nil || !ok || !got.AutoAccepted {
+		t.Fatalf("approved summary = (ok=%v auto=%v err=%v), want auto_accepted", ok, got.AutoAccepted, err)
+	}
+
+	if err := s.RequeueImportCandidate(ctx, 1); err != nil {
+		t.Fatalf("RequeueImportCandidate: %v", err)
+	}
+	got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("requeued summary: ok=%v err=%v", ok, err)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted survived the requeue")
+	}
+	if _, ok := readParsedDoc(t, s, 1)[autoAcceptedJSONKey]; ok {
+		t.Errorf("parsed_raw_json still carries %q after the requeue", autoAcceptedJSONKey)
+	}
+}
+
+// TestRequeueToleratesCorruptDocument pins the non-wedging rule: a malformed
+// parsed_raw_json must not block withdrawing an approval. The status move runs
+// and only the badge removal is skipped.
+func TestRequeueToleratesCorruptDocument(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET status = 'extracting', parsed_raw_json = '{not json' WHERE id = 1`); err != nil {
+		t.Fatalf("seed extracting row: %v", err)
+	}
+	if err := s.RequeueImportCandidate(ctx, 1); err != nil {
+		t.Fatalf("RequeueImportCandidate on a corrupt document: %v", err)
+	}
+	var status string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT status FROM import_queue WHERE id = 1`).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != string(ImportPendingApproval) {
+		t.Errorf("status = %q, want %q", status, ImportPendingApproval)
 	}
 }
 

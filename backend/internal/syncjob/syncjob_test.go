@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,7 +38,16 @@ type fixture struct {
 	settings *settings.Store
 	mux      *http.ServeMux
 	svc      *Service
+	presence *stubPresence
 }
+
+// stubPresence is the test's worker-presence seam: the API must answer from
+// this flag alone, not from the settings a complete install happens to carry.
+type stubPresence struct {
+	running atomic.Bool
+}
+
+func (p *stubPresence) MuxWorkerPresent() bool { return p.running.Load() }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -55,13 +65,15 @@ func newFixture(t *testing.T) *fixture {
 	if err := os.MkdirAll(work, 0o700); err != nil {
 		t.Fatalf("mkdir work: %v", err)
 	}
-	f := &fixture{storeDir: filepath.Join(dir, "data"), workDir: work, db: st, settings: ss}
+	f := &fixture{storeDir: filepath.Join(dir, "data"), workDir: work, db: st, settings: ss,
+		presence: &stubPresence{}}
 	f.mux = http.NewServeMux()
 	f.svc = RegisterRoutes(f.mux, Dependencies{
-		DB:           st.DB,
-		Settings:     ss,
-		RequireAdmin: func(h http.Handler) http.Handler { return h },
-		WorkDir:      work,
+		DB:               st.DB,
+		Settings:         ss,
+		MuxWorkerPresent: f.presence,
+		RequireAdmin:     func(h http.Handler) http.Handler { return h },
+		WorkDir:          work,
 	})
 	return f
 }
@@ -924,17 +936,11 @@ func (q *queueFixture) seed(t *testing.T, status store.SyncJobStatus) int64 {
 	return rec.ID
 }
 
-// wireWorker makes the install look like one where the sync worker is enabled,
-// which is the capability POST /{id}/mux checks.
+// wireWorker marks the composition root's worker-presence flag, which is the
+// only thing POST /{id}/mux may consult.
 func (q *queueFixture) wireWorker(t *testing.T) {
 	t.Helper()
-	raw, err := json.Marshal(settings.StoragePaths{VaultDir: t.TempDir(), WorkDir: q.workDir})
-	if err != nil {
-		t.Fatalf("marshal storage paths: %v", err)
-	}
-	if err := q.settings.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
-		t.Fatalf("set storage paths: %v", err)
-	}
+	q.presence.running.Store(true)
 }
 
 type queuePayload struct {
@@ -1151,8 +1157,16 @@ func TestRequestMuxRoute(t *testing.T) {
 		return recorder
 	}
 
-	// Without the worker's required storage settings the request could never be
-	// picked up, so it is refused rather than acknowledged.
+	// A complete settings configuration is not a worker: the API must answer
+	// from the composition root's flag, so the request is still refused when a
+	// worker was disabled for a reason the settings do not express.
+	raw, err := json.Marshal(settings.StoragePaths{VaultDir: t.TempDir(), WorkDir: q.workDir})
+	if err != nil {
+		t.Fatalf("marshal storage paths: %v", err)
+	}
+	if err := q.settings.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
+		t.Fatalf("set storage paths: %v", err)
+	}
 	if rec := post("/api/sync/jobs/" + strconv.FormatInt(ready, 10) + "/mux"); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("mux without a worker = %d, want 503", rec.Code)
 	}

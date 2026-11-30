@@ -233,7 +233,7 @@ func TestCandidatesCountParkedAndMuxingJobs(t *testing.T) {
 	parkForMux(t, r, jobA, stableReport())
 	parkForMux(t, r, jobB, stableReport())
 	parkForMux(t, r, jobC, stableReport())
-	if ok, err := r.store.StartSyncJobMux(context.Background(), jobC); err != nil || !ok {
+	if ok, err := r.store.StartSyncJobMux(context.Background(), jobC, false); err != nil || !ok {
 		t.Fatalf("StartSyncJobMux(%d) = %v/%v", jobC, ok, err)
 	}
 
@@ -285,7 +285,7 @@ func TestDrainLeavesMuxingRowsAndRequeuesOnce(t *testing.T) {
 		r := newRig(t)
 		jobID := r.newJob(t)
 		parkForMux(t, r, jobID, stableReport())
-		if ok, err := r.store.StartSyncJobMux(context.Background(), jobID); err != nil || !ok {
+		if ok, err := r.store.StartSyncJobMux(context.Background(), jobID, false); err != nil || !ok {
 			t.Fatalf("StartSyncJobMux = %v/%v", ok, err)
 		}
 

@@ -181,7 +181,7 @@ func TestNamedTransitions(t *testing.T) {
 		},
 		{
 			name: "StartSyncJobMux", sources: []SyncJobStatus{SyncJobReadyForReview},
-			move: func(s *Store, id int64) (bool, error) { return s.StartSyncJobMux(ctx, id) },
+			move: func(s *Store, id int64) (bool, error) { return s.StartSyncJobMux(ctx, id, false) },
 			to:   SyncJobMuxing,
 		},
 		{
@@ -243,7 +243,8 @@ func TestNamedTransitions(t *testing.T) {
 
 // TestStartSyncJobMuxClearsRequest is the request marker's half of the start
 // transition: a requested ready job starts and loses the marker, and an
-// unrequested ready job (Automatic) starts too.
+// unrequested ready job (Automatic) starts too. The mode is part of the guard:
+// each start refuses the other mode's row.
 func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
@@ -256,7 +257,11 @@ func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 	if err := st.RequestSyncJobMux(ctx, requested); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
-	started, err := st.StartSyncJobMux(ctx, requested)
+	// An automatic start must not consume a row the operator requested.
+	if started, err := st.StartSyncJobMux(ctx, requested, false); err != nil || started {
+		t.Fatalf("automatic start of requested job = %v/%v, want false/nil", started, err)
+	}
+	started, err := st.StartSyncJobMux(ctx, requested, true)
 	if err != nil || !started {
 		t.Fatalf("start requested job = %v/%v, want true/nil", started, err)
 	}
@@ -269,5 +274,14 @@ func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 	}
 	if rec.MuxRequestedAt != "" {
 		t.Errorf("mux_requested_at after start = %q, want empty", rec.MuxRequestedAt)
+	}
+
+	// A requested start must not consume an unrequested (Automatic) row either.
+	unrequested := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if started, err := st.StartSyncJobMux(ctx, unrequested, true); err != nil || started {
+		t.Fatalf("requested start of unrequested job = %v/%v, want false/nil", started, err)
+	}
+	if started, err := st.StartSyncJobMux(ctx, unrequested, false); err != nil || !started {
+		t.Fatalf("automatic start of unrequested job = %v/%v, want true/nil", started, err)
 	}
 }

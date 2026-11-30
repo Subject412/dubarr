@@ -96,10 +96,22 @@ type SourceTimings struct {
 	Donor  SourceTiming
 }
 
+// WorkerPresence reports whether the background sync worker that consumes the
+// mux request marker is running. The composition root supplies it; the API must
+// not infer presence from settings, because the worker can be disabled for
+// reasons those settings do not express.
+type WorkerPresence interface {
+	MuxWorkerPresent() bool
+}
+
 // Dependencies are the collaborators the sync job API needs.
 type Dependencies struct {
 	DB       *sql.DB
 	Settings *settings.Store
+	// MuxWorkerPresent is the composition root's answer to "is the worker
+	// consuming request markers?". Nil means no worker is present, so POST
+	// .../mux answers 503 instead of a false 202.
+	MuxWorkerPresent WorkerPresence
 	// RequireAdmin wraps every route. When nil the API answers 503 rather than
 	// running unauthenticated.
 	RequireAdmin func(http.Handler) http.Handler
@@ -118,14 +130,15 @@ type Dependencies struct {
 
 // Service holds the resolved dependencies for the registered handlers.
 type Service struct {
-	store        *store.Store
-	settings     *settings.Store
-	requireAdmin func(http.Handler) http.Handler
-	engine       analyze.Engine
-	workDir      string
-	ffmpegPath   string
-	prober       *probe.Prober
-	logger       *slog.Logger
+	store            *store.Store
+	settings         *settings.Store
+	muxWorkerPresent WorkerPresence
+	requireAdmin     func(http.Handler) http.Handler
+	engine           analyze.Engine
+	workDir          string
+	ffmpegPath       string
+	prober           *probe.Prober
+	logger           *slog.Logger
 	// probeTimings is the probe seam for source timing: one call per analysis
 	// input, returning the container's MediaInfo. Nil resolves the service's
 	// prober, so tests supply ffprobe output instead of shelling out.
@@ -153,14 +166,15 @@ type Service struct {
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	svc := &Service{
-		store:        &store.Store{DB: deps.DB},
-		settings:     deps.Settings,
-		requireAdmin: deps.RequireAdmin,
-		engine:       deps.Engine,
-		workDir:      deps.WorkDir,
-		ffmpegPath:   deps.FFmpegPath,
-		prober:       deps.Prober,
-		logger:       deps.Logger,
+		store:            &store.Store{DB: deps.DB},
+		settings:         deps.Settings,
+		muxWorkerPresent: deps.MuxWorkerPresent,
+		requireAdmin:     deps.RequireAdmin,
+		engine:           deps.Engine,
+		workDir:          deps.WorkDir,
+		ffmpegPath:       deps.FFmpegPath,
+		prober:           deps.Prober,
+		logger:           deps.Logger,
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -485,7 +499,7 @@ func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
 		return
 	}
-	if !s.syncWorkerAvailable(r.Context()) {
+	if !s.muxWorkerPresentNow() {
 		writeError(w, http.StatusServiceUnavailable, "the sync worker is not running")
 		return
 	}
@@ -543,30 +557,12 @@ func syncJobID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	return id, true
 }
 
-// syncWorkerAvailable reports whether the background worker that consumes the
-// request marker is wired on this install. The worker is disabled exactly when
-// its own required settings are missing (vault_dir, work_dir, sync.defaults —
-// see cmd/dubarr wireSyncWorker), so asking them here is the same capability
-// check the composition root makes, without a second wiring seam. A request
-// recorded on a worker-less install would never be picked up, so it is refused
-// with a 503 instead of a false 202.
-func (s *Service) syncWorkerAvailable(ctx context.Context) bool {
-	if s.settings == nil {
-		return false
-	}
-	raw, ok, err := s.settings.Get(ctx, settings.KeyStoragePaths)
-	if err != nil || !ok {
-		return false
-	}
-	var paths settings.StoragePaths
-	if err := json.Unmarshal(raw, &paths); err != nil {
-		return false
-	}
-	if strings.TrimSpace(paths.VaultDir) == "" || strings.TrimSpace(paths.WorkDir) == "" {
-		return false
-	}
-	_, ok, err = s.settings.Get(ctx, settings.KeySyncDefaults)
-	return err == nil && ok
+// muxWorkerPresentNow reports the composition root's answer to whether the
+// worker that consumes the request marker is running. A nil dependency is no
+// worker: the request would never be picked up, so it is refused with a 503
+// instead of a false 202.
+func (s *Service) muxWorkerPresentNow() bool {
+	return s.muxWorkerPresent != nil && s.muxWorkerPresent.MuxWorkerPresent()
 }
 
 func (s *Service) handleGet(w http.ResponseWriter, r *http.Request) {

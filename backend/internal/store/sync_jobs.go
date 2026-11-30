@@ -490,11 +490,19 @@ func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
 // StartSyncJobMux claims a parked job for the mux: it moves
 // ready_for_review -> muxing and clears the request marker in the same guarded
 // UPDATE. The guard derives from syncJobTransitions, so only a parked job may
-// start; found=false means the row is unknown or not ready_for_review. The
-// start itself is requested by the operator (RequestSyncJobMux) in Manual mode
-// or by Automatic mode, so the marker is cleared rather than required.
-func (s *Store) StartSyncJobMux(ctx context.Context, id int64) (bool, error) {
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobReadyForReview}, SyncJobMuxing, "mux_requested_at = NULL")
+// start; found=false means the row is unknown or not ready_for_review.
+//
+// requested names the mode the caller selected the row in and is part of the
+// guard, so an operator start and an Automatic one cannot consume each other's
+// rows: a requested start requires the operator's marker (mux_requested_at IS
+// NOT NULL), an automatic start requires its absence. Both clear it afterwards.
+func (s *Store) StartSyncJobMux(ctx context.Context, id int64, requested bool) (bool, error) {
+	marker := "mux_requested_at IS NULL"
+	if requested {
+		marker = "mux_requested_at IS NOT NULL"
+	}
+	return s.transitionSyncJobWhere(ctx, s.DB, id, []SyncJobStatus{SyncJobReadyForReview},
+		SyncJobMuxing, "mux_requested_at = NULL", marker)
 }
 
 // syncJobMarkerMiss classifies a zero-row marker write by re-reading the row on
@@ -601,6 +609,63 @@ func (s *Store) ClaimSyncJob(ctx context.Context, id int64) (bool, error) {
 	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued}, SyncJobAnalyzing, "error_message = NULL")
 }
 
+// RecordSyncJobReportAndPark records the analysis report and moves
+// analyzing -> ready_for_review in one transaction. The worker uses it so a
+// crash can never leave a valid report on an analyzing row: either both writes
+// commit, or neither does. found=false means the row was not analyzing (nothing
+// was written); an unknown id is reported the same way, since the guarded
+// update matches no row.
+func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
+	raw, err := json.Marshal(checkpoints)
+	if err != nil {
+		return false, fmt.Errorf("store: marshal checkpoints: %w", err)
+	}
+	if string(raw) == "null" {
+		raw = []byte("[]")
+	}
+	sources := []SyncJobStatus{SyncJobAnalyzing}
+	clause, guardArgs := syncJobMoveClause("status", sources)
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("store: begin sync job %d report+park: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	args := []any{syncMethod, offsetMS, string(raw), errMessage, analysisSource, analysisFallback, id}
+	args = append(args, guardArgs...)
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET sync_method = NULLIF(?, ''),
+		    calculated_offset_ms = ?, checkpoints_json = ?,
+		    error_message = NULLIF(?, ''),
+		    analysis_source = NULLIF(?, ''),
+		    analysis_fallback = NULLIF(?, ''),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND `+clause, args...)
+	if err != nil {
+		return false, fmt.Errorf("store: record sync job %d report: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: record sync job %d report rows: %w", id, err)
+	}
+	if n != 1 {
+		return false, nil
+	}
+	parked, err := s.transitionSyncJobWhere(ctx, tx, id, sources, SyncJobReadyForReview, "", "")
+	if err != nil {
+		return false, err
+	}
+	if !parked {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("store: commit sync job %d report+park: %w", id, err)
+	}
+	return true, nil
+}
+
 // ParkSyncJobForReview records that the analysis report is muxable and the job
 // now waits for its mux (Manual start or Automatic): analyzing ->
 // ready_for_review.
@@ -637,6 +702,20 @@ func (s *Store) RequeueSyncJob(ctx context.Context, id int64) (bool, error) {
 // other event's rows. A zero-row write is reported as found=false; the caller
 // decides whether a refused move is a conflict for its domain.
 func (s *Store) transitionSyncJob(ctx context.Context, id int64, from []SyncJobStatus, to SyncJobStatus, set string, setArgs ...any) (bool, error) {
+	return s.transitionSyncJobWhere(ctx, s.DB, id, from, to, set, "", setArgs...)
+}
+
+// sqlExecer is what a transition writes through: the pool for one statement, or
+// a transaction when the move must commit together with another write.
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// transitionSyncJobWhere is transitionSyncJob plus an optional extra predicate
+// on the guarded UPDATE (extraWhere), and an explicit writer so a caller can
+// make the move and a companion write one transaction. extraWhere is a
+// package-internal predicate, never caller input.
+func (s *Store) transitionSyncJobWhere(ctx context.Context, ex sqlExecer, id int64, from []SyncJobStatus, to SyncJobStatus, set, extraWhere string, setArgs ...any) (bool, error) {
 	wanted := make(map[SyncJobStatus]bool, len(from))
 	for _, source := range from {
 		if !CanTransitionSyncJob(source, to) {
@@ -659,9 +738,13 @@ func (s *Store) transitionSyncJob(ctx context.Context, id int64, from []SyncJobS
 	}
 	args = append(args, id)
 	args = append(args, guardArgs...)
-	res, err := s.DB.ExecContext(ctx,
+	predicate := clause
+	if extraWhere != "" {
+		predicate += " AND " + extraWhere
+	}
+	res, err := ex.ExecContext(ctx,
 		`UPDATE sync_mux_jobs SET `+assignments+`, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND `+clause, args...)
+		 WHERE id = ? AND `+predicate, args...)
 	if err != nil {
 		return false, fmt.Errorf("store: transition sync job %d to %s: %w", id, to, err)
 	}

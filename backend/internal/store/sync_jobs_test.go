@@ -257,6 +257,60 @@ func TestRecordSyncJobReportPreservesStatus(t *testing.T) {
 	}
 }
 
+// TestRecordSyncJobReportAndParkIsAtomic pins the worker's analysis hand-off:
+// the report and the analyzing -> ready_for_review move commit together, so a
+// crash cannot leave a valid report on a row nothing reclaims. The crash-shaped
+// case is a row that is not analyzing: the method writes neither column, so the
+// report can never become visible without the park.
+func TestRecordSyncJobReportAndParkIsAtomic(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
+	report := map[string]any{"verdict": "ok", "sync_method": "same_lang_reference"}
+	parked, err := st.RecordSyncJobReportAndPark(ctx, jobID, "same_lang_reference", 1200, report, "", "windows", "")
+	if err != nil || !parked {
+		t.Fatalf("RecordSyncJobReportAndPark = %v/%v, want true/nil", parked, err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobReadyForReview {
+		t.Fatalf("status = %q, want %q", rec.Status, SyncJobReadyForReview)
+	}
+	if rec.SyncMethod != "same_lang_reference" || rec.CalculatedOffsetMS != 1200 ||
+		rec.AnalysisSource != "windows" || !strings.Contains(rec.CheckpointsJSON, `"verdict":"ok"`) {
+		t.Errorf("parked report = %+v, want method/offset/source and the marshalled report", rec)
+	}
+
+	// A row that already left analyzing is the crash-shaped refusal: the report
+	// write is rolled back with the park, leaving the row exactly as it was.
+	queuedID := insertJobInStatus(t, st, SyncJobQueued)
+	before, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID before refusal: %v", err)
+	}
+	parked, err = st.RecordSyncJobReportAndPark(ctx, queuedID, "same_lang_reference", 999,
+		map[string]any{"verdict": "ok"}, "boom", "windows", "fallback")
+	if err != nil || parked {
+		t.Fatalf("RecordSyncJobReportAndPark on a queued row = %v/%v, want false/nil", parked, err)
+	}
+	after, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after refusal: %v", err)
+	}
+	if after.Status != SyncJobQueued || after.SyncMethod != "" || after.CalculatedOffsetMS != 0 ||
+		after.ErrorMessage != "" || after.AnalysisSource != "" || after.AnalysisFallback != "" ||
+		after.CheckpointsJSON != before.CheckpointsJSON {
+		t.Errorf("refused row changed: before %+v, after %+v", before, after)
+	}
+}
+
 // TestSyncJobAnalysisSourceMigrationOnPopulatedDB applies 0007 to a database
 // that stopped at 0006 and already holds a job: the ALTER TABLE runs over data,
 // and the existing row simply has no analysis mode.

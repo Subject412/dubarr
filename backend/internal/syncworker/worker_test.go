@@ -1089,6 +1089,46 @@ func TestDrainSkipsRequeuedJobAndRunsTheJobsBehindIt(t *testing.T) {
 	}
 }
 
+// TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass covers the case the
+// head-of-line test cannot: the row was analysed and parked in an earlier pass,
+// so the pass that muxes it has only the mux step in visited. A target-changed
+// requeue must spend its analysis too; otherwise the same drain re-analyses the
+// job it just muxed.
+func TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+
+	ex := &fakeExecutor{report: stableReport()}
+	w := newWorker(t, r, ex, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status after the parking pass = %q, want ready_for_review", rec.Status)
+	}
+	if len(ex.calls) != 1 {
+		t.Fatalf("executor calls after the parking pass = %v, want one analysis", ex.calls)
+	}
+
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	mx := &scriptedMuxer{errs: map[int64]error{
+		jobID: fmt.Errorf("%w: %s", mux.ErrTargetChanged, r.target),
+	}}
+	w = newWorker(t, r, ex, mx, &fakeRescanner{})
+	w.drain(context.Background())
+
+	if len(ex.calls) != 1 {
+		t.Fatalf("executor calls = %v, want the earlier analysis only (no re-analysis in the mux pass)", ex.calls)
+	}
+	if got := mx.count(jobID); got != 1 {
+		t.Fatalf("requeued job muxed %d times in one pass, want 1", got)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobQueued {
+		t.Fatalf("requeued status = %q, want queued", rec.Status)
+	}
+}
+
 // driftReport is the analysis of a clean frame-rate drift: the offsets ramp at
 // 40.96 ms/s (a 25.000 fps dub against a 23.976 fps target) from an intercept of
 // -340 ms, and the tempo factor that removes it is 1 - 40.96/1000 = 0.95904 —

@@ -361,7 +361,7 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 	if ctx.Err() != nil {
 		return false, nil
 	}
-	id, kind, ok, err := w.nextUnit(ctx, visited)
+	id, kind, muxRequested, ok, err := w.nextUnit(ctx, visited)
 	if err != nil {
 		return false, err
 	}
@@ -389,7 +389,7 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 			}
 		}()
 		if kind == unitMux {
-			jobErr = w.muxJob(ctx, id)
+			jobErr = w.muxJob(ctx, id, muxRequested)
 		} else {
 			jobErr = w.processJob(ctx, id)
 		}
@@ -397,10 +397,17 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 
 	if jobErr != nil {
 		// The job was put back on the queue, not failed: its status and its one
-		// log line are already written, and the id is in visited, so this pass
-		// moves on to the next queued job instead of re-running the same row
-		// (ADR-0018).
+		// log line are already written, so this pass moves on to the next
+		// queued job instead of re-running the same row (ADR-0018).
 		if errors.Is(jobErr, errRequeued) {
+			// Both steps are spent for this pass: the row is queued again, and
+			// selecting it for analysis would re-run the job this drain just
+			// muxed, even when that mux followed a park from an earlier pass
+			// (only the mux step was marked visited above).
+			if visited != nil {
+				visited[unitKey{id: id, kind: unitAnalyze}] = true
+				visited[unitKey{id: id, kind: unitMux}] = true
+			}
 			return true, nil
 		}
 		w.errorf("syncworker: job %d failed at %s: %v", id, failureStage(jobErr), jobErr)
@@ -416,32 +423,35 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 
 // nextUnit picks the one job a pass runs next, in the drain order: a
 // requested mux, then the lowest-id queued analysis, then (Automatic only)
-// the oldest parked job.
-func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (int64, unitKind, bool, error) {
+// the oldest parked job. muxRequested reports which of the two mux selections
+// chose the row, so the start can require the marker that mode relied on.
+func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int64, kind unitKind, muxRequested, ok bool, err error) {
 	if id, ok, err := w.nextReadyForMux(ctx, false, visited); err != nil {
-		return 0, unitAnalyze, false, err
+		return 0, unitAnalyze, false, false, err
 	} else if ok {
-		return id, unitMux, true, nil
+		return id, unitMux, true, true, nil
 	}
 	if id, ok, err := w.nextQueued(ctx, visited); err != nil {
-		return 0, unitAnalyze, false, err
+		return 0, unitAnalyze, false, false, err
 	} else if ok {
-		return id, unitAnalyze, true, nil
+		return id, unitAnalyze, false, true, nil
 	}
 	if w.automaticMux(ctx) {
 		if id, ok, err := w.nextReadyForMux(ctx, true, visited); err != nil {
-			return 0, unitAnalyze, false, err
+			return 0, unitAnalyze, false, false, err
 		} else if ok {
-			return id, unitMux, true, nil
+			return id, unitMux, false, true, nil
 		}
 	}
-	return 0, unitAnalyze, false, nil
+	return 0, unitAnalyze, false, false, nil
 }
 
 // processJob runs the analysis step for one queued job: claim, gate, plan,
 // Execute, then the worker's own correction and muxability decision. It parks
 // the row at ready_for_review; the mux is a separate unit (muxJob), so a
 // restart between the two loses only the work directory, never the report.
+// The report and the park are one transaction, so a crash cannot leave a valid
+// report on an analyzing row that nothing reclaims.
 // The claim is the first persisted move, so every later error in this job is
 // an analyzing -> failed transition the table admits.
 func (w *Worker) processJob(ctx context.Context, id int64) error {
@@ -521,13 +531,12 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		return atStage("reload", fmt.Errorf("syncworker: job %d disappeared", id))
 	}
 	offset := appliedOffset(report, segments)
-	if err := w.store.RecordSyncJobReport(ctx, id, string(report.SyncMethod), offset, report,
-		"", rec.AnalysisSource, rec.AnalysisFallback); err != nil {
+	parked, err := w.store.RecordSyncJobReportAndPark(ctx, id, string(report.SyncMethod), offset, report,
+		"", rec.AnalysisSource, rec.AnalysisFallback)
+	if err != nil {
 		return atStage("record", err)
 	}
-	if parked, err := w.store.ParkSyncJobForReview(ctx, id); err != nil {
-		return atStage("park", err)
-	} else if !parked {
+	if !parked {
 		return atStage("park", fmt.Errorf("syncworker: job %d is no longer analyzing", id))
 	}
 	w.logf("syncworker: job %d analysis recorded; waiting for its mux (ready_for_review)", id)
@@ -656,7 +665,7 @@ func (w *Worker) applyReportPlan(ctx context.Context, rec store.SyncJobRecord, t
 // Every input is re-read here rather than carried from the analysis pass: the
 // row may have waited across a restart, and the analysis staging is removed
 // when the job parks.
-func (w *Worker) muxJob(ctx context.Context, id int64) error {
+func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 	rec, ok, err := w.store.SyncJobByID(ctx, id)
 	if err != nil {
 		return atStage("load", err)
@@ -668,7 +677,7 @@ func (w *Worker) muxJob(ctx context.Context, id int64) error {
 		w.logf("syncworker: debug: job %d is %q, skipping its mux", id, rec.Status)
 		return nil
 	}
-	started, err := w.store.StartSyncJobMux(ctx, id)
+	started, err := w.store.StartSyncJobMux(ctx, id, requested)
 	if err != nil {
 		return atStage("start", err)
 	}

@@ -141,7 +141,7 @@ func TestRequestSyncJobMux(t *testing.T) {
 	}
 
 	// Start consumes the request: ready_for_review -> muxing, marker cleared.
-	started, err := st.StartSyncJobMux(ctx, readyID)
+	started, err := st.StartSyncJobMux(ctx, readyID, true)
 	if err != nil || !started {
 		t.Fatalf("start requested job = %v/%v, want true/nil", started, err)
 	}
@@ -162,7 +162,7 @@ func TestRequestSyncJobMux(t *testing.T) {
 	// Automatic mode starts a ready row with no recorded request; the start
 	// clears a marker that is not there and leaves it NULL.
 	unrequestedID := insertJobInStatus(t, st, SyncJobReadyForReview)
-	started, err = st.StartSyncJobMux(ctx, unrequestedID)
+	started, err = st.StartSyncJobMux(ctx, unrequestedID, false)
 	if err != nil || !started {
 		t.Fatalf("start unrequested ready job = %v/%v, want true/nil", started, err)
 	}
@@ -173,7 +173,7 @@ func TestRequestSyncJobMux(t *testing.T) {
 	if err := st.RequestSyncJobMux(ctx, 4242); !errors.Is(err, ErrSyncJobNotFound) {
 		t.Fatalf("unknown id error = %v, want ErrSyncJobNotFound", err)
 	}
-	if started, err := st.StartSyncJobMux(ctx, 4242); err != nil || started {
+	if started, err := st.StartSyncJobMux(ctx, 4242, false); err != nil || started {
 		t.Fatalf("start unknown id = %v/%v, want false/nil", started, err)
 	}
 }

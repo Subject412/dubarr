@@ -108,9 +108,163 @@ func TestSeedDefaults(t *testing.T) {
 	if w.ScanIntervalSec != 60 || w.StabilityCheckIntervalSec < 4 {
 		t.Errorf("watch options = %+v", w)
 	}
-	a := decode[ArrOptions](t, all[KeyArrOptions])
-	if a.PollIntervalSec != 300 {
-		t.Errorf("arr options = %+v", a)
+	a := decode[ArrRadarrOptions](t, all[KeyArrRadarrOptions])
+	if a.PollIntervalSec != DefaultArrPollIntervalSec || !a.HideUnmonitoredMovies {
+		t.Errorf("arr.radarr.options = %+v", a)
+	}
+	so := decode[ArrSonarrOptions](t, all[KeyArrSonarrOptions])
+	if so.PollIntervalSec != DefaultArrPollIntervalSec || !so.HideUnmonitoredEpisodes {
+		t.Errorf("arr.sonarr.options = %+v", so)
+	}
+}
+
+// TestArrProductOptionsDefaultsHideAndPoll pins the shipped shape of the two
+// per-product sections (ADR: one product, one card): each product polls every
+// 300 s and hides unmonitored items by default, and the retired shared
+// arr.options key is no longer in the registry.
+func TestArrProductOptionsDefaultsHideAndPoll(t *testing.T) {
+	radarr, ok := Defaults("")[KeyArrRadarrOptions].(ArrRadarrOptions)
+	if !ok {
+		t.Fatalf("Defaults()[%s] is not an ArrRadarrOptions", KeyArrRadarrOptions)
+	}
+	if radarr.PollIntervalSec != 300 || !radarr.HideUnmonitoredMovies {
+		t.Errorf("default arr.radarr.options = %+v, want 300/true", radarr)
+	}
+	sonarr, ok := Defaults("")[KeyArrSonarrOptions].(ArrSonarrOptions)
+	if !ok {
+		t.Fatalf("Defaults()[%s] is not an ArrSonarrOptions", KeyArrSonarrOptions)
+	}
+	if sonarr.PollIntervalSec != 300 || !sonarr.HideUnmonitoredEpisodes {
+		t.Errorf("default arr.sonarr.options = %+v, want 300/true", sonarr)
+	}
+
+	keys := KnownKeys()
+	for _, want := range []string{KeyArrRadarrOptions, KeyArrSonarrOptions} {
+		found := false
+		for _, key := range keys {
+			if key == want {
+				found = true
+			}
+			if key == keyArrOptionsLegacy {
+				t.Errorf("KnownKeys still lists the retired %q", keyArrOptionsLegacy)
+			}
+		}
+		if !found {
+			t.Errorf("KnownKeys() = %v, want it to include %q", keys, want)
+		}
+	}
+}
+
+// TestArrProductOptionsAbsentToggleMaterialisesTrue is the pre-0.9 contract: a
+// missing toggle means hide, never "show everything". It is materialised true
+// before validation and before serving, an omitted interval means 300, and an
+// explicit false survives untouched.
+func TestArrProductOptionsAbsentToggleMaterialisesTrue(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+
+	if err := s.Set(ctx, KeyArrSonarrOptions, json.RawMessage(`{"poll_interval_sec":60}`)); err != nil {
+		t.Fatalf("Set with no toggle: %v", err)
+	}
+	got := decode[ArrSonarrOptions](t, mustGet(t, s, ctx, KeyArrSonarrOptions))
+	if got.PollIntervalSec != 60 || !got.HideUnmonitoredEpisodes {
+		t.Errorf("served arr.sonarr.options = %+v, want 60/true", got)
+	}
+	stored := decode[map[string]json.RawMessage](t, json.RawMessage(mustStored(t, s, ctx, KeyArrSonarrOptions)))
+	if string(stored["hide_unmonitored_episodes"]) != "true" {
+		t.Errorf("stored row = %v, want the toggle materialised true", stored)
+	}
+
+	// An empty payload is the shipped default, not an all-zero section.
+	if err := s.Set(ctx, KeyArrRadarrOptions, json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("Set({}): %v", err)
+	}
+	radarr := decode[ArrRadarrOptions](t, mustGet(t, s, ctx, KeyArrRadarrOptions))
+	if radarr.PollIntervalSec != 300 || !radarr.HideUnmonitoredMovies {
+		t.Errorf("served arr.radarr.options = %+v, want 300/true", radarr)
+	}
+
+	// A stored row that predates the field is served with the toggle on,
+	// without the row being rewritten.
+	legacy := `{"poll_interval_sec":60}`
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE settings SET value = ? WHERE key = ?`, legacy, KeyArrSonarrOptions); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+	served := decode[ArrSonarrOptions](t, mustGet(t, s, ctx, KeyArrSonarrOptions))
+	if served.PollIntervalSec != 60 || !served.HideUnmonitoredEpisodes {
+		t.Errorf("served legacy arr.sonarr.options = %+v, want 60/true", served)
+	}
+	if raw := mustStored(t, s, ctx, KeyArrSonarrOptions); raw != legacy {
+		t.Errorf("serving rewrote the row: %s", raw)
+	}
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if served := decode[ArrSonarrOptions](t, all[KeyArrSonarrOptions]); served.PollIntervalSec != 60 || !served.HideUnmonitoredEpisodes {
+		t.Errorf("All served legacy arr.sonarr.options = %+v, want 60/true", served)
+	}
+
+	// An explicit false is the operator's choice and must not be materialised.
+	if err := s.Set(ctx, KeyArrSonarrOptions,
+		json.RawMessage(`{"poll_interval_sec":60,"hide_unmonitored_episodes":false}`)); err != nil {
+		t.Fatalf("Set(explicit false): %v", err)
+	}
+	if got := decode[ArrSonarrOptions](t, mustGet(t, s, ctx, KeyArrSonarrOptions)); got.HideUnmonitoredEpisodes {
+		t.Error("explicit hide_unmonitored_episodes=false read back as true")
+	}
+}
+
+// TestArrProductOptionsRejectTheOtherProductsField pins the two-struct rule:
+// the other product's toggle is an unknown field (400), never a silently
+// dropped setting, and the interval keeps the 30..86400 bound on both keys.
+func TestArrProductOptionsRejectTheOtherProductsField(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		key      string
+		body     string
+		unknownF string
+	}{
+		{
+			name: "radarr toggle under sonarr", key: KeyArrSonarrOptions,
+			body:     `{"poll_interval_sec":60,"hide_unmonitored_movies":true}`,
+			unknownF: "hide_unmonitored_movies",
+		},
+		{
+			name: "sonarr toggle under radarr", key: KeyArrRadarrOptions,
+			body:     `{"poll_interval_sec":60,"hide_unmonitored_episodes":true}`,
+			unknownF: "hide_unmonitored_episodes",
+		},
+		{name: "radarr below the bound", key: KeyArrRadarrOptions, body: `{"poll_interval_sec":29}`},
+		{name: "radarr above the bound", key: KeyArrRadarrOptions, body: `{"poll_interval_sec":86401}`},
+		{name: "sonarr below the bound", key: KeyArrSonarrOptions, body: `{"poll_interval_sec":29}`},
+		{name: "sonarr above the bound", key: KeyArrSonarrOptions, body: `{"poll_interval_sec":86401}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := openStore(t).Set(ctx, tc.key, json.RawMessage(tc.body))
+			if err == nil {
+				t.Fatalf("Set accepted %s", tc.body)
+			}
+			if !errors.Is(err, ErrInvalidValue) {
+				t.Errorf("error %v is not ErrInvalidValue", err)
+			}
+			if tc.unknownF != "" && !strings.Contains(err.Error(), tc.unknownF) {
+				t.Errorf("error %q does not name the other product's field %s", err, tc.unknownF)
+			}
+		})
+	}
+
+	// The bounds themselves are legal on both keys.
+	for _, key := range []string{KeyArrRadarrOptions, KeyArrSonarrOptions} {
+		for _, sec := range []int{30, 86400} {
+			if err := openStore(t).Set(ctx, key,
+				json.RawMessage(fmt.Sprintf(`{"poll_interval_sec":%d}`, sec))); err != nil {
+				t.Errorf("Set(%s, %d): %v", key, sec, err)
+			}
+		}
 	}
 }
 

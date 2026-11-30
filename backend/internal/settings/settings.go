@@ -12,7 +12,8 @@
 //	mux.options        mux output destination mode, replace or separate (ADR-0011)
 //	audio.options      opt-in Transcode Rules: codec/channels/bitrate/sample rate (ADR-0010)
 //	watch.options      watch-folder scan cadence and stability window
-//	arr.options        Radarr/Sonarr polling cadence
+//	arr.radarr.options Radarr poll cadence and hide-unmonitored-movies toggle
+//	arr.sonarr.options Sonarr poll cadence and hide-unmonitored-episodes toggle
 //	arr.connections    Radarr/Sonarr instances (API keys live in internal/secrets)
 //	vault.naming       arr-style vault file name patterns
 //
@@ -60,10 +61,15 @@ const (
 	KeySecurityOptions = "security.options"
 	KeyMuxOptions      = "mux.options"
 	KeyWatchOptions    = "watch.options"
-	KeyArrOptions      = "arr.options"
-	KeyArrConnections  = "arr.connections"
-	KeyAudioOptions    = "audio.options"
-	KeyVaultNaming     = "vault.naming"
+	// KeyArrRadarrOptions and KeyArrSonarrOptions configure one product each:
+	// its own poll cadence and its own hide-unmonitored toggle. Two structs,
+	// not one shared shape, so a toggle cannot be written under the wrong
+	// product (the strict decode rejects the other product's field).
+	KeyArrRadarrOptions = "arr.radarr.options"
+	KeyArrSonarrOptions = "arr.sonarr.options"
+	KeyArrConnections   = "arr.connections"
+	KeyAudioOptions     = "audio.options"
+	KeyVaultNaming      = "vault.naming"
 )
 
 // KeyImportsOptions was the donor-pattern section. It is retired: donor
@@ -74,10 +80,18 @@ const (
 // deleted or rewritten.
 const KeyImportsOptions = "imports.options"
 
+// keyArrOptionsLegacy is the retired arr.options section: one poll interval
+// shared by both products. It is never written, served or exported any more; a
+// row left by a pre-0.9 install is read only as the seed for a missing
+// arr.radarr.options / arr.sonarr.options (see legacyArrOptionsSeed), so a
+// saved interval survives the upgrade instead of resetting to the default.
+const keyArrOptionsLegacy = "arr.options"
+
 var knownKeys = []string{
 	KeyStoragePaths, KeyLanguagesPolicy, KeyTargetTagFilter, KeySyncDefaults,
 	KeySyncStrategy, KeySecurityOptions, KeyMuxOptions, KeyWatchOptions,
-	KeyArrOptions, KeyArrConnections, KeyAudioOptions, KeyVaultNaming,
+	KeyArrRadarrOptions, KeyArrSonarrOptions, KeyArrConnections,
+	KeyAudioOptions, KeyVaultNaming,
 }
 
 // KnownKeys returns the writable section keys in stable order.
@@ -458,9 +472,91 @@ type WatchOptions struct {
 	ProcessMode               string `json:"process_mode"`
 }
 
-// ArrOptions configure Radarr/Sonarr polling.
-type ArrOptions struct {
+// ArrRadarrOptions is the arr.radarr.options section: how often Radarr is
+// polled and whether the Library lists movies whose own monitored flag is off.
+//
+// The two products have their own structs on purpose. A toggle written under
+// the wrong product is an unknown field and a 400, never a silently ignored
+// setting.
+type ArrRadarrOptions struct {
+	// PollIntervalSec is the Radarr poll cadence in seconds (30..86400).
 	PollIntervalSec int `json:"poll_interval_sec"`
+	// HideUnmonitoredMovies drops a movie whose own monitored flag is off from
+	// the Library list. A movie is one unit: the detail route still answers.
+	HideUnmonitoredMovies bool `json:"hide_unmonitored_movies"`
+}
+
+// ArrSonarrOptions is the arr.sonarr.options section: how often Sonarr is
+// polled and whether the Library lists episodes whose own monitored flag is
+// off. A series is always listed, whatever its own flag says.
+type ArrSonarrOptions struct {
+	// PollIntervalSec is the Sonarr poll cadence in seconds (30..86400).
+	PollIntervalSec int `json:"poll_interval_sec"`
+	// HideUnmonitoredEpisodes drops episodes whose own monitored flag is off
+	// (extras, specials) from the series tree and its counts.
+	HideUnmonitoredEpisodes bool `json:"hide_unmonitored_episodes"`
+}
+
+// DefaultArrPollIntervalSec is the shipped per-product poll cadence.
+const DefaultArrPollIntervalSec = 300
+
+// UnmarshalJSON materialises the per-product defaults: an absent toggle means
+// true (a pre-0.9 row cannot silently turn the filter off) and an absent
+// interval means 300. An explicit false or a present interval is preserved, so
+// an operator's choice survives; a present 0 stays 0 and validation rejects it
+// rather than reading it as "absent". Unknown fields still fail, which is what
+// makes the other product's toggle a 400.
+func (o *ArrRadarrOptions) UnmarshalJSON(data []byte) error {
+	type plain ArrRadarrOptions
+	aux := struct {
+		*plain
+		PollIntervalSec       *int  `json:"poll_interval_sec"`
+		HideUnmonitoredMovies *bool `json:"hide_unmonitored_movies"`
+	}{plain: (*plain)(o)}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&aux); err != nil {
+		return err
+	}
+	if aux.PollIntervalSec == nil {
+		o.PollIntervalSec = DefaultArrPollIntervalSec
+	} else {
+		o.PollIntervalSec = *aux.PollIntervalSec
+	}
+	if aux.HideUnmonitoredMovies == nil {
+		o.HideUnmonitoredMovies = true
+	} else {
+		o.HideUnmonitoredMovies = *aux.HideUnmonitoredMovies
+	}
+	return nil
+}
+
+// UnmarshalJSON is the Sonarr half of the contract documented on
+// [ArrRadarrOptions.UnmarshalJSON]: hide_unmonitored_episodes materialises as
+// true and poll_interval_sec as 300 when absent.
+func (o *ArrSonarrOptions) UnmarshalJSON(data []byte) error {
+	type plain ArrSonarrOptions
+	aux := struct {
+		*plain
+		PollIntervalSec         *int  `json:"poll_interval_sec"`
+		HideUnmonitoredEpisodes *bool `json:"hide_unmonitored_episodes"`
+	}{plain: (*plain)(o)}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&aux); err != nil {
+		return err
+	}
+	if aux.PollIntervalSec == nil {
+		o.PollIntervalSec = DefaultArrPollIntervalSec
+	} else {
+		o.PollIntervalSec = *aux.PollIntervalSec
+	}
+	if aux.HideUnmonitoredEpisodes == nil {
+		o.HideUnmonitoredEpisodes = true
+	} else {
+		o.HideUnmonitoredEpisodes = *aux.HideUnmonitoredEpisodes
+	}
+	return nil
 }
 
 // ArrConnection is one Radarr or Sonarr instance. The API key is deliberately
@@ -617,8 +713,13 @@ func Defaults(dataDir string) map[string]any {
 			StabilityCheckIntervalSec: 4,
 			ProcessMode:               WatchProcessManual,
 		},
-		KeyArrOptions: ArrOptions{
-			PollIntervalSec: 300,
+		KeyArrRadarrOptions: ArrRadarrOptions{
+			PollIntervalSec:       DefaultArrPollIntervalSec,
+			HideUnmonitoredMovies: true,
+		},
+		KeyArrSonarrOptions: ArrSonarrOptions{
+			PollIntervalSec:         DefaultArrPollIntervalSec,
+			HideUnmonitoredEpisodes: true,
 		},
 		KeyArrConnections: ArrConnections{
 			Instances: []ArrConnection{},
@@ -640,6 +741,12 @@ func Defaults(dataDir string) map[string]any {
 
 // Seed inserts defaults with INSERT OR IGNORE, so it is safe on every startup
 // and never overwrites a value the user has edited.
+//
+// The two per-product options keys are the exception when a pre-0.9 install
+// still carries the retired arr.options row: seeding their defaults would
+// create a row that shadows the legacy interval, so the read-time seed could
+// never honour it. They are left absent in that case; Get/All fill them from
+// the legacy row until the operator saves either card.
 func (s *Store) Seed(ctx context.Context, dataDir string) error {
 	defaults := Defaults(dataDir)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -647,7 +754,14 @@ func (s *Store) Seed(ctx context.Context, dataDir string) error {
 		return fmt.Errorf("settings: begin seed: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	legacyArr, err := hasLegacyArrOptions(ctx, tx)
+	if err != nil {
+		return err
+	}
 	for _, key := range knownKeys {
+		if legacyArr && isArrProductOptionsKey(key) {
+			continue
+		}
 		raw, err := json.Marshal(defaults[key])
 		if err != nil {
 			return fmt.Errorf("settings: marshal default %s: %w", key, err)
@@ -680,12 +794,79 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, err
 	var value string
 	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
+		// A per-product options key with no row of its own reads the retired
+		// arr.options interval, so an upgraded install keeps its chosen
+		// cadence. The seed is read-only: no row is written here.
+		if seeded, ok := s.legacyArrOptionsSeed(ctx, key); ok {
+			return seeded, true, nil
+		}
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("settings: read %s: %w", key, err)
 	}
 	return serveable(key, value), true, nil
+}
+
+// isArrProductOptionsKey reports whether key is one of the two per-product
+// options sections.
+func isArrProductOptionsKey(key string) bool {
+	return key == KeyArrRadarrOptions || key == KeyArrSonarrOptions
+}
+
+// hasLegacyArrOptions reports whether the retired arr.options row exists.
+func hasLegacyArrOptions(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM settings WHERE key = ?`, keyArrOptionsLegacy).Scan(&n); err != nil {
+		return false, fmt.Errorf("settings: read %s: %w", keyArrOptionsLegacy, err)
+	}
+	return n > 0, nil
+}
+
+// legacyArrOptionsSeed builds the value for one per-product options key that
+// has no row of its own, from the retired arr.options row: its stored
+// poll_interval_sec plus the product's toggle default true.
+//
+// This is the only reader of arr.options, and it never writes: the seed
+// disappears the moment the operator saves either new key, after which only the
+// new rows are read. A missing, malformed or interval-less legacy row yields no
+// seed, and the section stays absent like every never-configured section.
+func (s *Store) legacyArrOptionsSeed(ctx context.Context, key string) (json.RawMessage, bool) {
+	if !isArrProductOptionsKey(key) {
+		return nil, false
+	}
+	var value string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, keyArrOptionsLegacy).Scan(&value); err != nil {
+		return nil, false
+	}
+	var legacy struct {
+		PollIntervalSec *int `json:"poll_interval_sec"`
+	}
+	if err := json.Unmarshal([]byte(value), &legacy); err != nil || legacy.PollIntervalSec == nil {
+		return nil, false
+	}
+	var seed any
+	switch key {
+	case KeyArrRadarrOptions:
+		seed = ArrRadarrOptions{
+			PollIntervalSec:       *legacy.PollIntervalSec,
+			HideUnmonitoredMovies: true,
+		}
+	case KeyArrSonarrOptions:
+		seed = ArrSonarrOptions{
+			PollIntervalSec:         *legacy.PollIntervalSec,
+			HideUnmonitoredEpisodes: true,
+		}
+	default:
+		return nil, false
+	}
+	blob, err := json.Marshal(seed)
+	if err != nil {
+		return nil, false
+	}
+	return blob, true
 }
 
 // serveable applies load-time defaults to a stored section before it reaches a
@@ -832,19 +1013,17 @@ func serveable(key, value string) json.RawMessage {
 			return raw
 		}
 		return blob
-	case KeyArrOptions:
-		// A row written before the manual-refresh flag was retired still
-		// carries it. Decoding into the current schema and re-marshalling
-		// drops it, so the API never serves a setting that no longer exists.
-		var p ArrOptions
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return raw
-		}
-		blob, err := json.Marshal(p)
-		if err != nil {
-			return raw
-		}
-		return blob
+	case KeyArrRadarrOptions:
+		// A row written before the toggle existed carries only the interval.
+		// Decoding through the section's UnmarshalJSON materialises the toggle
+		// as true and re-marshalling serves the complete section, so the
+		// absence of the field can never read as "show everything". The stored
+		// row is left untouched.
+		var p ArrRadarrOptions
+		return serveArrOptions(raw, &p)
+	case KeyArrSonarrOptions:
+		var p ArrSonarrOptions
+		return serveArrOptions(raw, &p)
 	case KeyStoragePaths:
 		// A row written before media_roots was retired (ADR-0025) still
 		// carries it, and StoragePaths no longer has the field, so the key is
@@ -936,6 +1115,20 @@ func serveable(key, value string) json.RawMessage {
 	default:
 		return raw
 	}
+}
+
+// serveArrOptions re-marshals one per-product options section through the
+// current schema, materialising an absent toggle as true before it reaches the
+// API. A malformed row keeps its raw bytes, like every other section.
+func serveArrOptions(raw json.RawMessage, dst any) json.RawMessage {
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return raw
+	}
+	blob, err := json.Marshal(dst)
+	if err != nil {
+		return raw
+	}
+	return blob
 }
 
 // languages.policy member names. The donor/target/reference spellings are the
@@ -1070,6 +1263,18 @@ func (s *Store) All(ctx context.Context) (map[string]json.RawMessage, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("settings: iterate: %w", err)
+	}
+	// A per-product options key with no row of its own is filled from the
+	// retired arr.options row (same function Get uses). A new row always wins:
+	// the seed is consulted only for a key the table does not carry.
+	_ = rows.Close()
+	for _, key := range []string{KeyArrRadarrOptions, KeyArrSonarrOptions} {
+		if _, ok := out[key]; ok {
+			continue
+		}
+		if seeded, ok := s.legacyArrOptionsSeed(ctx, key); ok {
+			out[key] = seeded
+		}
 	}
 	return out, nil
 }
@@ -1328,11 +1533,18 @@ func normalize(key string, raw json.RawMessage) (string, error) {
 			err = validateWatchProcessMode(&p)
 		}
 		v = p
-	case KeyArrOptions:
-		var p ArrOptions
+	case KeyArrRadarrOptions:
+		var p ArrRadarrOptions
 		err = strict(raw, &p)
-		if err == nil && (p.PollIntervalSec < 30 || p.PollIntervalSec > 86400) {
-			err = errors.New("poll_interval_sec must be 30..86400")
+		if err == nil {
+			err = validateArrPollInterval(p.PollIntervalSec)
+		}
+		v = p
+	case KeyArrSonarrOptions:
+		var p ArrSonarrOptions
+		err = strict(raw, &p)
+		if err == nil {
+			err = validateArrPollInterval(p.PollIntervalSec)
 		}
 		v = p
 	case KeyArrConnections:
@@ -1696,6 +1908,14 @@ func canonicalRootFolderPath(raw string) (string, error) {
 		return "", fmt.Errorf("root folder path %q must be absolute", raw)
 	}
 	return filepath.Clean(path), nil
+}
+
+// validateArrPollInterval is the bound both per-product options sections share.
+func validateArrPollInterval(sec int) error {
+	if sec < 30 || sec > 86400 {
+		return errors.New("poll_interval_sec must be 30..86400")
+	}
+	return nil
 }
 
 func validateArrConnections(p *ArrConnections) error {

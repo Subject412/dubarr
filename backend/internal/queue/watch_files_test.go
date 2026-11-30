@@ -732,16 +732,16 @@ func TestWatchFilesCandidateCarriesMatchEvidence(t *testing.T) {
 	// One document, as approve/matcher write it: the identity member carries
 	// the parse and match evidence, auto_accepted is the approval's own member.
 	if _, err := h.db.Exec(
-		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
+		`UPDATE import_queue SET parse_confidence = 'exact', parsed_raw_json = ? WHERE id = ?`,
 		`{"identity":{"outcome":"exact","title":"The Show","year":2020,"media_type":"episode",`+
-			`"matched_by":"imdb","season_numbers":[1],"episode_numbers":[2],"multi_episode":true},`+
+			`"matched_by":"tvdb","season_numbers":[1],"episode_numbers":[2],"multi_episode":true},`+
 			`"auto_accepted":true}`, id); err != nil {
 		t.Fatalf("seed identity document: %v", err)
 	}
 
 	candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
-	if candidate.MatchedBy != "imdb" {
-		t.Errorf("matched_by = %q, want imdb", candidate.MatchedBy)
+	if candidate.MatchedBy != "tvdb" {
+		t.Errorf("matched_by = %q, want tvdb", candidate.MatchedBy)
 	}
 	if !slices.Equal(candidate.ParsedSeasonNumbers, []int{1}) {
 		t.Errorf("parsed_season_numbers = %v, want [1]", candidate.ParsedSeasonNumbers)

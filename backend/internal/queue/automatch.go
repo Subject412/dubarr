@@ -117,6 +117,11 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 	// evidence records how each hit was proved, so the winning hit's matched_by
 	// is the ladder rung that produced it, not a guess after the fact.
 	evidence := make(map[int64]string, 2)
+	// hitParse records the verdict that produced each hit. The persisted
+	// identity must describe the winning hit's kind, never whichever kind
+	// happened to parse first: with both arrs configured, a movie parse that
+	// found nothing must not describe an episode match.
+	hitParse := make(map[int64]*parsedIdentity, 2)
 	// firstParsed is the first kind that proved anything — a title or an id.
 	// Its verdict is what the persisted identity records when the match is not
 	// unique; a tie or a title absent from the mirror still has an identity to
@@ -186,6 +191,7 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			}
 			seen[match.ID] = struct{}{}
 			hits = append(hits, match)
+			hitParse[match.ID] = &parsedIdentity{result: parsed, mediaType: mediaType}
 			if arrIDProved || tokenProved {
 				evidence[match.ID] = matchEvidence(id, mediaType, match)
 			} else {
@@ -196,10 +202,15 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 
 	switch len(hits) {
 	case 1:
-		// Record what arr proved before the match is written: the identity
-		// guard only accepts an unmatched row, and a manual match or approval
-		// that races this pass must win.
-		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, firstParsed, evidence[hits[0].ID]); err != nil {
+		// Record the winning hit's own parse before the match is written: the
+		// identity guard only accepts an unmatched row, and a manual match or
+		// approval that races this pass must win. firstParsed is only the
+		// fallback for a hit the loop already saw under another kind.
+		winner := hitParse[hits[0].ID]
+		if winner == nil {
+			winner = firstParsed
+		}
+		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, winner, evidence[hits[0].ID]); err != nil {
 			return err
 		}
 		applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, hits[0].ID)
@@ -278,7 +289,10 @@ func filenameIdentity(ids naming.ReleaseIDs, mediaType string, parsed arr.ParseR
 		if parsed.MultiEpisode || ids.TVDBID <= 0 {
 			return store.LibraryExternalID{}, false
 		}
-		if parsed.SeasonNumber <= 0 && parsed.EpisodeNumber <= 0 {
+		// An episode needs a real episode number. A season-only parse reports
+		// episode 0 as "not reported", and looking that up would invent an
+		// SxxE00 identity; a real special (S00E01) still has episode > 0.
+		if parsed.EpisodeNumber <= 0 {
 			return store.LibraryExternalID{}, false
 		}
 		return store.LibraryExternalID{
@@ -309,7 +323,10 @@ func matchEvidence(id store.LibraryExternalID, mediaType string, hit store.Libra
 	case "episode":
 		return MatchByTvdb
 	}
-	return MatchByTitleYear
+	// An id lookup whose hit carries neither id cannot name its rung. Returning
+	// title_year here would quietly weaken an evidence-bearing match, so the
+	// unknown case stays empty.
+	return ""
 }
 
 // AutoMatchPath resolves a newly recorded donor's queue row and auto-matches it.

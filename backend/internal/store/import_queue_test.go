@@ -425,6 +425,12 @@ func TestSummaryExposesMatchedByAndParseNumbers(t *testing.T) {
 	}); err != nil || !applied {
 		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
 	}
+	// A real automatic match writes parse_confidence=exact beside the identity;
+	// the evidence gate reads both.
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parse_confidence = 'exact' WHERE id = 1`); err != nil {
+		t.Fatalf("set parse confidence: %v", err)
+	}
 	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{
 		Tracks:       []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
 		AutoAccepted: true,
@@ -449,6 +455,51 @@ func TestSummaryExposesMatchedByAndParseNumbers(t *testing.T) {
 	}
 	if !got.AutoAccepted {
 		t.Error("auto_accepted = false, want true")
+	}
+}
+
+// TestSummaryHidesMatchedByWithoutExactMatch pins the evidence gate: a blob
+// that carries matched_by is not evidence unless both the column and the
+// persisted outcome say exact, so a manual pick and a stale blob read as empty.
+func TestSummaryHidesMatchedByWithoutExactMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		confidence    string
+		outcome       string
+		wantMatchedBy string
+	}{
+		{name: "exact and exact", confidence: "exact", outcome: "exact", wantMatchedBy: "tmdb"},
+		{name: "manual overrides evidence", confidence: "manual", outcome: "exact", wantMatchedBy: ""},
+		{name: "stale blob without exact outcome", confidence: "exact", outcome: "ambiguous", wantMatchedBy: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+			if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+				t.Fatalf("RecordImportCandidate: %v", err)
+			}
+			if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
+				Outcome: tc.outcome, Title: "Shrek", Year: 2001, MediaType: "movie", MatchedBy: "tmdb",
+			}); err != nil || !applied {
+				t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+			}
+			if _, err := s.DB.ExecContext(ctx,
+				`UPDATE import_queue SET parse_confidence = ? WHERE id = 1`, tc.confidence); err != nil {
+				t.Fatalf("set parse confidence: %v", err)
+			}
+
+			got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+			if err != nil || !ok {
+				t.Fatalf("summary: ok=%v err=%v", ok, err)
+			}
+			if got.MatchedBy != tc.wantMatchedBy {
+				t.Errorf("matched_by = %q, want %q", got.MatchedBy, tc.wantMatchedBy)
+			}
+		})
 	}
 }
 
@@ -488,6 +539,37 @@ func TestRequeueClearsAutoAccepted(t *testing.T) {
 	}
 	if _, ok := readParsedDoc(t, s, 1)[autoAcceptedJSONKey]; ok {
 		t.Errorf("parsed_raw_json still carries %q after the requeue", autoAcceptedJSONKey)
+	}
+}
+
+// TestRequeueToleratesCorruptDocument pins the non-wedging rule: a malformed
+// parsed_raw_json must not block withdrawing an approval. The status move runs
+// and only the badge removal is skipped.
+func TestRequeueToleratesCorruptDocument(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET status = 'extracting', parsed_raw_json = '{not json' WHERE id = 1`); err != nil {
+		t.Fatalf("seed extracting row: %v", err)
+	}
+	if err := s.RequeueImportCandidate(ctx, 1); err != nil {
+		t.Fatalf("RequeueImportCandidate on a corrupt document: %v", err)
+	}
+	var status string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT status FROM import_queue WHERE id = 1`).Scan(&status); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if status != string(ImportPendingApproval) {
+		t.Errorf("status = %q, want %q", status, ImportPendingApproval)
 	}
 }
 

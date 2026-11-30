@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -1150,6 +1151,76 @@ func TestAutoMatchEpisodeTokenNeedsCoordinates(t *testing.T) {
 	}
 	if got := h.queueSummary(t, queueID); got.Matched {
 		t.Fatalf("a coordinate-less episode token matched (confidence %q)", got.ParseConfidence)
+	}
+}
+
+// TestAutoMatchSeasonOnlyTokenIsNotLookedUp pins that a tvdb token cannot
+// borrow a season as an episode number: S01 with no episode reports episode 0,
+// so the token rung must not look up an invented SxxE00 identity.
+func TestAutoMatchSeasonOnlyTokenIsNotLookedUp(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", SeasonNumber: 1},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	// The token lookup ignores the title, so a title mismatch keeps the title
+	// path from hiding the bug: only the id lookup could match this row.
+	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 0})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01.[tvdb-81189].PL.DUB.mkv")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("identity lookups = %+v, want none for a season-only parse", keys)
+	}
+	if got := h.queueSummary(t, queueID); got.Matched {
+		t.Fatalf("a season-only token matched (confidence %q, by %q)", got.ParseConfidence, got.MatchedBy)
+	}
+}
+
+// TestAutoMatchPersistsWinningKindParse pins that the persisted identity
+// describes the kind that produced the winning hit, not the first kind that
+// parsed anything: a Radarr miss must not label a Sonarr episode match.
+func TestAutoMatchPersistsWinningKindParse(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:         "Shrek",
+			Year:          2001,
+			SeriesTitle:   "The Show",
+			SeriesYear:    2020,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+			TvdbID:        81189,
+		},
+	}, time.Second)
+	h.enableKind(t, "radarr", "sonarr")
+	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 2})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact episode match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByTvdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTvdb)
+	}
+	if got.ParsedMediaType != "episode" || got.ParsedTitle != "The Show" {
+		t.Errorf("identity = %q/%q, want the winning episode parse", got.ParsedMediaType, got.ParsedTitle)
+	}
+	if !slices.Equal(got.ParsedSeasonNumbers, []int{1}) || !slices.Equal(got.ParsedEpisodeNumbers, []int{2}) {
+		t.Errorf("parsed coordinates = %v/%v, want [1]/[2]",
+			got.ParsedSeasonNumbers, got.ParsedEpisodeNumbers)
 	}
 }
 

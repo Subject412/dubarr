@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -279,6 +280,12 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 // not_in_library, ambiguous or unparsed and still be unmatched.
 const identityJSONKey = "identity"
 
+// identityOutcomeExact is donor.IdentityExact's value. The store cannot import
+// internal/donor (donor imports store), so the summary reader names it here as
+// the one place the match-evidence gate compares the outcome. The vocabulary
+// stays donor's; this is a comparison, not a second declaration of the set.
+const identityOutcomeExact = "exact"
+
 // autoAcceptedJSONKey is the parsed_raw_json member recording that the gate
 // approved one row without the operator. Approve writes it; requeue deletes it,
 // so the badge belongs to the live approval and never survives its withdrawal.
@@ -522,7 +529,13 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 			c.ParsedTitle = identity.Title
 			c.ParsedYear = identity.Year
 			c.ParsedMediaType = identity.MediaType
-			c.MatchedBy = identity.MatchedBy
+			// Match evidence is meaningful only when both the column and the
+			// persisted outcome say exact. A manual pick, a legacy exact row
+			// with no evidence, and a stale blob left by a losing race all read
+			// as no evidence, so every consumer gets the same answer.
+			if parseConfidence == "exact" && identity.Outcome == identityOutcomeExact {
+				c.MatchedBy = identity.MatchedBy
+			}
 			c.ParsedSeasonNumbers = identity.SeasonNumbers
 			c.ParsedEpisodeNumbers = identity.EpisodeNumbers
 			c.ParsedMultiEpisode = identity.MultiEpisode
@@ -650,7 +663,12 @@ func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 	}
 	set, setArgs, err := encodeWithoutJSONMember(id, raw, autoAcceptedJSONKey)
 	if err != nil {
-		return err
+		// A corrupt document must not wedge the queue: withdrawing the
+		// approval is the operator's recovery, so the status move still runs
+		// and only the badge removal is skipped.
+		slog.Default().Warn("store: requeue leaving a malformed parsed_raw_json untouched",
+			"component", "store", "queue_id", id, "error", err)
+		set, setArgs = "", nil
 	}
 	if err := transitionImportRow(ctx, tx, id, ImportPendingApproval, importStateMissFromStatus, set, setArgs...); err != nil {
 		return err

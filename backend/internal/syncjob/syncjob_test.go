@@ -291,7 +291,10 @@ func TestJobInfoReportsHoldFields(t *testing.T) {
 			forced.ForceIgnoreTagFilter, forced.OriginQueueID)
 	}
 
-	for _, tc := range []struct{ schema, want string }{
+	for _, tc := range []struct {
+		schema store.SyncJobStatus
+		want   string
+	}{
 		{store.SyncJobHeld, StatusHeld},
 		{store.SyncJobCancelled, StatusCancelled},
 		{store.SyncJobCompleted, StatusDone},
@@ -559,8 +562,10 @@ func TestExecuteEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(got.Body.Bytes(), &final); err != nil {
 		t.Fatalf("decode final: %v", err)
 	}
-	if final.Status != StatusDone || final.Report == nil {
-		t.Fatalf("final status/report = %q/%v, want done + report", final.Status, final.Report)
+	// Execute parks the analysed job for its mux; completing it is the worker's
+	// step, so the Studio sees the job as running rather than done.
+	if final.Status != StatusRunning || final.Report == nil {
+		t.Fatalf("final status/report = %q/%v, want running + report", final.Status, final.Report)
 	}
 	if final.Report.Verdict != "ok" || final.CalculatedOffsetMS < 1100 || final.CalculatedOffsetMS > 1300 {
 		t.Fatalf("persisted report = %+v", final.Report)

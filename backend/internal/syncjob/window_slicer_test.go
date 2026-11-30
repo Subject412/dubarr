@@ -129,8 +129,8 @@ func TestFallbackOnTwoSuspects(t *testing.T) {
 	equalCheckpoints(t, report, h.referenceReport(t, h.modeDuration()))
 
 	rec := h.job(t, jobID)
-	if rec.Status != statusCompleted {
-		t.Fatalf("status = %q, want done", rec.Status)
+	if rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status = %q, want ready_for_review (the mux is the worker's step)", rec.Status)
 	}
 	if rec.AnalysisSource != analyze.AnalysisSourceFull || rec.AnalysisFallback != "2-suspect-windows" {
 		t.Fatalf("analysis = %q/%q, want full/2-suspect-windows", rec.AnalysisSource, rec.AnalysisFallback)
@@ -226,8 +226,8 @@ func TestShortWindowFallsBack(t *testing.T) {
 				t.Error("fallback report has no verdict")
 			}
 			rec := h.job(t, jobID)
-			if rec.Status != statusCompleted {
-				t.Fatalf("status = %q, want done", rec.Status)
+			if rec.Status != store.SyncJobReadyForReview {
+				t.Fatalf("status = %q, want ready_for_review", rec.Status)
 			}
 			if rec.AnalysisSource != analyze.AnalysisSourceFull || rec.AnalysisFallback != tc.want {
 				t.Fatalf("analysis = %q/%q, want full/%s", rec.AnalysisSource, rec.AnalysisFallback, tc.want)

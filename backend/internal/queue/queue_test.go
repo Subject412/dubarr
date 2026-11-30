@@ -335,7 +335,7 @@ func (h *harness) postJSON(t *testing.T, path, body string) *httptest.ResponseRe
 	return rec
 }
 
-func (h *harness) seedSyncJob(t *testing.T, queueID int64, status, heldReason string, force bool) int64 {
+func (h *harness) seedSyncJob(t *testing.T, queueID int64, status store.SyncJobStatus, heldReason string, force bool) int64 {
 	t.Helper()
 	ctx := context.Background()
 	var cacheID int64
@@ -416,9 +416,9 @@ func countSyncJobs(t *testing.T, h *harness, queueID int64) int {
 
 // syncJobStatusOf reads one job's status, so a test can prove the handler left
 // it alone.
-func syncJobStatusOf(t *testing.T, h *harness, jobID int64) string {
+func syncJobStatusOf(t *testing.T, h *harness, jobID int64) store.SyncJobStatus {
 	t.Helper()
-	var status string
+	var status store.SyncJobStatus
 	if err := h.db.QueryRow(`SELECT status FROM sync_mux_jobs WHERE id = ?`, jobID).Scan(&status); err != nil {
 		t.Fatalf("sync job %d status: %v", jobID, err)
 	}

@@ -134,7 +134,7 @@ func seedHeldJob(t *testing.T, st *store.Store, dir string, libID int64, target 
 }
 
 // jobStatus reads the persisted status and held reason of one job.
-func jobStatus(t *testing.T, st *store.Store, id int64) (string, string) {
+func jobStatus(t *testing.T, st *store.Store, id int64) (store.SyncJobStatus, string) {
 	t.Helper()
 	rec, ok, err := st.SyncJobByID(context.Background(), id)
 	if err != nil || !ok {

@@ -8,20 +8,6 @@ import (
 	"fmt"
 )
 
-// Sync job statuses persisted in sync_mux_jobs.status. Migration 0008 added
-// held and cancelled; only SyncJobQueued is claimable, so a held job is
-// invisible to the worker until ReleaseHeldJobs promotes it.
-const (
-	SyncJobQueued         = "queued"
-	SyncJobHeld           = "held"
-	SyncJobAnalyzing      = "analyzing"
-	SyncJobReadyForReview = "ready_for_review"
-	SyncJobMuxing         = "muxing"
-	SyncJobCompleted      = "completed"
-	SyncJobFailed         = "failed"
-	SyncJobCancelled      = "cancelled"
-)
-
 // Errors reported by guarded sync-job writes. A marker write (dismiss, mux
 // request, mux start) refuses a row whose status or marker no longer matches,
 // so a repeated click is a state conflict and never a silent success.
@@ -74,7 +60,7 @@ type SyncJobRecord struct {
 	TargetLibraryCacheID int64
 	TargetVideoPath      string
 	TargetLangISO2       string
-	Status               string
+	Status               SyncJobStatus
 	SyncMethod           string
 	CalculatedOffsetMS   int64
 	CheckpointsJSON      string
@@ -142,7 +128,7 @@ type SyncJobCreate struct {
 	TargetLangISO2       string
 	// Status is the state the intent is recorded in: "" means queued, and
 	// SyncJobHeld is used when the gate refuses the target right now.
-	Status string
+	Status SyncJobStatus
 	// ForceIgnoreTagFilter records the operator's override instead of deriving
 	// it again. A forced job is inserted queued and the projection never
 	// re-holds it, so it can never be combined with Status held.
@@ -391,48 +377,24 @@ func (s *Store) ReleaseHeldJobs(ctx context.Context, nowEligible func(HeldJob) b
 	return released, nil
 }
 
-// HoldSyncJob demotes a claimed job back to held. Guards on the current status
-// so a completed job can never be re-held: only a claimed job (analyzing or
-// muxing) may return to the projection, which makes the claim-time re-check
-// one-way per attempt. reported=false means the guard refused the transition.
+// HoldSyncJob demotes a claimed job back to held. The guard derives from
+// syncJobTransitions (analyzing or muxing may enter held), so a completed job
+// can never be re-held and the claim-time re-check is one-way per attempt.
+// reported=false means the guard refused the transition.
 func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validHoldReason(reason) {
 		return false, fmt.Errorf("store: hold sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	res, err := s.DB.ExecContext(ctx, `
-		UPDATE sync_mux_jobs
-		SET status = ?, held_reason = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND status IN (?, ?)`,
-		SyncJobHeld, reason, id, SyncJobAnalyzing, SyncJobMuxing)
-	if err != nil {
-		return false, fmt.Errorf("store: hold sync job %d: %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("store: hold sync job %d rows: %w", id, err)
-	}
-	return n == 1, nil
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobHeld, "held_reason = ?", reason)
 }
 
-// CancelSyncJob cancels a job by id; only queued|held may transition, so a
+// CancelSyncJob cancels a job by id; the table admits queued|held only, so a
 // running job is left to the worker and cancelled stays terminal.
 func (s *Store) CancelSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validCancelReason(reason) {
 		return false, fmt.Errorf("store: cancel sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	res, err := s.DB.ExecContext(ctx, `
-		UPDATE sync_mux_jobs
-		SET status = ?, held_reason = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND status IN (?, ?)`,
-		SyncJobCancelled, reason, id, SyncJobQueued, SyncJobHeld)
-	if err != nil {
-		return false, fmt.Errorf("store: cancel sync job %d: %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("store: cancel sync job %d rows: %w", id, err)
-	}
-	return n == 1, nil
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued, SyncJobHeld}, SyncJobCancelled, "held_reason = ?", reason)
 }
 
 // CancelSyncJobsByOrigin cancels every queued|held job created by a queue row:
@@ -446,11 +408,13 @@ func (s *Store) CancelSyncJobsByOrigin(ctx context.Context, queueID int64, reaso
 	if !validCancelReason(reason) {
 		return 0, fmt.Errorf("store: cancel sync jobs of queue row %d: reason %q is not in the vocabulary", queueID, reason)
 	}
+	clause, guardArgs := syncJobTransitionClause("status", SyncJobCancelled)
+	args := []any{string(SyncJobCancelled), reason, queueID}
+	args = append(args, guardArgs...)
 	res, err := s.DB.ExecContext(ctx, `
 		UPDATE sync_mux_jobs
 		SET status = ?, held_reason = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE origin_queue_id = ? AND status IN (?, ?)`,
-		SyncJobCancelled, reason, queueID, SyncJobQueued, SyncJobHeld)
+		WHERE origin_queue_id = ? AND `+clause, args...)
 	if err != nil {
 		return 0, fmt.Errorf("store: cancel sync jobs of queue row %d: %w", queueID, err)
 	}
@@ -523,29 +487,14 @@ func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
 	return s.syncJobMarkerMiss(ctx, id, syncJobMuxRequestedColumn)
 }
 
-// StartSyncJobMux claims a requested job for the mux: it moves
+// StartSyncJobMux claims a parked job for the mux: it moves
 // ready_for_review -> muxing and clears the request marker in the same guarded
-// UPDATE. Only a job whose operator request is recorded may start, so an
-// unrequested or already-started job is ErrSyncJobState; an unknown id is
-// ErrSyncJobNotFound. The status table's ownership of sync-job moves lands in a
-// later phase; this method is phase 1's guarded start.
-func (s *Store) StartSyncJobMux(ctx context.Context, id int64) error {
-	res, err := s.DB.ExecContext(ctx, `
-		UPDATE sync_mux_jobs
-		SET status = ?, mux_requested_at = NULL, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND status = ? AND mux_requested_at IS NOT NULL`,
-		SyncJobMuxing, id, SyncJobReadyForReview)
-	if err != nil {
-		return fmt.Errorf("store: start sync job %d mux: %w", id, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("store: start sync job %d mux rows: %w", id, err)
-	}
-	if n == 1 {
-		return nil
-	}
-	return s.syncJobMarkerMiss(ctx, id, syncJobMuxRequestedColumn)
+// UPDATE. The guard derives from syncJobTransitions, so only a parked job may
+// start; found=false means the row is unknown or not ready_for_review. The
+// start itself is requested by the operator (RequestSyncJobMux) in Manual mode
+// or by Automatic mode, so the marker is cleared rather than required.
+func (s *Store) StartSyncJobMux(ctx context.Context, id int64) (bool, error) {
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobReadyForReview}, SyncJobMuxing, "mux_requested_at = NULL")
 }
 
 // syncJobMarkerMiss classifies a zero-row marker write by re-reading the row on
@@ -595,14 +544,19 @@ func (s *Store) OriginHasLiveSyncJob(ctx context.Context, queueID int64) (bool, 
 	return true, nil
 }
 
-// FinishSyncJobAnalysis persists the terminal state of an analysis run.
+// RecordSyncJobReport persists what an analysis run produced — the sync
+// method, offset, checkpoints, error message and the analysis mode — without
+// changing the row's status. The caller decides the lifecycle move: the worker
+// parks the job for review and later completes or fails it, so the report and
+// the status are separate writes.
+//
 // checkpoints is marshalled as-is; a nil report stores an empty array.
 //
 // analysisSource is the mode the job actually used (windows, or full after a
 // fallback) and analysisFallback is why a windowed request did not run as
 // windows ("" when it did). Both are written as NULL when empty, so a row that
 // predates migration 0007 and a job that ran its requested mode read the same.
-func (s *Store) FinishSyncJobAnalysis(ctx context.Context, id int64, status, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) error {
+func (s *Store) RecordSyncJobReport(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) error {
 	raw, err := json.Marshal(checkpoints)
 	if err != nil {
 		return fmt.Errorf("store: marshal checkpoints: %w", err)
@@ -612,20 +566,20 @@ func (s *Store) FinishSyncJobAnalysis(ctx context.Context, id int64, status, syn
 	}
 	res, err := s.DB.ExecContext(ctx, `
 		UPDATE sync_mux_jobs
-		SET status = ?, sync_method = NULLIF(?, ''),
+		SET sync_method = NULLIF(?, ''),
 		    calculated_offset_ms = ?, checkpoints_json = ?,
 		    error_message = NULLIF(?, ''),
 		    analysis_source = NULLIF(?, ''),
 		    analysis_fallback = NULLIF(?, ''),
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = ?`, status, syncMethod, offsetMS, string(raw), errMessage,
+		WHERE id = ?`, syncMethod, offsetMS, string(raw), errMessage,
 		analysisSource, analysisFallback, id)
 	if err != nil {
-		return fmt.Errorf("store: finish sync job %d: %w", id, err)
+		return fmt.Errorf("store: record sync job %d report: %w", id, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("store: finish sync job %d rows: %w", id, err)
+		return fmt.Errorf("store: record sync job %d report rows: %w", id, err)
 	}
 	if n == 0 {
 		return fmt.Errorf("store: sync job %d not found", id)
@@ -633,17 +587,89 @@ func (s *Store) FinishSyncJobAnalysis(ctx context.Context, id int64, status, syn
 	return nil
 }
 
-// SetSyncJobStatus is the pre-analysis transition (queued -> analyzing) and
-// also records failures that happen before a report exists.
-func (s *Store) SetSyncJobStatus(ctx context.Context, id int64, status, errMessage string) error {
-	_, err := s.DB.ExecContext(ctx, `
-		UPDATE sync_mux_jobs
-		SET status = ?, error_message = NULLIF(?, ''), updated_at = CURRENT_TIMESTAMP
-		WHERE id = ?`, status, errMessage, id)
-	if err != nil {
-		return fmt.Errorf("store: set sync job %d status: %w", id, err)
+// The named transitions in this file are the only writers of
+// sync_mux_jobs.status, apart from the birth insert (CreateSyncJob) and the
+// eligibility projection (ReleaseHeldJobs). Each one states the move it makes
+// and derives its WHERE guard from syncJobTransitions, so it admits exactly the
+// source statuses the table declares. found=false means the row is unknown or
+// not in a declared source; the row is left untouched.
+
+// ClaimSyncJob is the worker's queued -> analyzing claim. It clears any
+// recorded error so a reclaimed row does not carry the previous attempt's
+// message.
+func (s *Store) ClaimSyncJob(ctx context.Context, id int64) (bool, error) {
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued}, SyncJobAnalyzing, "error_message = NULL")
+}
+
+// ParkSyncJobForReview records that the analysis report is muxable and the job
+// now waits for its mux (Manual start or Automatic): analyzing ->
+// ready_for_review.
+func (s *Store) ParkSyncJobForReview(ctx context.Context, id int64) (bool, error) {
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing}, SyncJobReadyForReview, "")
+}
+
+// CompleteSyncJob is the mux's publish transition: muxing -> completed. It
+// clears any recorded error, so a completed row never keeps a stale message.
+func (s *Store) CompleteSyncJob(ctx context.Context, id int64) (bool, error) {
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobCompleted, "error_message = NULL")
+}
+
+// FailSyncJob records a terminal failure from the analysis or the mux
+// (analyzing|muxing -> failed) together with the message the UI shows.
+func (s *Store) FailSyncJob(ctx context.Context, id int64, errMessage string) (bool, error) {
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobFailed,
+		"error_message = NULLIF(?, '')", errMessage)
+}
+
+// RequeueSyncJob returns a mux whose target the media manager replaced to the
+// analysis queue (muxing -> queued, ADR-0018). It clears the stored error: the
+// row is work again, not a failure. Its source is muxing alone: the other way
+// into queued is the eligibility projection, which owns held rows.
+func (s *Store) RequeueSyncJob(ctx context.Context, id int64) (bool, error) {
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobQueued, "error_message = NULL")
+}
+
+// transitionSyncJob performs one table-guarded move into to from the statuses
+// this event comes from, optionally carrying extra SET assignments. Each source
+// must be declared by syncJobTransitions; the guard is the table's source set
+// narrowed to those events, so a move that shares a target with another event
+// (requeue and the eligibility projection both enter queued) cannot act on the
+// other event's rows. A zero-row write is reported as found=false; the caller
+// decides whether a refused move is a conflict for its domain.
+func (s *Store) transitionSyncJob(ctx context.Context, id int64, from []SyncJobStatus, to SyncJobStatus, set string, setArgs ...any) (bool, error) {
+	wanted := make(map[SyncJobStatus]bool, len(from))
+	for _, source := range from {
+		if !CanTransitionSyncJob(source, to) {
+			return false, fmt.Errorf("store: sync transition %q -> %q is not declared", source, to)
+		}
+		wanted[source] = true
 	}
-	return nil
+	var sources []SyncJobStatus
+	for _, source := range syncJobStatusSources(to) {
+		if wanted[source] {
+			sources = append(sources, source)
+		}
+	}
+	clause, guardArgs := syncJobMoveClause("status", sources)
+	assignments := "status = ?"
+	args := []any{string(to)}
+	if set != "" {
+		assignments += ", " + set
+		args = append(args, setArgs...)
+	}
+	args = append(args, id)
+	args = append(args, guardArgs...)
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE sync_mux_jobs SET `+assignments+`, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND `+clause, args...)
+	if err != nil {
+		return false, fmt.Errorf("store: transition sync job %d to %s: %w", id, to, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: transition sync job %d to %s rows: %w", id, to, err)
+	}
+	return n == 1, nil
 }
 
 // SetSyncJobOutputPath records where a completed mux published the file

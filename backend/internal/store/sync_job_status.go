@@ -1,0 +1,138 @@
+package store
+
+import "strings"
+
+// SyncJobStatus is the persisted lifecycle status of a sync_mux_jobs row
+// (sync_mux_jobs.status, schema.sql). It is the one owner of the sync-job
+// vocabulary: the worker, the syncjob service and this package's guards import
+// these constants instead of retyping the schema strings, so the table below
+// and every SQL guard derived from it cannot drift apart.
+//
+// Creation is not a transition: CreateSyncJob inserts a row directly as
+// SyncJobQueued or SyncJobHeld, so there is no "(create)" key in
+// syncJobTransitions.
+type SyncJobStatus string
+
+const (
+	// SyncJobQueued is the analysis queue. The worker claims it
+	// (-> analyzing) and an operator may cancel it (-> cancelled).
+	SyncJobQueued SyncJobStatus = "queued"
+	// SyncJobHeld waits for the eligibility projection: ReleaseHeldJobs is the
+	// only writer of held -> queued, and a rejected approval withdraws it
+	// (-> cancelled).
+	SyncJobHeld SyncJobStatus = "held"
+	// SyncJobAnalyzing means the worker owns the row. A claim-time gate
+	// recheck returns it to the projection (-> held); a recorded report parks
+	// it for the mux (-> ready_for_review); an analysis, encoder or verdict
+	// error is terminal (-> failed).
+	SyncJobAnalyzing SyncJobStatus = "analyzing"
+	// SyncJobReadyForReview holds a recorded, muxable report. Starting the mux
+	// (an operator request in Manual mode, or Automatic) moves it to muxing.
+	SyncJobReadyForReview SyncJobStatus = "ready_for_review"
+	// SyncJobMuxing means the mux owns the row. A mid-mux gate recheck holds
+	// it, a publish completes it, a mux error fails it, and a target the media
+	// manager replaced mid-mux is requeued (ADR-0018).
+	SyncJobMuxing SyncJobStatus = "muxing"
+	// SyncJobCompleted is terminal: the mux published and recorded its output.
+	SyncJobCompleted SyncJobStatus = "completed"
+	// SyncJobFailed is terminal: the row records why. Dismissal is a marker,
+	// not a move out of this state.
+	SyncJobFailed SyncJobStatus = "failed"
+	// SyncJobCancelled is terminal: the operator cancelled the job or a
+	// rejected approval withdrew the intent.
+	SyncJobCancelled SyncJobStatus = "cancelled"
+)
+
+// syncJobStatusOrder is the declaration order of SyncJobStatus. Every lookup
+// walks this slice rather than the map, so the derived guards and their args
+// are ordered deterministically.
+var syncJobStatusOrder = []SyncJobStatus{
+	SyncJobQueued,
+	SyncJobHeld,
+	SyncJobAnalyzing,
+	SyncJobReadyForReview,
+	SyncJobMuxing,
+	SyncJobCompleted,
+	SyncJobFailed,
+	SyncJobCancelled,
+}
+
+// syncJobTransitions is the single authority for persisted sync-job moves:
+// syncJobTransitions[from] lists every status a row may move to. Terminal
+// statuses are present with no moves. Self-moves are not transitions and are
+// absent by construction. Anything not declared here is refused.
+var syncJobTransitions = map[SyncJobStatus][]SyncJobStatus{
+	// The worker claims; an operator cancels.
+	SyncJobQueued: {SyncJobAnalyzing, SyncJobCancelled},
+	// The eligibility projection releases; rejection withdraws the intent.
+	SyncJobHeld: {SyncJobQueued, SyncJobCancelled},
+	// Gate recheck, recorded report, or a terminal error.
+	SyncJobAnalyzing: {SyncJobHeld, SyncJobReadyForReview, SyncJobFailed},
+	// Start mux: an operator request in Manual mode, or Automatic.
+	SyncJobReadyForReview: {SyncJobMuxing},
+	// Gate recheck, publish, mux error, or a changed target (ADR-0018).
+	SyncJobMuxing: {SyncJobHeld, SyncJobCompleted, SyncJobFailed, SyncJobQueued},
+	// Terminal.
+	SyncJobCompleted: nil,
+	// Terminal. Dismissal is a marker; requeue never revives failed.
+	SyncJobFailed: nil,
+	// Terminal.
+	SyncJobCancelled: nil,
+}
+
+// CanTransitionSyncJob reports whether a row may move from -> to. A self-move,
+// an unknown status and any undeclared pair are false.
+func CanTransitionSyncJob(from, to SyncJobStatus) bool {
+	if from == to {
+		return false
+	}
+	for _, move := range syncJobTransitions[from] {
+		if move == to {
+			return true
+		}
+	}
+	return false
+}
+
+// syncJobStatusSources returns the statuses from which to is a legal target, in
+// declaration order. It is derived from syncJobTransitions so a guarded UPDATE
+// admits exactly the rows the transition table allows; a target with no sources
+// returns nil.
+func syncJobStatusSources(to SyncJobStatus) []SyncJobStatus {
+	var sources []SyncJobStatus
+	for _, from := range syncJobStatusOrder {
+		for _, move := range syncJobTransitions[from] {
+			if move == to {
+				sources = append(sources, from)
+				break
+			}
+		}
+	}
+	return sources
+}
+
+// syncJobTransitionClause builds the SQL predicate guarding any move into to:
+// "<column> IN (?, …)" plus one arg per source status. column is a
+// package-internal constant, never caller input. A target with no sources
+// cannot be moved into, and an empty IN list is invalid SQL, so the predicate
+// is "1 = 0" with no args and admits nothing.
+func syncJobTransitionClause(column string, to SyncJobStatus) (string, []any) {
+	return syncJobMoveClause(column, syncJobStatusSources(to))
+}
+
+// syncJobMoveClause renders the predicate for an exact source list, in the
+// order given. Named transitions narrow the table's sources to the events they
+// represent and pass the narrowed list here, so two events that share a target
+// status keep separate guards.
+func syncJobMoveClause(column string, sources []SyncJobStatus) (string, []any) {
+	if len(sources) == 0 {
+		return "1 = 0", nil
+	}
+	placeholders := make([]string, len(sources))
+	args := make([]any, len(sources))
+	for i, source := range sources {
+		placeholders[i] = "?"
+		args[i] = string(source)
+	}
+	return column + " IN (" + strings.Join(placeholders, ", ") + ")", args
+}

@@ -242,9 +242,9 @@ func TestPiecewiseEndToEndKeepsTailAndHead(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID(%d) = %v/%v", rec.ID, ok, err)
 	}
-	// The worker's terminal status (syncworker's statusCompleted), not the job
-	// service's intermediate "done": after ProcessOnce the row is final.
-	if final.Status != "completed" {
+	// The worker's terminal status is the persisted store status, not the job
+	// service's public "done": after ProcessOnce the row is final.
+	if final.Status != store.SyncJobCompleted {
 		t.Fatalf("job status = %q (%s), want completed; checkpoints: %s; logs:\n%s",
 			final.Status, final.ErrorMessage, final.CheckpointsJSON, h.logs.String())
 	}

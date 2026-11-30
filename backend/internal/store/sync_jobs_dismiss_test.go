@@ -9,7 +9,7 @@ import (
 
 // insertJobInStatus creates a usable sync job and rewrites its status, so a
 // test can start from any state without hand-building the vault chain.
-func insertJobInStatus(t *testing.T, st *Store, status string) int64 {
+func insertJobInStatus(t *testing.T, st *Store, status SyncJobStatus) int64 {
 	t.Helper()
 	id := insertAnalysisJob(t, st, t.TempDir())
 	if _, err := st.DB.Exec(
@@ -77,8 +77,8 @@ func TestDismissFailedSyncJob(t *testing.T) {
 		t.Errorf("dismissed_at after second dismiss = %v, want %v", again, dismissed)
 	}
 
-	for _, status := range []string{SyncJobCompleted, SyncJobCancelled, SyncJobReadyForReview} {
-		t.Run(status, func(t *testing.T) {
+	for _, status := range []SyncJobStatus{SyncJobCompleted, SyncJobCancelled, SyncJobReadyForReview} {
+		t.Run(string(status), func(t *testing.T) {
 			id := insertJobInStatus(t, st, status)
 			if err := st.DismissFailedSyncJob(ctx, id); !errors.Is(err, ErrSyncJobState) {
 				t.Fatalf("dismiss %s job error = %v, want ErrSyncJobState", status, err)
@@ -97,7 +97,8 @@ func TestDismissFailedSyncJob(t *testing.T) {
 // TestRequestSyncJobMux covers the durable start request: only a
 // ready_for_review job gains mux_requested_at, every other live or terminal
 // status is refused, and StartSyncJobMux consumes the request by moving the job
-// to muxing and clearing the marker in one guarded write.
+// to muxing and clearing the marker in one guarded write. An unrequested ready
+// job starts too: Automatic mode has no marker to consume.
 func TestRequestSyncJobMux(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
@@ -127,8 +128,8 @@ func TestRequestSyncJobMux(t *testing.T) {
 		t.Fatalf("second request error = %v, want ErrSyncJobState", err)
 	}
 
-	for _, status := range []string{SyncJobAnalyzing, SyncJobMuxing, SyncJobFailed} {
-		t.Run(status, func(t *testing.T) {
+	for _, status := range []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing, SyncJobFailed} {
+		t.Run(string(status), func(t *testing.T) {
 			id := insertJobInStatus(t, st, status)
 			if err := st.RequestSyncJobMux(ctx, id); !errors.Is(err, ErrSyncJobState) {
 				t.Fatalf("request mux of %s job error = %v, want ErrSyncJobState", status, err)
@@ -140,8 +141,9 @@ func TestRequestSyncJobMux(t *testing.T) {
 	}
 
 	// Start consumes the request: ready_for_review -> muxing, marker cleared.
-	if err := st.StartSyncJobMux(ctx, readyID); err != nil {
-		t.Fatalf("start requested job: %v", err)
+	started, err := st.StartSyncJobMux(ctx, readyID)
+	if err != nil || !started {
+		t.Fatalf("start requested job = %v/%v, want true/nil", started, err)
 	}
 	rec, ok, err = st.SyncJobByID(ctx, readyID)
 	if err != nil || !ok {
@@ -157,19 +159,21 @@ func TestRequestSyncJobMux(t *testing.T) {
 		t.Errorf("mux_requested_at after start = %q, want NULL", marker.String)
 	}
 
-	// A start without a recorded request is refused rather than implicit.
+	// Automatic mode starts a ready row with no recorded request; the start
+	// clears a marker that is not there and leaves it NULL.
 	unrequestedID := insertJobInStatus(t, st, SyncJobReadyForReview)
-	if err := st.StartSyncJobMux(ctx, unrequestedID); !errors.Is(err, ErrSyncJobState) {
-		t.Fatalf("start unrequested job error = %v, want ErrSyncJobState", err)
+	started, err = st.StartSyncJobMux(ctx, unrequestedID)
+	if err != nil || !started {
+		t.Fatalf("start unrequested ready job = %v/%v, want true/nil", started, err)
 	}
-	if rec, _, _ := st.SyncJobByID(ctx, unrequestedID); rec.Status != SyncJobReadyForReview {
-		t.Errorf("unrequested job status = %q, want %q", rec.Status, SyncJobReadyForReview)
+	if rec, _, _ := st.SyncJobByID(ctx, unrequestedID); rec.Status != SyncJobMuxing {
+		t.Errorf("unrequested job status = %q, want %q", rec.Status, SyncJobMuxing)
 	}
 
 	if err := st.RequestSyncJobMux(ctx, 4242); !errors.Is(err, ErrSyncJobNotFound) {
 		t.Fatalf("unknown id error = %v, want ErrSyncJobNotFound", err)
 	}
-	if err := st.StartSyncJobMux(ctx, 4242); !errors.Is(err, ErrSyncJobNotFound) {
-		t.Fatalf("start unknown id error = %v, want ErrSyncJobNotFound", err)
+	if started, err := st.StartSyncJobMux(ctx, 4242); err != nil || started {
+		t.Fatalf("start unknown id = %v/%v, want false/nil", started, err)
 	}
 }

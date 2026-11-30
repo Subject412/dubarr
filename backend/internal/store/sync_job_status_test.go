@@ -1,0 +1,273 @@
+package store
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// legalSyncJobMoves is the plan's transition table, hand-written: the test owns
+// its own copy on purpose, so an edit to syncJobTransitions that is not also a
+// reviewed table change fails here instead of silently widening a guard.
+func legalSyncJobMoves() [][2]SyncJobStatus {
+	return [][2]SyncJobStatus{
+		{SyncJobQueued, SyncJobAnalyzing},         // worker claims
+		{SyncJobQueued, SyncJobCancelled},         // operator cancel
+		{SyncJobHeld, SyncJobQueued},              // eligibility projection
+		{SyncJobHeld, SyncJobCancelled},           // rejection withdraws intent
+		{SyncJobAnalyzing, SyncJobHeld},           // claim-time gate recheck
+		{SyncJobAnalyzing, SyncJobReadyForReview}, // report recorded, mux pending
+		{SyncJobAnalyzing, SyncJobFailed},         // analysis/encoder/verdict error
+		{SyncJobReadyForReview, SyncJobMuxing},    // start requested or Automatic
+		{SyncJobMuxing, SyncJobHeld},              // gate recheck mid-mux
+		{SyncJobMuxing, SyncJobCompleted},         // published
+		{SyncJobMuxing, SyncJobFailed},            // mux error
+		{SyncJobMuxing, SyncJobQueued},            // target changed (ADR-0018)
+	}
+}
+
+func allSyncJobStatuses() []SyncJobStatus {
+	return []SyncJobStatus{
+		SyncJobQueued,
+		SyncJobHeld,
+		SyncJobAnalyzing,
+		SyncJobReadyForReview,
+		SyncJobMuxing,
+		SyncJobCompleted,
+		SyncJobFailed,
+		SyncJobCancelled,
+	}
+}
+
+func syncJobMoveIsLegal(from, to SyncJobStatus) bool {
+	for _, move := range legalSyncJobMoves() {
+		if move[0] == from && move[1] == to {
+			return true
+		}
+	}
+	return false
+}
+
+// TestSyncJobTransitionTable asserts every declared move is true and every other
+// pair of declared statuses is false, including self-moves and any move out of a
+// terminal state.
+func TestSyncJobTransitionTable(t *testing.T) {
+	for _, from := range allSyncJobStatuses() {
+		for _, to := range allSyncJobStatuses() {
+			want := syncJobMoveIsLegal(from, to)
+			if got := CanTransitionSyncJob(from, to); got != want {
+				t.Errorf("CanTransitionSyncJob(%q, %q) = %v, want %v", from, to, got, want)
+			}
+		}
+	}
+}
+
+// TestSyncJobTransitionTableRefusesNamedIllegalMoves pins the samples the plan
+// names, so a widening failure reads as the move it is rather than as a matrix
+// index.
+func TestSyncJobTransitionTableRefusesNamedIllegalMoves(t *testing.T) {
+	cases := []struct {
+		name string
+		from SyncJobStatus
+		to   SyncJobStatus
+	}{
+		{"skipped step queued to completed", SyncJobQueued, SyncJobCompleted},
+		{"revive completed", SyncJobCompleted, SyncJobAnalyzing},
+		{"revive failed", SyncJobFailed, SyncJobQueued},
+		{"parked job cannot be held", SyncJobReadyForReview, SyncJobHeld},
+		{"self move queued", SyncJobQueued, SyncJobQueued},
+		{"self move analyzing", SyncJobAnalyzing, SyncJobAnalyzing},
+		{"self move ready", SyncJobReadyForReview, SyncJobReadyForReview},
+		{"self move completed", SyncJobCompleted, SyncJobCompleted},
+		{"self move failed", SyncJobFailed, SyncJobFailed},
+		{"self move cancelled", SyncJobCancelled, SyncJobCancelled},
+		{"leave cancelled", SyncJobCancelled, SyncJobQueued},
+		{"unknown source", SyncJobStatus("bogus"), SyncJobQueued},
+		{"unknown target", SyncJobQueued, SyncJobStatus("bogus")},
+		{"empty source", SyncJobStatus(""), SyncJobQueued},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if CanTransitionSyncJob(tc.from, tc.to) {
+				t.Errorf("CanTransitionSyncJob(%q, %q) = true, want false", tc.from, tc.to)
+			}
+		})
+	}
+}
+
+// TestSyncJobGuardsDeriveFromTable asserts the guarded UPDATE predicate and its
+// argument list are exactly the inverse of the table for every target, in
+// declaration order. The source map is hand-written so a table edit that widens
+// a guard without touching this test fails here.
+func TestSyncJobGuardsDeriveFromTable(t *testing.T) {
+	wantSources := map[SyncJobStatus][]SyncJobStatus{
+		SyncJobQueued:         {SyncJobHeld, SyncJobMuxing},
+		SyncJobHeld:           {SyncJobAnalyzing, SyncJobMuxing},
+		SyncJobAnalyzing:      {SyncJobQueued},
+		SyncJobReadyForReview: {SyncJobAnalyzing},
+		SyncJobMuxing:         {SyncJobReadyForReview},
+		SyncJobCompleted:      {SyncJobMuxing},
+		SyncJobFailed:         {SyncJobAnalyzing, SyncJobMuxing},
+		SyncJobCancelled:      {SyncJobQueued, SyncJobHeld},
+	}
+	for _, to := range allSyncJobStatuses() {
+		t.Run(string(to), func(t *testing.T) {
+			sources, ok := wantSources[to]
+			if !ok {
+				t.Fatalf("no hand-written sources for %q", to)
+			}
+			if got := syncJobStatusSources(to); !reflect.DeepEqual(got, sources) {
+				t.Fatalf("syncJobStatusSources(%q) = %v, want %v", to, got, sources)
+			}
+			clause, args := syncJobTransitionClause("status", to)
+			wantClause := "status IN (" + strings.TrimSuffix(strings.Repeat("?, ", len(sources)), ", ") + ")"
+			if clause != wantClause {
+				t.Fatalf("clause for %q = %q, want %q", to, clause, wantClause)
+			}
+			if len(args) != len(sources) {
+				t.Fatalf("clause for %q has %d args, want %d", to, len(args), len(sources))
+			}
+			for i, source := range sources {
+				if args[i] != any(string(source)) {
+					t.Fatalf("clause for %q arg %d = %v, want %q", to, i, args[i], source)
+				}
+			}
+			// The contract is deterministic order; map iteration is not.
+			for i := 0; i < 50; i++ {
+				clause2, args2 := syncJobTransitionClause("status", to)
+				if clause2 != clause || !reflect.DeepEqual(args2, args) {
+					t.Fatalf("clause for %q is not deterministic: %q/%v then %q/%v",
+						to, clause, args, clause2, args2)
+				}
+			}
+		})
+	}
+
+	// A target with no sources cannot be moved into; an empty IN list is
+	// invalid SQL, so the predicate must admit nothing.
+	clause, args := syncJobTransitionClause("status", SyncJobStatus("bogus"))
+	if clause != "1 = 0" || len(args) != 0 {
+		t.Fatalf("clause for an unlisted target = %q/%v, want \"1 = 0\"/none", clause, args)
+	}
+}
+
+// TestNamedTransitions is the guarded matrix: each named transition moves a row
+// only from a source status the table declares, reports found=false otherwise,
+// and leaves a refused row where it was.
+func TestNamedTransitions(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		sources []SyncJobStatus
+		move    func(*Store, int64) (bool, error)
+		to      SyncJobStatus
+	}{
+		{
+			name: "ClaimSyncJob", sources: []SyncJobStatus{SyncJobQueued},
+			move: func(s *Store, id int64) (bool, error) { return s.ClaimSyncJob(ctx, id) },
+			to:   SyncJobAnalyzing,
+		},
+		{
+			name: "ParkSyncJobForReview", sources: []SyncJobStatus{SyncJobAnalyzing},
+			move: func(s *Store, id int64) (bool, error) { return s.ParkSyncJobForReview(ctx, id) },
+			to:   SyncJobReadyForReview,
+		},
+		{
+			name: "StartSyncJobMux", sources: []SyncJobStatus{SyncJobReadyForReview},
+			move: func(s *Store, id int64) (bool, error) { return s.StartSyncJobMux(ctx, id) },
+			to:   SyncJobMuxing,
+		},
+		{
+			name: "CompleteSyncJob", sources: []SyncJobStatus{SyncJobMuxing},
+			move: func(s *Store, id int64) (bool, error) { return s.CompleteSyncJob(ctx, id) },
+			to:   SyncJobCompleted,
+		},
+		{
+			name: "FailSyncJob", sources: []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing},
+			move: func(s *Store, id int64) (bool, error) { return s.FailSyncJob(ctx, id, "analysis: boom") },
+			to:   SyncJobFailed,
+		},
+		{
+			name: "RequeueSyncJob", sources: []SyncJobStatus{SyncJobMuxing},
+			move: func(s *Store, id int64) (bool, error) { return s.RequeueSyncJob(ctx, id) },
+			to:   SyncJobQueued,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, from := range allSyncJobStatuses() {
+				t.Run(string(from), func(t *testing.T) {
+					id := insertJobInStatus(t, st, from)
+					want := false
+					for _, source := range tc.sources {
+						if source == from {
+							want = true
+						}
+					}
+					moved, err := tc.move(st, id)
+					if err != nil {
+						t.Fatalf("%s from %q: %v", tc.name, from, err)
+					}
+					if moved != want {
+						t.Fatalf("%s from %q = %v, want %v", tc.name, from, moved, want)
+					}
+					rec, ok, err := st.SyncJobByID(ctx, id)
+					if err != nil || !ok {
+						t.Fatalf("SyncJobByID(%d) = %v/%v", id, ok, err)
+					}
+					wantStatus := from
+					if want {
+						wantStatus = tc.to
+					}
+					if rec.Status != wantStatus {
+						t.Errorf("%s from %q left status %q, want %q", tc.name, from, rec.Status, wantStatus)
+					}
+				})
+			}
+
+			// A missing id is found=false, never an error from the guard.
+			if moved, err := tc.move(st, 424242); err != nil || moved {
+				t.Fatalf("%s(missing) = %v/%v, want false/nil", tc.name, moved, err)
+			}
+		})
+	}
+}
+
+// TestStartSyncJobMuxClearsRequest is the request marker's half of the start
+// transition: a requested ready job starts and loses the marker, and an
+// unrequested ready job (Automatic) starts too.
+func TestStartSyncJobMuxClearsRequest(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	requested := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if err := st.RequestSyncJobMux(ctx, requested); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	started, err := st.StartSyncJobMux(ctx, requested)
+	if err != nil || !started {
+		t.Fatalf("start requested job = %v/%v, want true/nil", started, err)
+	}
+	rec, _, err := st.SyncJobByID(ctx, requested)
+	if err != nil {
+		t.Fatalf("SyncJobByID: %v", err)
+	}
+	if rec.Status != SyncJobMuxing {
+		t.Errorf("status after start = %q, want %q", rec.Status, SyncJobMuxing)
+	}
+	if rec.MuxRequestedAt != "" {
+		t.Errorf("mux_requested_at after start = %q, want empty", rec.MuxRequestedAt)
+	}
+}

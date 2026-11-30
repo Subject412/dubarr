@@ -348,7 +348,9 @@ func (h *harness) runParityJob(t *testing.T, ctx context.Context, svc *syncjob.S
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID(%d) = %v/%v", rec.ID, ok, err)
 	}
-	if stored.Status != "completed" {
+	// Execute records the report and parks the job for its mux; the worker owns
+	// the start and the terminal transition.
+	if stored.Status != store.SyncJobReadyForReview {
 		t.Fatalf("%s job %d status = %q (%s); logs:\n%s", source, rec.ID, stored.Status, stored.ErrorMessage, h.logs.String())
 	}
 	var report analyze.Report

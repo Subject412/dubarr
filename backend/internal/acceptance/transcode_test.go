@@ -162,7 +162,7 @@ func TestTranscodeRulePublishesRequestedStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID: %v", err)
 	}
-	if final.Status != "completed" {
+	if final.Status != store.SyncJobCompleted {
 		t.Fatalf("job status = %q (%s), want completed", final.Status, final.ErrorMessage)
 	}
 

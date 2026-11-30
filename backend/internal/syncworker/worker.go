@@ -366,24 +366,19 @@ func (w *Worker) processOnce(ctx context.Context, visited map[int64]bool) (bool,
 			return true, nil
 		}
 		w.errorf("syncworker: job %d failed at %s: %v", id, failureStage(jobErr), jobErr)
-		// Execute may already have recorded its own failure; overwriting with
-		// the same first line is idempotent.
-		if ferr := w.store.SetSyncJobStatus(context.WithoutCancel(ctx), id, statusFailed, errorSummary(jobErr)); ferr != nil {
+		// Execute may already have recorded its own failure; the guarded move
+		// is idempotent with it and is refused once the row already left the
+		// claimed states, which is not an error this pass can fix.
+		if _, ferr := w.store.FailSyncJob(context.WithoutCancel(ctx), id, errorSummary(jobErr)); ferr != nil {
 			return true, ferr
 		}
 	}
 	return true, nil
 }
 
-const (
-	statusQueued    = "queued"
-	statusMuxing    = "muxing"
-	statusCompleted = "completed"
-	statusFailed    = "failed"
-)
-
-// processJob runs the Execute → Mux → Rescan chain for one queued job. Status
-// transitions are left here so ProcessOnce can map any error onto a failure.
+// processJob runs the Execute → Mux → Rescan chain for one queued job. The
+// claim is the first persisted move, so every later error in this job is an
+// analyzing -> failed transition the table admits.
 func (w *Worker) processJob(ctx context.Context, id int64) error {
 	rec, ok, err := w.store.SyncJobByID(ctx, id)
 	if err != nil {
@@ -395,13 +390,23 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 
 	// Claim-time re-check (#48): the selection (nextQueued) and this load are not
 	// one transaction, and a held row is only ever promoted by a projection that
-	// ran on some earlier snapshot. Before spending an analysis on it, prove the
-	// row is still queued and its target still passes the gate; a job that turned
+	// ran on some earlier snapshot. Before spending an analysis on it, claim the
+	// row and prove its target still passes the gate; a job that turned
 	// ineligible under us goes back to held instead of muxing into a file the
 	// upstream pipeline may still replace. A forced job is never re-held — the
 	// operator's override is persisted on the row and outranks the gate.
-	if rec.Status != statusQueued {
+	if rec.Status != store.SyncJobQueued {
 		w.logf("syncworker: debug: job %d is %q, skipping", id, rec.Status)
+		return nil
+	}
+	claimed, err := w.store.ClaimSyncJob(ctx, id)
+	if err != nil {
+		return atStage("claim", err)
+	}
+	if !claimed {
+		// The row left queued between the selection and the claim (a cancel, or
+		// another claim). Nothing is ours to run.
+		w.logf("syncworker: job %d left the queue before its claim", id)
 		return nil
 	}
 	reason, err := w.reholdReason(ctx, rec)
@@ -409,12 +414,6 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		return atStage("gate", err)
 	}
 	if reason != "" {
-		// HoldSyncJob only accepts a claimed row (analyzing or muxing), so claim
-		// it first and demote it in the same breath: the job never reaches
-		// Execute, and a projection that releases it later starts from held.
-		if err := w.store.SetSyncJobStatus(ctx, id, store.SyncJobAnalyzing, ""); err != nil {
-			return atStage("claim", err)
-		}
 		held, err := w.store.HoldSyncJob(ctx, id, reason)
 		if err != nil {
 			return atStage("hold", err)
@@ -623,8 +622,17 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		return atStage("candidates", err)
 	}
 
-	if err := w.store.SetSyncJobStatus(ctx, id, statusMuxing, ""); err != nil {
-		return atStage("status", err)
+	// The report is recorded and muxable, so the job parks for its mux and this
+	// pass starts that mux: ready_for_review -> muxing. Execute parks it too;
+	// this move is idempotent and also covers an executor seam (a test double)
+	// that does not write the row itself.
+	if _, err := w.store.ParkSyncJobForReview(ctx, id); err != nil {
+		return atStage("park", err)
+	}
+	if started, err := w.store.StartSyncJobMux(ctx, id); err != nil {
+		return atStage("start", err)
+	} else if !started {
+		return atStage("start", fmt.Errorf("syncworker: job %d is not ready for mux", id))
 	}
 
 	opts, _ := w.muxOptions(ctx)
@@ -657,7 +665,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		if errors.Is(err, mux.ErrTargetChanged) {
 			// The requeue must outlive a shutdown cancellation: leaving the row
 			// in "muxing" would strand it, since nothing reaps that status.
-			if rerr := w.store.SetSyncJobStatus(context.WithoutCancel(ctx), id, statusQueued, ""); rerr != nil {
+			if _, rerr := w.store.RequeueSyncJob(context.WithoutCancel(ctx), id); rerr != nil {
 				return rerr
 			}
 			w.logf("syncworker: job %d target changed during the mux; requeued to run again against the new file", id)
@@ -697,8 +705,26 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	// The analysis source and its fallback travel from the row Execute wrote
 	// (re-read above): the worker's own finish must not erase how the report
 	// was produced.
-	return atStage("finish", w.store.FinishSyncJobAnalysis(context.WithoutCancel(ctx), id, statusCompleted,
-		string(report.SyncMethod), offset, report, "", rec.AnalysisSource, rec.AnalysisFallback))
+	return atStage("finish", w.finish(context.WithoutCancel(ctx), id, offset, report, rec))
+}
+
+// finish records the final report and completes the job. Both writes must
+// outlive a shutdown cancellation: the mux already published, so leaving the
+// row in muxing would strand it. They are separate moves because the report is
+// status-preserving and completed is a terminal transition.
+func (w *Worker) finish(ctx context.Context, id int64, offset int64, report analyze.Report, rec store.SyncJobRecord) error {
+	if err := w.store.RecordSyncJobReport(ctx, id, string(report.SyncMethod), offset, report, "",
+		rec.AnalysisSource, rec.AnalysisFallback); err != nil {
+		return err
+	}
+	completed, err := w.store.CompleteSyncJob(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !completed {
+		return fmt.Errorf("syncworker: job %d is no longer muxing", id)
+	}
+	return nil
 }
 
 // muxableVerdict accepts exactly the verdicts this worker may publish without a

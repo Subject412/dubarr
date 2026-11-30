@@ -106,7 +106,7 @@ func TestMinionsLoudFail(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if job.Status != "failed" {
+	if job.Status != store.SyncJobFailed {
 		t.Fatalf("job status = %q (%s), want failed", job.Status, job.ErrorMessage)
 	}
 	reason := job.ErrorMessage
@@ -154,7 +154,7 @@ func TestMinionsLoudFail(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID(second) = %v/%v", ok, err)
 	}
-	if other.Status != "queued" {
+	if other.Status != store.SyncJobQueued {
 		t.Fatalf("second job status = %q, want queued (no partial mux)", other.Status)
 	}
 

@@ -42,15 +42,6 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/workdir"
 )
 
-// Persisted sync_mux_jobs.status values used by this slice. The schema CHECK
-// also allows ready_for_review/muxing, which M5 owns.
-const (
-	statusQueued    = "queued"
-	statusAnalyzing = "analyzing"
-	statusCompleted = "completed"
-	statusFailed    = "failed"
-)
-
 // Public status vocabulary of GET /api/sync/jobs (PLAN.md M4-6, #48). The
 // schema status is mapped onto it so the API never leaks M5-internal states;
 // held and cancelled are public states of their own and pass through unmapped.
@@ -416,24 +407,24 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 	return info
 }
 
-func publicStatus(status string) string {
+func publicStatus(status store.SyncJobStatus) string {
 	switch status {
-	case statusQueued:
+	case store.SyncJobQueued:
 		return StatusQueued
-	case statusCompleted:
+	case store.SyncJobCompleted:
 		return StatusDone
-	case statusFailed:
+	case store.SyncJobFailed:
 		return StatusFailed
-	case statusAnalyzing, "ready_for_review", "muxing":
+	case store.SyncJobAnalyzing, store.SyncJobReadyForReview, store.SyncJobMuxing:
 		return StatusRunning
-	case "held":
+	case store.SyncJobHeld:
 		// A held job is waiting, not finished: it is its own public state and
 		// must never be folded into done or failed.
 		return StatusHeld
-	case "cancelled":
+	case store.SyncJobCancelled:
 		return StatusCancelled
 	default:
-		return status
+		return string(status)
 	}
 }
 
@@ -443,6 +434,10 @@ func publicStatus(status string) string {
 // Staging is Copy-on-Work: vault files are only opened read-only and their
 // copies are SHA-256 verified. On failure the staging directory is removed; on
 // success it is kept for M5's preview/mux stages, which clean it up after mux.
+//
+// Execute claims a still-queued row, records the report and parks it
+// (ready_for_review) without completing it: the mux's terminal transitions
+// belong to the worker, so an analysis alone never marks a job done.
 func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, error) {
 	rec, ok, err := s.store.SyncJobByID(ctx, jobID)
 	if err != nil {
@@ -451,28 +446,44 @@ func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, err
 	if !ok {
 		return analyze.Report{}, fmt.Errorf("syncjob: job %d not found", jobID)
 	}
-	if rec.Status != statusQueued {
-		return analyze.Report{}, fmt.Errorf("syncjob: job %d is %s, want queued", jobID, rec.Status)
-	}
-	if err := s.store.SetSyncJobStatus(ctx, jobID, statusAnalyzing, ""); err != nil {
-		return analyze.Report{}, err
+	switch rec.Status {
+	case store.SyncJobQueued:
+		claimed, err := s.store.ClaimSyncJob(ctx, jobID)
+		if err != nil {
+			return analyze.Report{}, err
+		}
+		if !claimed {
+			return analyze.Report{}, fmt.Errorf("syncjob: job %d is no longer queued", jobID)
+		}
+	case store.SyncJobAnalyzing:
+		// The worker claimed it before handing over the analysis.
+	default:
+		return analyze.Report{}, fmt.Errorf("syncjob: job %d is %s, want queued or analyzing", jobID, rec.Status)
 	}
 	run, execErr := s.runAnalysis(ctx, rec)
 	if execErr != nil {
-		_ = s.store.SetSyncJobStatus(context.WithoutCancel(ctx), jobID, statusFailed, execErr.Error())
+		_, _ = s.store.FailSyncJob(context.WithoutCancel(ctx), jobID, execErr.Error())
 		return analyze.Report{}, execErr
 	}
 	offset, err := medianOffset(run.Report.OffsetsMS)
 	if err != nil {
-		_ = s.store.SetSyncJobStatus(context.WithoutCancel(ctx), jobID, statusFailed, err.Error())
+		_, _ = s.store.FailSyncJob(context.WithoutCancel(ctx), jobID, err.Error())
 		return analyze.Report{}, err
 	}
 	// The row records what the job did, not what the setting asked for: a
 	// windowed request that fell back is stored as full plus its reason, which
 	// is the only version an operator can check afterwards.
-	if err := s.store.FinishSyncJobAnalysis(ctx, jobID, statusCompleted, string(run.Report.SyncMethod), offset,
+	if err := s.store.RecordSyncJobReport(ctx, jobID, string(run.Report.SyncMethod), offset,
 		run.Report, "", run.Source, run.Fallback); err != nil {
 		return analyze.Report{}, err
+	}
+	// The report is recorded, so the job now waits for its mux. The worker
+	// repeats this move idempotently for an executor seam that does not write
+	// the row itself.
+	if parked, err := s.store.ParkSyncJobForReview(ctx, jobID); err != nil {
+		return analyze.Report{}, err
+	} else if !parked {
+		return analyze.Report{}, fmt.Errorf("syncjob: job %d is no longer analyzing", jobID)
 	}
 	return run.Report, nil
 }

@@ -163,7 +163,7 @@ func TestShrekEndToEnd(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if final.Status != "completed" {
+	if final.Status != store.SyncJobCompleted {
 		t.Fatalf("job status = %q (%s), want completed; checkpoints: %s; logs:\n%s", final.Status, final.ErrorMessage, final.CheckpointsJSON, h.logs.String())
 	}
 

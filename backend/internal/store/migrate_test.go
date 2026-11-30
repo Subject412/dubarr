@@ -390,7 +390,7 @@ func TestMigration0013AddsQueueDismissalMarkers(t *testing.T) {
 	}
 
 	var (
-		jobStatus                  string
+		jobStatus                  SyncJobStatus
 		jobMessage                 string
 		jobDismissed, jobRequested sql.NullString
 	)

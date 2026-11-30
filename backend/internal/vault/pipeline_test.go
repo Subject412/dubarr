@@ -884,6 +884,19 @@ func TestWriteReplacementRefusesIdentityMismatch(t *testing.T) {
 	if audit != 0 || tracks != 1 {
 		t.Errorf("rows after refusals = (%d replacements, %d tracks), want (0, 1)", audit, tracks)
 	}
+	// A refused replacement proves the identity read-only: it must not insert a
+	// vault_media row as a side effect (the "different media id" case asks for
+	// TMDB 999).
+	var media, strayMedia int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_media`).Scan(&media); err != nil {
+		t.Fatalf("count vault_media: %v", err)
+	}
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_media WHERE tmdb_id = 999`).Scan(&strayMedia); err != nil {
+		t.Fatalf("count stray vault_media: %v", err)
+	}
+	if media != 1 || strayMedia != 0 {
+		t.Errorf("vault_media rows after refusals = %d (stray TMDB 999 = %d), want the archived media only", media, strayMedia)
+	}
 	if _, err := os.Stat(filepath.Join(h.vault, ".trash")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a refused replacement created the trash: %v", err)
 	}
@@ -1086,6 +1099,13 @@ func TestWriteReplacementRefusesWhenTheStoredDigestDiffers(t *testing.T) {
 	}
 	if audit != 0 {
 		t.Errorf("vault_replacements rows = %d, want 0 for a write-once refusal", audit)
+	}
+	var media int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_media`).Scan(&media); err != nil {
+		t.Fatalf("count vault_media: %v", err)
+	}
+	if media != 1 {
+		t.Errorf("vault_media rows = %d, want only the archived track's row", media)
 	}
 	if track, _, err := h.db.VaultTrackByID(h.ctx, old.ID); err != nil || track.SHA256 != old.SHA256 {
 		t.Errorf("track row changed by a refused replace: %+v (err %v)", track, err)

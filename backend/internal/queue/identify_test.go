@@ -83,14 +83,16 @@ func newIdentifyHarness(t *testing.T, fx arrmock.Fixtures, timeout time.Duration
 	}
 	sonarrSrv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
-			SeriesTitle:   sonarrTitle,
-			SeriesYear:    sonarrYear,
-			Quality:       fx.Parse.Quality,
-			SeasonNumber:  fx.Parse.SeasonNumber,
-			EpisodeNumber: fx.Parse.EpisodeNumber,
-			TmdbID:        fx.Parse.TmdbID,
-			TvdbID:        fx.Parse.TvdbID,
-			ImdbID:        fx.Parse.ImdbID,
+			SeriesTitle:    sonarrTitle,
+			SeriesYear:     sonarrYear,
+			Quality:        fx.Parse.Quality,
+			SeasonNumber:   fx.Parse.SeasonNumber,
+			EpisodeNumber:  fx.Parse.EpisodeNumber,
+			SeasonNumbers:  fx.Parse.SeasonNumbers,
+			EpisodeNumbers: fx.Parse.EpisodeNumbers,
+			TmdbID:         fx.Parse.TmdbID,
+			TvdbID:         fx.Parse.TvdbID,
+			ImdbID:         fx.Parse.ImdbID,
 		},
 	})
 	t.Cleanup(sonarrSrv.Close)
@@ -664,12 +666,12 @@ func TestIdentifyByIDOutranksTitleCandidates(t *testing.T) {
 func TestIdentifyByTvdbEpisode(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
-			SeriesTitle:   "Kraina Lodu",
-			SeriesYear:    2013,
-			TvdbID:        500,
-			ImdbID:        "tt1000001",
-			SeasonNumber:  2,
-			EpisodeNumber: 3,
+			SeriesTitle:    "Kraina Lodu",
+			SeriesYear:     2013,
+			TvdbID:         500,
+			ImdbID:         "tt1000001",
+			SeasonNumbers:  []int{2},
+			EpisodeNumbers: []int{3},
 		},
 	}, 2*time.Second)
 	h.enableArrConnections(t,
@@ -845,8 +847,10 @@ func TestIdentityFromParsePresence(t *testing.T) {
 		{"movie tmdb", "movie", arr.ParseResult{TmdbID: 1315772}, true},
 		{"movie imdb", "movie", arr.ParseResult{ImdbID: " tt1 "}, true},
 		{"movie none", "movie", arr.ParseResult{}, false},
-		{"episode coordinates", "episode", arr.ParseResult{TvdbID: 500, SeasonNumber: 2, EpisodeNumber: 3}, true},
-		{"episode special", "episode", arr.ParseResult{TvdbID: 500, EpisodeNumber: 7}, true},
+		{"episode coordinates", "episode", arr.ParseResult{TvdbID: 500, SeasonNumbers: []int{2}, EpisodeNumbers: []int{3}}, true},
+		{"episode special", "episode", arr.ParseResult{TvdbID: 500, SeasonNumbers: []int{0}, EpisodeNumbers: []int{1}}, true},
+		{"episode season-only array", "episode", arr.ParseResult{TvdbID: 500, SeasonNumbers: []int{2}}, false},
+		{"episode episode-only array", "episode", arr.ParseResult{TvdbID: 500, EpisodeNumbers: []int{105}}, false},
 		{"episode tvdb only", "episode", arr.ParseResult{TvdbID: 500}, false},
 		{"episode series imdb", "episode", arr.ParseResult{ImdbID: "tt1"}, false},
 		{"unknown media type", "", arr.ParseResult{TmdbID: 1315772}, false},
@@ -861,6 +865,24 @@ func TestIdentityFromParsePresence(t *testing.T) {
 				t.Errorf("episode identity carries imdb %q: a series imdb id identifies no episode", id.ImdbID)
 			}
 		})
+	}
+}
+
+// TestIdentifyParsesEpisodeCoordinatesFromArrays pins that the episode identity
+// is read from the coordinate arrays a live Sonarr reports, never the legacy
+// singular projection: one season and one episode resolve to that pair, and the
+// tvdb id comes along with them.
+func TestIdentifyParsesEpisodeCoordinatesFromArrays(t *testing.T) {
+	id := identityFromParse(arr.ParseResult{
+		TvdbID:         500,
+		SeasonNumbers:  []int{2},
+		EpisodeNumbers: []int{3},
+	}, "episode")
+	if id.TvdbID != 500 {
+		t.Errorf("tvdb_id = %d, want 500", id.TvdbID)
+	}
+	if id.Season != 2 || id.Episode != 3 {
+		t.Errorf("coordinates = S%dE%d, want S2E3 from the parse arrays", id.Season, id.Episode)
 	}
 }
 

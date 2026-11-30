@@ -17,9 +17,15 @@ Decisions recorded in ADR-0019, ADR-0020 and ADR-0021.
 
 Not delivered: vault naming plus reorganisation (issue #47); the plan is
 `docs/plans/0.5.0/08-vault-organising.md` and ADR-0022 is still a draft, so
-nothing of it is in 0.5.0. The vault lifecycle defined by ADR-0015 (remove to
-Vault Trash, replace with better audio, mark orphaned tracks) is also still
-outstanding. Windows support is dropped (ADR-0016).
+nothing of it is in 0.5.0. The vault lifecycle defined by ADR-0015 is partly
+delivered by issue #130: replacement with better audio is implemented and
+operator-initiated (ADR-0026 governs auto-accept, and it never replaces), while
+removal to Vault Trash and orphan marking remain outstanding. Windows support is
+dropped (ADR-0016).
+
+Issue #130's automation half is planned in `docs/plans/130-donor-auto-accept.md`:
+gated auto-accept for exact gap-filling drops, persisted `matched_by` evidence,
+bracketed filename id tokens, multi-episode refusal, and manual vault upgrades.
 
 
 ## Settled defaults (grilling Q1–Q15)

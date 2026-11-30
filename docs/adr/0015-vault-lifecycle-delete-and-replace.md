@@ -57,6 +57,30 @@ decision about dubarr's archive.
 
 Status: accepted. Amends ADR-0002.
 
+## Implementation note (2026-11-30, issue #130)
+
+The **replacement** half is now built; the list below remains the state at the
+time of acceptance and is kept as the historical record.
+
+- The `audio_tracks` row keeps its identity (same id, media, season/episode,
+  language, variant, group) and is updated in place with the new digest, codec,
+  channels, bitrate, sample rate, duration and provenance.
+- The previous file is hard-linked into `VAULT_DIR/.trash/` before the new file
+  is renamed over the destination, so the destination is never absent. The
+  replacement fails before touching anything on a filesystem without hard links.
+- Migration 0016 adds `vault_replacements`: one row per replacement with the old
+  and new digests, both paths, the track, queue and media ids, and a status of
+  `prepared` → `completed` / `rolled_back` / `needs_attention`. Boot
+  reconciliation resolves a `prepared` row from the files on disk.
+- Targets muxed from the previous audio are listed in the preview and the
+  applied response. Re-muxing them is ADR-0017 and is not implemented here.
+- Replacement requires the same `variant`: the vault filename carries no variant
+  suffix, so a different variant would collide with the track it is meant to
+  sit beside. That is refused until the identity decision above is made.
+- Removal to Trash, the `edition` column, the orphan marker and trash purge
+  remain unbuilt. Nothing purges the trash; the old bytes stay there until an
+  operator removes them by hand.
+
 ## What this needs before it can be built
 
 None of the following exists today, and the ADR is a decision rather than a

@@ -9,7 +9,18 @@ change.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+
+- **Titles outside the arr's root folders are named for what they are.** The
+  library tab that read "No root folder recorded" is now "Outside the arr's
+  root folders": it shows how many titles are in it, one sentence naming the
+  likely causes (a root folder changed in the arr, a moved mount, a library
+  restored from another instance), and each title's real folder. An empty
+  bucket no longer renders as a tab. The derivation, the read-only mirror and
+  the stale-root warnings are unchanged.
+- **No milestone placeholders in the UI.** The `M3`/`M5` badges beside the nav
+  items, the "M1 shell" footer and an unused "coming in M…" page are gone.
+
 
 ## [0.8.0] - 2026-11-30
 

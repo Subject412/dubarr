@@ -1309,10 +1309,13 @@ func TestAutoMatchEpisodeOnlyArrIDIsNotLookedUp(t *testing.T) {
 	}
 }
 
-// TestAutoMatchEpisodeOnlyTitleIsNotLookedUp pins the title rung's side of the
-// same guard with the same title on both sides: title+year alone would find the
-// row, and the singular projection would ask for S00E105, so only a local
-// refusal of the coordinate-less episode keeps the row unmatched.
+// TestAutoMatchEpisodeOnlyTitleIsNotLookedUp pins the title rung's guard: the
+// coordinates must come from the arrays over the singular projection, and a
+// coordinate-less episode must run no title lookup at all — not a lookup the
+// store's 0/0 convention happens to refuse. The same-title S0E105 row is the
+// decoy a lookup with the restored singular projection would find; hiding one
+// candidate column makes any title lookup fail loudly, which is how this test
+// observes that the rung never ran.
 func TestAutoMatchEpisodeOnlyTitleIsNotLookedUp(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", EpisodeNumbers: []int{105}},
@@ -1320,9 +1323,16 @@ func TestAutoMatchEpisodeOnlyTitleIsNotLookedUp(t *testing.T) {
 	h.enableKind(t, "sonarr")
 	h.seedEpisodeCacheRow(t, "The Show", 2020, 0, 105)
 	queueID := h.seedUnmatchedCandidate(t, "The.Show.PL.DUB.mkv")
+	// Any exact title lookup now fails to select, so a nil AutoMatch error is
+	// the observation that the coordinate-less episode never asked the mirror.
+	// The precondition read beside it projects only matched_library_cache_id's
+	// media_type, so dropping one candidate column leaves it untouched.
+	if _, err := h.db.Exec(`ALTER TABLE arr_library_cache DROP COLUMN imdb_id`); err != nil {
+		t.Fatalf("hide an unused candidate column: %v", err)
+	}
 
 	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
-		t.Fatalf("AutoMatch: %v", err)
+		t.Fatalf("AutoMatch: %v (a coordinate-less episode ran a title lookup)", err)
 	}
 	got := h.queueSummary(t, queueID)
 	if got.Matched {

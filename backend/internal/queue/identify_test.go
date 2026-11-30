@@ -849,6 +849,7 @@ func TestIdentityFromParsePresence(t *testing.T) {
 		{"movie none", "movie", arr.ParseResult{}, false},
 		{"episode coordinates", "episode", arr.ParseResult{TvdbID: 500, SeasonNumbers: []int{2}, EpisodeNumbers: []int{3}}, true},
 		{"episode special", "episode", arr.ParseResult{TvdbID: 500, SeasonNumbers: []int{0}, EpisodeNumbers: []int{1}}, true},
+		{"episode season-only array", "episode", arr.ParseResult{TvdbID: 500, SeasonNumbers: []int{2}}, false},
 		{"episode episode-only array", "episode", arr.ParseResult{TvdbID: 500, EpisodeNumbers: []int{105}}, false},
 		{"episode tvdb only", "episode", arr.ParseResult{TvdbID: 500}, false},
 		{"episode series imdb", "episode", arr.ParseResult{ImdbID: "tt1"}, false},

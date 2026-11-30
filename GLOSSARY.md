@@ -203,7 +203,7 @@ An identify candidate found by the identifier the arr returned, recorded as `mat
 _Avoid_: tmdb match, id match
 
 **Automatic Match**:
-A match written without the operator. When the arr returned an identifier it pairs by it — movie `tmdbId` then `imdbId`, episode `tvdbId` plus season/episode — and only falls back to movie title and year or episode title and season/episode when no identifier is present. It requires exactly one candidate, never overwrites a manual match, never picks a tie, and an operator pick may replace it — approval stays explicit.
+A match written without the operator. When the arr returned an identifier it pairs by it — movie `tmdbId` then `imdbId`, episode `tvdbId` plus season/episode — and only falls back to movie title and year or episode title and season/episode when no identifier is present. It requires exactly one candidate, never overwrites a manual match, never picks a tie, and an operator pick may replace it. Approval stays explicit in `manual` mode; in `automatic` mode an exact match that passes the auto-accept gate is approved without the operator (ADR-0026).
 _Avoid_: auto-identify, fuzzy match
 
 **Mirror Match**:
@@ -213,6 +213,22 @@ _Avoid_: fallback, fuzzy match
 **Parse Confidence**:
 How a queue row's library match was established: `manual` (an operator chose the item by hand) or `exact` (the Automatic Match found exactly one exact candidate). The schema also reserves `ambiguous` and `unmatched`; no code path writes them yet.
 _Avoid_: score, match percent
+
+**Match Evidence**:
+The persisted `matched_by` on an exact automatic match: `tmdb`, `imdb`, `tvdb` or `title_year`. It records which proof produced the match, because two identical-looking queue rows may have been matched on different evidence. A manual pick records none, and a legacy row without it renders `—`.
+_Avoid_: confidence, score
+
+**Auto-accept**:
+The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces vault audio; every other row waits for the operator (ADR-0026).
+_Avoid_: auto-import, auto-approve (when meaning the whole pipeline)
+
+**Filename ID Token**:
+An arr-style identifier written into a dropped filename: `{tmdb-808}` / `[tmdb-808]`, `{imdb-tt0126029}` / `[imdb-tt0126029]`, `{tvdb-12345}` / `[tvdb-12345]`. It is a local fallback when arr's parse returns no identifier, and a token absent from the Mirror Library is `not_in_library`, never a title match.
+_Avoid_: release tag, id guess
+
+**Multi-episode Donor**:
+A donor file naming more than one episode (`S01E01E02`, a season pack). It never auto-matches a single coordinate and never auto-accepts; the card shows every parsed number and the row stays parked with the series donors.
+_Avoid_: double episode, batch
 
 ### Output and processing
 
@@ -263,8 +279,12 @@ A Vault track whose title has disappeared from the Mirror Library. It is marked,
 _Avoid_: missing, stale, deleted
 
 **Vault Trash**:
-The holding area a removed track, or audio replaced by a better source, is moved to. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action.
+The holding area a removed track, or audio replaced by a better source, is moved to. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
 _Avoid_: recycle bin, deleted
+
+**Vault Replacement**:
+Replacing a Vault track's audio with a better source while keeping the same track row and identity. Operator-initiated only, previewed before it runs, the previous file moved to the Vault Trash, both digests recorded (ADR-0015). Auto-accept never performs one.
+_Avoid_: upgrade (ambiguous — say what is upgraded), overwrite
 
 **Vault Reorganisation**:
 Applying the vault naming scheme to files already archived — a previewed plan of source-to-destination moves, applied only on approval. Planned (issue #47), not implemented.

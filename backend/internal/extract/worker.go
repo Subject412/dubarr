@@ -88,6 +88,9 @@ type Dependencies struct {
 	// them on PATH per run.
 	MKVMergePath   string
 	MKVExtractPath string
+	// FFmpegPath pins the ffmpeg binary used to copy tracks out of non-Matroska
+	// donors; empty resolves it on PATH per run.
+	FFmpegPath string
 	// Interval is the idle cadence; 0 selects DefaultInterval, negative is an
 	// error.
 	Interval time.Duration
@@ -111,6 +114,7 @@ type Worker struct {
 	prober     *probe.Prober
 	mkvmerge   string
 	mkvextract string
+	ffmpeg     string
 	interval   time.Duration
 	vaultHook  VaultHook
 	logf       func(string, ...any)
@@ -159,6 +163,7 @@ func New(deps Dependencies) (*Worker, error) {
 		prober:     prober,
 		mkvmerge:   deps.MKVMergePath,
 		mkvextract: deps.MKVExtractPath,
+		ffmpeg:     deps.FFmpegPath,
 		interval:   interval,
 		vaultHook:  deps.VaultHook,
 		logf:       logf,

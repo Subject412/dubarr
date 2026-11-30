@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -200,7 +201,7 @@ func TestSyncPassReleasesHeldJobWhenTagsAppear(t *testing.T) {
 		t.Fatalf("held job before the pass = %q, want %q", status, store.SyncJobHeld)
 	}
 
-	if ran := p.syncPass(ctx); !ran {
+	if ran := p.syncPass(ctx, string(arr.KindRadarr)); !ran {
 		t.Fatal("syncPass did not run")
 	}
 
@@ -254,13 +255,13 @@ func TestSyncPassReleaseIsIdempotent(t *testing.T) {
 	untagCacheRow(t, r.store, rowID)
 	jobID := seedHeldJob(t, r.store, dir, rowID, target, false)
 
-	if ran := p.syncPass(ctx); !ran {
+	if ran := p.syncPass(ctx, string(arr.KindRadarr)); !ran {
 		t.Fatal("first syncPass did not run")
 	}
 	if status, _ := jobStatus(t, r.store, jobID); status != store.SyncJobQueued {
 		t.Fatalf("job after the first pass = %q, want %q", status, store.SyncJobQueued)
 	}
-	if ran := p.syncPass(ctx); !ran {
+	if ran := p.syncPass(ctx, string(arr.KindRadarr)); !ran {
 		t.Fatal("second syncPass did not run")
 	}
 	if status, _ := jobStatus(t, r.store, jobID); status != store.SyncJobQueued {

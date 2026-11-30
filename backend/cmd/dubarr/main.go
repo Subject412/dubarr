@@ -879,25 +879,58 @@ func loadArrConnections(ctx context.Context, st *settings.Store) (settings.ArrCo
 	return conns, nil
 }
 
-// loadArrSyncInterval reads arr.options.poll_interval_sec, defaulting to the
-// settled 300 s cadence when the section is missing. A non-positive stored value
-// is returned as-is so the caller can treat it as "disabled".
+// loadArrSyncInterval reads both per-product options sections and returns the
+// shorter configured interval: that is the poll loop's wake cadence, while the
+// loop itself re-reads both and runs each kind only when its own interval has
+// elapsed. A missing section falls back to the settled DefaultInterval; a
+// hand-edited non-positive or undecodable value is invalid and falls back the
+// same way (the loop logs the section on its first read). Only an explicit
+// non-positive deps.Interval disables the poller, which wireArrSync owns.
 func loadArrSyncInterval(ctx context.Context, st *settings.Store) (time.Duration, error) {
-	raw, ok, err := st.Get(ctx, settings.KeyArrOptions)
+	radarr, err := loadArrPollInterval(ctx, st, settings.KeyArrRadarrOptions)
 	if err != nil {
-		return 0, fmt.Errorf("read arr.options: %w", err)
+		return 0, err
+	}
+	sonarr, err := loadArrPollInterval(ctx, st, settings.KeyArrSonarrOptions)
+	if err != nil {
+		return 0, err
+	}
+	if radarr < sonarr {
+		return radarr, nil
+	}
+	return sonarr, nil
+}
+
+// loadArrPollInterval reads one product's poll interval. An unreadable store is
+// an error; a missing, undecodable or non-positive section falls back to
+// DefaultInterval so boot never invents "disabled" from a stored value.
+func loadArrPollInterval(ctx context.Context, st *settings.Store, key string) (time.Duration, error) {
+	raw, ok, err := st.Get(ctx, key)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", key, err)
 	}
 	if !ok {
 		return arrsync.DefaultInterval, nil
 	}
-	var opts settings.ArrOptions
-	if err := json.Unmarshal(raw, &opts); err != nil {
-		return 0, fmt.Errorf("decode arr.options: %w", err)
+	var secs int
+	switch key {
+	case settings.KeyArrRadarrOptions:
+		var opts settings.ArrRadarrOptions
+		if err := json.Unmarshal(raw, &opts); err != nil {
+			return arrsync.DefaultInterval, nil
+		}
+		secs = opts.PollIntervalSec
+	case settings.KeyArrSonarrOptions:
+		var opts settings.ArrSonarrOptions
+		if err := json.Unmarshal(raw, &opts); err != nil {
+			return arrsync.DefaultInterval, nil
+		}
+		secs = opts.PollIntervalSec
 	}
-	if opts.PollIntervalSec <= 0 {
-		return 0, nil
+	if secs <= 0 {
+		return arrsync.DefaultInterval, nil
 	}
-	return time.Duration(opts.PollIntervalSec) * time.Second, nil
+	return time.Duration(secs) * time.Second, nil
 }
 
 // newVaultHook adapts vault.Writer to extract.VaultHook: one Write per extracted

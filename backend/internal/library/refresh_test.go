@@ -152,7 +152,7 @@ func TestLibraryRefreshIgnoresRetiredManualSync(t *testing.T) {
 	// row stored before it was removed still has it.
 	if _, err := h.db.DB.Exec(
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
-		settings.KeyArrOptions, `{"poll_interval_sec":300,"manual_sync":false}`,
+		"arr.options", `{"poll_interval_sec":300,"manual_sync":false}`,
 	); err != nil {
 		t.Fatalf("seed legacy arr.options: %v", err)
 	}

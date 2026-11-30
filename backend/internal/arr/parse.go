@@ -25,25 +25,25 @@ const parsePath = "/parse"
 // nothing. Year is 0 when the release name carried none. Quality is arr's
 // quality name ("Bluray-1080p"), also 0-value when unparsed.
 //
-// SeasonNumber and EpisodeNumber are the singular episode coordinates Sonarr's
-// parsedEpisodeInfo reports; both are 0 for a movie and for an episode parse
-// that named no coordinates. Season 0 is a real season (specials), so callers
-// must treat a parsed episode as "coordinates present" from the product kind,
-// not from the numbers being nonzero.
+// SeasonNumbers and EpisodeNumbers are the coordinate arrays Sonarr reports
+// for every episode parse (S01E01 → seasons [1], episodes [1]; S01E01E02 →
+// seasons [1], episodes [1,2]). A live instance sends only the arrays, so they
+// are the authority: a payload carrying only the older singular pair is
+// normalised into one-element arrays.
 //
-// SeasonNumbers and EpisodeNumbers are the coordinate arrays a modern Sonarr
-// reports for a multi-episode release (S01E01E02 → seasons [1], episodes
-// [1,2]); such a payload carries no singular keys, so SeasonNumber and
-// EpisodeNumber stay 0 there and the arrays are the authority. When a payload
-// reports only the singular pair, each array is normalised from its singular
-// coordinate, so an episode parse always has at least one number per
-// coordinate.
+// SeasonNumber and EpisodeNumber are the legacy singular projection of those
+// arrays, kept for readers that predate them. A single-element array fills its
+// singular value, including a real season 0 (specials). When either array
+// spans more than one element both stay 0, so a multi-episode or multi-season
+// release can never read as E1. Both are 0 for a movie and for a parse that
+// named no coordinates.
 //
-// ReleaseType is Sonarr's own release classification ("single", "multiEpisode",
-// "season", …), empty for a movie. MultiEpisode is true when the release spans
-// more than one episode or season, is a full-season pack, or is classified as
-// one of the multi-release types (see multiEpisodeReleaseTypes); a single
-// episode of an unknown type is not multi.
+// ReleaseType is Sonarr's own release classification ("singleEpisode",
+// "multiEpisode", "seasonPack", "multiSeasonPack"), empty for a movie.
+// MultiEpisode is true when the release spans more than one episode or season,
+// is a full-season pack, is one of the multi release types, or carries one of
+// Sonarr's "this is not a plain single episode" flags (see multiEpisode). A
+// single episode of an unknown type is not multi.
 //
 // Confidence is a deterministic hint derived from what was parsed (see
 // parseConfidence); it is never random and never an arr-reported score.
@@ -59,12 +59,12 @@ type ParseResult struct {
 	Quality       string
 	SeasonNumber  int
 	EpisodeNumber int
-	// SeasonNumbers and EpisodeNumbers are the coordinate arrays, normalised
-	// from the singular pair when the payload reported only that.
+	// SeasonNumbers and EpisodeNumbers are the coordinate arrays. Season
+	// 0 is a real season, so an array element is preserved verbatim.
 	SeasonNumbers  []int
 	EpisodeNumbers []int
 	// ReleaseType is the instance's release classification, and MultiEpisode
-	// the derived "this release spans more than one episode/season" flag.
+	// the derived "this release is not one plain episode" flag.
 	ReleaseType  string
 	MultiEpisode bool
 	// TmdbID, TvdbID and ImdbID are the identifiers the instance resolved for
@@ -97,17 +97,8 @@ type parseWire struct {
 		MovieTitles []string `json:"movieTitles"`
 		Year        int      `json:"year"`
 	} `json:"parsedMovieInfo"`
-	ParsedEpisodeInfo *struct {
-		SeriesTitle    string `json:"seriesTitle"`
-		Year           int    `json:"year"`
-		SeasonNumber   int    `json:"seasonNumber"`
-		EpisodeNumber  int    `json:"episodeNumber"`
-		SeasonNumbers  []int  `json:"seasonNumbers"`
-		EpisodeNumbers []int  `json:"episodeNumbers"`
-		ReleaseType    string `json:"releaseType"`
-		FullSeason     bool   `json:"fullSeason"`
-	} `json:"parsedEpisodeInfo"`
-	Movie *struct {
+	ParsedEpisodeInfo *parsedEpisodeInfo `json:"parsedEpisodeInfo"`
+	Movie             *struct {
 		Title  string `json:"title"`
 		Year   int    `json:"year"`
 		TmdbID int    `json:"tmdbId"`
@@ -119,6 +110,25 @@ type parseWire struct {
 		TvdbID int    `json:"tvdbId"`
 		ImdbID string `json:"imdbId"`
 	} `json:"series"`
+}
+
+// parsedEpisodeInfo is Sonarr's parse verdict for a release. The coordinate
+// arrays and releaseType are what a live instance sends; the singular pair and
+// the season-shape flags are kept because the payload is a union across
+// versions and a fixture can specify either shape.
+type parsedEpisodeInfo struct {
+	SeriesTitle     string `json:"seriesTitle"`
+	Year            int    `json:"year"`
+	SeasonNumber    int    `json:"seasonNumber"`
+	EpisodeNumber   int    `json:"episodeNumber"`
+	SeasonNumbers   []int  `json:"seasonNumbers"`
+	EpisodeNumbers  []int  `json:"episodeNumbers"`
+	ReleaseType     string `json:"releaseType"`
+	FullSeason      bool   `json:"fullSeason"`
+	IsPartialSeason bool   `json:"isPartialSeason"`
+	IsMultiSeason   bool   `json:"isMultiSeason"`
+	IsSeasonExtra   bool   `json:"isSeasonExtra"`
+	IsSplitEpisode  bool   `json:"isSplitEpisode"`
 }
 
 // Parse asks the instance to parse one release name — GET {apiBase}/parse with
@@ -181,12 +191,11 @@ func normaliseParse(kind Kind, wire parseWire, raw json.RawMessage) ParseResult 
 		}
 	default:
 		if info := wire.ParsedEpisodeInfo; info != nil {
-			out.SeasonNumber = info.SeasonNumber
-			out.EpisodeNumber = info.EpisodeNumber
 			out.SeasonNumbers = numbersOrSingular(info.SeasonNumbers, info.SeasonNumber)
 			out.EpisodeNumbers = numbersOrSingular(info.EpisodeNumbers, info.EpisodeNumber)
+			out.SeasonNumber, out.EpisodeNumber = singularCoordinates(out.SeasonNumbers, out.EpisodeNumbers)
 			out.ReleaseType = strings.TrimSpace(info.ReleaseType)
-			out.MultiEpisode = multiEpisode(out.SeasonNumbers, out.EpisodeNumbers, info.FullSeason, out.ReleaseType)
+			out.MultiEpisode = multiEpisode(out.SeasonNumbers, out.EpisodeNumbers, info)
 			if info.SeriesTitle != "" {
 				out.Title = strings.TrimSpace(info.SeriesTitle)
 				out.Year = info.Year
@@ -208,8 +217,8 @@ func normaliseParse(kind Kind, wire parseWire, raw json.RawMessage) ParseResult 
 
 // numbersOrSingular is the coordinate normalisation: the reported array is the
 // authority, and a payload that reports only the older singular field yields a
-// one-element array. Zero means "not reported" (season 0 included, per the
-// contract), so it never becomes an element.
+// one-element array. The singular value is read as "not reported" when it is
+// 0, which is why a season-only payload cannot invent an episode.
 func numbersOrSingular(numbers []int, singular int) []int {
 	if len(numbers) > 0 {
 		return numbers
@@ -220,30 +229,39 @@ func numbersOrSingular(numbers []int, singular int) []int {
 	return nil
 }
 
-// multiEpisodeReleaseTypes are the release classifications that name a release
-// spanning more than one episode or season. "single" and an unknown type are
-// not multi unless the coordinates or fullSeason say so. Compared
-// case-insensitively because instances spell these values inconsistently
-// ("season" in the contract, "Season" on the wire); "multiEpisode" is not in
-// the list because its "multi" shape is already visible in the arrays.
-var multiEpisodeReleaseTypes = map[string]bool{
-	"multi":         true,
-	"season":        true,
-	"series":        true,
-	"partialseason": true,
-	"multiseason":   true,
-	"seasonextra":   true,
-	"splitepisode":  true,
+// singularCoordinates projects the arrays onto the legacy singular pair. A
+// single coordinate keeps its value — including a real season 0 — while a
+// multi-release on either axis leaves both 0 so no reader mistakes it for E1.
+func singularCoordinates(seasons, episodes []int) (int, int) {
+	if len(seasons) > 1 || len(episodes) > 1 {
+		return 0, 0
+	}
+	var season, episode int
+	if len(seasons) == 1 {
+		season = seasons[0]
+	}
+	if len(episodes) == 1 {
+		episode = episodes[0]
+	}
+	return season, episode
 }
 
 // multiEpisode reports whether the release spans more than one episode or
-// season: more than one coordinate on either axis, a full-season pack, or a
-// release type that names one of those shapes.
-func multiEpisode(seasons, episodes []int, fullSeason bool, releaseType string) bool {
-	if len(episodes) > 1 || len(seasons) > 1 || fullSeason {
+// season: more than one coordinate on either axis, a full-season pack, one of
+// Sonarr's multi release types, or one of the season-shape flags. "singleEpisode"
+// and an unknown type with one episode are not multi.
+func multiEpisode(seasons, episodes []int, info *parsedEpisodeInfo) bool {
+	if len(episodes) > 1 || len(seasons) > 1 || info.FullSeason {
 		return true
 	}
-	return multiEpisodeReleaseTypes[strings.ToLower(strings.TrimSpace(releaseType))]
+	if info.IsPartialSeason || info.IsMultiSeason || info.IsSeasonExtra || info.IsSplitEpisode {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(info.ReleaseType)) {
+	case "multiepisode", "seasonpack", "multiseasonpack":
+		return true
+	}
+	return false
 }
 
 // parseConfidence scores what the parser actually produced: a recognised title

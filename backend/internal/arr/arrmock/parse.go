@@ -29,21 +29,29 @@ type ParseResponse struct {
 	// SeriesTitle and SeriesYear feed Sonarr's parsedEpisodeInfo/series.
 	SeriesTitle string `json:"series_title,omitempty"`
 	SeriesYear  int    `json:"series_year,omitempty"`
-	// SeasonNumber and EpisodeNumber feed Sonarr's parsedEpisodeInfo
-	// coordinates (season 0 is a real season: specials). They are the older
-	// single-episode shape; a fixture naming the arrays below emits those
-	// instead, because that is what a multi-episode payload reports.
+	// SeasonNumber and EpisodeNumber feed the older singular
+	// parsedEpisodeInfo shape (season 0 is a real season: specials). A live
+	// Sonarr sends the arrays below even for one episode; the fake keeps both
+	// shapes so a fixture can exercise either.
 	SeasonNumber  int `json:"season_number,omitempty"`
 	EpisodeNumber int `json:"episode_number,omitempty"`
 	// SeasonNumbers and EpisodeNumbers feed Sonarr's parsedEpisodeInfo
-	// arrays: S01E01E02 reports seasonNumbers [1], episodeNumbers [1,2].
+	// arrays: S01E01E02 reports seasonNumbers [1], episodeNumbers [1,2]. A
+	// fixture that sets any array, release type or flag makes the fake answer
+	// in the array shape, with empty arrays rather than singular zeros.
 	SeasonNumbers  []int `json:"season_numbers,omitempty"`
 	EpisodeNumbers []int `json:"episode_numbers,omitempty"`
 	// ReleaseType and FullSeason feed Sonarr's parsedEpisodeInfo release
-	// shape: "multiEpisode" for a multi-episode release, "single" otherwise,
-	// and fullSeason for a whole-season pack.
+	// shape: the live wire uses "singleEpisode", "multiEpisode", "seasonPack"
+	// and "multiSeasonPack", plus fullSeason for a whole-season pack.
 	ReleaseType string `json:"release_type,omitempty"`
 	FullSeason  bool   `json:"full_season,omitempty"`
+	// IsPartialSeason, IsMultiSeason, IsSeasonExtra and IsSplitEpisode are
+	// Sonarr's own release-shape flags, written alongside releaseType.
+	IsPartialSeason bool `json:"is_partial_season,omitempty"`
+	IsMultiSeason   bool `json:"is_multi_season,omitempty"`
+	IsSeasonExtra   bool `json:"is_season_extra,omitempty"`
+	IsSplitEpisode  bool `json:"is_split_episode,omitempty"`
 	// TmdbID, TvdbID and ImdbID are written inside the resolved movie/series
 	// object, never at the top level: the top-level title is the echoed
 	// release name, which identifies nothing.
@@ -113,19 +121,22 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 					"seriesTitle": resp.SeriesTitle,
 					"year":        resp.SeriesYear,
 				}
-				// A multi-episode payload reports the coordinate arrays and no
-				// singular keys (confirmed on the lab: S01E01E02 →
-				// seasonNumbers [1], episodeNumbers [1,2], releaseType
-				// "multiEpisode"). A single-episode payload reports the
-				// singular pair, so the fixture decides which shape is sent.
-				if len(resp.SeasonNumbers) > 0 {
-					info["seasonNumbers"] = resp.SeasonNumbers
+				// A live Sonarr reports coordinate arrays and no singular keys,
+				// even for one episode (confirmed on the lab: S01E01 →
+				// seasonNumbers [1], episodeNumbers [1]; S01E01E02 →
+				// seasonNumbers [1], episodeNumbers [1,2]). A fixture that
+				// names any array, release type or flag therefore answers in
+				// that shape, with empty arrays rather than singular zeros;
+				// only a fixture carrying the legacy singular pair alone
+				// answers in the singular shape.
+				arrayShape := len(resp.SeasonNumbers) > 0 || len(resp.EpisodeNumbers) > 0 ||
+					resp.ReleaseType != "" || resp.FullSeason || resp.IsPartialSeason ||
+					resp.IsMultiSeason || resp.IsSeasonExtra || resp.IsSplitEpisode
+				if arrayShape {
+					info["seasonNumbers"] = nonNilInts(resp.SeasonNumbers)
+					info["episodeNumbers"] = nonNilInts(resp.EpisodeNumbers)
 				} else {
 					info["seasonNumber"] = resp.SeasonNumber
-				}
-				if len(resp.EpisodeNumbers) > 0 {
-					info["episodeNumbers"] = resp.EpisodeNumbers
-				} else {
 					info["episodeNumber"] = resp.EpisodeNumber
 				}
 				if resp.ReleaseType != "" {
@@ -133,6 +144,18 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 				}
 				if resp.FullSeason {
 					info["fullSeason"] = true
+				}
+				if resp.IsPartialSeason {
+					info["isPartialSeason"] = true
+				}
+				if resp.IsMultiSeason {
+					info["isMultiSeason"] = true
+				}
+				if resp.IsSeasonExtra {
+					info["isSeasonExtra"] = true
+				}
+				if resp.IsSplitEpisode {
+					info["isSplitEpisode"] = true
 				}
 				body["parsedEpisodeInfo"] = info
 			}
@@ -155,4 +178,13 @@ func (s *Server) ParseRequests() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.parses...)
+}
+
+// nonNilInts encodes an unset array as [] rather than null, the way the wire
+// reports "no episodes in this season pack".
+func nonNilInts(numbers []int) []int {
+	if numbers == nil {
+		return []int{}
+	}
+	return numbers
 }

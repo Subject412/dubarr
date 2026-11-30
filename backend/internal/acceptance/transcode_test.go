@@ -155,8 +155,25 @@ func TestTranscodeRulePublishesRequestedStream(t *testing.T) {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	// Manual mode (mux.options.process_mode's default): the analysis pass parks
+	// the job at ready_for_review with its report; the mux is a second step the
+	// operator requests. Both steps run here so the published artifact is still
+	// what this test proves.
 	if processed, err := w.ProcessOnce(runCtx); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
+		t.Fatalf("ProcessOnce (analysis) = %v/%v, want true/nil", processed, err)
+	}
+	parked, _, err := st.SyncJobByID(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after analysis: %v", err)
+	}
+	if parked.Status != store.SyncJobReadyForReview {
+		t.Fatalf("job status after analysis = %q (%s), want ready_for_review", parked.Status, parked.ErrorMessage)
+	}
+	if err := st.RequestSyncJobMux(ctx, rec.ID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	if processed, err := w.ProcessOnce(runCtx); err != nil || !processed {
+		t.Fatalf("ProcessOnce (mux) = %v/%v, want true/nil", processed, err)
 	}
 	final, _, err := st.SyncJobByID(ctx, rec.ID)
 	if err != nil {

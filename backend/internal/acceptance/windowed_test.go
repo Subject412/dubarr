@@ -340,16 +340,26 @@ func (h *harness) runParityJob(t *testing.T, ctx context.Context, svc *syncjob.S
 		t.Fatalf("CreateSyncJob(%s): %v", source, err)
 	}
 	start := time.Now()
+	// Execute is the analysis seam and is status-preserving: it records the
+	// report and leaves the lifecycle to the worker, which claims before it and
+	// parks afterwards. The harness performs those two moves so the job under
+	// test ends where a real analysis pass leaves it (ready_for_review); this
+	// proof never runs the mux.
+	if claimed, err := h.st.ClaimSyncJob(ctx, rec.ID); err != nil || !claimed {
+		t.Fatalf("ClaimSyncJob(%s, %d) = %v/%v", source, rec.ID, claimed, err)
+	}
 	if _, err := svc.Execute(ctx, rec.ID); err != nil {
 		t.Fatalf("%s analysis of job %d: %v; logs:\n%s", source, rec.ID, err, h.logs.String())
+	}
+	if parked, err := h.st.ParkSyncJobForReview(ctx, rec.ID); err != nil || !parked {
+		t.Fatalf("ParkSyncJobForReview(%s, %d) = %v/%v", source, rec.ID, parked, err)
 	}
 	elapsed := time.Since(start)
 	stored, ok, err := h.st.SyncJobByID(ctx, rec.ID)
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID(%d) = %v/%v", rec.ID, ok, err)
 	}
-	// Execute records the report and parks the job for its mux; the worker owns
-	// the start and the terminal transition.
+	// The report was recorded and the job waits for a mux this test never runs.
 	if stored.Status != store.SyncJobReadyForReview {
 		t.Fatalf("%s job %d status = %q (%s); logs:\n%s", source, rec.ID, stored.Status, stored.ErrorMessage, h.logs.String())
 	}

@@ -319,15 +319,15 @@ func TestSeedKeepsStoredScanInterval(t *testing.T) {
 	}
 }
 
-// TestWatchOptionsDefaultProcessModeIsManual pins the shipped posture: a fresh
-// install is Manual, and nothing else.
-func TestWatchOptionsDefaultProcessModeIsManual(t *testing.T) {
+// TestWatchOptionsDefaultProcessModeIsAutomatic pins the shipped posture: a
+// fresh install is Automatic, and Seed downgrades an existing one to Manual.
+func TestWatchOptionsDefaultProcessModeIsAutomatic(t *testing.T) {
 	w, ok := Defaults("/data")[KeyWatchOptions].(WatchOptions)
 	if !ok {
 		t.Fatalf("Defaults()[%s] is not a WatchOptions", KeyWatchOptions)
 	}
-	if w.ProcessMode != WatchProcessManual {
-		t.Errorf("default process_mode = %q, want %q", w.ProcessMode, WatchProcessManual)
+	if w.ProcessMode != WatchProcessAutomatic {
+		t.Errorf("default process_mode = %q, want %q", w.ProcessMode, WatchProcessAutomatic)
 	}
 }
 
@@ -1690,6 +1690,13 @@ func TestMuxProcessModeDefaultsAndRoundTrip(t *testing.T) {
 	}
 	if got := decode[MuxOptions](t, mustGet(t, s, ctx, KeyMuxOptions)); got.ProcessMode != MuxProcessManual {
 		t.Fatalf("seeded process_mode = %q, want %q", got.ProcessMode, MuxProcessManual)
+	}
+
+	// A fresh seed ships watch Automatic; this test is about sibling isolation,
+	// so it states a stored Manual watch posture explicitly.
+	watchManual := json.RawMessage(`{"scan_interval_sec":60,"stability_check_interval_sec":4,"process_mode":"manual"}`)
+	if err := s.Set(ctx, KeyWatchOptions, watchManual); err != nil {
+		t.Fatalf("Set watch.options: %v", err)
 	}
 
 	in := json.RawMessage(`{"output_mode":"separate","process_mode":"automatic"}`)

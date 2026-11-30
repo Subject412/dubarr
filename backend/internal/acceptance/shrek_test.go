@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -344,6 +345,78 @@ func TestShrekEndToEnd(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(h.work, "jobs", strconv.FormatInt(rec.ID, 10))); !os.IsNotExist(err) {
 		t.Fatalf("staging should be removed after a completed job, stat err = %v", err)
 	}
+
+	// 9. History (issue #199): the terminal rows this run produced are the
+	// ledger. Both reads project rows already written above, so this adds no
+	// fixture run — the caches and vault are the same ones.
+	muxes := getHistoryPage[syncjob.MuxHistoryItem](t, router, "/api/history/muxes")
+	if len(muxes.Items) != 1 {
+		t.Fatalf("GET /api/history/muxes = %d rows, want the one completed Shrek job: %+v", len(muxes.Items), muxes.Items)
+	}
+	muxRow := muxes.Items[0]
+	if muxRow.ID != rec.ID || muxRow.Status != string(store.SyncJobCompleted) {
+		t.Fatalf("history mux row = id %d status %q, want id %d completed", muxRow.ID, muxRow.Status, rec.ID)
+	}
+	if muxRow.MediaTitle != "Shrek" || muxRow.TargetFilename != filepath.Base(target) {
+		t.Fatalf("history mux row title/target = %q/%q, want Shrek/%q",
+			muxRow.MediaTitle, muxRow.TargetFilename, filepath.Base(target))
+	}
+	if muxRow.Language != "pl" || muxRow.LanguageName != "Polish" {
+		t.Fatalf("history mux row language = %q (%q), want pl (Polish)", muxRow.Language, muxRow.LanguageName)
+	}
+	// Output path and report fields are the completed job's own, read back
+	// through the projection rather than re-derived from the request.
+	if muxRow.OutputPath != target {
+		t.Fatalf("history mux row output_path = %q, want the published target %q", muxRow.OutputPath, target)
+	}
+	if muxRow.Verdict != report.Verdict || muxRow.PrecisionMS != report.PrecisionMS || muxRow.PrecisionMS <= 0 {
+		t.Fatalf("history mux row verdict/precision = %q/%.3f, want the job report's %q/%.3f",
+			muxRow.Verdict, muxRow.PrecisionMS, report.Verdict, report.PrecisionMS)
+	}
+
+	extractions := getHistoryPage[syncjob.ExtractionHistoryItem](t, router, "/api/history/extractions")
+	if len(extractions.Items) != 1 {
+		t.Fatalf("GET /api/history/extractions = %d rows, want the one completed Shrek donor: %+v",
+			len(extractions.Items), extractions.Items)
+	}
+	donorRow := extractions.Items[0]
+	if donorRow.Status != string(store.ImportCompleted) || donorRow.DonorFilename != filepath.Base(donor) {
+		t.Fatalf("history extraction row = status %q donor %q, want completed %q",
+			donorRow.Status, donorRow.DonorFilename, filepath.Base(donor))
+	}
+	// The approval selected both of the donor's audio tracks — the Polish dub
+	// and the English sibling the sync job later uses as its reference — so the
+	// row reports that archived set. This harness's vault hook does not set
+	// audio_tracks.import_queue_id, so the row reads the selection fallback; the
+	// linked path sorts the same two languages, hence a set comparison.
+	if donorRow.TrackCount != 2 || len(donorRow.Languages) != 2 ||
+		!slices.Contains(donorRow.Languages, "pl") || !slices.Contains(donorRow.Languages, "en") {
+		t.Fatalf("history extraction languages = %v (count %d), want the donor's two tracks [pl en]",
+			donorRow.Languages, donorRow.TrackCount)
+	}
+
+	// The per-file filter and the global list must agree on the same row.
+	scoped := getHistoryPage[syncjob.MuxHistoryItem](t, router,
+		"/api/history/muxes?library_cache_id="+strconv.FormatInt(libraryID, 10))
+	if len(scoped.Items) != 1 || scoped.Items[0].ID != muxRow.ID {
+		t.Fatalf("per-file history = %+v, want the same row %d", scoped.Items, muxRow.ID)
+	}
+
+	// limit=1 plus the returned cursor yields the next page — empty here —
+	// and keyset pagination cannot repeat the row.
+	firstPage := getHistoryPage[syncjob.MuxHistoryItem](t, router, "/api/history/muxes?limit=1")
+	if len(firstPage.Items) != 1 || firstPage.Items[0].ID != muxRow.ID {
+		t.Fatalf("history page 1 = %+v, want only row %d", firstPage.Items, muxRow.ID)
+	}
+	if firstPage.NextBeforeID != muxRow.ID {
+		t.Fatalf("history page 1 next_before_id = %d, want the last returned id %d", firstPage.NextBeforeID, muxRow.ID)
+	}
+	secondPage := getHistoryPage[syncjob.MuxHistoryItem](t, router,
+		fmt.Sprintf("/api/history/muxes?limit=1&before_id=%d", firstPage.NextBeforeID))
+	if len(secondPage.Items) != 0 || secondPage.NextBeforeID != 0 {
+		t.Fatalf("history page 2 = %+v (next %d), want an empty last page without row %d",
+			secondPage.Items, secondPage.NextBeforeID, muxRow.ID)
+	}
 }
 
 func importStatus(t *testing.T, h *harness, id int64) string {
@@ -434,4 +507,21 @@ func (h *harness) assertUntaggedGateBlocksMux(t *testing.T, tagged string) {
 	if tags := audioStreamTags(t, control); len(tags) != 1 {
 		t.Fatalf("untagged control audio streams = %v, want the untouched single track", tags)
 	}
+}
+
+// getHistoryPage performs one history read against the composed router and
+// decodes the shared page envelope, so the acceptance assertions cover the API
+// surface the SPA consumes rather than the store directly.
+func getHistoryPage[T any](t *testing.T, router http.Handler, path string) syncjob.HistoryPage[T] {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d: %s", path, rec.Code, rec.Body.String())
+	}
+	var page syncjob.HistoryPage[T]
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode GET %s: %v (%s)", path, err, rec.Body.String())
+	}
+	return page
 }

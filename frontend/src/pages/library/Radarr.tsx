@@ -6,6 +6,7 @@ import { MoviesTab } from '../../components/library/MoviesTab'
 import { useLibraryHealth, useLibraryRoots } from '../../lib/hooks'
 import {
   arrSettingsHref,
+  defaultRootIndex,
   invisibleRootMessage,
   noConnectionMessage,
   noRootsMessage,
@@ -33,7 +34,7 @@ export function RadarrPage() {
   // empty root is a fact the operator may need to see.
   const rootList = (instance?.roots ?? []).filter((root) => root.path !== '' || root.titles > 0)
   const requested = params.get('root')
-  const active = rootList.find((root) => root.path === requested) ?? rootList[0]
+  const active = rootList[defaultRootIndex(rootList, requested)]
 
   const selectRoot = (path: string) => {
     const next = new URLSearchParams(params)

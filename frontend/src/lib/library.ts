@@ -161,6 +161,34 @@ export function rootDisplayName(path: string): string {
 }
 
 /**
+ * Which tab the Radarr/Sonarr page opens on, as an index into `roots`.
+ *
+ * An explicit `?root=` wins whenever it names a tab, including `?root=`: the
+ * empty string is the outside-roots bucket, not "nothing selected", so
+ * `requested` must stay distinguishable from an absent parameter (`null`). An
+ * unknown value falls through to the default.
+ *
+ * Otherwise the default is, in order:
+ * 1. the first declared root that has titles, in the arr's own root order;
+ * 2. the outside-roots bucket when no declared root has titles but it does;
+ * 3. the first declared root when every tab is empty (an empty root is a fact
+ *    the operator may need to see), or the first tab if there is no declared
+ *    root at all.
+ */
+export function defaultRootIndex(roots: LibraryRoot[], requested: string | null): number {
+  if (requested !== null) {
+    const explicit = roots.findIndex((root) => root.path === requested)
+    if (explicit !== -1) return explicit
+  }
+  const firstPopulated = roots.findIndex((root) => root.path !== '' && root.titles > 0)
+  if (firstPopulated !== -1) return firstPopulated
+  const bucket = roots.findIndex((root) => root.path === '' && root.titles > 0)
+  if (bucket !== -1) return bucket
+  const firstDeclared = roots.findIndex((root) => root.path !== '')
+  return firstDeclared !== -1 ? firstDeclared : 0
+}
+
+/**
  * The one line above the outside-roots tab: its title count and the causes an
  * operator can act on. Deliberately not a failure message — the sync did its
  * job; the arr's root folder and the mirrored paths disagree.

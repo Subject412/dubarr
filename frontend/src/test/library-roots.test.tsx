@@ -7,6 +7,7 @@ import type {
   LibrarySeriesResource,
 } from '../lib/api'
 import {
+  defaultRootIndex,
   rootAttentionReason,
   rootDisplayName,
   rootNeedsAttention,
@@ -616,5 +617,103 @@ describe('Sonarr page root folders (#193)', () => {
     ).toBeInTheDocument()
     expect(await screen.findByText('The Office')).toBeInTheDocument()
     expect(screen.getByText('/media/tvseries/The Office (2005)')).toBeInTheDocument()
+  })
+})
+
+describe('default root tab (#221)', () => {
+  it('opens the first declared root that has titles, not the first declared root', () => {
+    const roots = [
+      libraryRoot({ path: '/media/movies', titles: 0 }),
+      libraryRoot({ path: '/media/movies4k', titles: 2 }),
+      libraryRoot({ path: '', titles: 5, visible: false, stale: true }),
+    ]
+    expect(defaultRootIndex(roots, null)).toBe(1)
+    // An explicit ?root= still wins for either tab, bucket included.
+    expect(defaultRootIndex(roots, '/media/movies')).toBe(0)
+    expect(defaultRootIndex(roots, '')).toBe(2)
+  })
+
+  it('falls back to the outside-roots bucket when only it has titles', () => {
+    const roots = [
+      libraryRoot({ path: '/media/tvseries', titles: 0 }),
+      libraryRoot({ path: '/media/tv4k', titles: 0 }),
+      libraryRoot({ path: '', titles: 166, visible: false, stale: true }),
+    ]
+    expect(defaultRootIndex(roots, null)).toBe(2)
+    expect(defaultRootIndex(roots, '')).toBe(2)
+    expect(defaultRootIndex(roots, '/media/tvseries')).toBe(0)
+  })
+
+  it('keeps the first declared root when every tab is empty', () => {
+    const roots = [
+      libraryRoot({ path: '/media/movies', titles: 0 }),
+      libraryRoot({ path: '/media/movies4k', titles: 0 }),
+    ]
+    expect(defaultRootIndex(roots, null)).toBe(0)
+    expect(defaultRootIndex(roots, '/media/movies4k')).toBe(1)
+  })
+
+  it('reads ?root= as the bucket, never as "no selection"', () => {
+    const roots = [
+      libraryRoot({ path: '/media/movies', titles: 3 }),
+      libraryRoot({ path: '', titles: 2, visible: false, stale: true }),
+    ]
+    // Absent parameter: the declared root with titles. Empty parameter: the bucket.
+    expect(defaultRootIndex(roots, null)).toBe(0)
+    expect(defaultRootIndex(roots, '')).toBe(1)
+    // An unknown value falls back to the default, as before.
+    expect(defaultRootIndex(roots, '/media/nowhere')).toBe(0)
+  })
+
+  it('opens the Radarr page on the first root that has titles', async () => {
+    const fetchMock = mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '/media/movies', titles: 0 }),
+            libraryRoot({ path: '/media/movies4k', titles: 2 }),
+          ],
+        },
+      }),
+      moviesByRoot: { '/media/movies4k': [movieResource({ id: 2, title: 'Dune' })] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(await screen.findByRole('tab', { name: /movies4k/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(await screen.findByText('Dune')).toBeInTheDocument()
+    expect(listReads(fetchMock, '/api/library/movies')[0].searchParams.get('rootFolder')).toBe(
+      '/media/movies4k',
+    )
+  })
+
+  it('opens the Sonarr page on the outside-roots bucket when the roots are empty', async () => {
+    const fetchMock = mockMirror({
+      roots: libraryRootsResponse({
+        sonarr: {
+          roots: [
+            libraryRoot({ path: '/media/tvseries', titles: 0 }),
+            libraryRoot({ path: '', titles: 166, visible: false, stale: true }),
+          ],
+        },
+      }),
+      seriesByRoot: {
+        '': [
+          seriesResource({
+            path: '/media/tvseries/The Office (2005)',
+            root_folder_path: '',
+          }),
+        ],
+      },
+    })
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    expect(
+      await screen.findByRole('tab', { name: /Outside the arr's root folders/ }),
+    ).toHaveAttribute('aria-selected', 'true')
+    expect(await screen.findByText('The Office')).toBeInTheDocument()
+    expect(listReads(fetchMock, '/api/library/series')[0].searchParams.get('rootFolder')).toBe('')
   })
 })

@@ -419,9 +419,12 @@ function episodeLabel(candidate: WatchFileCandidate): string | null {
     const seasons = candidate.parsed_season_numbers ?? []
     const episodes = candidate.parsed_episode_numbers ?? []
     if (seasons.length > 0 || episodes.length > 0) {
-      return `${seasons.map((season) => `S${pad(season)}`).join('')}${episodes
-        .map((episode) => `E${pad(episode)}`)
-        .join('')}`
+      const episodeText = episodes.map((episode) => `E${pad(episode)}`).join('')
+      // A single season reads as the usual run (S01E01E02); several seasons
+      // stay visibly separate so they are not mistaken for one season.
+      return seasons.length > 1
+        ? `${seasons.map((season) => `S${pad(season)}`).join(' ')} ${episodeText}`.trim()
+        : `${seasons.map((season) => `S${pad(season)}`).join('')}${episodeText}`
     }
   }
   if (candidate.season_number == null || candidate.episode_number == null) return null
@@ -779,9 +782,18 @@ function DonorRow({
   const [upgradePreview, setUpgradePreview] = useState<QueueUpgradePreview | null>(null)
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [upgradeBusy, setUpgradeBusy] = useState<'preview' | 'apply' | null>(null)
+  // Every open starts a new token; a resolution from an older open (cancelled,
+  // replaced by another track) is ignored instead of overwriting the panel.
+  const upgradeRequest = useRef(0)
+  const upgradeApplying = useRef(false)
+  const upgradeHeadingRef = useRef<HTMLHeadingElement>(null)
   const [requeueError, setRequeueError] = useState<string | null>(null)
   const [requeueing, setRequeueing] = useState(false)
   const blockHintId = useId()
+
+  useEffect(() => {
+    if (upgradeTrack) upgradeHeadingRef.current?.focus()
+  }, [upgradeTrack])
 
   const state = candidate?.state ?? 'not_picked_up'
   const stateBadge = viewOf(state)
@@ -899,6 +911,8 @@ function DonorRow({
     (assignments[track.stream_index] ?? track.language).trim()
 
   const closeUpgrade = () => {
+    upgradeRequest.current += 1
+    upgradeApplying.current = false
     setUpgradeTrack(null)
     setUpgradePreview(null)
     setUpgradeError(null)
@@ -906,7 +920,11 @@ function DonorRow({
   }
 
   const openUpgrade = (track: WatchFileTrack) => {
-    if (!candidate) return
+    // A running apply owns the panel; another preview would undercut its
+    // confirm. A cancelled or superseded preview is dropped by its token.
+    if (!candidate || upgradeApplying.current) return
+    const token = upgradeRequest.current + 1
+    upgradeRequest.current = token
     const language = upgradeLanguage(track)
     setUpgradeTrack(track)
     setUpgradePreview(null)
@@ -914,39 +932,60 @@ function DonorRow({
     setUpgradeBusy('preview')
     api
       .getQueueUpgrade(candidate.id, track.stream_index, language || undefined)
-      .then(setUpgradePreview)
-      .catch((error: Error) => setUpgradeError(error.message))
-      .finally(() => setUpgradeBusy(null))
+      .then((preview) => {
+        if (upgradeRequest.current !== token) return
+        setUpgradePreview(preview)
+      })
+      .catch((error: Error) => {
+        if (upgradeRequest.current !== token) return
+        setUpgradeError(error.message)
+      })
+      .finally(() => {
+        if (upgradeRequest.current === token) setUpgradeBusy(null)
+      })
   }
 
-  const confirmUpgrade = () => {
+  const confirmUpgrade = async () => {
     if (!candidate || !upgradeTrack || !upgradePreview) return
     const language = upgradeLanguage(upgradeTrack)
     const streamIndex = upgradeTrack.stream_index
+    const token = upgradeRequest.current
+    upgradeApplying.current = true
     setUpgradeBusy('apply')
     setUpgradeError(null)
-    api
-      .upgradeQueueItem(candidate.id, {
+    try {
+      await api.upgradeQueueItem(candidate.id, {
         stream_index: streamIndex,
         ...(language ? { language } : {}),
         preview_hash: upgradePreview.preview_hash,
       })
-      .then(() => {
-        closeUpgrade()
-        onUpgraded()
-      })
-      .catch((error: Error) => {
-        setUpgradeError(error.message)
-        if (error instanceof ApiError && error.status === 409) {
-          // The preview is stale, so nothing was written: show the server's
-          // sentence and reload the panel from current state.
-          api
-            .getQueueUpgrade(candidate.id, streamIndex, language || undefined)
-            .then(setUpgradePreview)
-            .catch(() => undefined)
+      closeUpgrade()
+      onUpgraded()
+    } catch (error) {
+      if (upgradeRequest.current !== token) return
+      setUpgradeError(error instanceof Error ? error.message : String(error))
+      if (error instanceof ApiError && error.status === 409) {
+        // The preview is stale, so nothing was written: show the server's
+        // sentence and reload the panel from current state. Busy stays set
+        // across the refetch so Confirm cannot post the stale hash again.
+        try {
+          const fresh = await api.getQueueUpgrade(
+            candidate.id,
+            streamIndex,
+            language || undefined,
+          )
+          if (upgradeRequest.current !== token) return
+          setUpgradePreview(fresh)
+        } catch {
+          // Nothing trustworthy is left to confirm; close rather than leave
+          // an enabled Confirm pointed at a stale preview.
+          closeUpgrade()
         }
-      })
-      .finally(() => setUpgradeBusy(null))
+      }
+    } finally {
+      upgradeApplying.current = false
+      if (upgradeRequest.current === token) setUpgradeBusy(null)
+    }
   }
 
   const requeue = () => {
@@ -956,7 +995,12 @@ function DonorRow({
     api
       .requeueQueueItem(candidate.id)
       .then(() => onRequeued())
-      .catch((error: Error) => setRequeueError(error.message))
+      .catch((error: Error) => {
+        setRequeueError(error.message)
+        // A 409 is the row already terminal; refetch so the card catches up
+        // with the state the server actually holds.
+        if (error instanceof ApiError && error.status === 409) onRequeued()
+      })
       .finally(() => setRequeueing(false))
   }
 
@@ -1059,12 +1103,17 @@ function DonorRow({
         {candidate && upgradeTrack && (
           <div
             data-testid="upgrade-preview"
+            role="status"
             className="mt-4 rounded-lg border border-ink-700 bg-ink-950/60 p-3"
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
-              <p className="text-sm font-medium text-zinc-200">
+              <h3
+                ref={upgradeHeadingRef}
+                tabIndex={-1}
+                className="text-sm font-medium text-zinc-200 focus:outline-none"
+              >
                 Replace vault audio for track {upgradeTrack.stream_index}
-              </p>
+              </h3>
               <Button
                 variant="secondary"
                 size="sm"
@@ -1129,7 +1178,7 @@ function DonorRow({
               </p>
             )}
             {upgradeError && (
-              <p data-testid="upgrade-error" className="mt-2 text-xs text-red-400">
+              <p data-testid="upgrade-error" role="alert" className="mt-2 text-xs text-red-400">
                 {upgradeError}
               </p>
             )}
@@ -1347,7 +1396,7 @@ export function DonorsPage() {
       <ProcessModeSwitch
         section="watch.options"
         ariaLabel="Process mode"
-        notice="Automatic approves a donor only when the match is exact, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual."
+        notice="Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual."
       />
 
       {files.isLoading && <Spinner label="Loading donor queue" />}

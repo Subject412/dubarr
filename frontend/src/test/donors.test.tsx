@@ -405,6 +405,21 @@ const upgradePreview = {
   preview_hash: 'preview-hash-1',
 }
 
+/** The same row's English track: a second, different preview. */
+const upgradePreviewTrack2 = {
+  ...upgradePreview,
+  language: 'en',
+  new: {
+    stream_index: 2,
+    language: 'en',
+    codec: 'ac3',
+    channels: 'stereo',
+    channel_count: 2,
+    bitrate_bps: 192000,
+  },
+  preview_hash: 'preview-hash-2',
+}
+
 const libraryResults = [
   { id: 21, title: 'Kraina Lodu', year: 2013, media_type: 'movie', original_language_iso2: 'en' },
 ]
@@ -582,6 +597,12 @@ type DonorsFetchOptions = {
   matchStatus?: number
   /** The replacement preview; a fixture can model a refusal instead. */
   upgrade?: { body: unknown; status?: number }
+  /** A per-stream preview, so two tracks can answer differently. */
+  upgradeByStream?: Record<number, unknown>
+  /** Delays (ms) keyed by stream index, to model a slow preview. */
+  upgradeDelayMs?: Record<number, number>
+  /** The GET answer after the first preview read; models a failed 409 refetch. */
+  upgradeRefetch?: { body: unknown; status?: number }
   /** The replacement confirm's answer; a 409 models a stale preview. */
   upgradeApply?: { body: unknown; status?: number }
   onPut?: (body: { settings: Record<string, unknown> }) => void
@@ -597,6 +618,7 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   let matched = false
   // A successful requeue returns the row to the pending listing.
   let requeued = false
+  let upgradeGets = 0
   // A successful dismissal records the acknowledgement, so the next listing
   // omits the failed row exactly as the server's visibility rule does.
   let dismissed = false
@@ -664,6 +686,15 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
     }
     if (/\/api\/queue\/\d+\/upgrade/.test(url)) {
       if (isMethod(init, 'GET')) {
+        const stream = Number(new URL(url, 'http://localhost').searchParams.get('stream_index'))
+        const delay = options.upgradeDelayMs?.[stream] ?? 0
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay))
+        upgradeGets += 1
+        if (upgradeGets > 1 && options.upgradeRefetch) {
+          return jsonResponse(options.upgradeRefetch.body, options.upgradeRefetch.status ?? 200)
+        }
+        const body = options.upgradeByStream?.[stream]
+        if (body) return jsonResponse(body)
         const answer = options.upgrade
         return answer
           ? jsonResponse(answer.body, answer.status ?? 200)
@@ -1308,6 +1339,24 @@ describe('donor match evidence and multi-episode', () => {
     )
   })
 
+  it('separates seasons for a multi-season donor', async () => {
+    const multiSeasonFile = {
+      ...multiEpisodeFile,
+      candidate: {
+        ...multiEpisodeFile.candidate,
+        id: 35,
+        parsed_season_numbers: [1, 2],
+        parsed_episode_numbers: [1, 2],
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [multiSeasonFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-35')
+    expect(within(row).getByText('S01 S02 E01E02')).toBeInTheDocument()
+    expect(within(row).queryByText('S01S02E01E02')).not.toBeInTheDocument()
+  })
+
   it('automatic notice names the 3× yes rule', async () => {
     vi.stubGlobal(
       'fetch',
@@ -1317,7 +1366,7 @@ describe('donor match evidence and multi-episode', () => {
 
     const notice = await screen.findByTestId('process-mode-notice')
     expect(notice).toHaveTextContent(
-      'Automatic approves a donor only when the match is exact, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual.',
+      'Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual.',
     )
   })
 
@@ -1392,6 +1441,10 @@ describe('vault audio upgrade', () => {
     )
 
     const panel = await within(row).findByTestId('upgrade-preview')
+    expect(panel).toHaveAttribute('role', 'status')
+    expect(
+      within(panel).getByRole('heading', { name: /Replace vault audio for track 1/ }),
+    ).toHaveFocus()
     expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('ac3')
     expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('5.1')
     expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('640 kbps')
@@ -1465,9 +1518,90 @@ describe('vault audio upgrade', () => {
     expect(await within(row).findByTestId('upgrade-error')).toHaveTextContent(
       'the upgrade preview is stale; refresh it',
     )
+    expect(within(row).getByTestId('upgrade-error')).toHaveAttribute('role', 'alert')
     await waitFor(() =>
       expect(calls(fetchMock, '/api/queue/7/upgrade', 'GET').length).toBeGreaterThan(previews),
     )
+  })
+
+  it('ignores a preview that resolves after another track was opened', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgradeByStream: { 1: upgradePreview, 2: upgradePreviewTrack2 },
+      upgradeDelayMs: { 1: 200 },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    await user.click(
+      within(within(row).getByTestId('donor-track-2')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+
+    const panel = await within(row).findByTestId('upgrade-preview')
+    await waitFor(() =>
+      expect(within(panel).getByTestId('upgrade-new')).toHaveTextContent('192 kbps'),
+    )
+    // The slower track-1 answer arrives after the panel moved to track 2; it
+    // must not overwrite the panel or the hash the confirm posts.
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    expect(within(panel).getByTestId('upgrade-new')).not.toHaveTextContent('768 kbps')
+    expect(
+      within(panel).getByRole('heading', { name: /Replace vault audio for track 2/ }),
+    ).toBeInTheDocument()
+
+    await user.click(within(panel).getByRole('button', { name: /Confirm replacement/ }))
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/upgrade', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        stream_index: 2,
+        language: 'en',
+        preview_hash: 'preview-hash-2',
+      })
+    })
+  })
+
+  it('closes the panel when the conflict refetch fails', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgrade: { body: upgradePreview },
+      upgradeRefetch: { status: 500, body: { error: 'could not preview the upgrade' } },
+      upgradeApply: {
+        status: 409,
+        body: { error: 'the upgrade preview is stale; refresh it' },
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    const panel = await within(row).findByTestId('upgrade-preview')
+    await user.click(within(panel).getByRole('button', { name: /Confirm replacement/ }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/7/upgrade', 'GET')).toHaveLength(2),
+    )
+    // No fresh preview means nothing safe to confirm: the panel closes instead
+    // of leaving an enabled Confirm on the stale hash.
+    await waitFor(() =>
+      expect(screen.queryByTestId('upgrade-preview')).not.toBeInTheDocument(),
+    )
+    expect(screen.queryByRole('button', { name: /Confirm replacement/ })).not.toBeInTheDocument()
   })
 })
 

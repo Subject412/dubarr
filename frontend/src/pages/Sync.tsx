@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import type {
   LibrarySearchItem,
   SyncAttempt,
@@ -26,11 +27,15 @@ import { presetLabel } from '../lib/strategy'
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
 
-const statusView: Record<SyncJobStatus, { tone: Tone; label: string }> = {
+const statusView: Record<SyncJobStatus | 'ready_for_review', { tone: Tone; label: string }> = {
   queued: { tone: 'neutral', label: 'queued' },
   running: { tone: 'accent', label: 'running' },
   done: { tone: 'success', label: 'done' },
   failed: { tone: 'danger', label: 'failed' },
+  // #200: analysed, passed its gate and waiting in the Mux Queue. The job is
+  // not running here, so it reads as ready and is started from `/mux`; the
+  // Studio keeps Execute/Re-run for experiments.
+  ready_for_review: { tone: 'success', label: 'Ready to mux' },
   // #48: approved, and the job exists, but its target is not eligible yet. It
   // reads as waiting — nothing is broken, nothing is running, nothing is ready.
   held: { tone: 'warning', label: 'waiting' },
@@ -1040,10 +1045,16 @@ export function SyncPage() {
     <div className="space-y-6">
       <PageHeader
         title="Sync Studio"
-        description="Queue sync analyses, watch drift checkpoints land, and review the verdict before muxing. Unreliable or out-of-range reports fail loudly."
+        description="The Studio is the manual experiment surface: run one analysis against one vault track and read the checkpoints yourself. Day-to-day work lives in the Donor Queue and the Mux Queue, where a ready job is started."
         actions={
           <>
             <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} jobs</Badge>
+            <Link
+              to="/mux"
+              className="text-sm text-accent-400 underline decoration-accent-400/40 underline-offset-2 hover:text-accent-300"
+            >
+              Mux Queue →
+            </Link>
             <Button
               variant="secondary"
               size="sm"

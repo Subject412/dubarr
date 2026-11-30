@@ -846,6 +846,45 @@ describe('sync studio', () => {
     expect(screen.queryByTestId('sync-review-reason')).toBeNull()
     expect(screen.queryByTestId(/^boundary-marker-/)).toBeNull()
   })
+
+  it('describes the Studio as the manual experiment surface and points at both queues', async () => {
+    // #200: the Studio is for experiments; the queues carry day-to-day work.
+    stubJobList([makeJob({ id: 37, status: 'done' })])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const copy = await screen.findByText(/manual experiment surface/i)
+    expect(copy).toHaveTextContent('Donor Queue')
+    expect(copy).toHaveTextContent('Mux Queue')
+    expect(screen.getByRole('link', { name: /Mux Queue/ })).toHaveAttribute('href', '/mux')
+  })
+
+  it('shows a ready_for_review job as Ready to mux, never as running', async () => {
+    // #200: the job waits in the Mux Queue, so the Studio may not dress it up
+    // as work in flight; the badge says what it is ready for.
+    const job = makeJob({ id: 38, status: 'ready_for_review', report: undefined })
+    stubJobList([job])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-38')
+    expect(within(row).getByText('Ready to mux')).toBeInTheDocument()
+    expect(within(row).queryByText('running')).toBeNull()
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to mux')
+    expect(screen.getByRole('link', { name: /Mux Queue/ })).toHaveAttribute('href', '/mux')
+  })
+
+  it('keeps the checkpoint chart, the report and both actions on the Studio', async () => {
+    // The copy change removes nothing: a failed job still offers Re-run, the
+    // report still draws its chart and checkpoints, and Execute stays.
+    const failed = makeJob({ id: 39, status: 'failed', error_message: 'no anchor' })
+    stubJobList([failed])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByTestId('sync-execute')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Re-run' })).toBeInTheDocument()
+    expect(screen.getByTestId('checkpoint-chart')).toBeInTheDocument()
+    expect(screen.getByTestId('verdict-badge')).toBeInTheDocument()
+    expect(screen.getAllByTestId(/^checkpoint-row-/)).toHaveLength(5)
+  })
 })
 
 /** The two runs of the film a re-cut dub needs (`analyze.Segment`). */

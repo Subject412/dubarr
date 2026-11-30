@@ -339,15 +339,24 @@ export function useCreateSyncJob(): UseMutationResult<SyncJob, Error, CreateSync
 }
 
 /**
- * The Mux Queue lists every job that has not finished yet. Poll while any such
- * row remains: a start records a durable request and the row still reads
+ * The Mux Queue lists every job that has not finished yet. Poll while a row is
+ * still moving: a start records a durable request and the row still reads
  * `ready_for_review` until the worker claims it, so without the poll the page
  * would keep offering a button the server would now refuse.
+ *
+ * A row that only waits — `failed`, `held`, `completed`, `cancelled` — does not
+ * change on its own, so polling stops there. An empty list is the exception: it
+ * still polls slowly so an open page picks up a job that parks in the queue.
  */
-function hasLiveRow(data?: MuxQueueResponse): boolean {
-  return (data?.items ?? []).some(
-    (item) => item.state !== 'completed' && item.state !== 'cancelled',
-  )
+const liveQueueStates = new Set(['queued', 'analyzing', 'ready_for_review', 'muxing'])
+const liveQueuePollMs = 3_000
+const emptyQueuePollMs = 12_000
+
+/** The Mux Queue poll policy; pure so the interval is testable without timers. */
+export function muxQueuePollInterval(data?: MuxQueueResponse): number | false {
+  const items = data?.items ?? []
+  if (items.length === 0) return emptyQueuePollMs
+  return items.some((item) => liveQueueStates.has(item.state)) ? liveQueuePollMs : false
 }
 
 /** The Mux Queue read: five live states plus undismissed failed, oldest first. */
@@ -356,7 +365,7 @@ export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
     queryKey: queryKeys.muxQueue,
     queryFn: api.muxQueue,
     staleTime: 5_000,
-    refetchInterval: (query) => (hasLiveRow(query.state.data) ? 3_000 : false),
+    refetchInterval: (query) => muxQueuePollInterval(query.state.data),
   })
 }
 

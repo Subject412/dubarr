@@ -1397,3 +1397,21 @@ describe('held jobs (#48)', () => {
     expect(within(row).queryByTestId('sync-job-held-70')).toBeNull()
   })
 })
+
+describe('unknown job status', () => {
+  it('shows a prototype-key status as itself instead of a broken badge', async () => {
+    // `status in statusView` is true for Object.prototype keys; only an own
+    // property means the map actually knows the status.
+    const job = makeJob({
+      id: 80,
+      status: 'toString' as SyncJob['status'],
+      report: undefined,
+    })
+    stubJobList([job])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-80')
+    expect(within(row).getByText('toString')).toBeInTheDocument()
+    expect(within(row).queryByText('Ready to mux')).toBeNull()
+  })
+})

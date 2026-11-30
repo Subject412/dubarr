@@ -161,8 +161,9 @@ export function MuxQueuePage() {
   const start = useStartMux()
   const dismiss = useDismissSyncJob()
   // A start is a durable request: the row keeps reading `ready_for_review`
-  // until the worker claims it, so the page remembers its own click instead of
-  // offering a second Start the server would refuse with a 409.
+  // until the worker claims it, so this click is remembered for the seconds
+  // before the refetch reports `requested`; after that the server's flag stands
+  // (and survives a reload or a second tab).
   const [requested, setRequested] = useState<ReadonlySet<number>>(new Set())
   const items = queue.data?.items ?? []
   const actionError = start.error ?? dismiss.error
@@ -207,7 +208,10 @@ export function MuxQueuePage() {
                 key={item.id}
                 item={item}
                 starting={start.isPending && start.variables === item.id}
-                startRequested={item.state === 'ready_for_review' && requested.has(item.id)}
+                startRequested={
+                  item.requested ||
+                  (item.state === 'ready_for_review' && requested.has(item.id))
+                }
                 dismissing={dismiss.isPending && dismiss.variables === item.id}
                 onStart={() =>
                   start.mutate(item.id, {

@@ -45,7 +45,7 @@ const statusView: Record<SyncJobStatus, { tone: Tone; label: string }> = {
 }
 
 function isSyncJobStatus(status: string): status is SyncJobStatus {
-  return status in statusView
+  return Object.hasOwn(statusView, status)
 }
 
 function statusBadge(status: string) {

@@ -1198,6 +1198,12 @@ export type MuxQueueItem = {
   error_message?: string
   can_start: boolean
   can_dismiss: boolean
+  /**
+   * The durable start request (`mux_requested_at IS NOT NULL`), so a reload or a
+   * second tab still reports a row whose mux is already asked for rather than
+   * offering a Start the server would refuse with a 409.
+   */
+  requested: boolean
   updated_at?: string
 }
 

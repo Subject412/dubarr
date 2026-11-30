@@ -449,6 +449,14 @@ export function SeriesTab({
                               {row.title}
                             </Link>
                           </div>
+                          {root === '' && (
+                            <p
+                              className="mt-1 break-all font-mono text-xs text-zinc-500"
+                              title={row.path || 'No folder recorded'}
+                            >
+                              {row.path || '—'}
+                            </p>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-sm text-zinc-400">{row.year || '—'}</td>
                         <td className="px-4 py-3 text-sm text-zinc-400">{row.season_count ?? 0}</td>

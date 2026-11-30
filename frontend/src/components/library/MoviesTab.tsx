@@ -39,6 +39,8 @@ type MovieRow = {
   available: boolean
   eligibility: string
   targetFilePath: string
+  /** The arr's own folder for this title, shown in the outside-roots bucket. */
+  folderPath: string
   instance: string
 }
 
@@ -53,6 +55,7 @@ function movieRow(movie: LibraryMovieResource): MovieRow {
     available: movie.available ?? false,
     eligibility: movie.eligibility ?? '',
     targetFilePath: movie.target_file_path ?? '',
+    folderPath: movie.path ?? '',
     instance: movie.instance ?? '',
   }
 }
@@ -187,11 +190,14 @@ function MovieTableRow({
   onRescan,
   rescanning,
   note,
+  showFolder,
 }: {
   movie: MovieRow
   onRescan?: () => void
   rescanning?: boolean
   note?: string
+  /** The outside-roots bucket has no tab path, so each row names its folder. */
+  showFolder: boolean
 }) {
   const target = basename(movie.targetFilePath)
   const audioTitle =
@@ -211,6 +217,14 @@ function MovieTableRow({
         >
           {movie.title}
         </Link>
+        {showFolder && (
+          <p
+            className="mt-1 break-all font-mono text-xs text-zinc-500"
+            title={movie.folderPath || 'No folder recorded'}
+          >
+            {movie.folderPath || '—'}
+          </p>
+        )}
         <div className="mt-1 flex flex-wrap gap-1">
           <span title="Whether Radarr is monitoring this movie.">
             <Badge tone={movie.monitored ? 'accent' : 'neutral'}>
@@ -276,7 +290,7 @@ export function MoviesTab({
   configured,
 }: {
   health: LibraryHealthResponse | undefined
-  /** The selected root folder's path; "" is the no-recorded-root bucket. */
+  /** The selected root folder's path; "" is the outside-roots bucket. */
   root: string
   /** From GET /api/library/roots: whether this kind has a saved connection. */
   configured: boolean
@@ -461,6 +475,7 @@ export function MoviesTab({
                   <MovieTableRow
                     key={movie.id}
                     movie={movie}
+                    showFolder={root === ''}
                     rescanning={rescanning.has(movie.id)}
                     note={rescanNotes[movie.id]}
                     onRescan={() => rescanMovie(movie)}

@@ -6,7 +6,7 @@ import { EligibilityBadge } from '../../components/library/EligibilityBadge'
 import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, type LibraryMovieResource } from '../../lib/api'
 import { useArrConnections, useLibraryMovie } from '../../lib/hooks'
-import { basename, eligibilityLabel, relativeTime } from '../../lib/library'
+import { basename, eligibilityLabel, OUTSIDE_ROOTS_LABEL, relativeTime } from '../../lib/library'
 
 /** One labelled fact of the header; a missing value is a dash, never an empty cell. */
 function Fact({ label, children }: { label: string; children: ReactNode }) {
@@ -37,7 +37,7 @@ function MovieFacts({ movie }: { movie: LibraryMovieResource }) {
         <span className="break-all font-mono text-xs" title={movie.root_folder_path ?? ''}>
           {movie.root_folder_path
             ? movie.root_folder_path
-            : 'No root folder recorded'}
+            : OUTSIDE_ROOTS_LABEL}
         </span>
       </Fact>
     </dl>

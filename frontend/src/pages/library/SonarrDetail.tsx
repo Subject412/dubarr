@@ -7,7 +7,7 @@ import { EligibilityBadge } from '../../components/library/EligibilityBadge'
 import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, api } from '../../lib/api'
 import { useArrConnections } from '../../lib/hooks'
-import { eligibilityLabel, relativeTime } from '../../lib/library'
+import { eligibilityLabel, OUTSIDE_ROOTS_LABEL, relativeTime } from '../../lib/library'
 
 /** One labelled fact of the header; a missing value is a dash, never an empty cell. */
 function Fact({ label, children }: { label: string; children: ReactNode }) {
@@ -143,7 +143,7 @@ export function SonarrDetailPage() {
           <Fact label="Seasons">{data.season_count ?? 0}</Fact>
           <Fact label="Root folder">
             <span className="break-all font-mono text-xs" title={data.root_folder_path ?? ''}>
-              {data.root_folder_path ? data.root_folder_path : 'No root folder recorded'}
+              {data.root_folder_path ? data.root_folder_path : OUTSIDE_ROOTS_LABEL}
             </span>
           </Fact>
         </dl>

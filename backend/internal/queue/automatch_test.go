@@ -1309,6 +1309,30 @@ func TestAutoMatchEpisodeOnlyArrIDIsNotLookedUp(t *testing.T) {
 	}
 }
 
+// TestAutoMatchEpisodeOnlyTitleIsNotLookedUp pins the title rung's side of the
+// same guard with the same title on both sides: title+year alone would find the
+// row, and the singular projection would ask for S00E105, so only a local
+// refusal of the coordinate-less episode keeps the row unmatched.
+func TestAutoMatchEpisodeOnlyTitleIsNotLookedUp(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", EpisodeNumbers: []int{105}},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	h.seedEpisodeCacheRow(t, "The Show", 2020, 0, 105)
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("an episode-only title matched S00E105 (confidence %q, by %q)", got.ParseConfidence, got.MatchedBy)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+		t.Errorf("identity outcome = %q, want %q (no coordinate was parsed)", got.IdentityOutcome, donor.IdentityNotInLibrary)
+	}
+}
+
 // TestAutoMatchPersistsWinningKindParse pins that the persisted identity
 // describes the kind that produced the winning hit, not the first kind that
 // parsed anything: a Radarr miss must not label a Sonarr episode match.

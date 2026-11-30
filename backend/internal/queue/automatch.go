@@ -188,13 +188,20 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			// implementation, one counter, so the two paths cannot drift on
 			// which store query an arr id produces.
 			matches, err = s.externalIDMatches(ctx, row.InstanceID, mediaType, id)
-		} else {
-			// The title rung reads the same coordinate authority as the id
-			// rungs: an absent season array is not season 0, so it asks for no
-			// coordinate rather than an invented S00Exxx.
-			season, episode, _ := episodeCoordinate(parsed)
+		} else if mediaType == "episode" {
+			// An episode title lookup requires the same single pair the id
+			// rungs require, refused here rather than leaning on the store's
+			// 0/0 "no coordinate" convention: a coordinate-less parse names no
+			// episode, so it must not reach a lookup that could match one.
+			season, episode, ok := episodeCoordinate(parsed)
+			if !ok {
+				continue
+			}
 			matches, err = s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaType,
 				parsed.Title, parsed.Year, season, episode)
+		} else {
+			matches, err = s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaType,
+				parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
 		}
 		if err != nil {
 			return err

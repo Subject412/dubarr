@@ -96,7 +96,7 @@
   },
   "agents": {
     "explore": {
-      "model": "opencode-go/hy4-flash-free",
+      "model": "opencode-go/deepseek-v4.1-flash",
       "steps": 100
     },
     "planner": {
@@ -110,7 +110,7 @@
       "steps": 100
     },
     "tester": {
-      "model": "opencode-go/hy4-flash-free",
+      "model": "opencode-go/deepseek-v4.1-flash",
       "steps": 100
     }
   }

@@ -49,6 +49,41 @@ func syncJobMoveIsLegal(from, to SyncJobStatus) bool {
 	return false
 }
 
+// TestSyncJobTerminalStatusesDeriveFromTable pins the history subset: every
+// status with no outgoing move, in declaration order, and nothing else. The
+// expected set is read from the transition table the function itself derives
+// from, so a table edit that changes what "terminal" means fails here.
+func TestSyncJobTerminalStatusesDeriveFromTable(t *testing.T) {
+	var want []SyncJobStatus
+	for _, status := range allSyncJobStatuses() {
+		if len(syncJobTransitions[status]) == 0 {
+			want = append(want, status)
+		}
+	}
+	if !reflect.DeepEqual(want, []SyncJobStatus{SyncJobCompleted, SyncJobFailed, SyncJobCancelled}) {
+		t.Fatalf("table terminal statuses = %v, want completed/failed/cancelled", want)
+	}
+	if got := SyncJobTerminalStatuses(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("SyncJobTerminalStatuses() = %v, want %v", got, want)
+	}
+	for _, live := range []SyncJobStatus{
+		SyncJobQueued, SyncJobHeld, SyncJobAnalyzing, SyncJobReadyForReview, SyncJobMuxing,
+	} {
+		for _, got := range SyncJobTerminalStatuses() {
+			if got == live {
+				t.Fatalf("SyncJobTerminalStatuses() includes non-terminal %q", live)
+			}
+		}
+	}
+	// Deterministic: repeated calls return the same order.
+	first := SyncJobTerminalStatuses()
+	for i := 0; i < 20; i++ {
+		if !reflect.DeepEqual(SyncJobTerminalStatuses(), first) {
+			t.Fatalf("SyncJobTerminalStatuses() is not deterministic")
+		}
+	}
+}
+
 // TestSyncJobTransitionTable asserts every declared move is true and every other
 // pair of declared statuses is false, including self-moves and any move out of a
 // terminal state.

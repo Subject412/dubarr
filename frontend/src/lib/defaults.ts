@@ -93,7 +93,11 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
   } as SyncStrategy,
   'mux.options': {
     output_mode: 'replace',
-  },
+    // Park analysed jobs in the Mux Queue until asked to mux (the server
+    // default); 'automatic' lets the worker mux on its own next pass.
+    // Asserted until lib/api.ts's MuxOptions carries the field.
+    process_mode: 'manual',
+  } as MuxOptions & { process_mode: 'manual' },
   // Shipped default: no rules, no transcoding (ADR-0010).
   'audio.options': { rules: [] } as AudioOptions,
   'watch.options': { scan_interval_sec: 60, stability_check_interval_sec: 4, process_mode: 'manual' },

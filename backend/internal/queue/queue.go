@@ -233,6 +233,10 @@ type approveOptions struct {
 	// AutoAccepted marks an approval the gate took without the operator. It is
 	// written on the row for the card's badge; nothing else sets it.
 	AutoAccepted bool
+	// RequireExactMatch makes the store conditional on the row still carrying
+	// an automatic exact match. The gate sets it alongside AutoAccepted; a
+	// manual pick that lands mid-probe wins.
+	RequireExactMatch bool
 }
 
 // handleApprove records the operator's explicit track selection for a queue row:
@@ -290,12 +294,17 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	media, err := s.probeDonor(ctx, summary)
+	cacheID, target, err := s.approveTarget(ctx, summary, req)
 	if err != nil {
 		writeApproveError(w, err)
 		return
 	}
-	if err := s.approveCandidate(ctx, summary, media, req, approveOptions{}); err != nil {
+	media, err := s.probeDonor(ctx, summary, approveProbeTimeout)
+	if err != nil {
+		writeApproveError(w, err)
+		return
+	}
+	if err := s.approveCandidate(ctx, summary, target, cacheID, media, req, approveOptions{}); err != nil {
 		writeApproveError(w, err)
 		return
 	}
@@ -305,8 +314,10 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 // probeDonor performs the one fresh ffprobe read an approval needs: the donor
 // file exists and ffprobe can read it. It is the shared pre-step of the HTTP
 // handler and the auto-accept gate, so a missing or unreadable donor refuses
-// with the same sentence in both paths.
-func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateSummary) (*probe.MediaInfo, error) {
+// with the same sentence in both paths. timeout is the caller's budget: an
+// operator's approval may wait approveProbeTimeout, while the gate is a
+// background projection bounded by watchProbeTimeout.
+func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateSummary, timeout time.Duration) (*probe.MediaInfo, error) {
 	donorPath := strings.TrimSpace(summary.SourceFilePath)
 	if donorPath == "" {
 		return nil, approveConflictf("the queue item has no donor file")
@@ -315,7 +326,7 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, approveConflictf("the donor file is missing or unreadable")
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, approveProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	media, err := s.prober.Probe(probeCtx, donorPath)
 	if err != nil {
@@ -324,47 +335,56 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 	return media, nil
 }
 
-// approveCandidate is the one approval implementation: the HTTP handler decodes
-// a request and calls it, and the auto-accept gate builds a request and calls
-// it. Nothing else writes ImportApproval. It validates the requested stream
-// indexes against the supplied probe, the donor language policy and the
-// target/vault set difference, and records the one mux slot donor.MuxTrack
-// chooses.
-//
-// It does not re-read the row's status: the store's guarded pending_approval
-// UPDATE is the race arbiter, so a manual match, reject or approval that wins
-// meanwhile surfaces as errApproveConflict (or a store sentinel) and nothing is
-// written. Every refusal is typed so the HTTP layer keeps its 404/409/500 map
-// and the gate can log without inventing a status.
-func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCandidateSummary, media *probe.MediaInfo, req approveRequest, opts approveOptions) error {
+// approveTarget is the cheap half of an approval: resolve the effective library
+// cache id, read the matched target and refuse the cases the page already
+// parks (a series donor, a target that is not a regular file). It is split out
+// so the HTTP handler can refuse those before paying an ffprobe, and the gate
+// can evaluate them before its probe; the errors are the shared typed refusals.
+func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest) (int64, store.LibraryTarget, error) {
 	cacheID := summary.MatchedLibraryCacheID
 	if req.LibraryCacheID != 0 {
 		if cacheID != 0 && cacheID != req.LibraryCacheID {
-			return approveConflictf("library target does not match the queue item's matched library")
+			return 0, store.LibraryTarget{}, approveConflictf("library target does not match the queue item's matched library")
 		}
 		cacheID = req.LibraryCacheID
 	}
 	if cacheID == 0 {
-		return approveConflictf("no matched library target")
+		return 0, store.LibraryTarget{}, approveConflictf("no matched library target")
 	}
 	target, targetFound, err := s.store.LibraryTargetByID(ctx, cacheID)
 	if err != nil {
-		return fmt.Errorf("queue: read library target %d: %w", cacheID, err)
+		return 0, store.LibraryTarget{}, fmt.Errorf("queue: read library target %d: %w", cacheID, err)
 	}
 	if !targetFound {
-		return approveNotFoundf("library target not found")
+		return 0, store.LibraryTarget{}, approveNotFoundf("library target not found")
 	}
 	if target.MediaType == "episode" {
-		return approveConflictf("series donors are not yet supported")
+		return 0, store.LibraryTarget{}, approveConflictf("series donors are not yet supported")
 	}
 	// The listing parks this same row as target_missing, so approve must refuse
 	// it with the page's sentence before anything writes: a job for a target
 	// file that is gone or unmounted can only be held (ADR-0021). The shared
 	// helper keeps the approve boundary and the projection from disagreeing.
 	if !isRegularFile(target.TargetPath) {
-		return approveConflictf("The matched target file is missing; refresh the library.")
+		return 0, store.LibraryTarget{}, approveConflictf("The matched target file is missing; refresh the library.")
 	}
+	return cacheID, target, nil
+}
 
+// approveCandidate is the one approval implementation: the HTTP handler decodes
+// a request and calls it, and the auto-accept gate builds a request and calls
+// it. Nothing else writes ImportApproval. It validates the requested stream
+// indexes against the supplied probe, the donor language policy and the
+// target/vault set difference, and records the one mux slot donor.MuxTrack
+// chooses. The caller supplies the target already resolved by approveTarget, so
+// the cheap refusals happen before any probe.
+//
+// It does not re-read the row's status: the store's guarded pending_approval
+// UPDATE is the race arbiter, so a manual match, reject or approval that wins
+// meanwhile surfaces as errApproveConflict (or a store sentinel) and nothing is
+// written. Every refusal is typed so the HTTP layer keeps its 404/409/500 map
+// and the gate can log without inventing a status.
+func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCandidateSummary, target store.LibraryTarget, cacheID int64, media *probe.MediaInfo, req approveRequest, opts approveOptions) error {
 	policy := s.languagesPolicy(ctx)
 	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
 	if err != nil {
@@ -455,12 +475,20 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 	// .allow_force_tag_override, ADR-0005), so a request cannot grant itself the
 	// escape hatch.
 	force := req.ForceIgnoreTagFilter && s.forceTagOverrideAllowed(ctx)
-	return s.store.ApproveImportCandidate(ctx, summary.ID, store.ImportApproval{
+	err = s.store.ApproveImportCandidate(ctx, summary.ID, store.ImportApproval{
 		Tracks:               selection,
 		LibraryCacheID:       cacheID,
 		ForceIgnoreTagFilter: force,
 		AutoAccepted:         opts.AutoAccepted,
+		RequireExactMatch:    opts.RequireExactMatch,
 	})
+	if err != nil && opts.RequireExactMatch && errors.Is(err, store.ErrImportCandidateState) {
+		// The gate's snapshot said exact, and the guarded write found the row
+		// gone from pending_approval or re-proved by hand. Either way the
+		// operator's action is the truth.
+		return approveConflictf("queue item is no longer an exact automatic match")
+	}
+	return err
 }
 
 // writeApproveError maps approveCandidate's typed refusals onto the handler's

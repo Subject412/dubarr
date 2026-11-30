@@ -638,12 +638,16 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		return
 	}
 	// The cheap half of the predicate first: no probe or vault read for a row
-	// no clause could approve anyway.
+	// no clause could approve anyway. The media, episode and target clauses are
+	// here too, so a matched Sonarr episode or a target that is gone never pays
+	// an ffprobe inside the single-flight ingest worker.
 	if summary.Status != string(store.ImportPendingApproval) ||
 		!summary.Matched || summary.MatchedLibraryCacheID <= 0 ||
 		summary.ParseConfidence != "exact" ||
 		donor.IdentityOutcome(summary.IdentityOutcome) != donor.IdentityExact ||
-		strings.TrimSpace(summary.MatchedBy) == "" {
+		strings.TrimSpace(summary.MatchedBy) == "" ||
+		summary.MediaType != "movie" || summary.ParsedMultiEpisode ||
+		!isRegularFile(summary.TargetPath) || len(decodeLanguageList(summary.AudioLanguages)) == 0 {
 		return
 	}
 
@@ -654,20 +658,34 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		return
 	}
 
-	vault, err := s.store.VaultTracksForTarget(ctx, summary.MatchedLibraryCacheID)
+	// The same cheap target resolution the HTTP approval runs, before the probe:
+	// a vanished cache row, a series donor or a missing target refuses without
+	// reading the donor.
+	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{})
+	if err != nil {
+		slog.Default().Debug("queue auto-accept: target refused, leaving the row pending",
+			"component", "queue", "queue_id", queueRowID, "error", err)
+		return
+	}
+	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
 	if err != nil {
 		slog.Default().Warn("queue auto-accept: could not read the vault tracks",
 			"component", "queue", "queue_id", queueRowID, "error", err)
 		return
 	}
 	// One probe: the projection and the approval both read the same media, so
-	// the gate can never decide on one read and approve another.
-	media, err := s.probeDonor(ctx, summary)
+	// the gate can never decide on one read and approve another. The gate is a
+	// background projection, so it uses the listing's budget, not approve's.
+	media, err := s.probeDonor(ctx, summary, watchProbeTimeout)
 	if err != nil {
 		slog.Default().Debug("queue auto-accept: donor could not be probed, leaving the row pending",
 			"component", "queue", "queue_id", queueRowID, "error", err)
 		return
 	}
+	// Re-read the posture after the probe: an operator switching to manual while
+	// the donor is being read must not be approved. The guarded store write
+	// remains the real protection; this keeps the gate honest earlier.
+	mode = s.watchProcessMode(ctx)
 	view := projectDonor(summary, donorObservationFor(summary), s.languagesPolicy(ctx), vault, nil, media, nil)
 	identity := donor.IdentityOutcome(summary.IdentityOutcome)
 	if !perfectMatch(summary, identity, view, mode) {
@@ -689,7 +707,10 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 			LanguageConfirmed: false,
 		})
 	}
-	if err := s.approveCandidate(ctx, summary, media, req, approveOptions{AutoAccepted: true}); err != nil {
+	if err := s.approveCandidate(ctx, summary, target, cacheID, media, req, approveOptions{
+		AutoAccepted:      true,
+		RequireExactMatch: true,
+	}); err != nil {
 		// The approval core's guarded write lost a race, or a read failed. The
 		// row is whatever the winner made it; nothing is written here.
 		slog.Default().Warn("queue auto-accept: approval refused, leaving the row as it is",
@@ -697,7 +718,7 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		return
 	}
 	slog.Default().Info("queue auto-accept: approved a perfect-match donor",
-		"component", "queue", "queue_id", queueRowID, "library_cache_id", summary.MatchedLibraryCacheID)
+		"component", "queue", "queue_id", queueRowID, "library_cache_id", cacheID)
 }
 
 // watchProcessMode reads watch.options.process_mode. A missing settings store, a

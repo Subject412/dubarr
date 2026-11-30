@@ -1570,6 +1570,10 @@ func (h *identifyHarness) seedGateMovie(t *testing.T, filename string) (queueID,
 	return queueID, cacheID
 }
 
+// ptrTo takes the address of a table value, so a case can say "manual" or ""
+// without a separate flag.
+func ptrTo[T any](v T) *T { return &v }
+
 // TestPerfectMatchPredicate is the gate's decision table: every clause, one
 // valid row, and a case that breaks each clause in turn.
 func TestPerfectMatchPredicate(t *testing.T) {
@@ -1591,8 +1595,10 @@ func TestPerfectMatchPredicate(t *testing.T) {
 		name     string
 		mutate   func(*store.ImportCandidateSummary, *donorView)
 		identity donor.IdentityOutcome
-		mode     string
-		want     bool
+		// mode overrides the table's default automatic; a nil mode means
+		// automatic, so an explicitly empty value is a case of its own.
+		mode *string
+		want bool
 	}{
 		{name: "every clause holds", want: true},
 		{
@@ -1605,6 +1611,12 @@ func TestPerfectMatchPredicate(t *testing.T) {
 			name: "unmatched",
 			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
 				r.Matched = false
+			},
+		},
+		{
+			name: "matched without a cache id",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.MatchedLibraryCacheID = 0
 			},
 		},
 		{
@@ -1649,7 +1661,7 @@ func TestPerfectMatchPredicate(t *testing.T) {
 		},
 		{
 			name: "process mode manual",
-			mode: settings.WatchProcessManual,
+			mode: ptrTo(settings.WatchProcessManual),
 		},
 		{
 			name: "no wanted track",
@@ -1677,7 +1689,7 @@ func TestPerfectMatchPredicate(t *testing.T) {
 		},
 		{
 			name: "unknown mode is manual",
-			mode: "",
+			mode: ptrTo(""),
 		},
 	}
 	for _, tt := range tests {
@@ -1692,8 +1704,8 @@ func TestPerfectMatchPredicate(t *testing.T) {
 				identity = tt.identity
 			}
 			mode := settings.WatchProcessAutomatic
-			if tt.name == "process mode manual" || tt.name == "unknown mode is manual" {
-				mode = tt.mode
+			if tt.mode != nil {
+				mode = *tt.mode
 			}
 			if got := perfectMatch(row, identity, view, mode); got != tt.want {
 				t.Fatalf("perfectMatch() = %v, want %v", got, tt.want)
@@ -1754,6 +1766,9 @@ func TestAutoAcceptSkipsWhenVaultHasLanguage(t *testing.T) {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
 		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
 	}
@@ -1771,6 +1786,9 @@ func TestAutoAcceptSkipsWhenTargetLanguagesUnknown(t *testing.T) {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
 		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
 	}
@@ -1870,6 +1888,9 @@ func TestAutoAcceptSkipsWhenTargetMissing(t *testing.T) {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
 		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
 	}
@@ -1960,6 +1981,49 @@ func TestAutoAcceptRaceWithManualRejectLeavesRowRejected(t *testing.T) {
 	}
 	if got.AutoAccepted {
 		t.Error("auto_accepted = true; the losing gate must not badge the rejection")
+	}
+}
+
+// TestAutoAcceptRaceWithManualPickLeavesRowPending is the evidence TOCTOU pin:
+// the operator re-picks the SAME cache row while the gate is probing. The cache
+// id is unchanged, so only the exact-match guard refuses the write; the row stays
+// pending, records the person's pick as manual, and is never badged.
+func TestAutoAcceptRaceWithManualPickLeavesRowPending(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	st := &store.Store{DB: h.db}
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+			// Same cache id: the store's status/cache guard still matches, so
+			// only RequireExactMatch can refuse the approval.
+			if err := st.SetImportCandidateLibraryMatch(ctx, queueID, cacheID); err != nil {
+				t.Errorf("manual re-pick: %v", err)
+			}
+			return []byte(polishOnlyProbeJSON), nil
+		},
+		CacheSize: -1,
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.MatchedLibraryCacheID != cacheID {
+		t.Fatalf("match = %v cache %d, want the same cache row %d", got.Matched, got.MatchedLibraryCacheID, cacheID)
+	}
+	if got.Status != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval: the manual pick wins", got.Status)
+	}
+	if got.ParseConfidence != "manual" {
+		t.Errorf("parse_confidence = %q, want manual", got.ParseConfidence)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted = true; the gate must not badge a manually-matched row")
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want the manual pick to have cleared it", got.MatchedBy)
 	}
 }
 

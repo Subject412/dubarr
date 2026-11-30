@@ -89,6 +89,40 @@ func TestMockParseEmitsEpisodeArrays(t *testing.T) {
 	}
 }
 
+// TestMockParseLiftsMixedFixtureCoordinates pins that a fixture naming the
+// singular pair together with a release type still answers its coordinates:
+// the fake switches to the array shape, so the singular values become
+// one-element arrays and no singular keys are written.
+func TestMockParseLiftsMixedFixtureCoordinates(t *testing.T) {
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   "The Expanse",
+			SeriesYear:    2015,
+			SeasonNumber:  1,
+			EpisodeNumber: 1,
+			ReleaseType:   "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	info := getParsedEpisodeInfo(t, srv, "The.Expanse.S01E01.1080p.WEB-DL")
+	if info == nil {
+		t.Fatal("parsedEpisodeInfo is missing from the Sonarr payload")
+	}
+	if len(info.SeasonNumbers) != 1 || info.SeasonNumbers[0] != 1 {
+		t.Errorf("seasonNumbers = %v, want [1] from the singular season", info.SeasonNumbers)
+	}
+	if len(info.EpisodeNumbers) != 1 || info.EpisodeNumbers[0] != 1 {
+		t.Errorf("episodeNumbers = %v, want [1] from the singular episode", info.EpisodeNumbers)
+	}
+	if info.SeasonNumber != nil || info.EpisodeNumber != nil {
+		t.Errorf("singular keys = %v/%v, want none on an array payload", info.SeasonNumber, info.EpisodeNumber)
+	}
+	if info.ReleaseType != "singleEpisode" {
+		t.Errorf("releaseType = %q, want singleEpisode", info.ReleaseType)
+	}
+}
+
 // getParsedEpisodeInfo asks the fake for one parse and returns its
 // parsedEpisodeInfo block.
 func getParsedEpisodeInfo(t *testing.T, srv *arrmock.Server, title string) *parseEpisodeInfo {

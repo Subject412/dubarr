@@ -133,8 +133,20 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 					resp.ReleaseType != "" || resp.FullSeason || resp.IsPartialSeason ||
 					resp.IsMultiSeason || resp.IsSeasonExtra || resp.IsSplitEpisode
 				if arrayShape {
-					info["seasonNumbers"] = nonNilInts(resp.SeasonNumbers)
-					info["episodeNumbers"] = nonNilInts(resp.EpisodeNumbers)
+					// A mixed fixture (singular pair plus a release type or
+					// flag) still asked for its coordinates: lift them into
+					// array form rather than answering empty arrays.
+					seasons, episodes := resp.SeasonNumbers, resp.EpisodeNumbers
+					if len(seasons) == 0 && len(episodes) == 0 {
+						if resp.SeasonNumber > 0 {
+							seasons = []int{resp.SeasonNumber}
+						}
+						if resp.EpisodeNumber > 0 {
+							episodes = []int{resp.EpisodeNumber}
+						}
+					}
+					info["seasonNumbers"] = nonNilInts(seasons)
+					info["episodeNumbers"] = nonNilInts(episodes)
 				} else {
 					info["seasonNumber"] = resp.SeasonNumber
 					info["episodeNumber"] = resp.EpisodeNumber

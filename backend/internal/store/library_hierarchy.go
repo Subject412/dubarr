@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/Subject412/dubarr/backend/internal/gate/status"
 )
 
 // Hierarchy read bounds. The page bounds are the ones the flat listing already
@@ -93,12 +95,13 @@ func (f HierarchyFilter) ValidateOrder() error {
 }
 
 // Eligibility verdicts. eligible, waiting_for_tags and missing_target are the
-// stored gate verdicts; partial and nothing_monitored are derived series-level
-// states, owned by seriesEligibility, that never appear on a row or a filter.
+// stored gate verdicts, owned by gate/status; partial and nothing_monitored are
+// derived series-level states, owned by seriesEligibility, that never appear on
+// a row or a filter.
 const (
-	EligibilityEligible         = "eligible"
-	EligibilityWaitingForTags   = "waiting_for_tags"
-	EligibilityMissingTarget    = "missing_target"
+	EligibilityEligible         = string(status.Eligible)
+	EligibilityWaitingForTags   = string(status.WaitingForTags)
+	EligibilityMissingTarget    = string(status.MissingTarget)
 	EligibilityPartial          = "partial"
 	EligibilityNothingMonitored = "nothing_monitored"
 )

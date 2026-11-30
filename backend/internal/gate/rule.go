@@ -4,21 +4,19 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Subject412/dubarr/backend/internal/gate/status"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 )
 
-// Status is the Processing Gate classification of a target (GLOSSARY.md;
-// ADR-0005 and ADR-0009).
-type Status string
+// Status is the Processing Gate classification of a target; the vocabulary
+// itself is owned by gate/status and aliased here so call sites keep using
+// gate.Status and gate.Status*.
+type Status = status.Status
 
 const (
-	// StatusEligible means every required processed-tag is present.
-	StatusEligible Status = "eligible"
-	// StatusWaitingForTags means the target exists but lacks required tags, or
-	// carries an excluded tag; muxing is blocked.
-	StatusWaitingForTags Status = "waiting_for_tags"
-	// StatusMissingTarget means no target file could be resolved on disk.
-	StatusMissingTarget Status = "missing_target"
+	StatusEligible       = status.Eligible
+	StatusWaitingForTags = status.WaitingForTags
+	StatusMissingTarget  = status.MissingTarget
 )
 
 // MatchMode is the tag matching strategy mirrored from

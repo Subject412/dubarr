@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/Subject412/dubarr/backend/internal/gate/status"
 )
 
 // Library page defaults and bounds.
@@ -263,7 +265,7 @@ func libraryFilterSQL(f ListLibraryFilter) (string, []any, error) {
 
 	switch f.Eligibility {
 	case "":
-	case "eligible", "waiting_for_tags", "missing_target":
+	case string(status.Eligible), string(status.WaitingForTags), string(status.MissingTarget):
 		clauses = append(clauses, "c.eligibility_status = ?")
 		args = append(args, f.Eligibility)
 	default:

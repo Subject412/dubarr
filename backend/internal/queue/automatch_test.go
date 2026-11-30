@@ -1185,6 +1185,33 @@ func TestAutoMatchSeasonOnlyTokenIsNotLookedUp(t *testing.T) {
 	}
 }
 
+// TestAutoMatchSeasonZeroTokenStillMatches pins the other side of the
+// episode-token guard: S00E01 is a real specials coordinate, so a tvdb token
+// plus season 0 / episode 1 matches and records that evidence.
+func TestAutoMatchSeasonZeroTokenStillMatches(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", SeasonNumber: 0, EpisodeNumber: 1},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	cacheID := h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 0, Episode: 1})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S00E01.[tvdb-81189].PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact S00E01 match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByTvdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTvdb)
+	}
+	if got.MatchedLibraryCacheID != cacheID {
+		t.Errorf("matched cache id = %d, want %d", got.MatchedLibraryCacheID, cacheID)
+	}
+}
+
 // TestAutoMatchPersistsWinningKindParse pins that the persisted identity
 // describes the kind that produced the winning hit, not the first kind that
 // parsed anything: a Radarr miss must not label a Sonarr episode match.

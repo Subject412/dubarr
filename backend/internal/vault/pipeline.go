@@ -512,6 +512,21 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	// abort path may only unlink one it created.
 	linked := false
 	w.mu.Lock()
+	// The digest was proven before the lock; prove the same file is still there
+	// now, so the link below captures exactly the bytes old_sha256 names. A
+	// competing replacement that swapped the destination between the pre-check
+	// and here makes this attempt refuse rather than record a false audit.
+	current, statErr := os.Stat(finalPath)
+	if statErr != nil || !os.SameFile(info, current) ||
+		current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
+		w.mu.Unlock()
+		w.finishReplacement(ctx, replacementID, store.VaultReplacementRolledBack,
+			"the stored file changed before the swap; nothing was touched", w.nowUTC())
+		if statErr != nil {
+			return nil, fmt.Errorf("%w: stored file %s changed before the swap: %v", ErrIdentityMismatch, finalPath, statErr)
+		}
+		return nil, fmt.Errorf("%w: stored file %s changed before the swap", ErrIdentityMismatch, finalPath)
+	}
 	if err := checkDestinationFree(trashPath); err != nil {
 		w.mu.Unlock()
 		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
@@ -621,7 +636,11 @@ func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA,
 		w.finishReplacement(ctx, id, store.VaultReplacementRolledBack, "restored from the trash after the swap failed", now)
 		return cause
 	default:
-		w.needsAttention(ctx, id, "the destination could not be read after the failed swap", now)
+		detail := "the destination digest does not match either recorded digest"
+		if statErr != nil {
+			detail = fmt.Sprintf("the destination could not be read after the failed swap: %v", statErr)
+		}
+		w.needsAttention(ctx, id, detail, now)
 		return cause
 	}
 }

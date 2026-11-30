@@ -1253,3 +1253,46 @@ func (b *swapBarrier) wait() {
 	case <-time.After(2 * time.Second):
 	}
 }
+
+// TestWriteReplacementRefusesWhenTheStoredFileChangesBeforeTheSwap proves the
+// identity re-check inside the lock: a competing swap after the pre-check must
+// not let this attempt link and rename bytes its old_sha256 does not describe.
+// Nothing at the destination or in audio_tracks is touched.
+func TestWriteReplacementRefusesWhenTheStoredFileChangesBeforeTheSwap(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("the original archived bytes")
+	old := h.archiveOldTrack(t, oldContent)
+
+	competitor := []byte("a competing replacement landed first")
+	h.writer.beforeSwap = func() {
+		swapped := filepath.Join(filepath.Dir(old.Path), ".competitor-swap")
+		if err := os.WriteFile(swapped, competitor, 0o444); err != nil {
+			t.Fatalf("write competitor swap: %v", err)
+		}
+		if err := os.Rename(swapped, old.Path); err != nil {
+			t.Fatalf("swap the destination: %v", err)
+		}
+	}
+
+	staged := h.stage(2, "new-donor.pl.1.mka", []byte("our replacement bytes"))
+	entry, err := h.writer.Write(h.ctx, h.replacementRequest(staged, old.ID))
+	if entry != nil || !errors.Is(err, ErrIdentityMismatch) {
+		t.Fatalf("Write = (%+v, %v), want (nil, ErrIdentityMismatch)", entry, err)
+	}
+	if got, err := os.ReadFile(old.Path); err != nil || !bytes.Equal(got, competitor) {
+		t.Fatalf("refused write changed the competing bytes: %q (err %v)", got, err)
+	}
+	if track, _, err := h.db.VaultTrackByID(h.ctx, old.ID); err != nil || track.SHA256 != old.SHA256 {
+		t.Errorf("audio_tracks changed by the refused swap: %+v (err %v)", track, err)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "rolled_back" {
+		t.Errorf("audit status = %q, want rolled_back for an attempt that touched nothing", audit.Status)
+	}
+	if _, err := os.Lstat(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused attempt left a trash link: %v", err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged file removed by the refusal: %v", err)
+	}
+}

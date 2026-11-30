@@ -518,13 +518,28 @@ func TestManualMatchClearsMatchedByEvidence(t *testing.T) {
 		t.Fatalf("RecordImportCandidate: %v", err)
 	}
 	if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
-		Outcome: "exact", Title: "Shrek", Year: 2001, MediaType: "movie", MatchedBy: "tmdb",
+		Outcome:        "exact",
+		Title:          "Shrek",
+		Year:           2001,
+		MediaType:      "movie",
+		MatchedBy:      "tmdb",
+		SeasonNumbers:  []int{1},
+		EpisodeNumbers: []int{2},
 	}); err != nil || !applied {
 		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
 	}
+	// The approval badge lives beside the identity in the same document, so a
+	// rewrite that removes evidence must not drop it either.
+	seed := readParsedDoc(t, s, 1)
+	seed[autoAcceptedJSONKey] = json.RawMessage("true")
+	seeded, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatalf("encode seeded document: %v", err)
+	}
 	if _, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET parse_confidence = 'exact' WHERE id = 1`); err != nil {
-		t.Fatalf("set parse confidence: %v", err)
+		`UPDATE import_queue SET parse_confidence = 'exact', parsed_raw_json = ? WHERE id = 1`,
+		string(seeded)); err != nil {
+		t.Fatalf("set parse confidence and badge: %v", err)
 	}
 	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
 
@@ -541,6 +556,15 @@ func TestManualMatchClearsMatchedByEvidence(t *testing.T) {
 	}
 	if identity.Outcome != "exact" {
 		t.Errorf("raw outcome = %q, want the parse outcome preserved", identity.Outcome)
+	}
+	if !slices.Equal(identity.SeasonNumbers, []int{1}) ||
+		!slices.Equal(identity.EpisodeNumbers, []int{2}) {
+		t.Errorf("raw coordinates = %v/%v, want [1]/[2] preserved",
+			identity.SeasonNumbers, identity.EpisodeNumbers)
+	}
+	var autoAccepted bool
+	if err := json.Unmarshal(doc[autoAcceptedJSONKey], &autoAccepted); err != nil || !autoAccepted {
+		t.Errorf("raw auto_accepted = %v (err=%v), want the badge preserved", autoAccepted, err)
 	}
 	var confidence string
 	if err := s.DB.QueryRowContext(ctx,

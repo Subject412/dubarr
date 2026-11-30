@@ -332,10 +332,10 @@ func TestAutoMatchEpisodeExactness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newIdentifyHarness(t, arrmock.Fixtures{
 				Parse: arrmock.ParseResponse{
-					SeriesTitle:   "The Show",
-					SeriesYear:    tc.seriesYr,
-					SeasonNumber:  1,
-					EpisodeNumber: 2,
+					SeriesTitle:    "The Show",
+					SeriesYear:     tc.seriesYr,
+					SeasonNumbers:  []int{1},
+					EpisodeNumbers: []int{2},
 				},
 			}, time.Second)
 			h.enableKind(t, "sonarr")
@@ -361,12 +361,12 @@ func TestAutoMatchEpisodeExactness(t *testing.T) {
 func TestAutoMatchBothKindsTie(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
-			Title:         "Shrek",
-			Year:          2001,
-			SeriesTitle:   "Shrek",
-			SeriesYear:    2001,
-			SeasonNumber:  1,
-			EpisodeNumber: 2,
+			Title:          "Shrek",
+			Year:           2001,
+			SeriesTitle:    "Shrek",
+			SeriesYear:     2001,
+			SeasonNumbers:  []int{1},
+			EpisodeNumbers: []int{2},
 		},
 	}, time.Second)
 	h.enableKind(t, "radarr", "sonarr")
@@ -620,10 +620,10 @@ func TestAutoMatchDoesNotOverwriteOnArrFailure(t *testing.T) {
 func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
-			SeriesTitle:   "The Show",
-			SeriesYear:    2020,
-			SeasonNumber:  1,
-			EpisodeNumber: 2,
+			SeriesTitle:    "The Show",
+			SeriesYear:     2020,
+			SeasonNumbers:  []int{1},
+			EpisodeNumbers: []int{2},
 		},
 	}, time.Second)
 	h.enableKind(t, "sonarr")
@@ -826,11 +826,11 @@ func TestAutoMatchByTmdbDoesNotFallBackToTitle(t *testing.T) {
 func TestAutoMatchEpisodeByTvdb(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
-			SeriesTitle:   "The Show",
-			SeriesYear:    2020,
-			SeasonNumber:  1,
-			EpisodeNumber: 2,
-			TvdbID:        81189,
+			SeriesTitle:    "The Show",
+			SeriesYear:     2020,
+			SeasonNumbers:  []int{1},
+			EpisodeNumbers: []int{2},
+			TvdbID:         81189,
 		},
 	}, time.Second)
 	h.enableKind(t, "sonarr")
@@ -883,7 +883,7 @@ func TestAutoMatchIDsAbsentFallsBackToTitleYear(t *testing.T) {
 		{
 			name:     "episode",
 			kind:     "sonarr",
-			parse:    arrmock.ParseResponse{SeriesTitle: "The Show", SeriesYear: 2020, SeasonNumber: 1, EpisodeNumber: 2},
+			parse:    arrmock.ParseResponse{SeriesTitle: "The Show", SeriesYear: 2020, SeasonNumbers: []int{1}, EpisodeNumbers: []int{2}},
 			filename: "The.Show.S01E02.PL.DUB.mkv",
 			seed: func(t *testing.T, h *identifyHarness) int64 {
 				return h.seedEpisodeCacheRow(t, "The Show", 2020, 1, 2)
@@ -1155,11 +1155,12 @@ func TestAutoMatchEpisodeTokenNeedsCoordinates(t *testing.T) {
 }
 
 // TestAutoMatchSeasonOnlyTokenIsNotLookedUp pins that a tvdb token cannot
-// borrow a season as an episode number: S01 with no episode reports episode 0,
-// so the token rung must not look up an invented SxxE00 identity.
+// borrow a season as an episode number: S01 with no episode array names no
+// episode coordinate, so the token rung must not look up an invented SxxE00
+// identity.
 func TestAutoMatchSeasonOnlyTokenIsNotLookedUp(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
-		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", SeasonNumber: 1},
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", SeasonNumbers: []int{1}},
 	}, time.Second)
 	h.enableKind(t, "sonarr")
 	// The token lookup ignores the title, so a title mismatch keeps the title
@@ -1264,19 +1265,63 @@ func TestAutoMatchEpisodeOnlyTokenIsNotLookedUp(t *testing.T) {
 	}
 }
 
+// TestAutoMatchEpisodeOnlyArrIDIsNotLookedUp is the id rung's side of the same
+// guard: an arr-returned tvdb id plus episodeNumbers [105] and no season array
+// names no coordinate, so the arr id must not be looked up as an invented
+// S00E105 and matched to an unrelated special.
+func TestAutoMatchEpisodeOnlyArrIDIsNotLookedUp(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{}, time.Second)
+	sonarr := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: arrmock.ParseResponse{
+		SeriesTitle:    "The Show",
+		EpisodeNumbers: []int{105},
+		TvdbID:         81189,
+	}})
+	t.Cleanup(sonarr.Close)
+	if _, err := h.db.Exec(`UPDATE arr_instances SET base_url = ? WHERE id = ?`, sonarr.URL, h.sonarrID); err != nil {
+		t.Fatalf("point the sonarr instance at the array fixture: %v", err)
+	}
+	h.svc.secrets = fakeDecrypter{"blob-2": sonarr.APIKey()}
+	h.enableKind(t, "sonarr")
+	// A title mismatch keeps the title path from hiding the bug: only an
+	// invented S00E105 id lookup could match this row.
+	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 0, Episode: 105})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.PL.DUB.mkv")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("identity lookups = %+v, want none without a season array", keys)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("an episode-only arr id matched (confidence %q, by %q)", got.ParseConfidence, got.MatchedBy)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+		t.Errorf("identity outcome = %q, want %q (no title+coordinate row exists)", got.IdentityOutcome, donor.IdentityNotInLibrary)
+	}
+}
+
 // TestAutoMatchPersistsWinningKindParse pins that the persisted identity
 // describes the kind that produced the winning hit, not the first kind that
 // parsed anything: a Radarr miss must not label a Sonarr episode match.
 func TestAutoMatchPersistsWinningKindParse(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
-			Title:         "Shrek",
-			Year:          2001,
-			SeriesTitle:   "The Show",
-			SeriesYear:    2020,
-			SeasonNumber:  1,
-			EpisodeNumber: 2,
-			TvdbID:        81189,
+			Title:          "Shrek",
+			Year:           2001,
+			SeriesTitle:    "The Show",
+			SeriesYear:     2020,
+			SeasonNumbers:  []int{1},
+			EpisodeNumbers: []int{2},
+			TvdbID:         81189,
 		},
 	}, time.Second)
 	h.enableKind(t, "radarr", "sonarr")

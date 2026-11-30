@@ -798,11 +798,16 @@ func identityFromParse(parsed arr.ParseResult, mediaType string) store.LibraryEx
 			ImdbID: strings.TrimSpace(parsed.ImdbID),
 		}
 	case "episode":
-		return store.LibraryExternalID{
-			TvdbID:  int64(parsed.TvdbID),
-			Season:  parsed.SeasonNumber,
-			Episode: parsed.EpisodeNumber,
+		// The tvdb id is returned even when the parse names no coordinate:
+		// identityPresent is what refuses an id with no coordinates, and it
+		// must see the id to say so. The coordinates come from the arrays,
+		// never the singular projection, so an episode-only payload cannot be
+		// read as S00Exxx.
+		id := store.LibraryExternalID{TvdbID: int64(parsed.TvdbID)}
+		if season, episode, ok := episodeCoordinate(parsed); ok {
+			id.Season, id.Episode = season, episode
 		}
+		return id
 	default:
 		return store.LibraryExternalID{}
 	}

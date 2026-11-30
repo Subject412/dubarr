@@ -189,8 +189,12 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			// which store query an arr id produces.
 			matches, err = s.externalIDMatches(ctx, row.InstanceID, mediaType, id)
 		} else {
+			// The title rung reads the same coordinate authority as the id
+			// rungs: an absent season array is not season 0, so it asks for no
+			// coordinate rather than an invented S00Exxx.
+			season, episode, _ := episodeCoordinate(parsed)
 			matches, err = s.store.ExactLibraryMatches(ctx, row.InstanceID, mediaType,
-				parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
+				parsed.Title, parsed.Year, season, episode)
 		}
 		if err != nil {
 			return err
@@ -306,17 +310,28 @@ func filenameIdentity(ids naming.ReleaseIDs, mediaType string, parsed arr.ParseR
 		// season 0 in the array is a real specials season, while an absent
 		// season array is "unreported". Exactly one season and one episode are
 		// required, so an episode-only payload cannot be read as S00Exxx.
-		if len(parsed.SeasonNumbers) != 1 || len(parsed.EpisodeNumbers) != 1 {
+		season, episode, ok := episodeCoordinate(parsed)
+		if !ok {
 			return store.LibraryExternalID{}, false
 		}
 		return store.LibraryExternalID{
 			TvdbID:  ids.TVDBID,
-			Season:  parsed.SeasonNumbers[0],
-			Episode: parsed.EpisodeNumbers[0],
+			Season:  season,
+			Episode: episode,
 		}, true
 	default:
 		return store.LibraryExternalID{}, false
 	}
+}
+
+// episodeCoordinate returns the parsed single season and episode, and false
+// unless the parse carried exactly one of each. Season 0 is a real coordinate
+// (specials); an absent season array is not season 0.
+func episodeCoordinate(parsed arr.ParseResult) (season, episode int, ok bool) {
+	if len(parsed.SeasonNumbers) != 1 || len(parsed.EpisodeNumbers) != 1 {
+		return 0, 0, false
+	}
+	return parsed.SeasonNumbers[0], parsed.EpisodeNumbers[0], true
 }
 
 // matchEvidence names the ladder rung that produced one external-id hit, from

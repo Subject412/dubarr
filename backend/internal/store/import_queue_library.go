@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -549,9 +550,9 @@ func (s *Store) SetImportCandidateExactMatch(ctx context.Context, queueID, cache
 	statusClause, statusArgs := importStatusEquals("status", ImportPendingApproval)
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE import_queue
-		 SET matched_library_cache_id = ?, parse_confidence = 'exact', updated_at = CURRENT_TIMESTAMP
+		 SET matched_library_cache_id = ?, parse_confidence = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND `+statusClause+` AND matched_library_cache_id IS NULL`,
-		append([]any{cacheID, queueID}, statusArgs...)...)
+		append([]any{cacheID, parseConfidenceExact, queueID}, statusArgs...)...)
 	if err != nil {
 		return false, fmt.Errorf("store: record import candidate %d exact match: %w", queueID, err)
 	}
@@ -673,7 +674,7 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 	if cacheID <= 0 {
 		return fmt.Errorf("store: import candidate %d: library cache id must be positive", queueID)
 	}
-	const label = "manual"
+	label := parseConfidenceManual
 
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -686,13 +687,14 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 		cacheMedia  sql.NullString
 		rowKind     sql.NullString
 		rowInstance sql.NullInt64
+		rawDoc      sql.NullString
 	)
 	err = tx.QueryRowContext(ctx, `
 		SELECT iq.status,
 		       (SELECT media_type FROM arr_library_cache WHERE id = iq.matched_library_cache_id),
 		       (SELECT type FROM arr_instances WHERE id = iq.matched_arr_instance_id),
-		       iq.matched_arr_instance_id
-		FROM import_queue iq WHERE iq.id = ?`, queueID).Scan(&status, &cacheMedia, &rowKind, &rowInstance)
+		       iq.matched_arr_instance_id, iq.parsed_raw_json
+		FROM import_queue iq WHERE iq.id = ?`, queueID).Scan(&status, &cacheMedia, &rowKind, &rowInstance, &rawDoc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrImportCandidateNotFound
 	}
@@ -743,8 +745,8 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 		 WHERE id = ? AND `+statusClause+`
 		   AND (matched_library_cache_id IS NULL
 		        OR matched_library_cache_id = ?
-		        OR parse_confidence = 'exact')`,
-		matchArgs...)
+		        OR parse_confidence = ?)`,
+		append(matchArgs, parseConfidenceExact)...)
 	if err != nil {
 		return fmt.Errorf("store: record import candidate %d match: %w", queueID, err)
 	}
@@ -754,6 +756,19 @@ func (s *Store) SetImportCandidateLibraryMatch(ctx context.Context, queueID, cac
 	}
 	if n != 1 {
 		return classifyMatchWriteMiss(ctx, tx, queueID)
+	}
+	// A manual pick replaces the automatic match's provenance. The evidence
+	// member must not outlive it in the blob: clear it in the same transaction
+	// that writes the manual label, so no reader can rediscover a source the
+	// operator overrode.
+	if set, docArgs, err := clearIdentityMatchEvidence(queueID, rawDoc); err != nil {
+		slog.Default().Warn("store: manual match leaving a malformed parsed_raw_json untouched",
+			"component", "store", "queue_id", queueID, "error", err)
+	} else if set != "" {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE import_queue SET `+set+` WHERE id = ?`, append(docArgs, queueID)...); err != nil {
+			return fmt.Errorf("store: clear import candidate %d match evidence: %w", queueID, err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: commit import candidate match: %w", err)

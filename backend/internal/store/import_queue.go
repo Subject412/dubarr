@@ -276,15 +276,35 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 }
 
 // identityJSONKey is the parsed_raw_json member holding what arr made of the
-// dropped filename. It records a parse outcome, not a match: a row can be
+// dropped filename: the parse outcome and, when the matcher proved one row, the
+// match evidence and parsed coordinates that describe that row. A row can be
 // not_in_library, ambiguous or unparsed and still be unmatched.
 const identityJSONKey = "identity"
 
-// identityOutcomeExact is donor.IdentityExact's value. The store cannot import
-// internal/donor (donor imports store), so the summary reader names it here as
-// the one place the match-evidence gate compares the outcome. The vocabulary
-// stays donor's; this is a comparison, not a second declaration of the set.
-const identityOutcomeExact = "exact"
+// matchedByJSONKey is the identity member naming the automatic match's
+// evidence kind. The value vocabulary is owned by internal/queue; the store
+// only clears this member when a manual pick replaces the automatic match.
+const matchedByJSONKey = "matched_by"
+
+// exactValue is the one spelling shared by parse_confidence and the exact
+// identity outcome. They are distinct vocabularies whose values coincide;
+// naming it once keeps the evidence gate and both match writers in step.
+const exactValue = "exact"
+
+const (
+	// parseConfidenceExact is the provenance of an automatic match, written
+	// only by SetImportCandidateExactMatch.
+	parseConfidenceExact = exactValue
+	// parseConfidenceManual is the provenance of an operator's pick, written
+	// only by SetImportCandidateLibraryMatch.
+	parseConfidenceManual = "manual"
+	// identityOutcomeExact is donor.IdentityExact's value. The store cannot
+	// import internal/donor (donor imports store), so the summary reader names
+	// it here as the one place the match-evidence gate compares the outcome.
+	// The vocabulary stays donor's; this is a comparison, not a second
+	// declaration of the set.
+	identityOutcomeExact = exactValue
+)
 
 // autoAcceptedJSONKey is the parsed_raw_json member recording that the gate
 // approved one row without the operator. Approve writes it; requeue deletes it,
@@ -533,7 +553,7 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 			// persisted outcome say exact. A manual pick, a legacy exact row
 			// with no evidence, and a stale blob left by a losing race all read
 			// as no evidence, so every consumer gets the same answer.
-			if parseConfidence == "exact" && identity.Outcome == identityOutcomeExact {
+			if parseConfidence == parseConfidenceExact && identity.Outcome == identityOutcomeExact {
 				c.MatchedBy = identity.MatchedBy
 			}
 			c.ParsedSeasonNumbers = identity.SeasonNumbers
@@ -677,6 +697,44 @@ func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 		return fmt.Errorf("store: commit import candidate %d requeue: %w", id, err)
 	}
 	return nil
+}
+
+// clearIdentityMatchEvidence removes matched_by from the identity member and
+// returns the SET fragment that writes the document back. A blank document, a
+// missing identity, or no evidence yields an empty fragment; malformed JSON is
+// an error the caller treats as non-fatal, because a corrupt document must not
+// block an operator's pick.
+func clearIdentityMatchEvidence(id int64, raw sql.NullString) (string, []any, error) {
+	payload := strings.TrimSpace(raw.String)
+	if !raw.Valid || payload == "" || payload == "null" {
+		return "", nil, nil
+	}
+	doc := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+		return "", nil, fmt.Errorf("store: import candidate %d: parsed_raw_json is not a JSON object: %w", id, err)
+	}
+	blob, ok := doc[identityJSONKey]
+	if !ok {
+		return "", nil, nil
+	}
+	identity := map[string]json.RawMessage{}
+	if err := json.Unmarshal(blob, &identity); err != nil {
+		return "", nil, fmt.Errorf("store: import candidate %d: identity is not a JSON object: %w", id, err)
+	}
+	if _, ok := identity[matchedByJSONKey]; !ok {
+		return "", nil, nil
+	}
+	delete(identity, matchedByJSONKey)
+	encodedIdentity, err := json.Marshal(identity)
+	if err != nil {
+		return "", nil, fmt.Errorf("store: encode import candidate %d identity: %w", id, err)
+	}
+	doc[identityJSONKey] = encodedIdentity
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return "", nil, fmt.Errorf("store: encode import candidate %d document: %w", id, err)
+	}
+	return "parsed_raw_json = ?", []any{string(encoded)}, nil
 }
 
 // encodeWithoutJSONMember removes one member from parsed_raw_json and returns

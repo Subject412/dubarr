@@ -1189,9 +1189,20 @@ func TestAutoMatchSeasonOnlyTokenIsNotLookedUp(t *testing.T) {
 // episode-token guard: S00E01 is a real specials coordinate, so a tvdb token
 // plus season 0 / episode 1 matches and records that evidence.
 func TestAutoMatchSeasonZeroTokenStillMatches(t *testing.T) {
-	h := newIdentifyHarness(t, arrmock.Fixtures{
-		Parse: arrmock.ParseResponse{SeriesTitle: "The Show", SeasonNumber: 0, EpisodeNumber: 1},
-	}, time.Second)
+	h := newIdentifyHarness(t, arrmock.Fixtures{}, time.Second)
+	// The shared harness answers the singular shape, which cannot express a
+	// real season 0 (0 reads as "unreported"), so point the stored instance at
+	// a fake that sends the arrays a live Sonarr sends.
+	sonarr := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: arrmock.ParseResponse{
+		SeriesTitle:    "The Show",
+		SeasonNumbers:  []int{0},
+		EpisodeNumbers: []int{1},
+	}})
+	t.Cleanup(sonarr.Close)
+	if _, err := h.db.Exec(`UPDATE arr_instances SET base_url = ? WHERE id = ?`, sonarr.URL, h.sonarrID); err != nil {
+		t.Fatalf("point the sonarr instance at the array fixture: %v", err)
+	}
+	h.svc.secrets = fakeDecrypter{"blob-2": sonarr.APIKey()}
 	h.enableKind(t, "sonarr")
 	cacheID := h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
 		store.LibraryExternalID{TvdbID: 81189, Season: 0, Episode: 1})
@@ -1209,6 +1220,47 @@ func TestAutoMatchSeasonZeroTokenStillMatches(t *testing.T) {
 	}
 	if got.MatchedLibraryCacheID != cacheID {
 		t.Errorf("matched cache id = %d, want %d", got.MatchedLibraryCacheID, cacheID)
+	}
+	if !slices.Equal(got.ParsedSeasonNumbers, []int{0}) {
+		t.Errorf("parsed_season_numbers = %v, want [0]", got.ParsedSeasonNumbers)
+	}
+}
+
+// TestAutoMatchEpisodeOnlyTokenIsNotLookedUp pins that an absent season array
+// is "unreported", not season 0: episodeNumbers [105] alone must never be read
+// as S00E105 and matched to an unrelated special.
+func TestAutoMatchEpisodeOnlyTokenIsNotLookedUp(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{}, time.Second)
+	sonarr := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: arrmock.ParseResponse{
+		SeriesTitle:    "The Show",
+		EpisodeNumbers: []int{105},
+	}})
+	t.Cleanup(sonarr.Close)
+	if _, err := h.db.Exec(`UPDATE arr_instances SET base_url = ? WHERE id = ?`, sonarr.URL, h.sonarrID); err != nil {
+		t.Fatalf("point the sonarr instance at the array fixture: %v", err)
+	}
+	h.svc.secrets = fakeDecrypter{"blob-2": sonarr.APIKey()}
+	h.enableKind(t, "sonarr")
+	// A title mismatch keeps the title path from hiding the bug: only an
+	// invented S00E105 id lookup could match this row.
+	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+		store.LibraryExternalID{TvdbID: 81189, Season: 0, Episode: 105})
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.[tvdb-81189].PL.DUB.mkv")
+
+	var keys []store.LibraryExternalID
+	h.svc.matchesByExternalID = func(ctx context.Context, instanceID int64, mediaType string, id store.LibraryExternalID) ([]store.LibraryCandidate, error) {
+		keys = append(keys, id)
+		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
+	}
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("identity lookups = %+v, want none without a season array", keys)
+	}
+	if got := h.queueSummary(t, queueID); got.Matched {
+		t.Fatalf("an episode-only token matched (confidence %q, by %q)", got.ParseConfidence, got.MatchedBy)
 	}
 }
 
@@ -1275,7 +1327,9 @@ func TestAutoMatchMultiEpisodeNeverLooksUpASingleCoordinate(t *testing.T) {
 	}
 	h.svc.secrets = fakeDecrypter{"blob-2": multi.APIKey()}
 	h.enableKind(t, "sonarr")
-	h.seedCacheRowWithIDs(t, "episode", "The Show (US)", 2020, 1,
+	// The title and coordinates would match a single row, so only the
+	// multi-episode refusal keeps this donor from being matched by title.
+	h.seedCacheRowWithIDs(t, "episode", "The Show", 2020, 1,
 		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 1})
 	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E01E02.[tvdb-81189].PL.DUB.mkv")
 

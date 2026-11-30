@@ -503,6 +503,55 @@ func TestSummaryHidesMatchedByWithoutExactMatch(t *testing.T) {
 	}
 }
 
+// TestManualMatchClearsMatchedByEvidence pins the provenance in the blob, not
+// just in the gated summary: a manual pick over an automatic match deletes the
+// matched_by member, so no later reader can rediscover the overridden source.
+func TestManualMatchClearsMatchedByEvidence(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
+		Outcome: "exact", Title: "Shrek", Year: 2001, MediaType: "movie", MatchedBy: "tmdb",
+	}); err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET parse_confidence = 'exact' WHERE id = 1`); err != nil {
+		t.Fatalf("set parse confidence: %v", err)
+	}
+	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
+
+	if err := s.SetImportCandidateLibraryMatch(ctx, 1, cacheID); err != nil {
+		t.Fatalf("SetImportCandidateLibraryMatch: %v", err)
+	}
+	doc := readParsedDoc(t, s, 1)
+	var identity ImportIdentity
+	if err := json.Unmarshal(doc[identityJSONKey], &identity); err != nil {
+		t.Fatalf("decode identity: %v", err)
+	}
+	if identity.MatchedBy != "" {
+		t.Errorf("raw matched_by = %q, want the member cleared", identity.MatchedBy)
+	}
+	if identity.Outcome != "exact" {
+		t.Errorf("raw outcome = %q, want the parse outcome preserved", identity.Outcome)
+	}
+	var confidence string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT parse_confidence FROM import_queue WHERE id = 1`).Scan(&confidence); err != nil {
+		t.Fatalf("read parse_confidence: %v", err)
+	}
+	if confidence != "manual" {
+		t.Errorf("parse_confidence = %q, want manual", confidence)
+	}
+}
+
 // TestRequeueClearsAutoAccepted pins the badge's lifetime: an approval writes
 // auto_accepted, and withdrawing it back to the queue deletes the member so a
 // requeued row cannot keep the badge.

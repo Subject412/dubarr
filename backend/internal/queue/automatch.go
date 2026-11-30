@@ -150,6 +150,16 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			return nil
 		}
 		mediaType := mediaTypeForKind(kind)
+		// A multi-episode release names more than one episode, so neither rung
+		// may resolve one coordinate from it: the id rung cannot name this
+		// episode and the title rung must not match a single row for the set.
+		// The parse is still persisted so the card can show every number.
+		if parsed.MultiEpisode {
+			if firstParsed == nil && parsed.Parsed {
+				firstParsed = &parsedIdentity{result: parsed, mediaType: mediaType}
+			}
+			continue
+		}
 		// The lookup id is a three-rung ladder, per kind: the id arr resolved,
 		// then the id the release filename carries in its own arr naming token,
 		// then the title. The token rung is consulted only when the parse
@@ -255,6 +265,9 @@ type parsedIdentity struct {
 // pending_approval meanwhile) is not an error: the racing operator action is the
 // truth.
 func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome donor.IdentityOutcome, parsed *parsedIdentity, matchedBy string) error {
+	if matchedBy != "" && outcome != donor.IdentityExact {
+		return fmt.Errorf("queue: match evidence %q requires an exact outcome, got %q", matchedBy, outcome)
+	}
 	identity := store.ImportIdentity{Outcome: string(outcome), MatchedBy: matchedBy}
 	if parsed != nil {
 		identity.Title = parsed.result.Title
@@ -289,16 +302,17 @@ func filenameIdentity(ids naming.ReleaseIDs, mediaType string, parsed arr.ParseR
 		if parsed.MultiEpisode || ids.TVDBID <= 0 {
 			return store.LibraryExternalID{}, false
 		}
-		// An episode needs a real episode number. A season-only parse reports
-		// episode 0 as "not reported", and looking that up would invent an
-		// SxxE00 identity; a real special (S00E01) still has episode > 0.
-		if parsed.EpisodeNumber <= 0 {
+		// The arrays are the coordinate authority, not the singular pair: a
+		// season 0 in the array is a real specials season, while an absent
+		// season array is "unreported". Exactly one season and one episode are
+		// required, so an episode-only payload cannot be read as S00Exxx.
+		if len(parsed.SeasonNumbers) != 1 || len(parsed.EpisodeNumbers) != 1 {
 			return store.LibraryExternalID{}, false
 		}
 		return store.LibraryExternalID{
 			TvdbID:  ids.TVDBID,
-			Season:  parsed.SeasonNumber,
-			Episode: parsed.EpisodeNumber,
+			Season:  parsed.SeasonNumbers[0],
+			Episode: parsed.EpisodeNumbers[0],
 		}, true
 	default:
 		return store.LibraryExternalID{}, false

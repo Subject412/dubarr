@@ -111,12 +111,15 @@ func TestDeriveStates(t *testing.T) {
 			want: StateNotInLibrary,
 		},
 		{
-			name: "identity precedes series: an unmatched episode absent from the mirror is not in library",
+			name: "an unmatched episode parse parks as a series donor",
 			obs: Observation{
+				// The parse proved an episode even though no mirror row exists:
+				// there is no series pipeline to hand it to, so it is parked
+				// rather than sent to the operator's "add it in Sonarr" path.
 				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
 				MediaType: "episode",
 			},
-			want: StateNotInLibrary,
+			want: StateSeriesUnsupported,
 		},
 		{
 			name: "matched episode parks",
@@ -331,5 +334,47 @@ func TestStateActions(t *testing.T) {
 	}
 	if len(AllStates()) != len(allStates) {
 		t.Errorf("AllStates() = %d states, want %d", len(AllStates()), len(allStates))
+	}
+}
+
+// TestUnmatchedEpisodeParseProjectsSeriesUnsupported pins the ordering rule the
+// auto-accept gate leans on: an episode the parse recognised is a series donor
+// even before (or without) a match, because dubarr has no series pipeline to
+// hand it to. Only a movie may reach ready.
+func TestUnmatchedEpisodeParseProjectsSeriesUnsupported(t *testing.T) {
+	tests := []struct {
+		name string
+		obs  Observation
+	}{
+		{
+			name: "unmatched episode with no parse outcome",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, MediaType: "episode",
+			},
+		},
+		{
+			name: "unmatched episode whose title is absent from the mirror",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, MediaType: "episode",
+				Identity: IdentityNotInLibrary,
+			},
+		},
+		{
+			name: "unmatched series with an unparsed name",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, MediaType: "series",
+				Identity: IdentityUnparsed,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Derive(tt.obs); got != StateSeriesUnsupported {
+				t.Fatalf("Derive() = %q, want %q", got, StateSeriesUnsupported)
+			}
+			if got := Derive(tt.obs); got.CanApprove() {
+				t.Errorf("%q is approvable, want a parked series donor", got)
+			}
+		})
 	}
 }

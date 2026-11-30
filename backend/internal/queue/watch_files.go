@@ -346,6 +346,10 @@ type donorView struct {
 	TargetLanguages      []string
 	TargetLanguagesKnown bool
 	VaultLanguages       []string
+	// TargetExists reports whether the matched target path is a regular file.
+	// The auto-accept gate reads the same projection as the listing, so the
+	// target stat travels with it instead of being taken twice.
+	TargetExists bool
 }
 
 // watchFileCandidate projects one queue row onto the listing shape. assigned is
@@ -392,33 +396,46 @@ func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSu
 }
 
 // donorStateForAssigned projects the donor state of one row. It is the one
-// shared projection handleMatch and the listing use, so the two can never
-// disagree. assigned maps a probed stream index to the operator's chosen
-// language; nil keeps every track's own tag.
+// shared projection handleMatch, the listing and the auto-accept gate use, so
+// they can never disagree. assigned maps a probed stream index to the operator's
+// chosen language; nil keeps every track's own tag.
 //
 // It builds one donor.Observation, probes only when donor.NeedsProbe says the
 // answer depends on the probe, and calls donor.DecideWithAssignment exactly once.
 // vault is the languages the vault already holds for this row's title, keyed by
 // language; it is empty for an unmatched row.
 func (s *Service) donorStateForAssigned(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string) donorView {
+	observation := donorObservationFor(row)
+	if !donor.NeedsProbe(observation) {
+		return projectDonor(row, observation, policy, vault, assigned, nil, nil)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
+	defer cancel()
+	media, err := s.prober.Probe(probeCtx, row.SourceFilePath)
+	return projectDonor(row, observation, policy, vault, assigned, media, err)
+}
+
+// projectDonor is the pure half of the shared projection: the observation plus
+// the one probe result (media, err) become the rendered view. A non-nil probeErr
+// is a failed read; a nil media with a nil err is a row the observation already
+// answered and is never read as "unreadable". The gate calls this with the probe
+// it already performed, so one auto-accept costs one ffprobe.
+func projectDonor(row store.ImportCandidateSummary, observation donor.Observation, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string, media *probe.MediaInfo, probeErr error) donorView {
 	view := donorView{
 		Tracks:          []WatchFileTrack{},
 		TargetLanguages: decodeLanguageList(row.AudioLanguages),
 		VaultLanguages:  sortedLanguages(vault),
+		TargetExists:    observation.TargetExists,
 	}
 	view.TargetLanguagesKnown = len(view.TargetLanguages) > 0
 
-	observation := donorObservationFor(row)
 	var decisions []donor.TrackDecision
 	if donor.NeedsProbe(observation) {
-		probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
-		defer cancel()
-		media, err := s.prober.Probe(probeCtx, row.SourceFilePath)
-		if err != nil {
+		if probeErr != nil {
 			// The donor is the one input the read could not supply: the
 			// projection says so and every track stays absent.
 			slog.Default().Debug("queue: donor probe failed",
-				"component", "queue", "queue_id", row.ID, "path", row.SourceFilePath, "error", err)
+				"component", "queue", "queue_id", row.ID, "path", row.SourceFilePath, "error", probeErr)
 			observation.DonorUnreadable = true
 		} else {
 			decisions = donor.DecideWithAssignment(media.Tracks, assigned, policy, row.OriginalLanguage,

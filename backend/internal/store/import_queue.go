@@ -143,6 +143,13 @@ type ImportApproval struct {
 	// ForceIgnoreTagFilter records "approve without waiting for tags": the job
 	// born from this row starts queued even when the gate refuses the target.
 	ForceIgnoreTagFilter bool
+	// RequireExactMatch makes the approval conditional on the row still
+	// carrying an automatic exact match (parse_confidence = "exact"). The
+	// auto-accept gate sets it: the gate decided on a snapshot of the row, and
+	// a manual pick can replace that provenance (keeping the same cache id)
+	// while the donor is being probed. A zero-row write is refused rather than
+	// badging a manually-matched row as auto-accepted.
+	RequireExactMatch bool
 	// AutoAccepted records that the gate approved this row without the
 	// operator. It is a badge on one approval, not a queue state: the row is
 	// extracting like any other, and a requeue drops the member so the badge
@@ -236,7 +243,7 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 		return fmt.Errorf("store: encode import candidate document: %w", err)
 	}
 
-	if err := markImportExtracting(ctx, tx, id, string(selectionRaw), string(encoded), match); err != nil {
+	if err := markImportExtracting(ctx, tx, id, string(selectionRaw), string(encoded), match, approval.RequireExactMatch); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -799,11 +806,20 @@ type importQueueQuerier interface {
 // UPDATE records the intent and moves the row. The guard admits exactly the
 // source statuses importTransitions declares, and a zero-row write is classified
 // by re-reading the row.
-func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRaw, document string, match any) error {
+func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRaw, document string, match any, requireExactMatch bool) error {
 	if err := assertImportMove(ImportPendingApproval, ImportExtracting); err != nil {
 		return fmt.Errorf("store: approve import candidate %d: %w", id, err)
 	}
-	return transitionImportRow(ctx, tx, id, ImportExtracting, fixedImportStateMiss(ErrImportCandidateState),
+	extraWhere, extraArgs := "", []any(nil)
+	if requireExactMatch {
+		// The gate's evidence guard: the provenance is read in the same
+		// UPDATE that writes the approval, so a manual pick cannot be
+		// badged as automatic. parseConfidenceExact is the owner's spelling.
+		extraWhere = "parse_confidence = ?"
+		extraArgs = []any{parseConfidenceExact}
+	}
+	return transitionImportRowWhere(ctx, tx, id, ImportExtracting, fixedImportStateMiss(ErrImportCandidateState),
+		extraWhere, extraArgs,
 		`selected_exports_json = ?, parsed_raw_json = ?,
 		     matched_library_cache_id = COALESCE(?, matched_library_cache_id)`,
 		selectionRaw, document, match)
@@ -838,6 +854,15 @@ func importStateMissFromStatus(current ImportStatus) error {
 // the row on the same connection: a vanished row is ErrImportCandidateNotFound,
 // otherwise miss wraps the current status.
 func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, miss importStateMiss, set string, setArgs ...any) error {
+	return transitionImportRowWhere(ctx, q, id, to, miss, "", nil, set, setArgs...)
+}
+
+// transitionImportRowWhere is transitionImportRow with one extra WHERE
+// predicate, for a move whose legality also depends on a row fact other than
+// status (the gate's exact-match evidence). A zero-row write is classified
+// exactly as the plain move's: a vanished row is ErrImportCandidateNotFound,
+// otherwise miss wraps the current status.
+func transitionImportRowWhere(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, miss importStateMiss, extraWhere string, extraArgs []any, set string, setArgs ...any) error {
 	clause, guardArgs := importTransitionClause("status", to)
 	assignments := "status = ?"
 	args := []any{string(to)}
@@ -847,9 +872,14 @@ func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to
 	}
 	args = append(args, id)
 	args = append(args, guardArgs...)
+	where := "id = ? AND " + clause
+	if extraWhere != "" {
+		where += " AND " + extraWhere
+		args = append(args, extraArgs...)
+	}
 	res, err := q.ExecContext(ctx,
 		`UPDATE import_queue SET `+assignments+`, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND `+clause, args...)
+		 WHERE `+where, args...)
 	if err != nil {
 		return fmt.Errorf("store: transition import candidate %d to %s: %w", id, to, err)
 	}

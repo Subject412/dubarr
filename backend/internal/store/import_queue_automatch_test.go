@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -384,5 +385,76 @@ func TestListUnmatchedPendingImportIDsAfterCursor(t *testing.T) {
 	}
 	if len(tail) != 0 {
 		t.Fatalf("tail = %v, want none (exhausted)", tail)
+	}
+}
+
+// TestApproveWithRequireExactMatchRefusesManualPick pins the gate's evidence
+// guard at the write itself: a manual pick that keeps the SAME cache id still
+// cannot be approved as an automatic match, so the row stays pending with its
+// manual provenance and no auto_accepted badge. The same row then approves with
+// the default approval, proving the guard is conditional on the gate's request.
+func TestApproveWithRequireExactMatchRefusesManualPick(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	instance := exactFixtureInstance(t, s, ctx, "main", "radarr")
+	cacheID := exactFixtureRow(t, s, ctx, instance, "movie", "Same Target", 2001, nil, nil)
+	queueID := exactFixtureQueueRow(t, s, ctx, "/watch/same-target.mkv")
+
+	if applied, err := s.SetImportCandidateExactMatch(ctx, queueID, cacheID); err != nil || !applied {
+		t.Fatalf("SetImportCandidateExactMatch: applied=%v err=%v", applied, err)
+	}
+	// The operator re-picks the cache row already matched.
+	if err := s.SetImportCandidateLibraryMatch(ctx, queueID, cacheID); err != nil {
+		t.Fatalf("manual re-pick: %v", err)
+	}
+
+	err = s.ApproveImportCandidate(ctx, queueID, ImportApproval{
+		Tracks:            []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
+		RequireExactMatch: true,
+	})
+	if !errors.Is(err, ErrImportCandidateState) {
+		t.Fatalf("ApproveImportCandidate = %v, want ErrImportCandidateState", err)
+	}
+	_, confidence, status := exactFixtureQueueState(t, s, ctx, queueID)
+	if status != string(ImportPendingApproval) {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	if confidence != parseConfidenceManual {
+		t.Errorf("parse_confidence = %q, want %q", confidence, parseConfidenceManual)
+	}
+	var doc string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE id = ?`, queueID).Scan(&doc); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+	if strings.Contains(doc, autoAcceptedJSONKey) {
+		t.Errorf("parsed_raw_json carries %q after a refused gate approval: %s", autoAcceptedJSONKey, doc)
+	}
+
+	// The guard is the gate's, not approval's: the same manually-matched row
+	// still approves with the default (operator) approval. A guard accidentally
+	// made unconditional would refuse here and pass the rest of the suite.
+	if err := s.ApproveImportCandidate(ctx, queueID, ImportApproval{
+		Tracks: []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
+	}); err != nil {
+		t.Fatalf("operator approval of a manual match = %v, want nil", err)
+	}
+	_, confidence, status = exactFixtureQueueState(t, s, ctx, queueID)
+	if status != string(ImportExtracting) {
+		t.Errorf("status = %q, want extracting", status)
+	}
+	if confidence != parseConfidenceManual {
+		t.Errorf("parse_confidence = %q, want %q after an operator approval", confidence, parseConfidenceManual)
+	}
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE id = ?`, queueID).Scan(&doc); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+	if strings.Contains(doc, autoAcceptedJSONKey) {
+		t.Errorf("operator approval wrote %q: %s", autoAcceptedJSONKey, doc)
 	}
 }

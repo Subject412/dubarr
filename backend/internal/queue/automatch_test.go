@@ -2,6 +2,8 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/arr/arrmock"
 	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -106,7 +109,7 @@ func TestAutoMatchPersistsMatchedByTmdb(t *testing.T) {
 	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 808})
 	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -129,7 +132,7 @@ func TestAutoMatchPersistsMatchedByImdbWhenTmdbMisses(t *testing.T) {
 	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{ImdbID: "tt0126029"})
 	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -151,7 +154,7 @@ func TestAutoMatchPersistsMatchedByTitleYear(t *testing.T) {
 	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
 	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -172,7 +175,7 @@ func TestAutoMatchNotInLibraryHasNoMatchedBy(t *testing.T) {
 	h.enableKind(t, "radarr")
 	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -202,7 +205,7 @@ func TestManualMatchLeavesMatchedByEmpty(t *testing.T) {
 	if err := st.SetImportCandidateLibraryMatch(context.Background(), queueID, cacheID); err != nil {
 		t.Fatalf("SetImportCandidateLibraryMatch: %v", err)
 	}
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch after a manual pick: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -262,7 +265,7 @@ func TestAutoMatchLeavesTiesAndNonExactAlone(t *testing.T) {
 			wantMatch := tc.seed(t, h)
 			queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
 
-			if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+			if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 				t.Fatalf("AutoMatch: %v", err)
 			}
 			got := h.queueSummary(t, queueID)
@@ -295,7 +298,7 @@ func TestAutoMatchNeverOverwritesManualMatch(t *testing.T) {
 		t.Fatalf("seed manual match: %v", err)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -342,7 +345,7 @@ func TestAutoMatchEpisodeExactness(t *testing.T) {
 			h.seedEpisodeCacheRow(t, "The Show", tc.rowYear, tc.rowSeason, tc.rowEp)
 			queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
 
-			if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+			if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 				t.Fatalf("AutoMatch: %v", err)
 			}
 			got := h.queueSummary(t, queueID)
@@ -374,7 +377,7 @@ func TestAutoMatchBothKindsTie(t *testing.T) {
 	h.seedEpisodeCacheRow(t, "Shrek", 2001, 1, 2)
 	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.S01E02.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if got := h.queueSummary(t, queueID); got.Matched {
@@ -505,7 +508,7 @@ func TestAutoMatchRecordsNotInLibrary(t *testing.T) {
 	h.enableKind(t, "radarr")
 	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -536,7 +539,7 @@ func TestAutoMatchRecordsAmbiguous(t *testing.T) {
 	h.seedCacheRow(t, "movie", "Shrek", 2001, 2)
 	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -560,7 +563,7 @@ func TestAutoMatchRecordsUnparsed(t *testing.T) {
 	h.enableKind(t, "radarr")
 	queueID := h.seedUnmatchedCandidate(t, "some.release.name.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -595,7 +598,7 @@ func TestAutoMatchDoesNotOverwriteOnArrFailure(t *testing.T) {
 	}
 
 	h.srv.FailAll(http.StatusInternalServerError)
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch on a failed arr: %v", err)
 	}
 
@@ -630,7 +633,7 @@ func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
 	h.seedEpisodeCacheRow(t, "The Show", 2020, 1, 2)
 	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -743,7 +746,7 @@ func TestAutoMatchMatchesByTmdbDespiteTitleSpelling(t *testing.T) {
 		store.LibraryExternalID{TmdbID: 1315772})
 	queueID := h.seedUnmatchedCandidate(t, "Minions and Monsters 2026 PL.DUB.MD.1080p.AMZN.WEB-DL.XviD-MAXX.mp4")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -784,7 +787,7 @@ func TestAutoMatchSharesTheIdentitySeam(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 1 || keys[0].TmdbID != 1315772 {
@@ -807,7 +810,7 @@ func TestAutoMatchByTmdbDoesNotFallBackToTitle(t *testing.T) {
 	h.seedCacheRow(t, "movie", "Minions and Monsters", 2026, 42)
 	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -838,7 +841,7 @@ func TestAutoMatchEpisodeByTvdb(t *testing.T) {
 		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 2})
 	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -897,7 +900,7 @@ func TestAutoMatchIDsAbsentFallsBackToTitleYear(t *testing.T) {
 			cacheID := tc.seed(t, h)
 			queueID := h.seedUnmatchedCandidate(t, tc.filename)
 
-			if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+			if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 				t.Fatalf("AutoMatch: %v", err)
 			}
 			got := h.queueSummary(t, queueID)
@@ -931,7 +934,7 @@ func TestAutoMatchImdbWhenTmdbMisses(t *testing.T) {
 		store.LibraryExternalID{ImdbID: "TT1234567"})
 	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -960,7 +963,7 @@ func TestAutoMatchIDTieIsAmbiguous(t *testing.T) {
 		store.LibraryExternalID{TmdbID: 1315772})
 	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -984,7 +987,7 @@ func TestAutoMatchIDOnlyVerdictIsNotSkipped(t *testing.T) {
 		store.LibraryExternalID{TmdbID: 1315772})
 	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1015,7 +1018,7 @@ func TestAutoMatchUsesFilenameTmdbWhenArrHasNoID(t *testing.T) {
 		store.LibraryExternalID{TmdbID: 808})
 	queueID := h.seedUnmatchedCandidate(t, "Shrek {tmdb-808}.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1046,7 +1049,7 @@ func TestAutoMatchBracketedImdbTokenOnAYearlessName(t *testing.T) {
 	queueID := h.seedUnmatchedCandidate(t,
 		"Shrek (2001) - [ArcA310][Remux-2160p][HDR10][Opus 7.1][AV1][imdb-tt0126029]-FraMeSToR.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1073,7 +1076,7 @@ func TestAutoMatchFilenameIDAbsentFromMirrorIsNotInLibrary(t *testing.T) {
 	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 999})
 	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.{tmdb-808}.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1109,7 +1112,7 @@ func TestAutoMatchFilenameTokenDoesNotBeatArrID(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 1 || keys[0].TmdbID != 999 {
@@ -1143,7 +1146,7 @@ func TestAutoMatchEpisodeTokenNeedsCoordinates(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 0 {
@@ -1175,7 +1178,7 @@ func TestAutoMatchSeasonOnlyTokenIsNotLookedUp(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 0 {
@@ -1209,7 +1212,7 @@ func TestAutoMatchSeasonZeroTokenStillMatches(t *testing.T) {
 		store.LibraryExternalID{TvdbID: 81189, Season: 0, Episode: 1})
 	queueID := h.seedUnmatchedCandidate(t, "The.Show.S00E01.[tvdb-81189].PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1254,7 +1257,7 @@ func TestAutoMatchEpisodeOnlyTokenIsNotLookedUp(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 0 {
@@ -1294,7 +1297,7 @@ func TestAutoMatchEpisodeOnlyArrIDIsNotLookedUp(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 0 {
@@ -1331,7 +1334,7 @@ func TestAutoMatchEpisodeOnlyTitleIsNotLookedUp(t *testing.T) {
 		t.Fatalf("hide an unused candidate column: %v", err)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v (a coordinate-less episode ran a title lookup)", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1363,7 +1366,7 @@ func TestAutoMatchPersistsWinningKindParse(t *testing.T) {
 		store.LibraryExternalID{TvdbID: 81189, Season: 1, Episode: 2})
 	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
@@ -1418,7 +1421,7 @@ func TestAutoMatchMultiEpisodeNeverLooksUpASingleCoordinate(t *testing.T) {
 		return h.svc.store.MatchesByExternalID(ctx, instanceID, mediaType, id)
 	}
 
-	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	if len(keys) != 0 {
@@ -1426,5 +1429,647 @@ func TestAutoMatchMultiEpisodeNeverLooksUpASingleCoordinate(t *testing.T) {
 	}
 	if got := h.queueSummary(t, queueID); got.Matched {
 		t.Fatalf("a multi-episode donor was matched (confidence %q)", got.ParseConfidence)
+	}
+}
+
+// polishOnlyProbeJSON is a donor whose only audio track is the Polish dub: the
+// happy-path shape the gate may take without the operator.
+const polishOnlyProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"pol","title":"Polski dubbing"}}
+]}`
+
+// polishFrenchProbeJSON is a donor with two target-missing dubs: the second
+// wanted track the listing demotes to wanted_mux_later.
+const polishFrenchProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"pol","title":"Polski dubbing"}},
+ {"index":2,"codec_type":"audio","codec_name":"ac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"448000","tags":{"language":"fre","title":"Francais"}}
+]}`
+
+// newGateHarness is a fresh install (Seed writes automatic) with one Radarr
+// library row the release can match by TMDB id.
+func newGateHarness(t *testing.T) *identifyHarness {
+	t.Helper()
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001, TmdbID: 808},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.setProcessMode(t, settings.WatchProcessAutomatic)
+	return h
+}
+
+// setProcessMode writes watch.options.process_mode the way the Settings screen
+// does, so the gate reads a real section.
+func (h *identifyHarness) setProcessMode(t *testing.T, mode string) {
+	t.Helper()
+	raw, err := json.Marshal(settings.WatchOptions{
+		ScanIntervalSec:           60,
+		StabilityCheckIntervalSec: 4,
+		ProcessMode:               mode,
+	})
+	if err != nil {
+		t.Fatalf("marshal watch options: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyWatchOptions, raw); err != nil {
+		t.Fatalf("set watch options: %v", err)
+	}
+}
+
+// setLanguagesPolicy writes languages.policy so a test can name its own donor
+// and target languages instead of depending on the shipped defaults.
+func (h *identifyHarness) setLanguagesPolicy(t *testing.T, p settings.LanguagesPolicy) {
+	t.Helper()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal languages policy: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyLanguagesPolicy, raw); err != nil {
+		t.Fatalf("set languages policy: %v", err)
+	}
+}
+
+// useProbe replaces the donor probe with a deterministic ffprobe payload.
+func (h *identifyHarness) useProbe(t *testing.T, raw string) {
+	t.Helper()
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(raw), nil
+		},
+		CacheSize: -1,
+	})
+}
+
+// useFailingProbe makes every donor read fail, the transient-probe shape.
+func (h *identifyHarness) useFailingProbe(t *testing.T) {
+	t.Helper()
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			return nil, errors.New("ffprobe: transient failure")
+		},
+		CacheSize: -1,
+	})
+}
+
+// writeDonorFile creates the donor source a recorded row points at, so a test
+// that seeds an unmatched row can still be probed.
+func (h *identifyHarness) writeDonorFile(t *testing.T, queueID int64) {
+	t.Helper()
+	var source string
+	if err := h.db.QueryRow(`SELECT source_file_path FROM import_queue WHERE id = ?`, queueID).Scan(&source); err != nil {
+		t.Fatalf("read source path: %v", err)
+	}
+	if err := os.WriteFile(source, []byte("donor"), 0o644); err != nil {
+		t.Fatalf("write donor: %v", err)
+	}
+}
+
+// setTargetAudio rewrites the matched library row's audio_languages_json, the
+// one target fact the gate reasons about.
+func (h *identifyHarness) setTargetAudio(t *testing.T, cacheID int64, raw string) {
+	t.Helper()
+	if _, err := h.db.Exec(
+		`UPDATE arr_library_cache SET audio_languages_json = ? WHERE id = ?`, raw, cacheID); err != nil {
+		t.Fatalf("set target audio: %v", err)
+	}
+}
+
+// seedVaultLanguage adds one movie vault row (same title/year as the gate's
+// target) holding lang, so the projection sees a vault track.
+func (h *identifyHarness) seedVaultLanguage(t *testing.T, title string, year int, lang string) {
+	t.Helper()
+	res, err := h.db.Exec(
+		`INSERT INTO vault_media (media_type, title, year, tmdb_id, vault_folder_path)
+		 VALUES ('movie', ?, ?, 808, ?)`, title, year, t.TempDir())
+	if err != nil {
+		t.Fatalf("insert vault_media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault_media id: %v", err)
+	}
+	if _, err := h.db.Exec(
+		`INSERT INTO audio_tracks
+		 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count)
+		 VALUES (?, 'g', ?, ?, 'sha', 'eac3', '5.1', 6)`,
+		mediaID, lang, filepath.Join(t.TempDir(), lang+".mka")); err != nil {
+		t.Fatalf("insert vault audio track: %v", err)
+	}
+}
+
+// seedGateMovie seeds one exact, target-bearing movie row plus its pending
+// donor. It returns the queue id and the library cache id.
+func (h *identifyHarness) seedGateMovie(t *testing.T, filename string) (queueID, cacheID int64) {
+	t.Helper()
+	cacheID = h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 808})
+	queueID = h.seedCandidateWithTarget(t, filename)
+	return queueID, cacheID
+}
+
+// ptrTo takes the address of a table value, so a case can say "manual" or ""
+// without a separate flag.
+func ptrTo[T any](v T) *T { return &v }
+
+// TestPerfectMatchPredicate is the gate's decision table: every clause, one
+// valid row, and a case that breaks each clause in turn.
+func TestPerfectMatchPredicate(t *testing.T) {
+	baseRow := store.ImportCandidateSummary{
+		ID: 1, Status: "pending_approval", Matched: true, MatchedLibraryCacheID: 7,
+		ParseConfidence: "exact", MatchedBy: MatchByTmdb, MediaType: "movie",
+	}
+	baseView := func() donorView {
+		return donorView{
+			TargetExists:         true,
+			TargetLanguagesKnown: true,
+			Tracks: []WatchFileTrack{{
+				StreamIndex: 1, Language: "pl", Wanted: true,
+				Reason: string(donor.ReasonWantedTargetAndVault),
+			}},
+		}
+	}
+	tests := []struct {
+		name     string
+		mutate   func(*store.ImportCandidateSummary, *donorView)
+		identity donor.IdentityOutcome
+		// mode overrides the table's default automatic; a nil mode means
+		// automatic, so an explicitly empty value is a case of its own.
+		mode *string
+		want bool
+	}{
+		{name: "every clause holds", want: true},
+		{
+			name: "not pending approval",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.Status = "extracting"
+			},
+		},
+		{
+			name: "unmatched",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.Matched = false
+			},
+		},
+		{
+			name: "matched without a cache id",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.MatchedLibraryCacheID = 0
+			},
+		},
+		{
+			name: "manual match is not exact evidence",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.ParseConfidence = "manual"
+			},
+		},
+		{
+			name:     "analysis identity is not exact",
+			identity: donor.IdentityAmbiguous,
+		},
+		{
+			name: "legacy exact match has no evidence",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.MatchedBy = ""
+			},
+		},
+		{
+			name: "episode is not a movie",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.MediaType = "episode"
+			},
+		},
+		{
+			name: "multi-episode never auto-accepts",
+			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
+				r.ParsedMultiEpisode = true
+			},
+		},
+		{
+			name: "target is not a regular file",
+			mutate: func(_ *store.ImportCandidateSummary, v *donorView) {
+				v.TargetExists = false
+			},
+		},
+		{
+			name: "target audio unknown",
+			mutate: func(_ *store.ImportCandidateSummary, v *donorView) {
+				v.TargetLanguagesKnown = false
+			},
+		},
+		{
+			name: "process mode manual",
+			mode: ptrTo(settings.WatchProcessManual),
+		},
+		{
+			name: "no wanted track",
+			mutate: func(_ *store.ImportCandidateSummary, v *donorView) {
+				v.Tracks = []WatchFileTrack{}
+			},
+		},
+		{
+			name: "second wanted track is mux later",
+			mutate: func(_ *store.ImportCandidateSummary, v *donorView) {
+				v.Tracks = append(v.Tracks, WatchFileTrack{
+					StreamIndex: 2, Language: "fr", Wanted: true,
+					Reason: string(donor.ReasonWantedMuxLater),
+				})
+			},
+		},
+		{
+			name: "vault-only wanted track is an upgrade",
+			mutate: func(_ *store.ImportCandidateSummary, v *donorView) {
+				v.Tracks = []WatchFileTrack{{
+					StreamIndex: 1, Language: "en", Wanted: true,
+					Reason: string(donor.ReasonWantedVaultOnly),
+				}}
+			},
+		},
+		{
+			name: "unknown mode is manual",
+			mode: ptrTo(""),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			row := baseRow
+			view := baseView()
+			if tt.mutate != nil {
+				tt.mutate(&row, &view)
+			}
+			identity := donor.IdentityExact
+			if tt.identity != "" {
+				identity = tt.identity
+			}
+			mode := settings.WatchProcessAutomatic
+			if tt.mode != nil {
+				mode = *tt.mode
+			}
+			if got := perfectMatch(row, identity, view, mode); got != tt.want {
+				t.Fatalf("perfectMatch() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAutoAcceptApprovesThreeTimesYes is the accepted case: target exists, the
+// target lacks the language, the vault lacks it, and the ingest match offers it
+// to the gate.
+func TestAutoAcceptApprovesThreeTimesYes(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "extracting" {
+		t.Fatalf("status = %q, want extracting; a perfect match is approved", got.Status)
+	}
+	if !got.AutoAccepted {
+		t.Error("auto_accepted = false, want the gate's approval badge")
+	}
+}
+
+// TestAutoAcceptSkipsWhenTargetHasLanguage pins the target's half of the gap:
+// the target already carries Polish, so there is nothing to fill.
+func TestAutoAcceptSkipsWhenTargetHasLanguage(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setTargetAudio(t, cacheID, `["pl","en"]`)
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsWhenVaultHasLanguage pins the vault's half: the language
+// already exists, so the donor is a reuse decision the operator owns.
+func TestAutoAcceptSkipsWhenVaultHasLanguage(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.seedVaultLanguage(t, "Shrek", 2001, "pl")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsWhenTargetLanguagesUnknown pins the refusal to guess: with
+// no target audio report the gate cannot prove the gap, so it does not approve.
+func TestAutoAcceptSkipsWhenTargetLanguagesUnknown(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setTargetAudio(t, cacheID, "")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsManualMode pins the stored posture: manual never approves,
+// even for a row every other clause would take.
+func TestAutoAcceptSkipsManualMode(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setProcessMode(t, settings.WatchProcessManual)
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsSeriesAndMultiEpisode pins both series refusals: an episode
+// match is parked by media type, and a matched row whose persisted parse is
+// multi-episode is refused by the explicit clause (defence in depth).
+func TestAutoAcceptSkipsSeriesAndMultiEpisode(t *testing.T) {
+	t.Run("episode match", func(t *testing.T) {
+		h := newIdentifyHarness(t, arrmock.Fixtures{
+			Parse: arrmock.ParseResponse{
+				SeriesTitle:    "The Show",
+				SeriesYear:     2020,
+				SeasonNumbers:  []int{1},
+				EpisodeNumbers: []int{2},
+			},
+		}, time.Second)
+		h.enableKind(t, "sonarr")
+		h.seedEpisodeCacheRow(t, "The Show", 2020, 1, 2)
+		queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E02.PL.DUB.mkv")
+		h.writeDonorFile(t, queueID)
+		h.setProcessMode(t, settings.WatchProcessAutomatic)
+		h.useProbe(t, polishOnlyProbeJSON)
+
+		if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+			t.Fatalf("AutoMatch: %v", err)
+		}
+		got := h.queueSummary(t, queueID)
+		if !got.Matched {
+			t.Fatal("episode was not matched; the test proves nothing")
+		}
+		if got.Status != "pending_approval" || got.AutoAccepted {
+			t.Fatalf("status = %q auto = %v, want a parked episode", got.Status, got.AutoAccepted)
+		}
+	})
+
+	t.Run("multi-episode parse", func(t *testing.T) {
+		h := newGateHarness(t)
+		queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+		st := &store.Store{DB: h.db}
+		if _, err := st.RecordImportIdentity(context.Background(), queueID, store.ImportIdentity{
+			Outcome: string(donor.IdentityExact), MatchedBy: MatchByTmdb, MediaType: "movie",
+			Title: "Shrek", Year: 2001, MultiEpisode: true,
+			SeasonNumbers: []int{1}, EpisodeNumbers: []int{1, 2},
+		}); err != nil {
+			t.Fatalf("record identity: %v", err)
+		}
+		if applied, err := st.SetImportCandidateExactMatch(context.Background(), queueID, cacheID); err != nil || !applied {
+			t.Fatalf("set match: applied=%v err=%v", applied, err)
+		}
+		h.useProbe(t, polishOnlyProbeJSON)
+
+		h.svc.autoAccept(context.Background(), queueID)
+		got := h.queueSummary(t, queueID)
+		if got.Status != "pending_approval" || got.AutoAccepted {
+			t.Fatalf("status = %q auto = %v, want a parked multi-episode row", got.Status, got.AutoAccepted)
+		}
+	})
+}
+
+// TestAutoAcceptSkipsWhenTargetMissing pins the target_missing boundary: an
+// approval for a gone target can only be held, so the gate leaves the row.
+func TestAutoAcceptSkipsWhenTargetMissing(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	var targetPath string
+	if err := h.db.QueryRow(`SELECT target_file_path FROM arr_library_cache WHERE id = ?`, cacheID).Scan(&targetPath); err != nil {
+		t.Fatalf("read target path: %v", err)
+	}
+	if err := os.Remove(targetPath); err != nil {
+		t.Fatalf("remove target: %v", err)
+	}
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsMultiTargetTrackDonor pins the one-mux-slot rule: a donor
+// with a second target-needed track is archived-and-later, and the listing
+// labels it wanted_mux_later, so the gate refuses instead of silently dropping
+// the second dub.
+func TestAutoAcceptSkipsMultiTargetTrackDonor(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.MULTI.DUB.mkv")
+	h.setTargetAudio(t, cacheID, `["en"]`)
+	h.setLanguagesPolicy(t, settings.LanguagesPolicy{
+		DonorLanguages:  []string{"pl", "fr"},
+		TargetLanguages: []string{"pl", "fr"},
+		ExportMode:      "rule_based",
+	})
+	h.useProbe(t, polishFrenchProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+	view := h.svc.donorStateFor(context.Background(), got, settings.LanguagesPolicy{
+		DonorLanguages:  []string{"pl", "fr"},
+		TargetLanguages: []string{"pl", "fr"},
+		ExportMode:      "rule_based",
+	}, map[string]int64{})
+	if view.Tracks[1].Reason != string(donor.ReasonWantedMuxLater) {
+		t.Errorf("second wanted reason = %q, want %q", view.Tracks[1].Reason, donor.ReasonWantedMuxLater)
+	}
+}
+
+// TestAutoAcceptTransientProbeFailureLeavesRowPending pins the fault posture: a
+// failed probe is logged, never written into the row, and the operator can
+// still approve by hand.
+func TestAutoAcceptTransientProbeFailureLeavesRowPending(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.useFailingProbe(t)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+	if got.ErrorMessage != "" {
+		t.Errorf("error_message = %q, want the gate to write no error into the row", got.ErrorMessage)
+	}
+}
+
+// TestAutoAcceptRaceWithManualRejectLeavesRowRejected pins the store's guarded
+// pending_approval update as the race arbiter: a reject that lands between the
+// gate's summary read and its approval wins, and the row stays the operator's.
+func TestAutoAcceptRaceWithManualRejectLeavesRowRejected(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	st := &store.Store{DB: h.db}
+	// The probe is the gate's first write-adjacent step after the summary read,
+	// so rejecting there lands exactly in the race window.
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+			if err := st.RejectImportCandidate(ctx, queueID); err != nil {
+				t.Errorf("manual reject: %v", err)
+			}
+			return []byte(polishOnlyProbeJSON), nil
+		},
+		CacheSize: -1,
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "ignored" {
+		t.Fatalf("status = %q, want ignored: the manual reject won the race", got.Status)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted = true; the losing gate must not badge the rejection")
+	}
+}
+
+// TestAutoAcceptRaceWithManualPickLeavesRowPending is the evidence TOCTOU pin:
+// the operator re-picks the SAME cache row while the gate is probing. The cache
+// id is unchanged, so only the exact-match guard refuses the write; the row stays
+// pending, records the person's pick as manual, and is never badged.
+func TestAutoAcceptRaceWithManualPickLeavesRowPending(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	st := &store.Store{DB: h.db}
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+			// Same cache id: the store's status/cache guard still matches, so
+			// only RequireExactMatch can refuse the approval.
+			if err := st.SetImportCandidateLibraryMatch(ctx, queueID, cacheID); err != nil {
+				t.Errorf("manual re-pick: %v", err)
+			}
+			return []byte(polishOnlyProbeJSON), nil
+		},
+		CacheSize: -1,
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.MatchedLibraryCacheID != cacheID {
+		t.Fatalf("match = %v cache %d, want the same cache row %d", got.Matched, got.MatchedLibraryCacheID, cacheID)
+	}
+	if got.Status != "pending_approval" {
+		t.Fatalf("status = %q, want pending_approval: the manual pick wins", got.Status)
+	}
+	if got.ParseConfidence != "manual" {
+		t.Errorf("parse_confidence = %q, want manual", got.ParseConfidence)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted = true; the gate must not badge a manually-matched row")
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want the manual pick to have cleared it", got.MatchedBy)
+	}
+}
+
+// TestAutoAcceptWritesAutoAcceptedBadge pins the badge's provenance: the gate
+// sets AutoAccepted and the row is an ordinary extracting approval underneath.
+func TestAutoAcceptWritesAutoAcceptedBadge(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("row = status %q auto %v, want extracting with the badge", got.Status, got.AutoAccepted)
+	}
+	var raw string
+	if err := h.db.QueryRow(`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, queueID).Scan(&raw); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	var selection []store.ImportTrackSelection
+	if err := json.Unmarshal([]byte(raw), &selection); err != nil {
+		t.Fatalf("decode selection: %v", err)
+	}
+	if len(selection) != 1 || selection[0].LangISO2 != "pl" || !selection[0].Mux || selection[0].ReuseVaultTrackID != 0 {
+		t.Fatalf("selection = %+v, want one muxed pl track", selection)
+	}
+}
+
+// TestRetryUnmatchedNeverAutoApproves pins the ingest-only contract: the retry
+// re-matches a row it would otherwise be entitled to gate, but the gate is not
+// reachable from that path, so the backlog stays for the operator.
+func TestRetryUnmatchedNeverAutoApproves(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("retry did not match the row; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want the retry to leave the row for the operator", got.Status, got.AutoAccepted)
 	}
 }

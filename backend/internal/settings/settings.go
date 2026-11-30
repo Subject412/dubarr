@@ -450,10 +450,10 @@ func (m *MuxOptions) UnmarshalJSON(data []byte) error {
 // list keeps the lossless-copy behaviour.
 type AudioOptions = transcode.Options
 
-// Watch Process Modes (D3). They are a persisted preference, not a state
-// machine: no production reader changes behaviour from them in this release.
-// Automatic is stored only; nothing approves, extracts or processes a donor
-// because of it.
+// Watch Process Modes (D3). They are a persisted preference: the shipped
+// default is Automatic for a fresh install and Manual for an upgrade (see
+// [Store.Seed]). Approval itself still stays with the operator until the
+// auto-accept gate reads the mode.
 const (
 	WatchProcessManual    = "manual"
 	WatchProcessAutomatic = "automatic"
@@ -462,10 +462,10 @@ const (
 // WatchOptions configure donor-folder scanning. StabilityCheckIntervalSec is
 // how far apart the two size checks must be (>= 4 s per the watch contract).
 //
-// ProcessMode is the Watch Folder's approval posture (D3). It is deliberately
-// not consumed by the scanner or any queue/worker path yet: it only records
-// the operator's choice so a later auto-approval release has a stored setting
-// to read. Automatic must remain provably inert.
+// ProcessMode is the Watch Folder's approval posture (D3). Defaults() ships
+// Automatic, which is what a first-run database is seeded with; Seed seeds
+// Manual instead when the database already carries durable user data, so an
+// upgrade never starts approving donors on its own.
 type WatchOptions struct {
 	ScanIntervalSec           int    `json:"scan_interval_sec"`
 	StabilityCheckIntervalSec int    `json:"stability_check_interval_sec"`
@@ -711,7 +711,9 @@ func Defaults(dataDir string) map[string]any {
 		KeyWatchOptions: WatchOptions{
 			ScanIntervalSec:           60,
 			StabilityCheckIntervalSec: 4,
-			ProcessMode:               WatchProcessManual,
+			// The first-run default. Seed writes Manual instead on a database
+			// that already holds operator data.
+			ProcessMode: WatchProcessAutomatic,
 		},
 		KeyArrRadarrOptions: ArrRadarrOptions{
 			PollIntervalSec:       DefaultArrPollIntervalSec,
@@ -742,6 +744,12 @@ func Defaults(dataDir string) map[string]any {
 // Seed inserts defaults with INSERT OR IGNORE, so it is safe on every startup
 // and never overwrites a value the user has edited.
 //
+// The first-run and upgrade cases differ in one seeded value: watch.options.
+// process_mode. A fresh database gets Automatic; one that already carries
+// durable user data gets Manual, so an upgrade never starts auto-approving
+// donors. The distinction is decided inside the seed transaction, before the
+// first INSERT, by [hasExistingInstall].
+//
 // The two per-product options keys are the exception when a pre-0.9 install
 // still carries the retired arr.options row: seeding their defaults would
 // create a row that shadows the legacy interval, so the read-time seed could
@@ -757,6 +765,19 @@ func (s *Store) Seed(ctx context.Context, dataDir string) error {
 	legacyArr, err := hasLegacyArrOptions(ctx, tx)
 	if err != nil {
 		return err
+	}
+	existing, err := hasExistingInstall(ctx, tx, legacyArr)
+	if err != nil {
+		// An unreadable install state is not a licence to auto-approve: the
+		// safe reading of "cannot tell" is the upgrade one.
+		slog.Warn("settings: cannot tell a fresh install from an upgrade; seeding watch.options manual",
+			"error", err)
+		existing = true
+	}
+	if existing {
+		watch := defaults[KeyWatchOptions].(WatchOptions)
+		watch.ProcessMode = WatchProcessManual
+		defaults[KeyWatchOptions] = watch
 	}
 	for _, key := range knownKeys {
 		if legacyArr && isArrProductOptionsKey(key) {
@@ -822,6 +843,44 @@ func hasLegacyArrOptions(ctx context.Context, tx *sql.Tx) (bool, error) {
 		return false, fmt.Errorf("settings: read %s: %w", keyArrOptionsLegacy, err)
 	}
 	return n > 0, nil
+}
+
+// userDataTables are the tables only an operator's install writes. One row in
+// any of them means the database has been used, whatever the settings table
+// says. secrets and schema_migrations are deliberately absent: secrets.Open and
+// store.Open fill them on a fresh boot too, so neither is a signal.
+var userDataTables = []string{
+	"users", "api_tokens", "sessions", "arr_instances", "arr_library_cache",
+	"import_queue", "vault_media", "audio_tracks", "sync_mux_jobs",
+}
+
+// hasExistingInstall reports whether tx already carries durable user data: a
+// row in one of userDataTables, any known settings section, or the retired
+// arr.options row a pre-0.9 install left behind. It must run inside the seed
+// transaction and before any INSERT, so the answer describes the database as
+// it was found.
+func hasExistingInstall(ctx context.Context, tx *sql.Tx, legacyArr bool) (bool, error) {
+	for _, table := range userDataTables {
+		var n int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM `+table+`)`).Scan(&n); err != nil {
+			return false, fmt.Errorf("settings: probe %s: %w", table, err)
+		}
+		if n != 0 {
+			return true, nil
+		}
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(knownKeys)), ",")
+	args := make([]any, len(knownKeys))
+	for i, key := range knownKeys {
+		args[i] = key
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM settings WHERE key IN (`+placeholders+`)`, args...).Scan(&n); err != nil {
+		return false, fmt.Errorf("settings: probe stored sections: %w", err)
+	}
+	return n > 0 || legacyArr, nil
 }
 
 // legacyArrOptionsSeed builds the value for one per-product options key that

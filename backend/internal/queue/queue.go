@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/donor"
+	"github.com/Subject412/dubarr/backend/internal/extract"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -871,8 +872,8 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 //
 // Every refusal is the approve vocabulary (409 conflict / 404 not found): a row
 // that left pending_approval, no matched target, a series donor, a missing
-// target file, an absent or untagged donor stream, no vault track for the
-// language, and a vault file that is no longer on disk.
+// target file, an absent, untagged, commentary or policy-refused donor stream,
+// no vault track for the language, and a vault file that is no longer on disk.
 func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex int, languageOverride string) (upgradePreview, string, error) {
 	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
@@ -934,13 +935,31 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 		language = code
 	}
 	if language == "" {
-		return upgradePreview{}, "", approveConflictf("donor track %d has no language tag; choose one before replacing", streamIndex)
+		return upgradePreview{}, "", approveConflictf("donor track %d has no language tag; choose one", streamIndex)
 	}
 
 	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
 	if err != nil {
 		return upgradePreview{}, "", fmt.Errorf("queue: read vault tracks for %d: %w", cacheID, err)
 	}
+	// The same selection verdicts approve enforces, applied before anything is
+	// written: a commentary stream, or a language the donor policy refuses,
+	// would otherwise be approved and only fail inside extraction (commentary)
+	// or slip past the policy entirely. Same sentences as approveCandidate.
+	decisions := donor.DecideWithAssignment(media.Tracks, map[int]string{streamIndex: language},
+		s.languagesPolicy(ctx), target.OriginalLanguage, target.AudioLanguages,
+		len(target.AudioLanguages) > 0, vault)
+	decision, found := decisionFor(decisions, streamIndex)
+	if !found {
+		return upgradePreview{}, "", approveConflictf("donor track %d is not in the donor file", streamIndex)
+	}
+	switch decision.Reason {
+	case donor.ReasonCommentary:
+		return upgradePreview{}, "", approveConflictf("donor track %d is commentary", streamIndex)
+	case donor.ReasonNotInDonorLanguages:
+		return upgradePreview{}, "", approveConflictf("donor language %q is not in donor_languages", decision.Language)
+	}
+
 	oldID, ok := vault[language]
 	if !ok {
 		return upgradePreview{}, "", approveConflictf("the vault has no %s track to replace", language)
@@ -968,13 +987,7 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	// replacement is muxed only when the target lacks the language and the
 	// language is in target_languages. When the target already carries it the
 	// upgrade is archive-only.
-	decisions := donor.DecideWithAssignment(media.Tracks, map[int]string{streamIndex: language},
-		s.languagesPolicy(ctx), target.OriginalLanguage, target.AudioLanguages,
-		len(target.AudioLanguages) > 0, vault)
-	mux := false
-	if decision, found := decisionFor(decisions, streamIndex); found {
-		mux = decision.Mux
-	}
+	mux := decision.Mux
 
 	jobs, err := s.store.MuxJobsForTrack(ctx, old.ID)
 	if err != nil {
@@ -1010,40 +1023,29 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 			StreamIndex:  streamIndex,
 			Language:     language,
 			Codec:        track.Codec,
-			Channels:     upgradeChannelLayout(*track),
+			Channels:     extract.ChannelLayout(*track),
 			ChannelCount: track.Channels,
 			BitrateBPS:   track.BitrateBPS,
 		},
 		Mux:             mux,
 		AffectedTargets: affected,
 	}
-	preview.PreviewHash = upgradePreviewHash(preview.QueueID, preview.Old.TrackID,
-		preview.New.StreamIndex, preview.Language, preview.Old.SHA256, preview.TargetPath)
+	preview.PreviewHash = upgradePreviewHash(preview)
 	return preview, probed, nil
 }
 
 // upgradePreviewHash is the confirmation token: the identity of everything the
-// operator saw. The POST recomputes it and a mismatch is a 409.
-func upgradePreviewHash(queueID, oldTrackID int64, streamIndex int, language, oldSHA256, targetPath string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d|%s|%s|%s",
-		queueID, oldTrackID, streamIndex, language, oldSHA256, targetPath)))
+// operator saw and is about to write. It covers the mux verdict and the new
+// stream's shape as well as the row, track, language, digest and target, so a
+// target that gained or lost the language (flipping archive-only <-> mux) and a
+// donor rewritten in place at the same index and language both fail the POST's
+// recomputation instead of applying against a preview nobody re-checked.
+func upgradePreviewHash(preview upgradePreview) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d|%s|%s|%s|%t|%s|%s|%d",
+		preview.QueueID, preview.Old.TrackID, preview.New.StreamIndex, preview.Language,
+		preview.Old.SHA256, preview.TargetPath, preview.Mux,
+		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS)))
 	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// upgradeChannelLayout normalises ffprobe's channel layout the way archiving
-// does, so the preview's old (a stored row) and new (a probe) values compare.
-func upgradeChannelLayout(track probe.AudioTrack) string {
-	switch track.ChannelLayout {
-	case "mono":
-		return "1.0"
-	case "stereo":
-		return "2.0"
-	case "":
-		if track.Channels > 0 {
-			return fmt.Sprintf("%d.0", track.Channels)
-		}
-	}
-	return track.ChannelLayout
 }
 
 // storageVaultDir reads storage.paths.vault_dir. The preview resolves the

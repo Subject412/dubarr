@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -769,6 +771,49 @@ func TestImportTrackSelectionCarriesReplaceVaultTrackID(t *testing.T) {
 	}
 	if got := stored.SelectedTracks[0].ReuseVaultTrackID; got != 0 {
 		t.Errorf("ReuseVaultTrackID = %d, want 0 for a replacement", got)
+	}
+}
+
+// TestApproveImportCandidateRefusesBothReuseAndReplace pins the one impossible
+// selection: extraction skips a reuse entry while the vault hook replaces only
+// what was extracted, so naming both would approve an intent that writes
+// nothing. The row stays pending.
+func TestApproveImportCandidateRefusesBothReuseAndReplace(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+
+	err = s.ApproveImportCandidate(ctx, 1, ImportApproval{Tracks: []ImportTrackSelection{{
+		StreamIndex:         1,
+		LangISO2:            "pl",
+		Mux:                 true,
+		ReuseVaultTrackID:   7,
+		ReplaceVaultTrackID: 41,
+	}}})
+	if err == nil {
+		t.Fatal("ApproveImportCandidate = nil, want a refusal for reuse+replace")
+	}
+	if !errors.Is(err, ErrImportCandidateNoTracks) && !strings.Contains(err.Error(), "reuse and replace") {
+		t.Errorf("error = %v, want it to name the conflicting fields", err)
+	}
+
+	var (
+		status string
+		raw    string
+	)
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT status, COALESCE(selected_exports_json, '') FROM import_queue WHERE id = 1`).
+		Scan(&status, &raw); err != nil {
+		t.Fatalf("read queue row: %v", err)
+	}
+	if status != string(ImportPendingApproval) || (raw != "" && raw != "[]") {
+		t.Errorf("after refusal: status=%q selection=%q, want pending_approval and no selection", status, raw)
 	}
 }
 

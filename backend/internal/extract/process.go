@@ -149,7 +149,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 			Path:         out,
 			Language:     tracks[i].Language,
 			Codec:        got.Codec,
-			Channels:     channelLayout(got),
+			Channels:     ChannelLayout(got),
 			ChannelCount: got.Channels,
 			BitrateBPS:   got.BitrateBPS,
 			SampleRate:   got.SampleRate,
@@ -283,9 +283,11 @@ func trackLanguage(track probe.AudioTrack) string {
 	return track.LanguageISO2B
 }
 
-// channelLayout is the human-readable layout stored with the vault entry,
-// normalizing ffprobe's mono/stereo names to the "1.0"/"2.0" form.
-func channelLayout(track probe.AudioTrack) string {
+// ChannelLayout is the human-readable layout stored with the vault entry,
+// normalizing ffprobe's mono/stereo names to the "1.0"/"2.0" form. It has one
+// owner: extraction stores what it returns, and the queue upgrade preview calls
+// it so the "new" audio it shows is exactly what a replacement would record.
+func ChannelLayout(track probe.AudioTrack) string {
 	switch track.ChannelLayout {
 	case "mono":
 		return "1.0"

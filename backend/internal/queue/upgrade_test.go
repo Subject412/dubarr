@@ -2,7 +2,10 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -86,22 +89,28 @@ func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, co
 	return id
 }
 
-// seedCompletedMuxJob records a completed job that published trackID, the
-// history the preview reports as affected.
-func (u *upgradeFixture) seedCompletedMuxJob(t *testing.T, cacheID, trackID int64, targetPath string) int64 {
+// seedMuxJob records one job that published trackID in the given status.
+func (u *upgradeFixture) seedMuxJob(t *testing.T, cacheID, trackID int64, targetPath, status string) int64 {
 	t.Helper()
 	res, err := u.db.ExecContext(context.Background(),
 		`INSERT INTO sync_mux_jobs
 		 (target_track_id, target_library_cache_id, target_video_path, target_lang_iso2, status)
-		 VALUES (?, ?, ?, 'pl', 'completed')`, trackID, cacheID, targetPath)
+		 VALUES (?, ?, ?, 'pl', ?)`, trackID, cacheID, targetPath, status)
 	if err != nil {
-		t.Fatalf("insert completed mux job: %v", err)
+		t.Fatalf("insert mux job (%s): %v", status, err)
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
 		t.Fatalf("mux job id: %v", err)
 	}
 	return id
+}
+
+// seedCompletedMuxJob records a completed job that published trackID, the
+// history the preview reports as affected.
+func (u *upgradeFixture) seedCompletedMuxJob(t *testing.T, cacheID, trackID int64, targetPath string) int64 {
+	t.Helper()
+	return u.seedMuxJob(t, cacheID, trackID, targetPath, "completed")
 }
 
 // cacheIDOf reads the queue row's matched cache id.
@@ -169,6 +178,18 @@ func upgradeBody(preview upgradePreview) string {
 	return string(raw)
 }
 
+// wantUpgradeHash derives the preview token independently of the handler: the
+// documented formula over the operator's inputs. A change to either side alone
+// fails the comparison, which is the point of the token.
+func wantUpgradeHash(preview upgradePreview) string {
+	raw := fmt.Sprintf("%d|%d|%d|%s|%s|%s|%t|%s|%s|%d",
+		preview.QueueID, preview.Old.TrackID, preview.New.StreamIndex, preview.Language,
+		preview.Old.SHA256, preview.TargetPath, preview.Mux,
+		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS)
+	sum := sha256.Sum256([]byte(raw))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // TestUpgradePreviewListsOldNewAndAffectedTargets pins the documented preview
 // shape and that it writes nothing: the old archived track, the donor stream,
 // the mux verdict, the completed targets still carrying the old bytes, and a
@@ -214,10 +235,9 @@ func TestUpgradePreviewListsOldNewAndAffectedTargets(t *testing.T) {
 		got.TargetPath != "/media/Minions and Monsters (2026).mkv" || got.Status != "completed" {
 		t.Errorf("affected target = %+v", got)
 	}
-	wantHash := upgradePreviewHash(preview.QueueID, preview.Old.TrackID,
-		preview.New.StreamIndex, preview.Language, preview.Old.SHA256, preview.TargetPath)
+	wantHash := wantUpgradeHash(preview)
 	if preview.PreviewHash != wantHash {
-		t.Errorf("preview_hash = %q, want %q", preview.PreviewHash, wantHash)
+		t.Errorf("preview_hash = %q, want %q (independent derivation)", preview.PreviewHash, wantHash)
 	}
 
 	// A preview is read-only: the row is still pending with no selection.
@@ -395,4 +415,218 @@ func TestUpgradeApplyDoesNotTouchOtherLanguages(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(u.vaultDir, "movies", "Minions.en.mka")); err != nil || string(got) != string(enContent) {
 		t.Errorf("en vault bytes = %q (err %v), want untouched", got, err)
 	}
+}
+
+// worseProbeJSON is the same donor rewritten in place: stream 1 is still Polish
+// at index 1, but now a worse codec and bitrate.
+const worseProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"pol"}}
+]}`
+
+// commentaryProbeJSON tags stream 1 as commentary, which approve refuses.
+const commentaryProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","disposition":{"comment":1},"tags":{"language":"pol","title":"Commentary"}}
+]}`
+
+// TestUpgradeApplyRefusesAChangedTargetLanguageSet is the archive-only <-> mux
+// flip: the row, track, digest and target path are unchanged, only the target
+// gained the language, so the stale preview must not apply.
+func TestUpgradeApplyRefusesAChangedTargetLanguageSet(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	preview := u.preview(t, id, "1")
+	if !preview.Mux {
+		t.Fatalf("preview.Mux = false, want true before the change")
+	}
+
+	// The target gained the language: the same inputs now describe an
+	// archive-only replacement.
+	if _, err := u.db.Exec(`UPDATE arr_library_cache SET audio_languages_json = '["pl","en"]'`); err != nil {
+		t.Fatalf("update target languages: %v", err)
+	}
+	flipped := u.preview(t, id, "1")
+	if flipped.Mux {
+		t.Errorf("after the target gained pl: Mux = true, want false")
+	}
+	if flipped.PreviewHash == preview.PreviewHash {
+		t.Errorf("preview_hash unchanged after the mux verdict flipped: %q", flipped.PreviewHash)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("apply = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "stale") {
+		t.Errorf("error = %q, want the stale-preview sentence", msg)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradeApplyRefusesAChangedDonorStream is the rewritten-donor case: same
+// index, same language, same old digest, but a worse codec/bitrate at the
+// index the operator previewed.
+func TestUpgradeApplyRefusesAChangedDonorStream(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	preview := u.preview(t, id, "1")
+	if preview.New.Codec != "eac3" || preview.New.BitrateBPS != 640000 {
+		t.Fatalf("preview.New = %+v, want the original eac3 640k stream", preview.New)
+	}
+
+	u.probeJSON = worseProbeJSON
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("apply = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "stale") {
+		t.Errorf("error = %q, want the stale-preview sentence", msg)
+	}
+	changed := u.preview(t, id, "1")
+	if changed.New.Codec != "ac3" || changed.New.BitrateBPS != 192000 {
+		t.Errorf("fresh preview = %+v, want the rewritten ac3 192k stream", changed.New)
+	}
+	if changed.PreviewHash == preview.PreviewHash {
+		t.Errorf("preview_hash unchanged after the donor stream changed: %q", changed.PreviewHash)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradePreviewConfirmsAnUntaggedDonorStream covers the only branch that
+// derives LanguageConfirmed: an untagged stream is refused without a language,
+// and a named one previews, applies, and records the confirmation with an empty
+// probed tag.
+func TestUpgradePreviewConfirmsAnUntaggedDonorStream(t *testing.T) {
+	u := newUpgradeFixture(t)
+	u.probeJSON = undProbeJSON
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview without language = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "no language tag") {
+		t.Errorf("error = %q, want the untagged-stream sentence", msg)
+	}
+
+	preview := u.preview(t, id, "1&language=pl")
+	if preview.Language != "pl" || preview.New.Language != "pl" || !preview.Mux {
+		t.Errorf("preview = %+v, want the confirmed pl stream muxing", preview)
+	}
+	rec = u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	_, selection := u.statusOf(t, id)
+	if len(selection) != 1 {
+		t.Fatalf("selection = %+v, want 1", selection)
+	}
+	if got := selection[0]; got.LangISO2 != "pl" || got.ProbedLangISO2 != "" || !got.LanguageConfirmed ||
+		got.ReplaceVaultTrackID != oldID || !got.Mux {
+		t.Errorf("selection = %+v, want pl confirmed from an untagged stream replacing %d", got, oldID)
+	}
+}
+
+// TestUpgradeApplyRefusesWhenTheRowLeftPendingApproval proves the apply is the
+// same guarded transition as approve: a row that moved on cannot be upgraded.
+func TestUpgradeApplyRefusesWhenTheRowLeftPendingApproval(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	preview := u.preview(t, id, "1")
+	if _, err := u.db.Exec(`UPDATE import_queue SET status = 'extracting' WHERE id = ?`, id); err != nil {
+		t.Fatalf("move row to extracting: %v", err)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("apply = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "no longer pending approval") {
+		t.Errorf("error = %q, want the pending-approval sentence", msg)
+	}
+	if status, selection := u.statusOf(t, id); status != "extracting" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want extracting and no selection", status, selection)
+	}
+}
+
+// TestUpgradePreviewListsOnlyCompletedAffectedTargets proves affected_targets
+// is the jobs that actually published the old track: a failed one and one
+// still muxing are not targets carrying the archaived bytes.
+func TestUpgradePreviewListsOnlyCompletedAffectedTargets(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	cacheID := u.cacheIDOf(t, id)
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	published := u.seedCompletedMuxJob(t, cacheID, oldID, "/media/Minions (2026).mkv")
+	u.seedMuxJob(t, cacheID, oldID, "/media/Minions failed.mkv", "failed")
+	u.seedMuxJob(t, cacheID, oldID, "/media/Minions muxing.mkv", "muxing")
+
+	preview := u.preview(t, id, "1")
+	if len(preview.AffectedTargets) != 1 {
+		t.Fatalf("affected_targets = %+v, want only the completed job", preview.AffectedTargets)
+	}
+	if got := preview.AffectedTargets[0]; got.JobID != published || got.Status != "completed" {
+		t.Errorf("affected target = %+v, want job %d completed", got, published)
+	}
+}
+
+// TestUpgradePreviewRefusesStreamsApproveWouldRefuse pins the two selection
+// verdicts the preview now shares with approve, before anything is written.
+func TestUpgradePreviewRefusesStreamsApproveWouldRefuse(t *testing.T) {
+	t.Run("commentary stream", func(t *testing.T) {
+		u := newUpgradeFixture(t)
+		u.probeJSON = commentaryProbeJSON
+		id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+		u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+		rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
+		}
+		if msg := errorMessage(t, rec); msg != "donor track 1 is commentary" {
+			t.Errorf("error = %q, want approve's commentary sentence", msg)
+		}
+	})
+
+	t.Run("language outside donor_languages", func(t *testing.T) {
+		u := newUpgradeFixture(t)
+		policy := settings.LanguagesPolicy{
+			DonorLanguages:          []string{"pl"},
+			TargetLanguages:         []string{"pl"},
+			ReferenceLanguages:      []string{"pl"},
+			OriginalLanguageFromArr: true,
+			PreferOriginalLanguage:  true,
+			ExportMode:              "rule_based",
+		}
+		raw, err := json.Marshal(policy)
+		if err != nil {
+			t.Fatalf("marshal policy: %v", err)
+		}
+		if err := u.settings.Set(context.Background(), settings.KeyLanguagesPolicy, raw); err != nil {
+			t.Fatalf("set policy: %v", err)
+		}
+		id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+		u.seedVaultTrack(t, "en", "Minions.en.mka", "en-sha", []byte("old english"))
+
+		rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=2")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
+		}
+		if msg := errorMessage(t, rec); msg != `donor language "en" is not in donor_languages` {
+			t.Errorf("error = %q, want approve's policy sentence", msg)
+		}
+		if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+			t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+		}
+	})
 }

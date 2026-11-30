@@ -275,6 +275,12 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 		if track.StreamIndex < 0 {
 			return fmt.Errorf("stream index must not be negative")
 		}
+		// Extraction skips a reuse entry but the vault hook replaces only what
+		// was extracted, so an entry naming both would silently write nothing
+		// and still birth a job from a track it never touched.
+		if track.ReuseVaultTrackID > 0 && track.ReplaceVaultTrackID > 0 {
+			return fmt.Errorf("track %d cannot both reuse and replace vault audio", track.StreamIndex)
+		}
 		chosen := strings.TrimSpace(track.LangISO2)
 		if chosen == "" {
 			return fmt.Errorf("track %d has no language", track.StreamIndex)

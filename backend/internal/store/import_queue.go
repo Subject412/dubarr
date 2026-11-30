@@ -267,19 +267,38 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 // must carry the operator's confirmation; without it the approval would archive
 // a language the file did not claim. An empty probed language needs no
 // confirmation: naming an untagged track is itself the operator's choice.
+//
+// The selection is also a set: a repeated stream index would stage and write the
+// same track twice, and the second write would trash the first's bytes, while a
+// second replacement id names an intent the hook only forwards once. Both are
+// refused here rather than left to whichever reader notices first.
 func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 	if len(tracks) == 0 {
 		return ErrImportCandidateNoTracks
 	}
+	seen := make(map[int]struct{}, len(tracks))
+	var replaceStream int
+	replaces := false
 	for _, track := range tracks {
 		if track.StreamIndex < 0 {
 			return fmt.Errorf("stream index must not be negative")
 		}
+		if _, duplicate := seen[track.StreamIndex]; duplicate {
+			return fmt.Errorf("stream index %d is selected twice", track.StreamIndex)
+		}
+		seen[track.StreamIndex] = struct{}{}
 		// Extraction skips a reuse entry but the vault hook replaces only what
 		// was extracted, so an entry naming both would silently write nothing
 		// and still birth a job from a track it never touched.
 		if track.ReuseVaultTrackID > 0 && track.ReplaceVaultTrackID > 0 {
 			return fmt.Errorf("track %d cannot both reuse and replace vault audio", track.StreamIndex)
+		}
+		if track.ReplaceVaultTrackID > 0 {
+			if replaces {
+				return fmt.Errorf("tracks %d and %d both replace vault audio; an upgrade replaces one track",
+					replaceStream, track.StreamIndex)
+			}
+			replaces, replaceStream = true, track.StreamIndex
 		}
 		chosen := strings.TrimSpace(track.LangISO2)
 		if chosen == "" {

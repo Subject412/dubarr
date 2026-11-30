@@ -987,6 +987,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				// writer swaps the bytes in place instead of archiving a second
 				// track for the same language (ADR-0015).
 				ReplaceTrackID: replaceTrackIDFor(job.SelectedTracks, track.StreamIndex),
+				// Actor and Reason stay empty: the approved queue row is the actor.
 			})
 			if err != nil {
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)

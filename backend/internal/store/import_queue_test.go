@@ -817,6 +817,69 @@ func TestApproveImportCandidateRefusesBothReuseAndReplace(t *testing.T) {
 	}
 }
 
+// TestApproveImportCandidateRefusesAnAmbiguousSelection pins the two selection
+// shapes the hook's per-stream lookup cannot survive: a repeated stream index
+// would write one track twice and trash the first bytes, and a second replace id
+// would name an intent that is never forwarded. Both refuse and leave the row
+// pending.
+func TestApproveImportCandidateRefusesAnAmbiguousSelection(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		tracks []ImportTrackSelection
+		want   string
+	}{
+		{
+			name: "duplicate stream index",
+			tracks: []ImportTrackSelection{
+				{StreamIndex: 1, LangISO2: "pl"},
+				{StreamIndex: 1, LangISO2: "en"},
+			},
+			want: "selected twice",
+		},
+		{
+			name: "two replacements",
+			tracks: []ImportTrackSelection{
+				{StreamIndex: 1, LangISO2: "pl", ReplaceVaultTrackID: 41},
+				{StreamIndex: 2, LangISO2: "en", ReplaceVaultTrackID: 42},
+			},
+			want: "both replace vault audio",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer s.Close()
+			if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+				t.Fatalf("RecordImportCandidate: %v", err)
+			}
+
+			err = s.ApproveImportCandidate(ctx, 1, ImportApproval{Tracks: tc.tracks})
+			if err == nil {
+				t.Fatal("ApproveImportCandidate = nil, want a refusal")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want it to name %q", err, tc.want)
+			}
+
+			var (
+				status string
+				raw    string
+			)
+			if err := s.DB.QueryRowContext(ctx,
+				`SELECT status, COALESCE(selected_exports_json, '') FROM import_queue WHERE id = 1`).
+				Scan(&status, &raw); err != nil {
+				t.Fatalf("read queue row: %v", err)
+			}
+			if status != string(ImportPendingApproval) || (raw != "" && raw != "[]") {
+				t.Errorf("after refusal: status=%q selection=%q, want pending_approval and no selection", status, raw)
+			}
+		})
+	}
+}
+
 // TestApproveImportCandidateRequiresConfirmationForAChangedLanguage pins the
 // store-side half of the approve boundary: a selection that overrides a
 // non-empty probed language is refused without the operator's confirmation, and

@@ -146,10 +146,23 @@ The origin of a Processing Gate criterion: `filename` (tags in the Target's base
 _Avoid_: gate mode
 
 **Eligibility Status**:
-A target's state, shown in the library as **Sync status**: **Ready** (`eligible` — all required criteria present), **Waiting for tag** (`waiting_for_tags` — criteria missing, blocked while enforced), or **No file** (`missing_target` — no target file found). A series row is an aggregate of its episodes and may also read **Partial** when at least one episode is eligible and at least one is not.
+A target's state, shown in the library as **Sync status**: **Ready** (`eligible` — all required criteria present), **Waiting for tag** (`waiting_for_tags` — criteria missing, blocked while enforced), or **No file** (`missing_target` — no target file found). A series row is an aggregate of its **monitored** episodes and may also read **Partial** when at least one is eligible and not all are, and **Nothing monitored** (`nothing_monitored`) when the series has no monitored episode at all.
 _Avoid_: tag status, eligibility
 
 ### Arr connections & library
+**Monitored**:
+
+The media manager's own flag, read at two separate levels that are never
+conflated: **episode monitored** is the episode's flag in Sonarr, **series
+monitored** is the series' own flag. Dubarr lists a series whenever Sonarr has
+it, whatever the series flag says, and filters only episodes, by their own flag.
+`arr_library_cache.monitored` holds a row's own level; `series_monitored` carries
+the series' flag alongside it on episode rows (NULL for movies). The library
+settings **Hide unmonitored episodes** and **Hide unmonitored movies** (both on
+by default, one per product under Sonarr and Radarr) decide what the lists show;
+a hidden movie still answers by id.
+_Avoid_: unwanted (the arr's decision, not Dubarr's), using the series flag for an episode
+
 
 **Draft Test**:
 A connection check run against the values currently typed into the form rather than the saved connection, so an operator can validate a base URL and API key before committing them. Nothing is persisted by a Draft Test.

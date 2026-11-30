@@ -21,16 +21,18 @@ export type LibraryKind = ArrConnectionKind
 export type LibraryEligibility = 'eligible' | 'waiting_for_tags' | 'missing_target'
 
 /**
- * The one vocabulary every surface shows for these states. `partial` is derived
- * by the series aggregate (some but not all episodes are eligible); it is never
- * stored, never sent by the movie or queue routes, and never a filter option.
- * The internal values stay as the gate defines them.
+ * The one vocabulary every surface shows for these states. `partial` and
+ * `nothing_monitored` are derived by the series aggregate (some but not all
+ * episodes eligible; no monitored episode at all); neither is ever stored,
+ * sent by the movie or queue routes, or offered as a filter. The internal
+ * values stay as the gate defines them.
  */
 const eligibilityLabels: Record<string, string> = {
   eligible: 'Ready',
   partial: 'Partial',
   waiting_for_tags: 'Waiting for tag',
   missing_target: 'No file',
+  nothing_monitored: 'Nothing monitored',
 }
 
 export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
@@ -116,9 +118,40 @@ export function eligibilityTone(status: string): BadgeTone {
       return 'warning'
     case 'missing_target':
       return 'danger'
+    case 'nothing_monitored':
+      // Neutral: nothing is wrong, there is simply nothing to report.
+      return 'neutral'
     default:
       return 'neutral'
   }
+}
+
+/**
+ * "8 of 8 ready": eligible episodes over the verdict's denominator. The
+ * denominator is `monitored_episode_count`, never the listed `episode_count` —
+ * counting hidden specials against the verdict is what made 8 of 8 ready read
+ * Partial.
+ */
+export function seriesReadiness(eligibleCount: number, monitoredCount: number): string {
+  return `${eligibleCount} of ${monitoredCount} ready`
+}
+
+/**
+ * "3 unmonitored episodes hidden" / "3 unmonitored episodes shown". The
+ * payload states it without the setting: `monitored_episode_count` always
+ * covers the whole series while `episode_count` lists only what the setting
+ * shows, so a listed count at or below the monitored one means the rest are
+ * hidden. Empty when nothing is unmonitored — there is no omission to state.
+ */
+export function unmonitoredEpisodesNote(
+  unmonitoredCount: number,
+  listedCount: number,
+  monitoredCount: number,
+): string {
+  if (unmonitoredCount <= 0) return ''
+  const state = listedCount <= monitoredCount ? 'hidden' : 'shown'
+  const noun = unmonitoredCount === 1 ? 'episode' : 'episodes'
+  return `${unmonitoredCount} unmonitored ${noun} ${state}`
 }
 
 /** Last path segment of an arr file path (either separator). */

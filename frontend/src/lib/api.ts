@@ -536,15 +536,32 @@ export type LibrarySeriesResource = {
   /** The arr root folder the last sync recorded ("" = no root matched). */
   root_folder_path?: string
   season_count?: number
+  /**
+   * The episodes this read lists: every one while unmonitored episodes are
+   * shown, only the monitored ones while they are hidden. Never the
+   * denominator of the verdict — `monitored_episode_count` is.
+   */
   episode_count?: number
   episode_file_count?: number
   /**
-   * Episodes whose own verdict is eligible. Together with `episode_count` this
-   * derives the series verdict: all eligible is `eligible`, some but not all is
-   * `partial`.
+   * The verdict's denominator: every episode of the series whose own monitored
+   * flag is true, whether the setting lists it or hides it. A series with no
+   * monitored episode is `nothing_monitored`.
+   */
+  monitored_episode_count?: number
+  /** Episodes whose own monitored flag is false — hidden, or listed and shown. */
+  unmonitored_episode_count?: number
+  /**
+   * Episodes that are eligible *and* monitored. Together with
+   * `monitored_episode_count` this derives the series verdict: all eligible is
+   * `eligible`, some but not all is `partial`, none monitored is
+   * `nothing_monitored`.
    */
   eligible_count?: number
-  /** The series verdict: `eligible`, `partial`, `waiting_for_tags` or `missing_target`. */
+  /**
+   * The series verdict: `eligible`, `partial`, `waiting_for_tags`,
+   * `missing_target` or `nothing_monitored`.
+   */
   eligibility?: string
   updated_at?: string
 }
@@ -558,6 +575,8 @@ export type LibrarySeasonStatistics = {
 
 export type LibrarySeasonResource = {
   season_number: number
+  /** The season's unmonitored episodes, listed or hidden. */
+  unmonitored_episode_count?: number
   statistics?: LibrarySeasonStatistics
 }
 
@@ -570,6 +589,8 @@ export type LibraryEpisodeResource = {
   season_number?: number
   episode_number?: number
   title?: string
+  /** The episode's own flag, never its series'. */
+  monitored?: boolean
   has_file?: boolean
   target_file_path?: string
   eligibility?: string
@@ -581,6 +602,11 @@ export type LibraryPagedResponse<T> = {
   /** Echoes the size actually applied after the server clamp. */
   pageSize?: number
   total?: number
+  /**
+   * Matching movies the setting is hiding; 0 when they are listed. The movies
+   * envelope only — the series payload names its hidden episodes per row.
+   */
+  unmonitored_total?: number
   items?: T[]
 }
 

@@ -368,6 +368,9 @@ export function MoviesTab({
 
   const first = (effectivePage - 1) * pageSize + 1
   const last = first + pageRows.length - 1
+  // The setting is a silent omission without this line: the server hides the
+  // rows and names the count on the envelope (ADR-0023).
+  const unmonitoredTotal = movies.data?.unmonitored_total ?? 0
 
   return (
     <div>
@@ -424,6 +427,12 @@ export function MoviesTab({
           Clear
         </Button>
       </div>
+
+      {unmonitoredTotal > 0 && (
+        <p className="mb-3 text-xs text-zinc-400" role="status">
+          {unmonitoredTotal} unmonitored {unmonitoredTotal === 1 ? 'movie' : 'movies'} hidden
+        </p>
+      )}
 
       <Card className="overflow-hidden">
         {movies.isLoading && <Spinner label="Loading library titles" />}

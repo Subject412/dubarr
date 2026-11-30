@@ -397,6 +397,46 @@ describe('library series drill-down (#56)', () => {
     expect(episodeCalls(fetchMock)).toHaveLength(1)
   })
 
+  it('reads a series with hidden specials as Ready over its monitored episodes', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      series: () => ({
+        page: 1,
+        pageSize: 50,
+        total: 1,
+        items: [
+          series({
+            season_count: 1,
+            episode_count: 8,
+            episode_file_count: 8,
+            monitored_episode_count: 8,
+            unmonitored_episode_count: 3,
+            eligible_count: 8,
+          }),
+        ],
+      }),
+      seasons: { '7': [season(1, 8, 8)] },
+    })
+    await openTvShows(user)
+
+    const row = (await screen.findByText('The Office')).closest('tr') as HTMLElement
+    // The verdict's denominator is the monitored count: 8 ready of 8, never 8
+    // of 11, and the three unmonitored specials are stated, not silently gone.
+    expect(within(row).getByText('Ready')).toBeInTheDocument()
+    expect(within(row).getByText('8 of 8 ready')).toBeInTheDocument()
+    expect(within(row).getByText('3 unmonitored episodes hidden')).toBeInTheDocument()
+    expect(screen.queryByText('Partial')).not.toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: /The Office/ }))
+
+    // The expanded tree keeps both the denominator and the omission.
+    expect(
+      await screen.findByRole('button', { name: /Season 1 — 8 of 8 episodes/ }),
+    ).toBeInTheDocument()
+    expect(screen.getAllByText('8 of 8 ready').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText('3 unmonitored episodes hidden').length).toBeGreaterThanOrEqual(2)
+  })
+
   it('says a series with no cached episodes has none yet, not that it failed', async () => {
     const user = userEvent.setup()
     mockLibrary({
@@ -620,13 +660,14 @@ describe('library TV rescans (U4)', () => {
 })
 
 describe('eligibility badge (#56)', () => {
-  it('uses the shared Ready / Partial / Waiting for tag / No file vocabulary', () => {
+  it('uses the shared Ready / Partial / Waiting for tag / No file / Nothing monitored vocabulary', () => {
     render(
       <div>
         <EligibilityBadge status="eligible" />
         <EligibilityBadge status="partial" />
         <EligibilityBadge status="waiting_for_tags" />
         <EligibilityBadge status="missing_target" />
+        <EligibilityBadge status="nothing_monitored" />
       </div>,
     )
 
@@ -634,6 +675,7 @@ describe('eligibility badge (#56)', () => {
     expect(screen.getByText('Partial')).toBeInTheDocument()
     expect(screen.getByText('Waiting for tag')).toBeInTheDocument()
     expect(screen.getByText('No file')).toBeInTheDocument()
+    expect(screen.getByText('Nothing monitored')).toBeInTheDocument()
   })
 
   it('shows a dash when the server sent no verdict instead of guessing one', () => {

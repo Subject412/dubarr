@@ -7,7 +7,13 @@ import { EligibilityBadge } from '../../components/library/EligibilityBadge'
 import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, api } from '../../lib/api'
 import { useArrConnections } from '../../lib/hooks'
-import { eligibilityLabel, OUTSIDE_ROOTS_LABEL, relativeTime } from '../../lib/library'
+import {
+  eligibilityLabel,
+  OUTSIDE_ROOTS_LABEL,
+  relativeTime,
+  seriesReadiness,
+  unmonitoredEpisodesNote,
+} from '../../lib/library'
 
 /** One labelled fact of the header; a missing value is a dash, never an empty cell. */
 function Fact({ label, children }: { label: string; children: ReactNode }) {
@@ -103,6 +109,14 @@ export function SonarrDetailPage() {
 
   const data = series.data
   const episodes = `${data.episode_file_count ?? 0} of ${data.episode_count ?? 0}`
+  const monitoredCount = data.monitored_episode_count ?? data.episode_count ?? 0
+  const readiness = seriesReadiness(data.eligible_count ?? 0, monitoredCount)
+  const unmonitoredNote = unmonitoredEpisodesNote(
+    data.unmonitored_episode_count ?? 0,
+    data.episode_count ?? 0,
+    monitoredCount,
+  )
+  const nothingMonitored = data.eligibility === 'nothing_monitored'
 
   return (
     <div>
@@ -133,11 +147,24 @@ export function SonarrDetailPage() {
           <Fact label="Monitored">{data.monitored ? 'Monitored' : 'Unmonitored'}</Fact>
           <Fact label="Availability">{data.available ? 'Available' : 'No file'}</Fact>
           <Fact label="Sync status">
-            <EligibilityBadge
-              status={data.eligibility}
-              title={`${data.eligible_count ?? 0} of ${data.episode_count ?? 0} episodes ready`}
-            />
+            <EligibilityBadge status={data.eligibility} title={readiness} />
             <span className="ml-1 text-zinc-400">{eligibilityLabel(data.eligibility ?? '')}</span>
+            {nothingMonitored ? (
+              <p className="mt-1 text-xs text-zinc-500">
+                No episode of this series is monitored in Sonarr, so Dubarr has no sync status to
+                report — change that in{' '}
+                <Link
+                  to="/settings?section=arr.sonarr"
+                  className="text-accent-400 hover:text-accent-300"
+                >
+                  Sonarr settings
+                </Link>
+                .
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-zinc-500">{readiness}</p>
+            )}
+            {unmonitoredNote && <p className="mt-0.5 text-xs text-zinc-400">{unmonitoredNote}</p>}
           </Fact>
           <Fact label="Episodes with a file">{episodes}</Fact>
           <Fact label="Seasons">{data.season_count ?? 0}</Fact>

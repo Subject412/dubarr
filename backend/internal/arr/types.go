@@ -27,6 +27,9 @@ type Tag struct {
 type Movie struct {
 	ID    int    `json:"id"`
 	Title string `json:"title"`
+	// TitleSlug is arr's titleSlug, the segment Radarr routes
+	// `/movie/:titleSlug` by. Empty when the instance omits it.
+	TitleSlug string `json:"titleSlug"`
 	// OriginalTitle is arr's originalTitle, empty when the instance omits it.
 	OriginalTitle    string   `json:"originalTitle"`
 	Year             int      `json:"year"`
@@ -48,6 +51,9 @@ type Movie struct {
 type Series struct {
 	ID    int    `json:"id"`
 	Title string `json:"title"`
+	// TitleSlug is arr's titleSlug, the segment Sonarr routes
+	// `/series/:titleSlug` by. Empty when the instance omits it.
+	TitleSlug string `json:"titleSlug"`
 	// OriginalTitle is arr's originalTitle, empty when the instance omits it.
 	OriginalTitle    string `json:"originalTitle"`
 	Year             int    `json:"year"`

@@ -80,6 +80,16 @@ func (h *harness) setRootFolderPath(t *testing.T, id int64, root string) {
 	}
 }
 
+// setTitleSlug stamps the arr title slug the mirror records, so the deep-link
+// field is read through the real store projection rather than hand-built JSON.
+func (h *harness) setTitleSlug(t *testing.T, id int64, slug string) {
+	t.Helper()
+	if _, err := h.db.DB.ExecContext(context.Background(),
+		`UPDATE arr_library_cache SET title_slug = ? WHERE id = ?`, slug, id); err != nil {
+		t.Fatalf("set title slug of row %d: %v", id, err)
+	}
+}
+
 // decodeObject decodes one JSON object body and fails the test on a bad body,
 // so the shape tests can assert on the top-level keys exactly.
 func decodeObject(t *testing.T, body []byte) map[string]json.RawMessage {
@@ -301,8 +311,8 @@ func TestMoviesRouteReturnsPagedResource(t *testing.T) {
 	assertKeys(t, "movie resource", items[0], []string{
 		"arr_id", "audio_languages", "available", "eligibility", "has_file", "id", "instance",
 		"instance_id", "monitored", "original_language", "original_title", "path",
-		"root_folder_path", "size_on_disk", "target_file_path", "title", "updated_at",
-		"video_codec", "year",
+		"root_folder_path", "size_on_disk", "target_file_path", "title", "title_slug",
+		"updated_at", "video_codec", "year",
 	})
 
 	var movie struct {
@@ -473,6 +483,7 @@ func TestMovieDetailRouteCarriesRootFolder(t *testing.T) {
 	radarr := h.insertInstance(t, "Radarr", "radarr", true)
 	id := h.insertHierarchyMovie(t, radarr, 42, "Spirited Away", "千と千尋の神隠し", 2001)
 	h.setRootFolderPath(t, id, "/media/movies")
+	h.setTitleSlug(t, id, "spirited-away-2001")
 
 	rec := h.get(fmt.Sprintf("/api/library/movies/%d", id))
 	if rec.Code != http.StatusOK {
@@ -482,13 +493,14 @@ func TestMovieDetailRouteCarriesRootFolder(t *testing.T) {
 	assertKeys(t, "movie detail", top, []string{
 		"arr_id", "audio_languages", "available", "eligibility", "has_file", "id", "instance",
 		"instance_id", "monitored", "original_language", "original_title", "path",
-		"root_folder_path", "size_on_disk", "target_file_path", "title", "updated_at",
-		"video_codec", "year",
+		"root_folder_path", "size_on_disk", "target_file_path", "title", "title_slug",
+		"updated_at", "video_codec", "year",
 	})
 	var movie struct {
 		ID             int64  `json:"id"`
 		ArrID          int64  `json:"arr_id"`
 		Title          string `json:"title"`
+		TitleSlug      string `json:"title_slug"`
 		RootFolderPath string `json:"root_folder_path"`
 	}
 	if err := json.Unmarshal(rawJSON(t, top), &movie); err != nil {
@@ -496,6 +508,9 @@ func TestMovieDetailRouteCarriesRootFolder(t *testing.T) {
 	}
 	if movie.ID != id || movie.ArrID != 42 || movie.Title != "Spirited Away" {
 		t.Errorf("detail identity = %+v, want the Spirited Away row", movie)
+	}
+	if movie.TitleSlug != "spirited-away-2001" {
+		t.Errorf("detail title_slug = %q, want spirited-away-2001", movie.TitleSlug)
 	}
 	if movie.RootFolderPath != "/media/movies" {
 		t.Errorf("detail root_folder_path = %q, want /media/movies", movie.RootFolderPath)
@@ -539,8 +554,11 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	h := newHarness(t)
 	sonarr := h.insertInstance(t, "Sonarr", "sonarr", true)
 	for episode := 1; episode <= 2; episode++ {
-		h.insertHierarchyEpisode(t, sonarr, 7, 2, episode, "The Office",
+		id := h.insertHierarchyEpisode(t, sonarr, 7, 2, episode, "The Office",
 			fmt.Sprintf("/media/tv/s02e%d.mkv", episode), "eligible")
+		if episode == 1 {
+			h.setTitleSlug(t, id, "the-office")
+		}
 	}
 	h.insertHierarchyEpisode(t, sonarr, 7, 2, 3, "The Office", "", "waiting_for_tags")
 
@@ -561,7 +579,7 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	assertKeys(t, "series resource", seriesItems[0], []string{
 		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
 		"instance", "instance_id", "monitored", "original_language", "path", "root_folder_path",
-		"season_count", "title", "updated_at", "year",
+		"season_count", "title", "title_slug", "updated_at", "year",
 	})
 
 	var series struct {
@@ -569,6 +587,7 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		InstanceID       int64  `json:"instance_id"`
 		Instance         string `json:"instance"`
 		Title            string `json:"title"`
+		TitleSlug        string `json:"title_slug"`
 		Year             int    `json:"year"`
 		Path             string `json:"path"`
 		SeasonCount      int    `json:"season_count"`
@@ -584,6 +603,9 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	if series.ID != 7 || series.InstanceID != sonarr || series.Instance != "Sonarr" ||
 		series.Title != "The Office" || series.Year != 2005 {
 		t.Errorf("series identity = %+v", series)
+	}
+	if series.TitleSlug != "the-office" {
+		t.Errorf("series title_slug = %q, want the-office", series.TitleSlug)
 	}
 	if series.Path != "/media/tv/The Office" {
 		t.Errorf("series path = %q", series.Path)
@@ -607,7 +629,7 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	assertKeys(t, "series header", decodeObject(t, headerRec.Body.Bytes()), []string{
 		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
 		"instance", "instance_id", "monitored", "original_language", "path", "root_folder_path",
-		"season_count", "title", "updated_at", "year",
+		"season_count", "title", "title_slug", "updated_at", "year",
 	})
 
 	// Seasons route: {items: SeasonResource[]} with nested statistics.

@@ -22,8 +22,9 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 /**
  * One Sonarr series (#193). The id is Sonarr's own series id, which is what the
  * aggregate row and the rescan route address — there is no separate cache id on
- * a series row. (Sonarr's UI routes by slug, so "Open in Sonarr" links to the
- * connection's base URL rather than a guessed `/series/{id}` page.)
+ * a series row. "Open in Sonarr" links the connection's base URL plus the
+ * series' mirrored titleSlug (`/series/:titleSlug`); a legacy row without one
+ * falls back to the base URL.
  *
  * A missing series is a 404 card, never a blank page.
  */
@@ -116,7 +117,14 @@ export function SonarrDetailPage() {
           ]
             .filter(Boolean)
             .join(' · ')}
-          actions={<ArrActions kind="sonarr" rescanId={data.id} baseUrl={baseUrl} />}
+          actions={
+            <ArrActions
+              kind="sonarr"
+              rescanId={data.id}
+              baseUrl={baseUrl}
+              titleSlug={data.title_slug}
+            />
+          }
         />
       </div>
       <Card>

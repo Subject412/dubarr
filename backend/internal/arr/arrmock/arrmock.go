@@ -63,6 +63,7 @@ type Language struct {
 type Movie struct {
 	ID               int        `json:"id"`
 	Title            string     `json:"title"`
+	TitleSlug        string     `json:"titleSlug,omitempty"`
 	OriginalTitle    string     `json:"originalTitle,omitempty"`
 	Year             int        `json:"year"`
 	TmdbID           int        `json:"tmdbId"`
@@ -80,6 +81,7 @@ type Movie struct {
 type Series struct {
 	ID               int      `json:"id"`
 	Title            string   `json:"title"`
+	TitleSlug        string   `json:"titleSlug,omitempty"`
 	OriginalTitle    string   `json:"originalTitle,omitempty"`
 	Year             int      `json:"year"`
 	TvdbID           int      `json:"tvdbId"`

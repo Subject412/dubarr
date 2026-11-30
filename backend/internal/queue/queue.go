@@ -84,6 +84,8 @@ type Service struct {
 //	POST /api/queue/{id}/reject     pending_approval -> ignored
 //	POST /api/queue/{id}/dismiss    failed -> failed with dismissed_at set, so
 //	                                the donor list stops showing it
+//	POST /api/queue/{id}/requeue    extracting -> pending_approval, so the
+//	                                extraction can be approved again
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
@@ -114,6 +116,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/approve", admin(svc.handleApprove))
 	mux.Handle("POST /api/queue/{id}/reject", admin(svc.handleReject))
 	mux.Handle("POST /api/queue/{id}/dismiss", admin(svc.handleDismiss))
+	mux.Handle("POST /api/queue/{id}/requeue", admin(svc.handleRequeue))
 	mux.Handle("POST /api/queue/{id}/identify", admin(svc.handleIdentify))
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	return svc
@@ -483,6 +486,11 @@ func writeQueueMutationError(w http.ResponseWriter, err error, message string) {
 		writeError(w, http.StatusConflict, "select at least one donor track")
 	case errors.Is(err, store.ErrImportCandidateState):
 		writeError(w, http.StatusConflict, "queue item is no longer pending approval")
+	case errors.Is(err, store.ErrImportExtractionState):
+		// Requeue asks to withdraw a running extraction. A completed or failed
+		// row is one whose extraction has already ended, so the request cannot
+		// apply; this is a conflict, not a server fault.
+		writeError(w, http.StatusConflict, "queue item has already finished extracting")
 	case errors.Is(err, store.ErrImportCandidateMatchMismatch):
 		writeError(w, http.StatusConflict, "library target does not match the queue item's matched library")
 	default:
@@ -556,6 +564,46 @@ func (s *Service) handleDismiss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportFailed)})
+}
+
+// handleRequeue withdraws an approved extraction before it finishes:
+// extracting -> pending_approval, so the operator can approve the row again
+// with a different selection. The old selection is overwritten by that next
+// approval; requeue itself only moves the status.
+//
+// A row that is already pending_approval is answered 200 with its status and
+// no write: requeue asks for a row in the approval queue, and the row already
+// is one (the transition table has no pending -> pending move). completed,
+// failed and ignored are terminal and answer 409 with the row left in its
+// current status; an unknown id is a 404.
+func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid queue id")
+		return
+	}
+	summary, found, err := s.store.ImportCandidateSummaryByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the queue item")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "queue item not found")
+		return
+	}
+	if summary.Status == string(store.ImportPendingApproval) {
+		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: summary.Status})
+		return
+	}
+	if err := s.store.RequeueImportCandidate(r.Context(), id); err != nil {
+		writeQueueMutationError(w, err, "could not update the queue item")
+		return
+	}
+	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

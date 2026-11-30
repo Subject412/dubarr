@@ -39,12 +39,16 @@
 // exactly the entries that are not a reuse, re-probes the donor, and fails the
 // row clearly when a recorded index is gone or its language changed. There is no
 // export-policy fallback. Reuse entries are not extracted: the vault hook births
-// the mux job from the existing vault track. mkvmerge's audio-only ids are paired
-// with the probed audio tracks positionally — never through ffprobe's
-// container-wide stream index, which a video stream shifts. Each extracted file
-// is re-probed: codec and channel count must match the donor track and the
+// the mux job from the existing vault track. The extraction tool follows the
+// donor's probe result, never its filename: Matroska/WebM (ffprobe format_name
+// "matroska,webm") stays on mkvextract, whose audio-only ids are paired with the
+// probed audio tracks positionally — never through ffprobe's container-wide
+// stream index, which a video stream shifts — while every other container is
+// copied stream-by-stream with ffmpeg -map 0:<index> -c copy into the same
+// .mka shape. mkvmerge's audio-count cross-check is Matroska-only. Each extracted
+// file is re-probed: codec and channel count must match the donor track and the
 // duration must stay within DurationTolerance of that track's own donor duration
-// (mkvmerge's per-track duration, falling back to the container duration when the
-// file carries none). The worker is serialized (concurrency 1) and reaps staging
+// (a per-track duration, falling back to the container duration when the file
+// carries none). The worker is serialized (concurrency 1) and reaps staging
 // directories left behind by a previous boot at startup.
 package extract

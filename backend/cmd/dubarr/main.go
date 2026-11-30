@@ -983,6 +983,11 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				DurationMS:        track.Duration.Milliseconds(),
 				SourceReleaseName: job.Filename,
 				ImportQueueID:     job.ID,
+				// A manual upgrade records the row it replaces at approval; the
+				// writer swaps the bytes in place instead of archiving a second
+				// track for the same language (ADR-0015).
+				ReplaceTrackID: replaceTrackIDFor(job.SelectedTracks, track.StreamIndex),
+				// Actor and Reason stay empty: the approved queue row is the actor.
 			})
 			if err != nil {
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
@@ -1041,6 +1046,17 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		}
 		return nil
 	}
+}
+
+// replaceTrackIDFor returns the vault track the operator chose to replace for
+// this stream, or 0 when the approval is an ordinary archive.
+func replaceTrackIDFor(tracks []store.ImportTrackSelection, streamIndex int) int64 {
+	for i := range tracks {
+		if tracks[i].StreamIndex == streamIndex {
+			return tracks[i].ReplaceVaultTrackID
+		}
+	}
+	return 0
 }
 
 // muxSelection returns the one selection entry marked for muxing, or nil for an

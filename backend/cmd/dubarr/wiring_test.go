@@ -1261,6 +1261,237 @@ func buildWiringMKV(t *testing.T, dir, name string) string {
 	return out
 }
 
+// TestReplaceTrackIDForMatchesTheStream is the wiring half of a manual upgrade:
+// the approval records the row to replace on the selection entry for one stream,
+// and only that stream's write carries it. Every other stream, and every
+// ordinary archive, passes 0 so the writer keeps the write-once path.
+func TestReplaceTrackIDForMatchesTheStream(t *testing.T) {
+	tracks := []store.ImportTrackSelection{
+		{StreamIndex: 1, LangISO2: "pl", ReplaceVaultTrackID: 42},
+		{StreamIndex: 2, LangISO2: "en"},
+	}
+	if got := replaceTrackIDFor(tracks, 1); got != 42 {
+		t.Errorf("replaceTrackIDFor(stream 1) = %d, want 42", got)
+	}
+	if got := replaceTrackIDFor(tracks, 2); got != 0 {
+		t.Errorf("replaceTrackIDFor(stream 2) = %d, want 0", got)
+	}
+	if got := replaceTrackIDFor(tracks, 9); got != 0 {
+		t.Errorf("replaceTrackIDFor(absent stream 9) = %d, want 0", got)
+	}
+
+	archive := []store.ImportTrackSelection{
+		{StreamIndex: 0, LangISO2: "pl"},
+		{StreamIndex: 1, LangISO2: "en"},
+	}
+	for _, stream := range []int{0, 1} {
+		if got := replaceTrackIDFor(archive, stream); got != 0 {
+			t.Errorf("ordinary archive stream %d = %d, want 0", stream, got)
+		}
+	}
+	if got := replaceTrackIDFor(nil, 0); got != 0 {
+		t.Errorf("no selection = %d, want 0", got)
+	}
+}
+
+// TestVaultHookReplacesTheChosenTrackInPlace is #130's end-to-end proof at the
+// hook: an approval carrying ReplaceVaultTrackID reaches vault.Writer, so a
+// second pass over the same language keeps the audio_tracks row and its path,
+// records the swap and parks the previous bytes in the audited trash instead of
+// archiving a second track. A plain selection still archives a new row.
+func TestVaultHookReplacesTheChosenTrackInPlace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(ctx, dir); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	mediaDir := filepath.Join(dir, "media")
+	movieFolder := filepath.Join(mediaDir, "Shrek (2001)")
+	vaultDir := filepath.Join(dir, "vault")
+	workDir := filepath.Join(dir, "work")
+	for _, p := range []string{movieFolder, vaultDir, workDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	storageRaw, err := json.Marshal(settings.StoragePaths{VaultDir: vaultDir, WorkDir: workDir})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
+	}
+	seedLibraryRoot(t, st, "movie", mediaDir)
+	target := filepath.Join(movieFolder, "Shrek.mkv")
+	if err := os.WriteFile(target, []byte("target"), 0o644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	res, err := st.DB.ExecContext(ctx,
+		`INSERT INTO import_queue (source_file_path, filename, file_size, status)
+		 VALUES ('/w/donor.mkv', 'donor.mkv', 1024, 'extracting')`)
+	if err != nil {
+		t.Fatalf("insert the approving queue row: %v", err)
+	}
+	queueID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("queue id: %v", err)
+	}
+
+	job := store.ImportExtractionJob{
+		ID: queueID, Filename: "Shrek (2001) PL.DUB.mkv", MediaType: "movie",
+		Title: "Shrek", Year: 2001,
+		TargetVideoPath: target,
+		MediaFolderPath: movieFolder,
+	}
+	writer, err := vault.New(vault.Dependencies{Store: st, Settings: ss, DataDir: dir})
+	if err != nil {
+		t.Fatalf("vault.New: %v", err)
+	}
+	hook := newVaultHook(writer, st, ss)
+	stagedDir := filepath.Join(workDir, "extract", "1")
+	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+		t.Fatalf("mkdir staging: %v", err)
+	}
+	stage := func(name, content string) string {
+		t.Helper()
+		// The writer removes an emptied import directory, so each pass re-creates it.
+		if err := os.MkdirAll(stagedDir, 0o700); err != nil {
+			t.Fatalf("mkdir staging: %v", err)
+		}
+		path := filepath.Join(stagedDir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write staged %s: %v", name, err)
+		}
+		return path
+	}
+	track := extract.StagedTrack{
+		StreamIndex: 5, Language: "pol", Variant: "dubbing", Codec: "ac3",
+		Channels: "2.0", ChannelCount: 2, Duration: time.Second,
+	}
+
+	// A plain selection archives a new row; the second pass replaces it.
+	oldContent := "old ac3 polish dub"
+	first := track
+	first.Path = stage("old.pl.mka", oldContent)
+	job.SelectedTracks = []store.ImportTrackSelection{{StreamIndex: 5, LangISO2: "pl"}}
+	if err := hook(ctx, job, []extract.StagedTrack{first}); err != nil {
+		t.Fatalf("vault hook (archive): %v", err)
+	}
+
+	var (
+		oldID    int64
+		oldPath  string
+		oldSHA   string
+		trackCnt int
+	)
+	if err := st.DB.QueryRowContext(ctx, `SELECT count(*) FROM audio_tracks`).Scan(&trackCnt); err != nil {
+		t.Fatalf("count audio_tracks: %v", err)
+	}
+	if trackCnt != 1 {
+		t.Fatalf("audio_tracks rows after the archive = %d, want 1", trackCnt)
+	}
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT id, file_path, sha256 FROM audio_tracks`).Scan(&oldID, &oldPath, &oldSHA); err != nil {
+		t.Fatalf("read the archived track: %v", err)
+	}
+	oldDigest := sha256.Sum256([]byte(oldContent))
+	if hex.EncodeToString(oldDigest[:]) != oldSHA {
+		t.Fatalf("archived sha256 = %s, want the old bytes' digest", oldSHA)
+	}
+
+	newContent := "better ac3 polish dub"
+	second := track
+	second.Path = stage("new.pl.mka", newContent)
+	job.SelectedTracks = []store.ImportTrackSelection{{
+		StreamIndex: 5, LangISO2: "pl", ReplaceVaultTrackID: oldID,
+	}}
+	if err := hook(ctx, job, []extract.StagedTrack{second}); err != nil {
+		t.Fatalf("vault hook (replace): %v", err)
+	}
+
+	newDigest := sha256.Sum256([]byte(newContent))
+	wantNewSHA := hex.EncodeToString(newDigest[:])
+	var (
+		gotID   int64
+		gotPath string
+		gotSHA  string
+	)
+	if err := st.DB.QueryRowContext(ctx, `SELECT count(*) FROM audio_tracks`).Scan(&trackCnt); err != nil {
+		t.Fatalf("count audio_tracks: %v", err)
+	}
+	if trackCnt != 1 {
+		t.Fatalf("audio_tracks rows after the replacement = %d, want the same row", trackCnt)
+	}
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT id, file_path, sha256 FROM audio_tracks`).Scan(&gotID, &gotPath, &gotSHA); err != nil {
+		t.Fatalf("read the replaced track: %v", err)
+	}
+	if gotID != oldID || gotPath != oldPath {
+		t.Errorf("replacement row = (%d, %q), want the kept identity (%d, %q)", gotID, gotPath, oldID, oldPath)
+	}
+	if gotSHA != wantNewSHA {
+		t.Errorf("track sha256 = %s, want the new bytes' digest %s", gotSHA, wantNewSHA)
+	}
+	archived, err := os.ReadFile(filepath.Join(vaultDir, oldPath))
+	if err != nil {
+		t.Fatalf("read the vault file: %v", err)
+	}
+	if string(archived) != newContent {
+		t.Errorf("vault file = %q, want the new bytes", archived)
+	}
+
+	var (
+		auditTrack, auditQueue int64
+		trashPath              string
+		oldSHA256, newSHA256   string
+		auditStatus            string
+		actor, reason          string
+	)
+	rows, err := st.DB.QueryContext(ctx,
+		`SELECT COALESCE(track_id, 0), COALESCE(import_queue_id, 0), trash_path,
+		        old_sha256, new_sha256, status, COALESCE(actor, ''), COALESCE(reason, '')
+		   FROM vault_replacements`)
+	if err != nil {
+		t.Fatalf("read vault_replacements: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("vault_replacements has no audit row for the swap")
+	}
+	if err := rows.Scan(&auditTrack, &auditQueue, &trashPath, &oldSHA256, &newSHA256,
+		&auditStatus, &actor, &reason); err != nil {
+		t.Fatalf("scan vault_replacements: %v", err)
+	}
+	if rows.Next() {
+		t.Error("vault_replacements has more than one audit row for one swap")
+	}
+	if auditTrack != oldID || auditQueue != queueID || auditStatus != "completed" {
+		t.Errorf("audit = (track %d, queue %d, %s), want (%d, %d, completed)",
+			auditTrack, auditQueue, auditStatus, oldID, queueID)
+	}
+	if oldSHA256 != oldSHA || newSHA256 != wantNewSHA {
+		t.Errorf("audit digests = (%s, %s), want (%s, %s)", oldSHA256, newSHA256, oldSHA, wantNewSHA)
+	}
+	// actor/reason stay NULL: the queue row is the record of who approved.
+	if actor != "" || reason != "" {
+		t.Errorf("audit actor/reason = (%q, %q), want NULL", actor, reason)
+	}
+	oldBytes, err := os.ReadFile(filepath.Join(vaultDir, filepath.FromSlash(trashPath)))
+	if err != nil {
+		t.Fatalf("read the trashed bytes: %v", err)
+	}
+	if string(oldBytes) != oldContent {
+		t.Errorf("trash holds %q, want the previous bytes", oldBytes)
+	}
+}
+
 // TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle is #192.2 at the
 // consumer: two Sonarr instances disagree about S01E02's title, the queue row
 // is matched to the second instance's cache row, and the archived stem carries

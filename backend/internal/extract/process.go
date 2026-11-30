@@ -103,61 +103,30 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 	}
 	w.debugf("extract: job %d selected %d of %d donor track(s)", job.ID, len(tracks), len(media.Tracks))
 
-	mkvTracks, err := w.audioTracks(ctx, donor)
+	staged, err = w.extractSelected(ctx, job, donor, jobDir, media, tracks)
 	if err != nil {
 		return nil, err
 	}
-	if len(mkvTracks) != len(media.Tracks) {
-		return nil, fmt.Errorf("extract: donor %s: mkvmerge reports %d audio tracks, probe reports %d",
-			donor, len(mkvTracks), len(media.Tracks))
-	}
+	ok = true
+	return staged, nil
+}
 
-	bin, err := w.mkvextractBinary()
+// extractSelected extracts and validates the selected tracks with the tool the
+// donor's container requires. The branch reads the probe result, never the file
+// name: an MP4 named .mkv (or the reverse) is exactly the misclassification a
+// filename check would make.
+func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtractionJob, donor, jobDir string, media *probe.MediaInfo, tracks []selectedTrack) ([]StagedTrack, error) {
+	base := strings.TrimSuffix(job.Filename, filepath.Ext(job.Filename))
+	var outputs []string
+	var durations []time.Duration
+	var err error
+	if isMatroskaFormat(media.Format) {
+		outputs, durations, err = w.extractMatroska(ctx, donor, jobDir, base, media, tracks)
+	} else {
+		outputs, durations, err = w.extractWithFFmpeg(ctx, donor, jobDir, base, media, tracks)
+	}
 	if err != nil {
 		return nil, err
-	}
-	base := strings.TrimSuffix(job.Filename, filepath.Ext(job.Filename))
-	args := []string{"tracks", donor}
-	outputs := make([]string, 0, len(tracks))
-	durations := make([]time.Duration, 0, len(tracks))
-	for _, track := range tracks {
-		// mkvmerge's audio ids are not ffprobe stream indices: the video stream
-		// shifts every container index. Pair the probed track with the mkvmerge
-		// entry at the same position among the audio streams instead.
-		pos, err := audioPosition(media.Tracks, track.Track.Index)
-		if err != nil {
-			return nil, fmt.Errorf("extract: donor %s: %w", donor, err)
-		}
-		lang := track.Language
-		if lang == "" {
-			lang = "und"
-		}
-		out := filepath.Join(jobDir, fmt.Sprintf("%s.%s.%d.mka", base, lang, track.Track.Index))
-		args = append(args, fmt.Sprintf("%d:%s", mkvTracks[pos].ID, out))
-		outputs = append(outputs, out)
-		// Validate against this track's own donor duration: donor audio tracks
-		// may differ in length, so the container duration is only a fallback.
-		// Prefer ffprobe's per-stream duration; mkvmerge's per-track value (when
-		// its JSON reports one, mkvmerge >= 86) follows. Older mkvmerge omits
-		// per-track statistics entirely, so measure that track directly.
-		duration := track.Track.Duration
-		if duration <= 0 {
-			duration = mkvTracks[pos].Duration
-		}
-		if duration <= 0 {
-			measured, merr := w.measureDonorTrack(ctx, donor, mkvTracks[pos].ID)
-			if merr != nil {
-				return nil, fmt.Errorf("extract: donor %s track %d: %w", donor, mkvTracks[pos].ID, merr)
-			}
-			duration = measured
-		}
-		if duration <= 0 {
-			duration = media.Duration
-		}
-		durations = append(durations, duration)
-	}
-	if outp, err := w.run(ctx, bin, args...); err != nil {
-		return nil, fmt.Errorf("extract: mkvextract %s: %w: %s", donor, err, firstLine(outp))
 	}
 
 	for i, out := range outputs {
@@ -166,7 +135,7 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 		}
 	}
 
-	staged = make([]StagedTrack, 0, len(outputs))
+	staged := make([]StagedTrack, 0, len(outputs))
 	for i, out := range outputs {
 		info, err := w.prober.Probe(ctx, out)
 		if err != nil {
@@ -187,8 +156,121 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 			Duration:     info.Duration,
 		})
 	}
-	ok = true
 	return staged, nil
+}
+
+// isMatroskaFormat reports whether ffprobe's format_name names the Matroska
+// family (Matroska and its WebM subset), the only containers mkvextract reads.
+// ffprobe joins names with commas ("matroska,webm"), so every token is checked.
+func isMatroskaFormat(format string) bool {
+	for _, name := range strings.Split(format, ",") {
+		switch strings.TrimSpace(name) {
+		case "matroska", "webm":
+			return true
+		}
+	}
+	return false
+}
+
+// stagedTrackPath is the output name shared by both extraction paths:
+// <base>.<language>.<stream index>.mka. An unset language falls back to "und"
+// so the staged file is always well formed.
+func stagedTrackPath(jobDir, base string, track selectedTrack) string {
+	lang := track.Language
+	if lang == "" {
+		lang = "und"
+	}
+	return filepath.Join(jobDir, fmt.Sprintf("%s.%s.%d.mka", base, lang, track.Track.Index))
+}
+
+// extractMatroska extracts Matroska/WebM donors with mkvextract. mkvmerge also
+// identifies the donor here: its audio ids address mkvextract's output, and the
+// audio-count comparison catches a donor whose streams ffprobe and mkvtoolnix
+// disagree on. That identification is Matroska-only and must not run for other
+// containers.
+func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack) ([]string, []time.Duration, error) {
+	mkvTracks, err := w.audioTracks(ctx, donor)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(mkvTracks) != len(media.Tracks) {
+		return nil, nil, fmt.Errorf("extract: donor %s: mkvmerge reports %d audio tracks, probe reports %d",
+			donor, len(mkvTracks), len(media.Tracks))
+	}
+
+	bin, err := w.mkvextractBinary()
+	if err != nil {
+		return nil, nil, err
+	}
+	args := []string{"tracks", donor}
+	outputs := make([]string, 0, len(tracks))
+	durations := make([]time.Duration, 0, len(tracks))
+	for _, track := range tracks {
+		// mkvmerge's audio ids are not ffprobe stream indices: the video stream
+		// shifts every container index. Pair the probed track with the mkvmerge
+		// entry at the same position among the audio streams instead.
+		pos, err := audioPosition(media.Tracks, track.Track.Index)
+		if err != nil {
+			return nil, nil, fmt.Errorf("extract: donor %s: %w", donor, err)
+		}
+		out := stagedTrackPath(jobDir, base, track)
+		args = append(args, fmt.Sprintf("%d:%s", mkvTracks[pos].ID, out))
+		outputs = append(outputs, out)
+		// Validate against this track's own donor duration: donor audio tracks
+		// may differ in length, so the container duration is only a fallback.
+		// Prefer ffprobe's per-stream duration; mkvmerge's per-track value (when
+		// its JSON reports one, mkvmerge >= 86) follows. Older mkvmerge omits
+		// per-track statistics entirely, so measure that track directly.
+		duration := track.Track.Duration
+		if duration <= 0 {
+			duration = mkvTracks[pos].Duration
+		}
+		if duration <= 0 {
+			measured, merr := w.measureDonorTrack(ctx, donor, mkvTracks[pos].ID)
+			if merr != nil {
+				return nil, nil, fmt.Errorf("extract: donor %s track %d: %w", donor, mkvTracks[pos].ID, merr)
+			}
+			duration = measured
+		}
+		if duration <= 0 {
+			duration = media.Duration
+		}
+		durations = append(durations, duration)
+	}
+	if outp, err := w.run(ctx, bin, args...); err != nil {
+		return nil, nil, fmt.Errorf("extract: mkvextract %s: %w: %s", donor, err, firstLine(outp))
+	}
+	return outputs, durations, nil
+}
+
+// extractWithFFmpeg copies each selected audio stream out of a non-Matroska
+// donor (MP4/M4A/MOV and friends) into the same .mka staging shape mkvextract
+// produces. The stream is remuxed, never re-encoded: -c copy keeps the donor
+// codec and channel count so validateExtraction checks the same facts on both
+// paths. ffprobe remains the source of the stream index, duration and language.
+func (w *Worker) extractWithFFmpeg(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack) ([]string, []time.Duration, error) {
+	bin, err := w.ffmpegBinary()
+	if err != nil {
+		return nil, nil, err
+	}
+	outputs := make([]string, 0, len(tracks))
+	durations := make([]time.Duration, 0, len(tracks))
+	for _, track := range tracks {
+		out := stagedTrackPath(jobDir, base, track)
+		args := []string{"-nostdin", "-i", donor, "-map", fmt.Sprintf("0:%d", track.Track.Index), "-c", "copy", out}
+		if outp, err := w.run(ctx, bin, args...); err != nil {
+			return nil, nil, fmt.Errorf("extract: ffmpeg %s: %w: %s", donor, err, firstLine(outp))
+		}
+		outputs = append(outputs, out)
+		// Non-Matroska containers often omit per-stream duration; the container
+		// duration is the only fallback and the tolerance absorbs the padding.
+		duration := track.Track.Duration
+		if duration <= 0 {
+			duration = media.Duration
+		}
+		durations = append(durations, duration)
+	}
+	return outputs, durations, nil
 }
 
 // trackLanguage is the token the vault uses to name the archived file: the
@@ -450,6 +532,10 @@ func (w *Worker) mkvmergeBinary() (string, error) {
 
 func (w *Worker) mkvextractBinary() (string, error) {
 	return resolveTool(w.mkvextract, "mkvextract")
+}
+
+func (w *Worker) ffmpegBinary() (string, error) {
+	return resolveTool(w.ffmpeg, "ffmpeg")
 }
 
 func resolveTool(pinned, name string) (string, error) {

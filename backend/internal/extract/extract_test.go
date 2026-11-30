@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,26 @@ func buildTracksDonor(t *testing.T, dir, name string, withVideo bool, tracks ...
 		t.Fatalf("mkvmerge donor: %v: %s", err, outp)
 	}
 	return filepath.Join(dir, name)
+}
+
+// buildMP4Donor renders an MP4 with one AAC audio track, the common WEB-DL
+// donor shape issue #212 reported (no video needed to exercise extraction).
+func buildMP4Donor(t *testing.T, dir, name, lang string, seconds float64, channels int) string {
+	t.Helper()
+	ffmpeg := tool(t, "ffmpeg")
+	out := filepath.Join(dir, name)
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%g", seconds),
+		"-ac", strconv.Itoa(channels),
+		"-c:a", "aac", "-b:a", "128k",
+		"-metadata:s:a:0", "language=" + lang,
+		out,
+	}
+	if outp, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg mp4 donor: %v: %s", err, outp)
+	}
+	return out
 }
 
 type harness struct {
@@ -734,5 +755,170 @@ func TestValidateExtractionRejectsMismatch(t *testing.T) {
 	}
 	if err := validateExtraction(h.ctx, h.worker.prober, out, donor, info.Duration+DurationTolerance+time.Second); err == nil {
 		t.Error("duration mismatch accepted")
+	}
+}
+
+// TestExtractionCopiesNonMatroskaDonorStream covers issue #212: an MP4 donor
+// must never reach mkvextract. The selected stream is copied, not re-encoded,
+// and the staged track carries the same shape the Matroska path produces. The
+// language here is "und" because extraction stores the language the selection
+// chose; approval normally names an und track before it reaches this point.
+func TestExtractionCopiesNonMatroskaDonorStream(t *testing.T) {
+	h := newHarness(t)
+	donor := buildMP4Donor(t, t.TempDir(), "Movie 2026 PL.DUB.mp4", "und", 2, 2)
+	media, err := h.worker.prober.Probe(h.ctx, donor)
+	if err != nil {
+		t.Fatalf("probe donor: %v", err)
+	}
+	if len(media.Tracks) != 1 {
+		t.Fatalf("donor audio tracks = %d, want 1", len(media.Tracks))
+	}
+	if isMatroskaFormat(media.Format) {
+		t.Fatalf("probe format = %q, want a non-Matroska container", media.Format)
+	}
+	want := media.Tracks[0]
+	jobDir := t.TempDir()
+	staged, err := h.worker.extractSelected(h.ctx,
+		store.ImportExtractionJob{ID: 1, Filename: filepath.Base(donor), SourceFilePath: donor},
+		donor, jobDir, media,
+		[]selectedTrack{{Track: want, Language: "und"}})
+	if err != nil {
+		t.Fatalf("extractSelected: %v", err)
+	}
+	if len(staged) != 1 {
+		t.Fatalf("staged tracks = %d, want 1", len(staged))
+	}
+	got := staged[0]
+	if got.Language != "und" {
+		t.Errorf("staged Language = %q, want und", got.Language)
+	}
+	if name := filepath.Base(got.Path); !strings.Contains(name, ".und.") {
+		t.Errorf("staged file = %q, want the .und. staged name", name)
+	}
+	if got.Codec != want.Codec || got.ChannelCount != want.Channels {
+		t.Errorf("staged codec/channels = %s/%d, want %s/%d", got.Codec, got.ChannelCount, want.Codec, want.Channels)
+	}
+	donorDuration := want.Duration
+	if donorDuration <= 0 {
+		donorDuration = media.Duration
+	}
+	if delta := got.Duration - donorDuration; delta > DurationTolerance || delta < -DurationTolerance {
+		t.Errorf("staged duration = %v, want %v (±%v)", got.Duration, donorDuration, DurationTolerance)
+	}
+}
+
+// TestExtractionKeepsMKVExtractForMatroskaDonor pins the branch: a Matroska
+// donor still goes through mkvextract, so a deliberately broken ffmpeg must
+// never be invoked.
+func TestExtractionKeepsMKVExtractForMatroskaDonor(t *testing.T) {
+	h := newHarness(t)
+	ffmpeg := filepath.Join(t.TempDir(), "ffmpeg-should-not-run")
+	script := "#!/bin/sh\ntouch \"$0.called\"\nexit 1\n"
+	if err := os.WriteFile(ffmpeg, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	w, err := New(Dependencies{
+		Store:      h.db,
+		Settings:   h.worker.settings,
+		DataDir:    h.data,
+		Prober:     h.worker.prober,
+		FFmpegPath: ffmpeg,
+		Logf:       func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	donor := buildAudioDonor(t, t.TempDir(), "Matroska Donor.mkv", testDonorTrack{lang: "pol", seconds: 1, channels: 1})
+	id := h.seedExtracting(donor)
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed through mkvextract", status, msg)
+	}
+	if _, err := os.Stat(ffmpeg + ".called"); !os.IsNotExist(err) {
+		t.Fatalf("ffmpeg was invoked for a Matroska donor (marker err = %v)", err)
+	}
+
+	for _, tc := range []struct {
+		format string
+		want   bool
+	}{
+		{"matroska,webm", true},
+		{"matroska", true},
+		{"webm", true},
+		{"mov,mp4,m4a,3gp,3g2,mj2", false},
+		{"", false},
+	} {
+		if got := isMatroskaFormat(tc.format); got != tc.want {
+			t.Errorf("isMatroskaFormat(%q) = %v, want %v", tc.format, got, tc.want)
+		}
+	}
+}
+
+// TestExtractionFailsOnUnreadableDonorNamingTheFile keeps the failure sentence
+// useful for a container neither tool can read: it must name the donor.
+func TestExtractionFailsOnUnreadableDonorNamingTheFile(t *testing.T) {
+	h := newHarness(t)
+	donor := filepath.Join(t.TempDir(), "Unreadable Donor.mp4")
+	if err := os.WriteFile(donor, []byte("this is neither Matroska nor MP4"), 0o600); err != nil {
+		t.Fatalf("write unreadable donor: %v", err)
+	}
+	id := h.seedExtracting(donor)
+	if processed, err := h.worker.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	status, msg := h.status(id)
+	if status != "failed" {
+		t.Fatalf("status = %q, want failed", status)
+	}
+	if !strings.Contains(msg, filepath.Base(donor)) {
+		t.Fatalf("error = %q, want it to name %q", msg, filepath.Base(donor))
+	}
+}
+
+// TestExtractionSkipsMKVTrackCountCheckForNonMatroska is the issue #212
+// regression: mkvmerge identification is Matroska-only. Pinning both
+// mkvtoolnix paths at /bin/false makes any call to them a failure, so a
+// completed MP4 job proves the audio-count comparison never ran.
+func TestExtractionSkipsMKVTrackCountCheckForNonMatroska(t *testing.T) {
+	h := newHarness(t)
+	w, err := New(Dependencies{
+		Store:          h.db,
+		Settings:       h.worker.settings,
+		DataDir:        h.data,
+		Prober:         h.worker.prober,
+		MKVMergePath:   "/bin/false",
+		MKVExtractPath: "/bin/false",
+		Logf:           func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	donor := buildMP4Donor(t, t.TempDir(), "Movie 2026 PL.DUB.mp4", "und", 2, 2)
+	media, err := h.worker.prober.Probe(h.ctx, donor)
+	if err != nil || len(media.Tracks) != 1 {
+		t.Fatalf("probe donor = (%+v, %v), want one audio track", media, err)
+	}
+	want := media.Tracks[0]
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: want.Index, LangISO2: "pl", LanguageConfirmed: true, Mux: true,
+	}})
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed without mkvmerge", status, msg)
+	}
+	staged := h.stagedByLang(id, ".pl.")
+	if staged == "" {
+		t.Fatal("no staged .pl. output")
+	}
+	info, err := h.worker.prober.Probe(h.ctx, staged)
+	if err != nil {
+		t.Fatalf("probe staged: %v", err)
+	}
+	if len(info.Tracks) != 1 || info.Tracks[0].Codec != want.Codec || info.Tracks[0].Channels != want.Channels {
+		t.Fatalf("staged track = %+v, want %s/%d channels", info.Tracks, want.Codec, want.Channels)
 	}
 }

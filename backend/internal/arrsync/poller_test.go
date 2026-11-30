@@ -407,7 +407,8 @@ func readCache(t *testing.T, st *store.Store) map[string]cacheRow {
 	t.Helper()
 	rows, err := st.DB.Query(
 		`SELECT id, arr_instance_id, media_type, external_item_id, COALESCE(series_id,0),
-		        COALESCE(tmdb_id,0), COALESCE(tvdb_id,0), title, COALESCE(original_language_iso2,''),
+		        COALESCE(tmdb_id,0), COALESCE(tvdb_id,0), title, COALESCE(title_slug,''),
+		        COALESCE(original_language_iso2,''),
 		        COALESCE(year,0), season_number, episode_number, COALESCE(episode_title,''),
 		        COALESCE(media_folder_path,''), COALESCE(target_file_path,''),
 		        matches_target_tags, eligibility_status,
@@ -433,7 +434,8 @@ func readCache(t *testing.T, st *store.Store) map[string]cacheRow {
 			langJSON string
 		)
 		if err := rows.Scan(&row.ID, &row.InstanceID, &media, &ext, &row.SeriesID,
-			&row.TMDBID, &row.TVDBID, &row.Title, &row.OriginalLanguageISO2, &row.Year,
+			&row.TMDBID, &row.TVDBID, &row.Title, &row.TitleSlug,
+			&row.OriginalLanguageISO2, &row.Year,
 			&season, &episode, &row.EpisodeTitle, &row.MediaFolderPath, &row.TargetFilePath,
 			&row.MatchesTargetTags, &row.EligibilityStatus, &idsJSON, &lblJSON,
 			&row.RootFolderPath, &langJSON, &row.Monitored); err != nil {
@@ -475,6 +477,7 @@ type cacheRow struct {
 	TMDBID               int64
 	TVDBID               int64
 	Title                string
+	TitleSlug            string
 	OriginalLanguageISO2 string
 	Year                 int
 	SeasonNumber         *int
@@ -617,7 +620,7 @@ func TestSyncCachesArrTagsAndRootFolder(t *testing.T) {
 		// specific configured prefix.
 		RootFolders: []arrmock.RootFolder{{ID: 1, Path: "/media"}, {ID: 2, Path: "/media/movies"}},
 		Movies: []arrmock.Movie{{
-			ID: 7, Title: "Shrek", Year: 2001, TmdbID: 808, HasFile: true,
+			ID: 7, Title: "Shrek", TitleSlug: "shrek-2001", Year: 2001, TmdbID: 808, HasFile: true,
 			Path: "/media/movies/Shrek (2001)", Tags: []int{4, 1},
 			OriginalLanguage: arrmock.Language{ID: 1, Name: "English"},
 			MovieFile:        &arrmock.MovieFile{Path: "/media/movies/Shrek (2001)/Shrek [ArcA310].mkv"},
@@ -628,7 +631,7 @@ func TestSyncCachesArrTagsAndRootFolder(t *testing.T) {
 		Tags:        []arrmock.Tag{{ID: 2, Label: "keep"}},
 		RootFolders: []arrmock.RootFolder{{ID: 1, Path: "/media/tv"}},
 		Series: []arrmock.Series{{
-			ID: 3, Title: "The Expanse", Year: 2015, TvdbID: 280619,
+			ID: 3, Title: "The Expanse", TitleSlug: "the-expanse", Year: 2015, TvdbID: 280619,
 			Path: "/media/tv/The Expanse", Tags: []int{2},
 			OriginalLanguage: arrmock.Language{ID: 2, Name: "English"},
 		}},
@@ -661,6 +664,9 @@ func TestSyncCachesArrTagsAndRootFolder(t *testing.T) {
 	if movie.RootFolderPath != "/media/movies" {
 		t.Errorf("movie root folder = %q, want /media/movies", movie.RootFolderPath)
 	}
+	if movie.TitleSlug != "shrek-2001" {
+		t.Errorf("movie title slug = %q, want shrek-2001", movie.TitleSlug)
+	}
 
 	episode := rows["episode|42"]
 	if want := []int64{2}; !equalInt64s(episode.ArrTagIDs, want) {
@@ -671,6 +677,9 @@ func TestSyncCachesArrTagsAndRootFolder(t *testing.T) {
 	}
 	if episode.RootFolderPath != "/media/tv" {
 		t.Errorf("episode root folder = %q, want /media/tv", episode.RootFolderPath)
+	}
+	if episode.TitleSlug != "the-expanse" {
+		t.Errorf("episode title slug = %q, want the series slug the-expanse", episode.TitleSlug)
 	}
 }
 
@@ -1866,5 +1875,65 @@ func TestIMDBIDDropWarningIsBounded(t *testing.T) {
 
 	if got := clipForLog("tt0245429", imdbIDLogLimit); got != "tt0245429" {
 		t.Fatalf("a short id was clipped: %q", got)
+	}
+}
+
+// TestTitleSlugIsMirrored pins #207's mirror half: the slug arr reports lands
+// in arr_library_cache.title_slug, and a later pass that reports a different
+// slug updates the stored row instead of keeping the old deep link.
+func TestTitleSlugIsMirrored(t *testing.T) {
+	r := newRig(t)
+	r.configure(settings.ArrConnection{Kind: "radarr", BaseURL: "http://radarr.invalid", Enabled: true})
+	if err := r.secrets.Set("arr.radarr.api_key", "key"); err != nil {
+		t.Fatalf("set secret: %v", err)
+	}
+
+	src := &fakeRadarr{movies: []arr.Movie{{
+		ID: 7, Title: "Shrek", TitleSlug: "shrek-2001", Year: 2001,
+		OriginalLanguage: arr.Language{ID: 1, Name: "English"},
+	}}}
+	p, err := New(Deps{
+		Store:     r.store,
+		Settings:  r.settings,
+		Secrets:   r.secrets,
+		Interval:  time.Minute,
+		NewRadarr: func(baseURL, apiKey string) (RadarrSource, error) { return src, nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	slugOf := func() string {
+		t.Helper()
+		var slug string
+		if err := r.store.DB.QueryRow(
+			`SELECT COALESCE(title_slug, '') FROM arr_library_cache
+			  WHERE media_type = 'movie' AND external_item_id = 7`).Scan(&slug); err != nil {
+			t.Fatalf("read title slug: %v", err)
+		}
+		return slug
+	}
+
+	if _, err := p.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if got := slugOf(); got != "shrek-2001" {
+		t.Fatalf("title slug = %q, want the arr's shrek-2001", got)
+	}
+
+	// A later pass reports the product's renamed slug: it must overwrite.
+	src.movies = []arr.Movie{{
+		ID: 7, Title: "Shrek", TitleSlug: "shrek-2001-renamed", Year: 2001,
+		OriginalLanguage: arr.Language{ID: 1, Name: "English"},
+	}}
+	stats, err := p.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("Sync (renamed): %v", err)
+	}
+	if stats.Updated != 1 {
+		t.Fatalf("updated = %d, want 1 for the renamed slug", stats.Updated)
+	}
+	if got := slugOf(); got != "shrek-2001-renamed" {
+		t.Fatalf("title slug after resync = %q, want shrek-2001-renamed", got)
 	}
 }

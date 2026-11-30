@@ -142,6 +142,7 @@ export function RadarrDetailPage() {
               kind="radarr"
               rescanId={data.id}
               baseUrl={baseUrl}
+              titleSlug={data.title_slug}
             />
           }
         />

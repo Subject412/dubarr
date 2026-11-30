@@ -169,11 +169,14 @@ var (
 // Radarr's resource where they overlap and the legacy item shape where it
 // already had a name, so the UI's types do not fork.
 type movieResource struct {
-	ID            int64  `json:"id"`
-	ArrID         int64  `json:"arr_id"`
-	InstanceID    int64  `json:"instance_id"`
-	Instance      string `json:"instance"`
-	Title         string `json:"title"`
+	ID         int64  `json:"id"`
+	ArrID      int64  `json:"arr_id"`
+	InstanceID int64  `json:"instance_id"`
+	Instance   string `json:"instance"`
+	Title      string `json:"title"`
+	// TitleSlug is arr's titleSlug, the product's own route segment
+	// (`/movie/:titleSlug`); "" when the sync never saw one.
+	TitleSlug     string `json:"title_slug"`
 	OriginalTitle string `json:"original_title"`
 	Year          int    `json:"year"`
 	// OriginalLanguage is the movie's language as an ISO 639-1 code;
@@ -201,10 +204,13 @@ type movieResource struct {
 // seriesResource is one aggregated Sonarr series. AudioLanguages are absent on
 // purpose: they are per file, and a series row must not invent one.
 type seriesResource struct {
-	ID               int64  `json:"id"`
-	InstanceID       int64  `json:"instance_id"`
-	Instance         string `json:"instance"`
-	Title            string `json:"title"`
+	ID         int64  `json:"id"`
+	InstanceID int64  `json:"instance_id"`
+	Instance   string `json:"instance"`
+	Title      string `json:"title"`
+	// TitleSlug is the series' Sonarr titleSlug (`/series/:titleSlug`); ""
+	// when the sync never saw one.
+	TitleSlug        string `json:"title_slug"`
 	Year             int    `json:"year"`
 	OriginalLanguage string `json:"original_language"`
 	// Monitored is arr's monitored flag for the series; Available means at
@@ -599,6 +605,7 @@ func movieResourceOf(row store.MovieRow) movieResource {
 		InstanceID:       row.ArrInstanceID,
 		Instance:         row.InstanceName,
 		Title:            row.Title,
+		TitleSlug:        row.TitleSlug,
 		OriginalTitle:    row.OriginalTitle,
 		Year:             row.Year,
 		OriginalLanguage: row.OriginalLanguageISO2,
@@ -623,6 +630,7 @@ func seriesResourceOf(row store.SeriesRow) seriesResource {
 		InstanceID:       row.ArrInstanceID,
 		Instance:         row.InstanceName,
 		Title:            row.Title,
+		TitleSlug:        row.TitleSlug,
 		Year:             row.Year,
 		OriginalLanguage: row.OriginalLanguageISO2,
 		Monitored:        row.Monitored,

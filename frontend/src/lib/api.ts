@@ -464,6 +464,8 @@ export type LibraryMovieResource = {
   instance_id?: number
   instance?: string
   title: string
+  /** arr's titleSlug — the segment Radarr's `/movie/:titleSlug` route takes. */
+  title_slug?: string
   original_title?: string
   year?: number
   /** The movie's original language, as the arr reports it (ISO 639-1 code). */
@@ -496,6 +498,8 @@ export type LibrarySeriesResource = {
   instance_id?: number
   instance?: string
   title: string
+  /** arr's titleSlug — the segment Sonarr's `/series/:titleSlug` route takes. */
+  title_slug?: string
   year?: number
   /** The series' own language, as Sonarr reports it (ISO 639-1 code). */
   original_language?: string

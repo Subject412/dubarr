@@ -104,6 +104,7 @@ type MovieRow struct {
 	ArrInstanceID        int64
 	InstanceName         string
 	Title                string
+	TitleSlug            string
 	OriginalTitle        string
 	Year                 int
 	OriginalLanguageISO2 string
@@ -142,6 +143,7 @@ type SeriesRow struct {
 	ArrInstanceID        int64
 	InstanceName         string
 	Title                string
+	TitleSlug            string
 	Year                 int
 	OriginalLanguageISO2 string
 	Monitored            bool
@@ -250,7 +252,7 @@ func hierarchyMovieScan(scan func(...any) error) (MovieRow, error) {
 		audioJSON string
 	)
 	if err := scan(&row.ID, &row.ExternalItemID, &row.ArrInstanceID, &row.InstanceName,
-		&row.Title, &row.OriginalTitle, &row.Year,
+		&row.Title, &row.TitleSlug, &row.OriginalTitle, &row.Year,
 		&row.OriginalLanguageISO2, &audioJSON, &row.Monitored,
 		&row.MediaFolderPath, &row.RootFolderPath, &row.TargetFilePath,
 		&row.Eligibility, &row.VideoCodec, &row.UpdatedAt); err != nil {
@@ -462,7 +464,7 @@ func hierarchyRootFolderPredicate(f HierarchyFilter) (string, []any) {
 // is selected only to be decoded into a code array before the row is returned.
 const hierarchyMovieColumns = `
 	SELECT c.id, c.external_item_id, c.arr_instance_id, i.name,
-	       c.title, COALESCE(c.original_title, ''), COALESCE(c.year, 0),
+	       c.title, COALESCE(c.title_slug, ''), COALESCE(c.original_title, ''), COALESCE(c.year, 0),
 	       COALESCE(c.original_language_iso2, ''), COALESCE(c.audio_languages_json, '[]'),
 	       COALESCE(c.monitored, 0),
 	       COALESCE(c.media_folder_path, ''), COALESCE(c.root_folder_path, ''),
@@ -519,7 +521,7 @@ func hierarchyMovieOrder(f HierarchyFilter) string {
 const hierarchySeriesAggregate = `
 	SELECT c.series_id,
 	       MIN(c.arr_instance_id), MIN(i.name),
-	       MIN(c.title), COALESCE(MIN(c.year), 0), COALESCE(MIN(c.media_folder_path), ''),
+	       MIN(c.title), COALESCE(MIN(c.title_slug), ''), COALESCE(MIN(c.year), 0), COALESCE(MIN(c.media_folder_path), ''),
 	       COALESCE(MIN(c.root_folder_path), ''),
 	       COALESCE(MIN(c.original_language_iso2), ''), MIN(c.monitored),
 	       COUNT(DISTINCT c.season_number),
@@ -589,7 +591,7 @@ func hierarchySeriesScan(scan func(...any) error) (SeriesRow, error) {
 		worst string
 	)
 	err := scan(&row.SeriesID, &row.ArrInstanceID, &row.InstanceName, &row.Title,
-		&row.Year, &row.MediaFolderPath, &row.RootFolderPath,
+		&row.TitleSlug, &row.Year, &row.MediaFolderPath, &row.RootFolderPath,
 		&row.OriginalLanguageISO2, &row.Monitored,
 		&row.SeasonCount, &row.EpisodeCount,
 		&row.EpisodeFileCount, &row.EligibleCount, &worst, &row.UpdatedAt)

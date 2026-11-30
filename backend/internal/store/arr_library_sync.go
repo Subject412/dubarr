@@ -51,6 +51,11 @@ type LibraryCacheItem struct {
 	TVDBID   int64
 	IMDBID   string
 	Title    string
+	// TitleSlug is arr's titleSlug — the segment the product routes a title
+	// by (`/movie/:titleSlug`, `/series/:titleSlug`). Empty when the instance
+	// omitted it; a row that predates migration 0014 reads it as empty until
+	// the next pass writes it.
+	TitleSlug string
 	// OriginalTitle is arr's originalTitle when it differs; empty otherwise.
 	OriginalTitle string
 	// OriginalLanguageISO2 is the normalized ISO 639-1 code from arr.
@@ -450,6 +455,7 @@ func (s *Store) libraryCacheRowByKey(ctx context.Context, instanceID int64, medi
 // data.
 const libraryCacheRowColumns = `SELECT id, media_type, external_item_id, COALESCE(series_id, 0),
 	        COALESCE(tmdb_id, 0), COALESCE(tvdb_id, 0), COALESCE(imdb_id, ''), title,
+	        COALESCE(title_slug, ''),
 	        COALESCE(original_title, ''), COALESCE(original_language_iso2, ''),
 	        COALESCE(year, 0), season_number, episode_number,
 	        COALESCE(episode_title, ''), COALESCE(media_folder_path, ''),
@@ -477,7 +483,7 @@ func scanLibraryCacheRow(row rowScanner) (libraryCacheRow, error) {
 		langJSON string
 	)
 	if err := row.Scan(&out.ID, &media, &external, &out.SeriesID, &out.TMDBID, &out.TVDBID,
-		&out.IMDBID, &out.Title, &out.OriginalTitle, &out.OriginalLanguageISO2, &out.Year,
+		&out.IMDBID, &out.Title, &out.TitleSlug, &out.OriginalTitle, &out.OriginalLanguageISO2, &out.Year,
 		&season, &episode, &out.EpisodeTitle, &out.MediaFolderPath, &out.TargetFilePath,
 		&out.MatchesTargetTags, &out.EligibilityStatus, &idsJSON, &lblJSON,
 		&out.RootFolderPath, &langJSON, &out.Monitored); err != nil {
@@ -528,17 +534,18 @@ func insertLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID int64, it
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, tmdb_id, tvdb_id, imdb_id,
-		  title, original_title, original_language_iso2, year, season_number, episode_number,
+		  title, title_slug, original_title, original_language_iso2, year, season_number, episode_number,
 		  episode_title, media_folder_path, root_folder_path, target_file_path,
 		  arr_tag_ids_json, arr_tag_labels_json, matches_target_tags,
 		  eligibility_status, audio_languages_json, monitored, updated_at, last_seen_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(arr_instance_id, media_type, external_item_id) DO UPDATE SET
 		     series_id = excluded.series_id,
 		     tmdb_id = excluded.tmdb_id,
 		     tvdb_id = excluded.tvdb_id,
 		     imdb_id = COALESCE(excluded.imdb_id, imdb_id),
 		     title = excluded.title,
+		     title_slug = excluded.title_slug,
 		     original_title = excluded.original_title,
 		     original_language_iso2 = excluded.original_language_iso2,
 		     year = excluded.year,
@@ -558,7 +565,7 @@ func insertLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID int64, it
 		     last_seen_at = excluded.last_seen_at`,
 		instanceID, item.MediaType, item.ExternalItemID, nullInt(item.SeriesID),
 		nullInt(item.TMDBID), nullInt(item.TVDBID), nullStr(item.IMDBID), item.Title,
-		nullStr(item.OriginalTitle),
+		nullStr(item.TitleSlug), nullStr(item.OriginalTitle),
 		nullStr(item.OriginalLanguageISO2), nullInt(int64(item.Year)),
 		nullIntPtr(item.SeasonNumber), nullIntPtr(item.EpisodeNumber),
 		nullStr(item.EpisodeTitle), nullStr(item.MediaFolderPath), nullStr(item.RootFolderPath),
@@ -583,7 +590,7 @@ func updateLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID, id int64
 	res, err := tx.ExecContext(ctx,
 		`UPDATE arr_library_cache
 		 SET series_id = ?, tmdb_id = ?, tvdb_id = ?, imdb_id = COALESCE(?, imdb_id),
-		     title = ?, original_title = ?,
+		     title = ?, title_slug = ?, original_title = ?,
 		     original_language_iso2 = ?, year = ?, season_number = ?, episode_number = ?,
 		     episode_title = ?, media_folder_path = ?, root_folder_path = ?, target_file_path = ?,
 		     arr_tag_ids_json = ?, arr_tag_labels_json = ?,
@@ -591,7 +598,7 @@ func updateLibraryCacheRow(ctx context.Context, tx *sql.Tx, instanceID, id int64
 		     audio_languages_json = ?, monitored = ?, updated_at = ?, last_seen_at = ?
 		 WHERE id = ?`,
 		nullInt(item.SeriesID), nullInt(item.TMDBID), nullInt(item.TVDBID), nullStr(item.IMDBID),
-		item.Title,
+		item.Title, nullStr(item.TitleSlug),
 		nullStr(item.OriginalTitle), nullStr(item.OriginalLanguageISO2), nullInt(int64(item.Year)),
 		nullIntPtr(item.SeasonNumber), nullIntPtr(item.EpisodeNumber),
 		nullStr(item.EpisodeTitle), nullStr(item.MediaFolderPath), nullStr(item.RootFolderPath),
@@ -785,6 +792,7 @@ func libraryItemEqual(row libraryCacheRow, item LibraryCacheItem) bool {
 		row.TVDBID == item.TVDBID &&
 		(item.IMDBID == "" || row.IMDBID == item.IMDBID) &&
 		row.Title == item.Title &&
+		row.TitleSlug == item.TitleSlug &&
 		row.OriginalTitle == item.OriginalTitle &&
 		row.OriginalLanguageISO2 == item.OriginalLanguageISO2 &&
 		row.Year == item.Year &&

@@ -242,16 +242,24 @@ export function emptyRootDetail(kind: LibraryKind): string {
 }
 
 /**
- * "Open in Radarr/Sonarr": the saved connection's `base_url`, normalised.
+ * "Open in Radarr/Sonarr": the saved connection's `base_url` plus the item's
+ * slug, normalised.
  *
- * No item path is built. Both products route a title by a slug
- * (`/movie/arrival-2016`, `/series/the-office`), not by the numeric id Dubarr
- * mirrors, so a guessed `/movie/<id>` link lands on a 404. The mirror carries
- * no slug yet, so the product's own home page is the honest link; it stays that
- * way until #207 adds a mirrored slug.
+ * Both products route a title by a slug (`/movie/shrek-2001`,
+ * `/series/the-office`), not by the numeric id Dubarr mirrors, so a numeric
+ * path would 404. The slug is the one the mirror stores (migration 0014); a row
+ * that predates it, or an instance that omitted it, reads empty — then the
+ * product's own home page is the honest link, never a guessed item path.
  */
-export function openInArrUrl(baseUrl: string): string {
-  return baseUrl.trim().replace(/\/+$/, '')
+export function openInArrUrl(
+  baseUrl: string,
+  kind: LibraryKind,
+  titleSlug?: string | null,
+): string {
+  const base = baseUrl.trim().replace(/\/+$/, '')
+  const slug = (titleSlug ?? '').trim().replace(/^\/+|\/+$/g, '')
+  if (base === '' || slug === '') return base
+  return `${base}/${kind === 'radarr' ? 'movie' : 'series'}/${slug}`
 }
 
 /**

@@ -102,3 +102,48 @@ func TestRadarrClientReadsMovieFile(t *testing.T) {
 		t.Errorf("movie without file carries movieFile %+v", movies[1].MovieFile)
 	}
 }
+
+// TestLibraryReadsTitleSlug pins #207's payload half: Radarr's movie and
+// Sonarr's series both carry titleSlug, and an instance that omits it decodes
+// as an empty string rather than failing or inventing a slug.
+func TestLibraryReadsTitleSlug(t *testing.T) {
+	ctx := context.Background()
+
+	radarr := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{
+		Movies: []arrmock.Movie{
+			{ID: 7, Title: "Shrek", TitleSlug: "shrek-2001", Year: 2001},
+			{ID: 9, Title: "Minions", Year: 2015},
+		},
+	})
+	defer radarr.Close()
+	rc, err := arr.NewRadarrClient(radarr.URL, radarr.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRadarrClient: %v", err)
+	}
+	movies, err := rc.Movies(ctx)
+	if err != nil {
+		t.Fatalf("Movies: %v", err)
+	}
+	if len(movies) != 2 || movies[0].TitleSlug != "shrek-2001" || movies[1].TitleSlug != "" {
+		t.Fatalf("movie title slugs = %+v, want [shrek-2001 \"\"]", movies)
+	}
+
+	sonarr := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Series: []arrmock.Series{
+			{ID: 3, Title: "The Office", TitleSlug: "the-office", Year: 2005},
+			{ID: 4, Title: "No Slug", Year: 2010},
+		},
+	})
+	defer sonarr.Close()
+	sc, err := arr.NewSonarrClient(sonarr.URL, sonarr.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	series, err := sc.Series(ctx)
+	if err != nil {
+		t.Fatalf("Series: %v", err)
+	}
+	if len(series) != 2 || series[0].TitleSlug != "the-office" || series[1].TitleSlug != "" {
+		t.Fatalf("series title slugs = %+v, want [the-office \"\"]", series)
+	}
+}

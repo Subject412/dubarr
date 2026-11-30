@@ -13,8 +13,9 @@ import { queryKeys } from '../../lib/hooks'
  *   `reread` answer: an accepted command whose re-read failed is a note, not
  *   an error.
  * - `open_in_arr` — a real link into the product's own UI: the saved
- *   connection's `base_url`. The products route a title by a slug, not by the
- *   numeric id Dubarr mirrors, so no item path is built until #207.
+ *   connection's `base_url` plus the title's arr slug, which both products
+ *   route a title by (`/movie/:titleSlug`, `/series/:titleSlug`). A legacy row
+ *   with no slug falls back to the product's home page.
  *
  * Deliberately NOT rendered, and never as a disabled or inert button:
  * Search, Interactive Search, Preview Rename, Manage Files, Edit and Delete.
@@ -27,12 +28,15 @@ export function ArrActions({
   kind,
   rescanId,
   baseUrl,
+  titleSlug,
 }: {
   kind: LibraryKind
   /** The id the rescan route takes: a cache row id (movie) or a series id. */
   rescanId: number
   /** The saved connection's base URL; "" when it could not be read. */
   baseUrl: string
+  /** arr's titleSlug for this title; empty on a legacy row, so no item path. */
+  titleSlug?: string
 }) {
   // A rescan changes what arr holds, so health and this kind's list are re-read
   // once it settles — on a 202 and on a refusal alike.
@@ -42,7 +46,7 @@ export function ArrActions({
   ])
   const inFlight = rescan.inFlight.has(rescanId)
   const note = rescan.notes[rescanId]
-  const link = openInArrUrl(baseUrl)
+  const link = openInArrUrl(baseUrl, kind, titleSlug)
   const product = kind === 'radarr' ? 'Radarr' : 'Sonarr'
 
   return (

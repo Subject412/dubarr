@@ -554,9 +554,10 @@ func (s *Store) OriginHasLiveSyncJob(ctx context.Context, queueID int64) (bool, 
 
 // RecordSyncJobReport persists what an analysis run produced — the sync
 // method, offset, checkpoints, error message and the analysis mode — without
-// changing the row's status. The caller decides the lifecycle move: the worker
-// parks the job for review and later completes or fails it, so the report and
-// the status are separate writes.
+// changing the row's status. The caller decides the lifecycle move. The
+// analysis hand-off never uses this: the worker's park and its report-bearing
+// failure are the atomic RecordSyncJobReportAndPark/…AndFail. The mux's
+// completion does, because the report is final before CompleteSyncJob.
 //
 // checkpoints is marshalled as-is; a nil report stores an empty array.
 //
@@ -616,6 +617,28 @@ func (s *Store) ClaimSyncJob(ctx context.Context, id int64) (bool, error) {
 // was written); an unknown id is reported the same way, since the guarded
 // update matches no row.
 func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
+	return s.recordSyncJobReportAndMove(ctx, id, SyncJobReadyForReview, syncMethod, offsetMS,
+		checkpoints, errMessage, analysisSource, analysisFallback)
+}
+
+// RecordSyncJobReportAndFail records the report an analysis pass produced and
+// moves analyzing|muxing -> failed in one transaction. The worker uses it when
+// a failure happens after the report exists (an unmuxable verdict, an encoder
+// the correction needs), so the failed row still shows its offset, verdict and
+// precision instead of only the error. A crash can never leave the report
+// visible without the terminal move: either both writes commit, or neither
+// does. found=false means the row was not in a source the table declares for
+// failed (nothing was written), which includes an already-terminal row.
+func (s *Store) RecordSyncJobReportAndFail(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
+	return s.recordSyncJobReportAndMove(ctx, id, SyncJobFailed, syncMethod, offsetMS,
+		checkpoints, errMessage, analysisSource, analysisFallback)
+}
+
+// recordSyncJobReportAndMove is the one report+status transaction behind the
+// worker's park and its report-bearing failure: the report columns and the
+// guarded move into to commit together, so the report is never visible on a
+// row whose status did not move with it.
+func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to SyncJobStatus, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
 	raw, err := json.Marshal(checkpoints)
 	if err != nil {
 		return false, fmt.Errorf("store: marshal checkpoints: %w", err)
@@ -623,12 +646,14 @@ func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMe
 	if string(raw) == "null" {
 		raw = []byte("[]")
 	}
-	sources := []SyncJobStatus{SyncJobAnalyzing}
+	// The move's sources are the transition table's, not a retyped list: this
+	// is the move into to and nothing else.
+	sources := syncJobStatusSources(to)
 	clause, guardArgs := syncJobMoveClause("status", sources)
 
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("store: begin sync job %d report+park: %w", id, err)
+		return false, fmt.Errorf("store: begin sync job %d report+%s: %w", id, to, err)
 	}
 	defer tx.Rollback()
 
@@ -653,15 +678,15 @@ func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMe
 	if n != 1 {
 		return false, nil
 	}
-	parked, err := s.transitionSyncJobWhere(ctx, tx, id, sources, SyncJobReadyForReview, "", "")
+	moved, err := s.transitionSyncJobWhere(ctx, tx, id, sources, to, "", "")
 	if err != nil {
 		return false, err
 	}
-	if !parked {
+	if !moved {
 		return false, nil
 	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("store: commit sync job %d report+park: %w", id, err)
+		return false, fmt.Errorf("store: commit sync job %d report+%s: %w", id, to, err)
 	}
 	return true, nil
 }

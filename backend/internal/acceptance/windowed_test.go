@@ -340,19 +340,21 @@ func (h *harness) runParityJob(t *testing.T, ctx context.Context, svc *syncjob.S
 		t.Fatalf("CreateSyncJob(%s): %v", source, err)
 	}
 	start := time.Now()
-	// Execute is the analysis seam and is status-preserving: it records the
-	// report and leaves the lifecycle to the worker, which claims before it and
-	// parks afterwards. The harness performs those two moves so the job under
-	// test ends where a real analysis pass leaves it (ready_for_review); this
-	// proof never runs the mux.
+	// Execute is the analysis seam and writes nothing: it returns the report and
+	// leaves the lifecycle to the worker, which claims before it and parks
+	// afterwards. The harness performs those two moves so the job under test
+	// ends where a real analysis pass leaves it (ready_for_review); this proof
+	// never runs the mux, so the shift the mux would apply is not recorded.
 	if claimed, err := h.st.ClaimSyncJob(ctx, rec.ID); err != nil || !claimed {
 		t.Fatalf("ClaimSyncJob(%s, %d) = %v/%v", source, rec.ID, claimed, err)
 	}
-	if _, err := svc.Execute(ctx, rec.ID); err != nil {
+	analyzed, ranSource, ranFallback, err := svc.Execute(ctx, rec.ID)
+	if err != nil {
 		t.Fatalf("%s analysis of job %d: %v; logs:\n%s", source, rec.ID, err, h.logs.String())
 	}
-	if parked, err := h.st.ParkSyncJobForReview(ctx, rec.ID); err != nil || !parked {
-		t.Fatalf("ParkSyncJobForReview(%s, %d) = %v/%v", source, rec.ID, parked, err)
+	if parked, err := h.st.RecordSyncJobReportAndPark(ctx, rec.ID, string(analyzed.SyncMethod), 0,
+		analyzed, "", ranSource, ranFallback); err != nil || !parked {
+		t.Fatalf("RecordSyncJobReportAndPark(%s, %d) = %v/%v", source, rec.ID, parked, err)
 	}
 	elapsed := time.Since(start)
 	stored, ok, err := h.st.SyncJobByID(ctx, rec.ID)

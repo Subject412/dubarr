@@ -97,7 +97,11 @@ var (
 
 // Executor is the M4-6 analysis seam. *syncjob.Service satisfies it.
 type Executor interface {
-	Execute(ctx context.Context, jobID int64) (analyze.Report, error)
+	// Execute runs the analysis and writes nothing: source is the mode it
+	// actually used (windows, or full after a fallback) and fallback is why a
+	// windowed request did not run as windows. The worker records all three
+	// when it parks the job.
+	Execute(ctx context.Context, jobID int64) (report analyze.Report, source, fallback string, err error)
 }
 
 // Muxer is the M5-1 muxing seam. *mux.Muxer satisfies it.
@@ -411,9 +415,9 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 			return true, nil
 		}
 		w.errorf("syncworker: job %d failed at %s: %v", id, failureStage(jobErr), jobErr)
-		// Execute may already have recorded its own failure; the guarded move
-		// is idempotent with it and is refused once the row already left the
-		// claimed states, which is not an error this pass can fix.
+		// The guarded move is refused once the row has already left the claimed
+		// states (a requeue, or a failure recorded elsewhere); that is not an
+		// error this pass can fix.
 		if _, ferr := w.store.FailSyncJob(context.WithoutCancel(ctx), id, errorSummary(jobErr)); ferr != nil {
 			return true, ferr
 		}
@@ -451,7 +455,9 @@ func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int
 // the row at ready_for_review; the mux is a separate unit (muxJob), so a
 // restart between the two loses only the work directory, never the report.
 // The report and the park are one transaction, so a crash cannot leave a valid
-// report on an analyzing row that nothing reclaims.
+// report on an analyzing row that nothing reclaims. A failure after the report
+// exists takes the same transaction with the fail (failAnalyzedJob), so the
+// failed row keeps its offset/verdict/precision instead of only the error.
 // The claim is the first persisted move, so every later error in this job is
 // an analyzing -> failed transition the table admits.
 func (w *Worker) processJob(ctx context.Context, id int64) error {
@@ -511,28 +517,24 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		return err
 	}
 
-	report, err := w.executor.Execute(ctx, id)
+	report, source, fallback, err := w.executor.Execute(ctx, id)
 	if err != nil {
 		return atStage("analyze", err)
 	}
-	report, _, segments, err := w.applyReportPlan(ctx, rec, track, plan, report)
+	applied, _, segments, err := w.applyReportPlan(ctx, rec, track, plan, report)
 	if err != nil {
-		return err
+		// The report exists, so the failure keeps it: an encoder the correction
+		// needs must not erase the offset/verdict/precision the pass produced.
+		return w.failAnalyzedJob(ctx, id, applied, source, fallback, segments, err)
 	}
+	report = applied
 	if !muxableReport(report) {
-		return unmuxableFailure(report)
+		return w.failAnalyzedJob(ctx, id, report, source, fallback, segments, unmuxableFailure(report))
 	}
 
-	// Execute persisted the report and the analysis source; re-read for the
-	// canonical row before recording the worker's own correction over it.
-	if rec, ok, err = w.store.SyncJobByID(ctx, id); err != nil {
-		return atStage("reload", err)
-	} else if !ok {
-		return atStage("reload", fmt.Errorf("syncworker: job %d disappeared", id))
-	}
 	offset := appliedOffset(report, segments)
 	parked, err := w.store.RecordSyncJobReportAndPark(ctx, id, string(report.SyncMethod), offset, report,
-		"", rec.AnalysisSource, rec.AnalysisFallback)
+		"", source, fallback)
 	if err != nil {
 		return atStage("record", err)
 	}
@@ -541,6 +543,21 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	}
 	w.logf("syncworker: job %d analysis recorded; waiting for its mux (ready_for_review)", id)
 	return nil
+}
+
+// failAnalyzedJob records the report an analysis pass already produced and
+// fails the job in one transaction, so a failure after the report exists (an
+// unmuxable verdict, an encoder the correction needs) still leaves the offset,
+// verdict and precision on the row instead of only the error. It returns err
+// unchanged so the failure line keeps the stage and sentence it always had; a
+// row that already left analyzing is left untouched.
+func (w *Worker) failAnalyzedJob(ctx context.Context, id int64, report analyze.Report, source, fallback string, segments []transcode.Segment, err error) error {
+	offset := appliedOffset(report, segments)
+	if _, ferr := w.store.RecordSyncJobReportAndFail(context.WithoutCancel(ctx), id,
+		string(report.SyncMethod), offset, report, errorSummary(err), source, fallback); ferr != nil {
+		w.errorf("syncworker: job %d report+failed not recorded: %v", id, ferr)
+	}
+	return err
 }
 
 // applyReportPlan folds the worker's own correction decision into the report

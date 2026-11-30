@@ -60,6 +60,7 @@ func TestListMuxQueueJobs(t *testing.T) {
 	held := seedQueueJob(t, st, dir, "held", "Friends", &season, &episode, "pol", SyncJobHeld)
 	analyzing := seedQueueJob(t, st, dir, "analyzing", "Shrek", nil, nil, "pl", SyncJobAnalyzing)
 	ready := seedQueueJob(t, st, dir, "ready", "Friends", &season, &episode, "pl", SyncJobReadyForReview)
+	requested := seedQueueJob(t, st, dir, "requested", "Shrek", nil, nil, "pl", SyncJobReadyForReview)
 	muxing := seedQueueJob(t, st, dir, "muxing", "Shrek", nil, nil, "pl", SyncJobMuxing)
 	failed := seedQueueJob(t, st, dir, "failed", "Shrek", nil, nil, "pl", SyncJobFailed)
 	completed := seedQueueJob(t, st, dir, "completed", "Shrek", nil, nil, "pl", SyncJobCompleted)
@@ -83,6 +84,10 @@ func TestListMuxQueueJobs(t *testing.T) {
 		`{"verdict":"ok","precision_ms":1.25,"checkpoints":[]}`, ready); err != nil {
 		t.Fatalf("record report: %v", err)
 	}
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, requested); err != nil {
+		t.Fatalf("request mux: %v", err)
+	}
 
 	jobs, err := st.ListMuxQueueJobs(ctx)
 	if err != nil {
@@ -92,7 +97,7 @@ func TestListMuxQueueJobs(t *testing.T) {
 	for _, job := range jobs {
 		got = append(got, job.ID)
 	}
-	want := []int64{queued, held, analyzing, ready, muxing, failed}
+	want := []int64{queued, held, analyzing, ready, requested, muxing, failed}
 	if len(got) != len(want) {
 		t.Fatalf("queue ids = %v, want %v (completed/cancelled/dismissed excluded)", got, want)
 	}
@@ -139,6 +144,16 @@ func TestListMuxQueueJobs(t *testing.T) {
 	}
 	if readyJob.TargetFilename != "Shrek (2001).mkv" {
 		t.Errorf("target filename = %q", readyJob.TargetFilename)
+	}
+	// Requested is mux_requested_at IS NOT NULL, not the marker's text: the
+	// asked row is true, the identical parked row beside it is false.
+	if !byID[requested].Requested || byID[requested].MuxRequestedAt == "" {
+		t.Errorf("requested job = %v/%q, want true with a marker",
+			byID[requested].Requested, byID[requested].MuxRequestedAt)
+	}
+	if readyJob.Requested || readyJob.MuxRequestedAt != "" {
+		t.Errorf("unrequested parked job = %v/%q, want false with no marker",
+			readyJob.Requested, readyJob.MuxRequestedAt)
 	}
 
 	preAnalysis := byID[queued]

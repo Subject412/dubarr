@@ -53,9 +53,9 @@ func newRingWorker(t *testing.T, r *rig, ex Executor, mx Muxer, rs Rescanner, lg
 }
 
 // funcExecutor is a per-job Executor: one job fails, the rest analyse cleanly.
-type funcExecutor func(ctx context.Context, id int64) (analyze.Report, error)
+type funcExecutor func(ctx context.Context, id int64) (analyze.Report, string, string, error)
 
-func (f funcExecutor) Execute(ctx context.Context, id int64) (analyze.Report, error) {
+func (f funcExecutor) Execute(ctx context.Context, id int64) (analyze.Report, string, string, error) {
 	return f(ctx, id)
 }
 
@@ -80,11 +80,11 @@ func TestFailedJobLogsErrorLineWithStageAndKeepsSentinel(t *testing.T) {
 	failingID := r.newJob(t) // lowest id: ProcessOnce picks it first
 	muxID := r.newJob(t)
 
-	ex := funcExecutor(func(_ context.Context, id int64) (analyze.Report, error) {
+	ex := funcExecutor(func(_ context.Context, id int64) (analyze.Report, string, string, error) {
 		if id == failingID {
-			return analyze.Report{}, fmt.Errorf("engine exited 3: %w", errEngineGone)
+			return analyze.Report{}, "", "", fmt.Errorf("engine exited 3: %w", errEngineGone)
 		}
-		return stableReport(), nil
+		return stableReport(), analyze.AnalysisSourceFull, "", nil
 	})
 	mx := &fakeMuxer{err: fmt.Errorf("%w: target is not a Matroska container", mux.ErrUnsupportedContainer)}
 	lg := newRingLogger(t)

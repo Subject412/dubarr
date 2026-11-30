@@ -25,18 +25,20 @@ import (
 )
 
 type fakeExecutor struct {
-	report analyze.Report
-	err    error
-	panic  any
-	calls  []int64
+	report   analyze.Report
+	source   string
+	fallback string
+	err      error
+	panic    any
+	calls    []int64
 }
 
-func (f *fakeExecutor) Execute(_ context.Context, id int64) (analyze.Report, error) {
+func (f *fakeExecutor) Execute(_ context.Context, id int64) (analyze.Report, string, string, error) {
 	f.calls = append(f.calls, id)
 	if f.panic != nil {
 		panic(f.panic)
 	}
-	return f.report, f.err
+	return f.report, f.source, f.fallback, f.err
 }
 
 type fakeMuxer struct {
@@ -1346,6 +1348,7 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 	r.stage(t, jobID)
 
 	report := driftReport()
+	report.PrecisionMS = 1.25
 	report.Fit.Shape = analyze.ShapeCut
 	report.Fit.TempoFactor = 0
 	report.Fit.CutAtSec = 712
@@ -1369,6 +1372,19 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 	}
 	if !strings.Contains(rec.ErrorMessage, "not muxable") || !strings.Contains(rec.ErrorMessage, "drifting") {
 		t.Fatalf("error message = %q, want it to name the unmuxable drifting verdict", rec.ErrorMessage)
+	}
+	// A failed analysis keeps the report it produced: the row still shows why
+	// (verdict), what it measured (precision) and the shift it would have
+	// applied (median offset), not just the error.
+	if rec.CalculatedOffsetMS != medianOffsetMS(report.OffsetsMS) {
+		t.Errorf("calculated_offset_ms = %d, want the median %d", rec.CalculatedOffsetMS, medianOffsetMS(report.OffsetsMS))
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Verdict != analyze.VerdictDrifting || stored.PrecisionMS != 1.25 {
+		t.Errorf("stored report = %+v, want the drifting verdict with precision 1.25", stored)
 	}
 }
 
@@ -1402,6 +1418,19 @@ func TestProcessOnceTempoNeedsItsEncoder(t *testing.T) {
 	}
 	if !strings.Contains(rec.ErrorMessage, "flac") {
 		t.Fatalf("error message %q does not name the missing encoder", rec.ErrorMessage)
+	}
+	// The deferred check runs only after the report exists, so the failure
+	// keeps it: the row records the tempo-corrected offset and the report the
+	// analysis produced, not just the encoder sentence.
+	if rec.CalculatedOffsetMS != -355 {
+		t.Errorf("calculated_offset_ms = %d, want round(-340/0.95904) = -355", rec.CalculatedOffsetMS)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Fit == nil || !stored.Fit.TempoApplied || stored.Verdict != analyze.VerdictDrifting {
+		t.Errorf("stored report = %+v, want the tempo-corrected drifting report", stored)
 	}
 }
 

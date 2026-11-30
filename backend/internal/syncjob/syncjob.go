@@ -12,7 +12,8 @@
 // seam the M5 Sync Studio / worker will call; main.go only registers the HTTP
 // routes. Execute stages the track group with internal/workdir (Copy-on-Work),
 // decodes the resolved reference pair with ffmpeg, correlates it in-process with
-// internal/dsp, and persists the DriftReport in checkpoints_json.
+// internal/dsp, and returns the DriftReport; the worker records it in
+// checkpoints_json when it parks the job.
 package syncjob
 
 import (
@@ -410,7 +411,11 @@ type MuxQueueItem struct {
 	ErrorMessage string `json:"error_message,omitempty"`
 	CanStart     bool   `json:"can_start"`
 	CanDismiss   bool   `json:"can_dismiss"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
+	// Requested is the operator's durable start request: true exactly for a
+	// job a click asked the mux for, false for one an Automatic pass picked up.
+	// It survives a page reload, unlike the page's own optimistic marker.
+	Requested bool   `json:"requested"`
+	UpdatedAt string `json:"updated_at,omitempty"`
 }
 
 // heldReasonSentences translate the closed held vocabulary into the sentence
@@ -458,6 +463,7 @@ func muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
 		ErrorMessage:       job.ErrorMessage,
 		CanStart:           job.Status == store.SyncJobReadyForReview,
 		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
+		Requested:          job.Requested,
 		UpdatedAt:          job.UpdatedAt,
 	}
 }
@@ -648,48 +654,48 @@ func publicStatus(status store.SyncJobStatus) string {
 // copies are SHA-256 verified. On failure the staging directory is removed; on
 // success it is kept for the worker's mux step, which cleans it up.
 //
-// Execute is status-preserving: it claims nothing, parks nothing and fails
-// nothing. The worker owns every lifecycle move, so an analysis called on a
-// queued or an already-claimed (analyzing) row runs and records its report but
-// leaves the row exactly where it found it. A failure is returned to the
-// caller, which records it through the transition table.
-func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, error) {
+// Execute writes no row state: it is status-preserving and report-free. It
+// returns the report it produced plus the mode that produced it (source, and
+// fallback when a windowed request ran as full), and the worker records all of
+// them when it parks the job — report and status in one transaction.
+// Recording the report here would leave it on an analyzing row across a crash,
+// where nothing reclaims it. A failure is returned to the caller, which records
+// it through the transition table.
+func (s *Service) Execute(ctx context.Context, jobID int64) (report analyze.Report, source, fallback string, err error) {
 	rec, ok, err := s.store.SyncJobByID(ctx, jobID)
 	if err != nil {
-		return analyze.Report{}, err
+		return analyze.Report{}, "", "", err
 	}
 	if !ok {
-		return analyze.Report{}, fmt.Errorf("syncjob: job %d not found", jobID)
+		return analyze.Report{}, "", "", fmt.Errorf("syncjob: job %d not found", jobID)
 	}
 	switch rec.Status {
 	case store.SyncJobQueued, store.SyncJobAnalyzing:
 		// A queued row is analysed without being claimed; the worker normally
 		// claims it first so a second worker cannot pick the same row up.
 	default:
-		return analyze.Report{}, fmt.Errorf("syncjob: job %d is %s, want queued or analyzing", jobID, rec.Status)
+		return analyze.Report{}, "", "", fmt.Errorf("syncjob: job %d is %s, want queued or analyzing", jobID, rec.Status)
 	}
 	run, err := s.runAnalysis(ctx, rec)
 	if err != nil {
-		return analyze.Report{}, err
+		return analyze.Report{}, "", "", err
 	}
-	offset, err := medianOffset(run.Report.OffsetsMS)
-	if err != nil {
-		return analyze.Report{}, err
+	// A report with no checkpoint offsets cannot be recorded: the worker's mux
+	// offset is derived from them, so refuse it here rather than park a row
+	// with nothing to hang the mux on.
+	if _, err := medianOffset(run.Report.OffsetsMS); err != nil {
+		return analyze.Report{}, "", "", err
 	}
 	// The row records what the job did, not what the setting asked for: a
 	// windowed request that fell back is stored as full plus its reason, which
 	// is the only version an operator can check afterwards.
-	if err := s.store.RecordSyncJobReport(ctx, jobID, string(run.Report.SyncMethod), offset,
-		run.Report, "", run.Source, run.Fallback); err != nil {
-		return analyze.Report{}, err
-	}
-	return run.Report, nil
+	return run.Report, run.Source, run.Fallback, nil
 }
 
 // analysisRun is what one job's analysis produced: the report and the record of
-// how it was obtained. Execute persists Source and Fallback on the job row;
-// DecodedSec is the structural speed gate (how much audio the job read) and is
-// not persisted.
+// how it was obtained. Execute returns Source and Fallback to the caller, which
+// records them with the report; DecodedSec is the structural speed gate (how
+// much audio the job read) and is not persisted.
 type analysisRun struct {
 	Report analyze.Report
 	// Source is the mode actually used: windows, or full after a fallback.

@@ -554,7 +554,7 @@ func TestExecuteEndToEnd(t *testing.T) {
 	if _, err := f.db.ClaimSyncJob(ctx, job.ID); err != nil {
 		t.Fatalf("ClaimSyncJob: %v", err)
 	}
-	report, err := f.svc.Execute(ctx, job.ID)
+	report, source, fallback, err := f.svc.Execute(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -570,6 +570,44 @@ func TestExecuteEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Execute writes nothing: the row is still the analyzing one the claim left,
+	// with no report for a crash to strand there.
+	analyzed, ok, err := f.db.SyncJobByID(ctx, job.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if analyzed.Status != store.SyncJobAnalyzing {
+		t.Fatalf("status after Execute = %q, want analyzing (status-preserving)", analyzed.Status)
+	}
+	if analyzed.CheckpointsJSON != "[]" || analyzed.SyncMethod != "" {
+		t.Fatalf("Execute wrote the report onto the analyzing row: %q/%q",
+			analyzed.SyncMethod, analyzed.CheckpointsJSON)
+	}
+
+	// The worker's park is the only report writer and moves the row with it.
+	offset, err := medianOffset(report.OffsetsMS)
+	if err != nil {
+		t.Fatalf("medianOffset: %v", err)
+	}
+	parked, err := f.db.RecordSyncJobReportAndPark(ctx, job.ID, string(report.SyncMethod), offset,
+		report, "", source, fallback)
+	if err != nil || !parked {
+		t.Fatalf("RecordSyncJobReportAndPark = %v/%v", parked, err)
+	}
+	parkedRec, ok, err := f.db.SyncJobByID(ctx, job.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID after park = %v/%v", ok, err)
+	}
+	if parkedRec.Status != store.SyncJobReadyForReview ||
+		parkedRec.CheckpointsJSON == "[]" || parkedRec.SyncMethod == "" {
+		t.Fatalf("park wrote status/report = %q/%q/%q, want ready_for_review with the report",
+			parkedRec.Status, parkedRec.SyncMethod, parkedRec.CheckpointsJSON)
+	}
+	if parkedRec.AnalysisSource != source || parkedRec.AnalysisFallback != fallback {
+		t.Fatalf("park wrote analysis = %q/%q, want %q/%q",
+			parkedRec.AnalysisSource, parkedRec.AnalysisFallback, source, fallback)
+	}
+
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/sync/jobs/%d", job.ID), nil)
 	got := httptest.NewRecorder()
 	f.mux.ServeHTTP(got, req)
@@ -580,10 +618,10 @@ func TestExecuteEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(got.Body.Bytes(), &final); err != nil {
 		t.Fatalf("decode final: %v", err)
 	}
-	// Execute records the report without moving the row; the worker parks it
-	// and owns the mux, so the Studio sees the claimed job as running.
-	if final.Status != StatusRunning || final.Report == nil {
-		t.Fatalf("final status/report = %q/%v, want running + report", final.Status, final.Report)
+	// The park recorded the report and moved the row; the mux is the worker's
+	// next unit, so the Studio sees the job waiting for it.
+	if final.Status != StatusReadyForReview || final.Report == nil {
+		t.Fatalf("final status/report = %q/%v, want ready_for_review + report", final.Status, final.Report)
 	}
 	if final.Report.Verdict != "ok" || final.CalculatedOffsetMS < 1100 || final.CalculatedOffsetMS > 1300 {
 		t.Fatalf("persisted report = %+v", final.Report)
@@ -962,6 +1000,7 @@ type queuePayload struct {
 		ErrorMessage       string  `json:"error_message"`
 		CanStart           bool    `json:"can_start"`
 		CanDismiss         bool    `json:"can_dismiss"`
+		Requested          bool    `json:"requested"`
 		UpdatedAt          string  `json:"updated_at"`
 	} `json:"items"`
 }
@@ -1134,6 +1173,34 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		if item.CanDismiss != wantDismiss {
 			t.Errorf("%s can_dismiss = %v, want %v", item.State, item.CanDismiss, wantDismiss)
 		}
+	}
+}
+
+// TestMuxQueueRequestedMarker is the reload proof: a parked job the operator
+// asked the mux for carries requested=true, and one nobody asked for stays
+// false, so a page reloaded after the click still knows which is which.
+func TestMuxQueueRequestedMarker(t *testing.T) {
+	q := newQueueFixture(t)
+	asked := q.seed(t, store.SyncJobReadyForReview)
+	unasked := q.seed(t, store.SyncJobReadyForReview)
+	q.wireWorker(t)
+
+	rec := httptest.NewRecorder()
+	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/api/sync/jobs/"+strconv.FormatInt(asked, 10)+"/mux", nil))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("mux request = %d %s", rec.Code, rec.Body)
+	}
+
+	flags := map[int64]bool{}
+	for _, item := range getQueue(t, q.mux).Items {
+		flags[item.ID] = item.Requested
+	}
+	if !flags[asked] {
+		t.Error("the operator-requested job is not marked requested")
+	}
+	if got, ok := flags[unasked]; !ok || got {
+		t.Errorf("the parked job nobody requested: requested = %v (present %v), want false", got, ok)
 	}
 }
 

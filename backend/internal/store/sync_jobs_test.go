@@ -311,6 +311,83 @@ func TestRecordSyncJobReportAndParkIsAtomic(t *testing.T) {
 	}
 }
 
+// TestRecordSyncJobReportAndFailIsAtomic pins the report-bearing failure: the
+// report and the analyzing -> failed move commit together, so a job that fails
+// after its analysis still shows its offset/verdict/precision and a crash can
+// never leave either write without the other. The crash-shaped case is a row
+// that is not a declared source: neither column is written.
+func TestRecordSyncJobReportAndFailIsAtomic(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
+	report := map[string]any{"verdict": "drifting", "precision_ms": 1.5,
+		"sync_method": "same_lang_reference"}
+	failed, err := st.RecordSyncJobReportAndFail(ctx, jobID, "same_lang_reference", -340, report,
+		"sync report is not muxable", "windows", "")
+	if err != nil || !failed {
+		t.Fatalf("RecordSyncJobReportAndFail = %v/%v, want true/nil", failed, err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobFailed {
+		t.Fatalf("status = %q, want %q", rec.Status, SyncJobFailed)
+	}
+	if rec.SyncMethod != "same_lang_reference" || rec.CalculatedOffsetMS != -340 ||
+		rec.ErrorMessage != "sync report is not muxable" || rec.AnalysisSource != "windows" ||
+		!strings.Contains(rec.CheckpointsJSON, `"verdict":"drifting"`) ||
+		!strings.Contains(rec.CheckpointsJSON, `"precision_ms":1.5`) {
+		t.Errorf("failed row = %+v, want the report plus the failure message", rec)
+	}
+
+	// Failed is terminal: a second report-bearing failure is refused and the
+	// first report stays exactly as it was, so both columns move together or
+	// neither does.
+	failed, err = st.RecordSyncJobReportAndFail(ctx, jobID, "different_method", 999,
+		map[string]any{"verdict": "ok"}, "boom", "full", "fallback")
+	if err != nil || failed {
+		t.Fatalf("RecordSyncJobReportAndFail on a failed row = %v/%v, want false/nil", failed, err)
+	}
+	after, _, err := st.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after refusal: %v", err)
+	}
+	if after.SyncMethod != rec.SyncMethod || after.CalculatedOffsetMS != rec.CalculatedOffsetMS ||
+		after.ErrorMessage != rec.ErrorMessage || after.AnalysisSource != rec.AnalysisSource ||
+		after.AnalysisFallback != rec.AnalysisFallback ||
+		after.CheckpointsJSON != rec.CheckpointsJSON {
+		t.Errorf("refused row changed: before %+v, after %+v", rec, after)
+	}
+
+	// A row in no declared source (queued) is the crash-shaped refusal: neither
+	// the report nor the status is written.
+	queuedID := insertJobInStatus(t, st, SyncJobQueued)
+	before, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID before refusal: %v", err)
+	}
+	failed, err = st.RecordSyncJobReportAndFail(ctx, queuedID, "same_lang_reference", 999,
+		map[string]any{"verdict": "ok"}, "boom", "windows", "")
+	if err != nil || failed {
+		t.Fatalf("RecordSyncJobReportAndFail on a queued row = %v/%v, want false/nil", failed, err)
+	}
+	queuedAfter, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after queued refusal: %v", err)
+	}
+	if queuedAfter.Status != SyncJobQueued || queuedAfter.SyncMethod != "" ||
+		queuedAfter.CalculatedOffsetMS != 0 || queuedAfter.ErrorMessage != "" ||
+		queuedAfter.CheckpointsJSON != before.CheckpointsJSON {
+		t.Errorf("refused queued row changed: before %+v, after %+v", before, queuedAfter)
+	}
+}
+
 // TestSyncJobAnalysisSourceMigrationOnPopulatedDB applies 0007 to a database
 // that stopped at 0006 and already holds a job: the ALTER TABLE runs over data,
 // and the existing row simply has no analysis mode.

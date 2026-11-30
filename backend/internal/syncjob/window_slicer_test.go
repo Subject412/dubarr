@@ -118,7 +118,7 @@ func TestFallbackOnTwoSuspects(t *testing.T) {
 	h.engine.script = script
 
 	jobID := h.newJob(t, analyze.AnalysisSourceWindows)
-	report, err := h.execute(t, jobID)
+	report, source, fallback, err := h.execute(t, jobID)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -132,8 +132,8 @@ func TestFallbackOnTwoSuspects(t *testing.T) {
 	if rec.Status != store.SyncJobAnalyzing {
 		t.Fatalf("status = %q, want analyzing (Execute is status-preserving; parking is the worker's step)", rec.Status)
 	}
-	if rec.AnalysisSource != analyze.AnalysisSourceFull || rec.AnalysisFallback != "2-suspect-windows" {
-		t.Fatalf("analysis = %q/%q, want full/2-suspect-windows", rec.AnalysisSource, rec.AnalysisFallback)
+	if source != analyze.AnalysisSourceFull || fallback != "2-suspect-windows" {
+		t.Fatalf("analysis = %q/%q, want full/2-suspect-windows", source, fallback)
 	}
 }
 
@@ -153,7 +153,7 @@ func TestRetryRecoversOneSuspect(t *testing.T) {
 	firstPass := h.referenceReport(t, h.modeDuration())
 
 	jobID := h.newJob(t, analyze.AnalysisSourceWindows)
-	report, err := h.execute(t, jobID)
+	report, source, fallback, err := h.execute(t, jobID)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -161,9 +161,8 @@ func TestRetryRecoversOneSuspect(t *testing.T) {
 		t.Fatalf("whole-track decodes = %d, want 0 (the retry repaired the job)", got)
 	}
 
-	rec := h.job(t, jobID)
-	if rec.AnalysisSource != analyze.AnalysisSourceWindows || rec.AnalysisFallback != "" {
-		t.Fatalf("analysis = %q/%q, want windows with no fallback", rec.AnalysisSource, rec.AnalysisFallback)
+	if source != analyze.AnalysisSourceWindows || fallback != "" {
+		t.Fatalf("analysis = %q/%q, want windows with no fallback", source, fallback)
 	}
 	if got := report.OffsetsMS[2]; got != -341 {
 		t.Errorf("retried checkpoint offset = %v, want -341", got)
@@ -218,7 +217,7 @@ func TestShortWindowFallsBack(t *testing.T) {
 				return &ErrShortWindow{Path: "t.wav", Frames: 100, Want: 4000}
 			}
 			jobID := h.newJob(t, analyze.AnalysisSourceWindows)
-			report, err := h.execute(t, jobID)
+			report, source, fallback, err := h.execute(t, jobID)
 			if err != nil {
 				t.Fatalf("Execute: %v (a window failure must not fail the job)", err)
 			}
@@ -229,8 +228,8 @@ func TestShortWindowFallsBack(t *testing.T) {
 			if rec.Status != store.SyncJobAnalyzing {
 				t.Fatalf("status = %q, want analyzing", rec.Status)
 			}
-			if rec.AnalysisSource != analyze.AnalysisSourceFull || rec.AnalysisFallback != tc.want {
-				t.Fatalf("analysis = %q/%q, want full/%s", rec.AnalysisSource, rec.AnalysisFallback, tc.want)
+			if source != analyze.AnalysisSourceFull || fallback != tc.want {
+				t.Fatalf("analysis = %q/%q, want full/%s", source, fallback, tc.want)
 			}
 			if got := h.wholeDecodeCount(); got != 2 {
 				t.Errorf("whole-track decodes = %d, want 2", got)
@@ -279,7 +278,7 @@ func TestLogLines(t *testing.T) {
 
 	h.engine = h.newStub(flatScript(-340))
 	cleanJob := h.newJob(t, analyze.AnalysisSourceWindows)
-	if _, err := h.execute(t, cleanJob); err != nil {
+	if _, _, _, err := h.execute(t, cleanJob); err != nil {
 		t.Fatalf("Execute (windows): %v", err)
 	}
 
@@ -288,7 +287,7 @@ func TestLogLines(t *testing.T) {
 	falling["70"] = []answer{{offsetMS: -190000, quality: 0.9}}
 	h.engine = h.newStub(falling)
 	fallbackJob := h.newJob(t, analyze.AnalysisSourceWindows)
-	if _, err := h.execute(t, fallbackJob); err != nil {
+	if _, _, _, err := h.execute(t, fallbackJob); err != nil {
 		t.Fatalf("Execute (fallback): %v", err)
 	}
 
@@ -455,12 +454,15 @@ func (h *harness) newJob(t *testing.T, source string) int64 {
 	return job.ID
 }
 
-func (h *harness) execute(t *testing.T, jobID int64) (analyze.Report, error) {
+// execute stands in for the worker's claim. Execute writes nothing to the row,
+// so it returns the report and the mode/fallback the worker would record; the
+// row itself stays analyzing, exactly as a real pass leaves it mid-job.
+func (h *harness) execute(t *testing.T, jobID int64) (analyze.Report, string, string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// Execute is status-preserving, so stand in for the worker's claim: the job
-	// must be analyzing before the analysis runs, exactly as in production.
+	// The job must be analyzing before the analysis runs, exactly as in
+	// production.
 	if _, err := h.f.db.ClaimSyncJob(ctx, jobID); err != nil {
 		t.Fatalf("ClaimSyncJob(%d): %v", jobID, err)
 	}

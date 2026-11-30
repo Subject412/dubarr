@@ -61,6 +61,9 @@ type MuxQueueJob struct {
 	MuxRequestedAt string
 	DismissedAt    string
 	UpdatedAt      string
+	// Requested is mux_requested_at IS NOT NULL: true only for a job the
+	// operator asked to mux, never for one the Automatic pass picked up.
+	Requested bool
 }
 
 // ListMuxQueueJobs is the one joined read behind GET /api/sync/queue. It returns
@@ -84,7 +87,7 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		       COALESCE(j.calculated_offset_ms, 0),
 		       COALESCE(j.checkpoints_json, '[]'),
 		       COALESCE(j.mux_requested_at, ''), COALESCE(j.dismissed_at, ''),
-		       COALESCE(j.updated_at, '')
+		       COALESCE(j.updated_at, ''), j.mux_requested_at IS NOT NULL
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
 		JOIN vault_media m ON m.id = a.vault_media_id
@@ -111,7 +114,8 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			&job.MediaTitle, &job.MediaType, &year,
 			&season, &episode, &job.LangISO2,
 			&job.CalculatedOffsetMS, &report,
-			&job.MuxRequestedAt, &job.DismissedAt, &job.UpdatedAt); err != nil {
+			&job.MuxRequestedAt, &job.DismissedAt, &job.UpdatedAt,
+			&job.Requested); err != nil {
 			return nil, fmt.Errorf("store: scan mux queue job: %w", err)
 		}
 		job.TargetFilename = filepath.Base(job.TargetVideoPath)

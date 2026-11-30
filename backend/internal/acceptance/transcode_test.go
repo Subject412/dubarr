@@ -27,13 +27,13 @@ import (
 // ADR-0010 encode/mux artifact, not the sync maths.
 type transcodeExecutor struct{}
 
-func (transcodeExecutor) Execute(context.Context, int64) (analyze.Report, error) {
+func (transcodeExecutor) Execute(context.Context, int64) (analyze.Report, string, string, error) {
 	return analyze.Report{
 		Verdict:        analyze.VerdictOK,
 		Classification: analyze.ClassificationStable,
 		SyncMethod:     "same_lang_reference",
 		OffsetsMS:      []float64{0},
-	}, nil
+	}, analyze.AnalysisSourceFull, "", nil
 }
 
 type noRescan struct{}

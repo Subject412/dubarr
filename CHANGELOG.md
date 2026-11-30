@@ -9,21 +9,55 @@ change.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.9.0] - 2026-11-30
+
+A release about the library telling the truth: monitored means what Radarr and
+Sonarr mean by it, and each of them is configured on its own card.
+
+### Upgrade notes — read these two
+
+- **Monitored is read at its own level.** An episode row now carries the
+  episode's flag, and the series' flag travels separately. The next sync after
+  upgrading rewrites every episode row; until it runs, statuses read as they did
+  before. Migration `0015` backfills the series flag, so nothing is lost.
+- **The \*arr options card is gone.** Its poll interval moved into
+  **Radarr** and **Sonarr**, each with its own cadence, and a saved value is
+  kept — an install that chose 60 s still polls at 60 s.
+
+### Library
+
+- **A series is ready when its monitored episodes are.** Eight monitored,
+  eligible episodes plus three unmonitored specials now read **Ready**, "8 of 8
+  ready", not Partial over eleven. Unmonitored episodes never contribute to the
+  readiness count.
+- **Nothing monitored** is its own state: a series whose every episode is off in
+  Sonarr says so instead of reading Partial or No file.
+- **Hide unmonitored episodes** and **Hide unmonitored movies** (both on by
+  default, one per product) decide what the lists show. What is hidden is said
+  out loud — "3 unmonitored episodes hidden", "4 unmonitored movies hidden" —
+  and a hidden movie still opens by its id.
+- **Titles outside the arr's root folders are named for what they are.** The tab
+  that read "No root folder recorded" is now "Outside the arr's root folders",
+  with the count, the likely causes and each title's real folder.
+- **The library opens on a tab that has titles** instead of whichever root the
+  arr lists first.
+
+### Settings
+
+- **Radarr and Sonarr are configured separately**: each card owns its
+  connection, its root folders, its polling interval and its monitored filter.
+  A legacy `?section=arr.options` link lands on Radarr.
+- **Each product polls at its own interval.** The loop wakes at the shorter
+  value and passes only the product that is due; the other keeps its rows and
+  its last-seen time untouched. Manual Refresh still passes what it names.
+
 ### Fixed
 
-- **Titles outside the arr's root folders are named for what they are.** The
-  library tab that read "No root folder recorded" is now "Outside the arr's
-  root folders": it shows how many titles are in it, one sentence naming the
-  likely causes (a root folder changed in the arr, a moved mount, a library
-  restored from another instance), and each title's real folder. An empty
-  bucket no longer renders as a tab. The derivation, the read-only mirror and
-  the stale-root warnings are unchanged.
-- **No milestone placeholders in the UI.** The `M3`/`M5` badges beside the nav
-  items, the "M1 shell" footer and an unused "coming in M…" page are gone.
-- **The library opens on a tab that has titles.** Both arr pages used to land on
-  the first root folder even when it was empty; now an explicit `?root=` wins,
-  then the first root with titles, then the outside-roots bucket, then the
-  first root when the library is empty.
+- **No milestone placeholders in the UI.** The `M3`/`M5` nav badges, the "M1
+  shell" footer and an unused "coming in M…" page are gone.
+
 
 
 ## [0.8.0] - 2026-11-30

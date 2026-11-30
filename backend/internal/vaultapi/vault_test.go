@@ -293,3 +293,63 @@ func TestListVaultRequiresAdmin(t *testing.T) {
 		t.Fatalf("GET /api/vault without auth = %d, want 503", rec.Code)
 	}
 }
+
+// TestVaultListingIgnoresTrash pins the Vault Trash boundary: a file under
+// .trash has no audio_tracks row, and the listing is DB-driven, so it never
+// appears as an archived track.
+func TestVaultListingIgnoresTrash(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	trashDir := filepath.Join(dir, ".trash")
+	if err := os.MkdirAll(trashDir, 0o700); err != nil {
+		t.Fatalf("create trash: %v", err)
+	}
+	trashPath := filepath.Join(trashDir, "20261130T120000Z-1-01234567-Shrek.pl.mka")
+	if err := os.WriteFile(trashPath, []byte("previous dub bytes"), 0o444); err != nil {
+		t.Fatalf("write trash file: %v", err)
+	}
+
+	livePath := filepath.Join(dir, "Shrek.pl.mka")
+	if err := os.WriteFile(livePath, []byte("current dub bytes"), 0o444); err != nil {
+		t.Fatalf("write live file: %v", err)
+	}
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "movie",
+		Title:     "Shrek",
+		Year:      2001,
+		TMDBID:    808,
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	if _, err := h.db.RecordVaultTrack(ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID,
+		GroupUUID:    "group-1",
+		LangISO2:     "pl",
+		Variant:      "dubbing",
+		FilePath:     livePath,
+		SHA256:       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Codec:        "eac3",
+		Channels:     "5.1",
+		ChannelCount: 6,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack: %v", err)
+	}
+
+	rec := h.request(http.MethodGet, "/api/vault")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %d, want only the archived track", len(body.Items))
+	}
+	if body.Items[0].Filename != "Shrek.pl.mka" {
+		t.Errorf("filename = %q, want the live track", body.Items[0].Filename)
+	}
+	if strings.Contains(rec.Body.String(), ".trash") || strings.Contains(rec.Body.String(), "previous dub bytes") {
+		t.Errorf("the trash leaked into the vault listing: %s", rec.Body.String())
+	}
+}

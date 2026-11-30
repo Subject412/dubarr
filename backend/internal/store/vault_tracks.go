@@ -276,13 +276,14 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 		       file_path, sha256, codec, channels, channel_count,
 		       COALESCE(bitrate_bps, 0), COALESCE(sample_rate, 0),
 		       COALESCE(source_fps, 0), COALESCE(duration_ms, 0),
-		       COALESCE(source_release_name, ''), COALESCE(notes, '')
+		       COALESCE(source_release_name, ''), COALESCE(notes, ''),
+		       COALESCE(import_queue_id, 0)
 		FROM audio_tracks WHERE id = ?`, id).
 		Scan(&rec.ID, &rec.VaultMediaID, &season, &episode, &rec.GroupUUID,
 			&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
 			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
 			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
-			&rec.SourceReleaseName, &rec.Notes)
+			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return VaultTrackRecord{}, false, nil
 	}

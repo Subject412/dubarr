@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -687,5 +688,344 @@ func assertNoTemps(t *testing.T, dir string) {
 		if strings.HasPrefix(entry.Name(), ".dubarr-") || strings.HasSuffix(entry.Name(), ".tmp") {
 			t.Errorf("temp file left in vault: %s", entry.Name())
 		}
+	}
+}
+
+// archiveOldTrack writes one vault track and returns its entry; replacement
+// tests then ask the writer to replace that track.
+func (h *harness) archiveOldTrack(t *testing.T, content []byte) *Entry {
+	t.Helper()
+	staged := h.stage(1, "old-donor.pl.1.mka", content)
+	entry, err := h.writer.Write(h.ctx, baseRequest(staged))
+	if err != nil {
+		t.Fatalf("archive old track: %v", err)
+	}
+	return entry
+}
+
+type replacementAuditRow struct {
+	TrackID    int64
+	FinalPath  string
+	TrashPath  string
+	OldSHA256  string
+	NewSHA256  string
+	Status     string
+	FinishedAt string
+	Detail     string
+}
+
+func (h *harness) onlyReplacementAudit(t *testing.T) replacementAuditRow {
+	t.Helper()
+	var row replacementAuditRow
+	var count int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements`).Scan(&count); err != nil {
+		t.Fatalf("count vault_replacements: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("vault_replacements rows = %d, want 1", count)
+	}
+	if err := h.db.DB.QueryRow(`
+		SELECT COALESCE(track_id, 0), final_path, trash_path, old_sha256, new_sha256,
+		       status, COALESCE(CAST(finished_at AS TEXT), ''), COALESCE(detail, '')
+		  FROM vault_replacements`).
+		Scan(&row.TrackID, &row.FinalPath, &row.TrashPath, &row.OldSHA256, &row.NewSHA256,
+			&row.Status, &row.FinishedAt, &row.Detail); err != nil {
+		t.Fatalf("read vault_replacements: %v", err)
+	}
+	return row
+}
+
+func (h *harness) replacementRequest(staged string, oldID int64) Request {
+	req := baseRequest(staged)
+	req.ReplaceTrackID = oldID
+	return req
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestWriteReplacementMovesOldFileToTrashAndUpdatesRow(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("old ac3 polish dub")
+	old := h.archiveOldTrack(t, oldContent)
+
+	newContent := []byte("new eac3 polish dub, better bitrate")
+	staged := h.stage(2, "new-donor.pl.1.mka", newContent)
+	req := h.replacementRequest(staged, old.ID)
+	req.Codec = "eac3"
+	req.Channels = "2.0"
+	req.ChannelCount = 2
+	req.BitrateBPS = 1536000
+	req.SampleRate = 48000
+	req.SourceReleaseName = "Better.Release.PL.mkv"
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write replacement: %v", err)
+	}
+	if entry.ID != old.ID {
+		t.Errorf("entry.ID = %d, want the kept identity %d", entry.ID, old.ID)
+	}
+	wantSum := sha256.Sum256(newContent)
+	wantSHA := hex.EncodeToString(wantSum[:])
+	if entry.Path != old.Path || entry.SHA256 != wantSHA {
+		t.Errorf("entry = (%q, %q), want (%q, %q)", entry.Path, entry.SHA256, old.Path, wantSHA)
+	}
+
+	got, err := os.ReadFile(old.Path)
+	if err != nil {
+		t.Fatalf("read final file: %v", err)
+	}
+	if !bytes.Equal(got, newContent) {
+		t.Error("final file does not hold the new bytes")
+	}
+	info, err := os.Stat(old.Path)
+	if err != nil {
+		t.Fatalf("stat final file: %v", err)
+	}
+	if info.Mode().Perm() != 0o444 {
+		t.Errorf("final mode = %04o, want 0444", info.Mode().Perm())
+	}
+
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "completed" || audit.TrackID != old.ID || audit.FinishedAt == "" {
+		t.Errorf("audit row = %+v, want completed with finished_at", audit)
+	}
+	if audit.FinalPath != "Spirited Away (2001).pl.mka" || filepath.IsAbs(audit.FinalPath) {
+		t.Errorf("audit final_path = %q, want vault-relative", audit.FinalPath)
+	}
+	if filepath.IsAbs(audit.TrashPath) || !strings.HasPrefix(audit.TrashPath, ".trash/") {
+		t.Errorf("audit trash_path = %q, want vault-relative under .trash", audit.TrashPath)
+	}
+	if audit.OldSHA256 != old.SHA256 || audit.NewSHA256 != wantSHA {
+		t.Errorf("audit digests = (%q, %q)", audit.OldSHA256, audit.NewSHA256)
+	}
+
+	trashPath := filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))
+	oldBytes, err := os.ReadFile(trashPath)
+	if err != nil {
+		t.Fatalf("read trash file: %v", err)
+	}
+	if !bytes.Equal(oldBytes, oldContent) {
+		t.Error("trash file does not hold the old bytes")
+	}
+	if trashInfo, err := os.Stat(trashPath); err != nil || trashInfo.Mode().Perm() != 0o444 {
+		t.Errorf("trash mode = %v (err %v), want 0444", trashInfo, err)
+	}
+
+	// One row, identity kept, new metadata recorded.
+	var (
+		count, channelCount int
+		filePath, sum       string
+		codec, channels     string
+		bitrate             int
+		groupUUID, variant  string
+	)
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&count); err != nil {
+		t.Fatalf("count audio_tracks: %v", err)
+	}
+	if err := h.db.DB.QueryRow(`
+		SELECT file_path, sha256, codec, channels, channel_count, COALESCE(bitrate_bps, 0), group_uuid, variant
+		  FROM audio_tracks WHERE id = ?`, old.ID).
+		Scan(&filePath, &sum, &codec, &channels, &channelCount, &bitrate, &groupUUID, &variant); err != nil {
+		t.Fatalf("read audio_tracks: %v", err)
+	}
+	if count != 1 || filePath != "Spirited Away (2001).pl.mka" || sum != wantSHA ||
+		codec != "eac3" || channels != "2.0" || channelCount != 2 || bitrate != 1536000 {
+		t.Errorf("audio_tracks = (count %d, %q, %q, %q, %q, %d, %d)", count, filePath, sum, codec, channels, channelCount, bitrate)
+	}
+	if variant != "standard" || groupUUID == "" {
+		t.Errorf("identity columns changed: variant %q, group %q", variant, groupUUID)
+	}
+
+	if _, err := os.Stat(staged); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("staged file still present after a successful replacement: %v", err)
+	}
+	assertNoTemps(t, h.vault)
+}
+
+func TestWriteReplacementRefusesIdentityMismatch(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("identity guard payload")
+	old := h.archiveOldTrack(t, oldContent)
+
+	cases := []struct {
+		name   string
+		mutate func(*Request)
+	}{
+		{"unknown track", func(r *Request) { r.ReplaceTrackID = 4242 }},
+		{"different language", func(r *Request) { r.Language = "eng" }},
+		{"different media id", func(r *Request) { r.Media.TMDBID = 999 }},
+		{"different variant", func(r *Request) { r.Variant = "lektor" }},
+		{"season on a movie", func(r *Request) { r.SeasonNumber = intPtr(1) }},
+		{"episode on a movie", func(r *Request) { r.EpisodeNumber = intPtr(2) }},
+	}
+	for i, tc := range cases {
+		staged := h.stage(int64(10+i), "mismatch.pl.1.mka", []byte("must not land"))
+		req := h.replacementRequest(staged, old.ID)
+		tc.mutate(&req)
+		entry, err := h.writer.Write(h.ctx, req)
+		if entry != nil || !errors.Is(err, ErrIdentityMismatch) {
+			t.Errorf("%s: Write = (%+v, %v), want (nil, ErrIdentityMismatch)", tc.name, entry, err)
+		}
+	}
+
+	got, err := os.ReadFile(old.Path)
+	if err != nil || !bytes.Equal(got, oldContent) {
+		t.Fatalf("final file changed by a refused replacement: %q (err %v)", got, err)
+	}
+	var audit, tracks int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements`).Scan(&audit); err != nil {
+		t.Fatalf("count replacements: %v", err)
+	}
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
+		t.Fatalf("count tracks: %v", err)
+	}
+	if audit != 0 || tracks != 1 {
+		t.Errorf("rows after refusals = (%d replacements, %d tracks), want (0, 1)", audit, tracks)
+	}
+	if _, err := os.Stat(filepath.Join(h.vault, ".trash")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused replacement created the trash: %v", err)
+	}
+	assertNoTemps(t, h.vault)
+}
+
+func TestWriteReplacementUsesStoredFilePathAfterOrganiseRename(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("renamed old payload")
+	old := h.archiveOldTrack(t, oldContent)
+
+	// An organise run renamed the file and rewrote the stored path.
+	renamedRel := "movies/Spirited Away (2001)/Spirited Away (2001) [Dubbing EAC3 5.1].pl.mka"
+	renamedPath := filepath.Join(h.vault, filepath.FromSlash(renamedRel))
+	if err := os.MkdirAll(filepath.Dir(renamedPath), 0o755); err != nil {
+		t.Fatalf("create renamed folder: %v", err)
+	}
+	if err := os.Rename(old.Path, renamedPath); err != nil {
+		t.Fatalf("rename archived file: %v", err)
+	}
+	if _, err := h.db.DB.Exec(`UPDATE audio_tracks SET file_path = ? WHERE id = ?`, renamedRel, old.ID); err != nil {
+		t.Fatalf("record renamed path: %v", err)
+	}
+
+	newContent := []byte("replacement payload after rename")
+	staged := h.stage(2, "new-donor.pl.1.mka", newContent)
+	req := h.replacementRequest(staged, old.ID)
+	// A template-recomputed destination would be this different name.
+	req.BaseName = "A Different Name"
+	req.Folder = "elsewhere"
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write replacement: %v", err)
+	}
+	if entry.Path != renamedPath {
+		t.Errorf("entry.Path = %q, want the stored path %q", entry.Path, renamedPath)
+	}
+	got, err := os.ReadFile(renamedPath)
+	if err != nil || !bytes.Equal(got, newContent) {
+		t.Fatalf("stored path does not hold the new bytes: %q (err %v)", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.vault, "elsewhere", "A Different Name.pl.mka")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a recomputed destination was written: %v", err)
+	}
+	if _, err := os.Stat(old.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the pre-organise path still exists: %v", err)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.FinalPath != renamedRel || audit.Status != "completed" {
+		t.Errorf("audit row = %+v, want the stored path and completed", audit)
+	}
+	trashBytes, err := os.ReadFile(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath)))
+	if err != nil || !bytes.Equal(trashBytes, oldContent) {
+		t.Fatalf("trash does not hold the old bytes: %q (err %v)", trashBytes, err)
+	}
+}
+
+func TestWriteReplacementCrashAfterLinkRollsBack(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("old bytes survive a failed swap")
+	old := h.archiveOldTrack(t, oldContent)
+
+	staged := h.stage(2, "new-donor.pl.1.mka", []byte("new bytes that never land"))
+	h.writer.renameFile = func(_, _ string) error { return errors.New("injected crash after link") }
+
+	entry, err := h.writer.Write(h.ctx, h.replacementRequest(staged, old.ID))
+	if entry != nil || err == nil {
+		t.Fatalf("Write = (%+v, %v), want a failure", entry, err)
+	}
+
+	got, err := os.ReadFile(old.Path)
+	if err != nil || !bytes.Equal(got, oldContent) {
+		t.Fatalf("final file after rollback = %q (err %v), want the old bytes", got, err)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "rolled_back" || audit.FinishedAt == "" {
+		t.Errorf("audit row = %+v, want rolled_back with finished_at", audit)
+	}
+	if _, err := os.Lstat(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("trash link survived a rollback: %v", err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged file removed on a failed replacement: %v", err)
+	}
+	assertNoTemps(t, h.vault)
+}
+
+// crashingCompleter simulates a process death after the rename: the file is in
+// place but the database transaction never ran, leaving the audit row prepared.
+type crashingCompleter struct {
+	Recorder
+}
+
+func (c crashingCompleter) CompleteVaultReplacement(context.Context, int64, store.VaultTrackUpdate, time.Time) error {
+	return errors.New("injected crash after rename")
+}
+
+func TestWriteReplacementCrashAfterRenameRollsForward(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("old bytes before the crash")
+	old := h.archiveOldTrack(t, oldContent)
+
+	newContent := []byte("new bytes already in place")
+	staged := h.stage(2, "new-donor.pl.1.mka", newContent)
+	writer, err := New(Dependencies{
+		Store:    crashingCompleter{Recorder: h.db},
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	entry, err := writer.Write(h.ctx, h.replacementRequest(staged, old.ID))
+	if entry != nil || err == nil {
+		t.Fatalf("Write = (%+v, %v), want the injected failure", entry, err)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "prepared" {
+		t.Fatalf("audit status after the crash = %q, want prepared", audit.Status)
+	}
+	if got, err := os.ReadFile(old.Path); err != nil || !bytes.Equal(got, newContent) {
+		t.Fatalf("final file after the crash = %q (err %v), want the new bytes", got, err)
+	}
+
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("ReconcileReplacements: %v", err)
+	}
+
+	audit = h.onlyReplacementAudit(t)
+	if audit.Status != "completed" || audit.FinishedAt == "" {
+		t.Errorf("audit row after reconciliation = %+v, want completed", audit)
+	}
+	wantSum := sha256.Sum256(newContent)
+	if track, _, err := h.db.VaultTrackByID(h.ctx, old.ID); err != nil || track.SHA256 != hex.EncodeToString(wantSum[:]) {
+		t.Errorf("audio_tracks sha after reconciliation = %+v (err %v)", track, err)
+	}
+	trashBytes, err := os.ReadFile(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath)))
+	if err != nil || !bytes.Equal(trashBytes, oldContent) {
+		t.Errorf("trash after reconciliation = %q (err %v), want the old bytes", trashBytes, err)
+	}
+	if info, err := os.Stat(old.Path); err != nil || info.Mode().Perm() != 0o444 {
+		t.Errorf("final mode after reconciliation = %v (err %v), want 0444", info, err)
 	}
 }

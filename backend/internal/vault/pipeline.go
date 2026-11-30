@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,12 +38,22 @@ var (
 	// succeeded but the staged file could not be removed. A non-nil Entry is
 	// returned alongside it: the archive is complete and durable.
 	ErrStagingCleanup = errors.New("vault: staging cleanup failed")
+	// ErrIdentityMismatch reports that a replacement target does not match the
+	// request's media, language, variant or season/episode — or that the track
+	// no longer exists. Nothing is changed.
+	ErrIdentityMismatch = errors.New("vault: replacement identity does not match")
 )
 
-// Recorder persists vault entries. *store.Store satisfies it.
+// Recorder persists vault entries and replacement audits. *store.Store
+// satisfies it.
 type Recorder interface {
 	EnsureVaultMedia(ctx context.Context, media store.VaultMediaRecord) (int64, error)
 	RecordVaultTrack(ctx context.Context, track store.VaultTrackRecord) (int64, error)
+	VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error)
+	CreateVaultReplacement(ctx context.Context, rec store.VaultReplacementRecord) (int64, error)
+	ListPreparedVaultReplacements(ctx context.Context) ([]store.VaultReplacementRecord, error)
+	FinishVaultReplacement(ctx context.Context, id int64, status store.VaultReplacementStatus, detail string, finishedAt time.Time) error
+	CompleteVaultReplacement(ctx context.Context, id int64, update store.VaultTrackUpdate, finishedAt time.Time) error
 }
 
 // SettingsReader reads the storage section. *settings.Store satisfies it.
@@ -105,6 +116,17 @@ type Request struct {
 	DurationMS        int64
 	SourceReleaseName string
 	Notes             string
+
+	// ReplaceTrackID is the audio_tracks row this write replaces in place
+	// (ADR-0015). 0 preserves the write-once archive path. When set, the
+	// writer verifies the stored identity, keeps the row and the vault-relative
+	// stored path, links the old file into the Vault Trash, and records one
+	// vault_replacements row.
+	ReplaceTrackID int64
+	// Actor and Reason are recorded on the replacement audit row. They are
+	// ignored for a plain archive.
+	Actor  string
+	Reason string
 }
 
 // Entry is the outcome of a successful vault write.
@@ -179,6 +201,15 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 		return nil, fmt.Errorf("%w: staged path %s is not a regular file", ErrInvalidRequest, staged)
 	}
 
+	if req.ReplaceTrackID > 0 {
+		return w.writeReplacement(ctx, req, vaultDir, staged, info.Size(), iso2, iso3)
+	}
+	return w.writeNew(ctx, req, vaultDir, staged, info.Size(), iso2, iso3)
+}
+
+// writeNew is the write-once archive path: a new track beside the template's
+// destination, refused when anything already lives there.
+func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged string, size int64, iso2, iso3 string) (*Entry, error) {
 	finalPath := naming.VaultPath(
 		filepath.Join(vaultDir, filepath.FromSlash(strings.TrimSpace(req.Folder))),
 		naming.Track{LangISO2: iso2},
@@ -230,7 +261,7 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 			ErrInvalidRequest, req.Folder, resolvedDir, vaultDir)
 	}
 
-	digest, size, tempPath, err := w.copyToTemp(staged, archiveDir, info.Size())
+	digest, size, tempPath, err := w.copyToTemp(staged, archiveDir, size)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +296,7 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 		return nil, fmt.Errorf("vault: chmod 0444 %s (sha256 %s): %w", finalPath, digest, err)
 	}
 
-	mediaID, err := w.store.EnsureVaultMedia(ctx, media)
+	mediaID, err := w.store.EnsureVaultMedia(ctx, req.Media)
 	if err != nil {
 		return nil, fmt.Errorf("vault: record media for %s (file durable, sha256 %s): %w",
 			finalPath, digest, err)
@@ -323,6 +354,294 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 	}
 	_ = os.Remove(filepath.Dir(staged))
 	return entry, nil
+}
+
+// writeReplacement swaps a better source into an existing audio_tracks row
+// (ADR-0015): identity is verified against the stored row, the destination is
+// the stored path, the old file is hard-linked into the Vault Trash before the
+// atomic rename, and one vault_replacements row records both digests. The row
+// keeps its id, media, language, variant and group.
+func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, staged string, size int64, iso2, iso3 string) (*Entry, error) {
+	mediaID, err := w.store.EnsureVaultMedia(ctx, req.Media)
+	if err != nil {
+		return nil, fmt.Errorf("vault: record media for replacement: %w", err)
+	}
+	old, found, err := w.store.VaultTrackByID(ctx, req.ReplaceTrackID)
+	if err != nil {
+		return nil, fmt.Errorf("vault: read replacement target %d: %w", req.ReplaceTrackID, err)
+	}
+	if !found || !replacementIdentityMatches(req, old, mediaID, iso2) {
+		return nil, fmt.Errorf("%w: track %d", ErrIdentityMismatch, req.ReplaceTrackID)
+	}
+
+	finalPath, err := resolveStoredTrackPath(vaultDir, old.FilePath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(finalPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: stored file %s: %v", ErrIdentityMismatch, finalPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: stored path %s is not a regular file", ErrIdentityMismatch, finalPath)
+	}
+	oldDigest, err := fileSHA256(finalPath)
+	if err != nil {
+		return nil, fmt.Errorf("vault: hash replacement target %s: %w", finalPath, err)
+	}
+	if oldDigest != old.SHA256 {
+		return nil, fmt.Errorf("%w: stored file %s is sha256 %s, not the recorded %s",
+			ErrIdentityMismatch, finalPath, oldDigest, old.SHA256)
+	}
+
+	archiveDir := filepath.Dir(finalPath)
+	resolvedDir, err := filepath.EvalSymlinks(archiveDir)
+	if err != nil {
+		return nil, fmt.Errorf("vault: resolve replacement folder %s: %w", archiveDir, err)
+	}
+	if !within(vaultDir, resolvedDir) {
+		return nil, fmt.Errorf("%w: replacement folder %q resolves to %s, outside %s",
+			ErrIdentityMismatch, old.FilePath, resolvedDir, vaultDir)
+	}
+
+	// The new bytes land in a temp beside the destination, so the publish is a
+	// same-directory atomic rename over the old name.
+	digest, copied, tempPath, err := w.copyToTemp(staged, archiveDir, size)
+	if err != nil {
+		return nil, err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tempPath)
+		}
+	}()
+
+	trashRel, err := naming.TrashPath(old.ID, old.SHA256, filepath.Base(finalPath), time.Now().UTC())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	trashDir := filepath.Join(vaultDir, filepath.Dir(filepath.FromSlash(trashRel)))
+	if err := os.MkdirAll(trashDir, 0o700); err != nil {
+		return nil, fmt.Errorf("vault: create trash folder %s: %w", trashDir, err)
+	}
+	if err := os.Chmod(trashDir, 0o700); err != nil {
+		return nil, fmt.Errorf("vault: secure trash folder %s: %w", trashDir, err)
+	}
+	resolvedTrashDir, err := filepath.EvalSymlinks(trashDir)
+	if err != nil {
+		return nil, fmt.Errorf("vault: resolve trash folder %s: %w", trashDir, err)
+	}
+	if !within(vaultDir, resolvedTrashDir) {
+		return nil, fmt.Errorf("%w: trash folder %q resolves to %s, outside %s",
+			ErrInvalidRequest, trashRel, resolvedTrashDir, vaultDir)
+	}
+	trashPath := filepath.Join(resolvedTrashDir, filepath.Base(filepath.FromSlash(trashRel)))
+	w.mu.Lock()
+	err = checkDestinationFree(trashPath)
+	w.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	storedFinal, err := filepath.Rel(vaultDir, finalPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: stored path %q: %v", ErrIdentityMismatch, old.FilePath, err)
+	}
+	now := time.Now().UTC()
+	detailRaw, err := json.Marshal(store.VaultReplacementDetail{
+		Codec:             req.Codec,
+		Channels:          req.Channels,
+		ChannelCount:      req.ChannelCount,
+		BitrateBPS:        req.BitrateBPS,
+		SampleRate:        req.SampleRate,
+		SourceFPS:         req.SourceFPS,
+		DurationMS:        req.DurationMS,
+		SourceReleaseName: req.SourceReleaseName,
+		Notes:             req.Notes,
+		ImportQueueID:     req.ImportQueueID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("vault: encode replacement detail: %w", err)
+	}
+	replacementID, err := w.store.CreateVaultReplacement(ctx, store.VaultReplacementRecord{
+		TrackID:       old.ID,
+		ImportQueueID: req.ImportQueueID,
+		VaultMediaID:  mediaID,
+		LangISO2:      iso2,
+		FinalPath:     storedFinal,
+		TrashPath:     trashRel,
+		OldSHA256:     old.SHA256,
+		NewSHA256:     digest,
+		Status:        store.VaultReplacementPrepared,
+		Actor:         req.Actor,
+		Reason:        req.Reason,
+		StartedAt:     now,
+		Detail:        string(detailRaw),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("vault: record replacement audit for %s: %w", finalPath, err)
+	}
+
+	// Hard link before the rename: the old bytes are preserved under .trash and
+	// the destination is never absent. A filesystem without hard links fails
+	// here, before anything at the destination changed.
+	if err := os.Link(finalPath, trashPath); err != nil {
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+	}
+	if err := syncDir(resolvedTrashDir); err != nil {
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+	}
+
+	w.mu.Lock()
+	err = w.renameFile(tempPath, finalPath)
+	w.mu.Unlock()
+	if err != nil {
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+	}
+	published = true
+	if err := syncDir(archiveDir); err != nil {
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+	}
+	if err := os.Chmod(finalPath, 0o444); err != nil {
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+	}
+
+	if err := w.store.CompleteVaultReplacement(ctx, replacementID, store.VaultTrackUpdate{
+		TrackID:           old.ID,
+		OldSHA256:         old.SHA256,
+		SHA256:            digest,
+		Codec:             req.Codec,
+		Channels:          req.Channels,
+		ChannelCount:      req.ChannelCount,
+		BitrateBPS:        req.BitrateBPS,
+		SampleRate:        req.SampleRate,
+		SourceFPS:         req.SourceFPS,
+		DurationMS:        req.DurationMS,
+		SourceReleaseName: req.SourceReleaseName,
+		Notes:             req.Notes,
+		ImportQueueID:     req.ImportQueueID,
+	}, time.Now().UTC()); err != nil {
+		return nil, fmt.Errorf("vault: complete replacement %s (new bytes durable, sha256 %s; reconciliation will finish it): %w",
+			finalPath, digest, err)
+	}
+
+	entry := &Entry{
+		ID:           old.ID,
+		Path:         finalPath,
+		SHA256:       digest,
+		Size:         copied,
+		LanguageISO2: iso2,
+		LanguageISO3: iso3,
+		CreatedAt:    now,
+	}
+	if err := os.Remove(staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return entry, fmt.Errorf("%w: %s (vault replacement is complete): %w",
+			ErrStagingCleanup, staged, err)
+	}
+	_ = os.Remove(filepath.Dir(staged))
+	return entry, nil
+}
+
+// abortReplacement compensates a failure after the audit row exists. It never
+// guesses: the destination digest decides. New bytes in place are left for boot
+// reconciliation; old bytes in place or an absent destination are rolled back;
+// anything unprovable becomes needs_attention.
+func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA, finalPath, trashPath string, cause error) error {
+	now := time.Now().UTC()
+	digest, statErr := fileSHA256(finalPath)
+	switch {
+	case statErr == nil && digest == newSHA:
+		return cause
+	case statErr == nil && digest == oldSHA:
+		if err := os.Remove(trashPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			w.needsAttention(ctx, id, fmt.Sprintf("could not remove the trash link: %v", err), now)
+			return cause
+		}
+		w.finishReplacement(ctx, id, store.VaultReplacementRolledBack, "rolled back before the swap", now)
+		return cause
+	case errors.Is(statErr, fs.ErrNotExist):
+		if _, err := os.Lstat(trashPath); err != nil {
+			w.needsAttention(ctx, id, "the destination is missing and there is no trash link", now)
+			return cause
+		}
+		if err := os.Rename(trashPath, finalPath); err != nil {
+			w.needsAttention(ctx, id, fmt.Sprintf("could not restore the trash link: %v", err), now)
+			return cause
+		}
+		if err := syncDir(filepath.Dir(finalPath)); err != nil {
+			w.needsAttention(ctx, id, fmt.Sprintf("could not fsync the restored destination: %v", err), now)
+			return cause
+		}
+		w.finishReplacement(ctx, id, store.VaultReplacementRolledBack, "restored from the trash after the swap failed", now)
+		return cause
+	default:
+		w.needsAttention(ctx, id, "the destination could not be read after the failed swap", now)
+		return cause
+	}
+}
+
+func (w *Writer) needsAttention(ctx context.Context, id int64, detail string, now time.Time) {
+	if err := w.store.FinishVaultReplacement(ctx, id, store.VaultReplacementNeedsAttention, detail, now); err != nil {
+		slog.Warn("vault: could not mark vault replacement needs_attention", "replacement", id, "error", err)
+	}
+}
+
+func (w *Writer) finishReplacement(ctx context.Context, id int64, status store.VaultReplacementStatus, detail string, now time.Time) {
+	if err := w.store.FinishVaultReplacement(ctx, id, status, detail, now); err != nil {
+		slog.Warn("vault: could not close vault replacement", "replacement", id, "status", status, "error", err)
+	}
+}
+
+func replacementIdentityMatches(req Request, old store.VaultTrackRecord, mediaID int64, iso2 string) bool {
+	return old.VaultMediaID == mediaID &&
+		strings.EqualFold(old.LangISO2, iso2) &&
+		variantOrDefault(req.Variant) == old.Variant &&
+		sameOptionalInt(old.SeasonNumber, req.SeasonNumber) &&
+		sameOptionalInt(old.EpisodeNumber, req.EpisodeNumber)
+}
+
+func sameOptionalInt(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// resolveStoredTrackPath turns a stored audio_tracks.file_path into the
+// absolute destination, refusing anything that resolves outside VAULT_DIR.
+func resolveStoredTrackPath(vaultDir, stored string) (string, error) {
+	stored = strings.TrimSpace(stored)
+	if stored == "" {
+		return "", fmt.Errorf("%w: the stored track path is empty", ErrIdentityMismatch)
+	}
+	candidate := stored
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(vaultDir, filepath.FromSlash(stored))
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("%w: stored track path %q: %v", ErrIdentityMismatch, stored, err)
+	}
+	if !within(vaultDir, resolved) {
+		return "", fmt.Errorf("%w: stored track path %q resolves to %s, outside %s",
+			ErrIdentityMismatch, stored, resolved, vaultDir)
+	}
+	return resolved, nil
+}
+
+// fileSHA256 hashes a file without changing it.
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // checkDestinationFree enforces write-once: it returns ErrCollision (matching

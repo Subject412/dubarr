@@ -6,7 +6,9 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +93,9 @@ type Service struct {
 //	                                (body kind picks the library when the
 //	                                release proves none)
 //	POST /api/queue/{id}/match      persist the operator's library pick
+//	GET  /api/queue/{id}/upgrade    preview replacing the vault track for a
+//	                                donor stream (read-only)
+//	POST /api/queue/{id}/upgrade    record the replacement intent (the approval)
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	prober := deps.Prober
 	if prober == nil {
@@ -119,6 +125,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/requeue", admin(svc.handleRequeue))
 	mux.Handle("POST /api/queue/{id}/identify", admin(svc.handleIdentify))
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
+	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))
+	mux.Handle("POST /api/queue/{id}/upgrade", admin(svc.handleUpgradeApply))
 	return svc
 }
 
@@ -700,6 +708,390 @@ func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
+}
+
+// upgradeOldTrack is the archived audio an upgrade would replace: the
+// audio_tracks row plus the size only the filesystem knows.
+type upgradeOldTrack struct {
+	TrackID      int64  `json:"track_id"`
+	FilePath     string `json:"file_path"`
+	SHA256       string `json:"sha256"`
+	Codec        string `json:"codec"`
+	Channels     string `json:"channels"`
+	ChannelCount int    `json:"channel_count"`
+	BitrateBPS   int    `json:"bitrate_bps"`
+	Size         int64  `json:"size"`
+}
+
+// upgradeNewTrack is the donor stream an upgrade would archive in its place.
+type upgradeNewTrack struct {
+	StreamIndex  int    `json:"stream_index"`
+	Language     string `json:"language"`
+	Codec        string `json:"codec"`
+	Channels     string `json:"channels"`
+	ChannelCount int    `json:"channel_count"`
+	BitrateBPS   int    `json:"bitrate_bps"`
+}
+
+// upgradeAffectedTarget is one completed mux that published the old track.
+// Re-muxing it is out of scope; the operator sees what a replacement leaves
+// behind.
+type upgradeAffectedTarget struct {
+	JobID      int64  `json:"job_id"`
+	TargetPath string `json:"target_path"`
+	Status     string `json:"status"`
+}
+
+// upgradePreview is the read-only answer GET /api/queue/{id}/upgrade serves.
+// PreviewHash travels back on the POST: the apply recomputes it from current
+// state and refuses a mismatch, so the operator's confirmation is about the
+// file, track and match they actually saw.
+type upgradePreview struct {
+	QueueID         int64                   `json:"queue_id"`
+	LibraryCacheID  int64                   `json:"library_cache_id"`
+	LibraryTitle    string                  `json:"library_title"`
+	Year            int                     `json:"year"`
+	TargetPath      string                  `json:"target_path"`
+	Language        string                  `json:"language"`
+	Old             upgradeOldTrack         `json:"old"`
+	New             upgradeNewTrack         `json:"new"`
+	Mux             bool                    `json:"mux"`
+	AffectedTargets []upgradeAffectedTarget `json:"affected_targets"`
+	PreviewHash     string                  `json:"preview_hash"`
+}
+
+// upgradeApplied is the POST answer: the approval was recorded and it replaces
+// archived audio instead of reusing it.
+type upgradeApplied struct {
+	Approved  bool `json:"approved"`
+	Replacing bool `json:"replacing"`
+}
+
+// upgradeApplyRequest is the POST body. stream_index is a pointer so an
+// omitted field is refused instead of defaulting to a legal index.
+type upgradeApplyRequest struct {
+	StreamIndex *int   `json:"stream_index"`
+	Language    string `json:"language"`
+	PreviewHash string `json:"preview_hash"`
+}
+
+// handleUpgradePreview serves the read-only replacement preview: the archived
+// track for a donor stream, the donor track itself, whether the target still
+// needs the language, and the completed muxes that carry the old bytes. An
+// optional language query parameter names an untagged donor track; without it
+// an untagged stream is refused.
+func (s *Service) handleUpgradePreview(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid queue id")
+		return
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("stream_index"))
+	streamIndex, err := strconv.Atoi(raw)
+	if raw == "" || err != nil || streamIndex < 0 {
+		writeError(w, http.StatusBadRequest, "invalid stream_index")
+		return
+	}
+	preview, _, err := s.upgradePreviewFor(r.Context(), id, streamIndex,
+		strings.TrimSpace(r.URL.Query().Get("language")))
+	if err != nil {
+		writeUpgradeError(w, err, "could not preview the upgrade")
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+// handleUpgradeApply records the operator's replacement intent: the same
+// guarded pending_approval approval a plain approve writes, with exactly one
+// track carrying ReplaceVaultTrackID and no reuse. The preview hash is
+// recomputed from current state and a mismatch is a 409, so the file, track or
+// match cannot change between the preview the operator saw and the write.
+func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid queue id")
+		return
+	}
+	var req upgradeApplyRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+	}
+	if req.StreamIndex == nil || *req.StreamIndex < 0 {
+		writeError(w, http.StatusBadRequest, "invalid stream_index")
+		return
+	}
+	ctx := r.Context()
+	preview, probedLanguage, err := s.upgradePreviewFor(ctx, id, *req.StreamIndex, req.Language)
+	if err != nil {
+		writeUpgradeError(w, err, "could not update the queue item")
+		return
+	}
+	if req.PreviewHash != preview.PreviewHash {
+		writeError(w, http.StatusConflict, "the upgrade preview is stale; refresh it")
+		return
+	}
+	err = s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
+		Tracks: []store.ImportTrackSelection{{
+			StreamIndex:         preview.New.StreamIndex,
+			LangISO2:            preview.Language,
+			ProbedLangISO2:      probedLanguage,
+			LanguageConfirmed:   probedLanguage == "",
+			Mux:                 preview.Mux,
+			ReuseVaultTrackID:   0,
+			ReplaceVaultTrackID: preview.Old.TrackID,
+		}},
+		LibraryCacheID: preview.LibraryCacheID,
+		// An upgrade is always the operator's action: never badge it as
+		// automatic (the store writes the member only when this is true).
+		AutoAccepted: false,
+	})
+	if err != nil {
+		writeUpgradeError(w, err, "could not update the queue item")
+		return
+	}
+	writeJSON(w, http.StatusOK, upgradeApplied{Approved: true, Replacing: true})
+}
+
+// upgradePreviewFor derives the preview from current state. It is the one
+// implementation GET and POST share, so the POST hash is recomputed over
+// exactly what the GET showed. The second return value is the donor track's
+// own tag at this moment: the approval records it beside the chosen language,
+// and an empty tag is what marks the operator's naming as a confirmation.
+//
+// Every refusal is the approve vocabulary (409 conflict / 404 not found): a row
+// that left pending_approval, no matched target, a series donor, a missing
+// target file, an absent or untagged donor stream, no vault track for the
+// language, and a vault file that is no longer on disk.
+func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex int, languageOverride string) (upgradePreview, string, error) {
+	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read queue item %d: %w", id, err)
+	}
+	if !found {
+		return upgradePreview{}, "", approveNotFoundf("queue item not found")
+	}
+	if summary.Status != string(store.ImportPendingApproval) {
+		return upgradePreview{}, "", approveConflictf("queue item is no longer pending approval")
+	}
+	cacheID := summary.MatchedLibraryCacheID
+	if cacheID == 0 {
+		return upgradePreview{}, "", approveConflictf("no matched library target")
+	}
+	target, targetFound, err := s.store.LibraryTargetByID(ctx, cacheID)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read library target %d: %w", cacheID, err)
+	}
+	if !targetFound {
+		return upgradePreview{}, "", approveNotFoundf("library target not found")
+	}
+	if target.MediaType == "episode" {
+		return upgradePreview{}, "", approveConflictf("series donors are not yet supported")
+	}
+	if !isRegularFile(target.TargetPath) {
+		return upgradePreview{}, "", approveConflictf("The matched target file is missing; refresh the library.")
+	}
+	media, err := s.probeDonor(ctx, summary, approveProbeTimeout)
+	if err != nil {
+		return upgradePreview{}, "", err
+	}
+	var track *probe.AudioTrack
+	for i := range media.Tracks {
+		if media.Tracks[i].Index == streamIndex {
+			track = &media.Tracks[i]
+			break
+		}
+	}
+	if track == nil {
+		return upgradePreview{}, "", approveConflictf("donor track %d is not in the donor file", streamIndex)
+	}
+	probed := probe.ISO639_1(track.LanguageISO1)
+	if probed == "" {
+		probed = probe.ISO639_1(track.Language)
+	}
+	language := probed
+	// A language argument is the operator naming the stream. It must agree
+	// with the file's own tag when the file has one; on an untagged stream it
+	// is the confirmation the replacement needs.
+	if override := strings.TrimSpace(languageOverride); override != "" {
+		code := probe.ISO639_1(override)
+		switch {
+		case code == "":
+			return upgradePreview{}, "", approveConflictf("donor track %d has no usable language", streamIndex)
+		case probed != "" && probed != code:
+			return upgradePreview{}, "", approveConflictf("donor track %d is %s, not %s; preview again", streamIndex, probed, code)
+		}
+		language = code
+	}
+	if language == "" {
+		return upgradePreview{}, "", approveConflictf("donor track %d has no language tag; choose one before replacing", streamIndex)
+	}
+
+	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read vault tracks for %d: %w", cacheID, err)
+	}
+	oldID, ok := vault[language]
+	if !ok {
+		return upgradePreview{}, "", approveConflictf("the vault has no %s track to replace", language)
+	}
+	old, oldFound, err := s.store.VaultTrackByID(ctx, oldID)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read vault track %d: %w", oldID, err)
+	}
+	if !oldFound {
+		return upgradePreview{}, "", approveConflictf("the vault track is gone; refresh the vault")
+	}
+	vaultDir, err := s.storageVaultDir(ctx)
+	if err != nil {
+		return upgradePreview{}, "", err
+	}
+	if vaultDir == "" {
+		return upgradePreview{}, "", approveConflictf("storage.paths.vault_dir is not configured")
+	}
+	oldFile, err := os.Stat(resolveVaultTrackPath(vaultDir, old.FilePath))
+	if err != nil || !oldFile.Mode().IsRegular() {
+		return upgradePreview{}, "", approveConflictf("the vault track file is missing; refresh the vault")
+	}
+
+	// mux is the shared selection rule over the operator's stream: a
+	// replacement is muxed only when the target lacks the language and the
+	// language is in target_languages. When the target already carries it the
+	// upgrade is archive-only.
+	decisions := donor.DecideWithAssignment(media.Tracks, map[int]string{streamIndex: language},
+		s.languagesPolicy(ctx), target.OriginalLanguage, target.AudioLanguages,
+		len(target.AudioLanguages) > 0, vault)
+	mux := false
+	if decision, found := decisionFor(decisions, streamIndex); found {
+		mux = decision.Mux
+	}
+
+	jobs, err := s.store.MuxJobsForTrack(ctx, old.ID)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read mux jobs for track %d: %w", old.ID, err)
+	}
+	affected := make([]upgradeAffectedTarget, 0, len(jobs))
+	for _, job := range jobs {
+		affected = append(affected, upgradeAffectedTarget{
+			JobID:      job.ID,
+			TargetPath: job.TargetPath,
+			Status:     string(job.Status),
+		})
+	}
+
+	preview := upgradePreview{
+		QueueID:        summary.ID,
+		LibraryCacheID: cacheID,
+		LibraryTitle:   target.Title,
+		Year:           target.Year,
+		TargetPath:     target.TargetPath,
+		Language:       language,
+		Old: upgradeOldTrack{
+			TrackID:      old.ID,
+			FilePath:     old.FilePath,
+			SHA256:       old.SHA256,
+			Codec:        old.Codec,
+			Channels:     old.Channels,
+			ChannelCount: old.ChannelCount,
+			BitrateBPS:   old.BitrateBPS,
+			Size:         oldFile.Size(),
+		},
+		New: upgradeNewTrack{
+			StreamIndex:  streamIndex,
+			Language:     language,
+			Codec:        track.Codec,
+			Channels:     upgradeChannelLayout(*track),
+			ChannelCount: track.Channels,
+			BitrateBPS:   track.BitrateBPS,
+		},
+		Mux:             mux,
+		AffectedTargets: affected,
+	}
+	preview.PreviewHash = upgradePreviewHash(preview.QueueID, preview.Old.TrackID,
+		preview.New.StreamIndex, preview.Language, preview.Old.SHA256, preview.TargetPath)
+	return preview, probed, nil
+}
+
+// upgradePreviewHash is the confirmation token: the identity of everything the
+// operator saw. The POST recomputes it and a mismatch is a 409.
+func upgradePreviewHash(queueID, oldTrackID int64, streamIndex int, language, oldSHA256, targetPath string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d|%s|%s|%s",
+		queueID, oldTrackID, streamIndex, language, oldSHA256, targetPath)))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// upgradeChannelLayout normalises ffprobe's channel layout the way archiving
+// does, so the preview's old (a stored row) and new (a probe) values compare.
+func upgradeChannelLayout(track probe.AudioTrack) string {
+	switch track.ChannelLayout {
+	case "mono":
+		return "1.0"
+	case "stereo":
+		return "2.0"
+	case "":
+		if track.Channels > 0 {
+			return fmt.Sprintf("%d.0", track.Channels)
+		}
+	}
+	return track.ChannelLayout
+}
+
+// storageVaultDir reads storage.paths.vault_dir. The preview resolves the
+// stored (vault-relative) track path against it and stat's the file before
+// offering to replace it. An unset section is "" — a configuration refusal,
+// not a fault.
+func (s *Service) storageVaultDir(ctx context.Context) (string, error) {
+	if s.settings == nil {
+		return "", nil
+	}
+	raw, ok, err := s.settings.Get(ctx, settings.KeyStoragePaths)
+	if err != nil {
+		return "", fmt.Errorf("queue: read storage.paths: %w", err)
+	}
+	if !ok {
+		return "", nil
+	}
+	var paths settings.StoragePaths
+	if err := json.Unmarshal(raw, &paths); err != nil {
+		return "", fmt.Errorf("queue: decode storage.paths: %w", err)
+	}
+	return strings.TrimSpace(paths.VaultDir), nil
+}
+
+// resolveVaultTrackPath resolves an audio_tracks.file_path: vault-relative for
+// every row the writer recorded, absolute for a legacy row.
+func resolveVaultTrackPath(vaultDir, stored string) string {
+	if filepath.IsAbs(stored) {
+		return filepath.Clean(stored)
+	}
+	return filepath.Join(vaultDir, filepath.FromSlash(stored))
+}
+
+// writeUpgradeError maps the upgrade refusals onto 404/409 and leaves store
+// sentinels to the shared mutation mapper with the caller's fallback sentence.
+func writeUpgradeError(w http.ResponseWriter, err error, fallback string) {
+	var refusal *approveRefusal
+	if errors.As(err, &refusal) {
+		switch {
+		case errors.Is(refusal.kind, errApproveNotFound):
+			writeError(w, http.StatusNotFound, refusal.message)
+			return
+		case errors.Is(refusal.kind, errApproveConflict):
+			writeError(w, http.StatusConflict, refusal.message)
+			return
+		}
+	}
+	writeQueueMutationError(w, err, fallback)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

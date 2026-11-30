@@ -251,6 +251,43 @@ func (s *Store) SyncJobByID(ctx context.Context, id int64) (SyncJobRecord, bool,
 	return rec, true, nil
 }
 
+// MuxJobRecord is one completed job that published a vault track into a
+// target, as the upgrade preview reports the videos a replacement would leave
+// carrying the old audio.
+type MuxJobRecord struct {
+	ID         int64
+	TargetPath string
+	Status     SyncJobStatus
+}
+
+// MuxJobsForTrack lists the completed jobs whose mux published trackID into
+// their target video. It is the read behind the upgrade preview's
+// affected_targets: a replacement rewrites the vault row, so every completed
+// target still holds the old bytes until someone re-muxes it (out of scope).
+// Failed, cancelled and in-flight jobs published nothing and are excluded.
+func (s *Store) MuxJobsForTrack(ctx context.Context, trackID int64) ([]MuxJobRecord, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT id, target_video_path, status FROM sync_mux_jobs
+		WHERE target_track_id = ? AND status = ?
+		ORDER BY id`, trackID, SyncJobCompleted)
+	if err != nil {
+		return nil, fmt.Errorf("store: list completed mux jobs for track %d: %w", trackID, err)
+	}
+	defer rows.Close()
+	out := []MuxJobRecord{}
+	for rows.Next() {
+		var rec MuxJobRecord
+		if err := rows.Scan(&rec.ID, &rec.TargetPath, &rec.Status); err != nil {
+			return nil, fmt.Errorf("store: scan mux job for track %d: %w", trackID, err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate mux jobs for track %d: %w", trackID, err)
+	}
+	return out, nil
+}
+
 // ListSyncJobs returns every job, newest first.
 func (s *Store) ListSyncJobs(ctx context.Context) ([]SyncJobRecord, error) {
 	rows, err := s.DB.QueryContext(ctx, syncJobColumns+` ORDER BY created_at DESC, id DESC`)

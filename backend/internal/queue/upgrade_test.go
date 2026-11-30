@@ -1,0 +1,398 @@
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Subject412/dubarr/backend/internal/settings"
+	"github.com/Subject412/dubarr/backend/internal/store"
+)
+
+// upgradeFixture is the queue harness with a configured Audio Vault: a preview
+// stats the archived file, so these tests need a real one on disk.
+type upgradeFixture struct {
+	*harness
+	vaultDir string
+}
+
+func newUpgradeFixture(t *testing.T) *upgradeFixture {
+	t.Helper()
+	h := newHarness(t)
+	vaultDir := t.TempDir()
+	raw, err := json.Marshal(settings.StoragePaths{VaultDir: vaultDir})
+	if err != nil {
+		t.Fatalf("marshal storage paths: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
+		t.Fatalf("set storage paths: %v", err)
+	}
+	return &upgradeFixture{harness: h, vaultDir: vaultDir}
+}
+
+// seedVaultTrack writes one archived movie track the matched cache row can
+// resolve (title + year), returning its audio_tracks id. name distinguishes
+// languages: file_path is UNIQUE.
+func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, content []byte) int64 {
+	t.Helper()
+	ctx := context.Background()
+	var (
+		title string
+		year  int64
+	)
+	if err := u.db.QueryRowContext(ctx,
+		`SELECT title, COALESCE(year, 0) FROM arr_library_cache ORDER BY id LIMIT 1`).
+		Scan(&title, &year); err != nil {
+		t.Fatalf("read matched cache row: %v", err)
+	}
+	res, err := u.db.ExecContext(ctx,
+		`INSERT INTO vault_media (media_type, title, year, vault_folder_path) VALUES ('movie', ?, ?, ?)`,
+		title, year, u.vaultDir)
+	if err != nil {
+		t.Fatalf("insert vault media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault media id: %v", err)
+	}
+
+	rel := filepath.ToSlash(filepath.Join("movies", name))
+	path := filepath.Join(u.vaultDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create vault folder: %v", err)
+	}
+	if err := os.WriteFile(path, content, 0o444); err != nil {
+		t.Fatalf("write vault track: %v", err)
+	}
+
+	res, err = u.db.ExecContext(ctx,
+		`INSERT INTO audio_tracks
+		 (vault_media_id, group_uuid, lang_iso2, variant, file_path, sha256,
+		  codec, channels, channel_count, bitrate_bps)
+		 VALUES (?, ?, ?, 'dubbing', ?, ?, 'ac3', '5.1', 6, 640000)`,
+		mediaID, "group-"+lang, lang, rel, sha)
+	if err != nil {
+		t.Fatalf("insert vault track: %v", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault track id: %v", err)
+	}
+	return id
+}
+
+// seedCompletedMuxJob records a completed job that published trackID, the
+// history the preview reports as affected.
+func (u *upgradeFixture) seedCompletedMuxJob(t *testing.T, cacheID, trackID int64, targetPath string) int64 {
+	t.Helper()
+	res, err := u.db.ExecContext(context.Background(),
+		`INSERT INTO sync_mux_jobs
+		 (target_track_id, target_library_cache_id, target_video_path, target_lang_iso2, status)
+		 VALUES (?, ?, ?, 'pl', 'completed')`, trackID, cacheID, targetPath)
+	if err != nil {
+		t.Fatalf("insert completed mux job: %v", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("mux job id: %v", err)
+	}
+	return id
+}
+
+// cacheIDOf reads the queue row's matched cache id.
+func (u *upgradeFixture) cacheIDOf(t *testing.T, queueID int64) int64 {
+	t.Helper()
+	var cacheID int64
+	if err := u.db.QueryRowContext(context.Background(),
+		`SELECT COALESCE(matched_library_cache_id, 0) FROM import_queue WHERE id = ?`,
+		queueID).Scan(&cacheID); err != nil {
+		t.Fatalf("queue row %d cache id: %v", queueID, err)
+	}
+	return cacheID
+}
+
+// statusOf reads one queue row's status and its stored selection.
+func (u *upgradeFixture) statusOf(t *testing.T, queueID int64) (string, []store.ImportTrackSelection) {
+	t.Helper()
+	var (
+		status string
+		raw    string
+	)
+	if err := u.db.QueryRowContext(context.Background(),
+		`SELECT status, COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`,
+		queueID).Scan(&status, &raw); err != nil {
+		t.Fatalf("queue row %d: %v", queueID, err)
+	}
+	var selection []store.ImportTrackSelection
+	if strings.TrimSpace(raw) != "" && raw != "null" {
+		if err := json.Unmarshal([]byte(raw), &selection); err != nil {
+			t.Fatalf("queue row %d selection %q: %v", queueID, raw, err)
+		}
+	}
+	return status, selection
+}
+
+func errorMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	return body["error"]
+}
+
+func (u *upgradeFixture) preview(t *testing.T, queueID int64, streamIndex string) upgradePreview {
+	t.Helper()
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(queueID)+"/upgrade?stream_index="+streamIndex)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var preview upgradePreview
+	if err := json.Unmarshal(rec.Body.Bytes(), &preview); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	return preview
+}
+
+// upgradeBody is the POST body the UI sends back after a preview.
+func upgradeBody(preview upgradePreview) string {
+	raw, _ := json.Marshal(map[string]any{
+		"stream_index": preview.New.StreamIndex,
+		"language":     preview.Language,
+		"preview_hash": preview.PreviewHash,
+	})
+	return string(raw)
+}
+
+// TestUpgradePreviewListsOldNewAndAffectedTargets pins the documented preview
+// shape and that it writes nothing: the old archived track, the donor stream,
+// the mux verdict, the completed targets still carrying the old bytes, and a
+// hash over exactly those facts.
+func TestUpgradePreviewListsOldNewAndAffectedTargets(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	cacheID := u.cacheIDOf(t, id)
+	oldContent := []byte("old polish audio")
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", oldContent)
+	jobID := u.seedCompletedMuxJob(t, cacheID, oldID, "/media/Minions and Monsters (2026).mkv")
+
+	preview := u.preview(t, id, "1")
+
+	if preview.QueueID != id || preview.LibraryCacheID != cacheID {
+		t.Errorf("queue/cache = %d/%d, want %d/%d", preview.QueueID, preview.LibraryCacheID, id, cacheID)
+	}
+	if preview.Language != "pl" || preview.LibraryTitle != "Minions and Monsters" || preview.Year != 2026 {
+		t.Errorf("title/language = %q/%q/%d", preview.LibraryTitle, preview.Language, preview.Year)
+	}
+	if preview.TargetPath == "" {
+		t.Error("target_path is empty")
+	}
+	if preview.Old.TrackID != oldID || preview.Old.SHA256 != "old-sha" ||
+		preview.Old.FilePath != "movies/Minions.pl.mka" ||
+		preview.Old.Codec != "ac3" || preview.Old.Channels != "5.1" ||
+		preview.Old.ChannelCount != 6 || preview.Old.BitrateBPS != 640000 ||
+		preview.Old.Size != int64(len(oldContent)) {
+		t.Errorf("old = %+v", preview.Old)
+	}
+	if preview.New.StreamIndex != 1 || preview.New.Language != "pl" ||
+		preview.New.Codec != "eac3" || preview.New.Channels != "5.1" ||
+		preview.New.ChannelCount != 6 || preview.New.BitrateBPS != 640000 {
+		t.Errorf("new = %+v", preview.New)
+	}
+	if !preview.Mux {
+		t.Error("mux = false, want true: the target lacks pl and pl is a target language")
+	}
+	if len(preview.AffectedTargets) != 1 {
+		t.Fatalf("affected_targets = %+v, want 1", preview.AffectedTargets)
+	}
+	if got := preview.AffectedTargets[0]; got.JobID != jobID ||
+		got.TargetPath != "/media/Minions and Monsters (2026).mkv" || got.Status != "completed" {
+		t.Errorf("affected target = %+v", got)
+	}
+	wantHash := upgradePreviewHash(preview.QueueID, preview.Old.TrackID,
+		preview.New.StreamIndex, preview.Language, preview.Old.SHA256, preview.TargetPath)
+	if preview.PreviewHash != wantHash {
+		t.Errorf("preview_hash = %q, want %q", preview.PreviewHash, wantHash)
+	}
+
+	// A preview is read-only: the row is still pending with no selection.
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after preview: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradePreviewRefusesNoVaultTrack is the "nothing to replace" refusal: a
+// language the target lacks but the vault never archived cannot be upgraded.
+func TestUpgradePreviewRefusesNoVaultTrack(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "no pl track") {
+		t.Errorf("error = %q, want it to name the missing vault language", msg)
+	}
+	if status, _ := u.statusOf(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want the row left pending", status)
+	}
+}
+
+// TestUpgradeApplyStalePreviewHashIsConflict proves the hash is recomputed from
+// current state: a track whose digest changed after the preview is a 409 and
+// nothing is approved.
+func TestUpgradeApplyStalePreviewHashIsConflict(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	preview := u.preview(t, id, "1")
+
+	// The archived bytes moved on (an organise pass, a manual edit): the hash
+	// the operator saw no longer describes the track.
+	if _, err := u.db.Exec(`UPDATE audio_tracks SET sha256 = 'new-sha' WHERE id = ?`, oldID); err != nil {
+		t.Fatalf("change old track digest: %v", err)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("apply = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "stale") {
+		t.Errorf("error = %q, want the stale-preview sentence", msg)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradeApplyArchivesOnlyWhenTargetHasLanguage pins the mux rule's other
+// half: a target that already carries the language gets an archive-only
+// replacement, recorded as Mux=false.
+func TestUpgradeApplyArchivesOnlyWhenTargetHasLanguage(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["pl","en"]`)
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+	preview := u.preview(t, id, "1")
+	if preview.Mux {
+		t.Fatalf("preview.Mux = true, want false: the target already carries pl")
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode apply: %v", err)
+	}
+	if !body["approved"] || !body["replacing"] {
+		t.Errorf("apply body = %v, want approved+replacing", body)
+	}
+
+	status, selection := u.statusOf(t, id)
+	if status != "extracting" {
+		t.Fatalf("status = %q, want extracting", status)
+	}
+	if len(selection) != 1 {
+		t.Fatalf("selection = %+v, want exactly the replacement track", selection)
+	}
+	got := selection[0]
+	if got.ReplaceVaultTrackID != oldID || got.ReuseVaultTrackID != 0 || got.Mux {
+		t.Errorf("selection = %+v, want replace=%d, no reuse, mux=false", got, oldID)
+	}
+	if got.StreamIndex != 1 || got.LangISO2 != "pl" || got.ProbedLangISO2 != "pl" {
+		t.Errorf("selection = %+v, want stream 1 pl probed pl", got)
+	}
+}
+
+// TestUpgradeApplyMuxesWhenTargetLacksLanguage pins the mux rule: the target
+// lacks the language and the language is in target_languages, so the approval
+// muxes the replaced track.
+func TestUpgradeApplyMuxesWhenTargetLacksLanguage(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+	preview := u.preview(t, id, "1")
+	if !preview.Mux {
+		t.Fatalf("preview.Mux = false, want true: the target lacks pl")
+	}
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	status, selection := u.statusOf(t, id)
+	if status != "extracting" {
+		t.Fatalf("status = %q, want extracting", status)
+	}
+	if len(selection) != 1 || !selection[0].Mux || selection[0].ReplaceVaultTrackID != oldID {
+		t.Fatalf("selection = %+v, want one muxing replacement of track %d", selection, oldID)
+	}
+	// The operator's action is never badged as auto-accepted.
+	var raw string
+	if err := u.db.QueryRow(`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed doc: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("decode parsed doc: %v", err)
+	}
+	if _, ok := doc["auto_accepted"]; ok {
+		t.Errorf("parsed_raw_json carries auto_accepted: %s", raw)
+	}
+}
+
+// TestUpgradeApplyDoesNotTouchOtherLanguages proves the approval names only
+// the replaced track: a vault sibling in another language keeps its row and
+// its bytes.
+func TestUpgradeApplyDoesNotTouchOtherLanguages(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	plContent := []byte("old polish audio")
+	enContent := []byte("old english audio")
+	plID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "pl-old-sha", plContent)
+	enID := u.seedVaultTrack(t, "en", "Minions.en.mka", "en-old-sha", enContent)
+
+	preview := u.preview(t, id, "1")
+	if rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview)); rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	_, selection := u.statusOf(t, id)
+	if len(selection) != 1 {
+		t.Fatalf("selection = %+v, want only the pl replacement", selection)
+	}
+	if got := selection[0]; got.ReplaceVaultTrackID != plID {
+		t.Fatalf("selection replaces track %d, want the pl track %d", got.ReplaceVaultTrackID, plID)
+	}
+
+	var (
+		enSHA  string
+		enFile string
+		rows   int
+	)
+	if err := u.db.QueryRow(`SELECT COALESCE(sha256, ''), COALESCE(file_path, '') FROM audio_tracks WHERE id = ?`, enID).
+		Scan(&enSHA, &enFile); err != nil {
+		t.Fatalf("read en track: %v", err)
+	}
+	if enSHA != "en-old-sha" || enFile != "movies/Minions.en.mka" {
+		t.Errorf("en track = %q/%q, want it untouched", enSHA, enFile)
+	}
+	if err := u.db.QueryRow(`SELECT count(*) FROM audio_tracks WHERE id IN (?, ?)`, plID, enID).Scan(&rows); err != nil {
+		t.Fatalf("count tracks: %v", err)
+	}
+	if rows != 2 {
+		t.Errorf("audio_tracks rows = %d, want both languages still present", rows)
+	}
+	if got, err := os.ReadFile(filepath.Join(u.vaultDir, "movies", "Minions.en.mka")); err != nil || string(got) != string(enContent) {
+		t.Errorf("en vault bytes = %q (err %v), want untouched", got, err)
+	}
+}

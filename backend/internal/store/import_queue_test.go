@@ -720,6 +720,58 @@ func TestImportTrackSelectionCarriesLanguageConfirmation(t *testing.T) {
 	}
 }
 
+// TestImportTrackSelectionCarriesReplaceVaultTrackID pins the upgrade intent's
+// one new field: it is JSON-only, it round-trips through the approval's
+// selected_exports_json, and extraction reads it back beside the reuse field it
+// replaces (both never set together by the upgrade route).
+func TestImportTrackSelectionCarriesReplaceVaultTrackID(t *testing.T) {
+	ctx := context.Background()
+	selection := []ImportTrackSelection{{
+		StreamIndex:         1,
+		LangISO2:            "pl",
+		ProbedLangISO2:      "pl",
+		Mux:                 true,
+		ReplaceVaultTrackID: 41,
+	}}
+
+	raw, err := json.Marshal(selection)
+	if err != nil {
+		t.Fatalf("marshal selection: %v", err)
+	}
+	var doc []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("selection is not a JSON array: %v (%s)", err, raw)
+	}
+	if _, ok := doc[0]["replace_vault_track_id"]; !ok {
+		t.Errorf("selection JSON has no replace_vault_track_id member: %s", raw)
+	}
+
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{Tracks: selection}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+	stored, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
+	}
+	if len(stored.SelectedTracks) != 1 {
+		t.Fatalf("selected = %+v, want 1", stored.SelectedTracks)
+	}
+	if got := stored.SelectedTracks[0].ReplaceVaultTrackID; got != 41 {
+		t.Errorf("ReplaceVaultTrackID = %d, want 41", got)
+	}
+	if got := stored.SelectedTracks[0].ReuseVaultTrackID; got != 0 {
+		t.Errorf("ReuseVaultTrackID = %d, want 0 for a replacement", got)
+	}
+}
+
 // TestApproveImportCandidateRequiresConfirmationForAChangedLanguage pins the
 // store-side half of the approve boundary: a selection that overrides a
 // non-empty probed language is refused without the operator's confirmation, and

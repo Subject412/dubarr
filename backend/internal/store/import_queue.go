@@ -128,6 +128,12 @@ type ImportTrackSelection struct {
 	// ReuseVaultTrackID is the audio_tracks.id the worker reuses when the
 	// vault already holds this language; 0 means extract it.
 	ReuseVaultTrackID int64 `json:"reuse_vault_track_id"`
+	// ReplaceVaultTrackID is the audio_tracks.id an operator-initiated
+	// upgrade replaces in place (ADR-0015). It is extracted like an ordinary
+	// track, not reused: the vault hook swaps the archived bytes and keeps the
+	// row's identity. 0 means no replacement. JSON-only, like the fields
+	// above: import_queue has no per-track column.
+	ReplaceVaultTrackID int64 `json:"replace_vault_track_id"`
 }
 
 // ImportApproval is the intent one approval records on a queue row. Approve no

@@ -601,6 +601,91 @@ func TestDismissQueueItem(t *testing.T) {
 	}
 }
 
+// TestRequeueQueueItem is the requeue route's matrix: a running extraction is
+// withdrawn to pending_approval and is approvable again, a row already pending
+// is answered 200 without a write, and the terminal statuses are a 409 that
+// leaves the row where it was. An unknown id is a 404.
+func TestRequeueQueueItem(t *testing.T) {
+	h := newHarness(t)
+
+	// A pending row is already where a requeue would put it: 200, no write.
+	pendingID := h.insertCandidate(t, "/watch/pending.mkv", "pending_approval", 1)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET updated_at = '2020-01-01 00:00:00' WHERE id = ?`, pendingID); err != nil {
+		t.Fatalf("seed pending updated_at: %v", err)
+	}
+	var updatedBefore string
+	if err := h.db.QueryRow(
+		`SELECT updated_at FROM import_queue WHERE id = ?`, pendingID).Scan(&updatedBefore); err != nil {
+		t.Fatalf("read pending row before requeue: %v", err)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(pendingID)+"/requeue", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("requeue pending = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response transitionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode requeue response: %v", err)
+	}
+	if response.ID != pendingID || response.Status != "pending_approval" {
+		t.Errorf("requeue response = %+v, want id %d status pending_approval", response, pendingID)
+	}
+	var updatedAt string
+	if err := h.db.QueryRow(
+		`SELECT updated_at FROM import_queue WHERE id = ?`, pendingID).Scan(&updatedAt); err != nil {
+		t.Fatalf("read pending row: %v", err)
+	}
+	if updatedAt != updatedBefore {
+		t.Errorf("updated_at = %q, want the pending row written by nothing (%q)", updatedAt, updatedBefore)
+	}
+
+	// An extracting row is withdrawn and can be approved again over HTTP.
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET status = 'extracting' WHERE id = ?`, id); err != nil {
+		t.Fatalf("seed extracting: %v", err)
+	}
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/requeue", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("requeue extracting = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.queueStatus(t, id); got != "pending_approval" {
+		t.Fatalf("status after requeue = %q, want pending_approval", got)
+	}
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve after requeue = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.queueStatus(t, id); got != "extracting" {
+		t.Errorf("status after re-approve = %q, want extracting", got)
+	}
+	if got := h.selectedTracks(t, id); len(got) != 1 {
+		t.Errorf("selection after re-approve = %+v, want one entry", got)
+	}
+
+	// Terminal statuses are a conflict and the row stays terminal.
+	terminal := map[string]int64{}
+	for _, status := range []string{"completed", "failed", "ignored"} {
+		terminal[status] = h.insertCandidate(t, "/watch/"+status+".mkv", status, 1)
+	}
+	for _, status := range []string{"completed", "failed", "ignored"} {
+		rowID := terminal[status]
+		rec := h.postJSON(t, "/api/queue/"+itoa(rowID)+"/requeue", "")
+		if rec.Code != http.StatusConflict {
+			t.Errorf("requeue %s = %d, want 409", status, rec.Code)
+		}
+		if got := h.queueStatus(t, rowID); got != status {
+			t.Errorf("status after refused requeue of %s = %q, want %q", status, got, status)
+		}
+	}
+
+	if rec := h.postJSON(t, "/api/queue/4242/requeue", ""); rec.Code != http.StatusNotFound {
+		t.Errorf("requeue unknown = %d, want 404", rec.Code)
+	}
+}
+
 // seedVaultMovie inserts one movie vault_media row with the same title/year as
 // the queue target and one audio_tracks row per language. It returns the track
 // ids by language.

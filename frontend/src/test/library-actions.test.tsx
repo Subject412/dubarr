@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import type { LibraryMovieResource, LibrarySeriesResource } from '../lib/api'
+import { openInArrUrl } from '../lib/library'
 import { RadarrDetailPage } from '../pages/library/RadarrDetail'
 import { SonarrDetailPage } from '../pages/library/SonarrDetail'
 import { arrConnection, jsonResponse, renderWithProviders } from './helpers'
@@ -362,5 +363,57 @@ describe('media detail header facts', () => {
       .map(([input]) => new URL(String(input), 'http://localhost').pathname)
       .filter((path) => /^\/api\/library\/series\/\d+$/.test(path))
     expect(reads).toHaveLength(0)
+  })
+})
+
+describe('openInArrUrl (#207)', () => {
+  it('routes movies and series by the mirrored title slug', () => {
+    // The lab confirmed both shapes: a numeric id 404s, the slug resolves.
+    expect(openInArrUrl('http://radarr.lan:7878/', 'radarr', 'shrek-2001')).toBe(
+      'http://radarr.lan:7878/movie/shrek-2001',
+    )
+    expect(openInArrUrl('http://sonarr.lan:8989', 'sonarr', 'the-office')).toBe(
+      'http://sonarr.lan:8989/series/the-office',
+    )
+  })
+
+  it('falls back to the normalised base URL when the slug is empty', () => {
+    expect(openInArrUrl('http://radarr.lan:7878/', 'radarr', '')).toBe('http://radarr.lan:7878')
+    expect(openInArrUrl('http://sonarr.lan:8989', 'sonarr', undefined)).toBe(
+      'http://sonarr.lan:8989',
+    )
+  })
+
+  it('opens the movie at its slug path on the detail page', async () => {
+    mockDetail({
+      movie: movieResource({ title_slug: 'shrek-2001' }),
+      connections: [arrConnection('radarr', { base_url: 'http://radarr.lan:7878/' })],
+    })
+    renderWithProviders(
+      <Routes>
+        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
+      </Routes>,
+      { route: '/library/radarr/1' })
+
+    const link = await screen.findByRole('link', { name: 'Open in Radarr' })
+    expect(link).toHaveAttribute('href', 'http://radarr.lan:7878/movie/shrek-2001')
+    expect(link).toHaveAttribute('target', '_blank')
+  })
+})
+
+describe('openInArrUrl series wiring (#207)', () => {
+  it('opens the series at its slug path on the detail page', async () => {
+    mockDetail({
+      series: seriesResource({ title_slug: 'the-office' }),
+      connections: [arrConnection('sonarr', { base_url: 'http://sonarr.lan:8989' })],
+    })
+    renderWithProviders(
+      <Routes>
+        <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
+      </Routes>,
+      { route: '/library/sonarr/7' })
+
+    const link = await screen.findByRole('link', { name: 'Open in Sonarr' })
+    expect(link).toHaveAttribute('href', 'http://sonarr.lan:8989/series/the-office')
   })
 })

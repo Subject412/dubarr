@@ -1743,6 +1743,13 @@ export const api = {
   dismissQueueItem: (id: number) =>
     request<QueueTransition>(`/api/queue/${id}/dismiss`, { method: 'POST' }),
   /**
+   * Withdraws an approved extraction before it finishes: `extracting` returns
+   * to `pending_approval`, and the server clears the automatic badge and match
+   * evidence so an auto-accepted donor comes back to the operator's review.
+   */
+  requeueQueueItem: (id: number) =>
+    request<QueueTransition>(`/api/queue/${id}/requeue`, { method: 'POST' }),
+  /**
    * Asks arr's own parser to identify the release; title overrides the filename
    * stem, and kind names the arr library when the server asked the operator to
    * choose (409 ambiguous_kind). Absent keys are omitted, never sent as

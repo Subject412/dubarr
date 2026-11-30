@@ -565,6 +565,8 @@ type DonorsFetchOptions = {
   files?: unknown[]
   /** The listing served after a successful match, so a test can model a row that gains tracks. */
   filesAfterMatch?: unknown[]
+  /** The listing served after a successful requeue, so a test can model the row back in review. */
+  filesAfterRequeue?: unknown[]
   /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
   assignedFiles?: unknown[]
   /** The approve route's answer; a 409 is the server's language refusal. */
@@ -593,6 +595,8 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   const files = options.files ?? [readyFile, shrekFile]
   const settings = options.settings ?? settingsBody('manual')
   let matched = false
+  // A successful requeue returns the row to the pending listing.
+  let requeued = false
   // A successful dismissal records the acknowledgement, so the next listing
   // omits the failed row exactly as the server's visibility rule does.
   let dismissed = false
@@ -619,7 +623,12 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         configured: true,
         scan_error: options.scanError ?? '',
         policy_error: options.policyError ?? '',
-        items: matched && options.filesAfterMatch ? options.filesAfterMatch : listed,
+        items:
+          matched && options.filesAfterMatch
+            ? options.filesAfterMatch
+            : requeued && options.filesAfterRequeue
+              ? options.filesAfterRequeue
+              : listed,
       })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -672,6 +681,10 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
     }
     if (/\/api\/queue\/\d+\/reject/.test(url)) {
       return jsonResponse({ id: 7, status: 'ignored' })
+    }
+    if (/\/api\/queue\/\d+\/requeue/.test(url)) {
+      requeued = true
+      return jsonResponse({ id: 33, status: 'pending_approval' })
     }
     if (/\/api\/queue\/\d+\/dismiss/.test(url)) {
       dismissed = true
@@ -902,15 +915,18 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(unreadable).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   })
 
-  it('shows post-approval and terminal rows with no actions, and a failed row with its error and Dismiss', async () => {
+  it('shows terminal rows with no actions, the requeue undo on an extraction, and a failed row with its error and Dismiss', async () => {
     vi.stubGlobal(
       'fetch',
       donorsFetch({ files: [approvedFile, completedFile, failedFile, rejectedFile] }),
     )
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
+    const approved = await screen.findByTestId('donor-item-13')
+    expect(within(approved).getByTestId('donor-state')).toHaveTextContent('Approved')
+    expect(within(approved).getByRole('button', { name: 'Return to review' })).toBeEnabled()
+
     for (const [id, label] of [
-      [13, 'Approved'],
       [9, 'Completed'],
       [10, 'Rejected'],
     ] as const) {
@@ -925,6 +941,7 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(failed).getByRole('button', { name: 'Dismiss' })).toBeEnabled()
     expect(within(failed).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(within(failed).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(within(failed).queryByRole('button', { name: 'Return to review' })).not.toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -1312,6 +1329,49 @@ describe('donor match evidence and multi-episode', () => {
     expect(within(row).getByTestId('donor-auto-accepted')).toHaveTextContent(
       'Approved automatically',
     )
+  })
+
+  it('offers requeue as the undo for an automatic approval', async () => {
+    const pendingFile = {
+      ...autoAcceptedFile,
+      candidate: {
+        ...readyCandidate,
+        id: 33,
+        status: 'pending_approval',
+        auto_accepted: false,
+        state: 'ready',
+        state_reason: '1 of 3 donor tracks is wanted.',
+      },
+    }
+    const fetchMock = donorsFetch({
+      files: [autoAcceptedFile],
+      filesAfterRequeue: [pendingFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-33')
+    expect(within(row).getByTestId('donor-auto-accepted')).toHaveTextContent(
+      'Approved automatically',
+    )
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+
+    await user.click(within(row).getByRole('button', { name: 'Return to review' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/33/requeue', 'POST')).toHaveLength(1),
+    )
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+    await waitFor(() =>
+      expect(within(row).queryByTestId('donor-auto-accepted')).not.toBeInTheDocument(),
+    )
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Ready')
+    expect(
+      within(row).queryByRole('button', { name: 'Return to review' }),
+    ).not.toBeInTheDocument()
   })
 })
 

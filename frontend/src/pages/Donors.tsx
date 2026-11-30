@@ -102,6 +102,15 @@ function showsDismiss(state: DonorState): boolean {
   return state === 'failed'
 }
 
+/**
+ * An extraction already under way can be withdrawn to `pending_approval`. It
+ * is the undo for an automatic approval: the next listing drops the badge and
+ * the row is the operator's to review again.
+ */
+function showsRequeue(status: string): boolean {
+  return status === 'extracting'
+}
+
 /** Per-track verdict labels, keyed by the server's closed reason vocabulary. */
 const trackReasonLabel: Record<string, string> = {
   wanted_target_and_vault: 'Wanted · target and vault need it',
@@ -713,6 +722,7 @@ function DonorRow({
   onMatch,
   onAssign,
   onUpgraded,
+  onRequeued,
   approving,
   rejecting,
   dismissing,
@@ -732,6 +742,8 @@ function DonorRow({
   onAssign: (streamIndex: number, language: string) => void
   /** Refreshes the donor list after a replacement is recorded. */
   onUpgraded: () => void
+  /** Refreshes the donor list after an approved row returns to review. */
+  onRequeued: () => void
   approving: boolean
   rejecting: boolean
   dismissing: boolean
@@ -767,6 +779,8 @@ function DonorRow({
   const [upgradePreview, setUpgradePreview] = useState<QueueUpgradePreview | null>(null)
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [upgradeBusy, setUpgradeBusy] = useState<'preview' | 'apply' | null>(null)
+  const [requeueError, setRequeueError] = useState<string | null>(null)
+  const [requeueing, setRequeueing] = useState(false)
   const blockHintId = useId()
 
   const state = candidate?.state ?? 'not_picked_up'
@@ -776,7 +790,7 @@ function DonorRow({
   // A replacement is an operator action on a row that has not been approved:
   // the vault-held track it would overwrite is previewed first.
   const upgradeable = state === 'ready' || state === 'nothing_wanted'
-  const busy = approving || rejecting || dismissing
+  const busy = approving || rejecting || dismissing || requeueing
   // The server's `untagged` verdict is the one a language assignment changes:
   // such a track cannot be wanted until the operator names it, so the row says
   // so before the click instead of letting the server refuse the approval.
@@ -933,6 +947,17 @@ function DonorRow({
         }
       })
       .finally(() => setUpgradeBusy(null))
+  }
+
+  const requeue = () => {
+    if (!candidate) return
+    setRequeueing(true)
+    setRequeueError(null)
+    api
+      .requeueQueueItem(candidate.id)
+      .then(() => onRequeued())
+      .catch((error: Error) => setRequeueError(error.message))
+      .finally(() => setRequeueing(false))
   }
 
   return (
@@ -1151,7 +1176,11 @@ function DonorRow({
           </p>
         )}
 
-        {candidate && (actionable || showsApprove(state) || showsDismiss(state)) && (
+        {candidate &&
+          (actionable ||
+            showsApprove(state) ||
+            showsDismiss(state) ||
+            showsRequeue(candidate.status)) && (
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-ink-800 pt-4">
             {approveError && (
               <p
@@ -1159,6 +1188,11 @@ function DonorRow({
                 className="mr-auto text-xs text-red-400"
               >
                 {approveError.message}
+              </p>
+            )}
+            {requeueError && (
+              <p data-testid="donor-requeue-error" className="mr-auto text-xs text-red-400">
+                {requeueError}
               </p>
             )}
             {blockReason && showsApprove(state) && (
@@ -1201,6 +1235,11 @@ function DonorRow({
                 onClick={() => candidate && onDismiss(candidate.id)}
               >
                 {dismissing ? 'Dismissing…' : 'Dismiss'}
+              </Button>
+            )}
+            {showsRequeue(candidate.status) && (
+              <Button variant="secondary" size="sm" disabled={busy} onClick={requeue}>
+                {requeueing ? 'Returning…' : 'Return to review'}
               </Button>
             )}
           </div>
@@ -1351,6 +1390,11 @@ export function DonorsPage() {
               onUpgraded={() => {
                 // The replacement leaves the row pending for the worker; the
                 // listing is the authority on what it now reports.
+                void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
+              }}
+              onRequeued={() => {
+                // The row is pending_approval again, so the listing drops the
+                // automatic badge and brings back the review controls.
                 void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
               }}
               approving={approve.isPending && approve.variables?.id === candidate?.id}

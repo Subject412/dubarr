@@ -720,6 +720,43 @@ func TestWatchFilesReportsNotInLibrary(t *testing.T) {
 	}
 }
 
+// TestWatchFilesCandidateCarriesMatchEvidence pins the projection of the
+// identity document onto the candidate the donor card reads: the match
+// evidence, the parsed coordinates and the auto-accepted badge cross the HTTP
+// response, not just the store summary.
+func TestWatchFilesCandidateCarriesMatchEvidence(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "The.Show.S01E02.PL.DUB.mkv", 1)
+	// One document, as approve/matcher write it: the identity member carries
+	// the parse and match evidence, auto_accepted is the approval's own member.
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
+		`{"identity":{"outcome":"exact","title":"The Show","year":2020,"media_type":"episode",`+
+			`"matched_by":"imdb","season_numbers":[1],"episode_numbers":[2],"multi_episode":true},`+
+			`"auto_accepted":true}`, id); err != nil {
+		t.Fatalf("seed identity document: %v", err)
+	}
+
+	candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	if candidate.MatchedBy != "imdb" {
+		t.Errorf("matched_by = %q, want imdb", candidate.MatchedBy)
+	}
+	if !slices.Equal(candidate.ParsedSeasonNumbers, []int{1}) {
+		t.Errorf("parsed_season_numbers = %v, want [1]", candidate.ParsedSeasonNumbers)
+	}
+	if !slices.Equal(candidate.ParsedEpisodeNumbers, []int{2}) {
+		t.Errorf("parsed_episode_numbers = %v, want [2]", candidate.ParsedEpisodeNumbers)
+	}
+	if !candidate.MultiEpisode {
+		t.Error("multi_episode = false, want true")
+	}
+	if !candidate.AutoAccepted {
+		t.Error("auto_accepted = false, want true")
+	}
+}
+
 // TestWatchFilesReportsSeriesParked keeps a series donor visible and parked: a
 // row matched to an episode parks before its target or the donor is consulted.
 func TestWatchFilesReportsSeriesParked(t *testing.T) {

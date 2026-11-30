@@ -106,6 +106,30 @@ func (s *Store) EnsureVaultMedia(ctx context.Context, m VaultMediaRecord) (int64
 	return id, nil
 }
 
+// VaultMediaIDByRecord returns the id of the existing vault_media row for the
+// record. Unlike EnsureVaultMedia it never inserts, so a caller that is only
+// proving an identity cannot leave a catalogue row behind when it refuses.
+func (s *Store) VaultMediaIDByRecord(ctx context.Context, m VaultMediaRecord) (int64, bool, error) {
+	if m.MediaType != "movie" && m.MediaType != "series" {
+		return 0, false, fmt.Errorf("store: vault media type %q is not movie/series", m.MediaType)
+	}
+	if m.Title == "" {
+		return 0, false, errors.New("store: vault media title is required")
+	}
+	var id int64
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM vault_media
+		 WHERE media_type = ? AND tmdb_id IS ? AND tvdb_id IS ?`,
+		m.MediaType, nullableID(m.TMDBID), nullableID(m.TVDBID)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("store: read vault media id: %w", err)
+	}
+	return id, true, nil
+}
+
 // RecordVaultTrack inserts an audio_tracks row and returns its id. file_path is
 // UNIQUE: a second insert for the same path fails rather than replacing the
 // archived track (write-once).

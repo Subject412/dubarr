@@ -48,6 +48,7 @@ var (
 // satisfies it.
 type Recorder interface {
 	EnsureVaultMedia(ctx context.Context, media store.VaultMediaRecord) (int64, error)
+	VaultMediaIDByRecord(ctx context.Context, media store.VaultMediaRecord) (int64, bool, error)
 	RecordVaultTrack(ctx context.Context, track store.VaultTrackRecord) (int64, error)
 	VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error)
 	CreateVaultReplacement(ctx context.Context, rec store.VaultReplacementRecord) (int64, error)
@@ -149,6 +150,11 @@ type Writer struct {
 
 	// Test seams.
 	renameFile func(oldPath, newPath string) error
+	linkFile   func(oldPath, newPath string) error
+	now        func() time.Time
+	// beforeSwap pauses a replacement after its audit row exists and before it
+	// takes the lock. Tests use it to park two attempts at the link race.
+	beforeSwap func()
 
 	mu sync.Mutex
 }
@@ -166,7 +172,18 @@ func New(deps Dependencies) (*Writer, error) {
 		settings:   deps.Settings,
 		dataDir:    deps.DataDir,
 		renameFile: os.Rename,
+		linkFile:   os.Link,
+		now:        time.Now,
 	}, nil
+}
+
+// nowUTC is the single clock the replacement path reads, so a test can pin the
+// trash name and a concurrent pair agrees on it.
+func (w *Writer) nowUTC() time.Time {
+	if w.now == nil {
+		return time.Now().UTC()
+	}
+	return w.now().UTC()
 }
 
 // Write archives one staged file. On success the staged file (and its import
@@ -362,16 +379,21 @@ func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged str
 // atomic rename, and one vault_replacements row records both digests. The row
 // keeps its id, media, language, variant and group.
 func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, staged string, size int64, iso2, iso3 string) (*Entry, error) {
-	mediaID, err := w.store.EnsureVaultMedia(ctx, req.Media)
-	if err != nil {
-		return nil, fmt.Errorf("vault: record media for replacement: %w", err)
-	}
 	old, found, err := w.store.VaultTrackByID(ctx, req.ReplaceTrackID)
 	if err != nil {
 		return nil, fmt.Errorf("vault: read replacement target %d: %w", req.ReplaceTrackID, err)
 	}
-	if !found || !replacementIdentityMatches(req, old, mediaID, iso2) {
+	if !found || !replacementIdentityMatches(req, old, iso2) {
 		return nil, fmt.Errorf("%w: track %d", ErrIdentityMismatch, req.ReplaceTrackID)
+	}
+	// A read-only lookup: a refused replacement must not insert a vault_media
+	// row as a side effect of proving the identity.
+	mediaID, mediaFound, err := w.store.VaultMediaIDByRecord(ctx, req.Media)
+	if err != nil {
+		return nil, fmt.Errorf("vault: read replacement media: %w", err)
+	}
+	if !mediaFound || mediaID != old.VaultMediaID {
+		return nil, fmt.Errorf("%w: track %d belongs to another media", ErrIdentityMismatch, req.ReplaceTrackID)
 	}
 
 	finalPath, err := resolveStoredTrackPath(vaultDir, old.FilePath)
@@ -417,7 +439,7 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		}
 	}()
 
-	trashRel, err := naming.TrashPath(old.ID, old.SHA256, filepath.Base(finalPath), time.Now().UTC())
+	trashRel, err := naming.TrashPath(old.ID, old.SHA256, filepath.Base(finalPath), w.nowUTC())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -437,18 +459,12 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 			ErrInvalidRequest, trashRel, resolvedTrashDir, vaultDir)
 	}
 	trashPath := filepath.Join(resolvedTrashDir, filepath.Base(filepath.FromSlash(trashRel)))
-	w.mu.Lock()
-	err = checkDestinationFree(trashPath)
-	w.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
 
 	storedFinal, err := filepath.Rel(vaultDir, finalPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: stored path %q: %v", ErrIdentityMismatch, old.FilePath, err)
 	}
-	now := time.Now().UTC()
+	now := w.nowUTC()
 	detailRaw, err := json.Marshal(store.VaultReplacementDetail{
 		Codec:             req.Codec,
 		Channels:          req.Channels,
@@ -483,28 +499,43 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		return nil, fmt.Errorf("vault: record replacement audit for %s: %w", finalPath, err)
 	}
 
-	// Hard link before the rename: the old bytes are preserved under .trash and
-	// the destination is never absent. A filesystem without hard links fails
-	// here, before anything at the destination changed.
-	if err := os.Link(finalPath, trashPath); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
-	}
-	if err := syncDir(resolvedTrashDir); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+	if w.beforeSwap != nil {
+		w.beforeSwap()
 	}
 
+	// Hard link before the rename: the old bytes are preserved under .trash and
+	// the destination is never absent. A filesystem without hard links fails
+	// here, before anything at the destination changed. One lock spans the free
+	// check, the link and the rename, so a second replacement of the same track
+	// cannot pass the check on this attempt's trash name and later unlink the
+	// link this attempt created. linked records whether the link is ours; the
+	// abort path may only unlink one it created.
+	linked := false
 	w.mu.Lock()
+	if err := checkDestinationFree(trashPath); err != nil {
+		w.mu.Unlock()
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+	}
+	if err := w.linkFile(finalPath, trashPath); err != nil {
+		w.mu.Unlock()
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+	}
+	linked = true
+	if err := syncDir(resolvedTrashDir); err != nil {
+		w.mu.Unlock()
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+	}
 	err = w.renameFile(tempPath, finalPath)
 	w.mu.Unlock()
 	if err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
 	}
 	published = true
 	if err := syncDir(archiveDir); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
 	}
 	if err := os.Chmod(finalPath, 0o444); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, err)
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
 	}
 
 	if err := w.store.CompleteVaultReplacement(ctx, replacementID, store.VaultTrackUpdate{
@@ -521,7 +552,7 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		SourceReleaseName: req.SourceReleaseName,
 		Notes:             req.Notes,
 		ImportQueueID:     req.ImportQueueID,
-	}, time.Now().UTC()); err != nil {
+	}, w.nowUTC()); err != nil {
 		return nil, fmt.Errorf("vault: complete replacement %s (new bytes durable, sha256 %s; reconciliation will finish it): %w",
 			finalPath, digest, err)
 	}
@@ -547,26 +578,40 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 // guesses: the destination digest decides. New bytes in place are left for boot
 // reconciliation; old bytes in place or an absent destination are rolled back;
 // anything unprovable becomes needs_attention.
-func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA, finalPath, trashPath string, cause error) error {
-	now := time.Now().UTC()
+func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA, finalPath, trashPath string, linked bool, cause error) error {
+	now := w.nowUTC()
 	digest, statErr := fileSHA256(finalPath)
 	switch {
 	case statErr == nil && digest == newSHA:
 		return cause
 	case statErr == nil && digest == oldSHA:
-		if err := os.Remove(trashPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			w.needsAttention(ctx, id, fmt.Sprintf("could not remove the trash link: %v", err), now)
-			return cause
+		// Only a link this attempt created may be removed: a concurrent attempt
+		// that lost the trash-name race must not unlink the winner's copy.
+		if linked {
+			if err := os.Remove(trashPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				w.needsAttention(ctx, id, fmt.Sprintf("could not remove the trash link: %v", err), now)
+				return cause
+			}
+			// The unlink is durable before the row turns terminal, so a crash
+			// cannot resurrect a link the audit says is gone.
+			if err := syncDir(filepath.Dir(trashPath)); err != nil {
+				w.needsAttention(ctx, id, fmt.Sprintf("could not fsync the trash folder: %v", err), now)
+				return cause
+			}
 		}
 		w.finishReplacement(ctx, id, store.VaultReplacementRolledBack, "rolled back before the swap", now)
 		return cause
 	case errors.Is(statErr, fs.ErrNotExist):
-		if _, err := os.Lstat(trashPath); err != nil {
-			w.needsAttention(ctx, id, "the destination is missing and there is no trash link", now)
+		if !linked {
+			w.needsAttention(ctx, id, "the destination is missing and this attempt has no trash link", now)
 			return cause
 		}
 		if err := os.Rename(trashPath, finalPath); err != nil {
 			w.needsAttention(ctx, id, fmt.Sprintf("could not restore the trash link: %v", err), now)
+			return cause
+		}
+		if err := syncDir(filepath.Dir(trashPath)); err != nil {
+			w.needsAttention(ctx, id, fmt.Sprintf("could not fsync the trash folder: %v", err), now)
 			return cause
 		}
 		if err := syncDir(filepath.Dir(finalPath)); err != nil {
@@ -593,9 +638,8 @@ func (w *Writer) finishReplacement(ctx context.Context, id int64, status store.V
 	}
 }
 
-func replacementIdentityMatches(req Request, old store.VaultTrackRecord, mediaID int64, iso2 string) bool {
-	return old.VaultMediaID == mediaID &&
-		strings.EqualFold(old.LangISO2, iso2) &&
+func replacementIdentityMatches(req Request, old store.VaultTrackRecord, iso2 string) bool {
+	return strings.EqualFold(old.LangISO2, iso2) &&
 		variantOrDefault(req.Variant) == old.Variant &&
 		sameOptionalInt(old.SeasonNumber, req.SeasonNumber) &&
 		sameOptionalInt(old.EpisodeNumber, req.EpisodeNumber)

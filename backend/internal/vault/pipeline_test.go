@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1027,5 +1028,208 @@ func TestWriteReplacementCrashAfterRenameRollsForward(t *testing.T) {
 	}
 	if info, err := os.Stat(old.Path); err != nil || info.Mode().Perm() != 0o444 {
 		t.Errorf("final mode after reconciliation = %v (err %v), want 0444", info, err)
+	}
+}
+
+func TestWriteReplacementLinkFailureLeavesTheOldAudio(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("old bytes must survive a link failure")
+	old := h.archiveOldTrack(t, oldContent)
+
+	staged := h.stage(2, "new-donor.pl.1.mka", []byte("new bytes that never land"))
+	h.writer.linkFile = func(_, _ string) error { return errors.New("injected link failure") }
+
+	entry, err := h.writer.Write(h.ctx, h.replacementRequest(staged, old.ID))
+	if entry != nil || err == nil || !strings.Contains(err.Error(), "injected link failure") {
+		t.Fatalf("Write = (%+v, %v), want the link failure", entry, err)
+	}
+	if got, readErr := os.ReadFile(old.Path); readErr != nil || !bytes.Equal(got, oldContent) {
+		t.Fatalf("final file after the link failure = %q (err %v), want the old bytes", got, readErr)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "rolled_back" || audit.FinishedAt == "" {
+		t.Errorf("audit row = %+v, want rolled_back", audit)
+	}
+	if _, err := os.Lstat(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a failed link left a trash entry: %v", err)
+	}
+	if track, _, err := h.db.VaultTrackByID(h.ctx, old.ID); err != nil || track.SHA256 != old.SHA256 {
+		t.Errorf("audio_tracks changed by a failed link: %+v (err %v)", track, err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged file removed by a failed link: %v", err)
+	}
+}
+
+func TestWriteReplacementRefusesWhenTheStoredDigestDiffers(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("the bytes the row records"))
+	tampered := []byte("someone changed the archive behind our back")
+	if err := os.Chmod(old.Path, 0o600); err != nil {
+		t.Fatalf("unlock old file: %v", err)
+	}
+	if err := os.WriteFile(old.Path, tampered, 0o600); err != nil {
+		t.Fatalf("tamper with old file: %v", err)
+	}
+
+	staged := h.stage(2, "new-donor.pl.1.mka", []byte("replacement"))
+	entry, err := h.writer.Write(h.ctx, h.replacementRequest(staged, old.ID))
+	if entry != nil || !errors.Is(err, ErrIdentityMismatch) {
+		t.Fatalf("Write = (%+v, %v), want (nil, ErrIdentityMismatch)", entry, err)
+	}
+	if got, err := os.ReadFile(old.Path); err != nil || !bytes.Equal(got, tampered) {
+		t.Fatalf("refused write changed the stored file: %q (err %v)", got, err)
+	}
+	var audit int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements`).Scan(&audit); err != nil {
+		t.Fatalf("count replacements: %v", err)
+	}
+	if audit != 0 {
+		t.Errorf("vault_replacements rows = %d, want 0 for a write-once refusal", audit)
+	}
+	if track, _, err := h.db.VaultTrackByID(h.ctx, old.ID); err != nil || track.SHA256 != old.SHA256 {
+		t.Errorf("track row changed by a refused replace: %+v (err %v)", track, err)
+	}
+}
+
+// barrierRecorder releases two VaultTrackByID reads together, so a concurrent
+// pair of replacements both see the same pre-replacement row and race on the
+// same track rather than serialising by accident.
+type barrierRecorder struct {
+	Recorder
+	target int64
+	done   chan struct{}
+	mu     sync.Mutex
+	reads  int
+}
+
+func (b *barrierRecorder) VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error) {
+	rec, found, err := b.Recorder.VaultTrackByID(ctx, id)
+	if id == b.target && found {
+		b.mu.Lock()
+		b.reads++
+		if b.reads == 2 {
+			close(b.done)
+		}
+		b.mu.Unlock()
+		select {
+		case <-b.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return rec, found, err
+}
+
+// TestWriteReplacementConcurrentAttemptsKeepTheOldBytes drives two replacements
+// of one track. Exactly one may complete; the loser must never unlink the
+// winner's trash link, so the old bytes stay reachable at the path both audit
+// rows name.
+func TestWriteReplacementConcurrentAttemptsKeepTheOldBytes(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("the one old audio copy")
+	old := h.archiveOldTrack(t, oldContent)
+
+	// Both attempts agree on the trash name: same track, same old digest, same
+	// pinned second. The read barrier makes both verify identity against the
+	// same pre-replacement row; the swap barrier parks both after their audit
+	// row exists, so the link race is deterministic.
+	fixed := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	barrier := &barrierRecorder{Recorder: h.db, target: old.ID, done: make(chan struct{})}
+	writer, err := New(Dependencies{Store: barrier, Settings: h.settings, DataDir: h.data})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	writer.now = func() time.Time { return fixed }
+	swapGate := &swapBarrier{done: make(chan struct{})}
+	writer.beforeSwap = swapGate.wait
+
+	type outcome struct {
+		entry *Entry
+		err   error
+	}
+	results := make(chan outcome, 2)
+	start := make(chan struct{})
+	contents := [][]byte{[]byte("first new payload"), []byte("second new payload")}
+	for i, content := range contents {
+		staged := h.stage(int64(100+i), "race-donor.pl.1.mka", content)
+		req := h.replacementRequest(staged, old.ID)
+		go func(req Request) {
+			<-start
+			entry, err := writer.Write(h.ctx, req)
+			results <- outcome{entry: entry, err: err}
+		}(req)
+	}
+	close(start)
+
+	completed := 0
+	for i := 0; i < 2; i++ {
+		if res := <-results; res.err == nil {
+			if res.entry == nil {
+				t.Fatal("a successful replacement returned no entry")
+			}
+			completed++
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("completed replacements = %d, want exactly 1", completed)
+	}
+
+	type audit struct {
+		status    string
+		trashPath string
+	}
+	rows, err := h.db.DB.Query(`SELECT status, trash_path FROM vault_replacements ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read replacements: %v", err)
+	}
+	defer rows.Close()
+	var auditRows []audit
+	for rows.Next() {
+		var row audit
+		if err := rows.Scan(&row.status, &row.trashPath); err != nil {
+			t.Fatalf("scan replacement: %v", err)
+		}
+		auditRows = append(auditRows, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate replacements: %v", err)
+	}
+	if len(auditRows) != 2 {
+		t.Fatalf("audit rows = %d, want 2", len(auditRows))
+	}
+	completedStatuses := 0
+	for _, row := range auditRows {
+		if row.status == "completed" {
+			completedStatuses++
+			continue
+		}
+		got, err := os.ReadFile(filepath.Join(h.vault, filepath.FromSlash(row.trashPath)))
+		if err != nil || !bytes.Equal(got, oldContent) {
+			t.Fatalf("loser's trash %q does not hold the old bytes: %q (err %v)", row.trashPath, got, err)
+		}
+	}
+	if completedStatuses != 1 {
+		t.Errorf("completed audit rows = %d, want exactly 1", completedStatuses)
+	}
+}
+
+// swapBarrier releases two replacements together once both are past identity
+// verification and their audit rows exist, so both reach the trash-name race.
+type swapBarrier struct {
+	mu   sync.Mutex
+	n    int
+	done chan struct{}
+}
+
+func (b *swapBarrier) wait() {
+	b.mu.Lock()
+	b.n++
+	if b.n == 2 {
+		close(b.done)
+	}
+	b.mu.Unlock()
+	select {
+	case <-b.done:
+	case <-time.After(2 * time.Second):
 	}
 }

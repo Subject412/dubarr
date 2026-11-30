@@ -474,3 +474,20 @@ func TestTrashPathIsContainedAndUnique(t *testing.T) {
 		t.Fatal("TrashPath(short digest) = nil error, want a refusal")
 	}
 }
+
+// TestTrashPathAcceptsAMaximalVaultFilename pins the length rule: VaultPath can
+// legally emit a MaxStemBytes stem plus ".<iso2>.mka", and the trash must be
+// able to name that exact file. The cap is the filename's, not the stem's.
+func TestTrashPathAcceptsAMaximalVaultFilename(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	longest := strings.Repeat("a", MaxStemBytes) + ".pl.mka"
+	if _, err := TrashPath(1, sha, longest, now); err != nil {
+		t.Fatalf("TrashPath(maximal vault filename) = %v, want nil", err)
+	}
+	over := strings.Repeat("a", maxTrashBaseBytes+1)
+	if _, err := TrashPath(1, sha, over, now); err == nil {
+		t.Fatalf("TrashPath(%d-byte name) = nil error, want the %d-byte cap enforced", len(over), maxTrashBaseBytes)
+	}
+}

@@ -215,3 +215,36 @@ func TestReconcileReplacementsNeedsAttentionOnMissingFinal(t *testing.T) {
 		t.Errorf("track after needs_attention = %+v (found %v, err %v)", track, found, err)
 	}
 }
+
+// TestReconcileReplacementsNeedsAttentionOnIncompleteDetail pins the rule that
+// only complete metadata finishes a roll-forward: valid JSON with an empty
+// codec (or a zero channel count) must not overwrite audio_tracks.
+func TestReconcileReplacementsNeedsAttentionOnIncompleteDetail(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes"))
+	newContent := []byte("new bytes in place")
+	if err := os.Chmod(old.Path, 0o600); err != nil {
+		t.Fatalf("unlock final: %v", err)
+	}
+	if err := os.WriteFile(old.Path, newContent, 0o600); err != nil {
+		t.Fatalf("write new final: %v", err)
+	}
+
+	id := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka", digestOf(newContent),
+		`{"codec":"","channels":"2.0","channel_count":2}`)
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("ReconcileReplacements: %v", err)
+	}
+
+	rec, _ := replacementStatus(t, h, id)
+	if rec.Status != store.VaultReplacementNeedsAttention {
+		t.Fatalf("replacement after reconcile = %+v, want needs_attention", rec)
+	}
+	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	if track.SHA256 != old.SHA256 || track.Codec != "eac3" || track.Channels != "5.1" || track.ChannelCount != 6 {
+		t.Errorf("track was completed from incomplete detail: %+v", track)
+	}
+}

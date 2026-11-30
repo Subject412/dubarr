@@ -43,7 +43,7 @@ func (w *Writer) ReconcileReplacements(ctx context.Context) error {
 }
 
 func (w *Writer) reconcileReplacement(ctx context.Context, vaultDir string, row store.VaultReplacementRecord) error {
-	now := time.Now().UTC()
+	now := w.nowUTC()
 	finalPath, err := reconcilePath(vaultDir, row.FinalPath)
 	if err != nil {
 		w.needsAttention(ctx, row.ID, fmt.Sprintf("the final path is unusable: %v", err), now)
@@ -60,9 +60,22 @@ func (w *Writer) reconcileReplacement(ctx context.Context, vaultDir string, row 
 	case statErr == nil && digest == row.NewSHA256:
 		return w.finishForwardReplacement(ctx, row, finalPath, now)
 	case statErr == nil && digest == row.OldSHA256:
-		if err := os.Remove(trashPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			w.needsAttention(ctx, row.ID, fmt.Sprintf("could not remove the trash link: %v", err), now)
-			return nil
+		removed := false
+		if err := os.Remove(trashPath); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				w.needsAttention(ctx, row.ID, fmt.Sprintf("could not remove the trash link: %v", err), now)
+				return nil
+			}
+		} else {
+			removed = true
+		}
+		// Remove and its directory fsync must both land before the row turns
+		// terminal, or a crash can resurrect a link the audit says is gone.
+		if removed {
+			if err := syncDir(filepath.Dir(trashPath)); err != nil {
+				w.needsAttention(ctx, row.ID, fmt.Sprintf("could not fsync the trash folder: %v", err), now)
+				return nil
+			}
 		}
 		w.finishReplacement(ctx, row.ID, store.VaultReplacementRolledBack,
 			"the old bytes are still at the destination", now)
@@ -74,6 +87,10 @@ func (w *Writer) reconcileReplacement(ctx context.Context, vaultDir string, row 
 		}
 		if err := os.Rename(trashPath, finalPath); err != nil {
 			w.needsAttention(ctx, row.ID, fmt.Sprintf("could not restore the trash link: %v", err), now)
+			return nil
+		}
+		if err := syncDir(filepath.Dir(trashPath)); err != nil {
+			w.needsAttention(ctx, row.ID, fmt.Sprintf("could not fsync the trash folder: %v", err), now)
 			return nil
 		}
 		if err := syncDir(filepath.Dir(finalPath)); err != nil {
@@ -104,6 +121,14 @@ func (w *Writer) finishForwardReplacement(ctx context.Context, row store.VaultRe
 	var detail store.VaultReplacementDetail
 	if err := json.Unmarshal([]byte(row.Detail), &detail); err != nil {
 		w.needsAttention(ctx, row.ID, fmt.Sprintf("the prepared replacement detail is unreadable: %v", err), now)
+		return nil
+	}
+	// Valid JSON is not enough: writing an empty codec/channels or a zero
+	// channel count into audio_tracks would turn a crash into corrupted
+	// metadata. The writer always records these, so their absence is a
+	// contradiction, not a value to trust.
+	if strings.TrimSpace(detail.Codec) == "" || strings.TrimSpace(detail.Channels) == "" || detail.ChannelCount <= 0 {
+		w.needsAttention(ctx, row.ID, "the prepared replacement detail is missing required track metadata", now)
 		return nil
 	}
 	if err := os.Chmod(finalPath, 0o444); err != nil {

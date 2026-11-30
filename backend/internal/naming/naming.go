@@ -483,6 +483,13 @@ func CleanTitle(s string) string {
 // a shared vault cannot carry: an empty name, "." and "..", the Windows device
 // names (SMB clients still resolve those), and anything over [MaxStemBytes].
 func CleanFileName(s string) (string, error) {
+	return cleanFileName(s, MaxStemBytes)
+}
+
+// cleanFileName applies the shared-vault name rules with an explicit byte cap.
+// A vault filename is a stem plus ".<iso2>.mka", so its legal length is larger
+// than a stem's; TrashPath passes the filename cap rather than MaxStemBytes.
+func cleanFileName(s string, max int) (string, error) {
 	name := CleanTitle(s)
 	if name == "" {
 		return "", errors.New("name is empty")
@@ -493,8 +500,8 @@ func CleanFileName(s string) (string, error) {
 	if isReservedName(name) {
 		return "", fmt.Errorf("name %q is reserved by Windows and cannot be shared over SMB", name)
 	}
-	if len(name) > MaxStemBytes {
-		return "", fmt.Errorf("name is %d bytes; the limit is %d", len(name), MaxStemBytes)
+	if len(name) > max {
+		return "", fmt.Errorf("name is %d bytes; the limit is %d", len(name), max)
 	}
 	return name, nil
 }
@@ -614,6 +621,11 @@ func VaultPath(mediaFolder string, tr Track, stem string) string {
 // cannot smuggle a path out of .trash, and the cleaned name still obeys the
 // shared-vault rules (Windows device names, length). It does not touch the
 // filesystem: the caller creates .trash 0700 and links the file in.
+// maxTrashBaseBytes is the longest archived filename the trash accepts: a
+// MaxStemBytes stem, the dot, a two-letter language and VaultSuffix, with a
+// little room for a rare three-letter ISO 639-2 code.
+const maxTrashBaseBytes = MaxStemBytes + len(VaultSuffix) + 4
+
 func TrashPath(trackID int64, sha256sum, base string, now time.Time) (string, error) {
 	if trackID <= 0 {
 		return "", fmt.Errorf("trash path: track id %d is not positive", trackID)
@@ -622,7 +634,10 @@ func TrashPath(trackID int64, sha256sum, base string, now time.Time) (string, er
 	if len(digest) < 8 || !isHex(digest) {
 		return "", fmt.Errorf("trash path: sha256 %q is not a hex digest", sha256sum)
 	}
-	name, err := CleanFileName(filepath.Base(strings.TrimSpace(base)))
+	// The archived name is a stem plus ".<iso2>.mka", so it may legally be
+	// MaxStemBytes plus the suffix. Capping it at MaxStemBytes would refuse a
+	// vault filename the writer itself just produced.
+	name, err := cleanFileName(filepath.Base(strings.TrimSpace(base)), maxTrashBaseBytes)
 	if err != nil {
 		return "", fmt.Errorf("trash path: %w", err)
 	}

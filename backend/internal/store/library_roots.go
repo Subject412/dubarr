@@ -26,12 +26,19 @@ type RootFolderCount struct {
 // rootFolderCountQuery picks the per-kind counting query. A Radarr title is one
 // movie row; a Sonarr title is a series, however many episode rows it has, so
 // the episode query counts distinct series — the number the tab badge names.
-func rootFolderCountQuery(mediaType string) (string, error) {
+// !includeUnmonitored adds the movie visibility predicate: a hidden movie is not
+// a title in that tab. The Sonarr count never takes it, because every series is
+// listed whatever its episodes' flags say.
+func rootFolderCountQuery(mediaType string, includeUnmonitored bool) (string, error) {
 	switch mediaType {
 	case "movie":
+		monitored := ""
+		if !includeUnmonitored {
+			monitored = " AND c.monitored = 1"
+		}
 		return `SELECT COALESCE(c.root_folder_path, ''), COUNT(*)
 		          FROM arr_library_cache c
-		         WHERE c.media_type = 'movie'
+		         WHERE c.media_type = 'movie'` + monitored + `
 		         GROUP BY COALESCE(c.root_folder_path, '')
 		         ORDER BY COALESCE(c.root_folder_path, '')`, nil
 	case "episode":
@@ -48,9 +55,17 @@ func rootFolderCountQuery(mediaType string) (string, error) {
 // RootFolderCounts counts the mirror's titles under every recorded root folder
 // for one media type ("movie" for Radarr, "episode" for Sonarr), in one grouped
 // query. The "" bucket is included, so a row whose sync matched no root still
-// has a count to show.
+// has a count to show. Unmonitored rows are counted.
 func (s *Store) RootFolderCounts(ctx context.Context, mediaType string) ([]RootFolderCount, error) {
-	query, err := rootFolderCountQuery(mediaType)
+	return s.RootFolderCountsFiltered(ctx, mediaType, true)
+}
+
+// RootFolderCountsFiltered is RootFolderCounts with the visibility setting
+// applied: includeUnmonitored=false drops unmonitored movies from their root's
+// title count (a movie the list hides is not a title in that tab). The episode
+// count is unaffected either way — every series is still listed.
+func (s *Store) RootFolderCountsFiltered(ctx context.Context, mediaType string, includeUnmonitored bool) ([]RootFolderCount, error) {
+	query, err := rootFolderCountQuery(mediaType, includeUnmonitored)
 	if err != nil {
 		return nil, err
 	}

@@ -272,6 +272,52 @@ func TestSyncCachesMoviesAndEpisodes(t *testing.T) {
 	}
 }
 
+// TestPollerSecondPassChangesOnlyWhatChanged ties the two-level write to the
+// Phase 4 comparator: flipping one episode's flag updates that row alone, while
+// the rest of the snapshot stays unchanged. A comparator that ignored the
+// episode flag would report an unchanged pass and never persist the toggle.
+func TestPollerSecondPassChangesOnlyWhatChanged(t *testing.T) {
+	r := languageRig(t, "sonarr")
+	src := &fakeSonarrLang{
+		series: []arr.Series{{ID: 3, Title: "The Expanse", Year: 2015, Monitored: true,
+			OriginalLanguage: arr.Language{ID: 2, Name: "English"}}},
+		episodes: map[int][]arr.Episode{3: {
+			{ID: 42, SeriesID: 3, SeasonNumber: 1, EpisodeNumber: 1, Title: "Dulcinea", Monitored: true},
+			{ID: 43, SeriesID: 3, SeasonNumber: 1, EpisodeNumber: 2, Title: "The Big Empty", Monitored: true},
+		}},
+	}
+	p := sonarrLanguagePoller(t, r, src)
+	first, err := p.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if first.Inserted != 2 {
+		t.Fatalf("first pass stats = %+v, want 2 inserted", first)
+	}
+
+	// Only the episode's own flag moves; the series stays monitored.
+	src.episodes[3][0].Monitored = false
+	second, err := p.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
+	if second.Updated != 1 || second.Unchanged != 1 || second.Inserted != 0 || second.Deleted != 0 {
+		t.Fatalf("second pass stats = %+v, want 1 updated / 1 unchanged (the flipped episode only)", second)
+	}
+
+	rows := readCache(t, r.store)
+	flipped := rows["episode|42"]
+	if flipped.Monitored || flipped.SeriesMonitored == nil || !*flipped.SeriesMonitored {
+		t.Errorf("episode 42 = monitored %t / series_monitored %v, want 0 / 1",
+			flipped.Monitored, flipped.SeriesMonitored)
+	}
+	untouched := rows["episode|43"]
+	if !untouched.Monitored || untouched.SeriesMonitored == nil || !*untouched.SeriesMonitored {
+		t.Errorf("episode 43 = monitored %t / series_monitored %v, want 1 / 1",
+			untouched.Monitored, untouched.SeriesMonitored)
+	}
+}
+
 // TestSyncSkipsDisabledInstancesAndMissingKeys documents the enable gate: a
 // disabled connection is never contacted, and an enabled instance without a
 // stored key fails alone instead of aborting the pass.
@@ -356,9 +402,12 @@ func TestLoopSurvivesPanic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// The loop re-reads arr.options (300 s after seeding) on every iteration,
-	// so the ticks are hand driven instead of waiting out a real cadence.
+	// The loop re-reads arr.radarr.options (300 s after seeding) on every
+	// iteration, so the clock and ticks are hand driven instead of waiting
+	// out a real cadence.
+	clock := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
 	tr := newFakeTicker()
+	p.now = clock.Now
 	p.newTicker = func(time.Duration) pollTicker { return tr }
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -375,6 +424,7 @@ func TestLoopSurvivesPanic(t *testing.T) {
 		if attempts >= 2 {
 			return
 		}
+		clock.Advance(DefaultInterval)
 		tr.ch <- time.Now()
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -414,7 +464,7 @@ func readCache(t *testing.T, st *store.Store) map[string]cacheRow {
 		        matches_target_tags, eligibility_status,
 		        COALESCE(arr_tag_ids_json,'[]'), COALESCE(arr_tag_labels_json,'[]'),
 		        COALESCE(root_folder_path,''), COALESCE(audio_languages_json,'[]'),
-		        COALESCE(monitored,0)
+		        COALESCE(monitored,0), series_monitored
 		 FROM arr_library_cache`)
 	if err != nil {
 		t.Fatalf("query cache: %v", err)
@@ -432,14 +482,19 @@ func readCache(t *testing.T, st *store.Store) map[string]cacheRow {
 			idsJSON  string
 			lblJSON  string
 			langJSON string
+			seriesM  sql.NullBool
 		)
 		if err := rows.Scan(&row.ID, &row.InstanceID, &media, &ext, &row.SeriesID,
 			&row.TMDBID, &row.TVDBID, &row.Title, &row.TitleSlug,
 			&row.OriginalLanguageISO2, &row.Year,
 			&season, &episode, &row.EpisodeTitle, &row.MediaFolderPath, &row.TargetFilePath,
 			&row.MatchesTargetTags, &row.EligibilityStatus, &idsJSON, &lblJSON,
-			&row.RootFolderPath, &langJSON, &row.Monitored); err != nil {
+			&row.RootFolderPath, &langJSON, &row.Monitored, &seriesM); err != nil {
 			t.Fatalf("scan cache row: %v", err)
+		}
+		if seriesM.Valid {
+			v := seriesM.Bool
+			row.SeriesMonitored = &v
 		}
 		if err := json.Unmarshal([]byte(idsJSON), &row.ArrTagIDs); err != nil {
 			t.Fatalf("decode arr tag ids %q: %v", idsJSON, err)
@@ -490,10 +545,11 @@ type cacheRow struct {
 	ArrTagIDs            []int64
 	ArrTagLabels         []string
 	RootFolderPath       string
-	// AudioLanguages is the decoded audio_languages_json; Monitored the
-	// arr-reported flag.
-	AudioLanguages []string
-	Monitored      bool
+	// AudioLanguages is the decoded audio_languages_json; Monitored the item's
+	// own arr flag; SeriesMonitored the series' flag (nil for a movie).
+	AudioLanguages  []string
+	Monitored       bool
+	SeriesMonitored *bool
 }
 
 func cacheIDs(t *testing.T, st *store.Store) map[string]int64 {
@@ -1378,7 +1434,7 @@ func TestScheduledPassSkipsWhileManualRuns(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		p.syncPass(context.Background())
+		p.syncPass(context.Background(), string(arr.KindRadarr))
 		close(done)
 	}()
 	select {
@@ -1480,6 +1536,27 @@ func (f *fakeTicker) Chan() <-chan time.Time { return f.ch }
 func (f *fakeTicker) Reset(d time.Duration)  { f.resets <- d }
 func (f *fakeTicker) Stop()                  {}
 
+// fakeClock is a hand-advanced poller clock, so a cadence test can move time
+// forward without waiting it out.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newFakeClock(at time.Time) *fakeClock { return &fakeClock{now: at} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
 // logCapture records the poller's log lines without touching *testing.T from
 // the loop goroutine.
 type logCapture struct {
@@ -1520,39 +1597,43 @@ func (l *logCapture) waitFor(t *testing.T, sub string) {
 	t.Fatalf("no poller log line containing %q", sub)
 }
 
-// pollInterval stores arr.options.poll_interval_sec through the validated API.
+// pollInterval stores arr.radarr.options.poll_interval_sec through the
+// validated API.
 func (r *rig) pollInterval(sec int) {
 	r.t.Helper()
-	raw, err := json.Marshal(settings.ArrOptions{PollIntervalSec: sec})
+	raw, err := json.Marshal(settings.ArrRadarrOptions{
+		PollIntervalSec:       sec,
+		HideUnmonitoredMovies: true,
+	})
 	if err != nil {
 		r.t.Fatalf("marshal arr options: %v", err)
 	}
-	if err := r.settings.Set(r.context(), settings.KeyArrOptions, raw); err != nil {
+	if err := r.settings.Set(r.context(), settings.KeyArrRadarrOptions, raw); err != nil {
 		r.t.Fatalf("set arr options: %v", err)
 	}
 }
 
-// rawPollInterval writes arr.options straight into the settings table, past
-// Set's 30..86400 validation, so the loop's guard against a hand-edited
+// rawPollInterval writes arr.radarr.options straight into the settings table,
+// past Set's 30..86400 validation, so the loop's guard against a hand-edited
 // non-positive (or sub-30 s) value can be exercised.
 func (r *rig) rawPollInterval(sec int) {
 	r.t.Helper()
 	if _, err := r.store.DB.Exec(
 		`INSERT INTO settings (key, value) VALUES (?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-		settings.KeyArrOptions, fmt.Sprintf(`{"poll_interval_sec":%d}`, sec)); err != nil {
+		settings.KeyArrRadarrOptions, fmt.Sprintf(`{"poll_interval_sec":%d}`, sec)); err != nil {
 		r.t.Fatalf("store raw arr options: %v", err)
 	}
 }
 
 // loopRig wires one enabled Radarr connection and starts the poll loop with a
-// hand-driven ticker.
+// hand-driven ticker and clock.
 func loopRig(
 	t *testing.T,
 	boot time.Duration,
 	newRadarr func(baseURL, apiKey string) (RadarrSource, error),
 	logf func(format string, args ...any),
-) (*rig, *Poller, *fakeTicker) {
+) (*rig, *Poller, *fakeTicker, *fakeClock) {
 	t.Helper()
 	r := newRig(t)
 	r.configure(settings.ArrConnection{Kind: "radarr", BaseURL: "http://radarr.invalid", Enabled: true})
@@ -1572,11 +1653,13 @@ func loopRig(
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	clock := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
 	tr := newFakeTicker()
+	p.now = clock.Now
 	p.newTicker = func(time.Duration) pollTicker { return tr }
 	p.Start(context.Background())
 	t.Cleanup(p.Stop)
-	return r, p, tr
+	return r, p, tr, clock
 }
 
 // waitForFirstPass blocks until the loop's opening pass cached a row, so the
@@ -1598,7 +1681,7 @@ func waitForFirstPass(t *testing.T, r *rig) {
 // longer silently ignored until the next restart.
 func TestLoopAppliesPollIntervalChangeLive(t *testing.T) {
 	src := singleMovieRadarr()
-	r, p, tr := loopRig(t, 300*time.Second,
+	r, p, tr, _ := loopRig(t, 300*time.Second,
 		func(baseURL, apiKey string) (RadarrSource, error) { return &src, nil }, nil)
 	r.pollInterval(300)
 	waitForFirstPass(t, r)
@@ -1638,7 +1721,7 @@ func TestLoopAppliesPollIntervalChangeLive(t *testing.T) {
 func TestLoopKeepsIntervalOnNonPositiveSetting(t *testing.T) {
 	src := singleMovieRadarr()
 	logs := &logCapture{}
-	r, p, tr := loopRig(t, 300*time.Second,
+	r, p, tr, _ := loopRig(t, 300*time.Second,
 		func(baseURL, apiKey string) (RadarrSource, error) { return &src, nil }, logs.logf)
 	waitForFirstPass(t, r)
 
@@ -1666,17 +1749,24 @@ func TestLoopKeepsIntervalOnNonPositiveSetting(t *testing.T) {
 	}
 }
 
-// TestReadPollIntervalReportsReadError pins the signal the loop keeps its
+// TestReadPollIntervalsReportsReadError pins the signal the loop keeps its
 // cadence on: an unreadable section reports an error instead of a zero
-// duration, so "unknown right now" is never mistaken for "disabled".
-func TestReadPollIntervalReportsReadError(t *testing.T) {
+// duration, so "unknown right now" is never mistaken for "disabled", and both
+// kinds are reported independently.
+func TestReadPollIntervalsReportsReadError(t *testing.T) {
 	r := newRig(t)
 	p := r.newPoller(time.Minute)
 	if err := r.store.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
-	if _, found, err := p.readPollInterval(context.Background()); err == nil {
-		t.Fatalf("readPollInterval on an unreadable store = found %v, want an error", found)
+	reads := p.readPollIntervals(context.Background())
+	if len(reads) != 2 {
+		t.Fatalf("readPollIntervals returned %d reads, want 2", len(reads))
+	}
+	for _, read := range reads {
+		if read.err == nil {
+			t.Errorf("%s read on an unreadable store = no error, want one", read.kind)
+		}
 	}
 }
 
@@ -1725,7 +1815,7 @@ func (g *gatedRadarr) Movies(ctx context.Context) ([]arr.Movie, error) {
 func TestSkippedPassRetriesWithLiveInterval(t *testing.T) {
 	gated := newGatedRadarr()
 	logs := &logCapture{}
-	r, p, tr := loopRig(t, 5*time.Minute,
+	r, p, tr, clock := loopRig(t, 5*time.Minute,
 		func(baseURL, apiKey string) (RadarrSource, error) { return gated, nil }, logs.logf)
 	waitForFirstPass(t, r)
 	t.Cleanup(func() { close(gated.release) })
@@ -1750,6 +1840,7 @@ func TestSkippedPassRetriesWithLiveInterval(t *testing.T) {
 
 	// 1 s is below Set's 30 s floor, so it stands in for a hand-edited row.
 	r.rawPollInterval(1)
+	clock.Advance(2 * time.Second)
 	tr.ch <- time.Now()
 
 	deadline = time.Now().Add(5 * time.Second)
@@ -1766,7 +1857,7 @@ func TestSkippedPassRetriesWithLiveInterval(t *testing.T) {
 // instead of queueing a second pass.
 func TestTriggerRejectsWhileScheduledPassRuns(t *testing.T) {
 	src := newBlockingRadarr()
-	_, p, _ := loopRig(t, time.Minute,
+	_, p, _, _ := loopRig(t, time.Minute,
 		func(baseURL, apiKey string) (RadarrSource, error) { return src, nil }, nil)
 	src.waitForList(t)
 

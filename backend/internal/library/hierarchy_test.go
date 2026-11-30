@@ -28,9 +28,10 @@ func (h *harness) insertHierarchyEpisode(t *testing.T, instanceID, seriesID int6
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, title, original_title,
 		  year, season_number, episode_number, episode_title, media_folder_path,
-		  target_file_path, matches_target_tags, eligibility_status, video_codec, updated_at)
+		  target_file_path, monitored, series_monitored, matches_target_tags,
+		  eligibility_status, video_codec, updated_at)
 		 VALUES (?, 'episode', ?, ?, ?, '', 2005, ?, ?, ?, '/media/tv/' || ?,
-		         ?, 1, ?, 'hevc', '2026-01-02 03:04:05')`,
+		         ?, 1, 1, 1, ?, 'hevc', '2026-01-02 03:04:05')`,
 		instanceID, externalID, seriesID, seriesTitle, season, episode,
 		fmt.Sprintf("Episode %d", episode), seriesTitle, targetPath, eligibility)
 	if err != nil {
@@ -50,10 +51,10 @@ func (h *harness) insertHierarchyMovie(t *testing.T, instanceID, externalID int6
 	res, err := h.db.DB.ExecContext(context.Background(),
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, title, original_title, year,
-		  media_folder_path, target_file_path, matches_target_tags, eligibility_status,
-		  video_codec, updated_at)
+		  media_folder_path, target_file_path, monitored, matches_target_tags,
+		  eligibility_status, video_codec, updated_at)
 		 VALUES (?, 'movie', ?, ?, ?, ?, '/media/movies/' || ?, '/media/movies/f.mkv',
-		         1, 'eligible', 'hevc', '2026-01-02 03:04:05')`,
+		         1, 1, 'eligible', 'hevc', '2026-01-02 03:04:05')`,
 		instanceID, externalID, title, originalTitle, year, title)
 	if err != nil {
 		t.Fatalf("insert movie %q: %v", title, err)
@@ -299,7 +300,7 @@ func TestMoviesRouteReturnsPagedResource(t *testing.T) {
 		t.Fatalf("GET /api/library/movies = %d, body %s", rec.Code, rec.Body.String())
 	}
 	top := decodeObject(t, rec.Body.Bytes())
-	assertKeys(t, "movies page", top, []string{"items", "page", "pageSize", "total"})
+	assertKeys(t, "movies page", top, []string{"items", "page", "pageSize", "total", "unmonitored_total"})
 
 	var items []map[string]json.RawMessage
 	if err := json.Unmarshal(top["items"], &items); err != nil {
@@ -578,24 +579,27 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	}
 	assertKeys(t, "series resource", seriesItems[0], []string{
 		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
-		"instance", "instance_id", "monitored", "original_language", "path", "root_folder_path",
-		"season_count", "title", "title_slug", "updated_at", "year",
+		"instance", "instance_id", "monitored", "monitored_episode_count",
+		"original_language", "path", "root_folder_path", "season_count", "title", "title_slug",
+		"unmonitored_episode_count", "updated_at", "year",
 	})
 
 	var series struct {
-		ID               int64  `json:"id"`
-		InstanceID       int64  `json:"instance_id"`
-		Instance         string `json:"instance"`
-		Title            string `json:"title"`
-		TitleSlug        string `json:"title_slug"`
-		Year             int    `json:"year"`
-		Path             string `json:"path"`
-		SeasonCount      int    `json:"season_count"`
-		EpisodeCount     int    `json:"episode_count"`
-		EpisodeFileCount int    `json:"episode_file_count"`
-		EligibleCount    int    `json:"eligible_count"`
-		Eligibility      string `json:"eligibility"`
-		UpdatedAt        string `json:"updated_at"`
+		ID                      int64  `json:"id"`
+		InstanceID              int64  `json:"instance_id"`
+		Instance                string `json:"instance"`
+		Title                   string `json:"title"`
+		TitleSlug               string `json:"title_slug"`
+		Year                    int    `json:"year"`
+		Path                    string `json:"path"`
+		SeasonCount             int    `json:"season_count"`
+		EpisodeCount            int    `json:"episode_count"`
+		MonitoredEpisodeCount   int    `json:"monitored_episode_count"`
+		UnmonitoredEpisodeCount int    `json:"unmonitored_episode_count"`
+		EpisodeFileCount        int    `json:"episode_file_count"`
+		EligibleCount           int    `json:"eligible_count"`
+		Eligibility             string `json:"eligibility"`
+		UpdatedAt               string `json:"updated_at"`
 	}
 	if err := json.Unmarshal(rawJSON(t, seriesItems[0]), &series); err != nil {
 		t.Fatalf("decode series: %v", err)
@@ -614,6 +618,10 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		t.Errorf("series counts = %d seasons / %d episodes / %d files, want 1/3/2",
 			series.SeasonCount, series.EpisodeCount, series.EpisodeFileCount)
 	}
+	if series.MonitoredEpisodeCount != 3 || series.UnmonitoredEpisodeCount != 0 {
+		t.Errorf("series monitored/unmonitored = %d/%d, want 3/0",
+			series.MonitoredEpisodeCount, series.UnmonitoredEpisodeCount)
+	}
 	if series.EligibleCount != 2 {
 		t.Errorf("series eligible_count = %d, want 2", series.EligibleCount)
 	}
@@ -628,8 +636,9 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	}
 	assertKeys(t, "series header", decodeObject(t, headerRec.Body.Bytes()), []string{
 		"available", "eligibility", "eligible_count", "episode_count", "episode_file_count", "id",
-		"instance", "instance_id", "monitored", "original_language", "path", "root_folder_path",
-		"season_count", "title", "title_slug", "updated_at", "year",
+		"instance", "instance_id", "monitored", "monitored_episode_count",
+		"original_language", "path", "root_folder_path", "season_count", "title", "title_slug",
+		"unmonitored_episode_count", "updated_at", "year",
 	})
 
 	// Seasons route: {items: SeasonResource[]} with nested statistics.
@@ -646,7 +655,7 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	if len(seasons) != 1 {
 		t.Fatalf("seasons = %d, want 1", len(seasons))
 	}
-	assertKeys(t, "season resource", seasons[0], []string{"season_number", "statistics"})
+	assertKeys(t, "season resource", seasons[0], []string{"season_number", "statistics", "unmonitored_episode_count"})
 	var statistics map[string]json.RawMessage
 	if err := json.Unmarshal(seasons[0]["statistics"], &statistics); err != nil {
 		t.Fatalf("decode statistics: %v", err)
@@ -655,8 +664,9 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 		[]string{"episode_count", "episode_file_count", "percent_of_episodes"})
 
 	var season struct {
-		SeasonNumber int `json:"season_number"`
-		Statistics   struct {
+		SeasonNumber            int `json:"season_number"`
+		UnmonitoredEpisodeCount int `json:"unmonitored_episode_count"`
+		Statistics              struct {
 			EpisodeCount     int     `json:"episode_count"`
 			EpisodeFileCount int     `json:"episode_file_count"`
 			PercentEpisodes  float64 `json:"percent_of_episodes"`
@@ -668,6 +678,9 @@ func TestSeriesRouteReturnsNestedStatistics(t *testing.T) {
 	if season.SeasonNumber != 2 || season.Statistics.EpisodeCount != 3 ||
 		season.Statistics.EpisodeFileCount != 2 {
 		t.Fatalf("season = %+v, want season 2 with 3 episodes / 2 files", season)
+	}
+	if season.UnmonitoredEpisodeCount != 0 {
+		t.Errorf("season unmonitored_episode_count = %d, want 0", season.UnmonitoredEpisodeCount)
 	}
 	if season.Statistics.PercentEpisodes < 66.6 || season.Statistics.PercentEpisodes > 66.7 {
 		t.Fatalf("percent_of_episodes = %v, want 100*2/3", season.Statistics.PercentEpisodes)
@@ -698,7 +711,7 @@ func TestSeasonEpisodesRouteShape(t *testing.T) {
 		t.Fatalf("episodes = %d, want 2", len(items))
 	}
 	assertKeys(t, "episode resource", items[0], []string{
-		"arr_id", "eligibility", "episode_number", "has_file", "id", "season_number",
+		"arr_id", "eligibility", "episode_number", "has_file", "id", "monitored", "season_number",
 		"series_id", "target_file_path", "title",
 	})
 
@@ -709,6 +722,7 @@ func TestSeasonEpisodesRouteShape(t *testing.T) {
 		SeasonNumber  int    `json:"season_number"`
 		EpisodeNumber int    `json:"episode_number"`
 		Title         string `json:"title"`
+		Monitored     bool   `json:"monitored"`
 		HasFile       bool   `json:"has_file"`
 		TargetPath    string `json:"target_file_path"`
 		Eligibility   string `json:"eligibility"`
@@ -721,6 +735,9 @@ func TestSeasonEpisodesRouteShape(t *testing.T) {
 	}
 	if episode.SeasonNumber != 2 || episode.EpisodeNumber != 3 || episode.Title != "Episode 3" {
 		t.Errorf("episode numbers/title = %+v", episode)
+	}
+	if !episode.Monitored {
+		t.Errorf("episode monitored = false, want the episode's own flag")
 	}
 	if !episode.HasFile || episode.TargetPath == "" || episode.Eligibility != "eligible" {
 		t.Errorf("episode file/gate = %+v", episode)
@@ -895,9 +912,10 @@ func seedHierarchyRows(tb testing.TB, h *harness, instanceID int64, seriesCount,
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, title, original_title,
 		  year, season_number, episode_number, episode_title, media_folder_path,
-		  target_file_path, matches_target_tags, eligibility_status, video_codec, updated_at)
+		  target_file_path, monitored, series_monitored, matches_target_tags,
+		  eligibility_status, video_codec, updated_at)
 		 VALUES (?, 'episode', ?, ?, ?, '', 2005, 1, ?, ?, '/media/tv/seed',
-		         '/media/tv/seed/e.mkv', 1, 'eligible', 'hevc', '2026-01-02 03:04:05')`)
+		         '/media/tv/seed/e.mkv', 1, 1, 1, 'eligible', 'hevc', '2026-01-02 03:04:05')`)
 	if err != nil {
 		tb.Fatalf("prepare seed: %v", err)
 	}
@@ -942,7 +960,7 @@ func BenchmarkListSeries12k(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		total, rows, err := st.ListSeries(context.Background(),
-			store.HierarchyFilter{Page: 1, PageSize: store.LibraryPageMaxLimit})
+			store.HierarchyFilter{Page: 1, PageSize: store.LibraryPageMaxLimit, IncludeUnmonitored: true})
 		if err != nil {
 			b.Fatalf("ListSeries: %v", err)
 		}

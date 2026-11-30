@@ -117,7 +117,8 @@ describe('settings section save', () => {
       },
       'mux.options': { output_mode: 'replace' },
       'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4, process_mode: 'manual' },
-      'arr.options': { poll_interval_sec: 300 },
+      'arr.radarr.options': { poll_interval_sec: 300, hide_unmonitored_movies: true },
+      'arr.sonarr.options': { poll_interval_sec: 300, hide_unmonitored_episodes: true },
     }
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -202,6 +203,117 @@ describe('settings section save', () => {
       output_dir: '',
     })
     expect(String(put?.[1]?.body)).not.toContain('media_roots')
+  })
+})
+
+describe('arr product options (0.9)', () => {
+  /** The two product options sections, merged with anything an override adds. */
+  function mockSettings(overrides: Record<string, unknown> = {}) {
+    let current: Record<string, unknown> = {
+      'storage.paths': { watch_dir: '/watch', vault_dir: '/vault', work_dir: '/work' },
+      'arr.radarr.options': { poll_interval_sec: 300, hide_unmonitored_movies: true },
+      'arr.sonarr.options': { poll_interval_sec: 300, hide_unmonitored_episodes: true },
+      ...overrides,
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/settings/arr')) return jsonResponse({ instances: [] })
+      if (url.includes('/api/library/roots')) return jsonResponse({})
+      if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
+        const body = JSON.parse(String(init?.body)) as { settings: Record<string, unknown> }
+        current = { ...current, ...body.settings }
+        return jsonResponse({ settings: current })
+      }
+      if (url.includes('/api/settings')) return jsonResponse({ settings: current })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  function card(key: 'arr.radarr' | 'arr.sonarr'): HTMLElement {
+    const element = document.getElementById(settingsSectionId(key))
+    expect(element).not.toBeNull()
+    return element as HTMLElement
+  }
+
+  async function openSettings() {
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Radarr', level: 2 })).toBeInTheDocument()
+  }
+
+  it('saves Radarr options to its own section from its own Save', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockSettings()
+    await openSettings()
+
+    const radarr = card('arr.radarr')
+    const interval = within(radarr).getByLabelText('Poll interval (s)')
+    await user.clear(interval)
+    await user.type(interval, '60')
+    await user.click(within(radarr).getByRole('switch', { name: 'Hide unmonitored movies' }))
+    await user.click(within(radarr).getByRole('button', { name: 'Save options' }))
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    const put = fetchMock.mock.calls.find(
+      ([input, init]) => String(input) === '/api/settings' && isMethod(init, 'PUT'),
+    )
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({
+      settings: {
+        'arr.radarr.options': { poll_interval_sec: 60, hide_unmonitored_movies: false },
+      },
+    })
+    // The masked connection endpoint is a different write and is never touched.
+    expect(
+      fetchMock.mock.calls.some(
+        ([input, init]) => String(input).endsWith('/api/settings/arr/radarr') && isMethod(init, 'PUT'),
+      ),
+    ).toBe(false)
+  })
+
+  it('saves Sonarr options to its own section from its own Save', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockSettings()
+    await openSettings()
+
+    const sonarr = card('arr.sonarr')
+    const interval = within(sonarr).getByLabelText('Poll interval (s)')
+    await user.clear(interval)
+    await user.type(interval, '900')
+    await user.click(within(sonarr).getByRole('switch', { name: 'Hide unmonitored episodes' }))
+    await user.click(within(sonarr).getByRole('button', { name: 'Save options' }))
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    const put = fetchMock.mock.calls.find(
+      ([input, init]) => String(input) === '/api/settings' && isMethod(init, 'PUT'),
+    )
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({
+      settings: {
+        'arr.sonarr.options': { poll_interval_sec: 900, hide_unmonitored_episodes: false },
+      },
+    })
+    expect(
+      fetchMock.mock.calls.some(
+        ([input, init]) => String(input).endsWith('/api/settings/arr/sonarr') && isMethod(init, 'PUT'),
+      ),
+    ).toBe(false)
+  })
+
+  it('shows a seeded interval and defaults a missing toggle to on', async () => {
+    // The backend seeds a pre-0.9 row's interval into both product keys; a
+    // served section may still omit the toggle, whose shipped default is on.
+    mockSettings({ 'arr.radarr.options': { poll_interval_sec: 60 } })
+    await openSettings()
+
+    const radarr = card('arr.radarr')
+    expect(await within(radarr).findByLabelText('Poll interval (s)')).toHaveValue(60)
+    expect(
+      within(radarr).getByRole('switch', { name: 'Hide unmonitored movies' }),
+    ).toHaveAttribute('aria-checked', 'true')
   })
 })
 

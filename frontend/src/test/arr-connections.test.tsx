@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { arrDiagnosticsLine, validateArrBaseUrl } from '../lib/arr-connections'
 import { ApiError } from '../lib/api'
+import { settingsSectionId } from '../lib/settings-sections'
 import { SettingsPage } from '../pages/Settings'
 import { SetupPage } from '../pages/Setup'
 import {
@@ -25,7 +26,8 @@ const LS = window.localStorage
 function settingsPayload() {
   return {
     settings: {
-      'arr.options': { poll_interval_sec: 300 },
+      'arr.radarr.options': { poll_interval_sec: 300, hide_unmonitored_movies: true },
+      'arr.sonarr.options': { poll_interval_sec: 300, hide_unmonitored_episodes: true },
     },
   }
 }
@@ -127,6 +129,12 @@ async function radarrCard() {
 
 async function sonarrCard() {
   return within(await screen.findByRole('group', { name: 'Sonarr connection' }))
+}
+
+function sectionCard(key: 'arr.radarr' | 'arr.sonarr'): HTMLElement {
+  const element = document.getElementById(settingsSectionId(key))
+  expect(element).not.toBeNull()
+  return element as HTMLElement
 }
 
 function putsTo(fetchMock: ReturnType<typeof vi.fn>, path: string) {
@@ -238,6 +246,55 @@ describe('Radarr / Sonarr connections settings section', () => {
     expect(card.getByLabelText('API key')).toHaveAttribute('autocomplete', 'off')
     expect(document.body.innerHTML).not.toContain('abcd1234-secret')
     expect(LS.length).toBe(0)
+  })
+
+  it('renders each product options form inside its own card', async () => {
+    mockArrFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Sonarr', level: 2 })).toBeInTheDocument()
+
+    const radarr = within(sectionCard('arr.radarr'))
+    expect(radarr.getByLabelText('Poll interval (s)')).toHaveValue(300)
+    expect(radarr.getByRole('switch', { name: 'Hide unmonitored movies' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    // The other product's toggle cannot be written under this card.
+    expect(radarr.queryByRole('switch', { name: 'Hide unmonitored episodes' })).toBeNull()
+
+    const sonarr = within(sectionCard('arr.sonarr'))
+    expect(sonarr.getByLabelText('Poll interval (s)')).toHaveValue(300)
+    expect(sonarr.getByRole('switch', { name: 'Hide unmonitored episodes' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    expect(sonarr.queryByRole('switch', { name: 'Hide unmonitored movies' })).toBeNull()
+  })
+
+  it('keeps the options key out of the connection save', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockArrFetch({
+      instances: [
+        {
+          kind: 'radarr',
+          base_url: 'http://192.168.1.5:7878',
+          enabled: true,
+          api_key: '********abcd',
+        },
+      ],
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByText('••••abcd')).toBeInTheDocument()
+
+    const card = await radarrCard()
+    await user.click(card.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
+    const body = JSON.parse(String(putsTo(fetchMock, '/api/settings/arr/radarr')[0][1]?.body))
+    expect(body).toEqual({ base_url: 'http://192.168.1.5:7878', enabled: true })
+    expect(body).not.toHaveProperty('arr.radarr.options')
+    // The options live in the generic envelope, a different save.
+    expect(putsTo(fetchMock, '/api/settings')).toHaveLength(0)
   })
 
   it('saves a rotated key only through PUT /api/settings/arr/{kind} and clears the field', async () => {

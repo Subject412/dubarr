@@ -19,11 +19,17 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
-// DefaultInterval is the settled *arr poll cadence (PLAN.md settled defaults:
-// "arr sync manual + 5-min poll"; settings arr.options.poll_interval_sec = 300).
-// Tags and root folders ride the same pass, so an arr tag edit becomes visible
-// to eligibility within one interval — at most 300 s (ADR-0009).
+// DefaultInterval is the settled per-product *arr poll cadence (PLAN.md
+// settled defaults: "arr sync manual + 5-min poll"; each options section
+// defaults poll_interval_sec to 300). Tags and root folders ride the same
+// pass, so an arr tag edit becomes visible to eligibility within that kind's
+// interval — at most its configured value (ADR-0009). It is also the boot
+// fallback for a kind whose options section is missing or invalid.
 const DefaultInterval = 300 * time.Second
+
+// arrKinds is the stable order the poll loop schedules and logs. One loop
+// serves both products (Decision 5): only the per-kind timestamps differ.
+var arrKinds = []string{string(arr.KindRadarr), string(arr.KindSonarr)}
 
 // ErrMissingAPIKey reports an enabled instance whose API key is not in the
 // secret store. The pass skips that instance and keeps its cache.
@@ -121,11 +127,11 @@ type Deps struct {
 	Store    LibraryStore
 	Settings *settings.Store
 	Secrets  SecretStore
-	// Interval seeds the poll cadence; <= 0 selects DefaultInterval. It is
-	// only the boot value: the running loop re-reads
-	// settings arr.options.poll_interval_sec and applies an edit without a
-	// restart. The composition root disables the poller instead of starting a
-	// 0 interval.
+	// Interval seeds the wake cadence (the shorter of the two per-product
+	// intervals); <= 0 selects DefaultInterval. It is only the boot value:
+	// the running loop re-reads both options sections and applies an edit
+	// without a restart. The composition root disables the poller instead of
+	// starting a 0 interval.
 	Interval time.Duration
 	// Timeout bounds one arr HTTP request; 0 selects arr.DefaultTimeout.
 	Timeout time.Duration
@@ -159,11 +165,19 @@ type Poller struct {
 	store    LibraryStore
 	settings *settings.Store
 	secrets  SecretStore
-	// interval is the live cadence, guarded by mu: New seeds it from
-	// Deps.Interval and the loop rewrites it whenever
-	// arr.options.poll_interval_sec changes, so Interval() never reports the
-	// value captured at boot.
+	// interval is the live wake cadence, guarded by mu: New seeds it from
+	// Deps.Interval and the loop rewrites it whenever either options section
+	// changes, so Interval() never reports the value captured at boot.
 	interval time.Duration
+	// kindIntervals is the last known-good cadence per arr kind. A missing,
+	// unreadable or non-positive section leaves that kind's value untouched,
+	// so one bad product never changes the other. Guarded by mu.
+	kindIntervals map[string]time.Duration
+	// lastPass records when each kind last ran a scheduled pass, so a wake
+	// reads only the kinds whose own interval has elapsed. It is seeded to
+	// the zero time in Start, so boot is a full pass. Manual Trigger never
+	// advances it. Guarded by mu.
+	lastPass map[string]time.Time
 	timeout  time.Duration
 	logf     func(format string, args ...any)
 	debugf   func(format string, args ...any)
@@ -174,6 +188,10 @@ type Poller struct {
 	// newTicker builds the loop's ticker (newRealTicker in production). A test
 	// replaces it before Start to drive the cadence by hand.
 	newTicker func(time.Duration) pollTicker
+	// now is the clock the loop uses for due decisions (time.Now in
+	// production). A test replaces it before Start to advance the cadence
+	// without waiting out an interval.
+	now func() time.Time
 
 	mu      sync.Mutex
 	started bool
@@ -217,10 +235,14 @@ func New(deps Deps) (*Poller, error) {
 		debugf = func(string, ...any) {}
 	}
 	p := &Poller{
-		store:     deps.Store,
-		settings:  deps.Settings,
-		secrets:   deps.Secrets,
-		interval:  interval,
+		store:    deps.Store,
+		settings: deps.Settings,
+		secrets:  deps.Secrets,
+		interval: interval,
+		kindIntervals: map[string]time.Duration{
+			string(arr.KindRadarr): DefaultInterval,
+			string(arr.KindSonarr): DefaultInterval,
+		},
 		timeout:   timeout,
 		logf:      logf,
 		debugf:    debugf,
@@ -228,6 +250,7 @@ func New(deps Deps) (*Poller, error) {
 		sonarr:    deps.NewSonarr,
 		afterPass: deps.AfterPass,
 		newTicker: newRealTicker,
+		now:       time.Now,
 	}
 	if p.radarr == nil {
 		p.radarr = func(baseURL, apiKey string) (RadarrSource, error) {
@@ -242,21 +265,87 @@ func New(deps Deps) (*Poller, error) {
 	return p, nil
 }
 
-// Interval reports the current pass cadence: the value the loop last read from
-// settings arr.options.poll_interval_sec, so an operator's edit is reflected
-// without a restart. It is read under the mutex because the loop goroutine
-// writes it.
+// Interval reports the current wake cadence: the shorter of the two per-product
+// intervals the loop last read, so an operator's edit is reflected without a
+// restart. It is read under the mutex because the loop goroutine writes it.
 func (p *Poller) Interval() time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.interval
 }
 
-// setInterval records the cadence the loop just applied.
+// setInterval records the wake cadence the loop just applied.
 func (p *Poller) setInterval(d time.Duration) {
 	p.mu.Lock()
 	p.interval = d
 	p.mu.Unlock()
+}
+
+// kindInterval returns the last known-good cadence for one kind.
+func (p *Poller) kindInterval(kind string) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.kindIntervals[kind]
+}
+
+// setKindInterval records one kind's cadence. The other kind is untouched.
+func (p *Poller) setKindInterval(kind string, d time.Duration) {
+	p.mu.Lock()
+	p.kindIntervals[kind] = d
+	p.mu.Unlock()
+}
+
+// wakeInterval is the shorter of the per-kind cadences, computed under the
+// mutex. A zero total (only reachable before New seeded the map) falls back to
+// DefaultInterval rather than a 0 ticker.
+func (p *Poller) wakeInterval() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var shortest time.Duration
+	for _, kind := range arrKinds {
+		d := p.kindIntervals[kind]
+		if d <= 0 {
+			continue
+		}
+		if shortest == 0 || d < shortest {
+			shortest = d
+		}
+	}
+	if shortest <= 0 {
+		return DefaultInterval
+	}
+	return shortest
+}
+
+// dueKinds returns the kinds whose own cadence has elapsed since their last
+// scheduled pass, in stable order. A kind whose lastPass is the zero time
+// (Start) is always due, so boot is a full pass. It is read under the mutex
+// because the loop goroutine writes lastPass.
+func (p *Poller) dueKinds(now time.Time) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	due := make([]string, 0, len(arrKinds))
+	for _, kind := range arrKinds {
+		every := p.kindIntervals[kind]
+		if every <= 0 {
+			continue
+		}
+		if !now.Before(p.lastPass[kind].Add(every)) {
+			due = append(due, kind)
+		}
+	}
+	return due
+}
+
+// markPassed records that a scheduled pass ran for these kinds at now. Only a
+// scheduled pass calls it: a manual Trigger leaves both schedules exactly
+// where they were.
+func (p *Poller) markPassed(kinds []string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, kind := range kinds {
+		p.lastPass[kind] = now
+	}
 }
 
 // HasEnabledInstance reports whether arr.connections holds at least one enabled
@@ -462,6 +551,14 @@ func (p *Poller) ensureInstance(ctx context.Context, conn settings.ArrConnection
 	return p.store.SaveArrInstance(ctx, row)
 }
 
+// seriesMonitored takes the series' monitored flag once, as the pointer every
+// episode row of that series carries. The row's own Monitored is the episode's
+// flag; migration 0015 separated the two levels so a series toggle and an
+// episode toggle are never read as the same fact.
+func seriesMonitored(show arr.Series) *bool {
+	return &show.Monitored
+}
+
 // listItems lists one instance and turns it into cache items.
 func (p *Poller) listItems(ctx context.Context, conn settings.ArrConnection, apiKey string, rule gate.Rule) ([]store.LibraryCacheItem, error) {
 	// mirrorIMDBID is the only way an arr imdb id reaches the cache. arr's
@@ -569,6 +666,7 @@ func (p *Poller) listItems(ctx context.Context, conn settings.ArrConnection, api
 			// Sonarr tags live on the series; episodes inherit them.
 			arrIDs, arrLabels := resolveArrTags(show.Tags, labels)
 			root := rootFolderFor(show.Path, roots)
+			showMonitored := seriesMonitored(show)
 			for _, episode := range episodes {
 				target := ""
 				languages := []string{}
@@ -596,10 +694,12 @@ func (p *Poller) listItems(ctx context.Context, conn settings.ArrConnection, api
 					OriginalLanguageISO2: lang,
 					Year:                 show.Year,
 					AudioLanguages:       languages,
-					// Sonarr's monitored flag lives on the series; the
-					// episode rows repeat it so the series aggregate is
-					// unambiguous.
-					Monitored:         show.Monitored,
+					// Two levels, two columns: the episode's own flag and
+					// the series' alongside it. Storing the series flag as
+					// the episode's made every unmonitored special count as
+					// monitored (migration 0015).
+					Monitored:         episode.Monitored,
+					SeriesMonitored:   showMonitored,
 					SeasonNumber:      &season,
 					EpisodeNumber:     &number,
 					EpisodeTitle:      episode.Title,
@@ -719,28 +819,100 @@ func (p *Poller) gateRule(ctx context.Context) (gate.Rule, error) {
 	return gate.RuleFromTagFilter(tf), nil
 }
 
-// readPollInterval reads settings arr.options.poll_interval_sec. found is false
-// when the section is absent, so the loop keeps its current cadence instead of
-// inventing one. The duration is the stored value verbatim, including a
-// non-positive one the caller must reject: the supervisor owns "disabled", not
-// the loop.
-func (p *Poller) readPollInterval(ctx context.Context) (interval time.Duration, found bool, err error) {
-	raw, ok, err := p.settings.Get(ctx, settings.KeyArrOptions)
-	if err != nil {
-		return 0, false, fmt.Errorf("arrsync: read %s: %w", settings.KeyArrOptions, err)
-	}
-	if !ok {
-		return 0, false, nil
-	}
-	var opts settings.ArrOptions
-	if err := json.Unmarshal(raw, &opts); err != nil {
-		return 0, false, fmt.Errorf("arrsync: decode %s: %w", settings.KeyArrOptions, err)
-	}
-	return time.Duration(opts.PollIntervalSec) * time.Second, true, nil
+// pollIntervalRead is one product's cadence read. found is false when the
+// section has no row and no legacy seed: nothing was configured, so the loop
+// keeps its previous cadence for that kind. err reports an unreadable or
+// undecodable section; a present but non-positive interval is returned
+// verbatim and rejected by the caller.
+type pollIntervalRead struct {
+	kind     string
+	key      string
+	interval time.Duration
+	found    bool
+	err      error
 }
 
-// Start launches the poll loop. The first pass runs immediately, then one per
-// interval. It is idempotent and a no-op after Stop.
+// readPollIntervals reads both per-product options sections, one kind at a
+// time, so a bad Radarr row can neither fail nor change Sonarr. The returned
+// value is the stored interval verbatim (a non-positive one included); the
+// caller owns keeping the previous cadence.
+func (p *Poller) readPollIntervals(ctx context.Context) []pollIntervalRead {
+	return []pollIntervalRead{
+		p.readPollInterval(ctx, string(arr.KindRadarr), settings.KeyArrRadarrOptions),
+		p.readPollInterval(ctx, string(arr.KindSonarr), settings.KeyArrSonarrOptions),
+	}
+}
+
+// readPollInterval reads one product's options section.
+func (p *Poller) readPollInterval(ctx context.Context, kind, key string) pollIntervalRead {
+	read := pollIntervalRead{kind: kind, key: key}
+	raw, ok, err := p.settings.Get(ctx, key)
+	if err != nil {
+		read.err = fmt.Errorf("arrsync: read %s: %w", key, err)
+		return read
+	}
+	if !ok {
+		return read
+	}
+	read.found = true
+	var secs int
+	switch key {
+	case settings.KeyArrRadarrOptions:
+		var opts settings.ArrRadarrOptions
+		if err := json.Unmarshal(raw, &opts); err != nil {
+			read.err = fmt.Errorf("arrsync: decode %s: %w", key, err)
+			return read
+		}
+		secs = opts.PollIntervalSec
+	case settings.KeyArrSonarrOptions:
+		var opts settings.ArrSonarrOptions
+		if err := json.Unmarshal(raw, &opts); err != nil {
+			read.err = fmt.Errorf("arrsync: decode %s: %w", key, err)
+			return read
+		}
+		secs = opts.PollIntervalSec
+	}
+	read.interval = time.Duration(secs) * time.Second
+	return read
+}
+
+// applyPollIntervals re-reads both products' cadences and folds the valid ones
+// into the last known-good map. A missing, unreadable or non-positive section
+// is logged once per continuous problem (naming the section) and leaves that
+// kind's previous cadence. It returns the wake cadence: the shorter of the two,
+// so the loop's timer is never slower than the fastest product.
+func (p *Poller) applyPollIntervals(ctx context.Context, warned map[string]string) time.Duration {
+	for _, read := range p.readPollIntervals(ctx) {
+		prev := p.kindInterval(read.kind)
+		switch {
+		case read.err != nil:
+			if warned[read.kind] != "read" {
+				p.logf("%v (keeping the %v %s poll interval)", read.err, prev, read.kind)
+				warned[read.kind] = "read"
+			}
+		case !read.found:
+			if warned[read.kind] != "absent" {
+				p.logf("arrsync: %s section is not configured (keeping the %v %s poll interval)",
+					read.key, prev, read.kind)
+				warned[read.kind] = "absent"
+			}
+		case read.interval <= 0:
+			if warned[read.kind] != "value" {
+				p.logf("arrsync: %s poll_interval_sec is not positive (%d s), keeping the %v %s poll interval",
+					read.key, int(read.interval/time.Second), prev, read.kind)
+				warned[read.kind] = "value"
+			}
+		default:
+			warned[read.kind] = ""
+			p.setKindInterval(read.kind, read.interval)
+		}
+	}
+	return p.wakeInterval()
+}
+
+// Start launches the poll loop. The first wake runs both kinds immediately,
+// then each kind runs at its own interval. It is idempotent and a no-op after
+// Stop.
 func (p *Poller) Start(ctx context.Context) {
 	p.mu.Lock()
 	if p.started || p.stopped {
@@ -751,6 +923,12 @@ func (p *Poller) Start(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	p.cancel = cancel
 	p.runCtx = ctx
+	// Seeded to the zero time, so the first wake has every kind due: boot is a
+	// full pass (a restart behaves the same). Only scheduled passes advance it.
+	p.lastPass = map[string]time.Time{
+		string(arr.KindRadarr): {},
+		string(arr.KindSonarr): {},
+	}
 	p.wg.Add(1)
 	p.mu.Unlock()
 
@@ -760,12 +938,13 @@ func (p *Poller) Start(ctx context.Context) {
 	}()
 }
 
-// run passes once immediately and then once per cadence. The cadence is re-read
-// from settings on every iteration, so a saved arr.options.poll_interval_sec
-// applies without a restart; the ticker is rebuilt only when the value actually
-// moves. A bad value or a failed read keeps the last known-good cadence — the
-// supervisor, not the loop, owns "disabled" — and is reported once instead of
-// once per tick.
+// run wakes once immediately and then at the shorter of the two configured
+// intervals. Both options sections are re-read before every wake, so a saved
+// interval applies without a restart and each kind is read only once its own
+// cadence has elapsed; the ticker is rebuilt only when the shorter value
+// actually moves. A bad value or a failed read keeps that kind's last
+// known-good cadence — the supervisor, not the loop, owns "disabled" — and is
+// reported once per continuous problem instead of once per tick.
 func (p *Poller) run(ctx context.Context) {
 	interval := p.Interval()
 	if interval <= 0 {
@@ -815,62 +994,70 @@ func (p *Poller) run(ctx context.Context) {
 		}
 	}
 
-	// lastWarn remembers which settings problem was already reported, so a
-	// persistently bad section logs once rather than on every tick.
-	lastWarn := ""
+	// warned remembers which settings problem was already reported per kind,
+	// so a persistently bad section logs once rather than on every tick.
+	warned := map[string]string{}
 
+	now := p.now()
 	for {
-		ran := p.syncPass(ctx)
 		if ctx.Err() != nil {
 			// Shutting down: no cadence to apply and no retry to schedule,
 			// and a cancelled context would only turn the read below into a
 			// spurious settings error.
 			return
 		}
-		// Re-read the cadence before every wait: the arr card's edit must
-		// take effect on the running loop. The ticker is only reset when the
-		// value moved, never on an unchanged tick.
-		next, found, err := p.readPollInterval(ctx)
-		switch {
-		case err != nil:
-			if lastWarn != "read" {
-				p.logf("%v (keeping the %v poll interval)", err, interval)
-				lastWarn = "read"
-			}
-		case !found:
-			// Absent section: nothing was configured, so nothing changes.
-			lastWarn = ""
-		case next <= 0:
-			if lastWarn != "value" {
-				p.logf("arrsync: %s poll_interval_sec is not positive (%d s), keeping the %v poll interval",
-					settings.KeyArrOptions, int(next/time.Second), interval)
-				lastWarn = "value"
-			}
-		default:
-			lastWarn = ""
-			if next != interval {
-				interval = next
-				p.setInterval(next)
-				ticker.Reset(next)
-				p.logf("arrsync: poll interval is now %v", next)
+		// Re-read both cadences before every wake: the arr cards' edits must
+		// take effect on the running loop. The ticker is reset only when the
+		// shorter value moved, never on an unchanged tick.
+		if next := p.applyPollIntervals(ctx, warned); next != interval {
+			interval = next
+			p.setInterval(next)
+			ticker.Reset(next)
+			p.logf("arrsync: poll interval is now %v", next)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		// Only the kinds whose own interval has elapsed run. An empty due set
+		// takes no pass slot and arms no retry: a wake that skips a kind must
+		// touch nothing of it.
+		due := p.dueKinds(now)
+		ran := false
+		if len(due) > 0 {
+			ran = p.syncPass(ctx, due...)
+			if ran {
+				p.markPassed(due, now)
 			}
 		}
-		if ran {
+		if ctx.Err() != nil {
+			return
+		}
+		switch {
+		case len(due) == 0:
+			// Nothing due; any pending retry is left alone (it will re-check).
+		case ran:
 			clearRetry()
-		} else {
+		default:
+			// Due but the single slot is owned by a manual pass: re-attempt
+			// shortly rather than waiting the whole interval.
 			retryIn(min(interval, maxSkipRetryDelay))
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.Chan():
+			now = p.now()
 		case <-retry:
+			now = p.now()
 		}
 	}
 }
 
-// syncPass runs one pass, swallowing panics: the loop must outlive a broken
-// pass. Errors are already logged per instance by Sync.
+// syncPass runs one scheduled pass over the given kinds, swallowing panics:
+// the loop must outlive a broken pass. Errors are already logged per instance
+// by syncKind. An empty kind set is a no-op and takes no slot, so a wake with
+// nothing due cannot hold the operator's refresh out.
 //
 // A pass is exclusive. When a manual Trigger already owns the slot this tick
 // is skipped rather than queued: the caller re-attempts shortly instead of
@@ -882,7 +1069,10 @@ func (p *Poller) run(ctx context.Context) {
 // couple of minutes retrying queue matches, and the slot is what the Library
 // screen reads as "Syncing" and what POST /api/library/refresh answers 409
 // busy on: the operator must be able to start a pass while the retry runs.
-func (p *Poller) syncPass(ctx context.Context) bool {
+func (p *Poller) syncPass(ctx context.Context, kinds ...string) bool {
+	if len(kinds) == 0 {
+		return false
+	}
 	if !p.beginPass() {
 		p.logf("arrsync: debug: skipping scheduled pass, a sync pass is already running")
 		return false
@@ -899,7 +1089,9 @@ func (p *Poller) syncPass(ctx context.Context) bool {
 			p.endPass()
 		}
 	}()
-	_, _ = p.Sync(ctx)
+	for _, kind := range kinds {
+		_, _ = p.syncKind(ctx, kind)
+	}
 	// A pass is the epoch the gate cares about: the cache rows (and the tags on
 	// them) have just been refreshed, so every held job is re-projected against
 	// what the pass wrote. Release is idempotent and cheap; the projection never

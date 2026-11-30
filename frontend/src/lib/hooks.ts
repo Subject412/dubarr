@@ -723,6 +723,10 @@ export function useSaveSettings(): UseMutationResult<
     mutationFn: (settings) => api.saveSettings(settings),
     onSuccess: (data) => {
       client.setQueryData(queryKeys.settings, data)
+      // The visible library is a function of the two per-product settings
+      // (hide unmonitored movies / episodes). A saved toggle must refetch the
+      // lists rather than leave a page that was read under the old setting.
+      void client.invalidateQueries({ queryKey: ['library'] })
     },
   })
 }

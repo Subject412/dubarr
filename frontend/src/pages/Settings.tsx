@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import type {
-  ArrOptions,
+  ArrRadarrOptions,
+  ArrSonarrOptions,
   AudioOptions,
   LanguagesPolicy,
   MuxOptions,
@@ -25,6 +26,7 @@ import {
   resolveSettingsSectionKey,
   SETTINGS_SECTIONS,
   settingsSection,
+  settingsSectionAlias,
   settingsSectionId,
   settingsSectionKeyFromId,
   type SettingsSectionKey,
@@ -37,6 +39,7 @@ import {
 } from '../lib/strategy'
 import { ArrConnectionSection } from '../components/ArrConnections'
 import { PathField } from '../components/PathPicker'
+import { NumberField, SectionForm, type SectionFormProps } from '../components/SettingsSection'
 import { StrategyEditor } from '../components/StrategyEditor'
 import { ThemeSelector } from '../components/ThemeSelector'
 import { TranscodeRulesEditor } from '../components/TranscodeRulesEditor'
@@ -44,11 +47,9 @@ import { UnsavedChangesGuard } from '../components/UnsavedChangesGuard'
 import { VaultNamingSettings } from '../components/VaultNamingSettings'
 import {
   Alert,
-  Badge,
   Button,
   Card,
   Field,
-  Input,
   PageHeader,
   Select,
   Spinner,
@@ -179,177 +180,22 @@ type MuxSectionDraft = {
   paths: StoragePaths
 }
 
-function Section<T extends object>({
-  sectionKey,
-  value,
-  save,
-  onSaved,
-  onDirtyChange,
-  errorInBody = false,
-  children,
-}: {
-  sectionKey: SettingsKey
-  value: T
-  save: (key: SettingsKey, value: T) => Promise<unknown>
-  /** Runs after a successful save with the saved and pre-save values. */
-  onSaved?: (saved: T, previous: T) => void
-  /**
-   * Reports the card's dirty transitions to the page, which aggregates them
-   * into one unsaved-changes flag. Only real transitions are reported — never a
-   * mirrored `dirty` effect — so a save elsewhere cannot clear this card's key.
-   */
-  onDirtyChange?: (sectionKey: SettingsKey, dirty: boolean) => void
-  /**
-   * Hand the save error to the card body (a third `children` argument) instead
-   * of rendering the generic alert below the form, for editors that place the
-   * server's message beside the control it rejected.
-   */
-  errorInBody?: boolean
-  children: (draft: T, update: (patch: Partial<T>) => void, error: string) => ReactNode
-}) {
-  const [draft, setDraft] = useState<T>(value)
-  const { title, description } = settingsSection(sectionKey)
-  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
-  const [error, setError] = useState('')
-  const [dirty, setDirty] = useState(false)
-  const lastValue = useRef(value)
-
-  // A save elsewhere replaces the whole settings envelope, handing every card
-  // a fresh object identity. Adopt new server values, but never clobber a card
-  // that still has unsaved edits.
-  // oxlint-disable react/set-state-in-effect
-  useEffect(() => {
-    if (lastValue.current === value) return
-    lastValue.current = value
-    if (!dirty) setDraft(value)
-  }, [value, dirty])
-  // oxlint-enable react/set-state-in-effect
-
-  const update = (patch: Partial<T>) => {
-    setDirty(true)
-    onDirtyChange?.(sectionKey, true)
-    setDraft((current) => ({ ...current, ...patch }))
-  }
-
-  const onSave = async () => {
-    setStatus('saving')
-    setError('')
-    try {
-      await save(sectionKey, draft)
-      setDirty(false)
-      onDirtyChange?.(sectionKey, false)
-      setStatus('saved')
-      onSaved?.(draft, value)
-    } catch (err) {
-      setStatus('error')
-      setError(err instanceof Error ? err.message : 'could not save section')
-    }
-  }
-
+function Section<T extends object>(props: SectionFormProps<T>) {
+  const { title, description } = settingsSection(props.sectionKey)
   return (
-    <Card
-      id={settingsSectionId(sectionKey)}
-      title={title}
-      description={description}
-      actions={
-        <>
-          {status === 'saved' && <Badge tone="success">saved</Badge>}
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => void onSave()}
-            disabled={status === 'saving'}
-            aria-label={`Save ${title}`}
-          >
-            {status === 'saving' ? 'Saving…' : 'Save section'}
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        {children(draft, update, status === 'error' ? error : '')}
-        {status === 'error' && !errorInBody && <Alert>{error}</Alert>}
-      </div>
-    </Card>
-  )
-}
-
-function NumberField({
-  label,
-  value,
-  onChange,
-  hint,
-  help,
-  min,
-  max,
-  boundsMessage,
-}: {
-  label: string
-  value: number
-  onChange: (next: number) => void
-  hint?: string
-  help?: string
-  /** Inclusive bounds. Set one to make the field refuse an out-of-range entry. */
-  min?: number
-  max?: number
-  /** Shown when an entry is outside min..max; the draft keeps its last valid value. */
-  boundsMessage?: string
-}) {
-  const bounded = min !== undefined || max !== undefined
-  const low = min ?? Number.NEGATIVE_INFINITY
-  const high = max ?? Number.POSITIVE_INFINITY
-  // A bounded field keeps the operator's keystrokes locally so a partly typed
-  // or refused value stays visible (clearing the box must not snap back to the
-  // previous number); only a value inside the bounds reaches the draft.
-  const [text, setText] = useState(String(value))
-  const [error, setError] = useState('')
-
-  // oxlint-disable react/set-state-in-effect
-  useEffect(() => {
-    if (bounded) setText(String(value))
-  }, [bounded, value])
-  // oxlint-enable react/set-state-in-effect
-
-  const commit = (raw: string) => {
-    setText(raw)
-    if (raw.trim() === '') {
-      setError('')
-      return
-    }
-    const next = Number.parseInt(raw, 10)
-    if (Number.isNaN(next)) {
-      setError('')
-      return
-    }
-    if (next < low || next > high) {
-      setError(boundsMessage ?? `${label} is out of range`)
-      return
-    }
-    setError('')
-    onChange(next)
-  }
-
-  return (
-    <Field
-      label={label}
-      hint={hint}
-      help={help}
-      htmlFor={undefined}
-      error={bounded ? error : undefined}
-    >
-      <Input
-        type="number"
-        aria-label={label}
-        min={min}
-        max={max}
-        value={bounded ? text : Number.isFinite(value) ? value : 0}
-        onChange={(event) =>
-          bounded
-            ? commit(event.target.value)
-            : onChange(Number.parseInt(event.target.value, 10) || 0)
-        }
-      />
-    </Field>
+    <SectionForm
+      {...props}
+      renderChrome={({ actions, body }) => (
+        <Card
+          id={settingsSectionId(props.sectionKey)}
+          title={title}
+          description={description}
+          actions={actions}
+        >
+          {body}
+        </Card>
+      )}
+    />
   )
 }
 
@@ -457,11 +303,15 @@ export function SettingsPage() {
     () => new Set(),
   )
   const markSectionDirty = useCallback((key: SettingsSectionKey, dirty: boolean) => {
+    // An options form reports its own section (`arr.radarr.options`); its
+    // alias names the card whose anchor and unsaved flag it belongs to, so a
+    // dirty options draft lights the product card, not an unrendered key.
+    const sectionKey = settingsSectionAlias(key) ?? key
     setDirtySections((current) => {
-      if (current.has(key) === dirty) return current
+      if (current.has(sectionKey) === dirty) return current
       const next = new Set(current)
-      if (dirty) next.add(key)
-      else next.delete(key)
+      if (dirty) next.add(sectionKey)
+      else next.delete(sectionKey)
       return next
     })
   }, [])
@@ -535,6 +385,25 @@ export function SettingsPage() {
         (data?.['languages.policy'] as LanguagesPolicy | undefined) ??
           DEFAULTS['languages.policy'],
       ),
+    [data],
+  )
+
+  // The Radarr/Sonarr options forms live inside the product cards. A section
+  // served from a pre-0.9 row may omit the toggle; the shipped default is
+  // merged in so the switch is never undefined, and the memo keeps the identity
+  // stable so SectionForm only re-seeds on a real server change.
+  const radarrOptions = useMemo<ArrRadarrOptions>(
+    () => ({
+      ...DEFAULTS['arr.radarr.options'],
+      ...(data?.['arr.radarr.options'] as Partial<ArrRadarrOptions> | undefined),
+    }),
+    [data],
+  )
+  const sonarrOptions = useMemo<ArrSonarrOptions>(
+    () => ({
+      ...DEFAULTS['arr.sonarr.options'],
+      ...(data?.['arr.sonarr.options'] as Partial<ArrSonarrOptions> | undefined),
+    }),
     [data],
   )
 
@@ -1072,24 +941,18 @@ export function SettingsPage() {
             )}
           </Section>
 
-          <ArrConnectionSection kind="radarr" onDirtyChange={arrDirtyHandlers.radarr} />
-          <ArrConnectionSection kind="sonarr" onDirtyChange={arrDirtyHandlers.sonarr} />
-
-          <Section<ArrOptions>
-            sectionKey="arr.options"
-            value={(data['arr.options'] as ArrOptions) ?? DEFAULTS['arr.options']}
-            save={save}
-            {...dirtyProps}
-          >
-            {(draft, update) => (
-              <NumberField
-                label="Poll interval (s)"
-                value={draft.poll_interval_sec}
-                onChange={(poll_interval_sec) => update({ poll_interval_sec })}
-                help={settingsHelp('arr.options', 'poll_interval_sec')}
-              />
-            )}
-          </Section>
+          <ArrConnectionSection
+            kind="radarr"
+            optionsKey="arr.radarr.options"
+            optionsValue={radarrOptions}
+            onDirtyChange={arrDirtyHandlers.radarr}
+          />
+          <ArrConnectionSection
+            kind="sonarr"
+            optionsKey="arr.sonarr.options"
+            optionsValue={sonarrOptions}
+            onDirtyChange={arrDirtyHandlers.sonarr}
+          />
         </div>
       )}
 

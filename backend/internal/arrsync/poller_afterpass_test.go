@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/Subject412/dubarr/backend/internal/arr"
 )
 
 // TestRunAfterPassContainsTheHook pins the post-pass contract: the hook runs
@@ -81,7 +83,7 @@ func TestAfterPassRunsWithThePassSlotReleased(t *testing.T) {
 	}
 	p = poller
 
-	if ran := p.syncPass(context.Background()); !ran {
+	if ran := p.syncPass(context.Background(), string(arr.KindRadarr)); !ran {
 		t.Fatal("syncPass = false, want a completed pass")
 	}
 	if !hookRan {

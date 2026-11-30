@@ -39,7 +39,8 @@ const SETTINGS = {
   },
   'mux.options': { output_mode: 'replace' },
   'watch.options': { scan_interval_sec: 10, stability_check_interval_sec: 4 },
-  'arr.options': { poll_interval_sec: 300 },
+  'arr.radarr.options': { poll_interval_sec: 300, hide_unmonitored_movies: true },
+  'arr.sonarr.options': { poll_interval_sec: 300, hide_unmonitored_episodes: true },
 }
 
 /** jsdom has no IntersectionObserver; tests drive entries through this stub. */
@@ -309,6 +310,46 @@ describe('separate Radarr and Sonarr sections (#194)', () => {
 
     await waitFor(() => {
       expect(within(submenu()).getByRole('link', { name: 'Radarr' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      )
+    })
+  })
+
+  it('renders 12 cards and no *arr options category', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    // 0.9 retires the shared card: its fields moved into the two product cards.
+    expect(SETTINGS_SECTIONS).toHaveLength(12)
+    expect(within(submenu()).queryByRole('link', { name: '*arr options' })).toBeNull()
+    expect(document.getElementById('settings-arr-options')).toBeNull()
+    expect(document.querySelectorAll('section[id^="settings-"]')).toHaveLength(12)
+  })
+
+  // A 0.9 upgrade keeps the retired deep link alive: it lands on Radarr, whose
+  // card now holds the interval and the movies toggle.
+  it('maps a bookmarked ?section=arr.options to the Radarr card', async () => {
+    mockFetch()
+    renderShell('/settings?section=arr.options')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(within(submenu()).getByRole('link', { name: 'Radarr' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      )
+    })
+  })
+
+  it('maps ?section=arr.sonarr.options to the Sonarr card', async () => {
+    mockFetch()
+    renderShell('/settings?section=arr.sonarr.options')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(within(submenu()).getByRole('link', { name: 'Sonarr' })).toHaveAttribute(
         'aria-current',
         'page',
       )

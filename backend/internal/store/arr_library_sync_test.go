@@ -55,8 +55,13 @@ func episodeItem(externalID, seriesID int64, season, episode int) LibraryCacheIt
 		TargetFilePath:       "/media/tv/Show/S01E01.mkv",
 		MatchesTargetTags:    false,
 		EligibilityStatus:    "waiting_for_tags",
+		SeriesMonitored:      boolPtr(true),
 	}
 }
+
+// boolPtr is the *bool spelling of a monitored level, so a test item can say
+// "the series is monitored" without a local variable.
+func boolPtr(v bool) *bool { return &v }
 
 // TestSyncLibraryCacheDiffUpsert pins the M6-1 diff semantics: new rows are
 // inserted, changed rows are updated in place (ids preserved), unchanged rows
@@ -575,4 +580,139 @@ func itoa(v int64) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// TestLibrarySyncWritesBothMonitoredLevels pins that the two levels survive the
+// write independently: an unmonitored special under a monitored series stores
+// 0 / 1, and a monitored episode under an unmonitored series stores 1 / 0.
+func TestLibrarySyncWritesBothMonitoredLevels(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	instanceID := syncFixture(t, s, ctx)
+
+	unmonitoredSpecial := episodeItem(10, 3, 1, 1)
+	unmonitoredSpecial.Monitored = false
+	unmonitoredSpecial.SeriesMonitored = boolPtr(true)
+
+	monitoredInUnmonitoredSeries := episodeItem(11, 3, 1, 2)
+	monitoredInUnmonitoredSeries.Monitored = true
+	monitoredInUnmonitoredSeries.SeriesMonitored = boolPtr(false)
+
+	if _, err := s.SyncLibraryCache(ctx, instanceID,
+		[]LibraryCacheItem{unmonitoredSpecial, monitoredInUnmonitoredSeries}); err != nil {
+		t.Fatalf("SyncLibraryCache: %v", err)
+	}
+
+	for externalID, want := range map[int64][2]bool{
+		10: {false, true}, // 0 / 1
+		11: {true, false}, // 1 / 0
+	} {
+		var monitored, seriesMonitored sql.NullBool
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT monitored, series_monitored FROM arr_library_cache
+			 WHERE media_type = 'episode' AND external_item_id = ?`, externalID).
+			Scan(&monitored, &seriesMonitored); err != nil {
+			t.Fatalf("read episode %d monitored levels: %v", externalID, err)
+		}
+		if !monitored.Valid || monitored.Bool != want[0] {
+			t.Errorf("episode %d monitored = %+v, want %v", externalID, monitored, want[0])
+		}
+		if !seriesMonitored.Valid || seriesMonitored.Bool != want[1] {
+			t.Errorf("episode %d series_monitored = %+v, want %v", externalID, seriesMonitored, want[1])
+		}
+	}
+}
+
+// TestLibrarySyncMovieWritesNullSeriesMonitored pins the shape the migration
+// left movies in: nil is the only correct value there, while an episode item
+// with no series flag is refused before any write.
+func TestLibrarySyncMovieWritesNullSeriesMonitored(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	instanceID := syncFixture(t, s, ctx)
+
+	movie := movieItem(1, "Shrek") // SeriesMonitored stays nil
+	if movie.SeriesMonitored != nil {
+		t.Fatal("movieItem carries a series flag; a movie has no series level")
+	}
+	if _, err := s.SyncLibraryCache(ctx, instanceID, []LibraryCacheItem{movie}); err != nil {
+		t.Fatalf("SyncLibraryCache (movie): %v", err)
+	}
+	var seriesMonitored sql.NullBool
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT series_monitored FROM arr_library_cache
+		 WHERE media_type = 'movie' AND external_item_id = 1`).Scan(&seriesMonitored); err != nil {
+		t.Fatalf("read movie series_monitored: %v", err)
+	}
+	if seriesMonitored.Valid {
+		t.Errorf("movie series_monitored = %v, want NULL", seriesMonitored.Bool)
+	}
+
+	// An episode whose series level is unknown would read as an unmonitored
+	// series, so the store refuses the item instead of writing NULL.
+	orphan := episodeItem(10, 3, 1, 1)
+	orphan.SeriesMonitored = nil
+	if _, err := s.SyncLibraryCache(ctx, instanceID, []LibraryCacheItem{orphan}); !errors.Is(err, ErrInvalidLibraryItem) {
+		t.Fatalf("SyncLibraryCache (episode with nil series flag) err = %v, want ErrInvalidLibraryItem", err)
+	}
+	var episodes int
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM arr_library_cache WHERE media_type = 'episode'`).Scan(&episodes); err != nil {
+		t.Fatalf("count episodes: %v", err)
+	}
+	if episodes != 0 {
+		t.Errorf("episode rows after the rejected snapshot = %d, want 0 (nothing half-applied)", episodes)
+	}
+}
+
+// TestLibraryItemEqualSeesSeriesFlagOnly proves an arr-side series toggle lands
+// on the next pass: no other field changes, yet the row is updated.
+func TestLibraryItemEqualSeesSeriesFlagOnly(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	instanceID := syncFixture(t, s, ctx)
+
+	item := episodeItem(10, 3, 1, 1)
+	item.SeriesMonitored = boolPtr(true)
+	if _, err := s.SyncLibraryCache(ctx, instanceID, []LibraryCacheItem{item}); err != nil {
+		t.Fatalf("SyncLibraryCache (insert): %v", err)
+	}
+	stats, err := s.SyncLibraryCache(ctx, instanceID, []LibraryCacheItem{item})
+	if err != nil {
+		t.Fatalf("SyncLibraryCache (unchanged): %v", err)
+	}
+	if stats.Updated != 0 || stats.Unchanged != 1 {
+		t.Fatalf("identical pass stats = %+v, want 1 unchanged", stats)
+	}
+
+	flipped := item
+	flipped.SeriesMonitored = boolPtr(false)
+	stats, err = s.SyncLibraryCache(ctx, instanceID, []LibraryCacheItem{flipped})
+	if err != nil {
+		t.Fatalf("SyncLibraryCache (series flag flipped): %v", err)
+	}
+	if stats.Updated != 1 || stats.Unchanged != 0 {
+		t.Fatalf("series-flag pass stats = %+v, want 1 updated", stats)
+	}
+	var seriesMonitored sql.NullBool
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT series_monitored FROM arr_library_cache WHERE media_type = 'episode' AND external_item_id = 10`).
+		Scan(&seriesMonitored); err != nil {
+		t.Fatalf("read series_monitored: %v", err)
+	}
+	if !seriesMonitored.Valid || seriesMonitored.Bool {
+		t.Errorf("series_monitored after the flip = %+v, want 0", seriesMonitored)
+	}
 }

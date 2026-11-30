@@ -154,8 +154,17 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
     enabled:
       'Only enabled connections are used for library sync and original-language lookups.',
   },
-  'arr.options': {
-    poll_interval_sec: 'How often the Radarr/Sonarr libraries are refreshed.',
+  'arr.radarr.options': {
+    poll_interval_sec:
+      'How often Radarr is read. Each product is read on its own interval: when the two differ, Dubarr wakes for the shorter one and skips a product that is not due yet.',
+    hide_unmonitored_movies:
+      'A movie is one unit. Unmonitored movies stay in Radarr; Dubarr stops listing them here.',
+  },
+  'arr.sonarr.options': {
+    poll_interval_sec:
+      'How often Sonarr is read. Each product is read on its own interval: when the two differ, Dubarr wakes for the shorter one and skips a product that is not due yet.',
+    hide_unmonitored_episodes:
+      'Only unmonitored episodes are hidden. A series is always listed, whatever its own monitored flag says, and the episodes you do not follow (extras, specials) never count against its sync status.',
   },
 }
 

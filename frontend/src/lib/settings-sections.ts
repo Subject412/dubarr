@@ -10,15 +10,27 @@ export type SettingsSectionKey = SettingsKey | 'arr.radarr' | 'arr.sonarr'
 
 /**
  * Section keys that used to exist and must still resolve to a card. The two arr
- * cards were one `arr.connections` card until 0.8; a bookmarked
- * `?section=arr.connections` link lands on Radarr instead of an unknown key.
+ * cards were one `arr.connections` card until 0.8; 0.9 retires the shared
+ * `arr.options` card and gives each product its own options section. A
+ * bookmarked link to any of them lands on the card that now holds those fields,
+ * never on an unknown key.
  */
-export type LegacySettingsSectionKey = 'arr.connections'
+export type LegacySettingsSectionKey =
+  | 'arr.connections'
+  | 'arr.options'
+  | 'arr.radarr.options'
+  | 'arr.sonarr.options'
 
 export const SETTINGS_SECTION_ALIASES: Readonly<
   Record<LegacySettingsSectionKey, SettingsSectionKey>
 > = {
   'arr.connections': 'arr.radarr',
+  // The retired shared card: its saved interval is seeded under both products
+  // (backend, 0.9), so its deep link lands on Radarr — the first card.
+  'arr.options': 'arr.radarr',
+  // The options forms live inside the product cards, which own the anchor.
+  'arr.radarr.options': 'arr.radarr',
+  'arr.sonarr.options': 'arr.sonarr',
 }
 
 /**
@@ -98,11 +110,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     title: 'Sonarr',
     description:
       'The saved Sonarr instance and the root folders it reports. The API key is encrypted server-side and only ever shown masked.',
-  },
-  {
-    key: 'arr.options',
-    title: '*arr options',
-    description: 'Radarr/Sonarr polling.',
   },
 ]
 

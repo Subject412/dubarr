@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/Subject412/dubarr/backend/internal/gate/status"
 )
 
 // Hierarchy read bounds. The page bounds are the ones the flat listing already
@@ -66,6 +68,13 @@ type HierarchyFilter struct {
 	Sort string
 	// Dir is "asc" (default) | "desc".
 	Dir string
+	// IncludeUnmonitored lists rows arr does not monitor: unmonitored movies in
+	// the flat list, unmonitored episodes (and the seasons that exist only
+	// because of them) in the series tree. The zero value hides them, the
+	// shipped default, so a caller that forgets the setting hides rather than
+	// leaking. It never filters a series out: series are listed whatever their
+	// episodes' flags say.
+	IncludeUnmonitored bool
 }
 
 // ValidateOrder reports whether Sort and Dir name a documented ordering. The
@@ -84,6 +93,18 @@ func (f HierarchyFilter) ValidateOrder() error {
 	}
 	return nil
 }
+
+// Eligibility verdicts. eligible, waiting_for_tags and missing_target are the
+// stored gate verdicts, owned by gate/status; partial and nothing_monitored are
+// derived series-level states, owned by seriesEligibility, that never appear on
+// a row or a filter.
+const (
+	EligibilityEligible         = string(status.Eligible)
+	EligibilityWaitingForTags   = string(status.WaitingForTags)
+	EligibilityMissingTarget    = string(status.MissingTarget)
+	EligibilityPartial          = "partial"
+	EligibilityNothingMonitored = "nothing_monitored"
+)
 
 // MovieRow is one Radarr row of the flat movie list.
 //
@@ -124,11 +145,22 @@ type MovieRow struct {
 // SeriesRow is one Sonarr series, aggregated from its episode rows.
 //
 // SeriesID is arr_library_cache.series_id (the Sonarr seriesId). Title is the
-// series title, identical on every episode row. Eligibility is derived from
-// the counts: every episode eligible -> eligible, some but not all -> partial,
-// otherwise the worst verdict across the series (waiting_for_tags >
-// missing_target > eligible). EligibleCount is the number of episodes whose own
-// verdict is eligible.
+// series title, identical on every episode row. Monitored is the series' own
+// flag, read from series_monitored — never derived from the episode flags: an
+// unmonitored series with a monitored episode is legal in Sonarr. Eligibility
+// is derived from the counts by seriesEligibility: eligible when every
+// monitored episode is eligible, partial when some but not all are, the worst
+// monitored verdict when none are, and nothing_monitored when no episode is
+// monitored at all. An unmonitored episode never moves the verdict.
+//
+// The counts answer different questions, so they have different denominators:
+// EpisodeCount is the episodes the read lists (monitored only while hiding
+// unmonitored rows, every episode when they are shown); EligibleCount is
+// eligible *and* monitored (the verdict's numerator); MonitoredEpisodeCount is
+// the monitored episodes and is the verdict's denominator;
+// UnmonitoredEpisodeCount is the unmonitored episodes of the series, so the UI
+// can say how many it is hiding or showing; EpisodeFileCount counts listed
+// episodes with a file; SeasonCount is the distinct seasons of listed episodes.
 //
 // OriginalLanguageISO2 is the series' own language (Sonarr repeats it on every
 // episode row, so the aggregate is stable). AudioLanguages are deliberately
@@ -139,36 +171,42 @@ type MovieRow struct {
 // root it is that root, and a series whose episodes moved roots mid-sync is
 // listed once per root, each with that root's counts.
 type SeriesRow struct {
-	SeriesID             int64
-	ArrInstanceID        int64
-	InstanceName         string
-	Title                string
-	TitleSlug            string
-	Year                 int
-	OriginalLanguageISO2 string
-	Monitored            bool
-	MediaFolderPath      string
-	RootFolderPath       string
-	SeasonCount          int
-	EpisodeCount         int
-	EpisodeFileCount     int
-	EligibleCount        int
-	Available            bool
-	Eligibility          string
-	UpdatedAt            string
+	SeriesID                int64
+	ArrInstanceID           int64
+	InstanceName            string
+	Title                   string
+	TitleSlug               string
+	Year                    int
+	OriginalLanguageISO2    string
+	Monitored               bool
+	MediaFolderPath         string
+	RootFolderPath          string
+	SeasonCount             int
+	EpisodeCount            int
+	EpisodeFileCount        int
+	EligibleCount           int
+	MonitoredEpisodeCount   int
+	UnmonitoredEpisodeCount int
+	Available               bool
+	Eligibility             string
+	UpdatedAt               string
 }
 
 // SeasonRow is one season of a series, aggregated in SQL. PercentEpisodes is
-// 100 * file/episode, 0 when the season has no rows.
+// 100 * file/episode, 0 when the season has no listed rows. The counts use the
+// same denominators as SeriesRow: EpisodeCount and EpisodeFileCount cover listed
+// episodes (so a season of only unmonitored episodes is absent while hiding),
+// UnmonitoredEpisodeCount is the season's unmonitored episodes in both modes.
 type SeasonRow struct {
-	SeasonNumber     int
-	EpisodeCount     int
-	EpisodeFileCount int
-	PercentEpisodes  float64
+	SeasonNumber            int
+	EpisodeCount            int
+	EpisodeFileCount        int
+	PercentEpisodes         float64
+	UnmonitoredEpisodeCount int
 }
 
 // EpisodeRow is one Sonarr episode of one season. ExternalItemID is the
-// Sonarr episodeId.
+// Sonarr episodeId; Monitored is the episode's own flag (not its series').
 type EpisodeRow struct {
 	ID             int64
 	SeriesID       int64
@@ -178,6 +216,7 @@ type EpisodeRow struct {
 	EpisodeTitle   string
 	TargetFilePath string
 	HasFile        bool
+	Monitored      bool
 	Eligibility    string
 	UpdatedAt      string
 }
@@ -243,6 +282,29 @@ func (s *Store) MovieByID(ctx context.Context, id int64) (MovieRow, error) {
 	return row, nil
 }
 
+// UnmonitoredMovieCount counts the movies the flat list omits while hiding
+// unmonitored rows, under the same q/instance/root filters as the page. It is 0
+// when the caller lists every movie, so an envelope can ship the field in both
+// modes without the UI having to know the setting. The predicate is the mirror
+// of hierarchyMovieWhere's: that builder adds c.monitored = 1 while hiding, this
+// count adds its negation, so the two cannot disagree about which rows the page
+// left out.
+func (s *Store) UnmonitoredMovieCount(ctx context.Context, f HierarchyFilter) (int64, error) {
+	if f.IncludeUnmonitored {
+		return 0, nil
+	}
+	// Render every filter except the monitored predicate, then invert it.
+	f.IncludeUnmonitored = true
+	where, args := hierarchyMovieWhere(f)
+	var total int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM arr_library_cache c`+where+` AND c.monitored = 0`,
+		args...).Scan(&total); err != nil {
+		return 0, fmt.Errorf("store: count unmonitored movies: %w", err)
+	}
+	return total, nil
+}
+
 // hierarchyMovieScan reads the hierarchyMovieColumns projection from either
 // *sql.Rows or *sql.Row. HasFile/Available are derived from the target path, so
 // a single-row read applies the same rule as a page.
@@ -269,9 +331,11 @@ func hierarchyMovieScan(scan func(...any) error) (MovieRow, error) {
 }
 
 // ListSeries returns one page of series plus the total number of grouped
-// series for the same filters. The aggregation is one SQL statement
-// (GROUP BY series_id); the total is a second aggregate over the same grouped
-// set, never a read of every episode row into Go.
+// series for the same filters. Every series with cached episodes is listed,
+// whatever its own monitored flag and whatever its episodes' flags: hiding
+// unmonitored episodes narrows the counts, never the row set. The aggregation is
+// one SQL statement (GROUP BY series_id); the total is a second aggregate over
+// the same grouped set, never a read of every episode row into Go.
 func (s *Store) ListSeries(ctx context.Context, f HierarchyFilter) (int64, []SeriesRow, error) {
 	if err := f.ValidateOrder(); err != nil {
 		return 0, nil, err
@@ -291,7 +355,7 @@ func (s *Store) ListSeries(ctx context.Context, f HierarchyFilter) (int64, []Ser
 	limit, offset := hierarchyPageBounds(f.Page, f.PageSize, LibraryPageDefaultLimit, LibraryPageMaxLimit)
 	pageArgs := append(append([]any(nil), args...), limit, offset)
 	rows, err := s.DB.QueryContext(ctx,
-		hierarchySeriesAggregate+where+` GROUP BY c.series_id`+hierarchySeriesOrder(f)+
+		hierarchySeriesAggregate(f)+where+` GROUP BY c.series_id`+hierarchySeriesOrder(f)+
 			` LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return 0, nil, fmt.Errorf("store: list series: %w", err)
@@ -314,13 +378,14 @@ func (s *Store) ListSeries(ctx context.Context, f HierarchyFilter) (int64, []Ser
 
 // SeriesByID is the header for the season view. found=false when no cached
 // episode row names that series (a series the last snapshot deleted, or an id
-// that never existed); the handler turns that into a 404.
-func (s *Store) SeriesByID(ctx context.Context, seriesID int64) (SeriesRow, bool, error) {
+// that never existed); the handler turns that into a 404. A series with no
+// monitored episode is still found — only its counts reflect the hiding.
+func (s *Store) SeriesByID(ctx context.Context, seriesID int64, f HierarchyFilter) (SeriesRow, bool, error) {
 	if seriesID <= 0 {
 		return SeriesRow{}, false, nil
 	}
 	row, err := hierarchySeriesScan(s.DB.QueryRowContext(ctx,
-		hierarchySeriesAggregate+` WHERE c.media_type = 'episode' AND c.series_id = ?
+		hierarchySeriesAggregate(f)+` WHERE c.media_type = 'episode' AND c.series_id = ?
 		 GROUP BY c.series_id`, seriesID).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SeriesRow{}, false, nil
@@ -332,19 +397,33 @@ func (s *Store) SeriesByID(ctx context.Context, seriesID int64) (SeriesRow, bool
 }
 
 // SeasonsForSeries aggregates one series' seasons in SQL, ordered numerically
-// (season 10 after season 2, which a lexical TEXT sort would get wrong).
-func (s *Store) SeasonsForSeries(ctx context.Context, seriesID int64) ([]SeasonRow, error) {
+// (season 10 after season 2, which a lexical TEXT sort would get wrong). While
+// hiding unmonitored episodes, the HAVING clause drops a season with none
+// listed, so it is absent from the payload — only the series-level unmonitored
+// count survives, and the season view cannot report what it omitted.
+func (s *Store) SeasonsForSeries(ctx context.Context, seriesID int64, f HierarchyFilter) ([]SeasonRow, error) {
+	episodeCount := "COUNT(*)"
+	fileCount := `SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''
+	                      THEN 1 ELSE 0 END)`
+	having := ""
+	if !f.IncludeUnmonitored {
+		episodeCount = "SUM(CASE WHEN c.monitored = 1 THEN 1 ELSE 0 END)"
+		fileCount = `SUM(CASE WHEN c.monitored = 1
+		                       AND c.target_file_path IS NOT NULL AND c.target_file_path <> ''
+		                      THEN 1 ELSE 0 END)`
+		having = " HAVING SUM(CASE WHEN c.monitored = 1 THEN 1 ELSE 0 END) > 0"
+	}
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT c.season_number,
-		        COUNT(*),
-		        SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''
-		                 THEN 1 ELSE 0 END),
-		        100.0 * SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''
-		                         THEN 1 ELSE 0 END) / COUNT(*)
+		        `+episodeCount+`,
+		        `+fileCount+`,
+		        CASE WHEN `+episodeCount+` = 0 THEN 0
+		             ELSE 100.0 * (`+fileCount+`) / (`+episodeCount+`) END,
+		        SUM(CASE WHEN c.monitored = 0 THEN 1 ELSE 0 END)
 		   FROM arr_library_cache c
 		  WHERE c.media_type = 'episode' AND c.series_id = ?
 		    AND c.season_number IS NOT NULL
-		  GROUP BY c.season_number
+		  GROUP BY c.season_number`+having+`
 		  ORDER BY c.season_number`, seriesID)
 	if err != nil {
 		return nil, fmt.Errorf("store: read seasons of series %d: %w", seriesID, err)
@@ -355,7 +434,8 @@ func (s *Store) SeasonsForSeries(ctx context.Context, seriesID int64) ([]SeasonR
 	for rows.Next() {
 		var row SeasonRow
 		if err := rows.Scan(&row.SeasonNumber, &row.EpisodeCount,
-			&row.EpisodeFileCount, &row.PercentEpisodes); err != nil {
+			&row.EpisodeFileCount, &row.PercentEpisodes,
+			&row.UnmonitoredEpisodeCount); err != nil {
 			return nil, fmt.Errorf("store: scan season of series %d: %w", seriesID, err)
 		}
 		out = append(out, row)
@@ -370,29 +450,37 @@ func (s *Store) SeasonsForSeries(ctx context.Context, seriesID int64) ([]SeasonR
 // LibrarySeasonMaxRows. The cap is a data guard, not paging: the handler pairs
 // it with SeasonEpisodeCount so a season above the cap is reported truncated
 // with its real size instead of appearing short.
-func (s *Store) EpisodesForSeason(ctx context.Context, seriesID int64, season int) ([]EpisodeRow, error) {
-	return s.episodesForSeason(ctx, seriesID, season, LibrarySeasonMaxRows, 0)
+func (s *Store) EpisodesForSeason(ctx context.Context, seriesID int64, season int, f HierarchyFilter) ([]EpisodeRow, error) {
+	return s.episodesForSeason(ctx, seriesID, season, f, LibrarySeasonMaxRows, 0)
 }
 
 // EpisodesForSeasonPage returns one page of one season. page is 1-based and
 // pageSize is clamped to [1, LibraryEpisodePageMaxLimit], so a page is always
 // a slice of a single season and never spills into the next one.
-func (s *Store) EpisodesForSeasonPage(ctx context.Context, seriesID int64, season, page, pageSize int) ([]EpisodeRow, error) {
+func (s *Store) EpisodesForSeasonPage(ctx context.Context, seriesID int64, season, page, pageSize int, f HierarchyFilter) ([]EpisodeRow, error) {
 	limit, offset := hierarchyPageBounds(page, pageSize,
 		LibraryEpisodePageDefaultLimit, LibraryEpisodePageMaxLimit)
-	return s.episodesForSeason(ctx, seriesID, season, limit, offset)
+	return s.episodesForSeason(ctx, seriesID, season, f, limit, offset)
 }
 
-func (s *Store) episodesForSeason(ctx context.Context, seriesID int64, season, limit, offset int) ([]EpisodeRow, error) {
+func (s *Store) episodesForSeason(ctx context.Context, seriesID int64, season int, f HierarchyFilter, limit, offset int) ([]EpisodeRow, error) {
+	clauses := []string{"c.media_type = 'episode'", "c.series_id = ?", "c.season_number = ?"}
+	args := []any{seriesID, season}
+	if !f.IncludeUnmonitored {
+		clauses = append(clauses, "c.monitored = 1")
+	}
+	// limit and offset are appended after the predicates so ? order matches.
+	args = append(args, limit, offset)
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT c.id, COALESCE(c.series_id, 0), c.external_item_id,
 		        COALESCE(c.season_number, 0), COALESCE(c.episode_number, 0),
 		        COALESCE(c.episode_title, ''), COALESCE(c.target_file_path, ''),
+		        COALESCE(c.monitored, 0),
 		        c.eligibility_status, COALESCE(c.updated_at, '')
 		   FROM arr_library_cache c
-		  WHERE c.media_type = 'episode' AND c.series_id = ? AND c.season_number = ?
+		  WHERE `+strings.Join(clauses, " AND ")+`
 		  ORDER BY c.episode_number, c.id
-		  LIMIT ? OFFSET ?`, seriesID, season, limit, offset)
+		  LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: read episodes of series %d season %d: %w", seriesID, season, err)
 	}
@@ -403,7 +491,7 @@ func (s *Store) episodesForSeason(ctx context.Context, seriesID int64, season, l
 		var row EpisodeRow
 		if err := rows.Scan(&row.ID, &row.SeriesID, &row.ExternalItemID, &row.SeasonNumber,
 			&row.EpisodeNumber, &row.EpisodeTitle, &row.TargetFilePath,
-			&row.Eligibility, &row.UpdatedAt); err != nil {
+			&row.Monitored, &row.Eligibility, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("store: scan episode of series %d season %d: %w", seriesID, season, err)
 		}
 		row.HasFile = row.TargetFilePath != ""
@@ -416,13 +504,17 @@ func (s *Store) episodesForSeason(ctx context.Context, seriesID int64, season, l
 }
 
 // SeasonEpisodeCount is the whole season's episode count, so the handler can
-// report the real total even when the cap shortens the payload.
-func (s *Store) SeasonEpisodeCount(ctx context.Context, seriesID int64, season int) (int64, error) {
+// report the real total even when the cap shortens the payload. It counts the
+// episodes the filter lists: monitored only while hiding unmonitored ones.
+func (s *Store) SeasonEpisodeCount(ctx context.Context, seriesID int64, season int, f HierarchyFilter) (int64, error) {
+	where := `c.media_type = 'episode' AND c.series_id = ? AND c.season_number = ?`
+	args := []any{seriesID, season}
+	if !f.IncludeUnmonitored {
+		where += ` AND c.monitored = 1`
+	}
 	var total int64
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM arr_library_cache c
-		  WHERE c.media_type = 'episode' AND c.series_id = ? AND c.season_number = ?`,
-		seriesID, season).Scan(&total); err != nil {
+		`SELECT COUNT(*) FROM arr_library_cache c WHERE `+where, args...).Scan(&total); err != nil {
 		return 0, fmt.Errorf("store: count episodes of series %d season %d: %w", seriesID, season, err)
 	}
 	return total, nil
@@ -492,6 +584,9 @@ func hierarchyMovieWhere(f HierarchyFilter) (string, []any) {
 			` OR COALESCE(c.original_title, '') LIKE ?`+likeEscapeSQL+`)`)
 		args = append(args, pattern, pattern)
 	}
+	if !f.IncludeUnmonitored {
+		clauses = append(clauses, "c.monitored = 1")
+	}
 	return " WHERE " + strings.Join(clauses, " AND "), args
 }
 
@@ -513,32 +608,57 @@ func hierarchyMovieOrder(f HierarchyFilter) string {
 }
 
 // hierarchySeriesAggregate is the series projection: one row per series_id,
-// with the season count, episode count, file count, eligible count and worst
-// eligibility verdict computed by SQLite. MIN(title) is deliberate — the cache
-// repeats the series title on every episode row, and the aggregate must not
-// depend on which row the planner visits first. The Go side derives the final
-// series verdict from EligibleCount against EpisodeCount (seriesEligibility).
-const hierarchySeriesAggregate = `
+// with the season count, episode count, file count, eligible count, the two
+// monitored counts and the worst monitored eligibility verdict computed by
+// SQLite. MIN(title) is deliberate — the cache repeats the series title on every
+// episode row, and the aggregate must not depend on which row the planner visits
+// first. The Go side derives the final series verdict from EligibleCount against
+// MonitoredEpisodeCount (seriesEligibility).
+//
+// The listed counts (episode, file, season) are conditional rather than filtered
+// by the WHERE, because the WHERE must keep every series listed whatever its
+// episodes say. Hiding unmonitored episodes narrows those three; the monitored
+// and unmonitored counts always cover the whole group, so the payload can name
+// what it is hiding. eligible_count and the worst verdict are monitored-only in
+// both modes: an unmonitored episode never moves a verdict.
+func hierarchySeriesAggregate(f HierarchyFilter) string {
+	episodeCount := "COUNT(*)"
+	fileCount := `SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''
+	                      THEN 1 ELSE 0 END)`
+	seasonCount := "COUNT(DISTINCT c.season_number)"
+	if !f.IncludeUnmonitored {
+		episodeCount = "SUM(CASE WHEN c.monitored = 1 THEN 1 ELSE 0 END)"
+		fileCount = `SUM(CASE WHEN c.monitored = 1
+		                       AND c.target_file_path IS NOT NULL AND c.target_file_path <> ''
+		                      THEN 1 ELSE 0 END)`
+		seasonCount = "COUNT(DISTINCT CASE WHEN c.monitored = 1 THEN c.season_number END)"
+	}
+	return `
 	SELECT c.series_id,
 	       MIN(c.arr_instance_id), MIN(i.name),
 	       MIN(c.title), COALESCE(MIN(c.title_slug), ''), COALESCE(MIN(c.year), 0), COALESCE(MIN(c.media_folder_path), ''),
 	       COALESCE(MIN(c.root_folder_path), ''),
-	       COALESCE(MIN(c.original_language_iso2), ''), MIN(c.monitored),
-	       COUNT(DISTINCT c.season_number),
-	       COUNT(*),
-	       SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''
-	                THEN 1 ELSE 0 END),
-	       SUM(CASE WHEN c.eligibility_status = 'eligible' THEN 1 ELSE 0 END) AS eligible_count,
-	       CASE MIN(CASE c.eligibility_status
-	                 WHEN 'waiting_for_tags' THEN 1
-	                 WHEN 'missing_target' THEN 2
-	                 ELSE 3 END)
+	       COALESCE(MIN(c.original_language_iso2), ''), COALESCE(MIN(c.series_monitored), 0),
+	       ` + seasonCount + `,
+	       ` + episodeCount + `,
+	       ` + fileCount + `,
+	       SUM(CASE WHEN c.eligibility_status = 'eligible' AND c.monitored = 1 THEN 1 ELSE 0 END) AS eligible_count,
+	       SUM(CASE WHEN c.monitored = 1 THEN 1 ELSE 0 END) AS monitored_episode_count,
+	       SUM(CASE WHEN c.monitored = 0 THEN 1 ELSE 0 END) AS unmonitored_episode_count,
+	       CASE MIN(CASE WHEN c.monitored = 1 THEN
+	                      CASE c.eligibility_status
+	                        WHEN 'waiting_for_tags' THEN 1
+	                        WHEN 'missing_target' THEN 2
+	                        ELSE 3 END
+	                 END)
 	            WHEN 1 THEN 'waiting_for_tags'
 	            WHEN 2 THEN 'missing_target'
-	            ELSE 'eligible' END,
+	            WHEN 3 THEN 'eligible'
+	            ELSE '' END,
 	       COALESCE(MAX(c.updated_at), '')
 	FROM arr_library_cache c
 	JOIN arr_instances i ON i.id = c.arr_instance_id`
+}
 
 // hierarchySeriesWhere renders the series filters. Search stays on the c alias
 // so the grouped-count subquery needs no join; every episode row of a series
@@ -582,9 +702,10 @@ func hierarchySeriesOrder(f HierarchyFilter) string {
 
 // hierarchySeriesScan reads the hierarchySeriesAggregate projection from
 // either *sql.Rows or *sql.Row. Available is derived from the file count: a
-// series is available once any of its episodes has a target path. Eligibility
-// is derived from EligibleCount/EpisodeCount with the SQL worst verdict as the
-// fallback, because partial is a series fact, not a stored gate verdict.
+// series is available once any of its listed episodes has a target path.
+// Eligibility is derived from EligibleCount/MonitoredEpisodeCount with the SQL
+// worst monitored verdict as the fallback, because partial and
+// nothing_monitored are series facts, not stored gate verdicts.
 func hierarchySeriesScan(scan func(...any) error) (SeriesRow, error) {
 	var (
 		row   SeriesRow
@@ -594,27 +715,30 @@ func hierarchySeriesScan(scan func(...any) error) (SeriesRow, error) {
 		&row.TitleSlug, &row.Year, &row.MediaFolderPath, &row.RootFolderPath,
 		&row.OriginalLanguageISO2, &row.Monitored,
 		&row.SeasonCount, &row.EpisodeCount,
-		&row.EpisodeFileCount, &row.EligibleCount, &worst, &row.UpdatedAt)
+		&row.EpisodeFileCount, &row.EligibleCount,
+		&row.MonitoredEpisodeCount, &row.UnmonitoredEpisodeCount,
+		&worst, &row.UpdatedAt)
 	row.Available = row.EpisodeFileCount > 0
-	row.Eligibility = seriesEligibility(row.EligibleCount, row.EpisodeCount, worst)
+	row.Eligibility = seriesEligibility(row.EligibleCount, row.MonitoredEpisodeCount, worst)
 	return row, err
 }
 
-// seriesEligibility derives the series-level verdict. Every episode eligible
-// stays eligible; some but not all eligible is partial (a series-only state,
-// never stored on a row or offered as a filter); a series with no eligible
-// episode keeps the worst per-episode verdict SQLite already ranked
-// (waiting_for_tags > missing_target). A series with no episodes is never
-// partial.
-func seriesEligibility(eligibleCount, episodeCount int, worst string) string {
-	if episodeCount <= 0 {
-		return worst
+// seriesEligibility derives the series-level verdict from the monitored
+// episodes only. Every monitored episode eligible stays eligible; some but not
+// all is partial (a series-only state, never stored on a row or offered as a
+// filter); with no eligible monitored episode the series keeps the worst
+// monitored verdict SQLite already ranked (waiting_for_tags > missing_target).
+// No monitored episode is nothing_monitored, never partial, whatever the
+// unmonitored rows or a hand-built count claim.
+func seriesEligibility(eligibleCount, monitoredCount int, worst string) string {
+	if monitoredCount <= 0 {
+		return EligibilityNothingMonitored
 	}
-	if eligibleCount >= episodeCount {
-		return "eligible"
+	if eligibleCount >= monitoredCount {
+		return EligibilityEligible
 	}
 	if eligibleCount > 0 {
-		return "partial"
+		return EligibilityPartial
 	}
 	return worst
 }

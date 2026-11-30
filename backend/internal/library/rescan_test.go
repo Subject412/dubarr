@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -126,6 +127,26 @@ func (e *rescanEnv) episodeRow(instanceID, seriesID, episodeID int64, title, epi
 		e.t.Fatalf("episode row id: %v", err)
 	}
 	return id
+}
+
+// monitoredLevels reads the two monitored columns exactly as SQLite holds
+// them, so a test reads the pair the write path stored instead of guessing
+// which level went where.
+func (e *rescanEnv) monitoredLevels(episodeID int64) (bool, *bool) {
+	e.t.Helper()
+	var monitored bool
+	var series sql.NullBool
+	if err := e.db.DB.QueryRowContext(context.Background(),
+		`SELECT monitored, series_monitored FROM arr_library_cache
+		 WHERE media_type = 'episode' AND external_item_id = ?`, episodeID).
+		Scan(&monitored, &series); err != nil {
+		e.t.Fatalf("read monitored levels of episode %d: %v", episodeID, err)
+	}
+	if !series.Valid {
+		return monitored, nil
+	}
+	v := series.Bool
+	return monitored, &v
 }
 
 // freezeCacheTimestamps parks every content stamp in the past, so a rewrite is
@@ -950,13 +971,49 @@ func TestLibraryRescanSeriesRereadsEveryEpisode(t *testing.T) {
 		t.Errorf("Dark's episode changed by a rescan of series 3: %+v -> %+v", before[51], after[51])
 	}
 
-	aggregate, found, err := env.db.SeriesByID(context.Background(), 3)
+	aggregate, found, err := env.db.SeriesByID(context.Background(), 3,
+		store.HierarchyFilter{IncludeUnmonitored: true})
 	if err != nil || !found {
 		t.Fatalf("SeriesByID(3) = (found=%v, err=%v)", found, err)
 	}
 	if aggregate.EpisodeCount != 2 || aggregate.EpisodeFileCount != 2 {
 		t.Errorf("series aggregate = %d episodes / %d files, want 2 / 2",
 			aggregate.EpisodeCount, aggregate.EpisodeFileCount)
+	}
+}
+
+// TestRescanSeriesWritesBothLevels pins that a rescan writes the same two
+// monitored levels a poll does: the episode's own flag in monitored and the
+// series' beside it in series_monitored. If the two paths disagreed, the series
+// badge would flip depending on which one refreshed the row last.
+func TestRescanSeriesWritesBothLevels(t *testing.T) {
+	env := newRescanEnv(t, true)
+	srv := arrmock.New(arrmock.Sonarr, "sonarr-levels-key", arrmock.MonitoredSeriesFixtures())
+	t.Cleanup(srv.Close)
+	instanceID := env.instance("sonarr", srv.URL, srv.APIKey(), true)
+
+	// Series 3 must already be in the cache for the route to find it; episode
+	// 42 is the monitored one and 43 is the unmonitored special the re-read
+	// inserts.
+	env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea (stale)")
+
+	rec := env.post("/api/library/series/3/rescan")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST series rescan = %d, want 202 (body %s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeRescan(t, rec); !body.Accepted || body.Reread != "ok" {
+		t.Fatalf("body = %+v, want accepted + reread ok", body)
+	}
+
+	monitored, seriesMonitored := env.monitoredLevels(42)
+	if !monitored || seriesMonitored == nil || !*seriesMonitored {
+		t.Errorf("episode 42 = monitored %t / series_monitored %v, want 1 / 1",
+			monitored, seriesMonitored)
+	}
+	monitored, seriesMonitored = env.monitoredLevels(43)
+	if monitored || seriesMonitored == nil || !*seriesMonitored {
+		t.Errorf("special 43 = monitored %t / series_monitored %v, want 0 / 1",
+			monitored, seriesMonitored)
 	}
 }
 

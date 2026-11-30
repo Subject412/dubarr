@@ -1,7 +1,7 @@
 import { Fragment, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { Alert, Button, Card, Input, Select, Spinner } from '../ui'
+import { Alert, Badge, Button, Card, Input, Select, Spinner } from '../ui'
 import { cn } from '../../lib/cn'
 import { useDebouncedValue, queryKeys } from '../../lib/hooks'
 import {
@@ -12,6 +12,8 @@ import {
   noConnectionMessage,
   rescanLibraryItem,
   rescanLibrarySeries,
+  seriesReadiness,
+  unmonitoredEpisodesNote,
   type LibraryHealthResponse,
 } from '../../lib/library'
 import { api } from '../../lib/api'
@@ -149,7 +151,14 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
                     )}
                   </td>
                   <td className="px-3 py-2">
-                    <EligibilityBadge status={episode.eligibility} />
+                    <div className="flex flex-wrap items-center gap-1">
+                      <EligibilityBadge status={episode.eligibility} />
+                      {episode.monitored === false && (
+                        <span title="Whether Sonarr is monitoring this episode.">
+                          <Badge tone="neutral">Unmonitored</Badge>
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <RescanCell
                     rescanning={rescan.inFlight.has(episodeKey(episode.id))}
@@ -195,10 +204,39 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
 }
 
 /**
+ * One sentence for a series with no monitored episode: the neutral badge alone
+ * would leave the operator guessing whether Dubarr broke or Sonarr simply does
+ * not want the series. It names the fix and links the Sonarr card, so the
+ * omission is visible rather than silent (ADR-0023).
+ */
+function NothingMonitoredNote() {
+  return (
+    <p className="text-sm text-zinc-400">
+      No episode of this series is monitored in Sonarr, so Dubarr has no sync status to report —
+      change that in{' '}
+      <Link to="/settings?section=arr.sonarr" className="text-accent-400 hover:text-accent-300">
+        Sonarr settings
+      </Link>
+      .
+    </p>
+  )
+}
+
+/**
  * The seasons of one series, fetched when the row is opened and cached by
  * react-query per series id, so collapsing and reopening costs no request.
+ * The readiness line and the unmonitored note ride along from the series row:
+ * expanding a title must not lose the denominator or the omission it states.
  */
-function SeasonsPanel({ seriesId }: { seriesId: number }) {
+function SeasonsPanel({
+  seriesId,
+  readiness,
+  unmonitoredNote,
+}: {
+  seriesId: number
+  readiness: string
+  unmonitoredNote: string
+}) {
   const [openSeason, setOpenSeason] = useState<number | null>(null)
 
   const seasons = useQuery({
@@ -213,6 +251,10 @@ function SeasonsPanel({ seriesId }: { seriesId: number }) {
   return (
     <div className="space-y-2">
       <p className="text-[11px] uppercase tracking-wider text-zinc-500">Seasons</p>
+      <div>
+        {readiness && <p className="text-xs text-zinc-400">{readiness}</p>}
+        {unmonitoredNote && <p className="text-xs text-zinc-500">{unmonitoredNote}</p>}
+      </div>
       {seasons.isLoading && <Spinner label="Loading seasons" />}
       {seasons.error && (
         <Alert>Could not load this series' seasons: {seasons.error.message}</Alert>
@@ -427,6 +469,15 @@ export function SeriesTab({
               <tbody>
                 {rows.map((row) => {
                   const open = openSeries === row.id
+                  const monitoredCount =
+                    row.monitored_episode_count ?? row.episode_count ?? 0
+                  const readiness = seriesReadiness(row.eligible_count ?? 0, monitoredCount)
+                  const unmonitoredNote = unmonitoredEpisodesNote(
+                    row.unmonitored_episode_count ?? 0,
+                    row.episode_count ?? 0,
+                    monitoredCount,
+                  )
+                  const nothingMonitored = row.eligibility === 'nothing_monitored'
                   return (
                     <Fragment key={row.id}>
                       <tr className="border-b border-ink-800/70">
@@ -464,10 +515,13 @@ export function SeriesTab({
                           {row.episode_file_count ?? 0} of {row.episode_count ?? 0}
                         </td>
                         <td className="px-4 py-3">
-                          <EligibilityBadge
-                            status={row.eligibility}
-                            title={`${row.eligible_count ?? 0} of ${row.episode_count ?? 0} episodes ready`}
-                          />
+                          <EligibilityBadge status={row.eligibility} title={readiness} />
+                          {!nothingMonitored && (
+                            <p className="mt-1 text-xs text-zinc-500">{readiness}</p>
+                          )}
+                          {unmonitoredNote && (
+                            <p className="mt-0.5 text-xs text-zinc-400">{unmonitoredNote}</p>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-xs text-zinc-400">{row.instance || '—'}</td>
                         <RescanCell
@@ -485,7 +539,15 @@ export function SeriesTab({
                       {open && (
                         <tr className="border-b border-ink-800/70 bg-ink-950/40">
                           <td colSpan={7} className="px-4 py-3">
-                            <SeasonsPanel seriesId={row.id} />
+                            {nothingMonitored && (row.episode_count ?? 0) === 0 ? (
+                              <NothingMonitoredNote />
+                            ) : (
+                              <SeasonsPanel
+                                seriesId={row.id}
+                                readiness={nothingMonitored ? '' : readiness}
+                                unmonitoredNote={unmonitoredNote}
+                              />
+                            )}
                           </td>
                         </tr>
                       )}

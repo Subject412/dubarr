@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppShell } from '../components/AppShell'
+import { settingsSectionId } from '../lib/settings-sections'
 import { SettingsPage } from '../pages/Settings'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
@@ -292,6 +293,39 @@ describe('settings unsaved-changes guard', () => {
     await user.click(screen.getByRole('button', { name: 'Stay' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     expect(screen.getAllByLabelText('API key')[0]).toHaveValue('secret-draft-key')
+  })
+
+  it('counts a dirty arr options form as an unsaved edit to its card', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    const radarr = document.getElementById(settingsSectionId('arr.radarr')) as HTMLElement
+    // Flipping the product's toggle dirties `arr.radarr.options`; the alias
+    // makes that the Radarr card, so the page-level guard sees it.
+    await user.click(within(radarr).getByRole('switch', { name: 'Hide unmonitored movies' }))
+
+    await user.click(libraryLink())
+    expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
+    expect(screen.queryByText('library page')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Stay' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    // Saving the options form clears the parent card's flag.
+    await user.click(within(radarr).getByRole('button', { name: 'Save options' }))
+    await waitFor(() => expect(within(radarr).getByText('saved')).toBeInTheDocument())
+    const put = fetchMock.mock.calls.find(
+      ([input, init]) => String(input) === '/api/settings' && isMethod(init, 'PUT'),
+    )
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({
+      settings: { 'arr.radarr.options': { poll_interval_sec: 300, hide_unmonitored_movies: false } },
+    })
+
+    await user.click(libraryLink())
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('warns the browser only while dirty', async () => {

@@ -209,8 +209,25 @@ export type WatchOptions = {
   process_mode: WatchProcessMode
 }
 
-export type ArrOptions = {
+/**
+ * `arr.radarr.options`: the Radarr poll cadence and whether an unmonitored
+ * movie is listed. A movie is one unit, so hiding it only takes it out of the
+ * Library list; the hidden count on the movies envelope keeps the omission
+ * visible (ADR-0023).
+ */
+export type ArrRadarrOptions = {
   poll_interval_sec: number
+  hide_unmonitored_movies: boolean
+}
+
+/**
+ * `arr.sonarr.options`: the Sonarr poll cadence and whether an episode whose
+ * own monitored flag is false is listed. The series is always listed; only its
+ * episodes are filtered, and only by their own flag.
+ */
+export type ArrSonarrOptions = {
+  poll_interval_sec: number
+  hide_unmonitored_episodes: boolean
 }
 
 /** Supported *arr applications; also the `{kind}` path segment on the API. */
@@ -275,7 +292,10 @@ export type DubarrSettings = {
   'mux.options': MuxOptions
   'audio.options': AudioOptions
   'watch.options': WatchOptions
-  'arr.options': ArrOptions
+  // One product, one options section: writing an arr field under the other
+  // product is a strict-decode error server-side (0.9).
+  'arr.radarr.options': ArrRadarrOptions
+  'arr.sonarr.options': ArrSonarrOptions
   'vault.naming': VaultNaming
 }
 
@@ -516,15 +536,32 @@ export type LibrarySeriesResource = {
   /** The arr root folder the last sync recorded ("" = no root matched). */
   root_folder_path?: string
   season_count?: number
+  /**
+   * The episodes this read lists: every one while unmonitored episodes are
+   * shown, only the monitored ones while they are hidden. Never the
+   * denominator of the verdict — `monitored_episode_count` is.
+   */
   episode_count?: number
   episode_file_count?: number
   /**
-   * Episodes whose own verdict is eligible. Together with `episode_count` this
-   * derives the series verdict: all eligible is `eligible`, some but not all is
-   * `partial`.
+   * The verdict's denominator: every episode of the series whose own monitored
+   * flag is true, whether the setting lists it or hides it. A series with no
+   * monitored episode is `nothing_monitored`.
+   */
+  monitored_episode_count?: number
+  /** Episodes whose own monitored flag is false — hidden, or listed and shown. */
+  unmonitored_episode_count?: number
+  /**
+   * Episodes that are eligible *and* monitored. Together with
+   * `monitored_episode_count` this derives the series verdict: all eligible is
+   * `eligible`, some but not all is `partial`, none monitored is
+   * `nothing_monitored`.
    */
   eligible_count?: number
-  /** The series verdict: `eligible`, `partial`, `waiting_for_tags` or `missing_target`. */
+  /**
+   * The series verdict: `eligible`, `partial`, `waiting_for_tags`,
+   * `missing_target` or `nothing_monitored`.
+   */
   eligibility?: string
   updated_at?: string
 }
@@ -538,6 +575,8 @@ export type LibrarySeasonStatistics = {
 
 export type LibrarySeasonResource = {
   season_number: number
+  /** The season's unmonitored episodes, listed or hidden. */
+  unmonitored_episode_count?: number
   statistics?: LibrarySeasonStatistics
 }
 
@@ -550,6 +589,8 @@ export type LibraryEpisodeResource = {
   season_number?: number
   episode_number?: number
   title?: string
+  /** The episode's own flag, never its series'. */
+  monitored?: boolean
   has_file?: boolean
   target_file_path?: string
   eligibility?: string
@@ -561,6 +602,11 @@ export type LibraryPagedResponse<T> = {
   /** Echoes the size actually applied after the server clamp. */
   pageSize?: number
   total?: number
+  /**
+   * Matching movies the setting is hiding; 0 when they are listed. The movies
+   * envelope only — the series payload names its hidden episodes per row.
+   */
+  unmonitored_total?: number
   items?: T[]
 }
 

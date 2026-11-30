@@ -46,6 +46,8 @@ type MovieHandler = (url: URL) => {
   page: number
   pageSize: number
   total: number
+  /** Matching movies the setting hides; 0 (or absent) when they are listed. */
+  unmonitored_total?: number
   items: LibraryMovieResource[]
 }
 
@@ -444,6 +446,31 @@ describe('library page table (#29)', () => {
     const row = within(table).getByText('Dune').closest('tr') as HTMLElement
     expect(within(row).getByText('No file')).toBeInTheDocument()
     expect(within(row).getByText('Waiting for tag')).toBeInTheDocument()
+  })
+})
+
+describe('library page unmonitored movies (#0.9)', () => {
+  it('names the unmonitored movies the setting hides', async () => {
+    mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 2 })],
+      cacheMovies: 6,
+      movies: (url) => ({ ...pageOf([movieResource()], url, 2), unmonitored_total: 4 }),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(await screen.findByText('4 unmonitored movies hidden')).toBeInTheDocument()
+  })
+
+  it('says nothing when no movie is hidden', async () => {
+    mockLibrary({
+      instances: [instance({ last_ok: true, items_seen: 1 })],
+      cacheMovies: 1,
+      movies: (url) => ({ ...pageOf([movieResource()], url), unmonitored_total: 0 }),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    await screen.findByText('Arrival')
+    expect(screen.queryByText(/unmonitored movies hidden/)).toBeNull()
   })
 })
 

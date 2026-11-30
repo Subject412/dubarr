@@ -107,3 +107,40 @@ func asksForEpisodeFile(query map[string][]string) bool {
 	}
 	return false
 }
+
+// MonitoredSeriesFixtures is the shape migration 0015 exists for: a monitored
+// series carrying one monitored episode and one unmonitored special. A reader
+// that conflates the two levels stores the special as monitored (the Alien
+// Earth bug), so the pair is pinned here once and shared by the poller and
+// rescan tests instead of each writing its own near-copy.
+func MonitoredSeriesFixtures() Fixtures {
+	const seriesID = 3
+	return Fixtures{
+		Series: []Series{{
+			ID: seriesID, Title: "The Expanse", TitleSlug: "the-expanse",
+			OriginalTitle: "The Expanse", Year: 2015, TvdbID: 280619,
+			Path:             "/media/tv/The Expanse",
+			Monitored:        true,
+			OriginalLanguage: Language{ID: 2, Name: "English"},
+		}},
+		Episodes: []Episode{
+			{
+				ID: 42, SeriesID: seriesID, SeasonNumber: 1, EpisodeNumber: 1,
+				Title: "Dulcinea", Monitored: true, HasFile: true,
+				EpisodeFile: &EpisodeFile{
+					ID: 7, SeriesID: seriesID, SeasonNumber: 1,
+					Path: "/media/tv/The Expanse/Season 01/S01E01.mkv",
+				},
+			},
+			{
+				ID: 43, SeriesID: seriesID, SeasonNumber: 0, EpisodeNumber: 1,
+				Title: "The Special", Monitored: false, HasFile: true,
+				EpisodeFile: &EpisodeFile{
+					ID: 8, SeriesID: seriesID, SeasonNumber: 0,
+					Path: "/media/tv/The Expanse/Specials/S00E01.mkv",
+				},
+			},
+		},
+		RootFolders: []RootFolder{{ID: 1, Path: "/media/tv"}},
+	}
+}

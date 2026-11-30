@@ -93,8 +93,8 @@ func TestWireArrSyncDisabledByNonPositiveInterval(t *testing.T) {
 	}
 }
 
-// TestWireArrSyncReadsSettingsInterval proves arr.options.poll_interval_sec is
-// the cadence source (settled default 300 s).
+// TestWireArrSyncReadsSettingsInterval proves the per-product options are the
+// cadence source (settled default 300 s each).
 func TestWireArrSyncReadsSettingsInterval(t *testing.T) {
 	r := newArrSyncRig(t)
 	r.setConnections(settings.ArrConnection{Kind: "radarr", BaseURL: "http://radarr.invalid", Enabled: true})
@@ -107,15 +107,78 @@ func TestWireArrSyncReadsSettingsInterval(t *testing.T) {
 		t.Errorf("interval = %v, want the seeded 300s", got)
 	}
 
-	raw, err := json.Marshal(settings.ArrOptions{PollIntervalSec: 90})
-	if err != nil {
-		t.Fatalf("marshal arr options: %v", err)
-	}
-	if err := r.settings.Set(context.Background(), settings.KeyArrOptions, raw); err != nil {
-		t.Fatalf("set arr options: %v", err)
-	}
+	setArrInterval(t, r, settings.KeyArrRadarrOptions, 90)
 	if got := r.wire(0).Interval(); got != 90*time.Second {
-		t.Errorf("interval = %v, want 90s from arr.options", got)
+		t.Errorf("interval = %v, want 90s from arr.radarr.options", got)
+	}
+}
+
+// TestLoadArrSyncIntervalIsTheWakeMinimum pins the boot cadence: the loop wakes
+// for the shorter of the two per-product intervals, a missing pair falls back
+// to DefaultInterval, and only an explicit negative wiring value disables the
+// poller (the test seam).
+func TestLoadArrSyncIntervalIsTheWakeMinimum(t *testing.T) {
+	r := newArrSyncRig(t)
+	ctx := context.Background()
+
+	setArrInterval(t, r, settings.KeyArrRadarrOptions, 60)
+	setArrInterval(t, r, settings.KeyArrSonarrOptions, 300)
+	got, err := loadArrSyncInterval(ctx, r.settings)
+	if err != nil {
+		t.Fatalf("loadArrSyncInterval: %v", err)
+	}
+	if got != 60*time.Second {
+		t.Errorf("wake minimum = %v, want 60s", got)
+	}
+
+	// The shorter value wins whichever key carries it.
+	setArrInterval(t, r, settings.KeyArrRadarrOptions, 300)
+	setArrInterval(t, r, settings.KeyArrSonarrOptions, 60)
+	got, err = loadArrSyncInterval(ctx, r.settings)
+	if err != nil {
+		t.Fatalf("loadArrSyncInterval (sonarr shorter): %v", err)
+	}
+	if got != 60*time.Second {
+		t.Errorf("wake minimum = %v, want 60s from Sonarr", got)
+	}
+
+	// Neither key: the settled default.
+	if _, err := r.store.DB.Exec(
+		`DELETE FROM settings WHERE key IN (?, ?)`,
+		settings.KeyArrRadarrOptions, settings.KeyArrSonarrOptions,
+	); err != nil {
+		t.Fatalf("delete arr options: %v", err)
+	}
+	got, err = loadArrSyncInterval(ctx, r.settings)
+	if err != nil {
+		t.Fatalf("loadArrSyncInterval (no rows): %v", err)
+	}
+	if got != arrsync.DefaultInterval {
+		t.Errorf("wake minimum without rows = %v, want %v", got, arrsync.DefaultInterval)
+	}
+
+	r.setConnections(settings.ArrConnection{Kind: "radarr", BaseURL: "http://radarr.invalid", Enabled: true})
+	if p := r.wire(-1); p != nil {
+		t.Fatal("wireArrSync started a poller for the negative test seam")
+	}
+}
+
+// setArrInterval stores one product's interval through the validated API.
+func setArrInterval(t *testing.T, r *arrSyncRig, key string, sec int) {
+	t.Helper()
+	var raw []byte
+	var err error
+	switch key {
+	case settings.KeyArrRadarrOptions:
+		raw, err = json.Marshal(settings.ArrRadarrOptions{PollIntervalSec: sec, HideUnmonitoredMovies: true})
+	case settings.KeyArrSonarrOptions:
+		raw, err = json.Marshal(settings.ArrSonarrOptions{PollIntervalSec: sec, HideUnmonitoredEpisodes: true})
+	}
+	if err != nil {
+		t.Fatalf("marshal %s: %v", key, err)
+	}
+	if err := r.settings.Set(context.Background(), key, raw); err != nil {
+		t.Fatalf("set %s: %v", key, err)
 	}
 }
 

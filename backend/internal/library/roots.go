@@ -93,8 +93,15 @@ func (s *Service) handleRoots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := LibraryRootsResponse{Instances: make([]instanceRoots, 0, len(libraryRootKinds))}
+	visibility := s.libraryVisibility(r.Context())
 	for _, kind := range libraryRootKinds {
-		instance, err := s.kindRoots(r.Context(), kind.kind, kind.name, kind.mediaType)
+		// A Radarr title is a listed movie, so the movie toggle narrows its
+		// count; the Sonarr count is every series and never filters.
+		include := true
+		if kind.mediaType == "movie" {
+			include = visibility.showMovies
+		}
+		instance, err := s.kindRoots(r.Context(), kind.kind, kind.name, kind.mediaType, include)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not read the library roots")
 			return
@@ -104,12 +111,14 @@ func (s *Service) handleRoots(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// kindRoots builds one kind's answer. A store failure is the only error; every
-// arr problem becomes reachable:false with the cause scrubbed into Error.
-func (s *Service) kindRoots(ctx context.Context, kind, productName, mediaType string) (instanceRoots, error) {
+// kindRoots builds one kind's answer. includeUnmonitored applies the movie
+// visibility setting to the recorded title counts. A store failure is the only
+// error; every arr problem becomes reachable:false with the cause scrubbed into
+// Error.
+func (s *Service) kindRoots(ctx context.Context, kind, productName, mediaType string, includeUnmonitored bool) (instanceRoots, error) {
 	out := instanceRoots{Kind: kind, Name: productName, Roots: []rootEntry{}}
 
-	counts, err := s.store.RootFolderCounts(ctx, mediaType)
+	counts, err := s.store.RootFolderCountsFiltered(ctx, mediaType, includeUnmonitored)
 	if err != nil {
 		return out, err
 	}

@@ -23,8 +23,8 @@ func hierarchyMovie(t *testing.T, s *Store, ctx context.Context, instanceID, ext
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, title, original_title, year,
 		  media_folder_path, target_file_path, matches_target_tags, eligibility_status,
-		  video_codec, updated_at)
-		 VALUES (?, 'movie', ?, ?, ?, ?, '/media/movies', ?, 1, ?, 'hevc',
+		  monitored, video_codec, updated_at)
+		 VALUES (?, 'movie', ?, ?, ?, ?, '/media/movies', ?, 1, ?, 1, 'hevc',
 		         '2026-01-02 03:04:05')`,
 		instanceID, externalID, title, originalTitle, year, target, eligibility)
 	if err != nil {
@@ -47,6 +47,19 @@ type hierarchyEpisodeOpts struct {
 	EpisodeTitle  string
 	OriginalTitle string
 	UpdatedAt     string
+	// Monitored is the episode's own flag; SeriesMonitored is its series'.
+	// Both default to true; a pointer to false models an unmonitored episode
+	// or an unmonitored series.
+	Monitored       *bool
+	SeriesMonitored *bool
+}
+
+// monitoredOr reports *p, or defaultValue when the caller left it unset.
+func monitoredOr(p *bool, defaultValue bool) bool {
+	if p == nil {
+		return defaultValue
+	}
+	return *p
 }
 
 // hierarchyEpisode inserts one cached Sonarr episode. external_item_id is
@@ -72,11 +85,13 @@ func hierarchyEpisode(t *testing.T, s *Store, ctx context.Context, instanceID, s
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, title, original_title,
 		  year, season_number, episode_number, episode_title, media_folder_path,
-		  target_file_path, matches_target_tags, eligibility_status, video_codec, updated_at)
+		  target_file_path, matches_target_tags, eligibility_status, monitored,
+		  series_monitored, video_codec, updated_at)
 		 VALUES (?, 'episode', ?, ?, ?, ?, ?, ?, ?, ?, '/media/tv/series',
-		         ?, 1, ?, 'hevc', ?)`,
+		         ?, 1, ?, ?, ?, 'hevc', ?)`,
 		instanceID, externalID, seriesID, seriesTitle, opts.OriginalTitle, year,
-		season, episode, episodeTitle, nullIfEmpty(opts.TargetFile), eligibility, updatedAt)
+		season, episode, episodeTitle, nullIfEmpty(opts.TargetFile), eligibility,
+		monitoredOr(opts.Monitored, true), monitoredOr(opts.SeriesMonitored, true), updatedAt)
 	if err != nil {
 		t.Fatalf("insert episode s%d e%d of %q: %v", season, episode, seriesTitle, err)
 	}
@@ -236,7 +251,7 @@ func TestLegacyRowWithoutLanguageColumnsReadsEmpty(t *testing.T) {
 		t.Fatalf("insert legacy movie: %v", err)
 	}
 
-	_, rows, err := s.ListMovies(ctx, HierarchyFilter{})
+	_, rows, err := s.ListMovies(ctx, HierarchyFilter{IncludeUnmonitored: true})
 	if err != nil {
 		t.Fatalf("ListMovies: %v", err)
 	}
@@ -297,13 +312,13 @@ func languageEpisode(t *testing.T, s *Store, ctx context.Context, instanceID, se
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, title,
-		  original_language_iso2, audio_languages_json, monitored, year, season_number,
-		  episode_number, episode_title, media_folder_path, target_file_path,
-		  matches_target_tags, eligibility_status, updated_at)
-		 VALUES (?, 'episode', ?, ?, ?, ?, ?, ?, 2005, ?, ?, 'Episode', '/media/tv/' || ?,
+		  original_language_iso2, audio_languages_json, monitored, series_monitored,
+		  year, season_number, episode_number, episode_title, media_folder_path,
+		  target_file_path, matches_target_tags, eligibility_status, updated_at)
+		 VALUES (?, 'episode', ?, ?, ?, ?, ?, ?, ?, 2005, ?, ?, 'Episode', '/media/tv/' || ?,
 		         ?, 1, 'eligible', '2026-01-02 03:04:05')`,
 		instanceID, externalID, seriesID, seriesTitle, nullIfEmpty(originalLanguage), audioJSON,
-		monitored, season, episode, seriesTitle, nullIfEmpty(targetFile))
+		monitored, monitored, season, episode, seriesTitle, nullIfEmpty(targetFile))
 	if err != nil {
 		t.Fatalf("insert episode %s S%02dE%02d: %v", seriesTitle, season, episode, err)
 	}
@@ -459,10 +474,12 @@ func TestListSeriesEligibilityIsWorstVerdict(t *testing.T) {
 	}
 }
 
-// TestSeriesEligibilityDerivation is the rule table: every episode eligible is
-// eligible (the UI's Ready), a mix with at least one eligible is partial, and
-// a series with no eligible episode keeps the worst non-eligible verdict. Zero
-// episodes is never partial. Removing the partial branch fails the mixed case.
+// TestSeriesEligibilityDerivation is the rule table: every monitored episode
+// eligible is eligible (the UI's Ready), a mix with at least one eligible
+// monitored episode is partial, and a series with no eligible monitored episode
+// keeps the worst monitored verdict. Zero monitored episodes is never partial,
+// which TestSeriesEligibilityNeverPartialWithoutEpisodes covers. Removing the
+// partial branch fails the mixed case.
 func TestSeriesEligibilityDerivation(t *testing.T) {
 	s, ctx, sonarr := hierarchyStore(t)
 
@@ -514,13 +531,375 @@ func TestSeriesEligibilityDerivation(t *testing.T) {
 }
 
 // TestSeriesEligibilityNeverPartialWithoutEpisodes covers the row the grouped
-// query cannot produce: a series with no episode rows must fall back to the
-// verdict it was given, never to partial.
+// query cannot produce: no monitored episode is nothing_monitored, never
+// partial, whatever worst verdict SQLite handed over. A hand-built eligible
+// count above the monitored one cannot resurrect partial either.
 func TestSeriesEligibilityNeverPartialWithoutEpisodes(t *testing.T) {
-	for _, worst := range []string{"eligible", "waiting_for_tags", "missing_target"} {
-		if got := seriesEligibility(0, 0, worst); got != worst {
-			t.Errorf("seriesEligibility(0, 0, %q) = %q, want %q", worst, got, worst)
+	for _, worst := range []string{"", EligibilityEligible, EligibilityWaitingForTags, EligibilityMissingTarget} {
+		for _, eligible := range []int{0, 1, 3} {
+			if got := seriesEligibility(eligible, 0, worst); got != EligibilityNothingMonitored {
+				t.Errorf("seriesEligibility(%d, 0, %q) = %q, want %q",
+					eligible, worst, got, EligibilityNothingMonitored)
+			}
 		}
+	}
+	for monitored := 1; monitored <= 3; monitored++ {
+		got := seriesEligibility(monitored, monitored, EligibilityMissingTarget)
+		if got != EligibilityEligible {
+			t.Errorf("seriesEligibility(%d, %d) = %q, want eligible", monitored, monitored, got)
+		}
+	}
+}
+
+// TestSeriesStatusIgnoresUnmonitoredEpisodes pins the Alien Earth case: 8
+// monitored eligible episodes plus 3 unmonitored specials is Ready with "8 of 8
+// ready", not partial. The specials are hidden from the counts (and from the
+// season tree) but still counted so the payload can say what it omits.
+func TestSeriesStatusIgnoresUnmonitoredEpisodes(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+
+	for episode := 1; episode <= 8; episode++ {
+		hierarchyEpisode(t, s, ctx, sonarr, 1, 1, episode, "Alien Earth", 2025,
+			hierarchyEpisodeOpts{TargetFile: fmt.Sprintf("/media/tv/s01e%d.mkv", episode)})
+	}
+	for episode := 1; episode <= 3; episode++ {
+		hierarchyEpisode(t, s, ctx, sonarr, 1, 0, episode, "Alien Earth", 2025,
+			hierarchyEpisodeOpts{
+				Eligibility: EligibilityMissingTarget,
+				Monitored:   boolPtr(false),
+			})
+	}
+
+	total, rows, err := s.ListSeries(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListSeries: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("ListSeries = %d rows / total %d, want 1/1", len(rows), total)
+	}
+	row := rows[0]
+	if row.Eligibility != EligibilityEligible {
+		t.Errorf("eligibility = %q, want %q (an unmonitored special must not drag it down)",
+			row.Eligibility, EligibilityEligible)
+	}
+	if row.EligibleCount != 8 || row.EpisodeCount != 8 {
+		t.Errorf("eligible/episode counts = %d/%d, want 8/8", row.EligibleCount, row.EpisodeCount)
+	}
+	if row.MonitoredEpisodeCount != 8 || row.UnmonitoredEpisodeCount != 3 {
+		t.Errorf("monitored/unmonitored counts = %d/%d, want 8/3",
+			row.MonitoredEpisodeCount, row.UnmonitoredEpisodeCount)
+	}
+	if row.SeasonCount != 1 {
+		t.Errorf("season_count = %d, want 1 (the specials-only season 0 is hidden)", row.SeasonCount)
+	}
+	if !row.Monitored {
+		t.Error("series Monitored = false, want true")
+	}
+
+	seasons, err := s.SeasonsForSeries(ctx, 1, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("SeasonsForSeries: %v", err)
+	}
+	if len(seasons) != 1 || seasons[0].SeasonNumber != 1 {
+		t.Fatalf("seasons = %+v, want only season 1", seasons)
+	}
+	if seasons[0].EpisodeCount != 8 || seasons[0].UnmonitoredEpisodeCount != 0 {
+		t.Errorf("season 1 counted %d listed / %d unmonitored of itself, want 8/0",
+			seasons[0].EpisodeCount, seasons[0].UnmonitoredEpisodeCount)
+	}
+}
+
+// TestSeriesWithNoMonitoredEpisodeIsNotPartial pins the zero case in both
+// settings: the series is still listed (it exists in Sonarr), every count is
+// empty while hiding, and the verdict is nothing_monitored — never partial.
+func TestSeriesWithNoMonitoredEpisodeIsNotPartial(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+
+	for episode := 1; episode <= 3; episode++ {
+		hierarchyEpisode(t, s, ctx, sonarr, 1, 1, episode, "Only Specials", 2025,
+			hierarchyEpisodeOpts{
+				Eligibility: EligibilityMissingTarget,
+				Monitored:   boolPtr(false),
+			})
+	}
+
+	hiddenTotal, hiddenRows, err := s.ListSeries(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListSeries hidden: %v", err)
+	}
+	if hiddenTotal != 1 || len(hiddenRows) != 1 {
+		t.Fatalf("hidden ListSeries = %d rows / total %d, want 1/1", len(hiddenRows), hiddenTotal)
+	}
+	hidden := hiddenRows[0]
+	if hidden.Eligibility != EligibilityNothingMonitored {
+		t.Errorf("hidden eligibility = %q, want %q", hidden.Eligibility, EligibilityNothingMonitored)
+	}
+	if hidden.EpisodeCount != 0 || hidden.SeasonCount != 0 || hidden.MonitoredEpisodeCount != 0 {
+		t.Errorf("hidden counts = %d episodes / %d seasons / %d monitored, want 0/0/0",
+			hidden.EpisodeCount, hidden.SeasonCount, hidden.MonitoredEpisodeCount)
+	}
+	if hidden.UnmonitoredEpisodeCount != 3 {
+		t.Errorf("hidden unmonitored_episode_count = %d, want 3", hidden.UnmonitoredEpisodeCount)
+	}
+	hiddenSeasons, err := s.SeasonsForSeries(ctx, 1, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("SeasonsForSeries hidden: %v", err)
+	}
+	if len(hiddenSeasons) != 0 {
+		t.Errorf("hidden seasons = %+v, want none", hiddenSeasons)
+	}
+
+	shownTotal, shownRows, err := s.ListSeries(ctx, HierarchyFilter{IncludeUnmonitored: true})
+	if err != nil {
+		t.Fatalf("ListSeries shown: %v", err)
+	}
+	if shownTotal != 1 || len(shownRows) != 1 {
+		t.Fatalf("shown ListSeries = %d rows / total %d, want 1/1", len(shownRows), shownTotal)
+	}
+	shown := shownRows[0]
+	if shown.Eligibility != EligibilityNothingMonitored {
+		t.Errorf("shown eligibility = %q, want %q (the setting never changes a verdict)",
+			shown.Eligibility, EligibilityNothingMonitored)
+	}
+	if shown.EpisodeCount != 3 || shown.SeasonCount != 1 || shown.MonitoredEpisodeCount != 0 {
+		t.Errorf("shown counts = %d episodes / %d seasons / %d monitored, want 3/1/0",
+			shown.EpisodeCount, shown.SeasonCount, shown.MonitoredEpisodeCount)
+	}
+	shownSeasons, err := s.SeasonsForSeries(ctx, 1, HierarchyFilter{IncludeUnmonitored: true})
+	if err != nil {
+		t.Fatalf("SeasonsForSeries shown: %v", err)
+	}
+	if len(shownSeasons) != 1 || shownSeasons[0].EpisodeCount != 3 {
+		t.Fatalf("shown seasons = %+v, want one season with 3 episodes", shownSeasons)
+	}
+	if shownSeasons[0].UnmonitoredEpisodeCount != 3 {
+		t.Errorf("shown season unmonitored = %d, want 3",
+			shownSeasons[0].UnmonitoredEpisodeCount)
+	}
+
+	detail, found, err := s.SeriesByID(ctx, 1, HierarchyFilter{})
+	if err != nil || !found {
+		t.Fatalf("SeriesByID = found %v, err %v; want found", found, err)
+	}
+	if detail.Eligibility != EligibilityNothingMonitored || detail.EpisodeCount != 0 {
+		t.Errorf("SeriesByID hidden = %q / %d episodes, want %q / 0",
+			detail.Eligibility, detail.EpisodeCount, EligibilityNothingMonitored)
+	}
+}
+
+// TestSeriesMonitoredComesFromItsOwnColumn pins that the series badge is read
+// from series_monitored and never aggregated from the episode flags. Series 1 is
+// unmonitored with a monitored episode (listed; the episode still counts).
+// Series 2 is monitored with only an unmonitored episode (listed; no episodes
+// count while hiding).
+func TestSeriesMonitoredComesFromItsOwnColumn(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+
+	hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Unmonitored Series", 2025,
+		hierarchyEpisodeOpts{SeriesMonitored: boolPtr(false)})
+	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 1, "Monitored Series", 2025,
+		hierarchyEpisodeOpts{Monitored: boolPtr(false)})
+
+	total, rows, err := s.ListSeries(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListSeries: %v", err)
+	}
+	if total != 2 || len(rows) != 2 {
+		t.Fatalf("ListSeries = %d rows / total %d, want both series listed", len(rows), total)
+	}
+	byID := map[int64]SeriesRow{}
+	for _, row := range rows {
+		byID[row.SeriesID] = row
+	}
+	unmonitored, monitored := byID[1], byID[2]
+	if unmonitored.Monitored {
+		t.Error("series 1 Monitored = true, want false (its own column is 0)")
+	}
+	if unmonitored.EpisodeCount != 1 {
+		t.Errorf("series 1 episode_count = %d, want its monitored episode listed", unmonitored.EpisodeCount)
+	}
+	if !monitored.Monitored {
+		t.Error("series 2 Monitored = false, want true (its own column is 1)")
+	}
+	if monitored.EpisodeCount != 0 || monitored.SeasonCount != 0 {
+		t.Errorf("series 2 counts = %d episodes / %d seasons, want 0/0",
+			monitored.EpisodeCount, monitored.SeasonCount)
+	}
+
+	for id, want := range map[int64]bool{1: false, 2: true} {
+		row, found, err := s.SeriesByID(ctx, id, HierarchyFilter{})
+		if err != nil || !found {
+			t.Fatalf("SeriesByID(%d) = found %v, err %v", id, found, err)
+		}
+		if row.Monitored != want {
+			t.Errorf("SeriesByID(%d) Monitored = %v, want %v", id, row.Monitored, want)
+		}
+	}
+}
+
+// TestHideUnmonitoredDropsMoviesButNeverSeries pins the two halves of the SQL
+// filter: a movie is the unit and leaves the list, while a series is never
+// dropped — only its unmonitored episodes (and a season that has none) hide.
+func TestHideUnmonitoredDropsMoviesButNeverSeries(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+
+	hierarchyMovie(t, s, ctx, radarr, 1, "Kept Movie", "", 2001, "/media/movies/kept.mkv", EligibilityEligible)
+	hiddenMovie := hierarchyMovie(t, s, ctx, radarr, 2, "Hidden Movie", "", 2002, "/media/movies/hidden.mkv", EligibilityEligible)
+	setHierarchyMonitored(t, s, ctx, hiddenMovie, false)
+
+	hierarchyEpisode(t, s, ctx, sonarr, 7, 1, 1, "Mixed Series", 2005,
+		hierarchyEpisodeOpts{TargetFile: "/media/tv/s01e1.mkv"})
+	hierarchyEpisode(t, s, ctx, sonarr, 7, 1, 2, "Mixed Series", 2005,
+		hierarchyEpisodeOpts{TargetFile: "/media/tv/s01e2.mkv", Monitored: boolPtr(false)})
+
+	movieTotal, movies, err := s.ListMovies(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListMovies hidden: %v", err)
+	}
+	if movieTotal != 1 || len(movies) != 1 || movies[0].Title != "Kept Movie" {
+		t.Fatalf("hidden movies = %+v / total %d, want only Kept Movie", movies, movieTotal)
+	}
+	shownTotal, shownMovies, err := s.ListMovies(ctx, HierarchyFilter{IncludeUnmonitored: true})
+	if err != nil {
+		t.Fatalf("ListMovies shown: %v", err)
+	}
+	if shownTotal != 2 || len(shownMovies) != 2 {
+		t.Fatalf("shown movies = %d rows / total %d, want 2/2", len(shownMovies), shownTotal)
+	}
+
+	seriesTotal, seriesRows, err := s.ListSeries(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListSeries hidden: %v", err)
+	}
+	if seriesTotal != 1 || len(seriesRows) != 1 {
+		t.Fatalf("hidden series = %d rows / total %d, want the series still listed", len(seriesRows), seriesTotal)
+	}
+	if got := seriesRows[0]; got.EpisodeCount != 1 || got.SeasonCount != 1 || got.UnmonitoredEpisodeCount != 1 {
+		t.Errorf("hidden series counts = %d episodes / %d seasons / %d unmonitored, want 1/1/1",
+			got.EpisodeCount, got.SeasonCount, got.UnmonitoredEpisodeCount)
+	}
+	episodes, err := s.EpisodesForSeasonPage(ctx, 7, 1, 1, 50, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("EpisodesForSeasonPage hidden: %v", err)
+	}
+	if len(episodes) != 1 || episodes[0].EpisodeNumber != 1 {
+		t.Fatalf("hidden episode feed = %+v, want only episode 1", episodes)
+	}
+	seasons, err := s.SeasonsForSeries(ctx, 7, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("SeasonsForSeries hidden: %v", err)
+	}
+	if len(seasons) != 1 || seasons[0].EpisodeCount != seriesRows[0].EpisodeCount {
+		t.Fatalf("season count %+v disagrees with series episode_count %d",
+			seasons, seriesRows[0].EpisodeCount)
+	}
+	seasonTotal, err := s.SeasonEpisodeCount(ctx, 7, 1, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("SeasonEpisodeCount hidden: %v", err)
+	}
+	if seasonTotal != int64(seasons[0].EpisodeCount) {
+		t.Errorf("SeasonEpisodeCount = %d, season episode_count = %d, want agreement",
+			seasonTotal, seasons[0].EpisodeCount)
+	}
+
+	shownEpisodes, err := s.EpisodesForSeasonPage(ctx, 7, 1, 1, 50, HierarchyFilter{IncludeUnmonitored: true})
+	if err != nil {
+		t.Fatalf("EpisodesForSeasonPage shown: %v", err)
+	}
+	if len(shownEpisodes) != 2 {
+		t.Fatalf("shown episode feed = %d rows, want 2", len(shownEpisodes))
+	}
+	if shownEpisodes[1].Monitored {
+		t.Error("shown special reads Monitored = true, want its own false flag")
+	}
+	shownSeasonTotal, err := s.SeasonEpisodeCount(ctx, 7, 1, HierarchyFilter{IncludeUnmonitored: true})
+	if err != nil {
+		t.Fatalf("SeasonEpisodeCount shown: %v", err)
+	}
+	if shownSeasonTotal != 2 {
+		t.Errorf("shown SeasonEpisodeCount = %d, want 2", shownSeasonTotal)
+	}
+}
+
+// TestWorstVerdictIgnoresUnmonitoredEpisodes pins that the worst verdict is
+// ranked over monitored rows only: an unmonitored waiting_for_tags special
+// cannot outrank a monitored missing_target episode, and an unmonitored
+// missing_target cannot drag a monitored eligible one down.
+func TestWorstVerdictIgnoresUnmonitoredEpisodes(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+
+	hierarchyEpisode(t, s, ctx, sonarr, 1, 1, 1, "Ready Plus Noise", 2025,
+		hierarchyEpisodeOpts{Eligibility: EligibilityEligible})
+	hierarchyEpisode(t, s, ctx, sonarr, 1, 0, 1, "Ready Plus Noise", 2025,
+		hierarchyEpisodeOpts{Eligibility: EligibilityWaitingForTags, Monitored: boolPtr(false)})
+	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 1, "Missing Plus Noise", 2025,
+		hierarchyEpisodeOpts{Eligibility: EligibilityMissingTarget})
+	hierarchyEpisode(t, s, ctx, sonarr, 2, 1, 2, "Missing Plus Noise", 2025,
+		hierarchyEpisodeOpts{Eligibility: EligibilityWaitingForTags, Monitored: boolPtr(false)})
+
+	_, rows, err := s.ListSeries(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListSeries: %v", err)
+	}
+	want := map[string]string{
+		"Ready Plus Noise":   EligibilityEligible,
+		"Missing Plus Noise": EligibilityMissingTarget,
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("rows = %d, want %d", len(rows), len(want))
+	}
+	for _, row := range rows {
+		if row.Eligibility != want[row.Title] {
+			t.Errorf("%s eligibility = %q, want %q (unmonitored rows do not rank)",
+				row.Title, row.Eligibility, want[row.Title])
+		}
+	}
+}
+
+// TestDerivationTable is the seriesEligibility rule table. Every legal
+// (monitored, eligible) pair is covered, plus the impossible eligible > monitored
+// input: partial exists only when 0 < eligible < monitored, and zero monitored
+// episodes is always nothing_monitored.
+func TestDerivationTable(t *testing.T) {
+	cases := []struct {
+		name      string
+		eligible  int
+		monitored int
+		worst     string
+		want      string
+	}{
+		{"none monitored", 0, 0, EligibilityEligible, EligibilityNothingMonitored},
+		{"none monitored with a bad verdict", 0, 0, EligibilityWaitingForTags, EligibilityNothingMonitored},
+		{"one monitored none eligible", 0, 1, EligibilityEligible, EligibilityEligible},
+		{"one monitored none eligible waiting", 0, 1, EligibilityWaitingForTags, EligibilityWaitingForTags},
+		{"one monitored none eligible missing", 0, 1, EligibilityMissingTarget, EligibilityMissingTarget},
+		{"one of one", 1, 1, EligibilityMissingTarget, EligibilityEligible},
+		{"one of two", 1, 2, EligibilityWaitingForTags, EligibilityPartial},
+		{"one of two eligible worst", 1, 2, EligibilityEligible, EligibilityPartial},
+		{"two of three", 2, 3, EligibilityMissingTarget, EligibilityPartial},
+		{"none of three", 0, 3, EligibilityMissingTarget, EligibilityMissingTarget},
+		{"three of three", 3, 3, EligibilityEligible, EligibilityEligible},
+		{"impossible eligible above monitored", 2, 0, EligibilityEligible, EligibilityNothingMonitored},
+	}
+	for _, tc := range cases {
+		if got := seriesEligibility(tc.eligible, tc.monitored, tc.worst); got != tc.want {
+			t.Errorf("%s: seriesEligibility(%d, %d, %q) = %q, want %q",
+				tc.name, tc.eligible, tc.monitored, tc.worst, got, tc.want)
+		}
+		if tc.want == EligibilityPartial && !(tc.eligible > 0 && tc.eligible < tc.monitored) {
+			t.Errorf("%s: partial was produced outside 0 < eligible < monitored", tc.name)
+		}
+	}
+}
+
+// setHierarchyMonitored stamps the item's own monitored flag on a cache row, as
+// a sync pass would.
+func setHierarchyMonitored(t *testing.T, s *Store, ctx context.Context, id int64, monitored bool) {
+	t.Helper()
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache SET monitored = ? WHERE id = ?`, monitored, id); err != nil {
+		t.Fatalf("set monitored of row %d: %v", id, err)
 	}
 }
 
@@ -551,7 +930,7 @@ func TestSeasonsForSeriesAggregatesAndOrders(t *testing.T) {
 	hierarchyEpisode(t, s, ctx, sonarr, 7, 2, 1, "The Office", 2005,
 		hierarchyEpisodeOpts{TargetFile: "/media/tv/s02e1.mkv"})
 
-	seasons, err := s.SeasonsForSeries(ctx, 7)
+	seasons, err := s.SeasonsForSeries(ctx, 7, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("SeasonsForSeries: %v", err)
 	}
@@ -594,7 +973,7 @@ func TestEpisodesForSeasonExcludesOtherSeasonsAndSeries(t *testing.T) {
 		}
 	}
 
-	rows, err := s.EpisodesForSeason(ctx, 1, 1)
+	rows, err := s.EpisodesForSeason(ctx, 1, 1, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("EpisodesForSeason: %v", err)
 	}
@@ -618,7 +997,7 @@ func TestEpisodesForSeasonOrdersByEpisodeNumber(t *testing.T) {
 			hierarchyEpisodeOpts{EpisodeTitle: fmt.Sprintf("Ep %d", episode)})
 	}
 
-	rows, err := s.EpisodesForSeason(ctx, 4, 1)
+	rows, err := s.EpisodesForSeason(ctx, 4, 1, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("EpisodesForSeason: %v", err)
 	}
@@ -639,14 +1018,14 @@ func TestEpisodesForSeasonCapsAtSeasonMaxRows(t *testing.T) {
 	s, ctx, sonarr := hierarchyStore(t)
 	seedHierarchy(t, s.DB, sonarr, 1, LibrarySeasonMaxRows+1)
 
-	rows, err := s.EpisodesForSeason(ctx, 1, 1)
+	rows, err := s.EpisodesForSeason(ctx, 1, 1, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("EpisodesForSeason: %v", err)
 	}
 	if len(rows) != LibrarySeasonMaxRows {
 		t.Fatalf("rows = %d, want the cap %d", len(rows), LibrarySeasonMaxRows)
 	}
-	total, err := s.SeasonEpisodeCount(ctx, 1, 1)
+	total, err := s.SeasonEpisodeCount(ctx, 1, 1, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("SeasonEpisodeCount: %v", err)
 	}
@@ -661,7 +1040,7 @@ func TestEpisodesForSeasonPagePagesInsideOneSeason(t *testing.T) {
 	s, ctx, sonarr := hierarchyStore(t)
 	seedHierarchy(t, s.DB, sonarr, 1, 10)
 
-	rows, err := s.EpisodesForSeasonPage(ctx, 1, 1, 2, 3)
+	rows, err := s.EpisodesForSeasonPage(ctx, 1, 1, 2, 3, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("EpisodesForSeasonPage: %v", err)
 	}
@@ -736,7 +1115,7 @@ func TestSeriesByIDReportsFound(t *testing.T) {
 	s, ctx, sonarr := hierarchyStore(t)
 	hierarchyEpisode(t, s, ctx, sonarr, 42, 1, 1, "Found Me", 2005, hierarchyEpisodeOpts{})
 
-	row, found, err := s.SeriesByID(ctx, 42)
+	row, found, err := s.SeriesByID(ctx, 42, HierarchyFilter{})
 	if err != nil {
 		t.Fatalf("SeriesByID(42): %v", err)
 	}
@@ -744,7 +1123,7 @@ func TestSeriesByIDReportsFound(t *testing.T) {
 		t.Fatalf("SeriesByID(42) = %+v found=%v, want Found Me with 1 episode", row, found)
 	}
 
-	if _, found, err := s.SeriesByID(ctx, 99); err != nil {
+	if _, found, err := s.SeriesByID(ctx, 99, HierarchyFilter{}); err != nil {
 		t.Fatalf("SeriesByID(99): %v", err)
 	} else if found {
 		t.Fatal("SeriesByID(99) reported found")
@@ -776,13 +1155,13 @@ func TestHierarchyReadsDoNotWriteArrMirror(t *testing.T) {
 	if _, _, err := s.ListSeries(ctx, HierarchyFilter{}); err != nil {
 		t.Fatalf("ListSeries: %v", err)
 	}
-	if _, _, err := s.SeriesByID(ctx, 1); err != nil {
+	if _, _, err := s.SeriesByID(ctx, 1, HierarchyFilter{}); err != nil {
 		t.Fatalf("SeriesByID: %v", err)
 	}
-	if _, err := s.SeasonsForSeries(ctx, 1); err != nil {
+	if _, err := s.SeasonsForSeries(ctx, 1, HierarchyFilter{}); err != nil {
 		t.Fatalf("SeasonsForSeries: %v", err)
 	}
-	if _, err := s.EpisodesForSeason(ctx, 1, 1); err != nil {
+	if _, err := s.EpisodesForSeason(ctx, 1, 1, HierarchyFilter{}); err != nil {
 		t.Fatalf("EpisodesForSeason: %v", err)
 	}
 
@@ -1097,9 +1476,11 @@ func seedHierarchy(tb testing.TB, db *sql.DB, instanceID int64, seriesCount, epi
 		`INSERT INTO arr_library_cache
 		 (arr_instance_id, media_type, external_item_id, series_id, title, original_title,
 		  year, season_number, episode_number, episode_title, media_folder_path,
-		  target_file_path, matches_target_tags, eligibility_status, video_codec, updated_at)
+		  target_file_path, matches_target_tags, eligibility_status, monitored,
+		  series_monitored, video_codec, updated_at)
 		 VALUES (?, 'episode', ?, ?, ?, '', 2005, 1, ?, ?, '/media/tv/seed',
-		         '/media/tv/seed/e.mkv', 1, 'eligible', 'hevc', '2026-01-02 03:04:05')`)
+		         '/media/tv/seed/e.mkv', 1, 'eligible', 1, 1, 'hevc',
+		         '2026-01-02 03:04:05')`)
 	if err != nil {
 		tb.Fatalf("prepare seed: %v", err)
 	}

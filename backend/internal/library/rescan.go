@@ -160,7 +160,7 @@ func (s *Service) handleSeriesRescan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	series, found, err := s.store.SeriesByID(ctx, seriesID)
+	series, found, err := s.store.SeriesByID(ctx, seriesID, hierarchyShowAll)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the series")
 		return

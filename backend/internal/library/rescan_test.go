@@ -971,7 +971,7 @@ func TestLibraryRescanSeriesRereadsEveryEpisode(t *testing.T) {
 		t.Errorf("Dark's episode changed by a rescan of series 3: %+v -> %+v", before[51], after[51])
 	}
 
-	aggregate, found, err := env.db.SeriesByID(context.Background(), 3)
+	aggregate, found, err := env.db.SeriesByID(context.Background(), 3, hierarchyShowAll)
 	if err != nil || !found {
 		t.Fatalf("SeriesByID(3) = (found=%v, err=%v)", found, err)
 	}

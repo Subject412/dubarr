@@ -153,6 +153,12 @@ func writeError(w http.ResponseWriter, status int, message string) {
 // page. Every route below is a pure read of arr_library_cache — the mirror is
 // written by arrsync, never by the Library screen.
 
+// hierarchyShowAll is the hierarchy filter the routes pass while the per-product
+// visibility setting is not yet wired in (the store's zero value hides
+// unmonitored rows). Every row is listed, exactly as 0.8 did, until the setting
+// replaces this value with one read per request.
+var hierarchyShowAll = store.HierarchyFilter{IncludeUnmonitored: true}
+
 // The hierarchy query parser's failures. Each maps to one documented 400 code;
 // a bad page/size/value is never silently clamped into something else.
 var (
@@ -374,7 +380,7 @@ func (s *Service) handleSeriesByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	row, found, err := s.store.SeriesByID(r.Context(), seriesID)
+	row, found, err := s.store.SeriesByID(r.Context(), seriesID, hierarchyShowAll)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
@@ -397,14 +403,14 @@ func (s *Service) handleSeriesSeasons(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only an unknown series is a 404: a known series with no cached seasons
 	// answers an empty list, because the series does exist.
-	if _, found, err := s.store.SeriesByID(r.Context(), seriesID); err != nil {
+	if _, found, err := s.store.SeriesByID(r.Context(), seriesID, hierarchyShowAll); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
 	} else if !found {
 		writeSeriesNotFound(w)
 		return
 	}
-	seasons, err := s.store.SeasonsForSeries(r.Context(), seriesID)
+	seasons, err := s.store.SeasonsForSeries(r.Context(), seriesID, hierarchyShowAll)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
@@ -439,7 +445,7 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 		writeSeriesNotFound(w)
 		return
 	}
-	if _, found, err := s.store.SeriesByID(r.Context(), seriesID); err != nil {
+	if _, found, err := s.store.SeriesByID(r.Context(), seriesID, hierarchyShowAll); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
 	} else if !found {
@@ -451,12 +457,12 @@ func (s *Service) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request) {
 		writeHierarchyError(w, err)
 		return
 	}
-	total, err := s.store.SeasonEpisodeCount(r.Context(), seriesID, season)
+	total, err := s.store.SeasonEpisodeCount(r.Context(), seriesID, season, hierarchyShowAll)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return
 	}
-	rows, err := s.store.EpisodesForSeasonPage(r.Context(), seriesID, season, page, pageSize)
+	rows, err := s.store.EpisodesForSeasonPage(r.Context(), seriesID, season, page, pageSize, hierarchyShowAll)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library")
 		return

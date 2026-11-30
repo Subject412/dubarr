@@ -942,7 +942,7 @@ func BenchmarkListSeries12k(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		total, rows, err := st.ListSeries(context.Background(),
-			store.HierarchyFilter{Page: 1, PageSize: store.LibraryPageMaxLimit})
+			store.HierarchyFilter{Page: 1, PageSize: store.LibraryPageMaxLimit, IncludeUnmonitored: true})
 		if err != nil {
 			b.Fatalf("ListSeries: %v", err)
 		}

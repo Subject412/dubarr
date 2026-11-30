@@ -395,8 +395,9 @@ func (s *Store) SeriesByID(ctx context.Context, seriesID int64, f HierarchyFilte
 
 // SeasonsForSeries aggregates one series' seasons in SQL, ordered numerically
 // (season 10 after season 2, which a lexical TEXT sort would get wrong). While
-// hiding unmonitored episodes, a season with none listed disappears; its
-// unmonitored count is still reported so the payload can say what it omits.
+// hiding unmonitored episodes, the HAVING clause drops a season with none
+// listed, so it is absent from the payload — only the series-level unmonitored
+// count survives, and the season view cannot report what it omitted.
 func (s *Store) SeasonsForSeries(ctx context.Context, seriesID int64, f HierarchyFilter) ([]SeasonRow, error) {
 	episodeCount := "COUNT(*)"
 	fileCount := `SUM(CASE WHEN c.target_file_path IS NOT NULL AND c.target_file_path <> ''

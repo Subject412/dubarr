@@ -26,8 +26,8 @@ import {
 } from '../lib/hooks'
 import { settingsHelp } from '../lib/settings-help'
 import { settingsSection, settingsSectionId } from '../lib/settings-sections'
-import { NumberField, SectionForm } from '../pages/Settings'
 import { ArrRoots } from './ArrRoots'
+import { NumberField, SectionForm } from './SettingsSection'
 import { Alert, Badge, Button, Card, Field, Input, Toggle } from './ui'
 
 const ARR_KINDS: readonly ArrConnectionKind[] = ['radarr', 'sonarr']

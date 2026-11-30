@@ -877,11 +877,10 @@ func (p *Poller) readPollInterval(ctx context.Context, kind, key string) pollInt
 }
 
 // applyPollIntervals re-reads both products' cadences and folds the valid ones
-// into the last known-good map. A missing section leaves the previous cadence,
-// an unreadable or non-positive one is logged once per continuous problem
-// (naming the section) and also leaves it. It returns the wake cadence: the
-// shorter of the two, so the loop's timer is never slower than the fastest
-// product.
+// into the last known-good map. A missing, unreadable or non-positive section
+// is logged once per continuous problem (naming the section) and leaves that
+// kind's previous cadence. It returns the wake cadence: the shorter of the two,
+// so the loop's timer is never slower than the fastest product.
 func (p *Poller) applyPollIntervals(ctx context.Context, warned map[string]string) time.Duration {
 	for _, read := range p.readPollIntervals(ctx) {
 		prev := p.kindInterval(read.kind)
@@ -892,8 +891,11 @@ func (p *Poller) applyPollIntervals(ctx context.Context, warned map[string]strin
 				warned[read.kind] = "read"
 			}
 		case !read.found:
-			// Absent section: nothing was configured for this kind.
-			warned[read.kind] = ""
+			if warned[read.kind] != "absent" {
+				p.logf("arrsync: %s section is not configured (keeping the %v %s poll interval)",
+					read.key, prev, read.kind)
+				warned[read.kind] = "absent"
+			}
 		case read.interval <= 0:
 			if warned[read.kind] != "value" {
 				p.logf("arrsync: %s poll_interval_sec is not positive (%d s), keeping the %v %s poll interval",

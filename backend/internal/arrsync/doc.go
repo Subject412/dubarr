@@ -13,8 +13,11 @@
 // re-encrypted into arr_instances.api_key_enc, so the cache's foreign key has a
 // real instance row without duplicating key storage. Keys are never logged.
 //
-// The background loop runs every settings arr.options.poll_interval_sec
-// (settled default 300 s, PLAN.md "arr sync manual + 5-min poll"). A pass never
-// stops the loop: per-instance and per-pass panics are recovered and logged,
-// and a failed instance leaves its previous cache intact.
+// The background loop wakes at the shorter of the two per-product cadences,
+// settings arr.radarr.options and arr.sonarr.options (settled default 300 s,
+// PLAN.md "arr sync manual + 5-min poll"). One wake timer serves both kinds: on
+// each wake only the kinds whose own interval has elapsed are passed, so a slow
+// product is never read by the fast product's wake. A pass never stops the
+// loop: per-instance and per-pass panics are recovered and logged, and a failed
+// instance leaves its previous cache intact.
 package arrsync

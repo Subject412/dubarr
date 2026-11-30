@@ -492,14 +492,25 @@ Contract:
 - `ParseResult` gains `SeasonNumbers []int`, `EpisodeNumbers []int`,
   `ReleaseType string`, `MultiEpisode bool`.
 - `parseWire.ParsedEpisodeInfo` gains `seasonNumbers`, `episodeNumbers`,
-  `releaseType`, `fullSeason`; keep the singular fields. Normalise:
-  `EpisodeNumbers` empty + singular > 0 → `[singular]`; same for seasons.
+  `releaseType`, `fullSeason`; keep the singular fields. Normalise both ways,
+  because live Sonarr sends **arrays only**, even for one episode
+  (`seasonNumbers:[1], episodeNumbers:[1]`, no singular keys):
+  - arrays empty + singular > 0 → `[singular]`, same for seasons;
+  - a **single-element** array fills the singular value, including a real `0`
+    (so `S00E01` reads season 0, episode 1);
+  - more than one element leaves the singular value `0`, so a multi can never
+    look like episode 1.
+  Without the second direction the existing readers (`identityFromParse`,
+  `ExactLibraryMatches`) see no coordinates on every real episode.
 - `MultiEpisode = len(EpisodeNumbers) > 1 || len(SeasonNumbers) > 1 ||
-  FullSeason || releaseType ∈ {multi, season, series, partialSeason,
-  multiSeason, seasonExtra, splitEpisode}`. `single` and an unknown type with
-  one episode are not multi.
-- The mock emits both singular and array fields, plus `releaseType`/`fullSeason`
-  knobs.
+  FullSeason || releaseType ∈ {multiEpisode, seasonPack, multiSeasonPack}` —
+  the values the wire actually sends, plus `isPartialSeason`/`isMultiSeason`/
+  `isSeasonExtra`/`isSplitEpisode` when the payload carries them.
+  `singleEpisode` and an unknown type with one episode are not multi.
+- The mock emits **one shape per fixture** — arrays (the lab shape) or the
+  singular pair — plus `releaseType`/`fullSeason` knobs. Array-wins-over-singular
+  precedence is covered by an in-package table test of the normaliser, not by a
+  fake that never sends both.
 
 Tests first: `TestParseSonarrKeepsEpisodeNumberArrays`,
 `TestParseSonarrMultiEpisodeFlagsRelease`,

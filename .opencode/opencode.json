@@ -111,7 +111,7 @@
     },
     "tester": {
       "model": "opencode-go/beam-free",
-      "steps": 100
+      "steps": 200
     }
   }
 }

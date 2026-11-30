@@ -30,9 +30,20 @@ type ParseResponse struct {
 	SeriesTitle string `json:"series_title,omitempty"`
 	SeriesYear  int    `json:"series_year,omitempty"`
 	// SeasonNumber and EpisodeNumber feed Sonarr's parsedEpisodeInfo
-	// coordinates (season 0 is a real season: specials).
+	// coordinates (season 0 is a real season: specials). They are the older
+	// single-episode shape; a fixture naming the arrays below emits those
+	// instead, because that is what a multi-episode payload reports.
 	SeasonNumber  int `json:"season_number,omitempty"`
 	EpisodeNumber int `json:"episode_number,omitempty"`
+	// SeasonNumbers and EpisodeNumbers feed Sonarr's parsedEpisodeInfo
+	// arrays: S01E01E02 reports seasonNumbers [1], episodeNumbers [1,2].
+	SeasonNumbers  []int `json:"season_numbers,omitempty"`
+	EpisodeNumbers []int `json:"episode_numbers,omitempty"`
+	// ReleaseType and FullSeason feed Sonarr's parsedEpisodeInfo release
+	// shape: "multiEpisode" for a multi-episode release, "single" otherwise,
+	// and fullSeason for a whole-season pack.
+	ReleaseType string `json:"release_type,omitempty"`
+	FullSeason  bool   `json:"full_season,omitempty"`
 	// TmdbID, TvdbID and ImdbID are written inside the resolved movie/series
 	// object, never at the top level: the top-level title is the echoed
 	// release name, which identifies nothing.
@@ -98,12 +109,32 @@ func (s *Server) serveParse(kind Kind, resp ParseResponse) http.HandlerFunc {
 		}
 		if resp.SeriesTitle != "" || resp.TvdbID > 0 || resp.ImdbID != "" {
 			if resp.SeriesTitle != "" {
-				body["parsedEpisodeInfo"] = map[string]any{
-					"seriesTitle":   resp.SeriesTitle,
-					"year":          resp.SeriesYear,
-					"seasonNumber":  resp.SeasonNumber,
-					"episodeNumber": resp.EpisodeNumber,
+				info := map[string]any{
+					"seriesTitle": resp.SeriesTitle,
+					"year":        resp.SeriesYear,
 				}
+				// A multi-episode payload reports the coordinate arrays and no
+				// singular keys (confirmed on the lab: S01E01E02 →
+				// seasonNumbers [1], episodeNumbers [1,2], releaseType
+				// "multiEpisode"). A single-episode payload reports the
+				// singular pair, so the fixture decides which shape is sent.
+				if len(resp.SeasonNumbers) > 0 {
+					info["seasonNumbers"] = resp.SeasonNumbers
+				} else {
+					info["seasonNumber"] = resp.SeasonNumber
+				}
+				if len(resp.EpisodeNumbers) > 0 {
+					info["episodeNumbers"] = resp.EpisodeNumbers
+				} else {
+					info["episodeNumber"] = resp.EpisodeNumber
+				}
+				if resp.ReleaseType != "" {
+					info["releaseType"] = resp.ReleaseType
+				}
+				if resp.FullSeason {
+					info["fullSeason"] = true
+				}
+				body["parsedEpisodeInfo"] = info
 			}
 			series := map[string]any{"title": resp.SeriesTitle, "year": resp.SeriesYear}
 			if resp.TvdbID > 0 {

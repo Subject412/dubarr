@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -356,6 +357,166 @@ func TestParseSonarrRetainsSeriesTvdbID(t *testing.T) {
 	}
 	if res.SeasonNumber != 1 || res.EpisodeNumber != 2 {
 		t.Errorf("coordinates = S%dE%d, want S1E2", res.SeasonNumber, res.EpisodeNumber)
+	}
+}
+
+// TestParseSonarrKeepsEpisodeNumberArrays pins the multi-episode shape a modern
+// Sonarr reports: the coordinates arrive as arrays, with no singular keys
+// (confirmed on the lab: S01E01E02 → seasonNumbers [1], episodeNumbers [1,2],
+// releaseType "multiEpisode"). The arrays are the authority, so the singular
+// fields stay 0 and MultiEpisode is set.
+func TestParseSonarrKeepsEpisodeNumberArrays(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "The Expanse",
+			SeriesYear:     2015,
+			SeasonNumbers:  []int{1},
+			EpisodeNumbers: []int{1, 2},
+			ReleaseType:    "multiEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "The.Expanse.S01E01E02.1080p.WEB-DL")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !slices.Equal(res.SeasonNumbers, []int{1}) {
+		t.Errorf("SeasonNumbers = %v, want [1]", res.SeasonNumbers)
+	}
+	if !slices.Equal(res.EpisodeNumbers, []int{1, 2}) {
+		t.Errorf("EpisodeNumbers = %v, want [1 2]", res.EpisodeNumbers)
+	}
+	if res.ReleaseType != "multiEpisode" {
+		t.Errorf("ReleaseType = %q, want multiEpisode", res.ReleaseType)
+	}
+	if !res.MultiEpisode {
+		t.Error("MultiEpisode = false, want true for S01E01E02")
+	}
+	// The payload carries no singular keys, so nothing is invented for them.
+	if res.SeasonNumber != 0 || res.EpisodeNumber != 0 {
+		t.Errorf("singular coordinates = S%dE%d, want 0/0 when only arrays are reported", res.SeasonNumber, res.EpisodeNumber)
+	}
+}
+
+// TestParseSonarrMultiEpisodeFlagsRelease pins the multi rule: more than one
+// episode, more than one season, a full-season pack, or one of the release
+// types that names a multi-episode release. "single" and an unknown type with
+// one episode are not multi.
+func TestParseSonarrMultiEpisodeFlagsRelease(t *testing.T) {
+	cases := []struct {
+		name string
+		fx   arrmock.ParseResponse
+		want bool
+	}{
+		{name: "two episodes", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1, 2}}, want: true},
+		{name: "two seasons", fx: arrmock.ParseResponse{SeasonNumbers: []int{1, 2}, EpisodeNumbers: []int{1}}, want: true},
+		{name: "full season pack", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, FullSeason: true}, want: true},
+		{name: "releaseType multi", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "multi"}, want: true},
+		{name: "releaseType season", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "season"}, want: true},
+		{name: "releaseType series", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "series"}, want: true},
+		{name: "releaseType partialSeason", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "partialSeason"}, want: true},
+		{name: "releaseType multiSeason", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "multiSeason"}, want: true},
+		{name: "releaseType seasonExtra", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "seasonExtra"}, want: true},
+		{name: "releaseType splitEpisode", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "splitEpisode"}, want: true},
+		{name: "releaseType single", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "single"}, want: false},
+		{name: "unknown release type", fx: arrmock.ParseResponse{SeasonNumbers: []int{1}, EpisodeNumbers: []int{1}, ReleaseType: "somethingElse"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tc.fx.SeriesTitle = "The Expanse"
+			tc.fx.SeriesYear = 2015
+			srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: tc.fx})
+			defer srv.Close()
+
+			c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("NewSonarrClient: %v", err)
+			}
+			res, err := c.Parse(ctx, "The.Expanse.S01E01.1080p.WEB-DL")
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if res.MultiEpisode != tc.want {
+				t.Errorf("MultiEpisode = %v, want %v (releaseType %q)", res.MultiEpisode, tc.want, res.ReleaseType)
+			}
+		})
+	}
+}
+
+// TestParseSonarrSingleEpisodeFromSingularFields pins the older single-episode
+// payload: only the singular pair is reported, so each array is normalised from
+// its singular coordinate and the release stays single.
+func TestParseSonarrSingleEpisodeFromSingularFields(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:   "The Expanse",
+			SeriesYear:    2015,
+			SeasonNumber:  1,
+			EpisodeNumber: 2,
+			ReleaseType:   "single",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "The.Expanse.S01E02.1080p.WEB-DL")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !slices.Equal(res.SeasonNumbers, []int{1}) {
+		t.Errorf("SeasonNumbers = %v, want [1] from the singular season", res.SeasonNumbers)
+	}
+	if !slices.Equal(res.EpisodeNumbers, []int{2}) {
+		t.Errorf("EpisodeNumbers = %v, want [2] from the singular episode", res.EpisodeNumbers)
+	}
+	if res.SeasonNumber != 1 || res.EpisodeNumber != 2 {
+		t.Errorf("singular coordinates = S%dE%d, want S1E2", res.SeasonNumber, res.EpisodeNumber)
+	}
+	if res.ReleaseType != "single" {
+		t.Errorf("ReleaseType = %q, want single", res.ReleaseType)
+	}
+	if res.MultiEpisode {
+		t.Error("MultiEpisode = true, want false for S01E02")
+	}
+}
+
+// TestParseRadarrHasNoEpisodeCoordinates pins that a movie parse carries no
+// episode coordinates and is never multi: Radarr reports parsedMovieInfo, and
+// no array or release type is invented for it.
+func TestParseRadarrHasNoEpisodeCoordinates(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001, Quality: "Bluray-1080p"},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewRadarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRadarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Shrek.2001.1080p.BluRay.x264-GRP")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(res.SeasonNumbers) != 0 || len(res.EpisodeNumbers) != 0 {
+		t.Errorf("coordinates = %v/%v, want none for a movie", res.SeasonNumbers, res.EpisodeNumbers)
+	}
+	if res.ReleaseType != "" {
+		t.Errorf("ReleaseType = %q, want empty for a movie", res.ReleaseType)
+	}
+	if res.MultiEpisode {
+		t.Error("MultiEpisode = true, want false for a movie")
 	}
 }
 

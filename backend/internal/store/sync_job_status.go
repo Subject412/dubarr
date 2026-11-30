@@ -80,6 +80,20 @@ var syncJobTransitions = map[SyncJobStatus][]SyncJobStatus{
 	SyncJobCancelled: nil,
 }
 
+// SyncJobTerminalStatuses returns every status with no outgoing move in
+// syncJobTransitions, in declaration order. It is the one derivation of "this
+// job is finished", so History's SQL subset cannot drift from the transition
+// table: a status that gains a move stops being terminal here too.
+func SyncJobTerminalStatuses() []SyncJobStatus {
+	var out []SyncJobStatus
+	for _, status := range syncJobStatusOrder {
+		if len(syncJobTransitions[status]) == 0 {
+			out = append(out, status)
+		}
+	}
+	return out
+}
+
 // CanTransitionSyncJob reports whether a row may move from -> to. A self-move,
 // an unknown status and any undeclared pair are false.
 func CanTransitionSyncJob(from, to SyncJobStatus) bool {

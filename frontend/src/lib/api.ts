@@ -654,6 +654,26 @@ function hierarchyQueryString(query: LibraryHierarchyQuery): string {
   return qs ? `?${qs}` : ''
 }
 
+/**
+ * The keyset query both history reads share. `before_id` is only sent when it
+ * is a real cursor: 0 is the hooks' "first page" sentinel, not a valid
+ * parameter (the server rejects it with 400).
+ */
+function historyQueryString(query: HistoryQuery): string {
+  const params = new URLSearchParams()
+  if (query.limit != null) params.set('limit', String(query.limit))
+  if (query.before_id != null && query.before_id > 0) {
+    params.set('before_id', String(query.before_id))
+  }
+  if (query.status) params.set('status', query.status)
+  if (query.library_cache_id != null) {
+    params.set('library_cache_id', String(query.library_cache_id))
+  }
+  if (query.series_id != null) params.set('series_id', String(query.series_id))
+  const qs = params.toString()
+  return qs ? `?${qs}` : ''
+}
+
 export type QueueTransition = {
   id: number
   status: string
@@ -1216,6 +1236,74 @@ export type MuxQueueResponse = {
   items: MuxQueueItem[]
 }
 
+// --- History (#199) ----------------------------------------------------------
+//
+// History is a read-only projection of terminal rows Dubarr already owns: one
+// extraction event per finished donor file, one mux event per finished sync
+// job. Renames and file moves are not Dubarr history — they live in
+// Radarr/Sonarr's own History and are reached by a base-URL link. `before_id` is
+// an exclusive keyset cursor; `next_before_id` is omitted on the last page.
+
+/** One finished (completed or failed) donor extraction. */
+export type ExtractionHistoryItem = {
+  id: number
+  status: 'completed' | 'failed'
+  donor_filename: string
+  media_title: string
+  media_type: string
+  media_year: number
+  season_number?: number | null
+  episode_number?: number | null
+  /** The languages the extraction archived; empty for a legacy row with no parseable selection. */
+  languages: string[]
+  track_count: number
+  error_message?: string
+  created_at: string
+  finished_at: string
+}
+
+/** One terminal (completed, failed or cancelled) mux job. */
+export type MuxHistoryItem = {
+  id: number
+  status: 'completed' | 'failed' | 'cancelled'
+  media_title: string
+  media_type: string
+  media_year: number
+  season_number?: number | null
+  episode_number?: number | null
+  target_filename: string
+  language: string
+  language_name: string
+  calculated_offset_ms: number
+  verdict: string
+  precision_ms: number
+  output_path?: string
+  error_message?: string
+  /** The server-owned terminal sentence: a cancellation cause or the recorded error. */
+  reason: string
+  origin_donor_filename?: string
+  created_at: string
+  finished_at: string
+}
+
+/** One keyset page; `next_before_id` is absent when there is no next page. */
+export type HistoryPage<T> = {
+  items: T[]
+  next_before_id?: number
+}
+
+/** The shared query surface of both history reads. */
+export type HistoryQuery = {
+  limit?: number
+  /** Exclusive cursor: rows with `id < before_id`. */
+  before_id?: number
+  status?: string
+  /** One Radarr movie cache row, or one episode cache row. */
+  library_cache_id?: number
+  /** Every episode file of one Sonarr series. */
+  series_id?: number
+}
+
 export type CreateSyncJobBody = {
   vault_track_id: number
   target_library_cache_id: number
@@ -1473,6 +1561,14 @@ export const api = {
   syncJob: (id: number) => request<SyncJob>(`/api/sync/jobs/${id}`),
   /** The Mux Queue: the five live states plus undismissed failed rows, oldest first. */
   muxQueue: () => request<MuxQueueResponse>('/api/sync/queue'),
+  /** Terminal donor extractions, newest id first; one keyset page at a time. */
+  historyExtractions: (query: HistoryQuery = {}) =>
+    request<HistoryPage<ExtractionHistoryItem>>(
+      `/api/history/extractions${historyQueryString(query)}`,
+    ),
+  /** Terminal mux jobs, newest id first; one keyset page at a time. */
+  historyMuxes: (query: HistoryQuery = {}) =>
+    request<HistoryPage<MuxHistoryItem>>(`/api/history/muxes${historyQueryString(query)}`),
   /**
    * Records the operator's durable start request for a parked job. The worker
    * picks the marker up on its next pass, so the click survives a restart.

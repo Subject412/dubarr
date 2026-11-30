@@ -36,6 +36,7 @@ const navItems: NavItem[] = [
   { to: '/vault', label: 'Library', icon: '♫', hint: 'M3' },
   { to: '/donors', label: 'Donor Queue', icon: '✓' },
   { to: '/mux', label: 'Mux Queue', icon: '⇄' },
+  { to: '/history', label: 'History', icon: '◷' },
   { to: '/library/radarr', label: 'Radarr', icon: '▤' },
   { to: '/library/sonarr', label: 'Sonarr', icon: '▥' },
   { to: '/sync', label: 'Sync Studio', icon: '◉', hint: 'M5' },

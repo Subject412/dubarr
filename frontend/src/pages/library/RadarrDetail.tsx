@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { Alert, Card, PageHeader, Spinner } from '../../components/ui'
 import { ArrActions } from '../../components/library/ArrActions'
 import { EligibilityBadge } from '../../components/library/EligibilityBadge'
+import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, type LibraryMovieResource } from '../../lib/api'
 import { useArrConnections, useLibraryMovie } from '../../lib/hooks'
 import { basename, eligibilityLabel, relativeTime } from '../../lib/library'
@@ -150,6 +151,9 @@ export function RadarrDetailPage() {
       <Card>
         <MovieFacts movie={data} />
       </Card>
+      <div className="mt-4">
+        <PerFileHistory libraryCacheId={movieId} />
+      </div>
     </div>
   )
 }

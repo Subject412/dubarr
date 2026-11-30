@@ -21,8 +21,8 @@ import { queryKeys } from '../../lib/hooks'
  * Search, Interactive Search, Preview Rename, Manage Files, Edit and Delete.
  * Every one of those writes to the arr, and ADR-0014 / ADR-0025 keep Dubarr's
  * mirror read-only. Each would need its own issue and, for the writing ones, an
- * ADR amendment. History is #199 and is not rendered before it lands either —
- * no placeholder.
+ * ADR amendment. History (#199) has landed, but it is a read-only ledger below
+ * the facts card, not an action: nothing here starts, retries or dismisses it.
  */
 export function ArrActions({
   kind,

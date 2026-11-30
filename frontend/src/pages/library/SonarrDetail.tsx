@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Alert, Card, PageHeader, Spinner } from '../../components/ui'
 import { ArrActions } from '../../components/library/ArrActions'
 import { EligibilityBadge } from '../../components/library/EligibilityBadge'
+import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, api } from '../../lib/api'
 import { useArrConnections } from '../../lib/hooks'
 import { eligibilityLabel, relativeTime } from '../../lib/library'
@@ -147,6 +148,9 @@ export function SonarrDetailPage() {
           </Fact>
         </dl>
       </Card>
+      <div className="mt-4">
+        <PerFileHistory seriesId={seriesId} />
+      </div>
     </div>
   )
 }

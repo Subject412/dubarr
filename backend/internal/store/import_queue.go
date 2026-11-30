@@ -128,6 +128,12 @@ type ImportTrackSelection struct {
 	// ReuseVaultTrackID is the audio_tracks.id the worker reuses when the
 	// vault already holds this language; 0 means extract it.
 	ReuseVaultTrackID int64 `json:"reuse_vault_track_id"`
+	// ReplaceVaultTrackID is the audio_tracks.id an operator-initiated
+	// upgrade replaces in place (ADR-0015). It is extracted like an ordinary
+	// track, not reused: the vault hook swaps the archived bytes and keeps the
+	// row's identity. 0 means no replacement. JSON-only, like the fields
+	// above: import_queue has no per-track column.
+	ReplaceVaultTrackID int64 `json:"replace_vault_track_id"`
 }
 
 // ImportApproval is the intent one approval records on a queue row. Approve no
@@ -268,6 +274,12 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 	for _, track := range tracks {
 		if track.StreamIndex < 0 {
 			return fmt.Errorf("stream index must not be negative")
+		}
+		// Extraction skips a reuse entry but the vault hook replaces only what
+		// was extracted, so an entry naming both would silently write nothing
+		// and still birth a job from a track it never touched.
+		if track.ReuseVaultTrackID > 0 && track.ReplaceVaultTrackID > 0 {
+			return fmt.Errorf("track %d cannot both reuse and replace vault audio", track.StreamIndex)
 		}
 		chosen := strings.TrimSpace(track.LangISO2)
 		if chosen == "" {

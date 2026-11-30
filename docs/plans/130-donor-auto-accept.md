@@ -329,14 +329,23 @@ Preview response:
 
 - 409/404 refusals: row not pending, no match, target missing, series donor,
   no vault track for that language, stream absent from the donor, stream
-  untagged without confirmation.
+  untagged without confirmation, a commentary stream, a stream in a language
+  the donor policy rejects, or a duplicate-language stream that another track
+  already wins.
 - `mux` is true only when the target lacks the language **and** the language is
   in `target_languages`. When the target already carries it, the upgrade is
   archive-only and `affected_targets` lists the completed jobs that muxed the
   old track; re-muxing those is out of scope.
-- `preview_hash = sha256(queue_id | old_track_id | stream_index | language |
-  old_sha256 | target_path)`. `POST` recomputes it from current state and
-  answers 409 on a mismatch (the file, track, or match changed since preview).
+- `preview_hash = sha256(queue_id \0 old_track_id \0 stream_index \0 language
+  \0 old_sha256 \0 target_path \0 mux
+  \0 new_codec \0 new_channels \0 new_bitrate_bps \0 new_size \0 new_mtime)`.
+  Fields are NUL-joined, so a target path containing `|` cannot shift a field
+  boundary. `POST` recomputes it from current state and answers 409 on a
+  mismatch (the file, track, match, or donor changed since preview). `mux` and
+  the `new_*` descriptors are inputs because otherwise a target that gained or
+  lost the language between preview and approval could flip archive-only↔mux
+  without a 409; the donor's observed size and mtime are the donor stamp, and
+  they catch a donor rewritten in place with identical descriptors.
 - `POST` body: `{"stream_index":1,"language":"pl","preview_hash":"…"}`.
   On success it writes the approval with `ReplaceVaultTrackID = old.track_id`,
   `ReuseVaultTrackID = 0`, `Mux = preview.mux`, and

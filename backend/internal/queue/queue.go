@@ -82,6 +82,8 @@ type Service struct {
 //	POST /api/queue/{id}/approve    pending_approval -> extracting with an
 //	                                explicit track selection
 //	POST /api/queue/{id}/reject     pending_approval -> ignored
+//	POST /api/queue/{id}/dismiss    failed -> failed with dismissed_at set, so
+//	                                the donor list stops showing it
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
@@ -111,6 +113,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/imports/search-library", admin(svc.handleSearchLibrary))
 	mux.Handle("POST /api/queue/{id}/approve", admin(svc.handleApprove))
 	mux.Handle("POST /api/queue/{id}/reject", admin(svc.handleReject))
+	mux.Handle("POST /api/queue/{id}/dismiss", admin(svc.handleDismiss))
 	mux.Handle("POST /api/queue/{id}/identify", admin(svc.handleIdentify))
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	return svc
@@ -489,6 +492,36 @@ func (s *Service) handleReject(w http.ResponseWriter, r *http.Request) {
 			"component", "queue", "queue_id", id, "error", err)
 	}
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportIgnored)})
+}
+
+// handleDismiss acknowledges a failed queue row: it records dismissed_at and
+// leaves the failed status and its recorded error untouched, so the donor list
+// stops asking about it without hiding what went wrong. Dismissal is not a
+// status move — failed is terminal — so only a failed, undismissed row is
+// written. A pending, completed or already-dismissed row is a 409 and an
+// unknown id a 404.
+func (s *Service) handleDismiss(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid queue id")
+		return
+	}
+	if err := s.store.DismissFailedImportCandidate(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrImportCandidateState) {
+			// The shared mapper's state sentence names the approve move; a
+			// dismissal conflict is a row that is not failed, or already
+			// acknowledged.
+			writeError(w, http.StatusConflict, "only a failed queue item can be dismissed")
+			return
+		}
+		writeQueueMutationError(w, err, "could not update the queue item")
+		return
+	}
+	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportFailed)})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

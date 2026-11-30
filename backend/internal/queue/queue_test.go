@@ -522,6 +522,77 @@ func TestRejectLeavesCompletedJobAlone(t *testing.T) {
 	}
 }
 
+// TestDismissQueueItem is the dismiss route's matrix: only a failed row can be
+// acknowledged, and the dismissal keeps the failed status and its recorded error
+// while setting only the marker. A pending, completed or already-dismissed row
+// is a 409, an unknown id is a 404, and neither refused case writes a marker.
+func TestDismissQueueItem(t *testing.T) {
+	h := newHarness(t)
+	failedID := h.insertCandidate(t, "/watch/failed.mkv", "failed", 1)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET error_message = 'ffmpeg exited 1' WHERE id = ?`, failedID); err != nil {
+		t.Fatalf("set failed error: %v", err)
+	}
+	pendingID := h.insertCandidate(t, "/watch/pending.mkv", "pending_approval", 1)
+	completedID := h.insertCandidate(t, "/watch/completed.mkv", "completed", 1)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(failedID)+"/dismiss", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss failed = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response transitionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode dismiss response: %v", err)
+	}
+	if response.ID != failedID || response.Status != "failed" {
+		t.Errorf("dismiss response = %+v, want id %d status failed", response, failedID)
+	}
+
+	var (
+		status          string
+		errorMessage    string
+		failedDismissed sql.NullString
+	)
+	if err := h.db.QueryRow(
+		`SELECT status, COALESCE(error_message, ''), dismissed_at FROM import_queue WHERE id = ?`,
+		failedID).Scan(&status, &errorMessage, &failedDismissed); err != nil {
+		t.Fatalf("read dismissed row: %v", err)
+	}
+	if status != "failed" {
+		t.Errorf("status = %q, want failed (a dismissal is not a status move)", status)
+	}
+	if errorMessage != "ffmpeg exited 1" {
+		t.Errorf("error_message = %q, want the recorded error kept", errorMessage)
+	}
+	if !failedDismissed.Valid {
+		t.Error("dismissed_at is NULL after a dismissal")
+	}
+
+	for _, tc := range []struct {
+		name string
+		id   int64
+		want int
+	}{
+		{"pending", pendingID, http.StatusConflict},
+		{"completed", completedID, http.StatusConflict},
+		{"already dismissed", failedID, http.StatusConflict},
+		{"unknown", 4242, http.StatusNotFound},
+	} {
+		if rec := h.postJSON(t, "/api/queue/"+itoa(tc.id)+"/dismiss", ""); rec.Code != tc.want {
+			t.Errorf("dismiss %s = %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+	for _, id := range []int64{pendingID, completedID} {
+		var marker sql.NullString
+		if err := h.db.QueryRow(`SELECT dismissed_at FROM import_queue WHERE id = ?`, id).Scan(&marker); err != nil {
+			t.Fatalf("read queue row %d marker: %v", id, err)
+		}
+		if marker.Valid {
+			t.Errorf("queue row %d got dismissed_at = %q after a refused dismiss", id, marker.String)
+		}
+	}
+}
+
 // seedVaultMovie inserts one movie vault_media row with the same title/year as
 // the queue target and one audio_tracks row per language. It returns the track
 // ids by language.

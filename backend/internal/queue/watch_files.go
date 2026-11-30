@@ -115,16 +115,19 @@ type WatchFilesResponse struct {
 	Items       []WatchFileItem `json:"items"`
 }
 
-// handleWatchFiles lists every supported media file currently under the
-// configured watch folder and attaches its import_queue candidate when one
-// exists.
+// handleWatchFiles lists the work in the configured watch folder: every file
+// with no recorded row yet, joined to its import_queue candidate when one
+// exists. Only a pending row and a failed row the operator has not dismissed
+// are listed; a completed, extracting, ignored or dismissed-failed row leaves
+// its file out of the listing entirely, because the queue has already finished
+// with it (#196).
 //
 // The listing is a read: it walks the disk once, issues one SELECT for the
 // candidate map and one batched SELECT for the vault languages, and probes only
 // a matched movie whose target is a regular file. It never scans, records,
-// updates or deletes a row, so a file whose row is gone still appears (as not
-// picked up) and a ghost row whose file is gone is absent by construction
-// (rendering is keyed by the walk).
+// updates or deletes a row, so a file with no row appears as not picked up and
+// a ghost row whose file is gone is absent by construction (rendering is keyed
+// by the walk).
 func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
@@ -189,19 +192,43 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]WatchFileItem, 0, len(files))
 	for _, file := range files {
+		row, recorded := byPath[file.Path]
+		if recorded && !visibleImportRow(row) {
+			// The queue has finished with this file: it is absent, not "not
+			// picked up", so a completed or dismissed donor cannot read as work
+			// the scanner has not reached yet.
+			continue
+		}
 		item := WatchFileItem{
 			Path:       file.Path,
 			Filename:   file.Name,
 			FileSize:   file.Size,
 			ModifiedAt: file.ModTime.UTC().Format(time.RFC3339),
 		}
-		if row, ok := byPath[file.Path]; ok {
+		if recorded {
 			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID])
 		}
 		items = append(items, item)
 	}
 	resp.Items = items
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// visibleImportRow reports whether one queue row is work the donor listing
+// shows: a pending row the operator must decide on, or a failed row they have
+// not acknowledged yet. Every other status (extracting, completed, ignored and
+// the unused scanning) is absent from the listing, as is a failed row that
+// already carries dismissed_at. A file with no record at all is not a row and
+// is listed by its absence here.
+func visibleImportRow(row store.ImportCandidateSummary) bool {
+	switch store.ImportStatus(row.Status) {
+	case store.ImportPendingApproval:
+		return true
+	case store.ImportFailed:
+		return row.DismissedAt == ""
+	default:
+		return false
+	}
 }
 
 // watchDir reads storage.paths.watch_dir, trimmed. A missing section is blank
@@ -226,16 +253,16 @@ func (s *Service) watchDir(r *http.Request) (string, error) {
 }
 
 // vaultCacheIDs is the arr_library_cache id list the page's one batched vault
-// read needs: one id per matched row, in first-seen order and without
-// duplicates. Every status contributes, because an approved, completed or failed
-// row still shows the languages the vault holds for the title it produced (#190
-// part 2). Two donors of one title share an id, and binding it twice would spend
+// read needs: one id per listed matched row, in first-seen order and without
+// duplicates. Only a visible row contributes (#196), because a finished or
+// dismissed row is not rendered and its title's languages would be read for
+// nobody. Two donors of one title share an id, and binding it twice would spend
 // a second SQL variable for an answer the map merges anyway.
 func vaultCacheIDs(rows []store.ImportCandidateSummary) []int64 {
 	ids := make([]int64, 0, len(rows))
 	seen := make(map[int64]struct{}, len(rows))
 	for _, row := range rows {
-		if !row.Matched || row.MatchedLibraryCacheID <= 0 {
+		if !row.Matched || row.MatchedLibraryCacheID <= 0 || !visibleImportRow(row) {
 			continue
 		}
 		if _, duplicate := seen[row.MatchedLibraryCacheID]; duplicate {

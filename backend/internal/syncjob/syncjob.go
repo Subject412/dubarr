@@ -14,6 +14,11 @@
 // decodes the resolved reference pair with ffmpeg, correlates it in-process with
 // internal/dsp, and returns the DriftReport; the worker records it in
 // checkpoints_json when it parks the job.
+//
+// The package also serves the read-only History ledger: two keyset reads of the
+// terminal rows the pipeline already owns (import_queue extractions and
+// sync_mux_jobs muxes). History is a projection; it adds no state and writes
+// nothing.
 package syncjob
 
 import (
@@ -165,6 +170,8 @@ type Service struct {
 //	GET  /api/sync/queue             the Mux Queue: live jobs plus undismissed failed
 //	POST /api/sync/jobs/{id}/mux     request the mux of a parked job (202)
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
+//	GET  /api/history/extractions    terminal extraction rows, newest id first
+//	GET  /api/history/muxes          terminal mux rows, newest id first
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	svc := &Service{
 		store:            &store.Store{DB: deps.DB},
@@ -191,6 +198,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/sync/queue", admin(svc.handleQueue))
 	mux.Handle("POST /api/sync/jobs/{id}/mux", admin(svc.handleRequestMux))
 	mux.Handle("POST /api/sync/jobs/{id}/dismiss", admin(svc.handleDismiss))
+	mux.Handle("GET /api/history/extractions", admin(svc.handleExtractionHistory))
+	mux.Handle("GET /api/history/muxes", admin(svc.handleMuxHistory))
 	return svc
 }
 

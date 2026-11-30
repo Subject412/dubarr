@@ -233,9 +233,10 @@ func TestWireScannerIngestsDonorsUngated(t *testing.T) {
 }
 
 // TestAutomaticProcessModeDoesNotApproveDonors is the regression pin for D3:
-// selecting Automatic is a stored preference only. A scan with
-// process_mode=automatic records the file and leaves it pending_approval; no
-// sync job is born, because no code path reads the mode yet.
+// selecting Automatic is a stored preference, not a scan-side approval. A scan
+// with process_mode=automatic records the file and leaves it pending_approval;
+// no sync job is born here. The automatic approval lives in the ingest match
+// hook (queue.AutoMatch), which this scanner-only wiring does not run.
 func TestAutomaticProcessModeDoesNotApproveDonors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

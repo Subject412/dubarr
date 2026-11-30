@@ -29,6 +29,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,6 +39,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/naming"
+	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
@@ -67,6 +69,12 @@ const autoMatchRowCap = 25
 // AutoMatch tries to match one queue row automatically and does nothing when it
 // cannot prove a single exact candidate.
 //
+// It is the ingest entry: when this call writes a new exact match it offers the
+// row to the auto-accept gate (autoAccept). The gate is reached only from here,
+// never from RetryUnmatched, which calls matchCandidate directly: an install
+// switched to automatic later leaves its pre-existing backlog for the operator,
+// row by row (ADR-0026, ingest-only contract).
+//
 // Preconditions, all re-checked from the row itself so the ingest hook and the
 // retry share one rule:
 //
@@ -84,29 +92,42 @@ const autoMatchRowCap = 25
 // configured kinds cannot be claimed from a partial view. A store failure is
 // returned so the caller can surface a real fault.
 func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
+	matched, err := s.matchCandidate(ctx, queueRowID)
+	if err != nil || !matched {
+		return err
+	}
+	s.autoAccept(ctx, queueRowID)
+	return nil
+}
+
+// matchCandidate is the match half of AutoMatch: it writes at most one exact
+// match and reports whether this call wrote it. Callers that must never approve
+// (the library-pass retry) use it directly; the ingest path uses AutoMatch,
+// which offers the fresh match to the gate.
+func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched bool, err error) {
 	if s.store == nil || s.store.DB == nil {
-		return errors.New("queue: auto-match needs the queue store")
+		return false, errors.New("queue: auto-match needs the queue store")
 	}
 	row, err := s.store.ImportCandidateIdentify(ctx, queueRowID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if row.Status != string(store.ImportPendingApproval) || row.MatchedLibraryCacheID != 0 {
-		return nil
+		return false, nil
 	}
 	title := strings.TrimSpace(strings.TrimSuffix(row.Filename, filepath.Ext(row.Filename)))
 	if title == "" {
-		return nil
+		return false, nil
 	}
 
 	kinds, err := s.autoMatchKinds(ctx, row)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(kinds) == 0 {
 		slog.Default().Debug("queue auto-match: no usable arr kind",
 			"component", "queue", "queue_id", queueRowID)
-		return nil
+		return false, nil
 	}
 
 	hits := make([]store.LibraryCandidate, 0, 2)
@@ -130,12 +151,12 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 	for _, kind := range kinds {
 		parser, reason, err := s.identifyParser(ctx, kind)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if reason != "" {
 			slog.Default().Info("queue auto-match: kind not usable, leaving the row unmatched",
 				"component", "queue", "queue_id", queueRowID, "kind", kind, "reason", reason)
-			return nil
+			return false, nil
 		}
 
 		parseCtx, cancel := context.WithTimeout(ctx, s.identifyDeadline())
@@ -147,7 +168,7 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			// down arr must not make ingest or the retry fail.
 			slog.Default().Warn("queue auto-match: parse failed, leaving the row unmatched",
 				"component", "queue", "queue_id", queueRowID, "kind", kind, "error", parseErr)
-			return nil
+			return false, nil
 		}
 		mediaType := mediaTypeForKind(kind)
 		// A multi-episode release names more than one episode, so neither rung
@@ -204,7 +225,7 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 				parsed.Title, parsed.Year, parsed.SeasonNumber, parsed.EpisodeNumber)
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, match := range matches {
 			if _, ok := seen[match.ID]; ok {
@@ -232,18 +253,18 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			winner = firstParsed
 		}
 		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, winner, evidence[hits[0].ID]); err != nil {
-			return err
+			return false, err
 		}
 		applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, hits[0].ID)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if applied {
 			slog.Default().Info("queue auto-match: matched exactly one library candidate",
 				"component", "queue", "queue_id", queueRowID, "library_cache_id", hits[0].ID,
 				"title", hits[0].Title)
 		}
-		return nil
+		return applied, nil
 	case 0:
 		// A successful parse that proves no exact row is a not-in-library
 		// rest; no parser proving anything is unparsed. Both are recorded so a
@@ -253,14 +274,14 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 		if firstParsed != nil {
 			outcome = donor.IdentityNotInLibrary
 		}
-		return s.recordIdentity(ctx, queueRowID, outcome, firstParsed, "")
+		return false, s.recordIdentity(ctx, queueRowID, outcome, firstParsed, "")
 	default:
 		// A tie is a decision the operator owns: two exact rows, or one exact
 		// row in each configured kind. Nothing is matched, but the tie is
 		// recorded so identify is the offered next step.
 		slog.Default().Info("queue auto-match: tie, leaving the row unmatched",
 			"component", "queue", "queue_id", queueRowID, "candidates", len(hits))
-		return s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed, "")
+		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed, "")
 	}
 }
 
@@ -451,11 +472,16 @@ func (s *Service) drainAutoMatches(ctx context.Context, sourcePath string) {
 	}
 }
 
-// RetryUnmatched re-runs AutoMatch over one bounded window of pending rows that
+// RetryUnmatched re-runs the matcher over one bounded window of pending rows that
 // still have no match. It is called after a library pass (the moment the cache
 // an earlier ingest could not match against may have gained the title) and is
-// idempotent: a matched row is no longer selected, and AutoMatch no-ops on a
+// idempotent: a matched row is no longer selected, and the matcher no-ops on a
 // row that gained a match meanwhile.
+//
+// It never auto-approves. A row it matches was queued before the operator
+// switched watch.options.process_mode to automatic, and that backlog is the
+// operator's to approve row by row (ADR-0026, ingest-only contract). It calls
+// matchCandidate directly, so the gate is unreachable from this path.
 //
 // The window rotates. A process-local cursor remembers the last id visited, so
 // a permanently unmatchable old row (or a slow arr) cannot monopolise the cap
@@ -492,7 +518,7 @@ func (s *Service) RetryUnmatched(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if err := s.AutoMatch(ctx, id); err != nil {
+		if _, err := s.matchCandidate(ctx, id); err != nil {
 			slog.Default().Warn("queue auto-match: retry failed",
 				"component", "queue", "queue_id", id, "error", err)
 			errs = append(errs, fmt.Errorf("auto-match %d: %w", id, err))
@@ -527,4 +553,170 @@ func (s *Service) autoMatchKinds(ctx context.Context, row store.IdentifyCandidat
 		}
 	}
 	return kinds, nil
+}
+
+// perfectMatch is the auto-accept gate's decision: one pure function over the
+// persisted row, the persisted identity outcome and the donor projection the
+// listing renders. It says yes only when every clause of ADR-0026 holds, and a
+// clause the gate cannot evaluate is a refusal, never a guess.
+//
+// mode is watch.options.process_mode. The predicate is deliberately narrower
+// than "the row is approvable": an approval by the operator can overwrite a
+// language or pick a track; an automatic approval fills a gap and nothing else.
+func perfectMatch(row store.ImportCandidateSummary, identity donor.IdentityOutcome, view donorView, mode string) bool {
+	if row.Status != string(store.ImportPendingApproval) {
+		return false
+	}
+	if !row.Matched || row.MatchedLibraryCacheID <= 0 {
+		return false
+	}
+	if row.ParseConfidence != "exact" {
+		return false
+	}
+	if identity != donor.IdentityExact {
+		return false
+	}
+	// A match with no evidence is a legacy row, not a licence to approve
+	// (ADR-0026: the evidence is what makes the identity certain).
+	if strings.TrimSpace(row.MatchedBy) == "" {
+		return false
+	}
+	// Series and multi-episode donors stay parked: dubarr has no series
+	// pipeline, and one approval names one episode.
+	if row.MediaType != "movie" || row.ParsedMultiEpisode {
+		return false
+	}
+	// The target must be a real file: an approval for a gone target can only be
+	// held.
+	if !view.TargetExists {
+		return false
+	}
+	// Unknown target audio refuses rather than reads as "lacks everything":
+	// the gate cannot prove the gap it would fill.
+	if !view.TargetLanguagesKnown {
+		return false
+	}
+	if mode != settings.WatchProcessAutomatic {
+		return false
+	}
+	// At least one wanted track, every wanted one filling both the target and
+	// the vault. A second target-needed track (the listing demotes it to
+	// wanted_mux_later) is refused because one approval carries one mux slot;
+	// a vault-only or reuse track is an upgrade and stays the operator's.
+	wanted := 0
+	for _, track := range view.Tracks {
+		if !track.Wanted {
+			continue
+		}
+		wanted++
+		if track.Reason != string(donor.ReasonWantedTargetAndVault) {
+			return false
+		}
+	}
+	return wanted > 0
+}
+
+// autoAccept offers one just-matched row to the gate. It is called only from
+// AutoMatch on the transition that wrote the match, never from the retry.
+//
+// Every failure is logged and leaves the row pending_approval: a transient
+// probe or store failure must not write an error into the row, and a gate that
+// cannot prove its clauses does not approve. The store's guarded
+// pending_approval UPDATE arbitrates a race with a manual match, reject or
+// approve; the loser logs and stops.
+func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
+	if s.store == nil || s.store.DB == nil {
+		return
+	}
+	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, queueRowID)
+	if err != nil {
+		slog.Default().Warn("queue auto-accept: could not re-read the matched row",
+			"component", "queue", "queue_id", queueRowID, "error", err)
+		return
+	}
+	if !found {
+		return
+	}
+	// The cheap half of the predicate first: no probe or vault read for a row
+	// no clause could approve anyway.
+	if summary.Status != string(store.ImportPendingApproval) ||
+		!summary.Matched || summary.MatchedLibraryCacheID <= 0 ||
+		summary.ParseConfidence != "exact" ||
+		donor.IdentityOutcome(summary.IdentityOutcome) != donor.IdentityExact ||
+		strings.TrimSpace(summary.MatchedBy) == "" {
+		return
+	}
+
+	mode := s.watchProcessMode(ctx)
+	if mode != settings.WatchProcessAutomatic {
+		slog.Default().Debug("queue auto-accept: skipped, process mode is not automatic",
+			"component", "queue", "queue_id", queueRowID, "mode", mode)
+		return
+	}
+
+	vault, err := s.store.VaultTracksForTarget(ctx, summary.MatchedLibraryCacheID)
+	if err != nil {
+		slog.Default().Warn("queue auto-accept: could not read the vault tracks",
+			"component", "queue", "queue_id", queueRowID, "error", err)
+		return
+	}
+	// One probe: the projection and the approval both read the same media, so
+	// the gate can never decide on one read and approve another.
+	media, err := s.probeDonor(ctx, summary)
+	if err != nil {
+		slog.Default().Debug("queue auto-accept: donor could not be probed, leaving the row pending",
+			"component", "queue", "queue_id", queueRowID, "error", err)
+		return
+	}
+	view := projectDonor(summary, donorObservationFor(summary), s.languagesPolicy(ctx), vault, nil, media, nil)
+	identity := donor.IdentityOutcome(summary.IdentityOutcome)
+	if !perfectMatch(summary, identity, view, mode) {
+		slog.Default().Debug("queue auto-accept: not a perfect match, leaving the row pending",
+			"component", "queue", "queue_id", queueRowID, "state", view.State)
+		return
+	}
+
+	req := approveRequest{Tracks: make([]approveTrack, 0, 1)}
+	for _, track := range view.Tracks {
+		if !track.Wanted {
+			continue
+		}
+		req.Tracks = append(req.Tracks, approveTrack{
+			StreamIndex: track.StreamIndex,
+			// The probed language is the gate's fact, so nothing needs
+			// confirming and no vault track is reused.
+			LangISO2:          track.Language,
+			LanguageConfirmed: false,
+		})
+	}
+	if err := s.approveCandidate(ctx, summary, media, req, approveOptions{AutoAccepted: true}); err != nil {
+		// The approval core's guarded write lost a race, or a read failed. The
+		// row is whatever the winner made it; nothing is written here.
+		slog.Default().Warn("queue auto-accept: approval refused, leaving the row as it is",
+			"component", "queue", "queue_id", queueRowID, "error", err)
+		return
+	}
+	slog.Default().Info("queue auto-accept: approved a perfect-match donor",
+		"component", "queue", "queue_id", queueRowID, "library_cache_id", summary.MatchedLibraryCacheID)
+}
+
+// watchProcessMode reads watch.options.process_mode. A missing settings store, a
+// read or decode failure and any value but "automatic" all answer manual: the
+// fail-safe posture is never to auto-approve on a settings fault (ADR-0026).
+func (s *Service) watchProcessMode(ctx context.Context) string {
+	if s.settings == nil {
+		return settings.WatchProcessManual
+	}
+	raw, ok, err := s.settings.Get(ctx, settings.KeyWatchOptions)
+	if err != nil || !ok {
+		return settings.WatchProcessManual
+	}
+	var opts settings.WatchOptions
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		return settings.WatchProcessManual
+	}
+	if opts.ProcessMode == settings.WatchProcessAutomatic {
+		return settings.WatchProcessAutomatic
+	}
+	return settings.WatchProcessManual
 }

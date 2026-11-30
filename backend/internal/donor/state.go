@@ -148,8 +148,13 @@ type Observation struct {
 
 // Derive projects the resting state of a donor. It is pure: same observation,
 // same state. Precedence is persisted status first (terminal and approved are
-// final projections), then pending: match -> series -> target -> probe ->
+// final projections), then pending: series -> match -> target -> probe ->
 // wanted.
+//
+// The media type precedes the match because dubarr has no series pipeline: an
+// episode the parse recognised stays a series donor whether or not the mirror
+// has it, so the card says why it is parked instead of asking the operator to
+// add a title dubarr cannot yet take.
 func Derive(o Observation) State {
 	if !o.HasRow {
 		return StateNotPickedUp
@@ -170,6 +175,12 @@ func Derive(o Observation) State {
 		// unknown status read as "identity not proved".
 		return StateNotIdentified
 	}
+	// A media type that names a series is parked before the match is consulted:
+	// dubarr has no series pipeline, so an episode stays a series donor whether
+	// or not the mirror happens to have it (there is nowhere to mux it).
+	if o.MediaType == "episode" || o.MediaType == "series" {
+		return StateSeriesUnsupported
+	}
 	if !o.Matched {
 		// Before a match exists the parse outcome is the only evidence there
 		// is. An exact parse is not proof of a match: the auto-match writes the
@@ -182,9 +193,6 @@ func Derive(o Observation) State {
 	}
 	// A match is not gated by the parse: a later manual match heals a row whose
 	// parse was unparsed, ambiguous or not_in_library.
-	if o.MediaType == "episode" || o.MediaType == "series" {
-		return StateSeriesUnsupported
-	}
 	if !o.TargetExists {
 		return StateTargetMissing
 	}

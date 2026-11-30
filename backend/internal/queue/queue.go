@@ -191,6 +191,50 @@ type approvedResponse struct {
 // request that never answers.
 const approveProbeTimeout = 30 * time.Second
 
+// The approve core's two typed refusals. They are the only errors the caller
+// maps onto a 4xx: everything else is a real fault and answers 500. The HTTP
+// handler and the auto-accept gate share this vocabulary because they share the
+// one implementation below.
+var (
+	// errApproveConflict is a request the current row cannot satisfy: a stale
+	// selection, a missing target, a series donor, a language the file does not
+	// carry, or a row that left pending_approval meanwhile.
+	errApproveConflict = errors.New("approval conflict")
+	// errApproveNotFound is a referenced row that does not exist (the matched
+	// library target).
+	errApproveNotFound = errors.New("approval target not found")
+)
+
+// approveRefusal pairs a typed sentinel with the operator-facing sentence. Using
+// one error instead of a bare fmt.Errorf keeps the message out of the HTTP
+// status decision and out of the log: callers classify with errors.Is.
+type approveRefusal struct {
+	kind    error
+	message string
+}
+
+func (e *approveRefusal) Error() string { return e.message }
+
+// Unwrap exposes the sentinel to errors.Is.
+func (e *approveRefusal) Unwrap() error { return e.kind }
+
+// approveConflictf builds a 409 refusal with a sentence the UI can show.
+func approveConflictf(format string, args ...any) error {
+	return &approveRefusal{kind: errApproveConflict, message: fmt.Sprintf(format, args...)}
+}
+
+// approveNotFoundf builds a 404 refusal.
+func approveNotFoundf(format string, args ...any) error {
+	return &approveRefusal{kind: errApproveNotFound, message: fmt.Sprintf(format, args...)}
+}
+
+// approveOptions are the non-operator facts one approval records.
+type approveOptions struct {
+	// AutoAccepted marks an approval the gate took without the operator. It is
+	// written on the row for the card's badge; nothing else sets it.
+	AutoAccepted bool
+}
+
 // handleApprove records the operator's explicit track selection for a queue row:
 // pending_approval -> extracting. The donor is the row's own source file; no
 // donor path is accepted or stored.
@@ -246,63 +290,85 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	media, err := s.probeDonor(ctx, summary)
+	if err != nil {
+		writeApproveError(w, err)
+		return
+	}
+	if err := s.approveCandidate(ctx, summary, media, req, approveOptions{}); err != nil {
+		writeApproveError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, approvedResponse{Approved: true})
+}
+
+// probeDonor performs the one fresh ffprobe read an approval needs: the donor
+// file exists and ffprobe can read it. It is the shared pre-step of the HTTP
+// handler and the auto-accept gate, so a missing or unreadable donor refuses
+// with the same sentence in both paths.
+func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateSummary) (*probe.MediaInfo, error) {
+	donorPath := strings.TrimSpace(summary.SourceFilePath)
+	if donorPath == "" {
+		return nil, approveConflictf("the queue item has no donor file")
+	}
+	info, err := os.Stat(donorPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, approveConflictf("the donor file is missing or unreadable")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, approveProbeTimeout)
+	defer cancel()
+	media, err := s.prober.Probe(probeCtx, donorPath)
+	if err != nil {
+		return nil, approveConflictf("the donor file could not be probed")
+	}
+	return media, nil
+}
+
+// approveCandidate is the one approval implementation: the HTTP handler decodes
+// a request and calls it, and the auto-accept gate builds a request and calls
+// it. Nothing else writes ImportApproval. It validates the requested stream
+// indexes against the supplied probe, the donor language policy and the
+// target/vault set difference, and records the one mux slot donor.MuxTrack
+// chooses.
+//
+// It does not re-read the row's status: the store's guarded pending_approval
+// UPDATE is the race arbiter, so a manual match, reject or approval that wins
+// meanwhile surfaces as errApproveConflict (or a store sentinel) and nothing is
+// written. Every refusal is typed so the HTTP layer keeps its 404/409/500 map
+// and the gate can log without inventing a status.
+func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCandidateSummary, media *probe.MediaInfo, req approveRequest, opts approveOptions) error {
 	cacheID := summary.MatchedLibraryCacheID
 	if req.LibraryCacheID != 0 {
 		if cacheID != 0 && cacheID != req.LibraryCacheID {
-			writeError(w, http.StatusConflict, "library target does not match the queue item's matched library")
-			return
+			return approveConflictf("library target does not match the queue item's matched library")
 		}
 		cacheID = req.LibraryCacheID
 	}
 	if cacheID == 0 {
-		writeError(w, http.StatusConflict, "no matched library target")
-		return
+		return approveConflictf("no matched library target")
 	}
 	target, targetFound, err := s.store.LibraryTargetByID(ctx, cacheID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the library target")
-		return
+		return fmt.Errorf("queue: read library target %d: %w", cacheID, err)
 	}
 	if !targetFound {
-		writeError(w, http.StatusNotFound, "library target not found")
-		return
+		return approveNotFoundf("library target not found")
 	}
 	if target.MediaType == "episode" {
-		writeError(w, http.StatusConflict, "series donors are not yet supported")
-		return
+		return approveConflictf("series donors are not yet supported")
 	}
 	// The listing parks this same row as target_missing, so approve must refuse
 	// it with the page's sentence before anything writes: a job for a target
 	// file that is gone or unmounted can only be held (ADR-0021). The shared
 	// helper keeps the approve boundary and the projection from disagreeing.
 	if !isRegularFile(target.TargetPath) {
-		writeError(w, http.StatusConflict, "The matched target file is missing; refresh the library.")
-		return
-	}
-
-	donorPath := strings.TrimSpace(summary.SourceFilePath)
-	if donorPath == "" {
-		writeError(w, http.StatusConflict, "the queue item has no donor file")
-		return
-	}
-	info, err := os.Stat(donorPath)
-	if err != nil || !info.Mode().IsRegular() {
-		writeError(w, http.StatusConflict, "the donor file is missing or unreadable")
-		return
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, approveProbeTimeout)
-	defer cancel()
-	media, err := s.prober.Probe(probeCtx, donorPath)
-	if err != nil {
-		writeError(w, http.StatusConflict, "the donor file could not be probed")
-		return
+		return approveConflictf("The matched target file is missing; refresh the library.")
 	}
 
 	policy := s.languagesPolicy(ctx)
 	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
-		return
+		return fmt.Errorf("queue: read vault tracks for %d: %w", cacheID, err)
 	}
 	targetKnown := len(target.AudioLanguages) > 0
 	// probed is the donor as the file itself claims it; decisions is the same
@@ -316,33 +382,28 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	seen := make(map[int]struct{}, len(req.Tracks))
 	for _, want := range req.Tracks {
 		if _, dup := seen[want.StreamIndex]; dup {
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d was requested twice", want.StreamIndex))
-			return
+			return approveConflictf("donor track %d was requested twice", want.StreamIndex)
 		}
 		seen[want.StreamIndex] = struct{}{}
 		requested = append(requested, want.StreamIndex)
 
 		decision, ok := decisionFor(probed, want.StreamIndex)
 		if !ok {
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is no longer present in the file", want.StreamIndex))
-			return
+			return approveConflictf("donor track %d is no longer present in the file", want.StreamIndex)
 		}
 		lang := probe.ISO639_1(want.LangISO2)
 		switch {
 		case decision.Language == "" && lang == "":
 			// An untagged track must be named; there is nothing to archive as
 			// "unknown".
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no language tag; choose one", want.StreamIndex))
-			return
+			return approveConflictf("donor track %d has no language tag; choose one", want.StreamIndex)
 		case lang == "":
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no usable language", want.StreamIndex))
-			return
+			return approveConflictf("donor track %d has no usable language", want.StreamIndex)
 		case decision.Language != "" && decision.Language != lang && !want.LanguageConfirmed:
 			// A non-empty probe that disagrees is the operator overriding the
 			// file's own tag; that is only legal when they confirmed it.
-			writeError(w, http.StatusConflict,
-				fmt.Sprintf("donor track %d is %s, not %s; confirm the language change", want.StreamIndex, decision.Language, lang))
-			return
+			return approveConflictf("donor track %d is %s, not %s; confirm the language change",
+				want.StreamIndex, decision.Language, lang)
 		}
 		// Only a track the operator relabelled needs an assignment. A track
 		// requested with the language it already carries keeps the probe's
@@ -361,26 +422,19 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	for _, want := range req.Tracks {
 		decision, ok := decisionFor(decisions, want.StreamIndex)
 		if !ok {
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is no longer present in the file", want.StreamIndex))
-			return
+			return approveConflictf("donor track %d is no longer present in the file", want.StreamIndex)
 		}
 		probedDecision, _ := decisionFor(probed, want.StreamIndex)
 		switch decision.Reason {
 		case donor.ReasonCommentary:
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is commentary", want.StreamIndex))
-			return
+			return approveConflictf("donor track %d is commentary", want.StreamIndex)
 		case donor.ReasonNotInDonorLanguages:
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor language %q is not in donor_languages", decision.Language))
-			return
+			return approveConflictf("donor language %q is not in donor_languages", decision.Language)
 		case donor.ReasonDuplicateLanguage:
-			writeError(w, http.StatusConflict,
-				fmt.Sprintf("donor language %q already has a better track; this one is not selected", decision.Language))
-			return
+			return approveConflictf("donor language %q already has a better track; this one is not selected", decision.Language)
 		}
 		if !decision.Wanted {
-			writeError(w, http.StatusConflict,
-				fmt.Sprintf("donor track %d is not wanted (%s)", want.StreamIndex, decision.Reason))
-			return
+			return approveConflictf("donor track %d is not wanted (%s)", want.StreamIndex, decision.Reason)
 		}
 
 		selection = append(selection, store.ImportTrackSelection{
@@ -393,8 +447,7 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if len(selection) == 0 {
-		writeError(w, http.StatusConflict, "select at least one donor track")
-		return
+		return approveConflictf("select at least one donor track")
 	}
 
 	// The override is the operator's explicit "start now": it is recorded only
@@ -402,15 +455,30 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	// .allow_force_tag_override, ADR-0005), so a request cannot grant itself the
 	// escape hatch.
 	force := req.ForceIgnoreTagFilter && s.forceTagOverrideAllowed(ctx)
-	if err := s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
+	return s.store.ApproveImportCandidate(ctx, summary.ID, store.ImportApproval{
 		Tracks:               selection,
 		LibraryCacheID:       cacheID,
 		ForceIgnoreTagFilter: force,
-	}); err != nil {
-		writeQueueMutationError(w, err, "could not update the queue item")
-		return
+		AutoAccepted:         opts.AutoAccepted,
+	})
+}
+
+// writeApproveError maps approveCandidate's typed refusals onto the handler's
+// 404/409 and leaves every other error to the shared store-sentinel mapper
+// (whose default is a 500).
+func writeApproveError(w http.ResponseWriter, err error) {
+	var refusal *approveRefusal
+	if errors.As(err, &refusal) {
+		switch {
+		case errors.Is(refusal.kind, errApproveNotFound):
+			writeError(w, http.StatusNotFound, refusal.message)
+			return
+		case errors.Is(refusal.kind, errApproveConflict):
+			writeError(w, http.StatusConflict, refusal.message)
+			return
+		}
 	}
-	writeJSON(w, http.StatusOK, approvedResponse{Approved: true})
+	writeQueueMutationError(w, err, "could not update the queue item")
 }
 
 // decisionFor finds the donor decision with the requested stream index.

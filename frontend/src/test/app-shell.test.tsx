@@ -33,7 +33,7 @@ describe('AppShell navigation', () => {
     expect(links.some((link) => link.getAttribute('href') === '/logs')).toBe(true)
   })
 
-  it('orders the primary routes Library, Donor Queue, Mux Queue, Radarr, Sonarr, Sync Studio', async () => {
+  it('orders the primary routes Library, Donor Queue, Mux Queue, History, Radarr, Sonarr, Sync Studio', async () => {
     mockAuthenticatedAdmin()
     renderWithProviders(<App />, { route: '/library' })
 
@@ -42,14 +42,20 @@ describe('AppShell navigation', () => {
     const hrefs = within(aside)
       .getAllByRole('link')
       .map((link) => link.getAttribute('href'))
-    expect(hrefs.slice(0, 6)).toEqual([
+    expect(hrefs.slice(0, 7)).toEqual([
       '/vault',
       '/donors',
       '/mux',
+      '/history',
       '/library/radarr',
       '/library/sonarr',
       '/sync',
     ])
+    // History is the terminal ledger, directly after the live Mux Queue.
+    expect(within(aside).getByRole('link', { name: /History/ })).toHaveAttribute(
+      'href',
+      '/history',
+    )
     // The audio archive is the nav's "Library"; the arr mirror is two pages
     // named after the product each reads (#193).
     expect(within(aside).getByRole('link', { name: /Library/ })).toHaveAttribute('href', '/vault')

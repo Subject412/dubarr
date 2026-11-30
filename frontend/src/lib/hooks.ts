@@ -1,7 +1,10 @@
 import {
+  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
+  type InfiniteData,
+  type UseInfiniteQueryResult,
   type UseMutationResult,
   type UseQueryResult,
 } from '@tanstack/react-query'
@@ -20,7 +23,10 @@ import {
   type AuthStatus,
   type BrowseResponse,
   type CreateSyncJobBody,
+  type ExtractionHistoryItem,
   type Health,
+  type HistoryPage,
+  type HistoryQuery,
   type LibraryMovieResource,
   type LibraryRootsInstance,
   type LibrarySearchResponse,
@@ -28,6 +34,7 @@ import {
   type LogsQuery,
   type LogsResponse,
   type MuxQueueResponse,
+  type MuxHistoryItem,
   type QueueApproveResponse,
   type QueueIdentifyResponse,
   type QueueMatchResponse,
@@ -47,6 +54,15 @@ import {
 } from './api'
 import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
 
+/**
+ * The only filters the History page's own reads take today: one Radarr/episode
+ * cache row, or one Sonarr series. The global page passes neither.
+ */
+export type HistoryFilters = {
+  libraryCacheId?: number
+  seriesId?: number
+}
+
 export const queryKeys = {
   authStatus: ['auth', 'status'] as const,
   me: ['auth', 'me'] as const,
@@ -64,6 +80,14 @@ export const queryKeys = {
   syncJob: (id: number) => ['sync', 'jobs', id] as const,
   /** The Mux Queue read; every start or dismiss invalidates it as one key. */
   muxQueue: ['sync', 'queue'] as const,
+  /**
+   * The history reads. The bare `history` key is the invalidation prefix; each
+   * tab is keyed by its per-file filters (none on the global History page).
+   */
+  history: ['history'] as const,
+  extractionHistory: (filters: HistoryFilters = {}) =>
+    ['history', 'extractions', filters] as const,
+  muxHistory: (filters: HistoryFilters = {}) => ['history', 'muxes', filters] as const,
   browse: (path: string) => ['browse', path] as const,
   librarySearch: (q: string) => ['library', 'search', q] as const,
   /** Prefix `['library','health']`; the Library page invalidates it as one key. */
@@ -366,6 +390,53 @@ export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
     queryFn: api.muxQueue,
     staleTime: 5_000,
     refetchInterval: (query) => muxQueuePollInterval(query.state.data),
+  })
+}
+
+/**
+ * One history request from the current filters and keyset cursor. `beforeId`
+ * is 0 on the first page — the API omits a non-positive cursor rather than
+ * sending one the server rejects.
+ */
+function historyRequest(filters: HistoryFilters, beforeId: number): HistoryQuery {
+  const query: HistoryQuery = {}
+  if (beforeId > 0) query.before_id = beforeId
+  if (filters.libraryCacheId != null && filters.libraryCacheId > 0) {
+    query.library_cache_id = filters.libraryCacheId
+  }
+  if (filters.seriesId != null && filters.seriesId > 0) {
+    query.series_id = filters.seriesId
+  }
+  return query
+}
+
+/**
+ * Terminal donor extractions, newest id first. The cursor is the last returned
+ * id and lives only in this query's cache, so each tab and each per-file card
+ * pages independently.
+ */
+export function useExtractionHistory(
+  filters: HistoryFilters = {},
+): UseInfiniteQueryResult<InfiniteData<HistoryPage<ExtractionHistoryItem>, number>> {
+  return useInfiniteQuery({
+    queryKey: queryKeys.extractionHistory(filters),
+    queryFn: ({ pageParam }) => api.historyExtractions(historyRequest(filters, pageParam)),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => lastPage.next_before_id ?? undefined,
+    staleTime: 10_000,
+  })
+}
+
+/** Terminal mux jobs, newest id first; the same keyset contract as extractions. */
+export function useMuxHistory(
+  filters: HistoryFilters = {},
+): UseInfiniteQueryResult<InfiniteData<HistoryPage<MuxHistoryItem>, number>> {
+  return useInfiniteQuery({
+    queryKey: queryKeys.muxHistory(filters),
+    queryFn: ({ pageParam }) => api.historyMuxes(historyRequest(filters, pageParam)),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => lastPage.next_before_id ?? undefined,
+    staleTime: 10_000,
   })
 }
 

@@ -367,6 +367,47 @@ func TestVaultHookReceivesProbedBitrateAndSampleRate(t *testing.T) {
 	}
 }
 
+// TestExtractionStagesTheConfirmedLanguage proves the approved language travels
+// past the probe: an untagged donor track named Polish is staged as a .pl. file
+// and handed to the vault as "pl", not as the probe's "und".
+func TestExtractionStagesTheConfirmedLanguage(t *testing.T) {
+	h := newHarness(t)
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with vault hook: %v", err)
+	}
+	donor := buildAudioDonor(t, t.TempDir(), "Movie UND.mkv", testDonorTrack{lang: "und", seconds: 0.1, channels: 1})
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: 0, LangISO2: "pl", LanguageConfirmed: true, Mux: true,
+	}})
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("vault hook got %d tracks, want 1", len(captured))
+	}
+	if captured[0].Language != "pl" {
+		t.Errorf("StagedTrack.Language = %q, want the confirmed pl", captured[0].Language)
+	}
+	if name := filepath.Base(captured[0].Path); !strings.Contains(name, ".pl.") {
+		t.Errorf("staged file = %q, want it named for the chosen language", name)
+	}
+}
+
 // stagedByLang returns the staged output whose name contains segment (".pl.",
 // ".en."), or "" when none does.
 func (h *harness) stagedByLang(id int64, segment string) string {
@@ -546,8 +587,57 @@ func TestSelectTracksUsesRecordedStreamIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("selectTracks: %v", err)
 	}
-	if len(got) != 1 || got[0].Index != 2 {
+	if len(got) != 1 || got[0].Track.Index != 2 {
 		t.Fatalf("selected = %+v, want exactly stream index 2", got)
+	}
+}
+
+// TestSelectTracksAcceptsAConfirmedUntaggedTrack pins the named-und path: an
+// untagged probe is accepted when the operator named it, and the staged
+// language is the approval's choice, not anything the probe could not supply.
+func TestSelectTracksAcceptsAConfirmedUntaggedTrack(t *testing.T) {
+	media := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 1, LanguageISO2B: "und"}}}
+	job := store.ImportExtractionJob{ID: 1, SourceFilePath: "/w/donor.mkv"}
+
+	got, err := selectTracks(job,
+		[]store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", LanguageConfirmed: true}}, media)
+	if err != nil {
+		t.Fatalf("selectTracks: %v", err)
+	}
+	if len(got) != 1 || got[0].Track.Index != 1 || got[0].Language != "pl" {
+		t.Fatalf("selected = %+v, want stream 1 staged as pl", got)
+	}
+
+	if _, err := selectTracks(job,
+		[]store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}, media); err == nil {
+		t.Fatal("an unconfirmed untagged track was accepted")
+	}
+}
+
+// TestSelectTracksRefusesAChangedProbeEvenWhenConfirmed is the file-replaced
+// guard: the confirmation was about the donor as approved, so a fresh probe that
+// disagrees with the recorded probed language refuses the job even when the
+// operator confirmed a language.
+func TestSelectTracksRefusesAChangedProbeEvenWhenConfirmed(t *testing.T) {
+	job := store.ImportExtractionJob{ID: 1, SourceFilePath: "/w/donor.mkv"}
+	selection := store.ImportTrackSelection{
+		StreamIndex: 1, LangISO2: "pl", ProbedLangISO2: "pl", LanguageConfirmed: true,
+	}
+
+	changed := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 1, LanguageISO1: "en", LanguageISO2B: "eng"}}}
+	if _, err := selectTracks(job, []store.ImportTrackSelection{selection}, changed); err == nil {
+		t.Fatal("a changed probe was accepted after confirmation")
+	}
+
+	untagged := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 1, LanguageISO2B: "und"}}}
+	if _, err := selectTracks(job, []store.ImportTrackSelection{selection}, untagged); err == nil {
+		t.Fatal("a probe that lost its tag was accepted after confirmation")
+	}
+
+	same := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 1, LanguageISO1: "pl", LanguageISO2B: "pol"}}}
+	got, err := selectTracks(job, []store.ImportTrackSelection{selection}, same)
+	if err != nil || len(got) != 1 || got[0].Language != "pl" {
+		t.Fatalf("matching probe = (%+v, %v), want stream staged as pl", got, err)
 	}
 }
 

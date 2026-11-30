@@ -108,13 +108,22 @@ func (s *Store) ImportCandidateMatchTarget(ctx context.Context, id int64) (strin
 }
 
 // ImportTrackSelection is one donor track an approval records: ffprobe's
-// container-wide audio stream index, its normalised language, whether it is the
-// one track the sync job muxes, and the existing vault track to reuse instead of
-// extracting a duplicate.
+// container-wide audio stream index, the language to archive, what the donor
+// file said at approval, whether it is the one track the sync job muxes, and the
+// existing vault track to reuse instead of extracting a duplicate.
+//
+// LangISO2 is the operator's choice and is what extraction carries into the
+// vault and the mux tag. ProbedLangISO2 is the track's own tag at approval time;
+// extraction re-probes and refuses a donor whose tag changed, even when the
+// operator confirmed the old one. LanguageConfirmed records that the operator
+// named an untagged track or overrode a different tag; it is the JSON-only
+// record of that intent (import_queue has no per-track column).
 type ImportTrackSelection struct {
-	StreamIndex int    `json:"stream_index"`
-	LangISO2    string `json:"lang_iso2"`
-	Mux         bool   `json:"mux"`
+	StreamIndex       int    `json:"stream_index"`
+	LangISO2          string `json:"lang_iso2"`
+	ProbedLangISO2    string `json:"probed_lang_iso2"`
+	LanguageConfirmed bool   `json:"language_confirmed"`
+	Mux               bool   `json:"mux"`
 	// ReuseVaultTrackID is the audio_tracks.id the worker reuses when the
 	// vault already holds this language; 0 means extract it.
 	ReuseVaultTrackID int64 `json:"reuse_vault_track_id"`
@@ -231,6 +240,11 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 // A stream index is ffprobe's container-wide index and is non-negative; a
 // language is the normalised ISO 639-1 code the route matched against a fresh
 // probe.
+//
+// A track whose probed language differs from the chosen one is an override and
+// must carry the operator's confirmation; without it the approval would archive
+// a language the file did not claim. An empty probed language needs no
+// confirmation: naming an untagged track is itself the operator's choice.
 func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 	if len(tracks) == 0 {
 		return ErrImportCandidateNoTracks
@@ -239,8 +253,14 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 		if track.StreamIndex < 0 {
 			return fmt.Errorf("stream index must not be negative")
 		}
-		if strings.TrimSpace(track.LangISO2) == "" {
+		chosen := strings.TrimSpace(track.LangISO2)
+		if chosen == "" {
 			return fmt.Errorf("track %d has no language", track.StreamIndex)
+		}
+		probed := strings.TrimSpace(track.ProbedLangISO2)
+		if probed != "" && !strings.EqualFold(chosen, probed) && !track.LanguageConfirmed {
+			return fmt.Errorf("track %d changes the probed language %q to %q without confirmation",
+				track.StreamIndex, probed, chosen)
 		}
 	}
 	return nil

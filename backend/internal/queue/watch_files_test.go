@@ -599,6 +599,54 @@ func TestApproveMuxesTheListedWinner(t *testing.T) {
 	}
 }
 
+// TestWatchFilesAssignmentRecomputesTheDecision binds the preview query to
+// approve: `?assign=<queue>:<stream>:<language>` renders what approve will
+// record, because both call donor.DecideWithAssignment with the same map. An
+// unassigned untagged track keeps its "untagged" reason.
+func TestWatchFilesAssignmentRecomputesTheDecision(t *testing.T) {
+	h := newHarness(t)
+	h.probeJSON = undProbeJSON
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, id, cacheID)
+
+	plain := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	if len(plain.Tracks) == 0 || plain.Tracks[0].StreamIndex != 1 {
+		t.Fatalf("tracks = %+v, want the untagged stream 1", plain.Tracks)
+	}
+	if plain.Tracks[0].Language != "" || plain.Tracks[0].Wanted ||
+		plain.Tracks[0].Reason != string(donor.ReasonUntagged) {
+		t.Errorf("unassigned track = %+v, want it to keep reason untagged", plain.Tracks[0])
+	}
+
+	assigned := oneCandidate(t, decodeWatchFiles(t,
+		h.request(http.MethodGet, fmt.Sprintf("/api/watch/files?assign=%d:1:pl", id))))
+	if len(assigned.Tracks) == 0 || assigned.Tracks[0].StreamIndex != 1 {
+		t.Fatalf("tracks = %+v, want the assigned stream 1", assigned.Tracks)
+	}
+	listed := assigned.Tracks[0]
+	if listed.Language != "pl" || !listed.Wanted || !listed.Mux ||
+		listed.Reason != string(donor.ReasonWantedTargetAndVault) {
+		t.Fatalf("assigned track = %+v, want pl wanted and muxed", listed)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl","language_confirmed":true}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 {
+		t.Fatalf("selection = %+v, want one entry", got)
+	}
+	if got[0].StreamIndex != listed.StreamIndex || got[0].LangISO2 != listed.Language ||
+		got[0].Mux != listed.Mux || got[0].ReuseVaultTrackID != listed.ReuseVaultTrackID {
+		t.Errorf("approved selection %+v disagrees with the assigned listing %+v", got[0], listed)
+	}
+}
+
 // TestWatchFilesReportsNothingWanted proves the set difference can end with no
 // track to take, and the row says why instead of staying silent.
 func TestWatchFilesReportsNothingWanted(t *testing.T) {

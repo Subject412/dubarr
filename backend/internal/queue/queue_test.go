@@ -43,6 +43,14 @@ const harnessProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"}
  {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"eng","title":"English"}}
 ]}`
 
+// undProbeJSON is the untagged-donor shape: the Polish track carries no language
+// tag, so only an operator assignment can make it usable.
+const undProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"und"}},
+ {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"eng","title":"English"}}
+]}`
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
@@ -683,6 +691,72 @@ func TestApproveCarriesExplicitTrackIndexes(t *testing.T) {
 	}
 	if got[0].StreamIndex != 1 || got[0].LangISO2 != "pl" || !got[0].Mux || got[0].ReuseVaultTrackID != 0 {
 		t.Errorf("selection entry = %+v", got[0])
+	}
+}
+
+// TestApproveNamesAnUntaggedTrack pins #197's first boundary: an untagged donor
+// track cannot be approved as "unknown"; the operator must name it, and naming it
+// records the probe's emptiness beside the choice and marks it confirmed.
+func TestApproveNamesAnUntaggedTrack(t *testing.T) {
+	h := newHarness(t)
+	h.probeJSON = undProbeJSON
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve untagged without a language = %d, want 409", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "donor track 1 has no language tag") {
+		t.Errorf("response %s does not name the untagged stream", rec.Body.String())
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve named untagged track = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 {
+		t.Fatalf("selection = %+v, want one entry", got)
+	}
+	if got[0].StreamIndex != 1 || got[0].LangISO2 != "pl" || got[0].ProbedLangISO2 != "" ||
+		!got[0].LanguageConfirmed || !got[0].Mux {
+		t.Errorf("selection entry = %+v, want pl confirmed over an empty probe and muxed", got[0])
+	}
+}
+
+// TestApproveRequiresConfirmationToChangeAProbedLanguage pins the other half: a
+// track whose file says pl may only be archived as en when the operator confirms
+// the override; the approval records the probed tag beside the chosen one.
+func TestApproveRequiresConfirmationToChangeAProbedLanguage(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"en"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("unconfirmed override = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "confirm the language change") {
+		t.Errorf("response %s does not ask for confirmation", rec.Body.String())
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"en","language_confirmed":true}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirmed override = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 || got[0].LangISO2 != "en" || got[0].ProbedLangISO2 != "pl" ||
+		!got[0].LanguageConfirmed {
+		t.Fatalf("selection = %+v, want en confirmed over the probe's pl", got)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -128,6 +129,12 @@ type WatchFilesResponse struct {
 // updates or deletes a row, so a file with no row appears as not picked up and
 // a ghost row whose file is gone is absent by construction (rendering is keyed
 // by the walk).
+//
+// The optional, repeatable `assign=<queue_id>:<stream_index>:<language>` query
+// recomputes the per-track decision with the operator's language assignments,
+// through the same donor.DecideWithAssignment approve uses; it changes the
+// rendered verdict, never a row. A track with no assignment keeps the donor's
+// own tag, so an unassigned `und` track still reads "untagged".
 func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
@@ -151,6 +158,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	// so beside the list.
 	policy, policyErr := s.languagesPolicyWithError(r.Context())
 	resp.PolicyError = policyErr
+	assignments := watchAssignments(r.URL.Query()["assign"])
 
 	files, warnings, err := watch.ListFiles(r.Context(), watchDir)
 	if err != nil {
@@ -206,7 +214,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: file.ModTime.UTC().Format(time.RFC3339),
 		}
 		if recorded {
-			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID])
+			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID])
 		}
 		items = append(items, item)
 	}
@@ -274,6 +282,47 @@ func vaultCacheIDs(rows []store.ImportCandidateSummary) []int64 {
 	return ids
 }
 
+// watchAssignments parses the listing's repeatable, comma-separated
+// `assign=<queue_id>:<stream_index>:<language>` values. The result is keyed by
+// queue row and then by probed stream index; a malformed entry is skipped rather
+// than failing the read, because this is a preview query and the page sends only
+// well-formed ones. The language is kept raw: donor.DecideWithAssignment
+// normalises it, and an unresolvable spelling leaves the track untagged exactly
+// as approve would refuse it.
+func watchAssignments(values []string) map[int64]map[int]string {
+	var out map[int64]map[int]string
+	for _, value := range values {
+		for _, entry := range strings.Split(value, ",") {
+			parts := strings.Split(strings.TrimSpace(entry), ":")
+			if len(parts) != 3 {
+				continue
+			}
+			queueID, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+			if err != nil || queueID <= 0 {
+				continue
+			}
+			streamIndex, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if err != nil || streamIndex < 0 {
+				continue
+			}
+			language := strings.TrimSpace(parts[2])
+			if language == "" {
+				continue
+			}
+			if out == nil {
+				out = make(map[int64]map[int]string)
+			}
+			row := out[queueID]
+			if row == nil {
+				row = make(map[int]string)
+				out[queueID] = row
+			}
+			row[streamIndex] = language
+		}
+	}
+	return out
+}
+
 // donorView is the shared projection of one queue row: the donor state, its
 // sentence, the per-track set difference and the languages it was derived from.
 // It is a value, not a second status: nothing here is written anywhere.
@@ -286,9 +335,11 @@ type donorView struct {
 	VaultLanguages       []string
 }
 
-// watchFileCandidate projects one queue row onto the listing shape.
-func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) *WatchFileCandidate {
-	view := s.donorStateFor(ctx, row, policy, vault)
+// watchFileCandidate projects one queue row onto the listing shape. assigned is
+// the operator's stream->language request for this row (empty when none was
+// sent); it only changes the rendered decision.
+func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string) *WatchFileCandidate {
+	view := s.donorStateForAssigned(ctx, row, policy, vault, assigned)
 	candidate := &WatchFileCandidate{
 		ID:                   row.ID,
 		Status:               row.Status,
@@ -316,14 +367,22 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 	return candidate
 }
 
-// donorStateFor projects the donor state of one row. It is the one shared
-// projection handleMatch and the listing use, so the two can never disagree.
+// donorStateFor projects the donor state of one row with no language
+// assignment, which is what identify and a plain listing ask for.
+func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) donorView {
+	return s.donorStateForAssigned(ctx, row, policy, vault, nil)
+}
+
+// donorStateForAssigned projects the donor state of one row. It is the one
+// shared projection handleMatch and the listing use, so the two can never
+// disagree. assigned maps a probed stream index to the operator's chosen
+// language; nil keeps every track's own tag.
 //
 // It builds one donor.Observation, probes only when donor.NeedsProbe says the
-// answer depends on the probe, and calls donor.Derive exactly once. vault is the
-// languages the vault already holds for this row's title, keyed by language; it
-// is empty for an unmatched row.
-func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) donorView {
+// answer depends on the probe, and calls donor.DecideWithAssignment exactly once.
+// vault is the languages the vault already holds for this row's title, keyed by
+// language; it is empty for an unmatched row.
+func (s *Service) donorStateForAssigned(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string) donorView {
 	view := donorView{
 		Tracks:          []WatchFileTrack{},
 		TargetLanguages: decodeLanguageList(row.AudioLanguages),
@@ -344,7 +403,7 @@ func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSu
 				"component", "queue", "queue_id", row.ID, "path", row.SourceFilePath, "error", err)
 			observation.DonorUnreadable = true
 		} else {
-			decisions = donor.Decide(media.Tracks, policy, row.OriginalLanguage,
+			decisions = donor.DecideWithAssignment(media.Tracks, assigned, policy, row.OriginalLanguage,
 				view.TargetLanguages, view.TargetLanguagesKnown, vault)
 			observation.Tracks = decisions
 			view.Tracks = watchTracks(decisions)

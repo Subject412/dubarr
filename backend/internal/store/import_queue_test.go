@@ -422,3 +422,113 @@ func TestSummarySurfacesErrorMessage(t *testing.T) {
 		t.Errorf("row = %+v, want the recorded error", got)
 	}
 }
+
+// TestImportTrackSelectionCarriesLanguageConfirmation pins the JSON-only
+// selection shape: the chosen language, what the donor said at approval and the
+// operator's confirmation survive the round trip through selected_exports_json.
+// No column stores them, so the encoding is the contract extraction reads.
+func TestImportTrackSelectionCarriesLanguageConfirmation(t *testing.T) {
+	ctx := context.Background()
+	selection := []ImportTrackSelection{{
+		StreamIndex:       1,
+		LangISO2:          "pl",
+		ProbedLangISO2:    "",
+		LanguageConfirmed: true,
+		Mux:               true,
+	}}
+
+	raw, err := json.Marshal(selection)
+	if err != nil {
+		t.Fatalf("marshal selection: %v", err)
+	}
+	var doc []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("selection is not a JSON array: %v (%s)", err, raw)
+	}
+	for _, key := range []string{"lang_iso2", "probed_lang_iso2", "language_confirmed"} {
+		if _, ok := doc[0][key]; !ok {
+			t.Errorf("selection JSON has no %q member: %s", key, raw)
+		}
+	}
+
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{Tracks: selection}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+	stored, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v)", ok, err)
+	}
+	if len(stored.SelectedTracks) != 1 || stored.SelectedTracks[0] != selection[0] {
+		t.Errorf("selected = %+v, want %+v", stored.SelectedTracks, selection)
+	}
+}
+
+// TestApproveImportCandidateRequiresConfirmationForAChangedLanguage pins the
+// store-side half of the approve boundary: a selection that overrides a
+// non-empty probed language is refused without the operator's confirmation, and
+// an untagged track is accepted once it is named. A refused approval leaves the
+// row pending.
+func TestApproveImportCandidateRequiresConfirmationForAChangedLanguage(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		track   ImportTrackSelection
+		wantErr bool
+	}{
+		{
+			name:    "changed without confirmation",
+			track:   ImportTrackSelection{StreamIndex: 1, LangISO2: "en", ProbedLangISO2: "pl"},
+			wantErr: true,
+		},
+		{
+			name:  "changed with confirmation",
+			track: ImportTrackSelection{StreamIndex: 1, LangISO2: "en", ProbedLangISO2: "pl", LanguageConfirmed: true},
+		},
+		{
+			name:  "untagged named",
+			track: ImportTrackSelection{StreamIndex: 1, LangISO2: "pl"},
+		},
+		{
+			name:    "no language",
+			track:   ImportTrackSelection{StreamIndex: 1},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer s.Close()
+			if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+				t.Fatalf("RecordImportCandidate: %v", err)
+			}
+
+			err = s.ApproveImportCandidate(ctx, 1, ImportApproval{Tracks: []ImportTrackSelection{tc.track}})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ApproveImportCandidate accepted %+v", tc.track)
+				}
+				var status string
+				if err := s.DB.QueryRow(`SELECT status FROM import_queue WHERE id = 1`).Scan(&status); err != nil {
+					t.Fatalf("read status: %v", err)
+				}
+				if status != "pending_approval" {
+					t.Errorf("status = %q after a refused approval, want pending_approval", status)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ApproveImportCandidate: %v", err)
+			}
+		})
+	}
+}

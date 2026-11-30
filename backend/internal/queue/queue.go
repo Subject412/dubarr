@@ -141,10 +141,13 @@ func (s *Service) handleSearchLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 // approveTrack is one requested donor track: ffprobe's container-wide stream
-// index and the normalised language the operator saw.
+// index, the language the operator chose, and whether they confirmed a change
+// from the tag the donor carries. An untagged track needs only the language;
+// naming it is the choice.
 type approveTrack struct {
-	StreamIndex int    `json:"stream_index"`
-	LangISO2    string `json:"lang_iso2"`
+	StreamIndex       int    `json:"stream_index"`
+	LangISO2          string `json:"lang_iso2"`
+	LanguageConfirmed bool   `json:"language_confirmed"`
 }
 
 // approveRequest is the approve body. Tracks is required: approval records an
@@ -191,10 +194,13 @@ const approveProbeTimeout = 30 * time.Second
 //
 // The server re-checks every requested stream index against a fresh probe, the
 // recorded language, the donor language policy and the target/vault set
-// difference. At most one selected track is marked mux (the first requested
-// track that the target still needs); a language the vault already holds is
-// attached as a reuse entry instead of being extracted again. An empty,
-// unknown or changed selection is a 409 and the row stays pending.
+// difference. An untagged track must be named, and a language that differs from
+// the file's own tag must carry the operator's confirmation; the approval
+// records the chosen language beside the probed one. At most one selected track
+// is marked mux (the first requested track that the target still needs); a
+// language the vault already holds is attached as a reuse entry instead of being
+// extracted again. An empty, unknown or changed selection is a 409 and the row
+// stays pending.
 //
 // It does NOT consult the Processing Gate: the job is born after extraction and
 // that birth decides queued vs held (extract.BirthSyncJob).
@@ -296,17 +302,14 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetKnown := len(target.AudioLanguages) > 0
-	decisions := donor.Decide(media.Tracks, policy, target.OriginalLanguage, target.AudioLanguages, targetKnown, vault)
+	// probed is the donor as the file itself claims it; decisions is the same
+	// file with the operator's assignments applied. Approve validates the
+	// request against both and records the probed tag beside the chosen one, so
+	// the extraction worker can refuse a file that changed since approval.
+	probed := donor.Decide(media.Tracks, policy, target.OriginalLanguage, target.AudioLanguages, targetKnown, vault)
 
 	requested := make([]int, 0, len(req.Tracks))
-	for _, want := range req.Tracks {
-		requested = append(requested, want.StreamIndex)
-	}
-	// The one mux slot goes to the same track the listing marks: the shared
-	// rule, over the order the operator requested.
-	muxIndex, hasMux := donor.MuxTrack(requested, decisions)
-
-	selection := make([]store.ImportTrackSelection, 0, len(req.Tracks))
+	assigned := make(map[int]string, len(req.Tracks))
 	seen := make(map[int]struct{}, len(req.Tracks))
 	for _, want := range req.Tracks {
 		if _, dup := seen[want.StreamIndex]; dup {
@@ -314,32 +317,61 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seen[want.StreamIndex] = struct{}{}
+		requested = append(requested, want.StreamIndex)
 
-		decision, ok := decisionFor(decisions, want.StreamIndex)
+		decision, ok := decisionFor(probed, want.StreamIndex)
 		if !ok {
 			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is no longer present in the file", want.StreamIndex))
 			return
 		}
 		lang := probe.ISO639_1(want.LangISO2)
-		if lang == "" {
+		switch {
+		case decision.Language == "" && lang == "":
+			// An untagged track must be named; there is nothing to archive as
+			// "unknown".
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no language tag; choose one", want.StreamIndex))
+			return
+		case lang == "":
 			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no usable language", want.StreamIndex))
 			return
-		}
-		if decision.Language == "" {
-			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d has no language tag", want.StreamIndex))
-			return
-		}
-		if decision.Language != lang {
+		case decision.Language != "" && decision.Language != lang && !want.LanguageConfirmed:
+			// A non-empty probe that disagrees is the operator overriding the
+			// file's own tag; that is only legal when they confirmed it.
 			writeError(w, http.StatusConflict,
-				fmt.Sprintf("donor track %d is now %s, not %s; refresh the donor list", want.StreamIndex, decision.Language, lang))
+				fmt.Sprintf("donor track %d is %s, not %s; confirm the language change", want.StreamIndex, decision.Language, lang))
 			return
 		}
+		// Only a track the operator relabelled needs an assignment. A track
+		// requested with the language it already carries keeps the probe's
+		// verdict, which is the listing's default selection.
+		if decision.Language == "" || decision.Language != lang {
+			assigned[want.StreamIndex] = lang
+		}
+	}
+	decisions := donor.DecideWithAssignment(media.Tracks, assigned, policy,
+		target.OriginalLanguage, target.AudioLanguages, targetKnown, vault)
+	// The one mux slot goes to the same track the listing marks: the shared
+	// rule, over the order the operator requested.
+	muxIndex, hasMux := donor.MuxTrack(requested, decisions)
+
+	selection := make([]store.ImportTrackSelection, 0, len(req.Tracks))
+	for _, want := range req.Tracks {
+		decision, ok := decisionFor(decisions, want.StreamIndex)
+		if !ok {
+			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is no longer present in the file", want.StreamIndex))
+			return
+		}
+		probedDecision, _ := decisionFor(probed, want.StreamIndex)
 		switch decision.Reason {
 		case donor.ReasonCommentary:
 			writeError(w, http.StatusConflict, fmt.Sprintf("donor track %d is commentary", want.StreamIndex))
 			return
 		case donor.ReasonNotInDonorLanguages:
 			writeError(w, http.StatusConflict, fmt.Sprintf("donor language %q is not in donor_languages", decision.Language))
+			return
+		case donor.ReasonDuplicateLanguage:
+			writeError(w, http.StatusConflict,
+				fmt.Sprintf("donor language %q already has a better track; this one is not selected", decision.Language))
 			return
 		}
 		if !decision.Wanted {
@@ -351,6 +383,8 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		selection = append(selection, store.ImportTrackSelection{
 			StreamIndex:       decision.Track.Index,
 			LangISO2:          decision.Language,
+			ProbedLangISO2:    probedDecision.Language,
+			LanguageConfirmed: want.LanguageConfirmed || probedDecision.Language == "",
 			Mux:               hasMux && decision.Track.Index == muxIndex,
 			ReuseVaultTrackID: decision.ReuseVaultTrackID,
 		})

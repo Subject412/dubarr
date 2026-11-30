@@ -334,9 +334,14 @@ Preview response:
   in `target_languages`. When the target already carries it, the upgrade is
   archive-only and `affected_targets` lists the completed jobs that muxed the
   old track; re-muxing those is out of scope.
-- `preview_hash = sha256(queue_id | old_track_id | stream_index | language |
-  old_sha256 | target_path)`. `POST` recomputes it from current state and
-  answers 409 on a mismatch (the file, track, or match changed since preview).
+- `preview_hash = sha256(queue_id | old_track_id | stream_index | language
+  | old_sha256 | target_path | mux
+  | new_codec | new_channels | new_bitrate_bps)`. `POST` recomputes it from
+  current state and answers 409 on a mismatch (the file, track, or match
+  changed since preview). `mux` and the `new_*` descriptors are inputs because
+  otherwise a target that gained or lost the language between preview and
+  approval could flip archive-only↔mux without a 409, and a donor rewritten in
+  place at the same index and language could swap better vault audio for worse.
 - `POST` body: `{"stream_index":1,"language":"pl","preview_hash":"…"}`.
   On success it writes the approval with `ReplaceVaultTrackID = old.track_id`,
   `ReuseVaultTrackID = 0`, `Mux = preview.mux`, and

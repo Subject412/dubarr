@@ -20,7 +20,6 @@ type NavItem = {
   to: string
   label: string
   icon: string
-  hint?: string
   admin?: boolean
   children?: NavChild[]
 }
@@ -33,13 +32,13 @@ type NavItem = {
 const navItems: NavItem[] = [
   // "Library" is the audio archive (`/vault`, route unchanged); the arr mirror
   // is two pages named after the product they read (#193).
-  { to: '/vault', label: 'Library', icon: '♫', hint: 'M3' },
+  { to: '/vault', label: 'Library', icon: '♫' },
   { to: '/donors', label: 'Donor Queue', icon: '✓' },
   { to: '/mux', label: 'Mux Queue', icon: '⇄' },
   { to: '/history', label: 'History', icon: '◷' },
   { to: '/library/radarr', label: 'Radarr', icon: '▤' },
   { to: '/library/sonarr', label: 'Sonarr', icon: '▥' },
-  { to: '/sync', label: 'Sync Studio', icon: '◉', hint: 'M5' },
+  { to: '/sync', label: 'Sync Studio', icon: '◉' },
   {
     to: '/settings',
     label: 'Settings',
@@ -140,11 +139,6 @@ export function AppShell() {
                       {item.icon}
                     </span>
                     <span className="flex-1">{item.label}</span>
-                    {item.hint && (
-                      <span className="rounded border border-ink-700 px-1 text-[10px] text-zinc-500">
-                        {item.hint}
-                      </span>
-                    )}
                   </NavLink>
                   {hasChildren && (
                     <button
@@ -190,7 +184,7 @@ export function AppShell() {
           })}
         </nav>
         <div className="border-t border-ink-800 p-4 text-xs text-zinc-500">
-          <p>M1 shell · self-hosted</p>
+          <p>self-hosted</p>
         </div>
       </aside>
 

@@ -1,13 +1,16 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   ApiError,
+  api,
   type ApproveQueueTrack,
   type DonorState,
   type LibrarySearchItem,
   type QueueIdentifyCandidate,
   type QueueIdentifyParse,
   type QueueIdentifyResponse,
+  type QueueUpgradePreview,
   type WatchFile,
   type WatchFileAssignment,
   type WatchFileCandidate,
@@ -15,6 +18,7 @@ import {
 } from '../lib/api'
 import { cn } from '../lib/cn'
 import {
+  queryKeys,
   useApproveQueueItem,
   useDebouncedValue,
   useDismissQueueItem,
@@ -272,6 +276,7 @@ function TrackTable({
   suggestions,
   onToggle,
   onAssign,
+  onUpgrade,
 }: {
   tracks: WatchFileTrack[]
   selected: number[]
@@ -279,6 +284,8 @@ function TrackTable({
   suggestions: string[]
   onToggle: (track: WatchFileTrack) => void
   onAssign: (streamIndex: number, language: string) => void
+  /** Offered only for a vault-held track on a row that can still be replaced. */
+  onUpgrade?: (track: WatchFileTrack) => void
 }) {
   const listId = useId()
   return (
@@ -295,7 +302,8 @@ function TrackTable({
             <th className="py-1 pr-3 font-medium">Codec</th>
             <th className="py-1 pr-3 font-medium">Disposition</th>
             <th className="py-1 pr-3 font-medium">Take</th>
-            <th className="py-1 font-medium">Reason</th>
+            <th className="py-1 pr-3 font-medium">Reason</th>
+            {onUpgrade && <th className="py-1 font-medium">Replace</th>}
           </tr>
         </thead>
         <tbody className="divide-y divide-ink-800">
@@ -332,6 +340,20 @@ function TrackTable({
                   />
                 </td>
                 <td className="py-1.5 text-zinc-400">{reasonLabel(track.reason)}</td>
+                {onUpgrade && (
+                  <td className="py-1.5">
+                    {track.vault_has && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onUpgrade(track)}
+                        aria-label={`Replace vault audio for track ${track.stream_index}`}
+                      >
+                        Replace vault audio…
+                      </Button>
+                    )}
+                  </td>
+                )}
               </tr>
             )
           })}
@@ -353,6 +375,22 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`
 }
 
+/** A bitrate in the operator's units; zero is "not reported", never "0 kbps". */
+function bitrateLabel(bitsPerSecond: number): string {
+  return bitsPerSecond > 0 ? `${Math.round(bitsPerSecond / 1000)} kbps` : 'unknown bitrate'
+}
+
+/** One audio track's codec, layout and bitrate, for the upgrade panel. */
+function audioSummary(track: {
+  codec: string
+  channels: string
+  channel_count: number
+  bitrate_bps: number
+}): string {
+  const layout = track.channels || `${track.channel_count}ch`
+  return `${track.codec || '—'} · ${layout} · ${bitrateLabel(track.bitrate_bps)}`
+}
+
 /** The row heading: the library title, the parsed title, or the watch filename. */
 function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
   if (candidate.library_title) {
@@ -367,8 +405,17 @@ function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
 }
 
 function episodeLabel(candidate: WatchFileCandidate): string | null {
-  if (candidate.season_number == null || candidate.episode_number == null) return null
   const pad = (n: number) => String(n).padStart(2, '0')
+  if (candidate.multi_episode) {
+    const seasons = candidate.parsed_season_numbers ?? []
+    const episodes = candidate.parsed_episode_numbers ?? []
+    if (seasons.length > 0 || episodes.length > 0) {
+      return `${seasons.map((season) => `S${pad(season)}`).join('')}${episodes
+        .map((episode) => `E${pad(episode)}`)
+        .join('')}`
+    }
+  }
+  if (candidate.season_number == null || candidate.episode_number == null) return null
   return `S${pad(candidate.season_number)}E${pad(candidate.episode_number)}`
 }
 
@@ -609,17 +656,31 @@ function IdentifyResult({
 }
 
 /**
- * How the row's match was made, as one line under the target. `exact` is the
- * automatic match, `manual` is the operator's pick; a match without provenance
- * claims nothing.
+ * The sources an automatic match can name, in the operator's words. The server
+ * owns the four values; an unknown one stays raw rather than being guessed.
  */
-function matchProvenance(candidate: WatchFileCandidate): string | null {
+const matchEvidenceLabel: Record<string, string> = {
+  tmdb: 'TMDB id',
+  imdb: 'IMDB id',
+  tvdb: 'TVDB id',
+  title_year: 'title + year',
+}
+
+/**
+ * How the row's match was made, as one line under the target. `manual` is the
+ * operator's pick, `exact` is an automatic match naming the evidence it used;
+ * a legacy exact row with no persisted evidence says so instead of guessing.
+ */
+function matchEvidence(candidate: WatchFileCandidate): string | null {
   if (!candidate.matched) return null
   switch (candidate.parse_confidence) {
-    case 'exact':
-      return 'Matched automatically — exactly one library candidate matched this release.'
     case 'manual':
-      return 'Matched manually.'
+      return 'Matched by hand.'
+    case 'exact': {
+      const matchedBy = (candidate.matched_by ?? '').trim()
+      const label = matchedBy === '' ? undefined : matchEvidenceLabel[matchedBy]
+      return label ? `Matched automatically by ${label}.` : 'Match evidence: —'
+    }
     default:
       return null
   }
@@ -651,6 +712,7 @@ function DonorRow({
   onIdentify,
   onMatch,
   onAssign,
+  onUpgraded,
   approving,
   rejecting,
   dismissing,
@@ -668,6 +730,8 @@ function DonorRow({
   onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
   onMatch: (id: number, libraryCacheId: number) => Promise<unknown>
   onAssign: (streamIndex: number, language: string) => void
+  /** Refreshes the donor list after a replacement is recorded. */
+  onUpgraded: () => void
   approving: boolean
   rejecting: boolean
   dismissing: boolean
@@ -699,12 +763,19 @@ function DonorRow({
   const [pickingId, setPickingId] = useState<number | null>(null)
   const [matchingLabel, setMatchingLabel] = useState<string | null>(null)
   const [pickError, setPickError] = useState<Error | null>(null)
+  const [upgradeTrack, setUpgradeTrack] = useState<WatchFileTrack | null>(null)
+  const [upgradePreview, setUpgradePreview] = useState<QueueUpgradePreview | null>(null)
+  const [upgradeError, setUpgradeError] = useState<string | null>(null)
+  const [upgradeBusy, setUpgradeBusy] = useState<'preview' | 'apply' | null>(null)
   const blockHintId = useId()
 
   const state = candidate?.state ?? 'not_picked_up'
   const stateBadge = viewOf(state)
   const hint = stateHint(state)
   const actionable = candidate !== null && canReject(state)
+  // A replacement is an operator action on a row that has not been approved:
+  // the vault-held track it would overwrite is previewed first.
+  const upgradeable = state === 'ready' || state === 'nothing_wanted'
   const busy = approving || rejecting || dismissing
   // The server's `untagged` verdict is the one a language assignment changes:
   // such a track cannot be wanted until the operator names it, so the row says
@@ -730,7 +801,7 @@ function DonorRow({
   const missingLanguage =
     untagged.length > 0 ||
     selectedTracks.some((track) => (assignments[track.stream_index] ?? track.language).trim() === '')
-  const provenance = candidate ? matchProvenance(candidate) : null
+  const provenance = candidate ? matchEvidence(candidate) : null
   const targetLanguageText =
     candidate && !candidate.target_languages_known
       ? "arr did not report the target's audio"
@@ -809,6 +880,61 @@ function DonorRow({
     )
   }
 
+  /** The language the preview and the confirm use for one donor track. */
+  const upgradeLanguage = (track: WatchFileTrack) =>
+    (assignments[track.stream_index] ?? track.language).trim()
+
+  const closeUpgrade = () => {
+    setUpgradeTrack(null)
+    setUpgradePreview(null)
+    setUpgradeError(null)
+    setUpgradeBusy(null)
+  }
+
+  const openUpgrade = (track: WatchFileTrack) => {
+    if (!candidate) return
+    const language = upgradeLanguage(track)
+    setUpgradeTrack(track)
+    setUpgradePreview(null)
+    setUpgradeError(null)
+    setUpgradeBusy('preview')
+    api
+      .getQueueUpgrade(candidate.id, track.stream_index, language || undefined)
+      .then(setUpgradePreview)
+      .catch((error: Error) => setUpgradeError(error.message))
+      .finally(() => setUpgradeBusy(null))
+  }
+
+  const confirmUpgrade = () => {
+    if (!candidate || !upgradeTrack || !upgradePreview) return
+    const language = upgradeLanguage(upgradeTrack)
+    const streamIndex = upgradeTrack.stream_index
+    setUpgradeBusy('apply')
+    setUpgradeError(null)
+    api
+      .upgradeQueueItem(candidate.id, {
+        stream_index: streamIndex,
+        ...(language ? { language } : {}),
+        preview_hash: upgradePreview.preview_hash,
+      })
+      .then(() => {
+        closeUpgrade()
+        onUpgraded()
+      })
+      .catch((error: Error) => {
+        setUpgradeError(error.message)
+        if (error instanceof ApiError && error.status === 409) {
+          // The preview is stale, so nothing was written: show the server's
+          // sentence and reload the panel from current state.
+          api
+            .getQueueUpgrade(candidate.id, streamIndex, language || undefined)
+            .then(setUpgradePreview)
+            .catch(() => undefined)
+        }
+      })
+      .finally(() => setUpgradeBusy(null))
+  }
+
   return (
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
       <Card className="overflow-hidden">
@@ -824,11 +950,21 @@ function DonorRow({
               watch file <span className="font-mono text-zinc-400">{file.filename}</span>
               {episode && <span className="ml-2 text-zinc-400">{episode}</span>}
             </p>
+            {candidate?.multi_episode && (
+              <p className="mt-1 text-xs text-amber-300/90" data-testid="donor-multi-episode-hint">
+                Multi-episode files are never auto-matched.
+              </p>
+            )}
             <p className="mt-1 text-xs text-zinc-500">
               {formatBytes(file.file_size)} · added {new Date(file.modified_at).toLocaleString()}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
+            {candidate && candidate.status === 'extracting' && candidate.auto_accepted && (
+              <span data-testid="donor-auto-accepted">
+                <Badge tone="accent">Approved automatically</Badge>
+              </span>
+            )}
             {candidate ? (
               <span data-testid="donor-state">
                 <Badge tone={stateBadge.tone}>{stateBadge.label}</Badge>
@@ -891,7 +1027,88 @@ function DonorRow({
             suggestions={languageSuggestions(candidate)}
             onToggle={toggleTrack}
             onAssign={onAssign}
+            onUpgrade={upgradeable ? openUpgrade : undefined}
           />
+        )}
+
+        {candidate && upgradeTrack && (
+          <div
+            data-testid="upgrade-preview"
+            className="mt-4 rounded-lg border border-ink-700 bg-ink-950/60 p-3"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <p className="text-sm font-medium text-zinc-200">
+                Replace vault audio for track {upgradeTrack.stream_index}
+              </p>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={upgradeBusy === 'apply'}
+                onClick={closeUpgrade}
+              >
+                Cancel
+              </Button>
+            </div>
+            {upgradePreview ? (
+              <>
+                <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                      Vault audio (replaced)
+                    </dt>
+                    <dd data-testid="upgrade-old" className="mt-1 text-zinc-300">
+                      {audioSummary(upgradePreview.old)} · {formatBytes(upgradePreview.old.size)}
+                    </dd>
+                    <dd className="mt-1 break-all font-mono text-[11px] text-zinc-500">
+                      {upgradePreview.old.file_path}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                      Donor audio (new)
+                    </dt>
+                    <dd data-testid="upgrade-new" className="mt-1 text-zinc-300">
+                      {audioSummary(upgradePreview.new)}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="mt-3 text-xs text-zinc-400" data-testid="upgrade-mux">
+                  {upgradePreview.mux
+                    ? 'The target still lacks this language, so the replaced track is muxed into it.'
+                    : 'The target already has this language; only the vault copy is replaced.'}
+                </p>
+                <p className="mt-1 text-xs text-zinc-400" data-testid="upgrade-targets">
+                  {upgradePreview.affected_targets.length === 0
+                    ? 'No completed mux carries the old track; nothing else changes.'
+                    : `Re-mux these completed targets yourself: ${upgradePreview.affected_targets
+                        .map((target) => target.target_path)
+                        .join(', ')}.`}
+                </p>
+                <p className="mt-1 text-xs text-zinc-500">
+                  The old file moves to the Vault Trash and the replacement is audited.
+                </p>
+                <div className="mt-3 flex justify-end">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={upgradeBusy !== null}
+                    onClick={confirmUpgrade}
+                  >
+                    {upgradeBusy === 'apply' ? 'Replacing…' : 'Confirm replacement'}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <p className="mt-2 text-xs text-zinc-500">
+                {upgradeError ? 'Preview unavailable.' : 'Loading preview…'}
+              </p>
+            )}
+            {upgradeError && (
+              <p data-testid="upgrade-error" className="mt-2 text-xs text-red-400">
+                {upgradeError}
+              </p>
+            )}
+          </div>
         )}
 
         {candidate && canIdentify(state) && (
@@ -1047,6 +1264,7 @@ export function DonorsPage() {
     return entries
   }, [debouncedAssignments])
   const files = useWatchFiles(assignmentList)
+  const queryClient = useQueryClient()
   const approve = useApproveQueueItem()
   const reject = useRejectQueueItem()
   const dismiss = useDismissQueueItem()
@@ -1090,7 +1308,7 @@ export function DonorsPage() {
       <ProcessModeSwitch
         section="watch.options"
         ariaLabel="Process mode"
-        notice="Automatic is saved only — in this release it does not approve or process any donor automatically."
+        notice="Automatic approves a donor only when the match is exact, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual."
       />
 
       {files.isLoading && <Spinner label="Loading donor queue" />}
@@ -1130,6 +1348,11 @@ export function DonorsPage() {
               onDismiss={(id) => dismiss.mutate(id)}
               onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
               onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}
+              onUpgraded={() => {
+                // The replacement leaves the row pending for the worker; the
+                // listing is the authority on what it now reports.
+                void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
+              }}
               approving={approve.isPending && approve.variables?.id === candidate?.id}
               rejecting={reject.isPending && reject.variables === candidate?.id}
               dismissing={dismiss.isPending && dismiss.variables === candidate?.id}

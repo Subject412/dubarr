@@ -20,6 +20,7 @@ const readyCandidate = {
   target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
   target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
   parse_confidence: 'exact',
+  matched_by: 'tmdb',
   parsed_title: 'Minions and Monsters',
   parsed_year: 2026,
   target_languages: ['pl', 'en'],
@@ -325,6 +326,85 @@ const rejectedFile = {
   },
 }
 
+/** The same row after a manual pick: `manual` confidence and no evidence. */
+const manualMatchFile = {
+  path: '/watch/Manual Match 2026.mkv',
+  filename: 'Manual Match 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:20:00Z',
+  candidate: { ...readyCandidate, id: 31, parse_confidence: 'manual', matched_by: '' },
+}
+
+/** A row matched before `matched_by` was persisted: exact, but no source. */
+const legacyExactFile = {
+  path: '/watch/Legacy Exact 2026.mkv',
+  filename: 'Legacy Exact 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:21:00Z',
+  candidate: { ...readyCandidate, id: 32, matched_by: undefined },
+}
+
+/** An auto-accepted extraction: the gate approved it without the operator. */
+const autoAcceptedFile = {
+  path: '/watch/Auto Accepted 2026.mkv',
+  filename: 'Auto Accepted 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:22:00Z',
+  candidate: { ...approvedFile.candidate, id: 33, auto_accepted: true },
+}
+
+/** A multi-episode donor: every parsed number, never an automatic match. */
+const multiEpisodeFile = {
+  path: '/watch/Show S01E01E02 1080p.mkv',
+  filename: 'Show S01E01E02 1080p.mkv',
+  file_size: 700,
+  modified_at: '2026-11-29T10:23:00Z',
+  candidate: {
+    ...seriesFile.candidate,
+    id: 34,
+    parsed_season_numbers: [1],
+    parsed_episode_numbers: [1, 2],
+    multi_episode: true,
+  },
+}
+
+/** GET /api/queue/7/upgrade: the archived track an upgrade would replace. */
+const upgradePreview = {
+  queue_id: 7,
+  library_cache_id: 1,
+  library_title: 'Minions and Monsters',
+  year: 2026,
+  target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+  language: 'pl',
+  old: {
+    track_id: 41,
+    file_path: '/vault/Movies/Minions and Monsters (2026).pl.mka',
+    sha256: 'old-sha',
+    codec: 'ac3',
+    channels: '5.1',
+    channel_count: 6,
+    bitrate_bps: 640000,
+    size: 104857600,
+  },
+  new: {
+    stream_index: 1,
+    language: 'pl',
+    codec: 'eac3',
+    channels: '5.1',
+    channel_count: 6,
+    bitrate_bps: 768000,
+  },
+  mux: true,
+  affected_targets: [
+    {
+      job_id: 12,
+      target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+      status: 'completed',
+    },
+  ],
+  preview_hash: 'preview-hash-1',
+}
+
 const libraryResults = [
   { id: 21, title: 'Kraina Lodu', year: 2013, media_type: 'movie', original_language_iso2: 'en' },
 ]
@@ -498,6 +578,10 @@ type DonorsFetchOptions = {
   identify?: { body: unknown; status?: number }
   /** Status for the match route, so a test can model a refused pick. */
   matchStatus?: number
+  /** The replacement preview; a fixture can model a refusal instead. */
+  upgrade?: { body: unknown; status?: number }
+  /** The replacement confirm's answer; a 409 models a stale preview. */
+  upgradeApply?: { body: unknown; status?: number }
   onPut?: (body: { settings: Record<string, unknown> }) => void
 }
 
@@ -568,6 +652,18 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       }
       matched = true
       return jsonResponse({ state: 'ready', state_reason: '1 of 2 donor tracks is wanted.' })
+    }
+    if (/\/api\/queue\/\d+\/upgrade/.test(url)) {
+      if (isMethod(init, 'GET')) {
+        const answer = options.upgrade
+        return answer
+          ? jsonResponse(answer.body, answer.status ?? 200)
+          : jsonResponse(upgradePreview)
+      }
+      const answer = options.upgradeApply
+      return answer
+        ? jsonResponse(answer.body, answer.status ?? 200)
+        : jsonResponse({ approved: true, replacing: true })
     }
     if (/\/api\/queue\/\d+\/approve/.test(url)) {
       return options.approve
@@ -889,7 +985,9 @@ describe('donor page states, tracks and explicit approval', () => {
     const manual = screen.getByRole('button', { name: 'manual' })
     expect(manual).toHaveAttribute('aria-pressed', 'true')
     await user.click(screen.getByRole('button', { name: 'automatic' }))
-    expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(/saved only/i)
+    expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(
+      /vault upgrades are always manual/i,
+    )
   })
 
   it('invalidates the watch-file query after approve, reject and match, and has no queue key', async () => {
@@ -1151,6 +1249,165 @@ describe('donor identify evidence', () => {
       /arr could not parse this release name/,
     )
     unparsableRender.unmount()
+  })
+})
+
+describe('donor match evidence and multi-episode', () => {
+  it('shows the persisted match evidence', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent(
+      'Matched automatically by TMDB id.',
+    )
+  })
+
+  it('shows matched by hand for a manual pick', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [manualMatchFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-31')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Matched by hand.')
+  })
+
+  it('shows — for a legacy exact match', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [legacyExactFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-32')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Match evidence: —')
+  })
+
+  it('shows every episode number for a multi-episode donor', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-34')
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Series not supported')
+    expect(within(row).getByText('S01E01E02')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-multi-episode-hint')).toHaveTextContent(
+      'Multi-episode files are never auto-matched.',
+    )
+  })
+
+  it('automatic notice names the 3× yes rule', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], settings: settingsBody('automatic') }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const notice = await screen.findByTestId('process-mode-notice')
+    expect(notice).toHaveTextContent(
+      'Automatic approves a donor only when the match is exact, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual.',
+    )
+  })
+
+  it('badges an auto-accepted extraction', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [autoAcceptedFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-33')
+    expect(within(row).getByTestId('donor-auto-accepted')).toHaveTextContent(
+      'Approved automatically',
+    )
+  })
+})
+
+describe('vault audio upgrade', () => {
+  it('upgrade preview shows old and new audio', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], upgrade: { body: upgradePreview } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+
+    const panel = await within(row).findByTestId('upgrade-preview')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('ac3')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('5.1')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('640 kbps')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('100.0 MiB')
+    expect(within(panel).getByTestId('upgrade-new')).toHaveTextContent('eac3')
+    expect(within(panel).getByTestId('upgrade-new')).toHaveTextContent('768 kbps')
+    expect(within(panel).getByTestId('upgrade-mux')).toHaveTextContent(
+      /target still lacks this language/i,
+    )
+    expect(within(panel).getByTestId('upgrade-targets')).toHaveTextContent(
+      '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+    )
+  })
+
+  it('upgrade confirm posts the preview hash and refetches', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgrade: { body: upgradePreview },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    await within(row).findByTestId('upgrade-preview')
+    await user.click(within(row).getByRole('button', { name: /Confirm replacement/ }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/upgrade', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        stream_index: 1,
+        language: 'pl',
+        preview_hash: 'preview-hash-1',
+      })
+    })
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+  })
+
+  it('upgrade conflict shows the server sentence', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgrade: { body: upgradePreview },
+      upgradeApply: {
+        status: 409,
+        body: { error: 'the upgrade preview is stale; refresh it' },
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    await within(row).findByTestId('upgrade-preview')
+    const previews = calls(fetchMock, '/api/queue/7/upgrade', 'GET').length
+    await user.click(within(row).getByRole('button', { name: /Confirm replacement/ }))
+
+    expect(await within(row).findByTestId('upgrade-error')).toHaveTextContent(
+      'the upgrade preview is stale; refresh it',
+    )
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/7/upgrade', 'GET').length).toBeGreaterThan(previews),
+    )
   })
 })
 

@@ -26,6 +26,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/syncjob"
 	"github.com/Subject412/dubarr/backend/internal/vault"
 	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
@@ -510,6 +511,46 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 	rig.assertStagingEmpty(t)
 }
 
+// TestVaultWriteUsesTheConfirmedLanguage is #197's end-to-end proof: an untagged
+// donor track that the operator named Polish is archived as a .pl.mka with
+// lang_iso2 pl, and the job born from it carries target_lang_iso2 pl, which is
+// what makes the mux write --language 0:pol and --track-name 0:Polish.
+func TestVaultWriteUsesTheConfirmedLanguage(t *testing.T) {
+	rig := newExtractRig(t)
+	donorPath := rig.buildWiringDonor(t, "Minions (2026) PL.DUB.mkv", "und", "eng")
+	id := rig.seedApprovedDonorAssigned(t, donorPath, "Minions", 2026, map[int]string{1: "pl"})
+
+	rig.startWorker(t)
+
+	status, msg := rig.waitStatus(t, id, "completed")
+	if msg != "" {
+		t.Fatalf("completed row carries error %q", msg)
+	}
+	if status != "completed" {
+		t.Fatalf("status = %q, want completed", status)
+	}
+
+	var (
+		lang, filePath string
+		targetLang     string
+	)
+	if err := rig.store.DB.QueryRow(
+		`SELECT lang_iso2, file_path FROM audio_tracks WHERE lang_iso2 = 'pl'`).
+		Scan(&lang, &filePath); err != nil {
+		t.Fatalf("read the archived Polish track: %v", err)
+	}
+	if !strings.HasSuffix(filePath, ".pl.mka") {
+		t.Errorf("archived file_path = %q, want a .pl.mka name", filePath)
+	}
+	if err := rig.store.DB.QueryRow(`SELECT target_lang_iso2 FROM sync_mux_jobs`).Scan(&targetLang); err != nil {
+		t.Fatalf("read the born sync job: %v", err)
+	}
+	if targetLang != "pl" {
+		t.Errorf("target_lang_iso2 = %q, want pl (the confirmed language)", targetLang)
+	}
+	rig.assertStagingEmpty(t)
+}
+
 // TestArchivePlanForProjectsTheArrFolder is the hook-level half of P5: the
 // folder comes from the arr target and the library roots the mirror recorded,
 // the stem from vault.naming, and a row without a target falls back to the vault
@@ -977,6 +1018,14 @@ func (r *extractRig) buildWiringDonor(t *testing.T, name string, langs ...string
 // wanted tracks; approve posts exactly those, as the Donors page does.
 func (r *extractRig) seedApprovedDonor(t *testing.T, donorPath, title string, year int) int64 {
 	t.Helper()
+	return r.seedApprovedDonorAssigned(t, donorPath, title, year, nil)
+}
+
+// seedApprovedDonorAssigned is seedApprovedDonor with the operator's language
+// assignments, sent as the listing's ?assign query and confirmed in the approve
+// body the way the Donors page does after a track is named.
+func (r *extractRig) seedApprovedDonorAssigned(t *testing.T, donorPath, title string, year int, assign map[int]string) int64 {
+	t.Helper()
 	// The scanner and the listing both record the canonical path
 	// (import_queue.source_file_path is that resolution), so seed the row the
 	// same way.
@@ -1037,8 +1086,16 @@ func (r *extractRig) seedApprovedDonor(t *testing.T, donorPath, title string, ye
 
 	// The listing is what the operator sees: the donation state and the track
 	// table. Approve sends the wanted stream indexes back explicitly.
+	listingPath := "/api/watch/files"
+	if len(assign) > 0 {
+		parts := make([]string, 0, len(assign))
+		for stream, lang := range assign {
+			parts = append(parts, fmt.Sprintf("%d:%d:%s", id, stream, lang))
+		}
+		listingPath += "?assign=" + strings.Join(parts, ",")
+	}
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/watch/files", nil))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, listingPath, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/watch/files = %d, body %s", rec.Code, rec.Body.String())
 	}
@@ -1071,10 +1128,14 @@ func (r *extractRig) seedApprovedDonor(t *testing.T, donorPath, title string, ye
 			if !track.Wanted {
 				continue
 			}
-			selection = append(selection, map[string]any{
+			entry := map[string]any{
 				"stream_index": track.StreamIndex,
 				"lang_iso2":    track.Language,
-			})
+			}
+			if _, named := assign[track.StreamIndex]; named {
+				entry["language_confirmed"] = true
+			}
+			selection = append(selection, entry)
 		}
 	}
 	if state != string(donor.StateReady) {
@@ -1402,6 +1463,31 @@ func TestVaultHookFailsTheRowWhenTheTitleReadFails(t *testing.T) {
 	for _, want := range []string{"queue row 7", "episode title"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to name %q", err, want)
+		}
+	}
+}
+
+// TestWireSyncQueueRoutes checks the composition-root registration of the Mux
+// Queue slice: the three routes are mounted on the root mux. An unauthenticated
+// service (RequireAdmin nil) answers 503 on a registered path, so a 503 here
+// proves the route exists and a 404 would prove it does not.
+func TestWireSyncQueueRoutes(t *testing.T) {
+	mux := http.NewServeMux()
+	syncjob.RegisterRoutes(mux, syncjob.Dependencies{})
+
+	routes := []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/api/sync/queue"},
+		{http.MethodPost, "/api/sync/jobs/1/mux"},
+		{http.MethodPost, "/api/sync/jobs/1/dismiss"},
+	}
+	for _, route := range routes {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(route.method, route.path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s = %d, want 503: the route is not registered",
+				route.method, route.path, rec.Code)
 		}
 	}
 }

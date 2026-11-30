@@ -126,7 +126,7 @@ func TestBirthSyncJobHoldsOrQueuesAtCreation(t *testing.T) {
 		targetName string
 		missing    bool
 		force      bool
-		wantStatus string
+		wantStatus store.SyncJobStatus
 		wantReason string
 	}{
 		{

@@ -38,7 +38,7 @@ func requireTagFilter(t *testing.T, ss *settings.Store, tags ...string) {
 }
 
 // syncJobStatus reads the persisted status and held reason of one job.
-func syncJobStatus(t *testing.T, st *store.Store, id int64) (string, string) {
+func syncJobStatus(t *testing.T, st *store.Store, id int64) (store.SyncJobStatus, string) {
 	t.Helper()
 	rec, ok, err := st.SyncJobByID(context.Background(), id)
 	if err != nil || !ok {

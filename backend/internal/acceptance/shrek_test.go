@@ -155,15 +155,39 @@ func TestShrekEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("syncworker.New: %v", err)
 	}
+	// Manual mode (mux.options.process_mode's default): the analysis pass parks
+	// the job at ready_for_review with the recorded report; the mux is a second
+	// pass the operator requests. Both steps run here so the parity and publish
+	// assertions below still describe what the mux executed.
 	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
-		t.Fatalf("syncworker.ProcessOnce = %v/%v, want true/nil", processed, err)
+		t.Fatalf("syncworker.ProcessOnce (analysis) = %v/%v, want true/nil", processed, err)
+	}
+	parked, ok, err := h.st.SyncJobByID(ctx, rec.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID after analysis = %v/%v", ok, err)
+	}
+	if parked.Status != store.SyncJobReadyForReview {
+		t.Fatalf("job status after analysis = %q (%s), want ready_for_review; logs:\n%s", parked.Status, parked.ErrorMessage, h.logs.String())
+	}
+	var parkedReport analyze.Report
+	if err := json.Unmarshal([]byte(parked.CheckpointsJSON), &parkedReport); err != nil {
+		t.Fatalf("analysis parked without a decodable report: %v", err)
+	}
+	if parkedReport.SyncMethod != reflang.SameLangReference {
+		t.Fatalf("parked report sync_method = %q, want %q (the analysis report was not persisted)", parkedReport.SyncMethod, reflang.SameLangReference)
+	}
+	if err := h.st.RequestSyncJobMux(ctx, rec.ID); err != nil {
+		t.Fatalf("RequestSyncJobMux(%d): %v", rec.ID, err)
+	}
+	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
+		t.Fatalf("syncworker.ProcessOnce (mux) = %v/%v, want true/nil", processed, err)
 	}
 
 	final, ok, err := h.st.SyncJobByID(ctx, rec.ID)
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if final.Status != "completed" {
+	if final.Status != store.SyncJobCompleted {
 		t.Fatalf("job status = %q (%s), want completed; checkpoints: %s; logs:\n%s", final.Status, final.ErrorMessage, final.CheckpointsJSON, h.logs.String())
 	}
 

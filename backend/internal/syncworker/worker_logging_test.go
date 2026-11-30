@@ -53,9 +53,9 @@ func newRingWorker(t *testing.T, r *rig, ex Executor, mx Muxer, rs Rescanner, lg
 }
 
 // funcExecutor is a per-job Executor: one job fails, the rest analyse cleanly.
-type funcExecutor func(ctx context.Context, id int64) (analyze.Report, error)
+type funcExecutor func(ctx context.Context, id int64) (analyze.Report, string, string, error)
 
-func (f funcExecutor) Execute(ctx context.Context, id int64) (analyze.Report, error) {
+func (f funcExecutor) Execute(ctx context.Context, id int64) (analyze.Report, string, string, error) {
 	return f(ctx, id)
 }
 
@@ -79,13 +79,12 @@ func TestFailedJobLogsErrorLineWithStageAndKeepsSentinel(t *testing.T) {
 	r := newRig(t)
 	failingID := r.newJob(t) // lowest id: ProcessOnce picks it first
 	muxID := r.newJob(t)
-	r.stage(t, muxID)
 
-	ex := funcExecutor(func(_ context.Context, id int64) (analyze.Report, error) {
+	ex := funcExecutor(func(_ context.Context, id int64) (analyze.Report, string, string, error) {
 		if id == failingID {
-			return analyze.Report{}, fmt.Errorf("engine exited 3: %w", errEngineGone)
+			return analyze.Report{}, "", "", fmt.Errorf("engine exited 3: %w", errEngineGone)
 		}
-		return stableReport(), nil
+		return stableReport(), analyze.AnalysisSourceFull, "", nil
 	})
 	mx := &fakeMuxer{err: fmt.Errorf("%w: target is not a Matroska container", mux.ErrUnsupportedContainer)}
 	lg := newRingLogger(t)
@@ -116,9 +115,14 @@ func TestFailedJobLogsErrorLineWithStageAndKeepsSentinel(t *testing.T) {
 	}
 
 	// ProcessOnce logs a job error and swallows it (only a store failure is
-	// returned), so errors.Is is observed on the chain processJob returns —
-	// the same wrapper the logged line names. A real mux sentinel survives it.
-	jobErr := w.processJob(context.Background(), muxID)
+	// returned), so errors.Is is observed on the chain muxJob returns — the
+	// same wrapper the logged line names. A real mux sentinel survives it.
+	// The analysis pass runs first and parks the row; muxJob is the step that
+	// reaches the muxer.
+	if err := w.processJob(context.Background(), muxID); err != nil {
+		t.Fatalf("processJob(job %d): %v", muxID, err)
+	}
+	jobErr := w.muxJob(context.Background(), muxID, false)
 	if jobErr == nil {
 		t.Fatal("processJob returned nil for a mux that failed")
 	}

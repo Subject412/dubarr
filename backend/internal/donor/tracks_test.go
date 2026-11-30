@@ -288,6 +288,110 @@ func TestDecide(t *testing.T) {
 	}
 }
 
+// TestDecideWithAssignmentNamesAnUntaggedTrack: an operator's language is the
+// track's language for the whole decision, so an untagged AC3 stream takes part
+// in the set difference exactly like a tagged one.
+func TestDecideWithAssignmentNamesAnUntaggedTrack(t *testing.T) {
+	tracks := []probe.AudioTrack{
+		{Index: 1, Codec: "ac3", Language: "und", Channels: 2},
+	}
+	got := DecideWithAssignment(tracks, map[int]string{1: "pl"}, policy(), "pl", []string{"en"}, true, nil)
+	checkDecisions(t, got, []trackWant{
+		{lang: "pl", wanted: true, mux: true, reason: ReasonWantedTargetAndVault},
+	})
+}
+
+// TestDecideWithAssignment pins that the assignment is a relabel only: every
+// verdict downstream is the shared one, so a language outside donor_languages,
+// a duplicate, and an already-held vault language come out exactly as they would
+// for a probed track. An index with no entry keeps the probed language.
+func TestDecideWithAssignment(t *testing.T) {
+	tests := []struct {
+		name        string
+		tracks      []probe.AudioTrack
+		assigned    map[int]string
+		policy      settings.LanguagesPolicy
+		original    string
+		targetLangs []string
+		targetKnown bool
+		vault       map[string]int64
+		want        []trackWant
+	}{
+		{
+			name:        "assignment outside donor_languages is never wanted",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{1: "ja"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"ja"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "ja", reason: ReasonNotInDonorLanguages},
+			},
+		},
+		{
+			name: "two tracks assigned one language keep the better one",
+			tracks: []probe.AudioTrack{
+				track(1, "en", 6, 640_000),
+				track(2, "pl", 2, 192_000),
+			},
+			assigned:    map[int]string{1: "pl"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "pl", wanted: true, mux: true, reason: ReasonWantedTargetAndVault},
+				{lang: "pl", reason: ReasonDuplicateLanguage},
+			},
+		},
+		{
+			name:        "assigned language the vault holds is reused, not extracted",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{1: "pl"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			vault:       map[string]int64{"pl": 42},
+			want: []trackWant{
+				{lang: "pl", wanted: true, mux: true, reuse: 42, reason: ReasonWantedTargetOnly, vaultHas: true},
+			},
+		},
+		{
+			name:        "assigned language the target has is archived only",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{1: "pl"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "pl", wanted: true, mux: false, reason: ReasonWantedVaultOnly, targetHas: true},
+			},
+		},
+		{
+			name:        "an assignment for another stream leaves the track as probed",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{9: "pl"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "", reason: ReasonUntagged},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := DecideWithAssignment(tt.tracks, tt.assigned, tt.policy, tt.original, tt.targetLangs, tt.targetKnown, tt.vault)
+			checkDecisions(t, got, tt.want)
+		})
+	}
+}
+
 // The donor's decisions keep container order and one entry per probed track,
 // wanted or not, so the listing can render every track.
 func TestDecideKeepsEveryTrackInOrder(t *testing.T) {

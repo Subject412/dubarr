@@ -12,7 +12,8 @@
 // seam the M5 Sync Studio / worker will call; main.go only registers the HTTP
 // routes. Execute stages the track group with internal/workdir (Copy-on-Work),
 // decodes the resolved reference pair with ffmpeg, correlates it in-process with
-// internal/dsp, and persists the DriftReport in checkpoints_json.
+// internal/dsp, and returns the DriftReport; the worker records it in
+// checkpoints_json when it parks the job.
 package syncjob
 
 import (
@@ -42,15 +43,6 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/workdir"
 )
 
-// Persisted sync_mux_jobs.status values used by this slice. The schema CHECK
-// also allows ready_for_review/muxing, which M5 owns.
-const (
-	statusQueued    = "queued"
-	statusAnalyzing = "analyzing"
-	statusCompleted = "completed"
-	statusFailed    = "failed"
-)
-
 // Public status vocabulary of GET /api/sync/jobs (PLAN.md M4-6, #48). The
 // schema status is mapped onto it so the API never leaks M5-internal states;
 // held and cancelled are public states of their own and pass through unmapped.
@@ -61,6 +53,11 @@ const (
 	StatusFailed    = "failed"
 	StatusHeld      = "held"
 	StatusCancelled = "cancelled"
+	// StatusReadyForReview is the parked-analysis state (#198): the report is
+	// recorded and the job waits for its mux. It is its own public status so
+	// the Mux Queue and the Studio can tell "waiting for a click" from "running";
+	// muxing still folds into StatusRunning.
+	StatusReadyForReview = "ready_for_review"
 )
 
 // SourceTiming is what the container says about one analysis input before it
@@ -100,10 +97,22 @@ type SourceTimings struct {
 	Donor  SourceTiming
 }
 
+// WorkerPresence reports whether the background sync worker that consumes the
+// mux request marker is running. The composition root supplies it; the API must
+// not infer presence from settings, because the worker can be disabled for
+// reasons those settings do not express.
+type WorkerPresence interface {
+	MuxWorkerPresent() bool
+}
+
 // Dependencies are the collaborators the sync job API needs.
 type Dependencies struct {
 	DB       *sql.DB
 	Settings *settings.Store
+	// MuxWorkerPresent is the composition root's answer to "is the worker
+	// consuming request markers?". Nil means no worker is present, so POST
+	// .../mux answers 503 instead of a false 202.
+	MuxWorkerPresent WorkerPresence
 	// RequireAdmin wraps every route. When nil the API answers 503 rather than
 	// running unauthenticated.
 	RequireAdmin func(http.Handler) http.Handler
@@ -122,14 +131,15 @@ type Dependencies struct {
 
 // Service holds the resolved dependencies for the registered handlers.
 type Service struct {
-	store        *store.Store
-	settings     *settings.Store
-	requireAdmin func(http.Handler) http.Handler
-	engine       analyze.Engine
-	workDir      string
-	ffmpegPath   string
-	prober       *probe.Prober
-	logger       *slog.Logger
+	store            *store.Store
+	settings         *settings.Store
+	muxWorkerPresent WorkerPresence
+	requireAdmin     func(http.Handler) http.Handler
+	engine           analyze.Engine
+	workDir          string
+	ffmpegPath       string
+	prober           *probe.Prober
+	logger           *slog.Logger
 	// probeTimings is the probe seam for source timing: one call per analysis
 	// input, returning the container's MediaInfo. Nil resolves the service's
 	// prober, so tests supply ffprobe output instead of shelling out.
@@ -149,19 +159,23 @@ type Service struct {
 
 // RegisterRoutes mounts:
 //
-//	POST /api/sync/jobs         create a queued job (eligibility gate)
-//	GET  /api/sync/jobs         list jobs, newest first; ?status= narrows
-//	GET  /api/sync/jobs/{id}    one job with its DriftReport
+//	POST /api/sync/jobs              create a queued job (eligibility gate)
+//	GET  /api/sync/jobs              list jobs, newest first; ?status= narrows
+//	GET  /api/sync/jobs/{id}         one job with its DriftReport
+//	GET  /api/sync/queue             the Mux Queue: live jobs plus undismissed failed
+//	POST /api/sync/jobs/{id}/mux     request the mux of a parked job (202)
+//	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	svc := &Service{
-		store:        &store.Store{DB: deps.DB},
-		settings:     deps.Settings,
-		requireAdmin: deps.RequireAdmin,
-		engine:       deps.Engine,
-		workDir:      deps.WorkDir,
-		ffmpegPath:   deps.FFmpegPath,
-		prober:       deps.Prober,
-		logger:       deps.Logger,
+		store:            &store.Store{DB: deps.DB},
+		settings:         deps.Settings,
+		muxWorkerPresent: deps.MuxWorkerPresent,
+		requireAdmin:     deps.RequireAdmin,
+		engine:           deps.Engine,
+		workDir:          deps.WorkDir,
+		ffmpegPath:       deps.FFmpegPath,
+		prober:           deps.Prober,
+		logger:           deps.Logger,
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -174,6 +188,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/sync/jobs", admin(svc.handleCreate))
 	mux.Handle("GET /api/sync/jobs", admin(svc.handleList))
 	mux.Handle("GET /api/sync/jobs/{id}", admin(svc.handleGet))
+	mux.Handle("GET /api/sync/queue", admin(svc.handleQueue))
+	mux.Handle("POST /api/sync/jobs/{id}/mux", admin(svc.handleRequestMux))
+	mux.Handle("POST /api/sync/jobs/{id}/dismiss", admin(svc.handleDismiss))
 	return svc
 }
 
@@ -359,10 +376,199 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 func statusFilter(raw string) (string, bool) {
 	status := strings.TrimSpace(raw)
 	switch status {
-	case "", StatusQueued, StatusRunning, StatusDone, StatusFailed, StatusHeld, StatusCancelled:
+	case "", StatusQueued, StatusRunning, StatusDone, StatusFailed, StatusHeld,
+		StatusCancelled, StatusReadyForReview:
 		return status, true
 	}
 	return "", false
+}
+
+// MuxQueueItem is one row of GET /api/sync/queue. State is the persisted status
+// (not the public GET /api/sync/jobs vocabulary), so the page can name the five
+// live states plus failed exactly as the schema does. CanStart and CanDismiss
+// are the actions the server would accept right now, so the page never offers
+// a button that would be refused.
+type MuxQueueItem struct {
+	ID         int64  `json:"id"`
+	State      string `json:"state"`
+	MediaTitle string `json:"media_title"`
+	MediaYear  int    `json:"media_year"`
+	MediaType  string `json:"media_type"`
+	// SeasonNumber and EpisodeNumber are absent for a movie.
+	SeasonNumber   *int   `json:"season_number,omitempty"`
+	EpisodeNumber  *int   `json:"episode_number,omitempty"`
+	TargetFilename string `json:"target_filename"`
+	// Language is audio_tracks.lang_iso2; LanguageName is the name the mux
+	// writes ("Polish"), empty when the tag has none.
+	Language           string  `json:"language"`
+	LanguageName       string  `json:"language_name"`
+	CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
+	Verdict            string  `json:"verdict"`
+	PrecisionMS        float64 `json:"precision_ms"`
+	// StateReason is the server-owned sentence for this row: the held reason,
+	// the recorded error, or what the state means. It is never a raw code.
+	StateReason  string `json:"state_reason"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	CanStart     bool   `json:"can_start"`
+	CanDismiss   bool   `json:"can_dismiss"`
+	// Requested is the operator's durable start request: true exactly for a
+	// job a click asked the mux for, false for one an Automatic pass picked up.
+	// It survives a page reload, unlike the page's own optimistic marker.
+	Requested bool   `json:"requested"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// heldReasonSentences translate the closed held vocabulary into the sentence
+// the queue shows. The store guarantees a held row carries a known code, and a
+// code this build does not know still gets a sentence rather than the code.
+var heldReasonSentences = map[string]string{
+	store.HeldReasonWaitingForTags: "Waiting for tags — the job starts by itself once the target carries the required filename tags.",
+	store.HeldReasonMissingTarget:  "Waiting for the target file — the job starts by itself once the file is back on disk.",
+	store.HeldReasonTargetChanged:  "Waiting while the target is re-checked — the arrival row now points at a different file.",
+}
+
+func (s *Service) handleQueue(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
+		return
+	}
+	jobs, err := s.store.ListMuxQueueJobs(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the mux queue")
+		return
+	}
+	items := make([]MuxQueueItem, 0, len(jobs))
+	for _, job := range jobs {
+		items = append(items, muxQueueItem(job))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
+	return MuxQueueItem{
+		ID:                 job.ID,
+		State:              string(job.Status),
+		MediaTitle:         job.MediaTitle,
+		MediaYear:          job.Year,
+		MediaType:          job.MediaType,
+		SeasonNumber:       job.Season,
+		EpisodeNumber:      job.Episode,
+		TargetFilename:     job.TargetFilename,
+		Language:           job.LangISO2,
+		LanguageName:       job.LanguageName,
+		CalculatedOffsetMS: job.CalculatedOffsetMS,
+		Verdict:            job.Verdict,
+		PrecisionMS:        job.PrecisionMS,
+		StateReason:        queueStateReason(job),
+		ErrorMessage:       job.ErrorMessage,
+		CanStart:           job.Status == store.SyncJobReadyForReview,
+		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
+		Requested:          job.Requested,
+		UpdatedAt:          job.UpdatedAt,
+	}
+}
+
+// queueStateReason is the sentence a queue row carries. A held row speaks its
+// hold reason, a failed row its recorded error; the live states say what they
+// are doing. A held row with no known code gets a neutral sentence, never the
+// code itself.
+func queueStateReason(job store.MuxQueueJob) string {
+	switch job.Status {
+	case store.SyncJobHeld:
+		if sentence, ok := heldReasonSentences[job.HeldReason]; ok {
+			return sentence
+		}
+		return "Waiting for the target to become eligible."
+	case store.SyncJobFailed:
+		if message := strings.TrimSpace(job.ErrorMessage); message != "" {
+			return message
+		}
+		return "The job failed before it could finish."
+	case store.SyncJobQueued:
+		return "Waiting to be analysed."
+	case store.SyncJobAnalyzing:
+		return "Analysing the track."
+	case store.SyncJobReadyForReview:
+		return "Analysis is ready; start the mux when you want it."
+	case store.SyncJobMuxing:
+		return "Muxing into the target."
+	}
+	return ""
+}
+
+// handleRequestMux records the operator's durable start request on a parked
+// job. The worker picks the marker up on its next pass, so the click survives a
+// restart; the row stays ready_for_review until then.
+// A second click (or any other status) is a 409, an unknown id a 404.
+func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
+		return
+	}
+	if !s.muxWorkerPresentNow() {
+		writeError(w, http.StatusServiceUnavailable, "the sync worker is not running")
+		return
+	}
+	id, ok := syncJobID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.RequestSyncJobMux(r.Context(), id); err != nil {
+		switch {
+		case errors.Is(err, store.ErrSyncJobState):
+			writeError(w, http.StatusConflict, "only a job waiting for its mux can be started")
+		case errors.Is(err, store.ErrSyncJobNotFound):
+			writeError(w, http.StatusNotFound, "sync job not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "could not request the mux")
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "requested": true})
+}
+
+// handleDismiss acknowledges a failed job: it records dismissed_at and leaves
+// the terminal status and its error untouched, so the queue stops asking about
+// it without hiding what went wrong. Only a failed, undismissed row is written;
+// anything else is a 409 and an unknown id a 404.
+func (s *Service) handleDismiss(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
+		return
+	}
+	id, ok := syncJobID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.DismissFailedSyncJob(r.Context(), id); err != nil {
+		switch {
+		case errors.Is(err, store.ErrSyncJobState):
+			writeError(w, http.StatusConflict, "only a failed sync job can be dismissed")
+		case errors.Is(err, store.ErrSyncJobNotFound):
+			writeError(w, http.StatusNotFound, "sync job not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "could not dismiss the sync job")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "dismissed": true})
+}
+
+func syncJobID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid sync job id")
+		return 0, false
+	}
+	return id, true
+}
+
+// muxWorkerPresentNow reports the composition root's answer to whether the
+// worker that consumes the request marker is running. A nil dependency is no
+// worker: the request would never be picked up, so it is refused with a 503
+// instead of a false 202.
+func (s *Service) muxWorkerPresentNow() bool {
+	return s.muxWorkerPresent != nil && s.muxWorkerPresent.MuxWorkerPresent()
 }
 
 func (s *Service) handleGet(w http.ResponseWriter, r *http.Request) {
@@ -416,71 +622,80 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 	return info
 }
 
-func publicStatus(status string) string {
+func publicStatus(status store.SyncJobStatus) string {
 	switch status {
-	case statusQueued:
+	case store.SyncJobQueued:
 		return StatusQueued
-	case statusCompleted:
+	case store.SyncJobCompleted:
 		return StatusDone
-	case statusFailed:
+	case store.SyncJobFailed:
 		return StatusFailed
-	case statusAnalyzing, "ready_for_review", "muxing":
+	case store.SyncJobAnalyzing, store.SyncJobMuxing:
 		return StatusRunning
-	case "held":
+	case store.SyncJobReadyForReview:
+		// Parked analysis is waiting for the operator, not running: it names
+		// its own state so the queues and the Studio can offer the mux.
+		return StatusReadyForReview
+	case store.SyncJobHeld:
 		// A held job is waiting, not finished: it is its own public state and
 		// must never be folded into done or failed.
 		return StatusHeld
-	case "cancelled":
+	case store.SyncJobCancelled:
 		return StatusCancelled
 	default:
-		return status
+		return string(status)
 	}
 }
 
 // Execute resolves references and runs the multi-point analysis for one job.
-// It is the M5 hand-off seam; no goroutine in main.go calls it.
+// It is the worker's analysis seam; no goroutine in main.go calls it.
 //
 // Staging is Copy-on-Work: vault files are only opened read-only and their
 // copies are SHA-256 verified. On failure the staging directory is removed; on
-// success it is kept for M5's preview/mux stages, which clean it up after mux.
-func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, error) {
+// success it is kept for the worker's mux step, which cleans it up.
+//
+// Execute writes no row state: it is status-preserving and report-free. It
+// returns the report it produced plus the mode that produced it (source, and
+// fallback when a windowed request ran as full), and the worker records all of
+// them when it parks the job — report and status in one transaction.
+// Recording the report here would leave it on an analyzing row across a crash,
+// where nothing reclaims it. A failure is returned to the caller, which records
+// it through the transition table.
+func (s *Service) Execute(ctx context.Context, jobID int64) (report analyze.Report, source, fallback string, err error) {
 	rec, ok, err := s.store.SyncJobByID(ctx, jobID)
 	if err != nil {
-		return analyze.Report{}, err
+		return analyze.Report{}, "", "", err
 	}
 	if !ok {
-		return analyze.Report{}, fmt.Errorf("syncjob: job %d not found", jobID)
+		return analyze.Report{}, "", "", fmt.Errorf("syncjob: job %d not found", jobID)
 	}
-	if rec.Status != statusQueued {
-		return analyze.Report{}, fmt.Errorf("syncjob: job %d is %s, want queued", jobID, rec.Status)
+	switch rec.Status {
+	case store.SyncJobQueued, store.SyncJobAnalyzing:
+		// A queued row is analysed without being claimed; the worker normally
+		// claims it first so a second worker cannot pick the same row up.
+	default:
+		return analyze.Report{}, "", "", fmt.Errorf("syncjob: job %d is %s, want queued or analyzing", jobID, rec.Status)
 	}
-	if err := s.store.SetSyncJobStatus(ctx, jobID, statusAnalyzing, ""); err != nil {
-		return analyze.Report{}, err
-	}
-	run, execErr := s.runAnalysis(ctx, rec)
-	if execErr != nil {
-		_ = s.store.SetSyncJobStatus(context.WithoutCancel(ctx), jobID, statusFailed, execErr.Error())
-		return analyze.Report{}, execErr
-	}
-	offset, err := medianOffset(run.Report.OffsetsMS)
+	run, err := s.runAnalysis(ctx, rec)
 	if err != nil {
-		_ = s.store.SetSyncJobStatus(context.WithoutCancel(ctx), jobID, statusFailed, err.Error())
-		return analyze.Report{}, err
+		return analyze.Report{}, "", "", err
+	}
+	// A report with no checkpoint offsets cannot be recorded: the worker's mux
+	// offset is derived from them, so refuse it here rather than park a row
+	// with nothing to hang the mux on.
+	if _, err := medianOffset(run.Report.OffsetsMS); err != nil {
+		return analyze.Report{}, "", "", err
 	}
 	// The row records what the job did, not what the setting asked for: a
 	// windowed request that fell back is stored as full plus its reason, which
 	// is the only version an operator can check afterwards.
-	if err := s.store.FinishSyncJobAnalysis(ctx, jobID, statusCompleted, string(run.Report.SyncMethod), offset,
-		run.Report, "", run.Source, run.Fallback); err != nil {
-		return analyze.Report{}, err
-	}
-	return run.Report, nil
+	return run.Report, run.Source, run.Fallback, nil
 }
 
 // analysisRun is what one job's analysis produced: the report and the record of
-// how it was obtained. Execute persists Source and Fallback on the job row;
-// DecodedSec is the structural speed gate (how much audio the job read) and is
-// not persisted.
+// how it was obtained. Execute returns Source and Fallback to the caller, which
+// records them with the report; DecodedSec is the structural speed gate (how
+// much audio the job read) and is not persisted.
 type analysisRun struct {
 	Report analyze.Report
 	// Source is the mode actually used: windows, or full after a fallback.

@@ -90,6 +90,62 @@ const shrekFile = {
   candidate: null,
 }
 
+/**
+ * A donor whose only track is `und`: the server cannot want it until the
+ * operator names it, so the row reads nothing-wanted and Approve stays shut.
+ */
+const untaggedCandidate = {
+  ...readyCandidate,
+  id: 21,
+  state: 'nothing_wanted',
+  state_reason: 'Nothing to take: the donor track has no language tag.',
+  target_languages: ['en'],
+  vault_languages: [],
+  tracks: [
+    {
+      stream_index: 1,
+      language: '',
+      language_raw: 'und',
+      title: 'Surround',
+      codec: 'eac3',
+      channels: 6,
+      channel_layout: '5.1',
+      wanted: false,
+      mux: false,
+      reuse_vault_track_id: 0,
+      target_has: false,
+      vault_has: false,
+      reason: 'untagged',
+    },
+  ],
+}
+
+const untaggedFile = {
+  path: '/watch/Untagged 2026.mkv',
+  filename: 'Untagged 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:19:00Z',
+  candidate: untaggedCandidate,
+}
+
+/** The same row as the server answers `?assign=21:1:pl`: now wanted. */
+const assignedCandidate = {
+  ...untaggedCandidate,
+  state: 'ready',
+  state_reason: '1 of 1 donor track is wanted.',
+  tracks: [
+    {
+      ...untaggedCandidate.tracks[0],
+      language: 'pl',
+      wanted: true,
+      mux: true,
+      reason: 'wanted_vault_only',
+    },
+  ],
+}
+
+const assignedFile = { ...untaggedFile, candidate: assignedCandidate }
+
 const nothingWantedCandidate = {
   ...readyCandidate,
   id: 8,
@@ -429,6 +485,10 @@ type DonorsFetchOptions = {
   files?: unknown[]
   /** The listing served after a successful match, so a test can model a row that gains tracks. */
   filesAfterMatch?: unknown[]
+  /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
+  assignedFiles?: unknown[]
+  /** The approve route's answer; a 409 is the server's language refusal. */
+  approve?: { body: unknown; status?: number }
   settings?: Record<string, unknown>
   settingsStatus?: number
   putStatus?: number
@@ -449,15 +509,33 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   const files = options.files ?? [readyFile, shrekFile]
   const settings = options.settings ?? settingsBody('manual')
   let matched = false
+  // A successful dismissal records the acknowledgement, so the next listing
+  // omits the failed row exactly as the server's visibility rule does.
+  let dismissed = false
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
-    if (url.endsWith('/api/watch/files') && isMethod(init, 'GET')) {
+    if (url.includes('/api/watch/files') && isMethod(init, 'GET')) {
+      if (url.includes('assign=')) {
+        return jsonResponse({
+          watch_dir: '/watch',
+          configured: true,
+          scan_error: '',
+          policy_error: '',
+          items: options.assignedFiles ?? files,
+        })
+      }
+      const listed = dismissed
+        ? files.filter(
+            (file) =>
+              (file as { candidate?: { status?: string } | null }).candidate?.status !== 'failed',
+          )
+        : files
       return jsonResponse({
         watch_dir: '/watch',
         configured: true,
         scan_error: options.scanError ?? '',
         policy_error: options.policyError ?? '',
-        items: matched && options.filesAfterMatch ? options.filesAfterMatch : files,
+        items: matched && options.filesAfterMatch ? options.filesAfterMatch : listed,
       })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -492,10 +570,16 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       return jsonResponse({ state: 'ready', state_reason: '1 of 2 donor tracks is wanted.' })
     }
     if (/\/api\/queue\/\d+\/approve/.test(url)) {
-      return jsonResponse({ approved: true })
+      return options.approve
+        ? jsonResponse(options.approve.body, options.approve.status ?? 200)
+        : jsonResponse({ approved: true })
     }
     if (/\/api\/queue\/\d+\/reject/.test(url)) {
       return jsonResponse({ id: 7, status: 'ignored' })
+    }
+    if (/\/api\/queue\/\d+\/dismiss/.test(url)) {
+      dismissed = true
+      return jsonResponse({ id: 14, status: 'failed' })
     }
     if (url.includes('/api/auth/status')) {
       return jsonResponse({ initialized: true, authenticated: true, keyring_available: true })
@@ -549,7 +633,7 @@ describe('donor page states, tracks and explicit approval', () => {
       const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
       expect(call).toBeTruthy()
       expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
-        tracks: [{ stream_index: 1, lang_iso2: 'pl' }],
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
       })
     })
   })
@@ -684,8 +768,8 @@ describe('donor page states, tracks and explicit approval', () => {
       expect(call).toBeTruthy()
       expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
         tracks: [
-          { stream_index: 1, lang_iso2: 'pl' },
-          { stream_index: 2, lang_iso2: 'en' },
+          { stream_index: 1, lang_iso2: 'pl', language_confirmed: false },
+          { stream_index: 2, lang_iso2: 'en', language_confirmed: false },
         ],
       })
     })
@@ -722,7 +806,7 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(unreadable).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   })
 
-  it('shows post-approval and terminal rows with no actions, and a failed row with its error', async () => {
+  it('shows post-approval and terminal rows with no actions, and a failed row with its error and Dismiss', async () => {
     vi.stubGlobal(
       'fetch',
       donorsFetch({ files: [approvedFile, completedFile, failedFile, rejectedFile] }),
@@ -732,7 +816,6 @@ describe('donor page states, tracks and explicit approval', () => {
     for (const [id, label] of [
       [13, 'Approved'],
       [9, 'Completed'],
-      [14, 'Failed'],
       [10, 'Rejected'],
     ] as const) {
       const row = await screen.findByTestId(`donor-item-${id}`)
@@ -740,9 +823,12 @@ describe('donor page states, tracks and explicit approval', () => {
       expect(within(row).queryByRole('button')).not.toBeInTheDocument()
     }
 
-    expect(await screen.findByTestId('donor-item-14')).toHaveTextContent(
-      'no donor tracks were recorded for this approval',
-    )
+    const failed = await screen.findByTestId('donor-item-14')
+    expect(within(failed).getByTestId('donor-state')).toHaveTextContent('Failed')
+    expect(failed).toHaveTextContent('no donor tracks were recorded for this approval')
+    expect(within(failed).getByRole('button', { name: 'Dismiss' })).toBeEnabled()
+    expect(within(failed).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(failed).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -794,7 +880,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const empty = await screen.findByTestId('donors-empty')
-    expect(within(empty).getByText('No donor files in the Watch Folder')).toBeInTheDocument()
+    expect(within(empty).getByText('Nothing waiting')).toBeInTheDocument()
     expect(within(empty).getByRole('link', { name: /Storage paths/ })).toHaveAttribute(
       'href',
       '/settings?section=storage.paths',
@@ -825,6 +911,75 @@ describe('donor page states, tracks and explicit approval', () => {
 
     expect(Object.keys(queryKeys)).not.toContain('queue')
     expect(Object.values(queryKeys)).not.toContainEqual(['queue'])
+  })
+})
+
+describe('donor queue shows only waiting work (#196)', () => {
+  it('renders one row for the waiting item and counts it as 1 waiting', async () => {
+    // The server now omits completed rows (Phase 2), so the payload is the
+    // pending file alone; the completed fixture is the work the page must not
+    // resurrect from the listing.
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(within(row).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
+    expect(screen.getByText('1 waiting')).toBeInTheDocument()
+    expect(screen.queryByTestId('donor-item-9')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Completed 2020/)).not.toBeInTheDocument()
+  })
+
+  it('shows a failed row with its error and dismisses it through the server', async () => {
+    const fetchMock = donorsFetch({ files: [failedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-14')
+    expect(row).toHaveTextContent('no donor tracks were recorded for this approval')
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+
+    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/14/dismiss', 'POST')).toHaveLength(1))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+    // The refetched listing omits the acknowledged row.
+    await waitFor(() => expect(screen.queryByTestId('donor-item-14')).not.toBeInTheDocument())
+  })
+
+  it('says Nothing waiting when the queue is empty and keeps the set-watch-dir variant', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [] }))
+    const configured = renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const empty = await screen.findByTestId('donors-empty')
+    expect(within(empty).getByText('Nothing waiting')).toBeInTheDocument()
+    expect(within(empty).queryByText(/watch_dir/)).not.toBeInTheDocument()
+    configured.unmount()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/watch/files')) {
+          return jsonResponse({
+            watch_dir: '',
+            configured: false,
+            scan_error: '',
+            policy_error: '',
+            items: [],
+          })
+        }
+        if (url.includes('/api/settings')) return jsonResponse(settingsBody('manual'), 200)
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const unconfigured = await screen.findByTestId('donors-empty')
+    expect(within(unconfigured).getByText(/Set storage\.paths\.watch_dir first/)).toBeInTheDocument()
+    expect(within(unconfigured).queryByText('Nothing waiting')).not.toBeInTheDocument()
   })
 })
 
@@ -1065,6 +1220,113 @@ describe('process mode switch', () => {
     )
     expect(screen.getByRole('button', { name: 'manual' })).toBeDisabled()
     expect(screen.getByTestId('donor-item-7')).toBeInTheDocument()
+  })
+})
+
+describe('donor track language assignment (#197)', () => {
+  it('names an untagged track, offers the row’s languages, and shuts Approve until one is picked', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [untaggedFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const track = within(row).getByTestId('donor-track-1')
+    expect(within(track).getByText('Choose a language')).toBeInTheDocument()
+    const input = within(track).getByLabelText('Language for track 1')
+    expect(input).toHaveValue('')
+    // The suggestions are the row's own target/vault languages, not a list the
+    // page invented.
+    expect(
+      Array.from(row.querySelectorAll('datalist option')).map((option) =>
+        option.getAttribute('value'),
+      ),
+    ).toEqual(['en'])
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+  })
+
+  it('refetches with ?assign=<queue>:<stream>:<lang> and approves the named language as confirmed', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.type(within(row).getByLabelText('Language for track 1'), 'pl')
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
+    )
+    // The server's recomputed answer is the one that makes the track wanted.
+    await waitFor(() =>
+      expect(within(row).getByText('Wanted · archive only')).toBeInTheDocument(),
+    )
+    const approve = within(row).getByRole('button', { name: 'Approve' })
+    await waitFor(() => expect(approve).toBeEnabled())
+    await user.click(approve)
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/21/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: true }],
+      })
+    })
+  })
+
+  it('keeps a tagged track read-only until a change is confirmed, and cancels without a change', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const track = within(row).getByTestId('donor-track-1')
+    expect(within(track).queryByLabelText('Language for track 1')).not.toBeInTheDocument()
+
+    await user.click(within(track).getByRole('button', { name: 'Change language' }))
+    expect(within(track).getByText("Change this track's language?")).toBeInTheDocument()
+    await user.click(within(track).getByRole('button', { name: 'Cancel' }))
+    expect(within(track).queryByLabelText('Language for track 1')).not.toBeInTheDocument()
+    expect(calls(fetchMock, 'assign=', 'GET')).toHaveLength(0)
+
+    await user.click(within(track).getByRole('button', { name: 'Change language' }))
+    await user.click(within(track).getByRole('button', { name: 'Confirm change' }))
+    const input = within(track).getByLabelText('Language for track 1')
+    expect(input).toHaveValue('pl')
+
+    await user.clear(input)
+    await user.type(input, 'en')
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'en', language_confirmed: true }],
+      })
+    })
+  })
+
+  it('shows a 409 from approve verbatim beside the row instead of a generic alert', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [readyFile],
+        approve: {
+          status: 409,
+          body: { error: 'donor track 1 has no language tag; choose one' },
+        },
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    expect(await within(row).findByTestId('donor-approve-error')).toHaveTextContent(
+      'donor track 1 has no language tag; choose one',
+    )
+    expect(screen.queryByText(/Could not update the donor/)).not.toBeInTheDocument()
   })
 })
 

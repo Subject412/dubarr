@@ -25,24 +25,29 @@ import (
 )
 
 type fakeExecutor struct {
-	report analyze.Report
-	err    error
-	panic  any
-	calls  []int64
+	report   analyze.Report
+	source   string
+	fallback string
+	err      error
+	panic    any
+	calls    []int64
 }
 
-func (f *fakeExecutor) Execute(_ context.Context, id int64) (analyze.Report, error) {
+func (f *fakeExecutor) Execute(_ context.Context, id int64) (analyze.Report, string, string, error) {
 	f.calls = append(f.calls, id)
 	if f.panic != nil {
 		panic(f.panic)
 	}
-	return f.report, f.err
+	return f.report, f.source, f.fallback, f.err
 }
 
 type fakeMuxer struct {
 	result mux.Result
 	err    error
 	jobs   []mux.Job
+	// check observes a job at the muxer, for assertions about what the worker
+	// staged or handed over.
+	check func(job mux.Job)
 	// after runs once the publish returns, simulating a seam that observes a
 	// shutdown cancellation between mux and the terminal status write.
 	after func()
@@ -50,6 +55,9 @@ type fakeMuxer struct {
 
 func (f *fakeMuxer) Mux(_ context.Context, job mux.Job) (mux.Result, error) {
 	f.jobs = append(f.jobs, job)
+	if f.check != nil {
+		f.check(job)
+	}
 	if f.after != nil {
 		f.after()
 	}
@@ -86,6 +94,18 @@ func newRig(t *testing.T) *rig {
 	ss := settings.New(st.DB)
 	if err := ss.Seed(context.Background(), filepath.Join(dir, "data")); err != nil {
 		t.Fatalf("seed settings: %v", err)
+	}
+	// These tests drive the analysis -> mux chain. Automatic starts the mux
+	// without a click; Manual has its own tests (setManualMux).
+	muxRaw, err := json.Marshal(settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+	if err != nil {
+		t.Fatalf("marshal mux.options: %v", err)
+	}
+	if err := ss.Set(context.Background(), settings.KeyMuxOptions, muxRaw); err != nil {
+		t.Fatalf("set mux.options: %v", err)
 	}
 	work := filepath.Join(dir, "work")
 	if err := os.MkdirAll(work, 0o700); err != nil {
@@ -211,6 +231,31 @@ func newWorkerLogging(t *testing.T, r *rig, ex Executor, mx Muxer, rs Rescanner,
 	return w
 }
 
+// processPass runs one drain pass, the worker loop's unit between ticks. In
+// Automatic mode it carries a queued job from analysis through mux; a job
+// failure is recorded on the row rather than returned.
+func processPass(t *testing.T, w *Worker) {
+	t.Helper()
+	w.drain(context.Background())
+}
+
+// processPassCtx is processPass with a caller-supplied context, so a shutdown
+// cancellation can be observed mid-pass.
+func processPassCtx(t *testing.T, w *Worker, ctx context.Context) {
+	t.Helper()
+	w.drain(ctx)
+}
+
+// setManualMux puts a rig back on the shipped Manual default: analysis runs,
+// but only a request marker (or a later switch to Automatic) starts the mux.
+func setManualMux(t *testing.T, r *rig) {
+	t.Helper()
+	setMuxOptions(t, r.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessManual,
+	})
+}
+
 func stableReport() analyze.Report {
 	return analyze.Report{
 		Verdict:        analyze.VerdictOK,
@@ -230,13 +275,7 @@ func TestProcessOnceRunsExecuteMuxRescanChain(t *testing.T) {
 	rs := &fakeRescanner{}
 	w := newWorker(t, r, ex, mx, rs)
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil {
-		t.Fatalf("ProcessOnce: %v", err)
-	}
-	if !processed {
-		t.Fatal("ProcessOnce processed = false, want true")
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 || ex.calls[0] != jobID {
 		t.Fatalf("Execute calls = %v, want [%d]", ex.calls, jobID)
 	}
@@ -267,7 +306,7 @@ func TestProcessOnceRunsExecuteMuxRescanChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID: %v", err)
 	}
-	if rec.Status != "completed" {
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q, want completed", rec.Status)
 	}
 	// Issue #23: a completed job leaves no staging behind.
@@ -285,7 +324,7 @@ func TestProcessOnceRunsExecuteMuxRescanChain(t *testing.T) {
 func TestProcessOnceToleratesRetiredKeepBakRow(t *testing.T) {
 	ctx := context.Background()
 	r := newRig(t)
-	legacy := json.RawMessage(`{"keep_bak":true,"track_title_in_mkv":"Polski Dubbing"}`)
+	legacy := json.RawMessage(`{"keep_bak":true,"track_title_in_mkv":"Polski Dubbing","process_mode":"automatic"}`)
 	if _, err := r.store.DB.Exec(
 		`UPDATE settings SET value = ? WHERE key = ?`, string(legacy), settings.KeyMuxOptions,
 	); err != nil {
@@ -296,9 +335,7 @@ func TestProcessOnceToleratesRetiredKeepBakRow(t *testing.T) {
 
 	mx := &fakeMuxer{}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
-	if _, err := w.ProcessOnce(ctx); err != nil {
-		t.Fatalf("ProcessOnce: %v", err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 1 {
 		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 	}
@@ -312,7 +349,7 @@ func TestProcessOnceToleratesRetiredKeepBakRow(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if rec.Status != "completed" {
+	if rec.Status != store.SyncJobCompleted {
 		t.Errorf("status = %q, want completed", rec.Status)
 	}
 }
@@ -328,15 +365,12 @@ func TestProcessOnceFailsUnmuxableVerdictWithoutMux(t *testing.T) {
 	mx := &fakeMuxer{}
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 0 {
 		t.Fatalf("Mux called %d times for a drifting verdict, want 0", len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" || !strings.Contains(rec.ErrorMessage, "drifting") {
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "drifting") {
 		t.Fatalf("status/message = %q/%q, want failed mentioning drifting", rec.Status, rec.ErrorMessage)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
@@ -351,12 +385,9 @@ func TestProcessOnceMuxFailureFailsJobAndCleansStaging(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()},
 		&fakeMuxer{err: errors.New("mux: mkvmerge failed\nsecond line")}, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" || rec.ErrorMessage != "mux: mkvmerge failed" {
+	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "mux: mkvmerge failed" {
 		t.Fatalf("status/message = %q/%q, want failed/first line", rec.Status, rec.ErrorMessage)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
@@ -370,12 +401,9 @@ func TestProcessOncePanicIsRecordedAsJobFailure(t *testing.T) {
 	audio := r.stage(t, jobID)
 	w := newWorker(t, r, &fakeExecutor{panic: "boom"}, &fakeMuxer{}, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" || !strings.Contains(rec.ErrorMessage, "panic") {
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "panic") {
 		t.Fatalf("status/message = %q/%q, want failed mentioning panic", rec.Status, rec.ErrorMessage)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
@@ -401,11 +429,9 @@ func TestProcessOnceExecuteErrorMarksFailed(t *testing.T) {
 	jobID := r.newJob(t)
 	w := newWorker(t, r, &fakeExecutor{err: errors.New("engine missing\nstack")}, &fakeMuxer{}, &fakeRescanner{})
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" || rec.ErrorMessage != "engine missing" {
+	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "engine missing" {
 		t.Fatalf("status/message = %q/%q", rec.Status, rec.ErrorMessage)
 	}
 }
@@ -418,11 +444,9 @@ func TestProcessOnceRescanFailureKeepsJobDone(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()},
 		&fakeMuxer{}, &fakeRescanner{err: errors.New("arrrescan: connection refused")})
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "completed" {
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q, want completed despite rescan failure", rec.Status)
 	}
 }
@@ -443,10 +467,7 @@ func TestProcessOncePublishedJobSurvivesShutdownCancellation(t *testing.T) {
 	mx := &fakeMuxer{after: cancel}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(ctx)
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPassCtx(t, w, ctx)
 	if len(mx.jobs) != 1 {
 		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 	}
@@ -454,7 +475,7 @@ func TestProcessOncePublishedJobSurvivesShutdownCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID: %v", err)
 	}
-	if rec.Status != "completed" {
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q, want completed after a published mux", rec.Status)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
@@ -566,7 +587,8 @@ func TestProcessOnceSeparateModeSkipsRescanAndRecordsOutputPath(t *testing.T) {
 		WorkDir: r.workDir, VaultDir: vaultDir, OutputDir: outDir,
 	})
 	setMuxOptions(t, r.settings, settings.MuxOptions{
-		OutputMode: settings.MuxOutputSeparate,
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessAutomatic,
 	})
 
 	jobID := r.newJob(t)
@@ -576,9 +598,7 @@ func TestProcessOnceSeparateModeSkipsRescanAndRecordsOutputPath(t *testing.T) {
 	rs := &fakeRescanner{}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, rs)
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 1 {
 		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 	}
@@ -595,7 +615,7 @@ func TestProcessOnceSeparateModeSkipsRescanAndRecordsOutputPath(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if rec.Status != "completed" {
+	if rec.Status != store.SyncJobCompleted {
 		t.Errorf("status = %q, want completed", rec.Status)
 	}
 	if rec.OutputPath != dest {
@@ -630,7 +650,8 @@ func TestProcessOnceSeparateModeRejectsVaultOutputDir(t *testing.T) {
 		t.Fatalf("write storage.paths row: %v", err)
 	}
 	setMuxOptions(t, r.settings, settings.MuxOptions{
-		OutputMode: settings.MuxOutputSeparate,
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessAutomatic,
 	})
 
 	jobID := r.newJob(t)
@@ -638,14 +659,12 @@ func TestProcessOnceSeparateModeRejectsVaultOutputDir(t *testing.T) {
 	mx := &fakeMuxer{}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 0 {
 		t.Fatalf("Mux ran with an output dir inside the vault: %+v", mx.jobs)
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" || !strings.Contains(rec.ErrorMessage, "vault") {
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "vault") {
 		t.Errorf("status/message = %q/%q, want failed mentioning vault", rec.Status, rec.ErrorMessage)
 	}
 }
@@ -667,21 +686,20 @@ func TestProcessOnceSeparateModeRequiresExistingOutputDir(t *testing.T) {
 				WorkDir: r.workDir, VaultDir: filepath.Join(t.TempDir(), "vault"), OutputDir: tc.dir,
 			})
 			setMuxOptions(t, r.settings, settings.MuxOptions{
-				OutputMode: settings.MuxOutputSeparate,
+				OutputMode:  settings.MuxOutputSeparate,
+				ProcessMode: settings.MuxProcessAutomatic,
 			})
 			jobID := r.newJob(t)
 			r.stage(t, jobID)
 			mx := &fakeMuxer{}
 			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 
-			if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-				t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-			}
+			processPass(t, w)
 			if len(mx.jobs) != 0 {
 				t.Fatalf("Mux ran without a usable output dir: %+v", mx.jobs)
 			}
 			rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-			if rec.Status != "failed" {
+			if rec.Status != store.SyncJobFailed {
 				t.Errorf("status = %q, want failed", rec.Status)
 			}
 		})
@@ -753,11 +771,13 @@ func TestProcessOnceAppliesTranscodeRule(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
-	if len(tr.probes) != 1 || tr.probes[0] != "libopus" {
-		t.Fatalf("encoder probes = %v, want [libopus]", tr.probes)
+	processPass(t, w)
+	// One probe per step: the analysis checks the rule's encoder before it
+	// spends an analysis, and the mux step re-checks it because the plan is
+	// rebuilt from the persisted report and the settings may have changed
+	// while the job waited at ready_for_review.
+	if len(tr.probes) != 2 || tr.probes[0] != "libopus" || tr.probes[1] != "libopus" {
+		t.Fatalf("encoder probes = %v, want [libopus libopus]", tr.probes)
 	}
 	if len(tr.requests) != 1 {
 		t.Fatalf("transcode requests = %d, want 1", len(tr.requests))
@@ -787,7 +807,7 @@ func TestProcessOnceAppliesTranscodeRule(t *testing.T) {
 		t.Fatal("vault track content changed during the job")
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "completed" {
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 }
@@ -820,9 +840,7 @@ func TestProcessOnceWithoutRulesKeepsStagedCopy(t *testing.T) {
 			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 			w.transcoder = tr
 
-			if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-				t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-			}
+			processPass(t, w)
 			if len(tr.probes) != 0 || len(tr.requests) != 0 {
 				t.Fatalf("transcoder used without rules: probes=%v requests=%d", tr.probes, len(tr.requests))
 			}
@@ -846,14 +864,12 @@ func TestProcessOnceMissingEncoderFailsBeforeExecute(t *testing.T) {
 	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 0 || len(mx.jobs) != 0 || len(tr.requests) != 0 {
 		t.Fatalf("work happened without the encoder: exec=%v mux=%d transcode=%d", ex.calls, len(mx.jobs), len(tr.requests))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" {
+	if rec.Status != store.SyncJobFailed {
 		t.Fatalf("status = %q, want failed", rec.Status)
 	}
 	if !strings.Contains(rec.ErrorMessage, "libopus") {
@@ -874,14 +890,12 @@ func TestProcessOnceTranscodeVerificationFailureFailsJob(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 0 {
 		t.Fatalf("mux ran after a failed encode: %+v", mx.jobs)
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != "failed" || !strings.Contains(rec.ErrorMessage, "verification") {
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "verification") {
 		t.Fatalf("job = %q / %q, want a verification failure", rec.Status, rec.ErrorMessage)
 	}
 	if _, err := os.Stat(filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10))); !errors.Is(err, os.ErrNotExist) {
@@ -903,10 +917,7 @@ func TestProcessOnceContainerRefusalIsTerminalFailure(t *testing.T) {
 		mux.ErrUnsupportedContainer, r.target)}
 	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 {
 		t.Fatalf("executor called %d times, want exactly 1 (no retry)", len(ex.calls))
 	}
@@ -914,8 +925,8 @@ func TestProcessOnceContainerRefusalIsTerminalFailure(t *testing.T) {
 		t.Fatalf("Mux called %d times, want exactly 1 (no retry)", len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != statusFailed {
-		t.Fatalf("status = %q, want %q", rec.Status, statusFailed)
+	if rec.Status != store.SyncJobFailed {
+		t.Fatalf("status = %q, want %q", rec.Status, store.SyncJobFailed)
 	}
 	if !strings.Contains(rec.ErrorMessage, "container") {
 		t.Fatalf("error_message = %q, want it to mention the container", rec.ErrorMessage)
@@ -925,9 +936,7 @@ func TestProcessOnceContainerRefusalIsTerminalFailure(t *testing.T) {
 	}
 
 	// Terminal means the row is not requeued: a second pass finds no work.
-	if again, err := w.ProcessOnce(context.Background()); err != nil || again {
-		t.Fatalf("second ProcessOnce = %v/%v, want false/nil (job must not be retried)", again, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 || len(mx.jobs) != 1 {
 		t.Fatalf("job was retried: executor %d, mux %d calls", len(ex.calls), len(mx.jobs))
 	}
@@ -962,8 +971,8 @@ func TestProcessOnceTargetChangedRequeuesJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID: %v", err)
 	}
-	if rec.Status != statusQueued {
-		t.Fatalf("status = %q, want %q (a changed target must not fail the job)", rec.Status, statusQueued)
+	if rec.Status != store.SyncJobQueued {
+		t.Fatalf("status = %q, want %q (a changed target must not fail the job)", rec.Status, store.SyncJobQueued)
 	}
 	if rec.ErrorMessage != "" {
 		t.Fatalf("error_message = %q, want it cleared", rec.ErrorMessage)
@@ -997,9 +1006,7 @@ func TestProcessOnceTargetChangedRequeuesJob(t *testing.T) {
 	// reports the requeued job as processed: this call did run it, and the row
 	// is simply queued again for a later pass.
 	r.stage(t, jobID)
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("second ProcessOnce = %v/%v, want true/nil (run again, still queued)", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 2 || len(mx.jobs) != 2 {
 		t.Fatalf("executor %d, mux %d calls, want the job to run again in a later pass", len(ex.calls), len(mx.jobs))
 	}
@@ -1064,25 +1071,63 @@ func TestDrainSkipsRequeuedJobAndRunsTheJobsBehindIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID(requeued): %v", err)
 	}
-	if rec.Status != statusQueued {
-		t.Fatalf("requeued job status = %q, want %q", rec.Status, statusQueued)
+	if rec.Status != store.SyncJobQueued {
+		t.Fatalf("requeued job status = %q, want %q", rec.Status, store.SyncJobQueued)
 	}
 	rec, _, err = r.store.SyncJobByID(context.Background(), laterID)
 	if err != nil {
 		t.Fatalf("SyncJobByID(later): %v", err)
 	}
-	if rec.Status != statusCompleted {
-		t.Fatalf("later job status = %q, want %q", rec.Status, statusCompleted)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("later job status = %q, want %q", rec.Status, store.SyncJobCompleted)
 	}
 
 	// The pass ended on an empty unvisited set, not by re-running anything: a
 	// fresh pass (visited starts empty) still selects the requeued row.
 	r.stage(t, requeuedID)
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("next ProcessOnce = %v/%v, want true/nil for the requeued row in a new pass", processed, err)
-	}
+	processPass(t, w)
 	if got := mx.count(requeuedID); got != 2 {
 		t.Fatalf("requeued job muxed %d times over two passes, want 2", got)
+	}
+}
+
+// TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass covers the case the
+// head-of-line test cannot: the row was analysed and parked in an earlier pass,
+// so the pass that muxes it has only the mux step in visited. A target-changed
+// requeue must spend its analysis too; otherwise the same drain re-analyses the
+// job it just muxed.
+func TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+
+	ex := &fakeExecutor{report: stableReport()}
+	w := newWorker(t, r, ex, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status after the parking pass = %q, want ready_for_review", rec.Status)
+	}
+	if len(ex.calls) != 1 {
+		t.Fatalf("executor calls after the parking pass = %v, want one analysis", ex.calls)
+	}
+
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	mx := &scriptedMuxer{errs: map[int64]error{
+		jobID: fmt.Errorf("%w: %s", mux.ErrTargetChanged, r.target),
+	}}
+	w = newWorker(t, r, ex, mx, &fakeRescanner{})
+	w.drain(context.Background())
+
+	if len(ex.calls) != 1 {
+		t.Fatalf("executor calls = %v, want the earlier analysis only (no re-analysis in the mux pass)", ex.calls)
+	}
+	if got := mx.count(jobID); got != 1 {
+		t.Fatalf("requeued job muxed %d times in one pass, want 1", got)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobQueued {
+		t.Fatalf("requeued status = %q, want queued", rec.Status)
 	}
 }
 
@@ -1209,10 +1254,7 @@ func TestProcessOnceAppliesDriftTempoInOneEncode(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: driftReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 1 {
 		t.Fatalf("Transcode calls = %d, want exactly 1 (tempo and codec in one pass)", len(tr.requests))
 	}
@@ -1271,7 +1313,7 @@ func TestProcessOnceAppliesDriftTempoInOneEncode(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if rec.Status != statusCompleted {
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 	// The persisted offset is the one the job actually muxed with, so it is the
@@ -1306,6 +1348,7 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 	r.stage(t, jobID)
 
 	report := driftReport()
+	report.PrecisionMS = 1.25
 	report.Fit.Shape = analyze.ShapeCut
 	report.Fit.TempoFactor = 0
 	report.Fit.CutAtSec = 712
@@ -1316,10 +1359,7 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 0 || len(tr.probes) != 0 {
 		t.Fatalf("transcoder used for a cut: probes=%v requests=%d", tr.probes, len(tr.requests))
 	}
@@ -1327,11 +1367,24 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 		t.Fatalf("Mux called %d times for a cut, want 0", len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != statusFailed {
+	if rec.Status != store.SyncJobFailed {
 		t.Fatalf("status = %q, want failed", rec.Status)
 	}
 	if !strings.Contains(rec.ErrorMessage, "not muxable") || !strings.Contains(rec.ErrorMessage, "drifting") {
 		t.Fatalf("error message = %q, want it to name the unmuxable drifting verdict", rec.ErrorMessage)
+	}
+	// A failed analysis keeps the report it produced: the row still shows why
+	// (verdict), what it measured (precision) and the shift it would have
+	// applied (median offset), not just the error.
+	if rec.CalculatedOffsetMS != medianOffsetMS(report.OffsetsMS) {
+		t.Errorf("calculated_offset_ms = %d, want the median %d", rec.CalculatedOffsetMS, medianOffsetMS(report.OffsetsMS))
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Verdict != analyze.VerdictDrifting || stored.PrecisionMS != 1.25 {
+		t.Errorf("stored report = %+v, want the drifting verdict with precision 1.25", stored)
 	}
 }
 
@@ -1349,10 +1402,7 @@ func TestProcessOnceTempoNeedsItsEncoder(t *testing.T) {
 	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 {
 		t.Fatalf("executor calls = %d, want 1: the check can only run after the report exists", len(ex.calls))
 	}
@@ -1363,11 +1413,24 @@ func TestProcessOnceTempoNeedsItsEncoder(t *testing.T) {
 		t.Fatalf("work happened without the encoder: transcode=%d mux=%d", len(tr.requests), len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != statusFailed {
+	if rec.Status != store.SyncJobFailed {
 		t.Fatalf("status = %q, want failed", rec.Status)
 	}
 	if !strings.Contains(rec.ErrorMessage, "flac") {
 		t.Fatalf("error message %q does not name the missing encoder", rec.ErrorMessage)
+	}
+	// The deferred check runs only after the report exists, so the failure
+	// keeps it: the row records the tempo-corrected offset and the report the
+	// analysis produced, not just the encoder sentence.
+	if rec.CalculatedOffsetMS != -355 {
+		t.Errorf("calculated_offset_ms = %d, want round(-340/0.95904) = -355", rec.CalculatedOffsetMS)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Fit == nil || !stored.Fit.TempoApplied || stored.Verdict != analyze.VerdictDrifting {
+		t.Errorf("stored report = %+v, want the tempo-corrected drifting report", stored)
 	}
 }
 
@@ -1422,9 +1485,7 @@ func TestProcessOncePiecewiseReencodesOnceWithZeroSync(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 1 {
 		t.Fatalf("Transcode calls = %d, want exactly 1 for a 2-segment cut", len(tr.requests))
 	}
@@ -1460,7 +1521,7 @@ func TestProcessOncePiecewiseReencodesOnceWithZeroSync(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID = %v/%v", ok, err)
 	}
-	if rec.Status != statusCompleted {
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 	if rec.CalculatedOffsetMS != 0 {
@@ -1555,9 +1616,7 @@ func TestProcessOncePiecewiseReportsTailSilence(t *testing.T) {
 			w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 			w.transcoder = tr
 
-			if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-				t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-			}
+			processPass(t, w)
 			if len(mx.jobs) != 1 {
 				t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 			}
@@ -1566,7 +1625,7 @@ func TestProcessOncePiecewiseReportsTailSilence(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatalf("SyncJobByID = %v/%v", ok, err)
 			}
-			if rec.Status != statusCompleted {
+			if rec.Status != store.SyncJobCompleted {
 				t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 			}
 			var stored analyze.Report
@@ -1615,9 +1674,7 @@ func TestProcessOncePiecewiseStartsTheTrackAtZero(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.segments) != 1 || len(tr.segments[0]) != 2 {
 		t.Fatalf("recorded segments = %v, want the plan's 2", tr.segments)
 	}
@@ -1656,9 +1713,7 @@ func TestProcessOncePiecewiseUsesTheRuleCodec(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 1 {
 		t.Fatalf("Transcode calls = %d, want 1", len(tr.requests))
 	}
@@ -1697,10 +1752,7 @@ func TestProcessOncePiecewiseRejectionFallsBackToMedian(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 0 || len(tr.probes) != 0 {
 		t.Fatalf("transcoder used for a rejected cut: probes=%v requests=%d", tr.probes, len(tr.requests))
 	}
@@ -1708,7 +1760,7 @@ func TestProcessOncePiecewiseRejectionFallsBackToMedian(t *testing.T) {
 		t.Fatalf("Mux called %d times for a rejected cut, want 0", len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != statusFailed {
+	if rec.Status != store.SyncJobFailed {
 		t.Fatalf("status = %q, want failed", rec.Status)
 	}
 	if !strings.Contains(rec.ErrorMessage, "not muxable") || !strings.Contains(rec.ErrorMessage, "drifting") {
@@ -1733,9 +1785,7 @@ func TestProcessOncePiecewiseNeedsAnEncoder(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.probes) != 1 || tr.probes[0] != "flac" {
 		t.Fatalf("encoder probes = %v, want [flac]", tr.probes)
 	}
@@ -1743,7 +1793,7 @@ func TestProcessOncePiecewiseNeedsAnEncoder(t *testing.T) {
 		t.Fatalf("work happened without the encoder: transcode=%d mux=%d", len(tr.requests), len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != statusFailed {
+	if rec.Status != store.SyncJobFailed {
 		t.Fatalf("status = %q, want failed", rec.Status)
 	}
 	if !strings.Contains(rec.ErrorMessage, "flac") {
@@ -1777,9 +1827,7 @@ func TestProcessOncePiecewiseSingleSegmentTakesTheOrdinaryPath(t *testing.T) {
 		w := newWorker(t, r, &fakeExecutor{report: single()}, mx, &fakeRescanner{})
 		w.transcoder = tr
 
-		if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-			t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-		}
+		processPass(t, w)
 		if len(tr.requests) != 0 || len(tr.probes) != 0 {
 			t.Fatalf("one segment was rendered: probes=%v requests=%d", tr.probes, len(tr.requests))
 		}
@@ -1818,9 +1866,7 @@ func TestProcessOncePiecewiseSingleSegmentTakesTheOrdinaryPath(t *testing.T) {
 		w := newWorker(t, r, &fakeExecutor{report: single()}, mx, &fakeRescanner{})
 		w.transcoder = tr
 
-		if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-			t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-		}
+		processPass(t, w)
 		if len(tr.requests) != 1 {
 			t.Fatalf("Transcode calls = %d, want the rule's single pass", len(tr.requests))
 		}

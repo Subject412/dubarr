@@ -43,6 +43,14 @@ const harnessProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"}
  {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"eng","title":"English"}}
 ]}`
 
+// undProbeJSON is the untagged-donor shape: the Polish track carries no language
+// tag, so only an operator assignment can make it usable.
+const undProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"und"}},
+ {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"eng","title":"English"}}
+]}`
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
@@ -327,7 +335,7 @@ func (h *harness) postJSON(t *testing.T, path, body string) *httptest.ResponseRe
 	return rec
 }
 
-func (h *harness) seedSyncJob(t *testing.T, queueID int64, status, heldReason string, force bool) int64 {
+func (h *harness) seedSyncJob(t *testing.T, queueID int64, status store.SyncJobStatus, heldReason string, force bool) int64 {
 	t.Helper()
 	ctx := context.Background()
 	var cacheID int64
@@ -408,9 +416,9 @@ func countSyncJobs(t *testing.T, h *harness, queueID int64) int {
 
 // syncJobStatusOf reads one job's status, so a test can prove the handler left
 // it alone.
-func syncJobStatusOf(t *testing.T, h *harness, jobID int64) string {
+func syncJobStatusOf(t *testing.T, h *harness, jobID int64) store.SyncJobStatus {
 	t.Helper()
-	var status string
+	var status store.SyncJobStatus
 	if err := h.db.QueryRow(`SELECT status FROM sync_mux_jobs WHERE id = ?`, jobID).Scan(&status); err != nil {
 		t.Fatalf("sync job %d status: %v", jobID, err)
 	}
@@ -522,6 +530,77 @@ func TestRejectLeavesCompletedJobAlone(t *testing.T) {
 	}
 }
 
+// TestDismissQueueItem is the dismiss route's matrix: only a failed row can be
+// acknowledged, and the dismissal keeps the failed status and its recorded error
+// while setting only the marker. A pending, completed or already-dismissed row
+// is a 409, an unknown id is a 404, and neither refused case writes a marker.
+func TestDismissQueueItem(t *testing.T) {
+	h := newHarness(t)
+	failedID := h.insertCandidate(t, "/watch/failed.mkv", "failed", 1)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET error_message = 'ffmpeg exited 1' WHERE id = ?`, failedID); err != nil {
+		t.Fatalf("set failed error: %v", err)
+	}
+	pendingID := h.insertCandidate(t, "/watch/pending.mkv", "pending_approval", 1)
+	completedID := h.insertCandidate(t, "/watch/completed.mkv", "completed", 1)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(failedID)+"/dismiss", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss failed = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response transitionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode dismiss response: %v", err)
+	}
+	if response.ID != failedID || response.Status != "failed" {
+		t.Errorf("dismiss response = %+v, want id %d status failed", response, failedID)
+	}
+
+	var (
+		status          string
+		errorMessage    string
+		failedDismissed sql.NullString
+	)
+	if err := h.db.QueryRow(
+		`SELECT status, COALESCE(error_message, ''), dismissed_at FROM import_queue WHERE id = ?`,
+		failedID).Scan(&status, &errorMessage, &failedDismissed); err != nil {
+		t.Fatalf("read dismissed row: %v", err)
+	}
+	if status != "failed" {
+		t.Errorf("status = %q, want failed (a dismissal is not a status move)", status)
+	}
+	if errorMessage != "ffmpeg exited 1" {
+		t.Errorf("error_message = %q, want the recorded error kept", errorMessage)
+	}
+	if !failedDismissed.Valid {
+		t.Error("dismissed_at is NULL after a dismissal")
+	}
+
+	for _, tc := range []struct {
+		name string
+		id   int64
+		want int
+	}{
+		{"pending", pendingID, http.StatusConflict},
+		{"completed", completedID, http.StatusConflict},
+		{"already dismissed", failedID, http.StatusConflict},
+		{"unknown", 4242, http.StatusNotFound},
+	} {
+		if rec := h.postJSON(t, "/api/queue/"+itoa(tc.id)+"/dismiss", ""); rec.Code != tc.want {
+			t.Errorf("dismiss %s = %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+	for _, id := range []int64{pendingID, completedID} {
+		var marker sql.NullString
+		if err := h.db.QueryRow(`SELECT dismissed_at FROM import_queue WHERE id = ?`, id).Scan(&marker); err != nil {
+			t.Fatalf("read queue row %d marker: %v", id, err)
+		}
+		if marker.Valid {
+			t.Errorf("queue row %d got dismissed_at = %q after a refused dismiss", id, marker.String)
+		}
+	}
+}
+
 // seedVaultMovie inserts one movie vault_media row with the same title/year as
 // the queue target and one audio_tracks row per language. It returns the track
 // ids by language.
@@ -612,6 +691,72 @@ func TestApproveCarriesExplicitTrackIndexes(t *testing.T) {
 	}
 	if got[0].StreamIndex != 1 || got[0].LangISO2 != "pl" || !got[0].Mux || got[0].ReuseVaultTrackID != 0 {
 		t.Errorf("selection entry = %+v", got[0])
+	}
+}
+
+// TestApproveNamesAnUntaggedTrack pins #197's first boundary: an untagged donor
+// track cannot be approved as "unknown"; the operator must name it, and naming it
+// records the probe's emptiness beside the choice and marks it confirmed.
+func TestApproveNamesAnUntaggedTrack(t *testing.T) {
+	h := newHarness(t)
+	h.probeJSON = undProbeJSON
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve untagged without a language = %d, want 409", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "donor track 1 has no language tag") {
+		t.Errorf("response %s does not name the untagged stream", rec.Body.String())
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve named untagged track = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 {
+		t.Fatalf("selection = %+v, want one entry", got)
+	}
+	if got[0].StreamIndex != 1 || got[0].LangISO2 != "pl" || got[0].ProbedLangISO2 != "" ||
+		!got[0].LanguageConfirmed || !got[0].Mux {
+		t.Errorf("selection entry = %+v, want pl confirmed over an empty probe and muxed", got[0])
+	}
+}
+
+// TestApproveRequiresConfirmationToChangeAProbedLanguage pins the other half: a
+// track whose file says pl may only be archived as en when the operator confirms
+// the override; the approval records the probed tag beside the chosen one.
+func TestApproveRequiresConfirmationToChangeAProbedLanguage(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"en"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("unconfirmed override = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "confirm the language change") {
+		t.Errorf("response %s does not ask for confirmation", rec.Body.String())
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"en","language_confirmed":true}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirmed override = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 || got[0].LangISO2 != "en" || got[0].ProbedLangISO2 != "pl" ||
+		!got[0].LanguageConfirmed {
+		t.Fatalf("selection = %+v, want en confirmed over the probe's pl", got)
 	}
 }
 

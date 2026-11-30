@@ -55,6 +55,10 @@ type supervisorWiring struct {
 	// may be nil.
 	AutoMatch func(ctx context.Context, sourcePath string) error
 	AfterPass func(context.Context)
+	// MarkSyncWorkerRunning publishes a worker built after boot to the same
+	// presence flag the HTTP API asks before accepting a mux request. Nil is
+	// allowed (the flag then stays false).
+	MarkSyncWorkerRunning func()
 }
 
 // bootSubsystems is what boot managed to build. A nil member (and its nil
@@ -79,9 +83,10 @@ type subsystemSupervisor struct {
 	dataDir  string
 	logger   *logs.Logger
 
-	attachLibrary func(library.Refresher)
-	autoMatch     func(ctx context.Context, sourcePath string) error
-	afterPass     func(context.Context)
+	attachLibrary         func(library.Refresher)
+	autoMatch             func(ctx context.Context, sourcePath string) error
+	afterPass             func(context.Context)
+	markSyncWorkerRunning func()
 
 	mu      sync.Mutex
 	stopped bool
@@ -109,14 +114,15 @@ type subsystemSupervisor struct {
 // records what boot built and HandleSettingsWrite runs the reconciliation.
 func newSubsystemSupervisor(deps supervisorWiring) *subsystemSupervisor {
 	return &subsystemSupervisor{
-		settings:      deps.Settings,
-		store:         deps.Store,
-		secrets:       deps.Secrets,
-		dataDir:       deps.DataDir,
-		logger:        deps.Logger,
-		attachLibrary: deps.AttachLibrary,
-		autoMatch:     deps.AutoMatch,
-		afterPass:     deps.AfterPass,
+		settings:              deps.Settings,
+		store:                 deps.Store,
+		secrets:               deps.Secrets,
+		dataDir:               deps.DataDir,
+		logger:                deps.Logger,
+		attachLibrary:         deps.AttachLibrary,
+		autoMatch:             deps.AutoMatch,
+		afterPass:             deps.AfterPass,
+		markSyncWorkerRunning: deps.MarkSyncWorkerRunning,
 	}
 }
 
@@ -324,6 +330,9 @@ func (s *subsystemSupervisor) startSync(paths settings.StoragePaths) {
 	s.syncStop = cancel
 	s.syncVaultDir = strings.TrimSpace(paths.VaultDir)
 	s.syncWorkDir = strings.TrimSpace(paths.WorkDir)
+	if s.markSyncWorkerRunning != nil {
+		s.markSyncWorkerRunning()
+	}
 	s.activated("syncworker", "storage.paths.vault_dir, storage.paths.work_dir and sync.defaults")
 }
 

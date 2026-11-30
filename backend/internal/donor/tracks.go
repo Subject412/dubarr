@@ -80,6 +80,17 @@ type TrackDecision struct {
 // selection, and the operator can untick. A language the donor does not have is
 // simply absent — never an error, never a blocker.
 func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original string, targetLangs []string, targetKnown bool, vault map[string]int64) []TrackDecision {
+	return DecideWithAssignment(tracks, nil, policy, original, targetLangs, targetKnown, vault)
+}
+
+// DecideWithAssignment is Decide with operator-assigned languages: assigned maps
+// a probed track's stream index to the ISO 639-1 language the operator says it
+// holds. The assignment replaces the probed language before the switch, so an
+// `und` track the operator names takes part in the set difference exactly like a
+// tagged one, and two tracks assigned one language resolve to one by the same
+// duplicate rule. Everything else is Decide: the assignment is a relabel, never a
+// new verdict, and a track with no entry keeps the probed language.
+func DecideWithAssignment(tracks []probe.AudioTrack, assigned map[int]string, policy settings.LanguagesPolicy, original string, targetLangs []string, targetKnown bool, vault map[string]int64) []TrackDecision {
 	donorLangs := expandLanguages(policy.DonorLanguages, original)
 	targetCodes := expandLanguages(policy.TargetLanguages, original)
 	targetHas := make(map[string]bool, len(targetLangs))
@@ -95,6 +106,11 @@ func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original
 	wantedAt := make(map[string]int)
 	for i, track := range tracks {
 		lang := trackLanguage(track)
+		if raw, ok := assigned[track.Index]; ok {
+			// An unresolvable assignment yields "": the track counts as
+			// untagged, which is what approve refuses it on.
+			lang = probe.ISO639_1(raw)
+		}
 		d := TrackDecision{Track: track, Language: lang}
 
 		switch {

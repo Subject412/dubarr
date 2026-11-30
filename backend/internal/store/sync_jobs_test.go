@@ -138,7 +138,7 @@ func TestLibraryCacheJobTargetCarriesArrMetadata(t *testing.T) {
 
 // TestSyncJobAnalysisSourcePersists covers migration 0007 and the job
 // projection: both columns exist on a fresh database, a new row has no mode,
-// FinishSyncJobAnalysis records what the job did, and a later finish overwrites
+// RecordSyncJobReport records what the job did, and a later record overwrites
 // it (the worker writes the row again after the mux).
 func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 	dir := t.TempDir()
@@ -171,8 +171,8 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 		t.Fatalf("fresh row analysis = %q/%q, want empty", rec.AnalysisSource, rec.AnalysisFallback)
 	}
 
-	if err := st.FinishSyncJobAnalysis(ctx, jobID, "completed", "same_lang_reference", 120, nil, "", "windows", ""); err != nil {
-		t.Fatalf("FinishSyncJobAnalysis: %v", err)
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, nil, "", "windows", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport: %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, jobID)
 	if err != nil {
@@ -183,8 +183,8 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 	}
 
 	// The worker finishes the row again after the mux; the mode must survive it.
-	if err := st.FinishSyncJobAnalysis(ctx, jobID, "completed", "same_lang_reference", 120, nil, "", "full", "2-suspect-windows"); err != nil {
-		t.Fatalf("FinishSyncJobAnalysis (worker): %v", err)
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, nil, "", "full", "2-suspect-windows"); err != nil {
+		t.Fatalf("RecordSyncJobReport (worker): %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, jobID)
 	if err != nil {
@@ -196,8 +196,8 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 
 	// An empty mode is stored as NULL, so a job without one reads the same as a
 	// row that predates the column.
-	if err := st.FinishSyncJobAnalysis(ctx, jobID, "completed", "same_lang_reference", 120, nil, "", "", ""); err != nil {
-		t.Fatalf("FinishSyncJobAnalysis (cleared): %v", err)
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, nil, "", "", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport (cleared): %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, jobID)
 	if err != nil {
@@ -205,6 +205,186 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 	}
 	if rec.AnalysisSource != "" || rec.AnalysisFallback != "" {
 		t.Errorf("analysis = %q/%q, want empty after clear", rec.AnalysisSource, rec.AnalysisFallback)
+	}
+}
+
+// TestRecordSyncJobReportPreservesStatus pins the split: recording a report is
+// not a lifecycle move, so neither the analysis write nor the worker's write
+// after the mux changes the row's status.
+func TestRecordSyncJobReportPreservesStatus(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
+	report := map[string]any{"verdict": "ok", "sync_method": "same_lang_reference"}
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 1200, report, "", "windows", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport: %v", err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobAnalyzing {
+		t.Fatalf("status after recording the analysis report = %q, want %q", rec.Status, SyncJobAnalyzing)
+	}
+	if rec.SyncMethod != "same_lang_reference" || rec.CalculatedOffsetMS != 1200 ||
+		rec.AnalysisSource != "windows" || rec.AnalysisFallback != "" || rec.ErrorMessage != "" {
+		t.Errorf("recorded report = %+v, want method/offset/source/fallback and no error", rec)
+	}
+	if !strings.Contains(rec.CheckpointsJSON, `"verdict":"ok"`) {
+		t.Errorf("checkpoints_json = %q, want the marshalled report", rec.CheckpointsJSON)
+	}
+
+	// The worker records the row again after the mux, while it is muxing; the
+	// status must survive that write too.
+	muxingID := insertJobInStatus(t, st, SyncJobMuxing)
+	if err := st.RecordSyncJobReport(ctx, muxingID, "same_lang_reference", 5, nil, "", "", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport (muxing): %v", err)
+	}
+	rec, _, err = st.SyncJobByID(ctx, muxingID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after muxing record: %v", err)
+	}
+	if rec.Status != SyncJobMuxing {
+		t.Errorf("status after the muxing record = %q, want %q", rec.Status, SyncJobMuxing)
+	}
+	if rec.CheckpointsJSON != "[]" {
+		t.Errorf("nil report checkpoints = %q, want []", rec.CheckpointsJSON)
+	}
+}
+
+// TestRecordSyncJobReportAndParkIsAtomic pins the worker's analysis hand-off:
+// the report and the analyzing -> ready_for_review move commit together, so a
+// crash cannot leave a valid report on a row nothing reclaims. The crash-shaped
+// case is a row that is not analyzing: the method writes neither column, so the
+// report can never become visible without the park.
+func TestRecordSyncJobReportAndParkIsAtomic(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
+	report := map[string]any{"verdict": "ok", "sync_method": "same_lang_reference"}
+	parked, err := st.RecordSyncJobReportAndPark(ctx, jobID, "same_lang_reference", 1200, report, "", "windows", "")
+	if err != nil || !parked {
+		t.Fatalf("RecordSyncJobReportAndPark = %v/%v, want true/nil", parked, err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobReadyForReview {
+		t.Fatalf("status = %q, want %q", rec.Status, SyncJobReadyForReview)
+	}
+	if rec.SyncMethod != "same_lang_reference" || rec.CalculatedOffsetMS != 1200 ||
+		rec.AnalysisSource != "windows" || !strings.Contains(rec.CheckpointsJSON, `"verdict":"ok"`) {
+		t.Errorf("parked report = %+v, want method/offset/source and the marshalled report", rec)
+	}
+
+	// A row that already left analyzing is the crash-shaped refusal: the report
+	// write is rolled back with the park, leaving the row exactly as it was.
+	queuedID := insertJobInStatus(t, st, SyncJobQueued)
+	before, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID before refusal: %v", err)
+	}
+	parked, err = st.RecordSyncJobReportAndPark(ctx, queuedID, "same_lang_reference", 999,
+		map[string]any{"verdict": "ok"}, "boom", "windows", "fallback")
+	if err != nil || parked {
+		t.Fatalf("RecordSyncJobReportAndPark on a queued row = %v/%v, want false/nil", parked, err)
+	}
+	after, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after refusal: %v", err)
+	}
+	if after.Status != SyncJobQueued || after.SyncMethod != "" || after.CalculatedOffsetMS != 0 ||
+		after.ErrorMessage != "" || after.AnalysisSource != "" || after.AnalysisFallback != "" ||
+		after.CheckpointsJSON != before.CheckpointsJSON {
+		t.Errorf("refused row changed: before %+v, after %+v", before, after)
+	}
+}
+
+// TestRecordSyncJobReportAndFailIsAtomic pins the report-bearing failure: the
+// report and the analyzing -> failed move commit together, so a job that fails
+// after its analysis still shows its offset/verdict/precision and a crash can
+// never leave either write without the other. The crash-shaped case is a row
+// that is not a declared source: neither column is written.
+func TestRecordSyncJobReportAndFailIsAtomic(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
+	report := map[string]any{"verdict": "drifting", "precision_ms": 1.5,
+		"sync_method": "same_lang_reference"}
+	failed, err := st.RecordSyncJobReportAndFail(ctx, jobID, "same_lang_reference", -340, report,
+		"sync report is not muxable", "windows", "")
+	if err != nil || !failed {
+		t.Fatalf("RecordSyncJobReportAndFail = %v/%v, want true/nil", failed, err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobFailed {
+		t.Fatalf("status = %q, want %q", rec.Status, SyncJobFailed)
+	}
+	if rec.SyncMethod != "same_lang_reference" || rec.CalculatedOffsetMS != -340 ||
+		rec.ErrorMessage != "sync report is not muxable" || rec.AnalysisSource != "windows" ||
+		!strings.Contains(rec.CheckpointsJSON, `"verdict":"drifting"`) ||
+		!strings.Contains(rec.CheckpointsJSON, `"precision_ms":1.5`) {
+		t.Errorf("failed row = %+v, want the report plus the failure message", rec)
+	}
+
+	// Failed is terminal: a second report-bearing failure is refused and the
+	// first report stays exactly as it was, so both columns move together or
+	// neither does.
+	failed, err = st.RecordSyncJobReportAndFail(ctx, jobID, "different_method", 999,
+		map[string]any{"verdict": "ok"}, "boom", "full", "fallback")
+	if err != nil || failed {
+		t.Fatalf("RecordSyncJobReportAndFail on a failed row = %v/%v, want false/nil", failed, err)
+	}
+	after, _, err := st.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after refusal: %v", err)
+	}
+	if after.SyncMethod != rec.SyncMethod || after.CalculatedOffsetMS != rec.CalculatedOffsetMS ||
+		after.ErrorMessage != rec.ErrorMessage || after.AnalysisSource != rec.AnalysisSource ||
+		after.AnalysisFallback != rec.AnalysisFallback ||
+		after.CheckpointsJSON != rec.CheckpointsJSON {
+		t.Errorf("refused row changed: before %+v, after %+v", rec, after)
+	}
+
+	// A row in no declared source (queued) is the crash-shaped refusal: neither
+	// the report nor the status is written.
+	queuedID := insertJobInStatus(t, st, SyncJobQueued)
+	before, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID before refusal: %v", err)
+	}
+	failed, err = st.RecordSyncJobReportAndFail(ctx, queuedID, "same_lang_reference", 999,
+		map[string]any{"verdict": "ok"}, "boom", "windows", "")
+	if err != nil || failed {
+		t.Fatalf("RecordSyncJobReportAndFail on a queued row = %v/%v, want false/nil", failed, err)
+	}
+	queuedAfter, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after queued refusal: %v", err)
+	}
+	if queuedAfter.Status != SyncJobQueued || queuedAfter.SyncMethod != "" ||
+		queuedAfter.CalculatedOffsetMS != 0 || queuedAfter.ErrorMessage != "" ||
+		queuedAfter.CheckpointsJSON != before.CheckpointsJSON {
+		t.Errorf("refused queued row changed: before %+v, after %+v", before, queuedAfter)
 	}
 }
 
@@ -243,7 +423,7 @@ func TestSyncJobAnalysisSourceMigrationOnPopulatedDB(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("SyncJobByID after migration = %v/%v", ok, err)
 	}
-	if rec.Status != "queued" || rec.AnalysisSource != "" || rec.AnalysisFallback != "" {
+	if rec.Status != SyncJobQueued || rec.AnalysisSource != "" || rec.AnalysisFallback != "" {
 		t.Fatalf("existing row = status %q, analysis %q/%q; want queued with no mode",
 			rec.Status, rec.AnalysisSource, rec.AnalysisFallback)
 	}
@@ -392,7 +572,7 @@ func insertVaultTrack(t *testing.T, st *Store, dir, name string) int64 {
 
 // setJobStatus forces a job into a status the constructor cannot produce, so the
 // guarded transitions can be exercised from every starting state.
-func setJobStatus(t *testing.T, st *Store, id int64, status string) {
+func setJobStatus(t *testing.T, st *Store, id int64, status SyncJobStatus) {
 	t.Helper()
 	if _, err := st.DB.Exec(
 		`UPDATE sync_mux_jobs SET status = ? WHERE id = ?`, status, id); err != nil {
@@ -676,7 +856,7 @@ func TestHoldSyncJobGuardsTransitions(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		status string
+		status SyncJobStatus
 		want   bool
 	}{
 		{SyncJobAnalyzing, true},
@@ -688,7 +868,7 @@ func TestHoldSyncJobGuardsTransitions(t *testing.T) {
 		{SyncJobFailed, false},
 		{SyncJobCancelled, false},
 	} {
-		t.Run(tc.status, func(t *testing.T) {
+		t.Run(string(tc.status), func(t *testing.T) {
 			job := newJob()
 			setJobStatus(t, st, job.ID, tc.status)
 			held, err := st.HoldSyncJob(ctx, job.ID, HeldReasonWaitingForTags)
@@ -745,7 +925,7 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 	cacheID := insertArrCacheRow(t, st, instanceID, 1, "Shrek", "/media/movies", `[]`,
 		filepath.Join(dir, "Shrek.mkv"))
 
-	newJob := func(status string) SyncJobRecord {
+	newJob := func(status SyncJobStatus) SyncJobRecord {
 		rec, err := st.CreateSyncJob(ctx, SyncJobCreate{
 			VaultTrackID: trackID, TargetLibraryCacheID: cacheID,
 			TargetVideoPath: filepath.Join(dir, "Shrek.mkv"), TargetLangISO2: "pl",
@@ -758,7 +938,7 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		status string
+		status SyncJobStatus
 		want   bool
 	}{
 		{SyncJobQueued, true},
@@ -770,7 +950,7 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 		{SyncJobFailed, false},
 		{SyncJobCancelled, false},
 	} {
-		t.Run(tc.status, func(t *testing.T) {
+		t.Run(string(tc.status), func(t *testing.T) {
 			job := newJob(tc.status)
 			cancelled, err := st.CancelSyncJob(ctx, job.ID, CancelReasonRejection)
 			if err != nil {
@@ -817,7 +997,7 @@ func TestCancelSyncJobsByOriginLeavesCompletedRows(t *testing.T) {
 	origin := insertApprovalQueueRow(t, st, dir, "Shrek.PL.DUB.mkv")
 	otherOrigin := insertApprovalQueueRow(t, st, dir, "Other.PL.DUB.mkv")
 
-	newJob := func(queueID int64, status string) SyncJobRecord {
+	newJob := func(queueID int64, status SyncJobStatus) SyncJobRecord {
 		rec, err := st.CreateSyncJob(ctx, SyncJobCreate{
 			VaultTrackID: trackID, TargetLibraryCacheID: cacheID,
 			TargetVideoPath: filepath.Join(dir, "Shrek.mkv"), TargetLangISO2: "pl",
@@ -890,11 +1070,11 @@ func TestMigration0008RebuildsSyncMuxJobsPreservingRows(t *testing.T) {
 
 	// One row in every status the pre-0008 CHECK allows, each carrying the
 	// forward-migration columns so a lost column shows up as a lost value.
-	oldStatuses := []string{
+	oldStatuses := []SyncJobStatus{
 		SyncJobQueued, SyncJobAnalyzing, SyncJobReadyForReview,
 		SyncJobMuxing, SyncJobCompleted, SyncJobFailed,
 	}
-	ids := make(map[string]int64, len(oldStatuses))
+	ids := make(map[SyncJobStatus]int64, len(oldStatuses))
 	for i, status := range oldStatuses {
 		res, err := st.DB.Exec(`
 			INSERT INTO sync_mux_jobs
@@ -902,8 +1082,8 @@ func TestMigration0008RebuildsSyncMuxJobsPreservingRows(t *testing.T) {
 			     work_dir_path, manual_offset_ms, output_path,
 			     analysis_source, analysis_fallback)
 			VALUES (?, ?, 'pl', ?, ?, ?, ?, 'windows', '')`,
-			trackID, filepath.Join(dir, status+".mkv"), status,
-			filepath.Join(dir, "work-"+status), i*10, filepath.Join(dir, "out-"+status))
+			trackID, filepath.Join(dir, string(status)+".mkv"), status,
+			filepath.Join(dir, "work-"+string(status)), i*10, filepath.Join(dir, "out-"+string(status)))
 		if err != nil {
 			t.Fatalf("insert %s job: %v", status, err)
 		}
@@ -937,10 +1117,10 @@ func TestMigration0008RebuildsSyncMuxJobsPreservingRows(t *testing.T) {
 		if got.Status != status {
 			t.Errorf("job %d status = %q, want %q", ids[status], got.Status, status)
 		}
-		if got.OutputPath != filepath.Join(dir, "out-"+status) {
+		if got.OutputPath != filepath.Join(dir, "out-"+string(status)) {
 			t.Errorf("job %d output_path = %q, want it preserved", ids[status], got.OutputPath)
 		}
-		if got.WorkDirPath != filepath.Join(dir, "work-"+status) {
+		if got.WorkDirPath != filepath.Join(dir, "work-"+string(status)) {
 			t.Errorf("job %d work_dir_path = %q, want it preserved", ids[status], got.WorkDirPath)
 		}
 		if got.AnalysisSource != "windows" {

@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import type {
   LibrarySearchItem,
   SyncAttempt,
@@ -31,6 +32,10 @@ const statusView: Record<SyncJobStatus, { tone: Tone; label: string }> = {
   running: { tone: 'accent', label: 'running' },
   done: { tone: 'success', label: 'done' },
   failed: { tone: 'danger', label: 'failed' },
+  // #200: analysed, passed its gate and waiting in the Mux Queue. The job is
+  // not running here, so it reads as ready and is started from `/mux`; the
+  // Studio keeps Execute/Re-run for experiments.
+  ready_for_review: { tone: 'success', label: 'Ready to mux' },
   // #48: approved, and the job exists, but its target is not eligible yet. It
   // reads as waiting — nothing is broken, nothing is running, nothing is ready.
   held: { tone: 'warning', label: 'waiting' },
@@ -39,8 +44,14 @@ const statusView: Record<SyncJobStatus, { tone: Tone; label: string }> = {
   cancelled: { tone: 'neutral', label: 'cancelled' },
 }
 
+function isSyncJobStatus(status: string): status is SyncJobStatus {
+  return Object.hasOwn(statusView, status)
+}
+
 function statusBadge(status: string) {
-  return statusView[status as SyncJobStatus] ?? { tone: 'neutral' as Tone, label: status }
+  return isSyncJobStatus(status)
+    ? statusView[status]
+    : { tone: 'neutral' as Tone, label: status }
 }
 
 /**
@@ -1040,10 +1051,16 @@ export function SyncPage() {
     <div className="space-y-6">
       <PageHeader
         title="Sync Studio"
-        description="Queue sync analyses, watch drift checkpoints land, and review the verdict before muxing. Unreliable or out-of-range reports fail loudly."
+        description="The Studio is the manual experiment surface: run one analysis against one vault track and read the checkpoints yourself. Day-to-day work lives in the Donor Queue and the Mux Queue, where a ready job is started."
         actions={
           <>
             <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} jobs</Badge>
+            <Link
+              to="/mux"
+              className="text-sm text-accent-400 underline decoration-accent-400/40 underline-offset-2 hover:text-accent-300"
+            >
+              Mux Queue →
+            </Link>
             <Button
               variant="secondary"
               size="sm"

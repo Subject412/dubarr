@@ -1,11 +1,20 @@
 // Package syncworker is the M5-3 background consumer for sync jobs: one drain
-// goroutine picks queued sync_mux_jobs rows by id ascending and runs the
-// Execute → Mux → RescanAfterMux chain.
+// goroutine runs a job in two steps. Analysis claims a queued row, calls
+// [syncjob.Service.Execute] (M4-6), decides the worker's own tempo/piecewise
+// correction, records the report and parks the row at ready_for_review. The
+// mux step claims that parked row, re-checks its target and gate, re-stages
+// the vault track (Copy-on-Work), rebuilds the plan from the persisted report,
+// muxes, and notifies Radarr/Sonarr (internal/arrrescan, M5-4).
+//
+// The pause between the two steps is the Mux Queue's Manual mode (the shipped
+// default): a row starts its mux when the operator requests it
+// (mux_requested_at) or when mux.options.process_mode is automatic. A crash
+// between the steps loses only the work directory, never the report.
 //
 // The worker never analyses, muxes or rescans itself. It sequences the
-// existing seams: [syncjob.Service.Execute] (M4-6) writes the DriftReport,
-// internal/mux publishes a muxable verdict into the target, and
-// internal/arrrescan notifies Radarr/Sonarr best-effort (M5-4).
+// existing seams: [syncjob.Service.Execute] writes the DriftReport, internal/mux
+// publishes a muxable verdict into the target, and internal/arrrescan notifies
+// Radarr/Sonarr best-effort.
 //
 // Failure policy:
 //
@@ -25,10 +34,11 @@
 //     file. Attempt caps and backoff are a later unit.
 //   - A rescan failure is logged and never changes a good mux result
 //     (M5-4 contract: best-effort, non-fatal).
-//   - Staging is removed once the job finishes, on success and on failure
-//     (issue #23): Execute keeps it for the mux stage, the worker - which owns
-//     the mux - deletes it when the job reaches a terminal status. Directories
-//     left by an interrupted run are reaped when the worker starts.
+//   - Staging is removed once the worker is done with the job, on success, on
+//     failure and when the job parks for review (issue #23): the mux step
+//     stages the vault track again rather than depending on a directory that
+//     may not survive a restart. Directories left by an interrupted run are
+//     reaped when the worker starts.
 //
 // A panic in any seam is recovered and recorded as the job's failure so one
 // bad job cannot kill the drain loop.
@@ -87,7 +97,11 @@ var (
 
 // Executor is the M4-6 analysis seam. *syncjob.Service satisfies it.
 type Executor interface {
-	Execute(ctx context.Context, jobID int64) (analyze.Report, error)
+	// Execute runs the analysis and writes nothing: source is the mode it
+	// actually used (windows, or full after a fallback) and fallback is why a
+	// windowed request did not run as windows. The worker records all three
+	// when it parks the job.
+	Execute(ctx context.Context, jobID int64) (report analyze.Report, source, fallback string, err error)
 }
 
 // Muxer is the M5-1 muxing seam. *mux.Muxer satisfies it.
@@ -295,7 +309,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 // the same pass, and the jobs behind it still run instead of starving until a
 // whole interval has passed.
 func (w *Worker) drain(ctx context.Context) {
-	visited := make(map[int64]bool)
+	visited := make(map[unitKey]bool)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -322,14 +336,36 @@ func (w *Worker) ProcessOnce(ctx context.Context) (processed bool, err error) {
 	return w.processOnce(ctx, nil)
 }
 
-// processOnce is ProcessOnce restricted to the queued jobs a drain pass has
-// not handled yet: every id it handles is recorded in visited (nil outside a
-// pass), so a requeued row with the same low id is not selected twice.
-func (w *Worker) processOnce(ctx context.Context, visited map[int64]bool) (bool, error) {
+// unitKind is the one step a worker pass performs for a job: its analysis, or
+// the mux of a report the analysis already parked.
+type unitKind int
+
+const (
+	unitAnalyze unitKind = iota
+	unitMux
+)
+
+// unitKey is one step of one job: a pass may analyse a row and then mux it, so
+// the exclusion is per step, not per id.
+type unitKey struct {
+	id   int64
+	kind unitKind
+}
+
+// processOnce is ProcessOnce restricted to the jobs a drain pass has not
+// handled yet: every step it handles is recorded in visited (nil outside a
+// pass), so a row that returns to a selectable state with the same low id is
+// not selected twice for that step. The analysis of a row and its later mux
+// are different steps, so parking does not hide the row from the same pass.
+//
+// The order is the plan's: a requested mux first (the operator clicked),
+// then the lowest-id queued analysis, then - in Automatic mode only - the
+// oldest job parked at ready_for_review.
+func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (bool, error) {
 	if ctx.Err() != nil {
 		return false, nil
 	}
-	id, ok, err := w.nextQueued(ctx, visited)
+	id, kind, muxRequested, ok, err := w.nextUnit(ctx, visited)
 	if err != nil {
 		return false, err
 	}
@@ -337,13 +373,15 @@ func (w *Worker) processOnce(ctx context.Context, visited map[int64]bool) (bool,
 		return false, nil
 	}
 	if visited != nil {
-		visited[id] = true
+		visited[unitKey{id: id, kind: kind}] = true
 	}
-	w.logf("syncworker: job %d claimed", id)
+	if kind == unitAnalyze {
+		w.logf("syncworker: job %d claimed", id)
+	}
 	// Issue #23: whatever happens to the job, its staging directory is
-	// removed once the worker is done with it - completed (after mux), failed
-	// (Execute's own failure path is idempotent with this) or requeued (a
-	// changed target; the next attempt re-stages from scratch).
+	// removed once the worker is done with it - completed (after mux), failed,
+	// parked for review, or requeued (a changed target; the next attempt
+	// re-stages from scratch).
 	defer w.cleanup(id)
 
 	// A panic in any stage must fail only this job.
@@ -354,36 +392,74 @@ func (w *Worker) processOnce(ctx context.Context, visited map[int64]bool) (bool,
 				jobErr = atStage("panic", fmt.Errorf("syncworker: job %d panic: %v", id, r))
 			}
 		}()
-		jobErr = w.processJob(ctx, id)
+		if kind == unitMux {
+			jobErr = w.muxJob(ctx, id, muxRequested)
+		} else {
+			jobErr = w.processJob(ctx, id)
+		}
 	}()
 
 	if jobErr != nil {
 		// The job was put back on the queue, not failed: its status and its one
-		// log line are already written, and the id is in visited, so this pass
-		// moves on to the next queued job instead of re-running the same row
-		// (ADR-0018).
+		// log line are already written, so this pass moves on to the next
+		// queued job instead of re-running the same row (ADR-0018).
 		if errors.Is(jobErr, errRequeued) {
+			// Both steps are spent for this pass: the row is queued again, and
+			// selecting it for analysis would re-run the job this drain just
+			// muxed, even when that mux followed a park from an earlier pass
+			// (only the mux step was marked visited above).
+			if visited != nil {
+				visited[unitKey{id: id, kind: unitAnalyze}] = true
+				visited[unitKey{id: id, kind: unitMux}] = true
+			}
 			return true, nil
 		}
 		w.errorf("syncworker: job %d failed at %s: %v", id, failureStage(jobErr), jobErr)
-		// Execute may already have recorded its own failure; overwriting with
-		// the same first line is idempotent.
-		if ferr := w.store.SetSyncJobStatus(context.WithoutCancel(ctx), id, statusFailed, errorSummary(jobErr)); ferr != nil {
+		// The guarded move is refused once the row has already left the claimed
+		// states (a requeue, or a failure recorded elsewhere); that is not an
+		// error this pass can fix.
+		if _, ferr := w.store.FailSyncJob(context.WithoutCancel(ctx), id, errorSummary(jobErr)); ferr != nil {
 			return true, ferr
 		}
 	}
 	return true, nil
 }
 
-const (
-	statusQueued    = "queued"
-	statusMuxing    = "muxing"
-	statusCompleted = "completed"
-	statusFailed    = "failed"
-)
+// nextUnit picks the one job a pass runs next, in the drain order: a
+// requested mux, then the lowest-id queued analysis, then (Automatic only)
+// the oldest parked job. muxRequested reports which of the two mux selections
+// chose the row, so the start can require the marker that mode relied on.
+func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int64, kind unitKind, muxRequested, ok bool, err error) {
+	if id, ok, err := w.nextReadyForMux(ctx, false, visited); err != nil {
+		return 0, unitAnalyze, false, false, err
+	} else if ok {
+		return id, unitMux, true, true, nil
+	}
+	if id, ok, err := w.nextQueued(ctx, visited); err != nil {
+		return 0, unitAnalyze, false, false, err
+	} else if ok {
+		return id, unitAnalyze, false, true, nil
+	}
+	if w.automaticMux(ctx) {
+		if id, ok, err := w.nextReadyForMux(ctx, true, visited); err != nil {
+			return 0, unitAnalyze, false, false, err
+		} else if ok {
+			return id, unitMux, false, true, nil
+		}
+	}
+	return 0, unitAnalyze, false, false, nil
+}
 
-// processJob runs the Execute → Mux → Rescan chain for one queued job. Status
-// transitions are left here so ProcessOnce can map any error onto a failure.
+// processJob runs the analysis step for one queued job: claim, gate, plan,
+// Execute, then the worker's own correction and muxability decision. It parks
+// the row at ready_for_review; the mux is a separate unit (muxJob), so a
+// restart between the two loses only the work directory, never the report.
+// The report and the park are one transaction, so a crash cannot leave a valid
+// report on an analyzing row that nothing reclaims. A failure after the report
+// exists takes the same transaction with the fail (failAnalyzedJob), so the
+// failed row keeps its offset/verdict/precision instead of only the error.
+// The claim is the first persisted move, so every later error in this job is
+// an analyzing -> failed transition the table admits.
 func (w *Worker) processJob(ctx context.Context, id int64) error {
 	rec, ok, err := w.store.SyncJobByID(ctx, id)
 	if err != nil {
@@ -395,13 +471,23 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 
 	// Claim-time re-check (#48): the selection (nextQueued) and this load are not
 	// one transaction, and a held row is only ever promoted by a projection that
-	// ran on some earlier snapshot. Before spending an analysis on it, prove the
-	// row is still queued and its target still passes the gate; a job that turned
+	// ran on some earlier snapshot. Before spending an analysis on it, claim the
+	// row and prove its target still passes the gate; a job that turned
 	// ineligible under us goes back to held instead of muxing into a file the
 	// upstream pipeline may still replace. A forced job is never re-held — the
 	// operator's override is persisted on the row and outranks the gate.
-	if rec.Status != statusQueued {
+	if rec.Status != store.SyncJobQueued {
 		w.logf("syncworker: debug: job %d is %q, skipping", id, rec.Status)
+		return nil
+	}
+	claimed, err := w.store.ClaimSyncJob(ctx, id)
+	if err != nil {
+		return atStage("claim", err)
+	}
+	if !claimed {
+		// The row left queued between the selection and the claim (a cancel, or
+		// another claim). Nothing is ours to run.
+		w.logf("syncworker: job %d left the queue before its claim", id)
 		return nil
 	}
 	reason, err := w.reholdReason(ctx, rec)
@@ -409,12 +495,6 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		return atStage("gate", err)
 	}
 	if reason != "" {
-		// HoldSyncJob only accepts a claimed row (analyzing or muxing), so claim
-		// it first and demote it in the same breath: the job never reaches
-		// Execute, and a projection that releases it later starts from held.
-		if err := w.store.SetSyncJobStatus(ctx, id, store.SyncJobAnalyzing, ""); err != nil {
-			return atStage("claim", err)
-		}
 		held, err := w.store.HoldSyncJob(ctx, id, reason)
 		if err != nil {
 			return atStage("hold", err)
@@ -433,17 +513,61 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	if err != nil {
 		return atStage("plan", err)
 	}
-	if plan.Encode() {
-		if available, detail := w.transcoder.EncoderAvailable(ctx, plan.Encoder()); !available {
-			return atStage("encoder", fmt.Errorf("%w: rule %d needs %s for audio track %d: %s",
-				ErrEncoderUnavailable, plan.RuleIndex+1, plan.Encoder(), rec.TargetTrackID, detail))
-		}
+	if err := w.checkRuleEncoder(ctx, rec, plan); err != nil {
+		return err
 	}
 
-	report, err := w.executor.Execute(ctx, id)
+	report, source, fallback, err := w.executor.Execute(ctx, id)
 	if err != nil {
 		return atStage("analyze", err)
 	}
+	applied, _, segments, err := w.applyReportPlan(ctx, rec, track, plan, report)
+	if err != nil {
+		// The report exists, so the failure keeps it: an encoder the correction
+		// needs must not erase the offset/verdict/precision the pass produced.
+		return w.failAnalyzedJob(ctx, id, applied, source, fallback, segments, err)
+	}
+	report = applied
+	if !muxableReport(report) {
+		return w.failAnalyzedJob(ctx, id, report, source, fallback, segments, unmuxableFailure(report))
+	}
+
+	offset := appliedOffset(report, segments)
+	parked, err := w.store.RecordSyncJobReportAndPark(ctx, id, string(report.SyncMethod), offset, report,
+		"", source, fallback)
+	if err != nil {
+		return atStage("record", err)
+	}
+	if !parked {
+		return atStage("park", fmt.Errorf("syncworker: job %d is no longer analyzing", id))
+	}
+	w.logf("syncworker: job %d analysis recorded; waiting for its mux (ready_for_review)", id)
+	return nil
+}
+
+// failAnalyzedJob records the report an analysis pass already produced and
+// fails the job in one transaction, so a failure after the report exists (an
+// unmuxable verdict, an encoder the correction needs) still leaves the offset,
+// verdict and precision on the row instead of only the error. It returns err
+// unchanged so the failure line keeps the stage and sentence it always had; a
+// row that already left analyzing is left untouched.
+func (w *Worker) failAnalyzedJob(ctx context.Context, id int64, report analyze.Report, source, fallback string, segments []transcode.Segment, err error) error {
+	offset := appliedOffset(report, segments)
+	if _, ferr := w.store.RecordSyncJobReportAndFail(context.WithoutCancel(ctx), id,
+		string(report.SyncMethod), offset, report, errorSummary(err), source, fallback); ferr != nil {
+		w.errorf("syncworker: job %d report+failed not recorded: %v", id, ferr)
+	}
+	return err
+}
+
+// applyReportPlan folds the worker's own correction decision into the report
+// and the encode plan: a piecewise render, a tempo correction, or nothing.
+// Both processJob and muxJob run it, so the plan a parked job finally executes
+// is recomputed from the persisted report and the current settings, not carried
+// across a restart in memory. The encoder checks that can only run once the
+// report exists live here, and the report's Application names the encode that
+// will actually run.
+func (w *Worker) applyReportPlan(ctx context.Context, rec store.SyncJobRecord, track store.VaultTrackRecord, plan transcode.Plan, report analyze.Report) (analyze.Report, transcode.Plan, []transcode.Segment, error) {
 	// #86: a clean frame-rate drift is corrected by this worker, folded into the
 	// one encode the plan already describes (a matched rule's, or a tempo-only
 	// FLAC one). The decision is taken before the muxability gate because the
@@ -471,7 +595,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 			// The rule path's encoder check ran before Execute. This one could
 			// not: the FLAC plan did not exist until the report did.
 			if available, detail := w.transcoder.EncoderAvailable(ctx, plan.Encoder()); !available {
-				return atStage("encoder", fmt.Errorf("%w: piecewise render needs %s for audio track %d: %s",
+				return report, plan, segments, atStage("encoder", fmt.Errorf("%w: piecewise render needs %s for audio track %d: %s",
 					ErrEncoderUnavailable, plan.Encoder(), rec.TargetTrackID, detail))
 			}
 		}
@@ -519,9 +643,9 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 			TailSilenceMS: tailMS,
 		}
 	case piecewiseRejected(report):
-		// Deliberately no cut and no tempo: the offset chosen below becomes the
-		// plan's dominant single offset, and the gate refuses the job so the
-		// operator sees report.review_reason (D5).
+		// Deliberately no cut and no tempo: appliedOffset uses the plan's
+		// dominant single offset, and the gate refuses the job so the operator
+		// sees report.review_reason (D5).
 	case tempoEligible(report):
 		report.Fit.TempoApplied = true
 		plan = plan.WithTempo(report.Fit.TempoFactor)
@@ -535,7 +659,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		// The rule path's encoder check ran before Execute (ADR-0010). This one
 		// cannot: the factor does not exist until the report does.
 		if available, detail := w.transcoder.EncoderAvailable(ctx, plan.Encoder()); !available {
-			return atStage("encoder", fmt.Errorf("%w: tempo %.4f needs %s for audio track %d: %s",
+			return report, plan, segments, atStage("encoder", fmt.Errorf("%w: tempo %.4f needs %s for audio track %d: %s",
 				ErrEncoderUnavailable, report.Fit.TempoFactor, plan.Encoder(), rec.TargetTrackID, detail))
 		}
 		// The note names the factor to five decimals: the factors this slice
@@ -547,19 +671,73 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 			Note: fmt.Sprintf("re-encoded (tempo %.5f)", report.Fit.TempoFactor),
 		}
 	}
-	if !muxableReport(report) {
-		reason := strings.TrimSpace(report.Reason)
-		if review := strings.TrimSpace(report.ReviewReason); review != "" {
-			reason = strings.TrimSpace(reason + " — " + review)
-		}
-		return atStage("verdict", fmt.Errorf("%w: verdict %q (%s)", ErrUnmuxableVerdict, report.Verdict, reason))
+	return report, plan, segments, nil
+}
+
+// muxJob runs the mux step for one job parked at ready_for_review: claim it,
+// re-check the target and gate it was parked against, copy the vault track
+// again (Copy-on-Work), rebuild the encode plan from the persisted report and
+// the current settings, mux, rescan and complete.
+//
+// Every input is re-read here rather than carried from the analysis pass: the
+// row may have waited across a restart, and the analysis staging is removed
+// when the job parks.
+func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
+	rec, ok, err := w.store.SyncJobByID(ctx, id)
+	if err != nil {
+		return atStage("load", err)
+	}
+	if !ok {
+		return atStage("load", fmt.Errorf("syncworker: job %d not found", id))
+	}
+	if rec.Status != store.SyncJobReadyForReview {
+		w.logf("syncworker: debug: job %d is %q, skipping its mux", id, rec.Status)
+		return nil
+	}
+	started, err := w.store.StartSyncJobMux(ctx, id, requested)
+	if err != nil {
+		return atStage("start", err)
+	}
+	if !started {
+		w.logf("syncworker: job %d left ready_for_review before its mux", id)
+		return nil
 	}
 
-	// Execute persisted the report and offset; re-read for the canonical row.
-	if rec, ok, err = w.store.SyncJobByID(ctx, id); err != nil {
-		return atStage("reload", err)
-	} else if !ok {
-		return atStage("reload", fmt.Errorf("syncworker: job %d disappeared", id))
+	// The target may have moved and the gate may have changed while the job
+	// waited; a job that no longer passes goes back to held, never into a file
+	// the upstream pipeline may still replace.
+	reason, err := w.reholdReason(ctx, rec)
+	if err != nil {
+		return atStage("gate", err)
+	}
+	if reason != "" {
+		held, err := w.store.HoldSyncJob(ctx, id, reason)
+		if err != nil {
+			return atStage("hold", err)
+		}
+		if held {
+			w.logf("syncworker: job %d re-held (%s): its target is no longer eligible", id, reason)
+		}
+		return nil
+	}
+
+	report, err := recordedReport(rec)
+	if err != nil {
+		return atStage("report", err)
+	}
+	plan, track, err := w.transcodePlan(ctx, rec)
+	if err != nil {
+		return atStage("plan", err)
+	}
+	if err := w.checkRuleEncoder(ctx, rec, plan); err != nil {
+		return err
+	}
+	report, plan, segments, err := w.applyReportPlan(ctx, rec, track, plan, report)
+	if err != nil {
+		return err
+	}
+	if !muxableReport(report) {
+		return unmuxableFailure(report)
 	}
 
 	lib, ok, err := w.store.LibraryCacheJobTargetByID(ctx, rec.TargetLibraryCacheID)
@@ -574,7 +752,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		targetPath = lib.TargetFilePath
 	}
 
-	audio, err := w.stagedAudio(id)
+	audio, err := w.stageForMux(ctx, rec)
 	if err != nil {
 		return atStage("staging", err)
 	}
@@ -583,37 +761,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 			return atStage("transcode", err)
 		}
 	}
-	// #86: mkvmerge --sync shifts the whole track by one constant, so the
-	// number to give it is the offset the tempo-corrected track still has at
-	// t = 0 — the intercept, scaled by the factor the encode applied. The fit
-	// measures the intercept on the UNCORRECTED timeline; the encode has
-	// already stretched it by TempoFactor, so the residual constant is
-	// intercept/TempoFactor, not the raw intercept (a 30 s intercept at
-	// 5 ms/s would otherwise leave ~150 ms, well outside the 40 ms stable
-	// band). The median is only the right constant for a timeline with no
-	// trend: on a linear ramp it leaves half the drift in place. A report
-	// without a fit (a 0.4.0 row) keeps the median.
-	//
-	// #84: a piecewise render needs no shift at all, and that is a claim about
-	// the plan rather than about mkvmerge. concat stacks the runs in plan order,
-	// so the track is aligned only because analyze tiles an accepted plan from 0
-	// to the film's end: the first run really does land at time 0 and the last
-	// one on the film's last frame. transcode refuses any other shape, which is
-	// what keeps this 0 honest — with a plan that started at the first kept
-	// window, concat would still place it at 0 and the published track would be
-	// early by that much. The stored 0 plus application.mode is the signature of
-	// that mechanism. A rejected segmentation keeps the median, and uses the
-	// plan's dominant offset when analyze reported one: that is the 0.4.0
-	// fallback D5 promises.
-	offset := medianOffsetMS(report.OffsetsMS)
-	switch {
-	case len(segments) > 0:
-		offset = 0
-	case report.Fit != nil && report.Fit.TempoApplied && report.Fit.TempoFactor > 0:
-		offset = int64(math.Round(report.Fit.InterceptMS / report.Fit.TempoFactor))
-	case piecewiseRejected(report):
-		offset = int64(math.Round(report.Piecewise.DominantOffsetMS))
-	}
+	offset := rec.CalculatedOffsetMS
 	rule, err := w.gateRule(ctx)
 	if err != nil {
 		return atStage("gate", err)
@@ -621,10 +769,6 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	candidates, err := w.candidates(ctx, id, rec)
 	if err != nil {
 		return atStage("candidates", err)
-	}
-
-	if err := w.store.SetSyncJobStatus(ctx, id, statusMuxing, ""); err != nil {
-		return atStage("status", err)
 	}
 
 	opts, _ := w.muxOptions(ctx)
@@ -657,14 +801,14 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		if errors.Is(err, mux.ErrTargetChanged) {
 			// The requeue must outlive a shutdown cancellation: leaving the row
 			// in "muxing" would strand it, since nothing reaps that status.
-			if rerr := w.store.SetSyncJobStatus(context.WithoutCancel(ctx), id, statusQueued, ""); rerr != nil {
+			if _, rerr := w.store.RequeueSyncJob(context.WithoutCancel(ctx), id); rerr != nil {
 				return rerr
 			}
 			w.logf("syncworker: job %d target changed during the mux; requeued to run again against the new file", id)
 			return errRequeued
 		}
 		// A mux sentinel — a non-Matroska container (mux.ErrUnsupportedContainer)
-		// included — is terminal: it is returned unwrapped and ProcessOnce
+		// included — is terminal: it is returned unwrapped and processOnce
 		// records it as the job's failed status once, with no retry.
 		return atStage("mux", err)
 	}
@@ -690,15 +834,122 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 
 	// The mux already published, so the terminal status write must outlive a
 	// shutdown cancellation: a SIGTERM during the up-to-30s rescan window would
-	// otherwise fail this write and leave ProcessOnce marking a published job
+	// otherwise fail this write and leave the row marking a published job
 	// failed. Only this last write is detached; the rescan above stays
 	// cancellable and best-effort.
 	//
-	// The analysis source and its fallback travel from the row Execute wrote
-	// (re-read above): the worker's own finish must not erase how the report
-	// was produced.
-	return atStage("finish", w.store.FinishSyncJobAnalysis(context.WithoutCancel(ctx), id, statusCompleted,
-		string(report.SyncMethod), offset, report, "", rec.AnalysisSource, rec.AnalysisFallback))
+	// The analysis source and its fallback travel from the row the analysis
+	// wrote: the final record must not erase how the report was produced.
+	return atStage("finish", w.finish(context.WithoutCancel(ctx), id, offset, report, rec))
+}
+
+// recordedReport decodes the report the analysis persisted on the row. An
+// empty column is a job parked without a report, which the muxability gate
+// refuses exactly like an unmuxable verdict.
+func recordedReport(rec store.SyncJobRecord) (analyze.Report, error) {
+	raw := strings.TrimSpace(rec.CheckpointsJSON)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return analyze.Report{}, nil
+	}
+	var report analyze.Report
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		return analyze.Report{}, fmt.Errorf("syncworker: decode job %d report: %w", rec.ID, err)
+	}
+	return report, nil
+}
+
+// stageForMux copies the job's vault track into {WORK_DIR}/jobs/{id}/ again.
+// The analysis staging was removed when the job parked, so the mux pass must
+// stage from scratch (ADR-0002: Copy-on-Work, never read the vault in place).
+func (w *Worker) stageForMux(ctx context.Context, rec store.SyncJobRecord) (string, error) {
+	stager, err := workdir.New(w.workDir, w.store, w.settings)
+	if err != nil {
+		return "", err
+	}
+	staging, err := stager.Stage(ctx, workdir.Job{ID: rec.ID, TargetTrackID: rec.TargetTrackID})
+	if err != nil {
+		return "", err
+	}
+	return staging.Target.Path, nil
+}
+
+// checkRuleEncoder is the ADR-0010 pre-flight for a plan a Transcode Rule
+// produced: a missing encoder fails with a clear error before any staging,
+// encode or mux work starts.
+func (w *Worker) checkRuleEncoder(ctx context.Context, rec store.SyncJobRecord, plan transcode.Plan) error {
+	if !plan.Encode() {
+		return nil
+	}
+	if available, detail := w.transcoder.EncoderAvailable(ctx, plan.Encoder()); !available {
+		return atStage("encoder", fmt.Errorf("%w: rule %d needs %s for audio track %d: %s",
+			ErrEncoderUnavailable, plan.RuleIndex+1, plan.Encoder(), rec.TargetTrackID, detail))
+	}
+	return nil
+}
+
+// unmuxableFailure is the one failure sentence for a report the worker may not
+// publish, shared by the analysis and the mux pass so a requested job that is
+// not muxable fails exactly as it did before it parked.
+func unmuxableFailure(report analyze.Report) error {
+	reason := strings.TrimSpace(report.Reason)
+	if review := strings.TrimSpace(report.ReviewReason); review != "" {
+		reason = strings.TrimSpace(reason + " — " + review)
+	}
+	return atStage("verdict", fmt.Errorf("%w: verdict %q (%s)", ErrUnmuxableVerdict, report.Verdict, reason))
+}
+
+// appliedOffset is the constant mkvmerge --sync shift the mux must apply.
+//
+// #86: mkvmerge --sync shifts the whole track by one constant, so the number to
+// give it is the offset the tempo-corrected track still has at t = 0 — the
+// intercept, scaled by the factor the encode applied. The fit measures the
+// intercept on the UNCORRECTED timeline; the encode has already stretched it by
+// TempoFactor, so the residual constant is intercept/TempoFactor, not the raw
+// intercept (a 30 s intercept at 5 ms/s would otherwise leave ~150 ms, well
+// outside the 40 ms stable band). The median is only the right constant for a
+// timeline with no trend: on a linear ramp it leaves half the drift in place. A
+// report without a fit (a 0.4.0 row) keeps the median.
+//
+// #84: a piecewise render needs no shift at all, and that is a claim about the
+// plan rather than about mkvmerge. concat stacks the runs in plan order, so the
+// track is aligned only because analyze tiles an accepted plan from 0 to the
+// film's end: the first run really does land at time 0 and the last one on the
+// film's last frame. transcode refuses any other shape, which is what keeps
+// this 0 honest — with a plan that started at the first kept window, concat
+// would still place it at 0 and the published track would be early by that
+// much. The stored 0 plus application.mode is the signature of that mechanism.
+// A rejected segmentation keeps the median, and uses the plan's dominant offset
+// when analyze reported one: that is the 0.4.0 fallback D5 promises.
+func appliedOffset(report analyze.Report, segments []transcode.Segment) int64 {
+	offset := medianOffsetMS(report.OffsetsMS)
+	switch {
+	case len(segments) > 0:
+		offset = 0
+	case report.Fit != nil && report.Fit.TempoApplied && report.Fit.TempoFactor > 0:
+		offset = int64(math.Round(report.Fit.InterceptMS / report.Fit.TempoFactor))
+	case piecewiseRejected(report):
+		offset = int64(math.Round(report.Piecewise.DominantOffsetMS))
+	}
+	return offset
+}
+
+// finish records the final report and completes the job. Both writes must
+// outlive a shutdown cancellation: the mux already published, so leaving the
+// row in muxing would strand it. They are separate moves because the report is
+// status-preserving and completed is a terminal transition.
+func (w *Worker) finish(ctx context.Context, id int64, offset int64, report analyze.Report, rec store.SyncJobRecord) error {
+	if err := w.store.RecordSyncJobReport(ctx, id, string(report.SyncMethod), offset, report, "",
+		rec.AnalysisSource, rec.AnalysisFallback); err != nil {
+		return err
+	}
+	completed, err := w.store.CompleteSyncJob(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !completed {
+		return fmt.Errorf("syncworker: job %d is no longer muxing", id)
+	}
+	return nil
 }
 
 // muxableVerdict accepts exactly the verdicts this worker may publish without a
@@ -812,7 +1063,7 @@ func tempoEligible(report analyze.Report) bool {
 // yet. The exclusion is the whole point: a requeued row keeps its id and would
 // otherwise be selected first on every iteration, starving everything behind
 // it for the rest of the pass.
-func (w *Worker) nextQueued(ctx context.Context, visited map[int64]bool) (int64, bool, error) {
+func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool) (int64, bool, error) {
 	rows, err := w.store.DB.QueryContext(ctx,
 		`SELECT id FROM sync_mux_jobs WHERE status = 'queued' ORDER BY id ASC`)
 	if err != nil {
@@ -824,7 +1075,7 @@ func (w *Worker) nextQueued(ctx context.Context, visited map[int64]bool) (int64,
 		if err := rows.Scan(&id); err != nil {
 			return 0, false, fmt.Errorf("syncworker: read queued jobs: %w", err)
 		}
-		if !visited[id] {
+		if !visited[unitKey{id: id, kind: unitAnalyze}] {
 			return id, true, nil
 		}
 	}
@@ -834,35 +1085,61 @@ func (w *Worker) nextQueued(ctx context.Context, visited map[int64]bool) (int64,
 	return 0, false, nil
 }
 
-// stagedAudio finds the single target .mka Execute left under
-// {WORK_DIR}/jobs/{id}/. The directory is kept on Execute success (M5-1
-// contract), so a missing file means the analysis did not stage its work.
-func (w *Worker) stagedAudio(jobID int64) (string, error) {
-	dir := filepath.Join(w.workDir, "jobs", fmt.Sprintf("%d", jobID))
-	matches, err := filepath.Glob(filepath.Join(dir, "target-*.mka"))
+// nextReadyForMux returns the oldest job parked at ready_for_review that a
+// pass has not visited. automatic admits every parked job (the switch starts
+// them unprompted); otherwise only a row carrying the operator's request
+// marker is eligible, so Manual mode never starts a mux nobody asked for.
+func (w *Worker) nextReadyForMux(ctx context.Context, automatic bool, visited map[unitKey]bool) (int64, bool, error) {
+	started := 0
+	if automatic {
+		started = 1
+	}
+	rows, err := w.store.DB.QueryContext(ctx, `
+		SELECT id FROM sync_mux_jobs
+		WHERE status = ? AND (mux_requested_at IS NOT NULL OR ?)
+		ORDER BY id ASC`, store.SyncJobReadyForReview, started)
 	if err != nil {
-		return "", fmt.Errorf("syncworker: list staging %s: %w", dir, err)
+		return 0, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
 	}
-	sort.Strings(matches)
-	if len(matches) != 1 {
-		return "", fmt.Errorf("syncworker: expected one staged .mka under %s, found %d", dir, len(matches))
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
+		}
+		if visited[unitKey{id: id, kind: unitMux}] {
+			continue
+		}
+		return id, true, nil
 	}
-	info, err := os.Stat(matches[0])
-	if err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("syncworker: staged audio %s is not a regular file", matches[0])
+	if err := rows.Err(); err != nil {
+		return 0, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
 	}
-	return matches[0], nil
+	return 0, false, nil
 }
 
-// candidates lists the active queued sync jobs for this target plus the job
-// itself, so mux's ambiguity check fails loudly when two tracks are queued for
-// the same target language. Completed and failed jobs are history, not queue.
+// automaticMux reports whether mux.options.process_mode lets the worker start
+// a parked job without an operator request. An absent or unreadable section is
+// the shipped Manual default.
+func (w *Worker) automaticMux(ctx context.Context) bool {
+	opts, ok := w.muxOptions(ctx)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(opts.ProcessMode), settings.MuxProcessAutomatic)
+}
+
+// candidates lists the live sync jobs for this target plus the job itself, so
+// mux's ambiguity check fails loudly when two tracks are queued or parked for
+// the same target language. A parked job (ready_for_review) is still pending
+// work, and the job being muxed (muxing) is live until it completes; completed,
+// failed and cancelled jobs are history, not queue.
 func (w *Worker) candidates(ctx context.Context, jobID int64, rec store.SyncJobRecord) ([]mux.Candidate, error) {
 	rows, err := w.store.DB.QueryContext(ctx, `
 		SELECT j.target_track_id, COALESCE(t.lang_iso2, ''), COALESCE(t.variant, '')
 		FROM sync_mux_jobs j
 		JOIN audio_tracks t ON t.id = j.target_track_id
-		WHERE j.target_video_path = ? AND j.id <> ? AND j.status IN ('queued', 'analyzing')
+		WHERE j.target_video_path = ? AND j.id <> ? AND j.status IN ('queued', 'analyzing', 'ready_for_review', 'muxing')
 		ORDER BY j.id`, rec.TargetVideoPath, jobID)
 	if err != nil {
 		return nil, fmt.Errorf("syncworker: read queued candidates: %w", err)

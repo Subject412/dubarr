@@ -9,6 +9,7 @@ import { ThemeProvider } from './lib/ThemeProvider'
 import { LoginPage } from './pages/Login'
 import { LogsPage } from './pages/Logs'
 import { DonorsPage } from './pages/Donors'
+import { MuxQueuePage } from './pages/MuxQueue'
 import { RadarrPage } from './pages/library/Radarr'
 import { RadarrDetailPage } from './pages/library/RadarrDetail'
 import { SonarrPage } from './pages/library/Sonarr'
@@ -115,6 +116,7 @@ function App() {
               element={<DonorsPage />}
             />
             <Route path="/queue" element={<Navigate to="/donors" replace />} />
+            <Route path="/mux" element={<MuxQueuePage />} />
             <Route path="/sync" element={<SyncPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/system" element={<SystemPage />} />

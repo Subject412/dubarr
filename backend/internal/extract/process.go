@@ -124,15 +124,15 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 		// mkvmerge's audio ids are not ffprobe stream indices: the video stream
 		// shifts every container index. Pair the probed track with the mkvmerge
 		// entry at the same position among the audio streams instead.
-		pos, err := audioPosition(media.Tracks, track.Index)
+		pos, err := audioPosition(media.Tracks, track.Track.Index)
 		if err != nil {
 			return nil, fmt.Errorf("extract: donor %s: %w", donor, err)
 		}
-		lang := track.LanguageISO1
+		lang := track.Language
 		if lang == "" {
 			lang = "und"
 		}
-		out := filepath.Join(jobDir, fmt.Sprintf("%s.%s.%d.mka", base, lang, track.Index))
+		out := filepath.Join(jobDir, fmt.Sprintf("%s.%s.%d.mka", base, lang, track.Track.Index))
 		args = append(args, fmt.Sprintf("%d:%s", mkvTracks[pos].ID, out))
 		outputs = append(outputs, out)
 		// Validate against this track's own donor duration: donor audio tracks
@@ -140,7 +140,7 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 		// Prefer ffprobe's per-stream duration; mkvmerge's per-track value (when
 		// its JSON reports one, mkvmerge >= 86) follows. Older mkvmerge omits
 		// per-track statistics entirely, so measure that track directly.
-		duration := track.Duration
+		duration := track.Track.Duration
 		if duration <= 0 {
 			duration = mkvTracks[pos].Duration
 		}
@@ -161,7 +161,7 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 	}
 
 	for i, out := range outputs {
-		if err := validateExtraction(ctx, w.prober, out, tracks[i], durations[i]); err != nil {
+		if err := validateExtraction(ctx, w.prober, out, tracks[i].Track, durations[i]); err != nil {
 			return nil, err
 		}
 	}
@@ -176,9 +176,9 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d duration=%v",
 			job.ID, out, got.Codec, got.Channels, info.Duration)
 		staged = append(staged, StagedTrack{
-			StreamIndex:  tracks[i].Index,
+			StreamIndex:  tracks[i].Track.Index,
 			Path:         out,
-			Language:     trackLanguage(tracks[i]),
+			Language:     tracks[i].Language,
 			Codec:        got.Codec,
 			Channels:     channelLayout(got),
 			ChannelCount: got.Channels,
@@ -217,22 +217,41 @@ func channelLayout(track probe.AudioTrack) string {
 	return track.ChannelLayout
 }
 
+// selectedTrack is one approval entry resolved against a fresh donor probe: the
+// probed track the extractor reads from, and the language the approval chose to
+// archive. The two differ for an operator-named untagged track or a confirmed
+// override, and the chosen language is what the vault and the mux tag receive.
+type selectedTrack struct {
+	Track    probe.AudioTrack
+	Language string
+}
+
 // selectTracks resolves the recorded stream indexes against a fresh probe and
-// returns the tracks in selection order. It never consults languages.policy:
-// the operator's explicit approval is the selection, and the policy was applied
-// when that approval was validated.
+// returns the tracks in selection order, each paired with the language the
+// approval chose. It never consults languages.policy: the operator's explicit
+// approval is the selection, and the policy was applied when that approval was
+// validated.
 //
-// A recorded index that is no longer present, a commentary track, an untagged
-// track or a language that no longer matches the recorded one is a clear row
-// failure — never a silent fallback to a different track.
-func selectTracks(job store.ImportExtractionJob, selections []store.ImportTrackSelection, media *probe.MediaInfo) ([]probe.AudioTrack, error) {
+// A recorded index that is no longer present or a commentary track is a clear
+// row failure. The language check is about the file as it is now:
+//
+//   - A non-empty ProbedLangISO2 must still match the probe. If the donor was
+//     replaced after approval the languages differ, and the job is refused even
+//     when the operator confirmed the choice: that confirmation was about the
+//     file as approved, not this one.
+//   - An untagged track (the probe has no usable language) is accepted only when
+//     the operator named it (LanguageConfirmed and a chosen language).
+//   - A selection with no recorded probed language (an approval from before the
+//     field existed) keeps the old rule: the probe must match the chosen
+//     language.
+func selectTracks(job store.ImportExtractionJob, selections []store.ImportTrackSelection, media *probe.MediaInfo) ([]selectedTrack, error) {
 	if len(selections) == 0 {
 		return nil, fmt.Errorf("extract: job %d: no donor tracks were recorded for this approval", job.ID)
 	}
 	if len(media.Tracks) == 0 {
 		return nil, fmt.Errorf("extract: donor %s has no audio tracks", job.SourceFilePath)
 	}
-	selected := make([]probe.AudioTrack, 0, len(selections))
+	selected := make([]selectedTrack, 0, len(selections))
 	for _, selection := range selections {
 		var track *probe.AudioTrack
 		for i := range media.Tracks {
@@ -247,16 +266,29 @@ func selectTracks(job store.ImportExtractionJob, selections []store.ImportTrackS
 		if track.IsCommentary() {
 			return nil, fmt.Errorf("extract: job %d: stream index %d is commentary", job.ID, selection.StreamIndex)
 		}
-		lang := trackLanguage(*track)
-		if lang == "" || strings.EqualFold(lang, "und") {
-			return nil, fmt.Errorf("extract: job %d: stream index %d has no usable language", job.ID, selection.StreamIndex)
-		}
+
+		live := trackLanguage(*track)
 		recorded := probe.ISO639_1(selection.LangISO2)
-		if recorded == "" || !strings.EqualFold(lang, recorded) {
-			return nil, fmt.Errorf("extract: job %d: stream index %d is now %s, not the recorded %s",
-				job.ID, selection.StreamIndex, lang, selection.LangISO2)
+		switch probed := probe.ISO639_1(selection.ProbedLangISO2); {
+		case probed != "":
+			if !strings.EqualFold(live, probed) {
+				return nil, fmt.Errorf("extract: job %d: stream index %d is now %q, not the probed %q",
+					job.ID, selection.StreamIndex, live, probed)
+			}
+			if recorded == "" {
+				return nil, fmt.Errorf("extract: job %d: stream index %d has no usable language", job.ID, selection.StreamIndex)
+			}
+		case live == "" || strings.EqualFold(live, "und"):
+			if !selection.LanguageConfirmed || recorded == "" {
+				return nil, fmt.Errorf("extract: job %d: stream index %d has no usable language", job.ID, selection.StreamIndex)
+			}
+		default:
+			if recorded == "" || !strings.EqualFold(live, recorded) {
+				return nil, fmt.Errorf("extract: job %d: stream index %d is now %s, not the recorded %s",
+					job.ID, selection.StreamIndex, live, selection.LangISO2)
+			}
 		}
-		selected = append(selected, *track)
+		selected = append(selected, selectedTrack{Track: *track, Language: recorded})
 	}
 	return selected, nil
 }

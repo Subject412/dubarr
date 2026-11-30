@@ -381,6 +381,14 @@ const (
 	MuxOutputSeparate = "separate"
 )
 
+// Mux Process Modes. Manual parks an analysed job in ready_for_review until an
+// operator asks for the mux; Automatic lets the worker mux it on its own next
+// pass. Distinct from watch.options.process_mode, which stays inert.
+const (
+	MuxProcessManual    = "manual"
+	MuxProcessAutomatic = "automatic"
+)
+
 // MuxOptions control atomic muxing side effects. The Matroska track title is
 // not configurable (U10): mux names the track after its language.
 type MuxOptions struct {
@@ -388,16 +396,21 @@ type MuxOptions struct {
 	// behaviour) or "separate" (write <basename>.dubarr.mkv into
 	// storage.paths.output_dir and leave the Target untouched, ADR-0011).
 	OutputMode string `json:"output_mode"`
+	// ProcessMode is "manual" (park the analysed job in ready_for_review,
+	// current behaviour) or "automatic" (the worker muxes it unprompted).
+	ProcessMode string `json:"process_mode"`
 }
 
-// UnmarshalJSON makes an absent output_mode mean "replace". Legacy rows written
-// before the key existed must keep the current in-place behaviour; plain
-// decoding would read them as an empty mode and fail validation.
+// UnmarshalJSON makes an absent output_mode mean "replace" and an absent
+// process_mode mean "manual". Legacy rows written before either key existed
+// must keep the current behaviour; plain decoding would read them as empty
+// modes and fail validation.
 func (m *MuxOptions) UnmarshalJSON(data []byte) error {
 	type plain MuxOptions
 	aux := struct {
 		*plain
-		OutputMode *string `json:"output_mode"`
+		OutputMode  *string `json:"output_mode"`
+		ProcessMode *string `json:"process_mode"`
 	}{plain: (*plain)(m)}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -408,6 +421,11 @@ func (m *MuxOptions) UnmarshalJSON(data []byte) error {
 		m.OutputMode = MuxOutputReplace
 	} else {
 		m.OutputMode = *aux.OutputMode
+	}
+	if aux.ProcessMode == nil {
+		m.ProcessMode = MuxProcessManual
+	} else {
+		m.ProcessMode = *aux.ProcessMode
 	}
 	return nil
 }
@@ -591,7 +609,8 @@ func Defaults(dataDir string) map[string]any {
 			AllowForceTagOverride: false,
 		},
 		KeyMuxOptions: MuxOptions{
-			OutputMode: MuxOutputReplace,
+			OutputMode:  MuxOutputReplace,
+			ProcessMode: MuxProcessManual,
 		},
 		KeyWatchOptions: WatchOptions{
 			ScanIntervalSec:           60,
@@ -1424,9 +1443,20 @@ func validateMuxOptions(p *MuxOptions) error {
 	}
 	switch p.OutputMode {
 	case MuxOutputReplace, MuxOutputSeparate:
-		return nil
 	default:
 		return fmt.Errorf(`output_mode must be %q or %q`, MuxOutputReplace, MuxOutputSeparate)
+	}
+	// An absent or empty posture keeps Manual: nothing is muxed behind the
+	// operator's back unless they chose Automatic.
+	if p.ProcessMode == "" {
+		p.ProcessMode = MuxProcessManual
+	}
+	p.ProcessMode = strings.ToLower(strings.TrimSpace(p.ProcessMode))
+	switch p.ProcessMode {
+	case MuxProcessManual, MuxProcessAutomatic:
+		return nil
+	default:
+		return fmt.Errorf(`process_mode must be %q or %q`, MuxProcessManual, MuxProcessAutomatic)
 	}
 }
 

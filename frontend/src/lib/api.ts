@@ -188,9 +188,13 @@ export type SecurityOptions = {
 
 export type MuxOutputMode = 'replace' | 'separate'
 
+export type MuxProcessMode = 'manual' | 'automatic'
+
 export type MuxOptions = {
   /** replace: atomically overwrite the Target; separate: write to output_dir (ADR-0011). */
   output_mode: MuxOutputMode
+  /** manual: park the analysed job at ready_for_review; automatic: mux it unprompted. */
+  process_mode: MuxProcessMode
 }
 
 /**
@@ -661,10 +665,31 @@ export type QueueApproveResponse = {
   approved: boolean
 }
 
-/** One explicitly selected donor track: ffprobe's stream index and its language. */
+/** One explicitly selected donor track: ffprobe's stream index and the language to archive. */
 export type ApproveQueueTrack = {
   stream_index: number
   lang_iso2: string
+  /**
+   * Whether the operator named the language (#197). An untagged track must be
+   * named before approval, and a tag the operator changed from the probe's own
+   * is refused without this, so it is always sent.
+   */
+  language_confirmed: boolean
+}
+
+/**
+ * One operator language assignment for a donor row (#197), previewed as
+ * `?assign=<queue>:<stream>:<language>`. The listing recomputes the same tracks
+ * approve will, so the page's wanted/not-wanted rendering cannot disagree with
+ * what the server accepts.
+ */
+export type WatchFileAssignment = {
+  /** The import_queue row's id: the candidate the approve route acts on. */
+  queueId: number
+  /** ffprobe's container-wide stream index. */
+  streamIndex: number
+  /** The language spelling the operator typed; the server resolves it. */
+  language: string
 }
 
 /**
@@ -856,6 +881,7 @@ export type SyncJobStatus =
   | 'failed'
   | 'held'
   | 'cancelled'
+  | 'ready_for_review'
 
 /**
  * The closed vocabulary a held (or cancelled) job carries (`store.HeldReason*`).
@@ -1143,6 +1169,49 @@ export type SyncJobsResponse = {
   items: SyncJob[]
 }
 
+/**
+ * One row of GET /api/sync/queue: a live job joined to its media identity and
+ * parsed report. `state` is the persisted status (not the public job
+ * vocabulary), so the page names queued/held/analyzing/ready_for_review/muxing
+ * plus an undismissed failed row exactly. `can_start` and `can_dismiss` are the
+ * actions the server would accept right now, so the page never offers a button
+ * the request would refuse.
+ */
+export type MuxQueueItem = {
+  id: number
+  state: string
+  media_title: string
+  media_year: number
+  media_type: string
+  /** Absent for a movie; present when the target is a series episode. */
+  season_number?: number | null
+  episode_number?: number | null
+  target_filename: string
+  /** `audio_tracks.lang_iso2`; `language_name` is the name the mux writes. */
+  language: string
+  language_name: string
+  calculated_offset_ms: number
+  verdict: string
+  precision_ms: number
+  /** The server-owned sentence for this row: a hold reason or the recorded error. */
+  state_reason: string
+  error_message?: string
+  can_start: boolean
+  can_dismiss: boolean
+  /**
+   * The durable start request (`mux_requested_at IS NOT NULL`), so a reload or a
+   * second tab still reports a row whose mux is already asked for rather than
+   * offering a Start the server would refuse with a 409.
+   */
+  requested: boolean
+  updated_at?: string
+}
+
+/** GET /api/sync/queue: five live states plus undismissed failed, oldest first. */
+export type MuxQueueResponse = {
+  items: MuxQueueItem[]
+}
+
 export type CreateSyncJobBody = {
   vault_track_id: number
   target_library_cache_id: number
@@ -1326,7 +1395,22 @@ export const api = {
   browse: (path: string) =>
     request<BrowseResponse>(`/api/system/browse?path=${encodeURIComponent(path)}`),
   health: () => request<Health>('/api/health'),
-  watchFiles: () => request<WatchFilesResponse>('/api/watch/files'),
+  /**
+   * The donor listing. `assign` carries the operator's language assignments,
+   * sent as `?assign=<queue>:<stream>:<language>`, so the server recomputes the
+   * tracks approve would with them; an empty list is the stored-tagging read.
+   */
+  watchFiles: (assign?: WatchFileAssignment[]) => {
+    const entries = assign ?? []
+    const query = entries
+      .filter((entry) => entry.language.trim() !== '')
+      .map(
+        (entry) =>
+          `assign=${entry.queueId}:${entry.streamIndex}:${encodeURIComponent(entry.language.trim())}`,
+      )
+      .join('&')
+    return request<WatchFilesResponse>(`/api/watch/files${query ? `?${query}` : ''}`)
+  },
   searchLibrary: (q: string) =>
     request<LibrarySearchResponse>(`/api/imports/search-library?q=${encodeURIComponent(q)}`),
   /** Radarr as one flat, server-paged list. */
@@ -1383,6 +1467,24 @@ export const api = {
       `/api/sync/jobs${status ? `?status=${encodeURIComponent(status)}` : ''}`,
     ),
   syncJob: (id: number) => request<SyncJob>(`/api/sync/jobs/${id}`),
+  /** The Mux Queue: the five live states plus undismissed failed rows, oldest first. */
+  muxQueue: () => request<MuxQueueResponse>('/api/sync/queue'),
+  /**
+   * Records the operator's durable start request for a parked job. The worker
+   * picks the marker up on its next pass, so the click survives a restart.
+   */
+  startMuxJob: (id: number) =>
+    request<{ id: number; requested: boolean }>(`/api/sync/jobs/${id}/mux`, {
+      method: 'POST',
+    }),
+  /**
+   * Acknowledges a failed job: the row leaves the Mux Queue and keeps its error
+   * and failed status for history.
+   */
+  dismissSyncJob: (id: number) =>
+    request<{ id: number; dismissed: boolean }>(`/api/sync/jobs/${id}/dismiss`, {
+      method: 'POST',
+    }),
   createSyncJob: (body: CreateSyncJobBody) =>
     request<SyncJob>('/api/sync/jobs', {
       method: 'POST',
@@ -1409,6 +1511,13 @@ export const api = {
     })
   },
   rejectQueueItem: (id: number) => request<QueueTransition>(`/api/queue/${id}/reject`, { method: 'POST' }),
+  /**
+   * Acknowledges a failed queue row. It records the dismissal and leaves the
+   * failed status and its error untouched, so the row leaves the Donor Queue
+   * without hiding what went wrong and without deleting anything.
+   */
+  dismissQueueItem: (id: number) =>
+    request<QueueTransition>(`/api/queue/${id}/dismiss`, { method: 'POST' }),
   /**
    * Asks arr's own parser to identify the release; title overrides the filename
    * stem, and kind names the arr library when the server asked the operator to

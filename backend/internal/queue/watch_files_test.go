@@ -145,9 +145,52 @@ func TestWatchFilesListsDiskAndJoinsCandidates(t *testing.T) {
 	}
 }
 
-// TestWatchFilesNotPickedUp keeps a file the stability gate has not recorded
-// visible, with no candidate and therefore no actions.
-func TestWatchFilesNotPickedUp(t *testing.T) {
+// TestWatchFilesHidesFinishedRows is #196: the listing shows work, not history.
+// A completed, ignored or extracting row leaves its file out of the response
+// entirely; only the pending row is an item, and a hidden file is absent rather
+// than rendered as one the scanner has not picked up.
+func TestWatchFilesHidesFinishedRows(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+
+	pendingPath := writeWatchFile(t, watchDir, "pending.mkv", 1)
+	pendingID := h.insertCandidate(t, pendingPath, "pending_approval", 1)
+
+	var finished []string
+	for _, entry := range []struct{ name, status string }{
+		{"completed.mkv", "completed"},
+		{"ignored.mkv", "ignored"},
+		{"extracting.mkv", "extracting"},
+	} {
+		path := writeWatchFile(t, watchDir, entry.name, 1)
+		h.insertCandidate(t, path, entry.status, 1)
+		finished = append(finished, path)
+	}
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %+v, want only the pending row", body.Items)
+	}
+	item := body.Items[0]
+	if item.Path != pendingPath {
+		t.Errorf("item path = %q, want the pending file %q", item.Path, pendingPath)
+	}
+	if item.Candidate == nil || item.Candidate.ID != pendingID || item.Candidate.Status != "pending_approval" {
+		t.Errorf("item candidate = %+v, want the pending row %d", item.Candidate, pendingID)
+	}
+	for _, path := range finished {
+		for _, listed := range body.Items {
+			if listed.Path == path {
+				t.Errorf("%s was listed; a finished row is absent, not not-picked-up", filepath.Base(path))
+			}
+		}
+	}
+}
+
+// TestWatchFilesKeepsUnrecordedFile keeps a file the stability gate has not
+// recorded visible, with no candidate and therefore no actions.
+func TestWatchFilesKeepsUnrecordedFile(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
@@ -169,36 +212,73 @@ func TestWatchFilesNotPickedUp(t *testing.T) {
 	}
 }
 
-// TestWatchFilesCandidateStatuses exposes every status but derives a match
-// verdict only for pending rows.
+// TestWatchFilesCandidateStatuses lists the statuses that are work: a pending
+// row is joined and projected, while a completed or ignored row leaves its file
+// out of the listing entirely (#196).
 func TestWatchFilesCandidateStatuses(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
+	pendingPath := writeWatchFile(t, watchDir, "pending.mkv", 1)
 	completedPath := writeWatchFile(t, watchDir, "completed.mkv", 1)
 	ignoredPath := writeWatchFile(t, watchDir, "ignored.mkv", 1)
-	completedID := h.insertCandidate(t, completedPath, "completed", 1)
-	ignoredID := h.insertCandidate(t, ignoredPath, "ignored", 1)
+	pendingID := h.insertCandidate(t, pendingPath, "pending_approval", 1)
+	h.insertCandidate(t, completedPath, "completed", 1)
+	h.insertCandidate(t, ignoredPath, "ignored", 1)
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != 2 {
-		t.Fatalf("items = %d, want 2", len(body.Items))
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %+v, want only the pending row", body.Items)
 	}
-	for _, item := range body.Items {
-		if item.Candidate == nil {
-			t.Fatalf("%s: candidate = nil", item.Path)
-		}
-		wantID := completedID
-		wantStatus := "completed"
-		if item.Path == ignoredPath {
-			wantID, wantStatus = ignoredID, "ignored"
-		}
-		if item.Candidate.ID != wantID || item.Candidate.Status != wantStatus {
-			t.Errorf("%s candidate = %+v, want id %d status %q", item.Path, item.Candidate, wantID, wantStatus)
-		}
-		if item.Candidate.State == "" || item.Candidate.StateReason == "" {
-			t.Errorf("%s candidate lacks a donor state: %+v", item.Path, item.Candidate)
-		}
+	item := body.Items[0]
+	if item.Path != pendingPath {
+		t.Fatalf("item path = %q, want %q", item.Path, pendingPath)
+	}
+	if item.Candidate == nil {
+		t.Fatalf("pending candidate = nil, want the joined row")
+	}
+	if item.Candidate.ID != pendingID || item.Candidate.Status != "pending_approval" {
+		t.Errorf("candidate = %+v, want id %d status pending_approval", item.Candidate, pendingID)
+	}
+	if item.Candidate.State == "" || item.Candidate.StateReason == "" {
+		t.Errorf("candidate lacks a donor state: %+v", item.Candidate)
+	}
+}
+
+// TestWatchFilesKeepsFailedUntilDismissed is the dismissal lifecycle on the
+// listing: a failed row with a recorded error is work until the operator
+// acknowledges it, after which the next listing omits it. The donor file itself
+// stays on disk; dismissal moves only the row's marker.
+func TestWatchFilesKeepsFailedUntilDismissed(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	path := writeWatchFile(t, watchDir, "failed.mkv", 1)
+	id := h.insertCandidate(t, path, "failed", 1)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET error_message = 'ffmpeg exited 1' WHERE id = ?`, id); err != nil {
+		t.Fatalf("set failed error: %v", err)
+	}
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	candidate := oneCandidate(t, body)
+	if candidate.State != string(donor.StateFailed) {
+		t.Fatalf("state = %q, want failed (%s)", candidate.State, candidate.StateReason)
+	}
+	if candidate.StateReason != "ffmpeg exited 1" {
+		t.Errorf("state_reason = %q, want the recorded error", candidate.StateReason)
+	}
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/dismiss", ""); rec.Code != http.StatusOK {
+		t.Fatalf("dismiss = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	body = decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	if len(body.Items) != 0 {
+		t.Fatalf("items after dismiss = %+v, want none", body.Items)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("dismiss touched the donor file: %v", err)
 	}
 }
 
@@ -519,6 +599,54 @@ func TestApproveMuxesTheListedWinner(t *testing.T) {
 	}
 }
 
+// TestWatchFilesAssignmentRecomputesTheDecision binds the preview query to
+// approve: `?assign=<queue>:<stream>:<language>` renders what approve will
+// record, because both call donor.DecideWithAssignment with the same map. An
+// unassigned untagged track keeps its "untagged" reason.
+func TestWatchFilesAssignmentRecomputesTheDecision(t *testing.T) {
+	h := newHarness(t)
+	h.probeJSON = undProbeJSON
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, id, cacheID)
+
+	plain := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	if len(plain.Tracks) == 0 || plain.Tracks[0].StreamIndex != 1 {
+		t.Fatalf("tracks = %+v, want the untagged stream 1", plain.Tracks)
+	}
+	if plain.Tracks[0].Language != "" || plain.Tracks[0].Wanted ||
+		plain.Tracks[0].Reason != string(donor.ReasonUntagged) {
+		t.Errorf("unassigned track = %+v, want it to keep reason untagged", plain.Tracks[0])
+	}
+
+	assigned := oneCandidate(t, decodeWatchFiles(t,
+		h.request(http.MethodGet, fmt.Sprintf("/api/watch/files?assign=%d:1:pl", id))))
+	if len(assigned.Tracks) == 0 || assigned.Tracks[0].StreamIndex != 1 {
+		t.Fatalf("tracks = %+v, want the assigned stream 1", assigned.Tracks)
+	}
+	listed := assigned.Tracks[0]
+	if listed.Language != "pl" || !listed.Wanted || !listed.Mux ||
+		listed.Reason != string(donor.ReasonWantedTargetAndVault) {
+		t.Fatalf("assigned track = %+v, want pl wanted and muxed", listed)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl","language_confirmed":true}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 {
+		t.Fatalf("selection = %+v, want one entry", got)
+	}
+	if got[0].StreamIndex != listed.StreamIndex || got[0].LangISO2 != listed.Language ||
+		got[0].Mux != listed.Mux || got[0].ReuseVaultTrackID != listed.ReuseVaultTrackID {
+		t.Errorf("approved selection %+v disagrees with the assigned listing %+v", got[0], listed)
+	}
+}
+
 // TestWatchFilesReportsNothingWanted proves the set difference can end with no
 // track to take, and the row says why instead of staying silent.
 func TestWatchFilesReportsNothingWanted(t *testing.T) {
@@ -701,26 +829,24 @@ func TestWatchFilesReportsDonorUnreadable(t *testing.T) {
 	}
 }
 
-// TestWatchFilesReportsPostApprovalStates maps the persisted statuses to their
-// final projections, with no tracks and no action.
+// TestWatchFilesReportsFailedRowProjection is #196's counterpart: of the
+// statuses after approval only failed is work. It projects to its terminal state
+// with no tracks and no action; extracting, completed and ignored leave their
+// files out of the listing.
 func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
 	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
 
-	want := map[string]donor.State{
-		"extracting": donor.StateApproved,
-		"completed":  donor.StateCompleted,
-		"failed":     donor.StateFailed,
-		"ignored":    donor.StateRejected,
-	}
-	ids := map[int64]string{}
-	for status := range want {
+	var failedPath string
+	for _, status := range []string{"extracting", "completed", "failed", "ignored"} {
 		path := writeWatchFile(t, watchDir, status+".mkv", 1)
 		id := h.insertCandidate(t, path, status, 1)
 		h.linkCandidate(t, id, cacheID)
-		ids[id] = status
+		if status == "failed" {
+			failedPath = path
+		}
 	}
 	if _, err := h.db.Exec(
 		`UPDATE import_queue SET error_message = 'ffmpeg exited 1' WHERE status = 'failed'`); err != nil {
@@ -728,28 +854,24 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	}
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != len(want) {
-		t.Fatalf("items = %d, want %d", len(body.Items), len(want))
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %+v, want only the failed row", body.Items)
 	}
-	for _, item := range body.Items {
-		candidate := item.Candidate
-		if candidate == nil {
-			t.Fatalf("%s: candidate = nil", item.Path)
-		}
-		status := ids[candidate.ID]
-		if candidate.State != string(want[status]) {
-			t.Errorf("status %q projected to %q, want %q", status, candidate.State, want[status])
-		}
-		if candidate.Tracks == nil || len(candidate.Tracks) != 0 {
-			t.Errorf("status %q tracks = %v, want an empty list", status, candidate.Tracks)
-		}
-		state := donor.State(candidate.State)
-		if state.CanApprove() || state.CanReject() {
-			t.Errorf("status %q offers an action (%q)", status, candidate.State)
-		}
-		if status == "failed" && candidate.StateReason != "ffmpeg exited 1" {
-			t.Errorf("failed reason = %q, want the recorded error", candidate.StateReason)
-		}
+	if body.Items[0].Path != failedPath {
+		t.Fatalf("item path = %q, want %q", body.Items[0].Path, failedPath)
+	}
+	candidate := oneCandidate(t, body)
+	if candidate.State != string(donor.StateFailed) {
+		t.Errorf("failed projected to %q, want %q", candidate.State, donor.StateFailed)
+	}
+	if candidate.Tracks == nil || len(candidate.Tracks) != 0 {
+		t.Errorf("failed tracks = %v, want an empty list", candidate.Tracks)
+	}
+	if state := donor.State(candidate.State); state.CanApprove() || state.CanReject() {
+		t.Errorf("failed offers an action (%q)", candidate.State)
+	}
+	if candidate.StateReason != "ffmpeg exited 1" {
+		t.Errorf("failed reason = %q, want the recorded error", candidate.StateReason)
 	}
 	if h.probeCalls != 0 {
 		t.Errorf("probe calls = %d, want none", h.probeCalls)
@@ -757,9 +879,11 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 }
 
 // TestWatchFilesDonorStates is the one table over every state the listing can
-// project: an unrecorded file, each pending projection and each terminal status.
-// It pins the state, its sentence, the actions it offers and whether the listing
-// had to probe, so the listing and donor.Derive cannot drift apart.
+// project: an unrecorded file, each pending projection and the one terminal
+// status it still lists (failed). It pins the state, its sentence, the actions
+// it offers and whether the listing had to probe, so the listing and
+// donor.Derive cannot drift apart. Completed, ignored and extracting rows are
+// not here: the listing omits them (#196).
 func TestWatchFilesDonorStates(t *testing.T) {
 	tests := []struct {
 		name string
@@ -853,20 +977,8 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			wantReject: true,
 		},
 		{
-			name: "extracting is approved", status: "extracting", matched: true,
-			wantState: donor.StateApproved, wantReason: "Approved; the extraction worker",
-		},
-		{
-			name: "completed is terminal", status: "completed", matched: true,
-			wantState: donor.StateCompleted, wantReason: "Completed.",
-		},
-		{
 			name: "failed is terminal", status: "failed", matched: true,
 			wantState: donor.StateFailed, wantReason: "ffmpeg exited 1",
-		},
-		{
-			name: "ignored is rejected", status: "ignored", matched: true,
-			wantState: donor.StateRejected, wantReason: "Rejected.",
 		},
 	}
 
@@ -1031,46 +1143,39 @@ func TestWatchFilesMatchedMediaTypeWins(t *testing.T) {
 	})
 }
 
-// TestWatchFilesApprovedRowReportsVaultLanguages is #190 part 2: an approved or
-// completed matched row still reports the languages the vault holds for the
-// title it produced, without a probe.
-func TestWatchFilesApprovedRowReportsVaultLanguages(t *testing.T) {
+// TestWatchFilesFailedRowReportsVaultLanguages is #190 part 2 inside #196's
+// visibility rule: a failed row is still listed, and it reports the languages
+// the vault holds for the title it produced without a probe.
+func TestWatchFilesFailedRowReportsVaultLanguages(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
 	h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
 	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
 
-	want := map[string]donor.State{
-		"extracting": donor.StateApproved,
-		"completed":  donor.StateCompleted,
-	}
-	statusByID := make(map[int64]string, len(want))
-	for status := range want {
-		path := writeWatchFile(t, watchDir, status+".mkv", 1)
-		id := h.insertCandidate(t, path, status, 1)
+	for _, name := range []string{"first-failed.mkv", "second-failed.mkv"} {
+		path := writeWatchFile(t, watchDir, name, 1)
+		id := h.insertCandidate(t, path, "failed", 1)
 		h.linkCandidate(t, id, cacheID)
-		statusByID[id] = status
 	}
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != len(want) {
-		t.Fatalf("items = %d, want %d", len(body.Items), len(want))
+	if len(body.Items) != 2 {
+		t.Fatalf("items = %d, want both failed rows", len(body.Items))
 	}
 	for _, item := range body.Items {
 		candidate := item.Candidate
 		if candidate == nil {
 			t.Fatalf("%s: candidate = nil", item.Path)
 		}
-		status := statusByID[candidate.ID]
-		if candidate.State != string(want[status]) {
-			t.Errorf("status %q projected to %q, want %q", status, candidate.State, want[status])
+		if candidate.State != string(donor.StateFailed) {
+			t.Errorf("state = %q, want failed", candidate.State)
 		}
 		if !slices.Equal(candidate.VaultLanguages, []string{"en", "pl"}) {
-			t.Errorf("status %q vault languages = %v, want the tracks it produced", status, candidate.VaultLanguages)
+			t.Errorf("vault languages = %v, want the tracks it produced", candidate.VaultLanguages)
 		}
 		if len(candidate.Tracks) != 0 {
-			t.Errorf("status %q tracks = %d, want none", status, len(candidate.Tracks))
+			t.Errorf("tracks = %d, want none", len(candidate.Tracks))
 		}
 	}
 	if h.probeCalls != 0 {
@@ -1112,9 +1217,9 @@ func TestWatchFilesDedupesCanonicalAlias(t *testing.T) {
 }
 
 // TestWatchFilesSharesOneVaultReadPerTitle pins the shape of the page's one
-// batched vault read: two queue rows matched to the same library target
+// batched vault read: two listed queue rows matched to the same library target
 // contribute a single id, so the IN list binds one placeholder for the title and
-// both donors still report its languages.
+// both donors still report its languages. A hidden row contributes no id (#196).
 func TestWatchFilesSharesOneVaultReadPerTitle(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
@@ -1122,9 +1227,13 @@ func TestWatchFilesSharesOneVaultReadPerTitle(t *testing.T) {
 	h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
 	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
 
+	// One finished donor of the same title: its languages are read for nobody.
+	hidden := writeWatchFile(t, watchDir, "finished-donor.mkv", 1)
+	h.linkCandidate(t, h.insertCandidate(t, hidden, "completed", 1), cacheID)
+
 	for _, name := range []string{"first-donor.mkv", "second-donor.mkv"} {
 		path := writeWatchFile(t, watchDir, name, 1)
-		h.linkCandidate(t, h.insertCandidate(t, path, "completed", 1), cacheID)
+		h.linkCandidate(t, h.insertCandidate(t, path, "failed", 1), cacheID)
 	}
 
 	rows, err := (&store.Store{DB: h.db}).ListImportCandidates(context.Background())

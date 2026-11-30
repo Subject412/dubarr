@@ -1409,6 +1409,162 @@ func TestMuxOutputMode(t *testing.T) {
 	}
 }
 
+// TestMuxProcessModeDefaultsToManual is the upgrade contract: a row written
+// before process_mode existed keeps replacing the Target and parks every
+// analysed job for review, exactly as it did.
+func TestMuxProcessModeDefaultsToManual(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	legacy := `{"output_mode":"replace"}`
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, KeyMuxOptions, legacy); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	got := decode[MuxOptions](t, mustGet(t, s, ctx, KeyMuxOptions))
+	if got.ProcessMode != MuxProcessManual {
+		t.Errorf("legacy process_mode = %q, want %q", got.ProcessMode, MuxProcessManual)
+	}
+	if got.OutputMode != MuxOutputReplace {
+		t.Errorf("legacy output_mode = %q, want %q", got.OutputMode, MuxOutputReplace)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if served := decode[MuxOptions](t, all[KeyMuxOptions]); served.ProcessMode != MuxProcessManual {
+		t.Errorf("served legacy process_mode = %q, want %q", served.ProcessMode, MuxProcessManual)
+	}
+
+	// A read never rewrites the stored row.
+	var raw string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeyMuxOptions).Scan(&raw); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if raw != legacy {
+		t.Errorf("stored row = %s, want it byte-unchanged (%s)", raw, legacy)
+	}
+}
+
+// TestMuxProcessModeValidation pins the two-value vocabulary, the
+// case/whitespace normalisation and the refusal of anything else.
+func TestMuxProcessModeValidation(t *testing.T) {
+	ctx := context.Background()
+
+	body := func(mode string) json.RawMessage {
+		if mode == "" {
+			return json.RawMessage(`{"output_mode":"replace"}`)
+		}
+		return json.RawMessage(fmt.Sprintf(`{"output_mode":"replace","process_mode":%q}`, mode))
+	}
+	storedMode := func(t *testing.T, s *Store) string {
+		t.Helper()
+		var raw string
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT value FROM settings WHERE key = ?`, KeyMuxOptions).Scan(&raw); err != nil {
+			t.Fatalf("read stored row: %v", err)
+		}
+		return decode[MuxOptions](t, json.RawMessage(raw)).ProcessMode
+	}
+
+	for _, mode := range []string{MuxProcessManual, MuxProcessAutomatic} {
+		s := openStore(t)
+		if err := s.Set(ctx, KeyMuxOptions, body(mode)); err != nil {
+			t.Errorf("Set(%q): %v", mode, err)
+			continue
+		}
+		if got := storedMode(t, s); got != mode {
+			t.Errorf("stored process_mode = %q after Set(%q)", got, mode)
+		}
+	}
+
+	// The stored row is the canonical lower-case value, whatever the client
+	// typed, and an omitted posture is materialised as Manual.
+	for _, tc := range []struct{ in, want string }{
+		{"  AUTOMATIC  ", MuxProcessAutomatic},
+		{"Manual", MuxProcessManual},
+		{"", MuxProcessManual},
+	} {
+		s := openStore(t)
+		if err := s.Set(ctx, KeyMuxOptions, body(tc.in)); err != nil {
+			t.Errorf("Set(%q): %v", tc.in, err)
+			continue
+		}
+		if got := storedMode(t, s); got != tc.want {
+			t.Errorf("Set(%q) stored %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"auto", "on", "true", "ATOMATIC", "automatic-ish"} {
+		err := openStore(t).Set(ctx, KeyMuxOptions, body(bad))
+		if err == nil {
+			t.Errorf("Set(%q) was accepted", bad)
+			continue
+		}
+		want := `process_mode must be "manual" or "automatic"`
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Set(%q) error %q does not contain %q", bad, err, want)
+		}
+	}
+
+	// The strict decoder still rejects a key the section does not know.
+	if err := openStore(t).Set(ctx, KeyMuxOptions,
+		json.RawMessage(`{"output_mode":"replace","process_mode":"manual","auto_mux":true}`)); err == nil {
+		t.Error("Set accepted an unknown process_mode sibling key")
+	}
+}
+
+// TestMuxProcessModeDefaultsAndRoundTrip covers the shipped default, the
+// served value and a save round-trip, and proves the Watch Folder's own
+// process_mode is a separate, untouched, still-inert preference.
+func TestMuxProcessModeDefaultsAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+
+	mux, ok := Defaults("")[KeyMuxOptions].(MuxOptions)
+	if !ok {
+		t.Fatalf("Defaults()[%s] is not a MuxOptions", KeyMuxOptions)
+	}
+	if mux.ProcessMode != MuxProcessManual {
+		t.Errorf("default mux process_mode = %q, want %q", mux.ProcessMode, MuxProcessManual)
+	}
+
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if got := decode[MuxOptions](t, mustGet(t, s, ctx, KeyMuxOptions)); got.ProcessMode != MuxProcessManual {
+		t.Fatalf("seeded process_mode = %q, want %q", got.ProcessMode, MuxProcessManual)
+	}
+
+	in := json.RawMessage(`{"output_mode":"separate","process_mode":"automatic"}`)
+	if err := s.Set(ctx, KeyMuxOptions, in); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	out := decode[MuxOptions](t, mustGet(t, s, ctx, KeyMuxOptions))
+	if out.ProcessMode != MuxProcessAutomatic || out.OutputMode != MuxOutputSeparate {
+		t.Errorf("round-trip = %+v, want automatic/separate", out)
+	}
+
+	// The sibling preference is its own section: touching mux.options must
+	// not reach into watch.options, whose Automatic stays stored and inert.
+	w := decode[WatchOptions](t, mustGet(t, s, ctx, KeyWatchOptions))
+	if w.ProcessMode != WatchProcessManual {
+		t.Errorf("watch process_mode = %q after a mux.options save, want %q", w.ProcessMode, WatchProcessManual)
+	}
+	if err := s.Set(ctx, KeyWatchOptions,
+		json.RawMessage(`{"scan_interval_sec":60,"stability_check_interval_sec":4,"process_mode":"automatic"}`)); err != nil {
+		t.Fatalf("Set watch.options: %v", err)
+	}
+	if got := decode[MuxOptions](t, mustGet(t, s, ctx, KeyMuxOptions)); got.ProcessMode != MuxProcessAutomatic {
+		t.Errorf("mux process_mode = %q after a watch.options save, want automatic", got.ProcessMode)
+	}
+	if got := decode[WatchOptions](t, mustGet(t, s, ctx, KeyWatchOptions)); got.ProcessMode != WatchProcessAutomatic {
+		t.Errorf("watch process_mode = %q, want automatic stored", got.ProcessMode)
+	}
+}
+
 // TestMuxOptionsRetiredKeepBak covers the stored-row half of retiring the .bak
 // option: a row written before keep_bak was deleted still loads, but the key is
 // dropped before the API serves it and the stored bytes stay untouched. A PUT

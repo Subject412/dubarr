@@ -826,7 +826,7 @@ func seedHeldRescanJob(t *testing.T, st *store.Store, libID int64, target string
 }
 
 // rescanJobStatus reads the persisted status and held reason of one sync job.
-func rescanJobStatus(t *testing.T, st *store.Store, id int64) (string, string) {
+func rescanJobStatus(t *testing.T, st *store.Store, id int64) (store.SyncJobStatus, string) {
 	t.Helper()
 	rec, ok, err := st.SyncJobByID(context.Background(), id)
 	if err != nil || !ok {

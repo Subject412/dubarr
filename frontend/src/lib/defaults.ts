@@ -93,6 +93,9 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
   } as SyncStrategy,
   'mux.options': {
     output_mode: 'replace',
+    // Park analysed jobs in the Mux Queue until asked to mux (the server
+    // default); 'automatic' lets the worker mux on its own next pass.
+    process_mode: 'manual',
   },
   // Shipped default: no rules, no transcoding (ADR-0010).
   'audio.options': { rules: [] } as AudioOptions,

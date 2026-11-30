@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -350,11 +351,16 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		Logf:         logger.Logf("library"),
 	})
 
+	// The API asks this flag, not the settings, when deciding whether a mux
+	// request can be consumed. It flips to true only when the worker is started
+	// (boot here, or the supervisor after a settings save).
+	syncPresence := &syncWorkerPresence{}
 	syncjob.RegisterRoutes(mux, syncjob.Dependencies{
-		DB:           st.DB,
-		Settings:     settingsStore,
-		RequireAdmin: authSvc.RequireAdmin,
-		Logger:       logger.Logger(),
+		DB:               st.DB,
+		Settings:         settingsStore,
+		MuxWorkerPresent: syncPresence,
+		RequireAdmin:     authSvc.RequireAdmin,
+		Logger:           logger.Logger(),
 	})
 
 	logs.RegisterRoutes(mux, logs.Dependencies{
@@ -448,6 +454,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		syncCancel = nil
 	} else if syncWorker != nil {
 		syncWorker.Start(syncCtx)
+		syncPresence.markRunning()
 	} else {
 		syncCancel()
 		syncCancel = nil
@@ -465,14 +472,15 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 	// only what is still missing, reusing the same wire* constructors. It
 	// never stops a running subsystem: a path change is a restart, not a swap.
 	sup := newSubsystemSupervisor(supervisorWiring{
-		Settings:      settingsStore,
-		Store:         st,
-		Secrets:       sec,
-		DataDir:       cfg.DataDir,
-		Logger:        logger,
-		AttachLibrary: libraryService.SetRefresher,
-		AutoMatch:     autoMatch,
-		AfterPass:     afterPass,
+		Settings:              settingsStore,
+		Store:                 st,
+		Secrets:               sec,
+		DataDir:               cfg.DataDir,
+		Logger:                logger,
+		AttachLibrary:         libraryService.SetRefresher,
+		AutoMatch:             autoMatch,
+		AfterPass:             afterPass,
+		MarkSyncWorkerRunning: syncPresence.markRunning,
 	})
 	sup.adoptBoot(context.Background(), bootSubsystems{
 		Scanner:     watchScanner,
@@ -637,6 +645,24 @@ func wireExtractWorker(ctx context.Context, deps extractWiring) (*extract.Worker
 		return nil, fmt.Errorf("extraction worker: %w", err)
 	}
 	return worker, nil
+}
+
+// syncWorkerPresence is the composition root's answer to whether the sync
+// worker is running. The HTTP API asks it for the mux request decision instead
+// of inferring presence from settings, which cannot express a worker disabled
+// for another reason. It is set once the worker's Start has been called.
+type syncWorkerPresence struct {
+	running atomic.Bool
+}
+
+func (p *syncWorkerPresence) MuxWorkerPresent() bool {
+	return p != nil && p.running.Load()
+}
+
+func (p *syncWorkerPresence) markRunning() {
+	if p != nil {
+		p.running.Store(true)
+	}
 }
 
 // syncWiring is the collaborator set for the M5-3 sync job worker.

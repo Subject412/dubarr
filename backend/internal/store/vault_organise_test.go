@@ -625,7 +625,7 @@ func TestJobsInFlight(t *testing.T) {
 	f := seedOrganiseFixture(t)
 	ctx := context.Background()
 
-	insertJob := func(target int64, ref any, status string) {
+	insertJob := func(target int64, ref any, status SyncJobStatus) {
 		t.Helper()
 		if _, err := f.store.DB.ExecContext(ctx,
 			`INSERT INTO sync_mux_jobs (target_track_id, ref_track_id, target_video_path, target_lang_iso2, status)

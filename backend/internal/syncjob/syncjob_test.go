@@ -16,7 +16,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,7 +38,16 @@ type fixture struct {
 	settings *settings.Store
 	mux      *http.ServeMux
 	svc      *Service
+	presence *stubPresence
 }
+
+// stubPresence is the test's worker-presence seam: the API must answer from
+// this flag alone, not from the settings a complete install happens to carry.
+type stubPresence struct {
+	running atomic.Bool
+}
+
+func (p *stubPresence) MuxWorkerPresent() bool { return p.running.Load() }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
@@ -54,13 +65,15 @@ func newFixture(t *testing.T) *fixture {
 	if err := os.MkdirAll(work, 0o700); err != nil {
 		t.Fatalf("mkdir work: %v", err)
 	}
-	f := &fixture{storeDir: filepath.Join(dir, "data"), workDir: work, db: st, settings: ss}
+	f := &fixture{storeDir: filepath.Join(dir, "data"), workDir: work, db: st, settings: ss,
+		presence: &stubPresence{}}
 	f.mux = http.NewServeMux()
 	f.svc = RegisterRoutes(f.mux, Dependencies{
-		DB:           st.DB,
-		Settings:     ss,
-		RequireAdmin: func(h http.Handler) http.Handler { return h },
-		WorkDir:      work,
+		DB:               st.DB,
+		Settings:         ss,
+		MuxWorkerPresent: f.presence,
+		RequireAdmin:     func(h http.Handler) http.Handler { return h },
+		WorkDir:          work,
 	})
 	return f
 }
@@ -291,7 +304,10 @@ func TestJobInfoReportsHoldFields(t *testing.T) {
 			forced.ForceIgnoreTagFilter, forced.OriginQueueID)
 	}
 
-	for _, tc := range []struct{ schema, want string }{
+	for _, tc := range []struct {
+		schema store.SyncJobStatus
+		want   string
+	}{
 		{store.SyncJobHeld, StatusHeld},
 		{store.SyncJobCancelled, StatusCancelled},
 		{store.SyncJobCompleted, StatusDone},
@@ -533,7 +549,12 @@ func TestExecuteEndToEnd(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	report, err := f.svc.Execute(ctx, job.ID)
+	// Execute is status-preserving, so the worker's claim happens first; the
+	// analysis then leaves the row exactly as it found it.
+	if _, err := f.db.ClaimSyncJob(ctx, job.ID); err != nil {
+		t.Fatalf("ClaimSyncJob: %v", err)
+	}
+	report, source, fallback, err := f.svc.Execute(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -549,6 +570,44 @@ func TestExecuteEndToEnd(t *testing.T) {
 		}
 	}
 
+	// Execute writes nothing: the row is still the analyzing one the claim left,
+	// with no report for a crash to strand there.
+	analyzed, ok, err := f.db.SyncJobByID(ctx, job.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if analyzed.Status != store.SyncJobAnalyzing {
+		t.Fatalf("status after Execute = %q, want analyzing (status-preserving)", analyzed.Status)
+	}
+	if analyzed.CheckpointsJSON != "[]" || analyzed.SyncMethod != "" {
+		t.Fatalf("Execute wrote the report onto the analyzing row: %q/%q",
+			analyzed.SyncMethod, analyzed.CheckpointsJSON)
+	}
+
+	// The worker's park is the only report writer and moves the row with it.
+	offset, err := medianOffset(report.OffsetsMS)
+	if err != nil {
+		t.Fatalf("medianOffset: %v", err)
+	}
+	parked, err := f.db.RecordSyncJobReportAndPark(ctx, job.ID, string(report.SyncMethod), offset,
+		report, "", source, fallback)
+	if err != nil || !parked {
+		t.Fatalf("RecordSyncJobReportAndPark = %v/%v", parked, err)
+	}
+	parkedRec, ok, err := f.db.SyncJobByID(ctx, job.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID after park = %v/%v", ok, err)
+	}
+	if parkedRec.Status != store.SyncJobReadyForReview ||
+		parkedRec.CheckpointsJSON == "[]" || parkedRec.SyncMethod == "" {
+		t.Fatalf("park wrote status/report = %q/%q/%q, want ready_for_review with the report",
+			parkedRec.Status, parkedRec.SyncMethod, parkedRec.CheckpointsJSON)
+	}
+	if parkedRec.AnalysisSource != source || parkedRec.AnalysisFallback != fallback {
+		t.Fatalf("park wrote analysis = %q/%q, want %q/%q",
+			parkedRec.AnalysisSource, parkedRec.AnalysisFallback, source, fallback)
+	}
+
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/sync/jobs/%d", job.ID), nil)
 	got := httptest.NewRecorder()
 	f.mux.ServeHTTP(got, req)
@@ -559,8 +618,10 @@ func TestExecuteEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(got.Body.Bytes(), &final); err != nil {
 		t.Fatalf("decode final: %v", err)
 	}
-	if final.Status != StatusDone || final.Report == nil {
-		t.Fatalf("final status/report = %q/%v, want done + report", final.Status, final.Report)
+	// The park recorded the report and moved the row; the mux is the worker's
+	// next unit, so the Studio sees the job waiting for it.
+	if final.Status != StatusReadyForReview || final.Report == nil {
+		t.Fatalf("final status/report = %q/%v, want ready_for_review + report", final.Status, final.Report)
 	}
 	if final.Report.Verdict != "ok" || final.CalculatedOffsetMS < 1100 || final.CalculatedOffsetMS > 1300 {
 		t.Fatalf("persisted report = %+v", final.Report)
@@ -868,4 +929,416 @@ func TestStrategyWithMFCCTechniqueRunsIt(t *testing.T) {
 	if want := 1000 / float64(sampleRate); waveform.PrecisionMS != want {
 		t.Fatalf("waveform entry precision = %v ms, want %v (one sample)", waveform.PrecisionMS, want)
 	}
+}
+
+// queueFixture seeds one library row and one vault track, then lets a test
+// create jobs against them in any status.
+type queueFixture struct {
+	*fixture
+	libID   int64
+	trackID int64
+}
+
+func newQueueFixture(t *testing.T) *queueFixture {
+	t.Helper()
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	path := filepath.Join(t.TempDir(), "queue.pl.mka")
+	if err := os.WriteFile(path, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &queueFixture{
+		fixture: f,
+		libID:   insertLibrary(t, f.db.DB, filepath.Join(t.TempDir(), "queue.mkv"), "eligible", "eng"),
+		trackID: insertTrack(t, f.db.DB, mediaID, "group-queue", "pl", path),
+	}
+}
+
+// seed creates one job in status (queued at birth, then rewritten) and returns
+// its id.
+func (q *queueFixture) seed(t *testing.T, status store.SyncJobStatus) int64 {
+	t.Helper()
+	rec, err := q.db.CreateSyncJob(context.Background(), store.SyncJobCreate{
+		VaultTrackID:         q.trackID,
+		TargetLibraryCacheID: q.libID,
+		TargetVideoPath:      filepath.Join(t.TempDir(), "Target.mkv"),
+		TargetLangISO2:       "pl",
+	})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET status = ? WHERE id = ?`, status, rec.ID); err != nil {
+		t.Fatalf("set job %d status %q: %v", rec.ID, status, err)
+	}
+	return rec.ID
+}
+
+// wireWorker marks the composition root's worker-presence flag, which is the
+// only thing POST /{id}/mux may consult.
+func (q *queueFixture) wireWorker(t *testing.T) {
+	t.Helper()
+	q.presence.running.Store(true)
+}
+
+type queuePayload struct {
+	Items []struct {
+		ID                 int64   `json:"id"`
+		State              string  `json:"state"`
+		MediaTitle         string  `json:"media_title"`
+		MediaYear          int     `json:"media_year"`
+		MediaType          string  `json:"media_type"`
+		SeasonNumber       *int    `json:"season_number"`
+		EpisodeNumber      *int    `json:"episode_number"`
+		TargetFilename     string  `json:"target_filename"`
+		Language           string  `json:"language"`
+		LanguageName       string  `json:"language_name"`
+		CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
+		Verdict            string  `json:"verdict"`
+		PrecisionMS        float64 `json:"precision_ms"`
+		StateReason        string  `json:"state_reason"`
+		ErrorMessage       string  `json:"error_message"`
+		CanStart           bool    `json:"can_start"`
+		CanDismiss         bool    `json:"can_dismiss"`
+		Requested          bool    `json:"requested"`
+		UpdatedAt          string  `json:"updated_at"`
+	} `json:"items"`
+}
+
+func getQueue(t *testing.T, mux *http.ServeMux) queuePayload {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sync/queue", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/sync/queue = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var payload queuePayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode queue: %v", err)
+	}
+	return payload
+}
+
+// TestMuxQueueListsLiveJobs is test group 1: the queue shows the five live
+// states plus an undismissed failed row, never completed/cancelled/dismissed,
+// and a held reason or an error reaches the page as a sentence, not a code.
+func TestMuxQueueListsLiveJobs(t *testing.T) {
+	q := newQueueFixture(t)
+	ids := map[string]int64{}
+	for _, status := range []store.SyncJobStatus{
+		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobAnalyzing,
+		store.SyncJobReadyForReview, store.SyncJobMuxing, store.SyncJobFailed,
+		store.SyncJobCompleted, store.SyncJobCancelled,
+	} {
+		ids[string(status)] = q.seed(t, status)
+	}
+	dismissed := q.seed(t, store.SyncJobFailed)
+	ctx := context.Background()
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET held_reason = ? WHERE id = ?`,
+		store.HeldReasonWaitingForTags, ids[string(store.SyncJobHeld)]); err != nil {
+		t.Fatalf("set held reason: %v", err)
+	}
+	const muxError = "mkvmerge: boom"
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET error_message = ? WHERE id = ?`,
+		muxError, ids[string(store.SyncJobFailed)]); err != nil {
+		t.Fatalf("set failed error: %v", err)
+	}
+	if err := q.db.DismissFailedSyncJob(ctx, dismissed); err != nil {
+		t.Fatalf("dismiss failed job: %v", err)
+	}
+
+	payload := getQueue(t, q.mux)
+	seen := map[string]int{}
+	for _, item := range payload.Items {
+		seen[item.State]++
+		if item.State == string(store.SyncJobCompleted) ||
+			item.State == string(store.SyncJobCancelled) {
+			t.Errorf("state %q is in the queue", item.State)
+		}
+		if item.ID == dismissed {
+			t.Error("a dismissed failed job is in the queue")
+		}
+		switch item.State {
+		case string(store.SyncJobHeld):
+			if item.StateReason == "" || item.StateReason == store.HeldReasonWaitingForTags {
+				t.Errorf("held state_reason = %q, want the sentence, never the raw code", item.StateReason)
+			}
+		case string(store.SyncJobFailed):
+			if item.StateReason != muxError {
+				t.Errorf("failed state_reason = %q, want the recorded error %q", item.StateReason, muxError)
+			}
+		}
+	}
+	for _, status := range []store.SyncJobStatus{
+		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobAnalyzing,
+		store.SyncJobReadyForReview, store.SyncJobMuxing, store.SyncJobFailed,
+	} {
+		if seen[string(status)] != 1 {
+			t.Errorf("state %q appears %d times, want 1", status, seen[string(status)])
+		}
+	}
+	if len(payload.Items) != 6 {
+		t.Fatalf("queue has %d items, want 6", len(payload.Items))
+	}
+}
+
+// TestMuxQueueItemCarriesIdentityAndReport is test group 2: the joined identity
+// (title, language + name) and the parsed report, with a pre-analysis row
+// carrying an empty verdict and zero precision.
+func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
+	q := newQueueFixture(t)
+	pre := q.seed(t, store.SyncJobQueued)
+	ready := q.seed(t, store.SyncJobReadyForReview)
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET calculated_offset_ms = -1250,
+		        checkpoints_json = ? WHERE id = ?`,
+		`{"verdict":"drifting","precision_ms":0.5,"checkpoints":[]}`, ready); err != nil {
+		t.Fatalf("record report: %v", err)
+	}
+
+	byID := map[int64]struct {
+		State              string
+		MediaTitle         string
+		MediaYear          int
+		MediaType          string
+		TargetFilename     string
+		Language           string
+		LanguageName       string
+		CalculatedOffsetMS int64
+		Verdict            string
+		PrecisionMS        float64
+	}{}
+	for _, item := range getQueue(t, q.mux).Items {
+		byID[item.ID] = struct {
+			State              string
+			MediaTitle         string
+			MediaYear          int
+			MediaType          string
+			TargetFilename     string
+			Language           string
+			LanguageName       string
+			CalculatedOffsetMS int64
+			Verdict            string
+			PrecisionMS        float64
+		}{item.State, item.MediaTitle, item.MediaYear, item.MediaType,
+			item.TargetFilename, item.Language, item.LanguageName,
+			item.CalculatedOffsetMS, item.Verdict, item.PrecisionMS}
+	}
+
+	readyItem := byID[ready]
+	if readyItem.MediaTitle != "Fixture" || readyItem.MediaYear != 2020 ||
+		readyItem.MediaType != "movie" {
+		t.Errorf("media = %q/%d/%q, want Fixture/2020/movie",
+			readyItem.MediaTitle, readyItem.MediaYear, readyItem.MediaType)
+	}
+	if readyItem.Language != "pl" || readyItem.LanguageName != "Polish" {
+		t.Errorf("language = %q/%q, want pl/Polish", readyItem.Language, readyItem.LanguageName)
+	}
+	if readyItem.TargetFilename != "Target.mkv" {
+		t.Errorf("target filename = %q, want Target.mkv", readyItem.TargetFilename)
+	}
+	if readyItem.CalculatedOffsetMS != -1250 {
+		t.Errorf("offset = %d, want -1250", readyItem.CalculatedOffsetMS)
+	}
+	if readyItem.Verdict != "drifting" || readyItem.PrecisionMS != 0.5 {
+		t.Errorf("report = %q/%.2f, want drifting/0.5", readyItem.Verdict, readyItem.PrecisionMS)
+	}
+
+	preItem := byID[pre]
+	if preItem.Verdict != "" || preItem.PrecisionMS != 0 {
+		t.Errorf("pre-analysis report = %q/%.2f, want empty/0",
+			preItem.Verdict, preItem.PrecisionMS)
+	}
+}
+
+// TestMuxQueueAdvertisesOnlyServableActions is test group 3: can_start exactly
+// on ready_for_review and can_dismiss exactly on an undismissed failed row.
+func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
+	q := newQueueFixture(t)
+	for _, status := range []store.SyncJobStatus{
+		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobAnalyzing,
+		store.SyncJobReadyForReview, store.SyncJobMuxing, store.SyncJobFailed,
+	} {
+		q.seed(t, status)
+	}
+
+	for _, item := range getQueue(t, q.mux).Items {
+		wantStart := item.State == string(store.SyncJobReadyForReview)
+		wantDismiss := item.State == string(store.SyncJobFailed)
+		if item.CanStart != wantStart {
+			t.Errorf("%s can_start = %v, want %v", item.State, item.CanStart, wantStart)
+		}
+		if item.CanDismiss != wantDismiss {
+			t.Errorf("%s can_dismiss = %v, want %v", item.State, item.CanDismiss, wantDismiss)
+		}
+	}
+}
+
+// TestMuxQueueRequestedMarker is the reload proof: a parked job the operator
+// asked the mux for carries requested=true, and one nobody asked for stays
+// false, so a page reloaded after the click still knows which is which.
+func TestMuxQueueRequestedMarker(t *testing.T) {
+	q := newQueueFixture(t)
+	asked := q.seed(t, store.SyncJobReadyForReview)
+	unasked := q.seed(t, store.SyncJobReadyForReview)
+	q.wireWorker(t)
+
+	rec := httptest.NewRecorder()
+	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		"/api/sync/jobs/"+strconv.FormatInt(asked, 10)+"/mux", nil))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("mux request = %d %s", rec.Code, rec.Body)
+	}
+
+	flags := map[int64]bool{}
+	for _, item := range getQueue(t, q.mux).Items {
+		flags[item.ID] = item.Requested
+	}
+	if !flags[asked] {
+		t.Error("the operator-requested job is not marked requested")
+	}
+	if got, ok := flags[unasked]; !ok || got {
+		t.Errorf("the parked job nobody requested: requested = %v (present %v), want false", got, ok)
+	}
+}
+
+// TestRequestMuxRoute is test group 4: 202 on ready_for_review, 409 on every
+// other state, and 503 when the worker is not wired.
+func TestRequestMuxRoute(t *testing.T) {
+	q := newQueueFixture(t)
+	ready := q.seed(t, store.SyncJobReadyForReview)
+	ids := map[store.SyncJobStatus]int64{
+		store.SyncJobQueued:         q.seed(t, store.SyncJobQueued),
+		store.SyncJobAnalyzing:      q.seed(t, store.SyncJobAnalyzing),
+		store.SyncJobMuxing:         q.seed(t, store.SyncJobMuxing),
+		store.SyncJobFailed:         q.seed(t, store.SyncJobFailed),
+		store.SyncJobCompleted:      q.seed(t, store.SyncJobCompleted),
+		store.SyncJobReadyForReview: ready,
+	}
+
+	post := func(path string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, path, nil))
+		return recorder
+	}
+
+	// A complete settings configuration is not a worker: the API must answer
+	// from the composition root's flag, so the request is still refused when a
+	// worker was disabled for a reason the settings do not express.
+	raw, err := json.Marshal(settings.StoragePaths{VaultDir: t.TempDir(), WorkDir: q.workDir})
+	if err != nil {
+		t.Fatalf("marshal storage paths: %v", err)
+	}
+	if err := q.settings.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
+		t.Fatalf("set storage paths: %v", err)
+	}
+	if rec := post("/api/sync/jobs/" + strconv.FormatInt(ready, 10) + "/mux"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("mux without a worker = %d, want 503", rec.Code)
+	}
+
+	q.wireWorker(t)
+	for status, id := range ids {
+		rec := post("/api/sync/jobs/" + strconv.FormatInt(id, 10) + "/mux")
+		want := http.StatusConflict
+		if status == store.SyncJobReadyForReview {
+			want = http.StatusAccepted
+		}
+		if rec.Code != want {
+			t.Errorf("mux %s = %d, want %d (body %s)", status, rec.Code, want, rec.Body.String())
+		}
+	}
+
+	// The click is durable and only once: the second request is a conflict.
+	if rec := post("/api/sync/jobs/" + strconv.FormatInt(ready, 10) + "/mux"); rec.Code != http.StatusConflict {
+		t.Errorf("second mux request = %d, want 409", rec.Code)
+	}
+	if rec := post("/api/sync/jobs/999999/mux"); rec.Code != http.StatusNotFound {
+		t.Errorf("mux unknown job = %d, want 404", rec.Code)
+	}
+}
+
+// TestDismissSyncJobRoute is test group 5: 200 on a failed row, 409 otherwise.
+func TestDismissSyncJobRoute(t *testing.T) {
+	q := newQueueFixture(t)
+	failed := q.seed(t, store.SyncJobFailed)
+	others := []int64{
+		q.seed(t, store.SyncJobQueued),
+		q.seed(t, store.SyncJobReadyForReview),
+		q.seed(t, store.SyncJobCompleted),
+		q.seed(t, store.SyncJobCancelled),
+	}
+
+	post := func(id int64) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(id, 10)+"/dismiss", nil))
+		return recorder
+	}
+
+	if rec := post(failed); rec.Code != http.StatusOK {
+		t.Fatalf("dismiss failed job = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if rec := post(failed); rec.Code != http.StatusConflict {
+		t.Errorf("second dismiss = %d, want 409", rec.Code)
+	}
+	for _, id := range others {
+		if rec := post(id); rec.Code != http.StatusConflict {
+			t.Errorf("dismiss job %d = %d, want 409", id, rec.Code)
+		}
+	}
+	if rec := post(999999); rec.Code != http.StatusNotFound {
+		t.Errorf("dismiss unknown job = %d, want 404", rec.Code)
+	}
+}
+
+// TestJobListPublicReadyForReview is test group 6: GET /api/sync/jobs maps
+// ready_for_review to its own public state (accepted as ?status=), while muxing
+// still folds into running.
+func TestJobListPublicReadyForReview(t *testing.T) {
+	q := newQueueFixture(t)
+	ready := q.seed(t, store.SyncJobReadyForReview)
+	muxing := q.seed(t, store.SyncJobMuxing)
+
+	get := func(path string) queueJobsPayload {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body %s", path, recorder.Code, recorder.Body.String())
+		}
+		var payload queueJobsPayload
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode jobs: %v", err)
+		}
+		return payload
+	}
+
+	all := get("/api/sync/jobs")
+	statusByID := map[int64]string{}
+	for _, item := range all.Items {
+		statusByID[item.ID] = item.Status
+	}
+	if got := statusByID[ready]; got != StatusReadyForReview {
+		t.Errorf("ready job public status = %q, want %q", got, StatusReadyForReview)
+	}
+	if got := statusByID[muxing]; got != StatusRunning {
+		t.Errorf("muxing job public status = %q, want %q", got, StatusRunning)
+	}
+
+	filtered := get("/api/sync/jobs?status=" + StatusReadyForReview)
+	if len(filtered.Items) != 1 || filtered.Items[0].ID != ready {
+		t.Errorf("?status=ready_for_review = %+v, want only job %d", filtered.Items, ready)
+	}
+	running := get("/api/sync/jobs?status=" + StatusRunning)
+	if len(running.Items) != 1 || running.Items[0].ID != muxing {
+		t.Errorf("?status=running = %+v, want only the muxing job %d", running.Items, muxing)
+	}
+}
+
+type queueJobsPayload struct {
+	Items []struct {
+		ID     int64  `json:"id"`
+		Status string `json:"status"`
+	} `json:"items"`
 }

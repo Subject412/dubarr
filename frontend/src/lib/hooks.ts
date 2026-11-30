@@ -27,6 +27,7 @@ import {
   type LogLevel,
   type LogsQuery,
   type LogsResponse,
+  type MuxQueueResponse,
   type QueueApproveResponse,
   type QueueIdentifyResponse,
   type QueueMatchResponse,
@@ -41,8 +42,8 @@ import {
   type VaultOrganiseScope,
   type VaultPlanResponse,
   type VaultResponse,
+  type WatchFileAssignment,
   type WatchFilesResponse,
-  type WatchOptions,
 } from './api'
 import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
 
@@ -61,6 +62,8 @@ export const queryKeys = {
    */
   syncJobsList: (status?: SyncJobStatus) => ['sync', 'jobs', 'list', status ?? 'all'] as const,
   syncJob: (id: number) => ['sync', 'jobs', id] as const,
+  /** The Mux Queue read; every start or dismiss invalidates it as one key. */
+  muxQueue: ['sync', 'queue'] as const,
   browse: (path: string) => ['browse', path] as const,
   librarySearch: (q: string) => ['library', 'search', q] as const,
   /** Prefix `['library','health']`; the Library page invalidates it as one key. */
@@ -235,30 +238,20 @@ export function useLibraryMovie(id: number): UseQueryResult<LibraryMovieResource
 
 /**
  * The Donor Queue listing: every media file currently in the Watch Folder,
- * joined to its candidate row when the scanner has recorded one.
+ * joined to its candidate row when the scanner has recorded one. `assignments`
+ * are the operator's in-flight language picks, sent as `?assign=…` so the
+ * server recomputes the verdict; the key carries them, and the previous page
+ * stays on screen while the recomputed read is in flight.
  */
-export function useWatchFiles(): UseQueryResult<WatchFilesResponse> {
+export function useWatchFiles(
+  assignments?: WatchFileAssignment[],
+): UseQueryResult<WatchFilesResponse> {
+  const assigned = (assignments?.length ?? 0) > 0
   return useQuery({
-    queryKey: queryKeys.watchFiles,
-    queryFn: api.watchFiles,
+    queryKey: assigned ? [...queryKeys.watchFiles, 'assign', assignments] : queryKeys.watchFiles,
+    queryFn: () => api.watchFiles(assignments),
+    placeholderData: (previous) => previous,
     staleTime: 5_000,
-  })
-}
-
-/**
- * Saves the Watch Folder's process mode. The settings decoder is strict, so the
- * caller passes the complete `watch.options` section (cadence + stability +
- * mode); the returned envelope replaces the settings cache and the donor list is
- * invalidated because a reload should re-read the same stored value.
- */
-export function useSaveWatchOptions(): UseMutationResult<SettingsEnvelope, Error, WatchOptions> {
-  const client = useQueryClient()
-  return useMutation({
-    mutationFn: (section) => api.saveSettings({ 'watch.options': section }),
-    onSuccess: (data) => {
-      client.setQueryData(queryKeys.settings, data)
-      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
-    },
   })
 }
 
@@ -345,6 +338,71 @@ export function useCreateSyncJob(): UseMutationResult<SyncJob, Error, CreateSync
   })
 }
 
+/**
+ * The Mux Queue lists every job that has not finished yet. Poll while a row is
+ * still moving: a start records a durable request and the row still reads
+ * `ready_for_review` until the worker claims it, so without the poll the page
+ * would keep offering a button the server would now refuse.
+ *
+ * A row that only waits — `failed`, `held`, `completed`, `cancelled` — does not
+ * change on its own, so polling stops there. An empty list is the exception: it
+ * still polls slowly so an open page picks up a job that parks in the queue.
+ */
+const liveQueueStates = new Set(['queued', 'analyzing', 'ready_for_review', 'muxing'])
+const liveQueuePollMs = 3_000
+const emptyQueuePollMs = 12_000
+
+/** The Mux Queue poll policy; pure so the interval is testable without timers. */
+export function muxQueuePollInterval(data?: MuxQueueResponse): number | false {
+  const items = data?.items ?? []
+  if (items.length === 0) return emptyQueuePollMs
+  return items.some((item) => liveQueueStates.has(item.state)) ? liveQueuePollMs : false
+}
+
+/** The Mux Queue read: five live states plus undismissed failed, oldest first. */
+export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
+  return useQuery({
+    queryKey: queryKeys.muxQueue,
+    queryFn: api.muxQueue,
+    staleTime: 5_000,
+    refetchInterval: (query) => muxQueuePollInterval(query.state.data),
+  })
+}
+
+/**
+ * Records the durable start request for a parked job and re-reads the queue so
+ * the row reflects the state the server now reports. A refused start surfaces
+ * as the mutation's error; the row itself is not guessed forward.
+ */
+export function useStartMux(): UseMutationResult<
+  { id: number; requested: boolean },
+  Error,
+  number
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.startMuxJob(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    },
+  })
+}
+
+/** Acknowledges a failed job; the refetched queue no longer lists it. */
+export function useDismissSyncJob(): UseMutationResult<
+  { id: number; dismissed: boolean },
+  Error,
+  number
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.dismissSyncJob(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    },
+  })
+}
+
 export type ApproveQueueVariables = {
   id: number
   /** The explicit donor track selection; the server re-validates every entry. */
@@ -378,6 +436,20 @@ export function useRejectQueueItem(): UseMutationResult<QueueTransition, Error, 
   const client = useQueryClient()
   return useMutation({
     mutationFn: (id) => api.rejectQueueItem(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    },
+  })
+}
+
+/**
+ * Acknowledges a failed donor row. Dismissal is not a status move — the row
+ * stays failed with its error — so the next listing simply omits it.
+ */
+export function useDismissQueueItem(): UseMutationResult<QueueTransition, Error, number> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.dismissQueueItem(id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
     },

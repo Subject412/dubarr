@@ -60,7 +60,7 @@ type ExtractionHistoryRow struct {
 	Status        ImportStatus // completed | failed
 	DonorFilename string
 	MediaTitle    string
-	MediaType     string
+	MediaType     string // movie | series; historyMediaType maps arr's episode
 	Year          int
 	Season        *int
 	Episode       *int
@@ -68,7 +68,8 @@ type ExtractionHistoryRow struct {
 	TrackCount    int
 	ErrorMessage  string
 	CreatedAt     string
-	// FinishedAt is updated_at, the terminal write.
+	// FinishedAt is updated_at: the terminal write, or the dismissal write when
+	// a failed extraction was dismissed — never a separate finished timestamp.
 	FinishedAt string
 }
 
@@ -95,7 +96,10 @@ type MuxHistoryRow struct {
 	Reason              string
 	OriginDonorFilename string
 	CreatedAt           string
-	FinishedAt          string
+	// FinishedAt is updated_at, the terminal write — except for a dismissed
+	// failed job, whose dismissal bumps updated_at, so the stamp is the
+	// dismissal write rather than the failure.
+	FinishedAt string
 }
 
 // ExtractionHistoryPage and MuxHistoryPage are one keyset page. NextBeforeID is
@@ -224,7 +228,7 @@ func (s *Store) ListExtractionHistory(ctx context.Context, q HistoryQuery) (Extr
 			// matched: the ledger keeps the event, identified by its file.
 			row.MediaTitle = row.DonorFilename
 		}
-		row.MediaType = mediaType.String
+		row.MediaType = historyMediaType(mediaType.String)
 		row.Year = int(year.Int64)
 		if season.Valid {
 			v := int(season.Int64)
@@ -238,8 +242,11 @@ func (s *Store) ListExtractionHistory(ctx context.Context, q HistoryQuery) (Extr
 			row.Languages = splitHistoryLanguages(langsRaw.String)
 			row.TrackCount = int(archivedTracks)
 		} else {
-			// Pre-0012 (no import_queue_id backlink) or an archive-only row:
-			// report the selection that was attempted, never a guessed language.
+			// No linked archive: a pre-0012 row (no import_queue_id backlink) or
+			// a completed row whose vault tracks were since trashed. The store
+			// cannot tell the two apart here, so a completed row can fall back
+			// to the selection it attempted and over-report. Report that
+			// selection, never a guessed language.
 			row.Languages, row.TrackCount = selectionHistoryLanguages(selection.String)
 		}
 		items = append(items, row)
@@ -388,9 +395,27 @@ func splitHistoryLanguages(raw string) []string {
 	return out
 }
 
+// historyMediaType maps the arr cache vocabulary onto the History wire
+// vocabulary. arr_library_cache says `movie` or `episode`; vault_media — and so
+// every mux row — says `movie` or `series`, and the UI keys its SxxEyy label on
+// `series`. The translation lives at the one place the two vocabularies meet, so
+// neither the API layer nor the client has to know both spellings.
+func historyMediaType(arrMediaType string) string {
+	if arrMediaType == "episode" {
+		return "series"
+	}
+	return arrMediaType
+}
+
 // selectionHistoryLanguages is the pre-0012 fallback: the distinct languages the
 // approval asked for, in selection order. A malformed selection yields no
 // language and a zero count, never a guessed one.
+//
+// It cannot tell an old row from a completed row whose vault tracks were later
+// trashed: neither has a linked audio_tracks row, and nothing else records which
+// case it is. A completed row therefore reports the selection it attempted,
+// which can over-report what it actually archived. Callers must treat the
+// archived track count (zero here) as the honest signal.
 func selectionHistoryLanguages(raw string) ([]string, int) {
 	tracks := decodeImportTrackSelection(raw)
 	langs := []string{}

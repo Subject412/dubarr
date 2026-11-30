@@ -489,6 +489,46 @@ func TestHistoryExtractionPayload(t *testing.T) {
 	}
 }
 
+// TestHistoryExtractionEpisodeMediaTypeIsSeries pins the wire vocabulary: an
+// extraction matched to a Sonarr episode is served as `series`, the same word a
+// mux row uses, so the UI labels it SxxEyy instead of falling back to a year.
+// arr's own `episode` never reaches the wire.
+func TestHistoryExtractionEpisodeMediaTypeIsSeries(t *testing.T) {
+	f := newHistoryFixture(t)
+	cache := f.seedEpisodeCache(t, 2001, 9, 3, 4)
+	episode := f.seedExtraction(t, "The.Office.S03E04.mkv", store.ImportCompleted, cache, "")
+	movie := f.seedExtraction(t, "Shrek.donor.mkv", store.ImportCompleted, f.libID, "")
+
+	rec := historyGet(t, f.mux, "/api/history/extractions")
+	if body := rec.Body.String(); strings.Contains(body, `"media_type":"episode"`) {
+		t.Fatalf("extraction payload still speaks the arr vocabulary: %s", body)
+	}
+	page := decodeHistory[ExtractionHistoryItem](t, rec)
+	byID := map[int64]ExtractionHistoryItem{}
+	for _, item := range page.Items {
+		byID[item.ID] = item
+	}
+
+	got, ok := byID[episode]
+	if !ok {
+		t.Fatalf("episode extraction %d is not in %v", episode, page.Items)
+	}
+	if got.MediaType != "series" {
+		t.Errorf("episode extraction media_type = %q, want series (not episode, not movie)", got.MediaType)
+	}
+	if got.SeasonNumber == nil || *got.SeasonNumber != 3 ||
+		got.EpisodeNumber == nil || *got.EpisodeNumber != 4 {
+		t.Errorf("episode extraction coordinates = %v/%v, want season 3 episode 4",
+			got.SeasonNumber, got.EpisodeNumber)
+	}
+	if got.MediaTitle != "Series" {
+		t.Errorf("episode extraction title = %q, want Series", got.MediaTitle)
+	}
+	if gotMovie := byID[movie]; gotMovie.MediaType != "movie" {
+		t.Errorf("movie extraction media_type = %q, want movie unchanged", gotMovie.MediaType)
+	}
+}
+
 // TestHistoryPaginationContract is test group 4: next_before_id is the last
 // returned id, following it yields the next page, and a complete page carries
 // no cursor at all.

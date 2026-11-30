@@ -9,7 +9,9 @@ import { arrConnection, jsonResponse, libraryRootsResponse, renderWithProviders 
 const finishedAt = '2026-11-30 10:00:00'
 const createdAt = '2026-11-30 09:55:00'
 
-/** One terminal extraction row; overrides keep each fixture about its field. */
+/** One terminal extraction row; overrides keep each fixture about its field.
+ * `media_type` is the History wire vocabulary, `movie | series` — never arr's
+ * `episode`, which the backend maps to `series` before it is served. */
 function extractionItem(
   overrides: Partial<ExtractionHistoryItem> = {},
 ): ExtractionHistoryItem {
@@ -220,9 +222,17 @@ describe('History rows', () => {
       error_message: 'mkvmerge: boom',
       reason: 'mkvmerge: boom',
     })
+    // A recorded zero precision is a real result: the verdict is present, so the
+    // `±` suffix stays instead of being read as "no analysis".
+    const zeroPrecisionMux = muxItem({
+      id: 10,
+      calculated_offset_ms: 40,
+      verdict: 'unreliable',
+      precision_ms: 0,
+    })
     const { fetchMock } = historyFetch({
       extractions: () => ({ body: pageOf([extractionItem(), failedExtraction]) }),
-      muxes: () => ({ body: pageOf([muxItem(), driftingMux, failedMux]) }),
+      muxes: () => ({ body: pageOf([muxItem(), driftingMux, failedMux, zeroPrecisionMux]) }),
     })
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<HistoryPage />)
@@ -238,7 +248,10 @@ describe('History rows', () => {
     expect(extractionTime?.textContent).toMatch(/ago|just now/)
 
     const failed = within(extraction).getByTestId('extraction-row-3')
+    // The episode label comes from media_type `series` + coordinates, not the
+    // movie-style title fallback the arr vocabulary (`episode`) would produce.
     expect(within(failed).getByText('The Office S1E2')).toBeInTheDocument()
+    expect(within(failed).queryByText('The Office (2005)')).toBeNull()
     expect(within(failed).getByText('pl, en')).toBeInTheDocument()
     expect(within(failed).getByText('Failed')).toBeInTheDocument()
     expect(within(failed).getByText('ffmpeg: boom')).toBeInTheDocument()
@@ -264,6 +277,12 @@ describe('History rows', () => {
     const broken = within(muxes).getByTestId('mux-history-row-9')
     expect(within(broken).getByText('mkvmerge: boom')).toBeInTheDocument()
     expect(within(broken).getByText('Failed')).toBeInTheDocument()
+    // No verdict means no analysis, so the offset stands alone — no `± 0 ms`.
+    expect(within(broken).getByText('+0 ms')).toBeInTheDocument()
+
+    const zeroPrecision = within(muxes).getByTestId('mux-history-row-10')
+    expect(within(zeroPrecision).getByText('+40 ms ± 0 ms')).toBeInTheDocument()
+    expect(within(zeroPrecision).getByText('unreliable')).toBeInTheDocument()
   })
 })
 
@@ -347,6 +366,24 @@ describe('History arr links', () => {
     expect(
       screen.getByText(/Renames and file moves are recorded in Radarr's and Sonarr's own History/),
     ).toBeInTheDocument()
+  })
+
+  it('does not claim no connection while the connection list is still loading', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname === '/api/settings/arr') {
+        // Never settles: the page must not guess "nothing saved" mid-flight.
+        return new Promise<Response>(() => {})
+      }
+      if (url.pathname.startsWith('/api/history/')) return jsonResponse(pageOf([]))
+      return jsonResponse({ error: 'not found' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />)
+
+    expect(await screen.findByText('No extractions yet')).toBeInTheDocument()
+    expect(screen.queryByTestId('arr-history-unset')).toBeNull()
+    expect(screen.queryByTestId('arr-history-links')).toBeNull()
   })
 
   it('shows the Settings sentence and no dead link when no connection is saved', async () => {

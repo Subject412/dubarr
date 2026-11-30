@@ -89,7 +89,9 @@ export function HistoryPage() {
             </div>
           ))}
         </div>
-      ) : (
+      ) : connections.isSuccess ? (
+        // A settled, empty list means "nothing saved". While the query is still
+        // loading, telling the operator to connect an arr would be a lie.
         <div className="rounded-xl border border-ink-800 bg-ink-900 px-4 py-3">
           <p className="text-sm text-zinc-400" data-testid="arr-history-unset">
             Connect Radarr or Sonarr in{' '}
@@ -99,7 +101,7 @@ export function HistoryPage() {
             to open their own History.
           </p>
         </div>
-      )}
+      ) : null}
 
       <div role="tablist" aria-label="History views" className="flex gap-1 border-b border-ink-800">
         {tabs.map((entry) => (

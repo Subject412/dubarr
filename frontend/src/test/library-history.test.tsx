@@ -57,6 +57,9 @@ function seriesResource(overrides: Partial<LibrarySeriesResource> = {}): Library
   }
 }
 
+/** One terminal extraction row; overrides keep each fixture about its field.
+ * `media_type` is the History wire vocabulary, `movie | series` — never arr's
+ * `episode`, which the backend maps to `series` before it is served. */
 function extractionItem(overrides: Partial<ExtractionHistoryItem> = {}): ExtractionHistoryItem {
   return {
     id: 3,
@@ -263,7 +266,10 @@ describe('per-file history on a Sonarr series', () => {
 
     const extraction = await screen.findByRole('tabpanel', { name: 'Audio extraction' })
     const extractionRow = await within(extraction).findByTestId('extraction-row-11')
+    // `series` + coordinates produce SxxEyy; `episode` would fall back to the
+    // movie-style year label the backend no longer emits for an extraction.
     expect(within(extractionRow).getByText('The Office S3E4')).toBeInTheDocument()
+    expect(within(extractionRow).queryByText('The Office (2005)')).toBeNull()
 
     await waitFor(() => {
       const urls = historyRequests(calls, '/api/history/extractions')
@@ -282,6 +288,7 @@ describe('per-file history on a Sonarr series', () => {
     const muxes = screen.getByRole('tabpanel', { name: 'Media muxing' })
     const muxRow = await within(muxes).findByTestId('mux-history-row-12')
     expect(within(muxRow).getByText('The Office S3E4')).toBeInTheDocument()
+    expect(within(muxRow).queryByText('The Office (2005)')).toBeNull()
     expect(within(muxRow).getByText('The.Office.S03E04.mkv')).toBeInTheDocument()
   })
 })

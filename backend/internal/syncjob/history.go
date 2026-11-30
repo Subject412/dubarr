@@ -33,7 +33,10 @@ type ExtractionHistoryItem struct {
 	TrackCount    int      `json:"track_count"`
 	ErrorMessage  string   `json:"error_message,omitempty"`
 	CreatedAt     string   `json:"created_at"`
-	FinishedAt    string   `json:"finished_at"`
+	// FinishedAt is the row's updated_at: the terminal write, or the dismissal
+	// write when a failed extraction was dismissed. The JSON name stays
+	// finished_at — it is the last write, not always the finish.
+	FinishedAt string `json:"finished_at"`
 }
 
 // MuxHistoryItem is one row of GET /api/history/muxes: one sync job that
@@ -58,7 +61,9 @@ type MuxHistoryItem struct {
 	Reason              string  `json:"reason"`
 	OriginDonorFilename string  `json:"origin_donor_filename,omitempty"`
 	CreatedAt           string  `json:"created_at"`
-	FinishedAt          string  `json:"finished_at"`
+	// FinishedAt is the row's updated_at, on the same terms as the extraction
+	// row: a dismissed failed job stamps the dismissal write.
+	FinishedAt string `json:"finished_at"`
 }
 
 // HistoryPage is one keyset page. NextBeforeID is omitted when the page is the

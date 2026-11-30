@@ -51,9 +51,10 @@ function signedMs(value: number): string {
   return `${rounded < 0 ? '−' : '+'}${Math.abs(rounded)} ms`
 }
 
-/** A pre-analysis row has no precision, so it shows the offset alone. */
-function precisionLabel(ms: number): string {
-  if (!(ms > 0)) return ''
+/** A pre-analysis row has no verdict, so it shows the offset alone. A verdict
+ * means the analysis produced a precision — zero included, so `± 0 ms` stays. */
+function precisionLabel(verdict: string, ms: number): string {
+  if (!verdict) return ''
   return ` ± ${Number.isInteger(ms) ? ms : ms.toFixed(1)} ms`
 }
 
@@ -200,7 +201,7 @@ export function MuxHistoryRow({ item }: { item: MuxHistoryItem }) {
       <td className="py-3 pr-3 text-sm text-zinc-300">{languageLabel(item)}</td>
       <td className="py-3 pr-3 font-mono text-xs text-zinc-300">
         {signedMs(item.calculated_offset_ms)}
-        {precisionLabel(item.precision_ms)}
+        {precisionLabel(item.verdict, item.precision_ms)}
       </td>
       <td className="py-3 pr-3">{verdict ? <Badge tone={verdict.tone}>{verdict.label}</Badge> : '—'}</td>
       <td className="py-3 pr-3">

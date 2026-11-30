@@ -11,6 +11,70 @@ change.
 
 _Nothing yet._
 
+## [0.8.0] - 2026-11-30
+
+A release about the two queues becoming the normal way through, and about
+Dubarr finally showing you what it has done.
+
+### Upgrade notes — read these three
+
+- **Muxing is manual by default.** `mux.options.process_mode` is new and
+  defaults to `manual`: analysis finishes, the job parks at **Ready to mux**,
+  and the mux runs when you start it in the Mux Queue. Set it to `automatic`
+  for the old one-pass behaviour.
+- **An untagged donor track must be named.** A track whose language is `und`
+  can no longer be approved silently: choose its language first, and that
+  language is what the vault stores and the muxed track carries. Changing a
+  track that already has a real tag now asks for confirmation.
+- **Non-Matroska donors work.** MP4/M4A dubs are extracted with ffmpeg instead
+  of failing with "not a valid Matroska file". Matroska donors are unchanged.
+
+### Queues
+
+- **The Donor Queue shows only work that needs you**: pending rows, failed rows
+  until you dismiss one, and files that just landed. Finished rows leave on
+  refresh; a dismissed failure keeps its error.
+- **A language picker on every untagged track**, with the row refetched as you
+  type, so the preview is what approval will do.
+- **A Mux Queue page** listing every job that has not finished: title,
+  language, `offset ± precision`, verdict and what it is waiting for. Start mux
+  only where the server would accept it, and a request survives a reload.
+- **Sync Studio is the experiment surface**, not the normal path: it names both
+  queues, links to the Mux Queue, and shows `Ready to mux` honestly.
+- A failed extraction can be requeued over the API, and its refusals arrive as
+  conflicts rather than server errors.
+
+### Library
+
+- **Root folders come from Radarr/Sonarr** instead of being typed by hand; the
+  pages say plainly that the mounts must match.
+- The Audio Library groups tracks per media folder, collapsed by default, and
+  drops the SHA-256 and "In place" columns. A row shows a badge only when it
+  needs attention.
+- **"Open in Radarr/Sonarr" opens the item**, not the product's home page: the
+  mirror now stores the title slug (migration `0014`).
+- The vault mirrors the arr's folder tree, and a donor is paired to its library
+  entry by the arr's own id rather than filename markers.
+
+### History
+
+- **One History page** with two ledgers, **Audio extraction** and **Media
+  muxing**, newest first, paged by keyset. It is read-only: start and dismiss
+  stay on the queues.
+- **Per-file history** on every Radarr/Sonarr detail page.
+- Renames and location changes are not Dubarr's history and are not mirrored;
+  the page links to the arr for those.
+
+### Fixes
+
+- Vault robustness from the #185 review: no half-written archives, honest
+  refusals, and a clear answer when a file disappears mid-job.
+- One typed lifecycle per queue and per sync job; a finished row cannot be moved
+  again, and the report is written in the same transaction as the status.
+- Settings no longer strands you when a link blocks navigation.
+- A donor the extractor cannot read reports why, naming the file.
+
+
 ## [0.7.0] - 2026-11-28
 
 A release about the library saying what it means at a glance, and about the

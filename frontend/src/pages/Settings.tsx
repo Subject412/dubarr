@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import type {
-  ArrOptions,
+  ArrRadarrOptions,
+  ArrSonarrOptions,
   AudioOptions,
   LanguagesPolicy,
   MuxOptions,
@@ -25,6 +26,7 @@ import {
   resolveSettingsSectionKey,
   SETTINGS_SECTIONS,
   settingsSection,
+  settingsSectionAlias,
   settingsSectionId,
   settingsSectionKeyFromId,
   type SettingsSectionKey,
@@ -179,36 +181,54 @@ type MuxSectionDraft = {
   paths: StoragePaths
 }
 
-function Section<T extends object>({
-  sectionKey,
-  value,
-  save,
-  onSaved,
-  onDirtyChange,
-  errorInBody = false,
-  children,
-}: {
+type SectionFormProps<T extends object> = {
   sectionKey: SettingsKey
   value: T
   save: (key: SettingsKey, value: T) => Promise<unknown>
   /** Runs after a successful save with the saved and pre-save values. */
   onSaved?: (saved: T, previous: T) => void
   /**
-   * Reports the card's dirty transitions to the page, which aggregates them
+   * Reports the form's dirty transitions to the page, which aggregates them
    * into one unsaved-changes flag. Only real transitions are reported — never a
-   * mirrored `dirty` effect — so a save elsewhere cannot clear this card's key.
+   * mirrored `dirty` effect — so a save elsewhere cannot clear this form's key.
    */
   onDirtyChange?: (sectionKey: SettingsKey, dirty: boolean) => void
   /**
-   * Hand the save error to the card body (a third `children` argument) instead
+   * Hand the save error to the form body (a third `children` argument) instead
    * of rendering the generic alert below the form, for editors that place the
    * server's message beside the control it rejected.
    */
   errorInBody?: boolean
+  /** Visible and accessible label of the Save control; defaults to the card. */
+  saveLabel?: string
   children: (draft: T, update: (patch: Partial<T>) => void, error: string) => ReactNode
+}
+
+type SectionChrome = { actions: ReactNode; body: ReactNode }
+
+/**
+ * The draft/save/dirty state of one settings section, with no Card of its own.
+ * `Section` wraps it in the one Card a registry entry owns; the Radarr and
+ * Sonarr cards host a second form inside their existing Card (their options
+ * section), so one card can carry two independently saved sections without a
+ * nested card or a second title.
+ */
+export function SectionForm<T extends object>({
+  sectionKey,
+  value,
+  save,
+  onSaved,
+  onDirtyChange,
+  errorInBody = false,
+  saveLabel,
+  children,
+  renderChrome,
+}: SectionFormProps<T> & {
+  /** Places the actions and the body; without it both render inline. */
+  renderChrome?: (chrome: SectionChrome) => ReactNode
 }) {
   const [draft, setDraft] = useState<T>(value)
-  const { title, description } = settingsSection(sectionKey)
+  const { title } = settingsSection(sectionKey)
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [error, setError] = useState('')
   const [dirty, setDirty] = useState(false)
@@ -246,35 +266,58 @@ function Section<T extends object>({
     }
   }
 
+  const actions = (
+    <>
+      {status === 'saved' && <Badge tone="success">saved</Badge>}
+      <Button
+        size="sm"
+        variant="secondary"
+        onClick={() => void onSave()}
+        disabled={status === 'saving'}
+        aria-label={saveLabel ?? `Save ${title}`}
+      >
+        {status === 'saving' ? 'Saving…' : (saveLabel ?? 'Save section')}
+      </Button>
+    </>
+  )
+
+  const body = (
+    <div className="space-y-4">
+      {children(draft, update, status === 'error' ? error : '')}
+      {status === 'error' && !errorInBody && <Alert>{error}</Alert>}
+    </div>
+  )
+
+  if (renderChrome) return renderChrome({ actions, body })
+
   return (
-    <Card
-      id={settingsSectionId(sectionKey)}
-      title={title}
-      description={description}
-      actions={
-        <>
-          {status === 'saved' && <Badge tone="success">saved</Badge>}
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => void onSave()}
-            disabled={status === 'saving'}
-            aria-label={`Save ${title}`}
-          >
-            {status === 'saving' ? 'Saving…' : 'Save section'}
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        {children(draft, update, status === 'error' ? error : '')}
-        {status === 'error' && !errorInBody && <Alert>{error}</Alert>}
-      </div>
-    </Card>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>
+      {body}
+    </div>
   )
 }
 
-function NumberField({
+function Section<T extends object>(props: SectionFormProps<T>) {
+  const { title, description } = settingsSection(props.sectionKey)
+  return (
+    <SectionForm
+      {...props}
+      renderChrome={({ actions, body }) => (
+        <Card
+          id={settingsSectionId(props.sectionKey)}
+          title={title}
+          description={description}
+          actions={actions}
+        >
+          {body}
+        </Card>
+      )}
+    />
+  )
+}
+
+export function NumberField({
   label,
   value,
   onChange,
@@ -457,11 +500,15 @@ export function SettingsPage() {
     () => new Set(),
   )
   const markSectionDirty = useCallback((key: SettingsSectionKey, dirty: boolean) => {
+    // An options form reports its own section (`arr.radarr.options`); its
+    // alias names the card whose anchor and unsaved flag it belongs to, so a
+    // dirty options draft lights the product card, not an unrendered key.
+    const sectionKey = settingsSectionAlias(key) ?? key
     setDirtySections((current) => {
-      if (current.has(key) === dirty) return current
+      if (current.has(sectionKey) === dirty) return current
       const next = new Set(current)
-      if (dirty) next.add(key)
-      else next.delete(key)
+      if (dirty) next.add(sectionKey)
+      else next.delete(sectionKey)
       return next
     })
   }, [])
@@ -535,6 +582,25 @@ export function SettingsPage() {
         (data?.['languages.policy'] as LanguagesPolicy | undefined) ??
           DEFAULTS['languages.policy'],
       ),
+    [data],
+  )
+
+  // The Radarr/Sonarr options forms live inside the product cards. A section
+  // served from a pre-0.9 row may omit the toggle; the shipped default is
+  // merged in so the switch is never undefined, and the memo keeps the identity
+  // stable so SectionForm only re-seeds on a real server change.
+  const radarrOptions = useMemo<ArrRadarrOptions>(
+    () => ({
+      ...DEFAULTS['arr.radarr.options'],
+      ...(data?.['arr.radarr.options'] as Partial<ArrRadarrOptions> | undefined),
+    }),
+    [data],
+  )
+  const sonarrOptions = useMemo<ArrSonarrOptions>(
+    () => ({
+      ...DEFAULTS['arr.sonarr.options'],
+      ...(data?.['arr.sonarr.options'] as Partial<ArrSonarrOptions> | undefined),
+    }),
     [data],
   )
 
@@ -1072,24 +1138,18 @@ export function SettingsPage() {
             )}
           </Section>
 
-          <ArrConnectionSection kind="radarr" onDirtyChange={arrDirtyHandlers.radarr} />
-          <ArrConnectionSection kind="sonarr" onDirtyChange={arrDirtyHandlers.sonarr} />
-
-          <Section<ArrOptions>
-            sectionKey="arr.options"
-            value={(data['arr.options'] as ArrOptions) ?? DEFAULTS['arr.options']}
-            save={save}
-            {...dirtyProps}
-          >
-            {(draft, update) => (
-              <NumberField
-                label="Poll interval (s)"
-                value={draft.poll_interval_sec}
-                onChange={(poll_interval_sec) => update({ poll_interval_sec })}
-                help={settingsHelp('arr.options', 'poll_interval_sec')}
-              />
-            )}
-          </Section>
+          <ArrConnectionSection
+            kind="radarr"
+            optionsKey="arr.radarr.options"
+            optionsValue={radarrOptions}
+            onDirtyChange={arrDirtyHandlers.radarr}
+          />
+          <ArrConnectionSection
+            kind="sonarr"
+            optionsKey="arr.sonarr.options"
+            optionsValue={sonarrOptions}
+            onDirtyChange={arrDirtyHandlers.sonarr}
+          />
         </div>
       )}
 

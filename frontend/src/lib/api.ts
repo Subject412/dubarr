@@ -209,8 +209,25 @@ export type WatchOptions = {
   process_mode: WatchProcessMode
 }
 
-export type ArrOptions = {
+/**
+ * `arr.radarr.options`: the Radarr poll cadence and whether an unmonitored
+ * movie is listed. A movie is one unit, so hiding it only takes it out of the
+ * Library list; the hidden count on the movies envelope keeps the omission
+ * visible (ADR-0023).
+ */
+export type ArrRadarrOptions = {
   poll_interval_sec: number
+  hide_unmonitored_movies: boolean
+}
+
+/**
+ * `arr.sonarr.options`: the Sonarr poll cadence and whether an episode whose
+ * own monitored flag is false is listed. The series is always listed; only its
+ * episodes are filtered, and only by their own flag.
+ */
+export type ArrSonarrOptions = {
+  poll_interval_sec: number
+  hide_unmonitored_episodes: boolean
 }
 
 /** Supported *arr applications; also the `{kind}` path segment on the API. */
@@ -275,7 +292,10 @@ export type DubarrSettings = {
   'mux.options': MuxOptions
   'audio.options': AudioOptions
   'watch.options': WatchOptions
-  'arr.options': ArrOptions
+  // One product, one options section: writing an arr field under the other
+  // product is a strict-decode error server-side (0.9).
+  'arr.radarr.options': ArrRadarrOptions
+  'arr.sonarr.options': ArrSonarrOptions
   'vault.naming': VaultNaming
 }
 

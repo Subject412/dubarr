@@ -5,6 +5,9 @@ import type {
   ArrConnectionKind,
   ArrConnectionPayload,
   ArrConnectionTestPayload,
+  ArrRadarrOptions,
+  ArrSonarrOptions,
+  SettingsKey,
 } from '../lib/api'
 import {
   arrDiagnosticsLine,
@@ -18,10 +21,12 @@ import {
   useArrConnections,
   useDeleteArrConnection,
   useSaveArrConnection,
+  useSaveSettings,
   useTestArrConnection,
 } from '../lib/hooks'
 import { settingsHelp } from '../lib/settings-help'
 import { settingsSection, settingsSectionId } from '../lib/settings-sections'
+import { NumberField, SectionForm } from '../pages/Settings'
 import { ArrRoots } from './ArrRoots'
 import { Alert, Badge, Button, Card, Field, Input, Toggle } from './ui'
 
@@ -386,21 +391,49 @@ export function ArrConnectionsPanel({
 }
 
 /**
- * One kind's Settings card: the connection form plus the root folders the arr
- * reports. The two kinds are separate sections (`arr.radarr`, `arr.sonarr`),
- * each with its own dirty flag, so editing one never marks the other unsaved.
+ * One kind's Settings card: the connection form, the root folders the arr
+ * reports, and — below them — that product's options section
+ * (`arr.radarr.options` / `arr.sonarr.options`). The two forms save
+ * independently: the connection through the masked arr endpoint, the options
+ * through the generic settings envelope, so neither write can carry the
+ * other's key.
  */
 export function ArrConnectionSection({
   kind,
+  optionsKey,
+  optionsValue,
   onDirtyChange,
 }: {
   kind: ArrConnectionKind
+  /** The product's own options section; the retired shared key never appears. */
+  optionsKey: 'arr.radarr.options' | 'arr.sonarr.options'
+  /** Its served value, already merged with the shipped defaults. */
+  optionsValue: ArrRadarrOptions | ArrSonarrOptions
   onDirtyChange?: (dirty: boolean) => void
 }) {
   const { title, description } = settingsSection(`arr.${kind}`)
   const connections = useArrConnections()
+  const saveSettings = useSaveSettings()
+  const [connectionDirty, setConnectionDirty] = useState(false)
+  const [optionsDirty, setOptionsDirty] = useState(false)
+
+  // One unsaved flag per card, OR-ed from its two independently saved sections:
+  // saving the connection must not clear a dirty options draft, and saving the
+  // options must not clear a dirty connection.
+  useEffect(() => {
+    onDirtyChange?.(connectionDirty || optionsDirty)
+  }, [connectionDirty, optionsDirty, onDirtyChange])
+
+  // The options form saves only its own section through the generic envelope;
+  // the connection save below never sends this key.
+  const saveOptions = (key: SettingsKey, value: object) =>
+    saveSettings.mutateAsync({ [key]: value })
+
   // Be tolerant of a proxy/mocked body without `instances`, as the panel is.
   const instances = Array.isArray(connections.data?.instances) ? connections.data.instances : []
+  const radarr = kind === 'radarr'
+  const hideField = radarr ? 'hide_unmonitored_movies' : 'hide_unmonitored_episodes'
+  const hideLabel = radarr ? 'Hide unmonitored movies' : 'Hide unmonitored episodes'
 
   return (
     <Card id={settingsSectionId(`arr.${kind}`)} title={title} description={description}>
@@ -409,9 +442,46 @@ export function ArrConnectionSection({
         <ArrConnectionCard
           kind={kind}
           connection={instances.find((candidate) => candidate.kind === kind)}
-          onDirtyChange={onDirtyChange}
+          onDirtyChange={setConnectionDirty}
         />
         <ArrRoots kind={kind} />
+        <div className="border-t border-ink-800 pt-4">
+          <SectionForm
+            sectionKey={optionsKey}
+            value={optionsValue}
+            save={saveOptions}
+            saveLabel="Save options"
+            onDirtyChange={(_key, dirty) => setOptionsDirty(dirty)}
+          >
+            {(draft, update) => (
+              <>
+                <NumberField
+                  label="Poll interval (s)"
+                  value={draft.poll_interval_sec}
+                  onChange={(poll_interval_sec) => update({ poll_interval_sec })}
+                  min={30}
+                  max={86400}
+                  boundsMessage="Poll interval must be between 30 and 86400 seconds."
+                  help={settingsHelp(optionsKey, 'poll_interval_sec')}
+                />
+                <Toggle
+                  label={hideLabel}
+                  help={settingsHelp(optionsKey, hideField)}
+                  checked={
+                    radarr
+                      ? (draft as ArrRadarrOptions).hide_unmonitored_movies
+                      : (draft as ArrSonarrOptions).hide_unmonitored_episodes
+                  }
+                  onChange={(next) =>
+                    radarr
+                      ? update({ hide_unmonitored_movies: next })
+                      : update({ hide_unmonitored_episodes: next })
+                  }
+                />
+              </>
+            )}
+          </SectionForm>
+        </div>
       </div>
     </Card>
   )

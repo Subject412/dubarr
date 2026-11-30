@@ -148,18 +148,37 @@ export function libraryItemHref(kind: LibraryKind, id: number): string {
   return `/library/${kind}/${id}`
 }
 
+/**
+ * The tab/summary name for the "" bucket: titles whose arr `path` matches none
+ * of the root folders the arr declares. It is a configuration fact, not lost
+ * data — the arr still holds the path, it just sits outside every root.
+ */
+export const OUTSIDE_ROOTS_LABEL = "Outside the arr's root folders"
+
 /** A root's tab name: its last segment, or the honest name of the "" bucket. */
 export function rootDisplayName(path: string): string {
-  return path === '' ? 'No root folder recorded' : (basename(path) || path)
+  return path === '' ? OUTSIDE_ROOTS_LABEL : (basename(path) || path)
+}
+
+/**
+ * The one line above the outside-roots tab: its title count and the causes an
+ * operator can act on. Deliberately not a failure message — the sync did its
+ * job; the arr's root folder and the mirrored paths disagree.
+ */
+export function outsideRootsMessage(kind: LibraryKind, titles: number): string {
+  const product = kind === 'radarr' ? 'Radarr' : 'Sonarr'
+  const noun = kind === 'radarr' ? (titles === 1 ? 'movie' : 'movies') : 'series'
+  const verb = titles === 1 ? 'matches' : 'match'
+  return `${titles} ${noun} ${verb} no root folder ${product} reports — the root folder changed in the arr, the mount moved, or the library was restored from another instance.`
 }
 
 /**
  * A root a tab must flag: not mounted here, or no longer reported by the arr.
  *
  * The "" bucket is neither. It is not a folder at all — it holds titles whose
- * root the last sync never recorded (legacy rows, or a path that matched no
- * root) — so nothing can be mounted at it and it was never reported. Flagging it
- * would read as a broken mount and point the operator at a path to fix.
+ * arr path matches none of the declared roots — so nothing can be mounted at it
+ * and it was never reported. Flagging it would read as a broken mount and point
+ * the operator at a path to fix.
  */
 export function rootNeedsAttention(root: LibraryRoot): boolean {
   if (root.path === '') return false
@@ -231,7 +250,7 @@ export function noRootsMessage(kind: LibraryKind): string {
 export function emptyRootMessage(kind: LibraryKind, path: string): string {
   const noun = kind === 'radarr' ? 'movies' : 'series'
   return path === ''
-    ? `No ${noun} without a recorded root folder`
+    ? `No ${noun} outside the arr's root folders`
     : `No ${noun} under this root folder`
 }
 

@@ -16,7 +16,7 @@ export function RootTabs({
   onSelect,
 }: {
   roots: LibraryRoot[]
-  /** The selected root's path; "" is the no-recorded-root bucket. */
+  /** The selected root's path; "" is the outside-roots bucket. */
   selected: string
   onSelect: (path: string) => void
 }) {
@@ -38,7 +38,7 @@ export function RootTabs({
             title={
               flagged
                 ? `${root.path || 'No root folder recorded'} — ${rootAttentionReason(root)}`
-                : root.path || 'Titles whose root folder the last sync did not record'
+                : root.path || 'Titles whose path matches none of the root folders the arr reports'
             }
             onClick={() => onSelect(root.path)}
             className={cn(

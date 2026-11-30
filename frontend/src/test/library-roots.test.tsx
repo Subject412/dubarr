@@ -131,7 +131,7 @@ describe('root attention (#194)', () => {
     const bucket = libraryRoot({ path: '', visible: false, stale: true, titles: 3 })
     expect(rootNeedsAttention(bucket)).toBe(false)
     expect(rootAttentionReason(bucket)).toBe('')
-    expect(rootDisplayName(bucket.path)).toBe('No root folder recorded')
+    expect(rootDisplayName(bucket.path)).toBe("Outside the arr's root folders")
   })
 
   it('still flags a real folder that is not mounted or no longer reported', () => {
@@ -157,7 +157,7 @@ describe('Settings roots panel (#194)', () => {
     })
     renderWithProviders(<ArrRoots kind="radarr" />)
 
-    expect(await screen.findByText('No root folder recorded')).toBeInTheDocument()
+    expect(await screen.findByText("Outside the arr's root folders")).toBeInTheDocument()
     expect(screen.queryByText(/mount this path in the Dubarr container/)).toBeNull()
     // The backend marks the bucket stale like any row whose arr root went
     // missing; no arr ever reported it, so the stale line would be a contradiction.
@@ -397,23 +397,77 @@ describe('Radarr page root folders (#193/#194)', () => {
     expect(screen.queryByText('The last sync succeeded but returned no titles.')).toBeNull()
   })
 
-  it('names the no-recorded-root bucket instead of hiding its titles', async () => {
+  it('names the outside-roots bucket instead of hiding its titles', async () => {
     mockMirror({
       roots: libraryRootsResponse({
         radarr: { roots: [libraryRoot({ path: '', titles: 3, visible: false, stale: true })] },
       }),
-      moviesByRoot: { '': [movieResource({ id: 9, title: 'Orphan' })] },
+      moviesByRoot: {
+        '': [
+          movieResource({
+            id: 9,
+            title: 'Orphan',
+            path: '/media/movies2/Orphan (2020)',
+            root_folder_path: '',
+          }),
+        ],
+      },
     })
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(
-      await screen.findByRole('tab', { name: /No root folder recorded/ }),
+      await screen.findByRole('tab', { name: /Outside the arr's root folders/ }),
     ).toBeInTheDocument()
-    // The bucket is labelled, never flagged: no warning dot, and the
-    // mount-it-at-the-same-path line would name a path that does not exist.
+    // The page states the count and the configuration causes; this is not a
+    // sync failure. The bucket is labelled, never flagged: no warning dot, and
+    // the mount-it-at-the-same-path line would name a path that does not exist.
+    expect(
+      screen.getByText(/3 movies match no root folder Radarr reports/),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/the root folder changed in the arr/)).toBeInTheDocument()
     expect(screen.queryByText('Needs attention')).toBeNull()
     expect(screen.queryByText(/mount it at the same path/)).toBeNull()
     expect(await screen.findByText('Orphan')).toBeInTheDocument()
+    // The row carries the folder the arr reports, so it can be compared there.
+    expect(screen.getByText('/media/movies2/Orphan (2020)')).toBeInTheDocument()
+  })
+
+  it('leaves a title inside a declared root in its tab with no outside-roots copy', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: { roots: [libraryRoot({ path: '/media/movies', titles: 1 })] },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    expect(await screen.findByRole('tab', { name: /movies1/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(screen.queryByRole('tab', { name: /Outside the arr's root folders/ })).toBeNull()
+    expect(screen.queryByText(/match no root folder/)).toBeNull()
+    expect(await screen.findByText('Arrival')).toBeInTheDocument()
+    expect(screen.queryByText('/media/movies/Arrival (2016)')).toBeNull()
+  })
+
+  it('hides the outside-roots tab when the bucket has no titles', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '', titles: 0, visible: false, stale: true }),
+            libraryRoot({ path: '/media/movies', titles: 1 }),
+          ],
+        },
+      }),
+      moviesByRoot: { '/media/movies': [movieResource()] },
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const tabs = await screen.findAllByRole('tab')
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['movies1'])
+    expect(screen.queryByRole('tab', { name: /Outside the arr's root folders/ })).toBeNull()
   })
 })
 
@@ -533,5 +587,34 @@ describe('Sonarr page root folders (#193)', () => {
     expect(
       await screen.findByText('Sonarr reports no root folders. Add one in Sonarr.'),
     ).toBeInTheDocument()
+  })
+
+  it('names the outside-roots bucket for series with the count and its folder', async () => {
+    mockMirror({
+      roots: libraryRootsResponse({
+        sonarr: { roots: [libraryRoot({ path: '', titles: 166, visible: false, stale: true })] },
+      }),
+      seriesByRoot: {
+        '': [
+          seriesResource({
+            path: '/media/tvseries/The Office (2005)',
+            root_folder_path: '',
+          }),
+        ],
+      },
+    })
+    renderWithProviders(<SonarrPage />, { route: '/library/sonarr' })
+
+    expect(
+      await screen.findByRole('tab', { name: /Outside the arr's root folders/ }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/166 series match no root folder Sonarr reports/),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/the mount moved, or the library was restored from another instance/),
+    ).toBeInTheDocument()
+    expect(await screen.findByText('The Office')).toBeInTheDocument()
+    expect(screen.getByText('/media/tvseries/The Office (2005)')).toBeInTheDocument()
   })
 })

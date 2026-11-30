@@ -9,6 +9,8 @@ import {
   invisibleRootMessage,
   noConnectionMessage,
   noRootsMessage,
+  OUTSIDE_ROOTS_LABEL,
+  outsideRootsMessage,
   rootsUnavailableMessage,
 } from '../../lib/library'
 
@@ -24,7 +26,10 @@ export function SonarrPage() {
   const [params, setParams] = useSearchParams()
 
   const instance = roots.data
-  const rootList = instance?.roots ?? []
+  // An outside-roots bucket with no titles is noise: it names no folder and
+  // offers no row. A real root keeps its tab even at zero titles, because an
+  // empty root is a fact the operator may need to see.
+  const rootList = (instance?.roots ?? []).filter((root) => root.path !== '' || root.titles > 0)
   const requested = params.get('root')
   const active = rootList.find((root) => root.path === requested) ?? rootList[0]
 
@@ -110,7 +115,12 @@ export function SonarrPage() {
         rootList.length > 0 && (
           <>
             <RootTabs roots={rootList} selected={active?.path ?? ''} onSelect={selectRoot} />
-            <div role="tabpanel" aria-label={`Sonarr root folder ${active?.path || 'none recorded'}`}>
+            <div role="tabpanel" aria-label={`Sonarr root folder ${active?.path || OUTSIDE_ROOTS_LABEL}`}>
+              {active && active.path === '' && (
+                <div className="mb-4 rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-400">
+                  {outsideRootsMessage('sonarr', active.titles)}
+                </div>
+              )}
               {active && active.path !== '' && !active.visible && (
                 <div className="mb-4">
                   <Alert tone="warning">{invisibleRootMessage('sonarr')}</Alert>

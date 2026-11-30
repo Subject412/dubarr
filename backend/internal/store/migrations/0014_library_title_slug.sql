@@ -1,0 +1,16 @@
+-- 0014: the arr's title slug, for a deep link that resolves.
+--
+-- #207: both products route a title by slug — Radarr `path: "/movie/:titleSlug"`,
+-- Sonarr `path: "/series/:titleSlug"` — and a numeric id 404s. The mirror never
+-- stored the slug, so "Open in Radarr/Sonarr" could only open the product's
+-- root. The slug is part of the same payload the mirror already fetches; this
+-- column keeps it beside the rest of the mirrored facts.
+--
+-- Nullable, no default, no backfill: a pre-0014 row reads NULL until the next
+-- sync pass writes the slug, and the UI keeps its base-URL fallback for exactly
+-- that case. No index — the column is rendered from a row already selected by
+-- primary key, never used to filter.
+--
+-- schema.sql is NOT edited: it mirrors 0001_initial.sql, and every change after
+-- it (0002-0014) is a forward migration.
+ALTER TABLE arr_library_cache ADD COLUMN title_slug TEXT;

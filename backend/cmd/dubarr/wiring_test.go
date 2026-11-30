@@ -1261,6 +1261,39 @@ func buildWiringMKV(t *testing.T, dir, name string) string {
 	return out
 }
 
+// TestReplaceTrackIDForMatchesTheStream is the wiring half of a manual upgrade:
+// the approval records the row to replace on the selection entry for one stream,
+// and only that stream's write carries it. Every other stream, and every
+// ordinary archive, passes 0 so the writer keeps the write-once path.
+func TestReplaceTrackIDForMatchesTheStream(t *testing.T) {
+	tracks := []store.ImportTrackSelection{
+		{StreamIndex: 1, LangISO2: "pl", ReplaceVaultTrackID: 42},
+		{StreamIndex: 2, LangISO2: "en"},
+	}
+	if got := replaceTrackIDFor(tracks, 1); got != 42 {
+		t.Errorf("replaceTrackIDFor(stream 1) = %d, want 42", got)
+	}
+	if got := replaceTrackIDFor(tracks, 2); got != 0 {
+		t.Errorf("replaceTrackIDFor(stream 2) = %d, want 0", got)
+	}
+	if got := replaceTrackIDFor(tracks, 9); got != 0 {
+		t.Errorf("replaceTrackIDFor(absent stream 9) = %d, want 0", got)
+	}
+
+	archive := []store.ImportTrackSelection{
+		{StreamIndex: 0, LangISO2: "pl"},
+		{StreamIndex: 1, LangISO2: "en"},
+	}
+	for _, stream := range []int{0, 1} {
+		if got := replaceTrackIDFor(archive, stream); got != 0 {
+			t.Errorf("ordinary archive stream %d = %d, want 0", stream, got)
+		}
+	}
+	if got := replaceTrackIDFor(nil, 0); got != 0 {
+		t.Errorf("no selection = %d, want 0", got)
+	}
+}
+
 // TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle is #192.2 at the
 // consumer: two Sonarr instances disagree about S01E02's title, the queue row
 // is matched to the second instance's cache row, and the archived stem carries

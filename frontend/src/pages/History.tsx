@@ -28,7 +28,7 @@ function arrHistoryLinks(
   instances: { kind: ArrConnectionKind; base_url: string }[] | undefined,
 ): ArrHistoryLink[] {
   return (instances ?? []).flatMap((instance) => {
-    const href = openInArrUrl(instance.base_url)
+    const href = openInArrUrl(instance.base_url, instance.kind)
     if (href === '') return []
     return [
       {

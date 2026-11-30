@@ -402,17 +402,18 @@ func TestShrekEndToEnd(t *testing.T) {
 		t.Fatalf("per-file history = %+v, want the same row %d", scoped.Items, muxRow.ID)
 	}
 
-	// limit=1 plus the returned cursor yields the next page — empty here —
+	// With a single row, limit=1 is already the last page, so the cursor is
+	// omitted. Asking past that row's id yields an empty page with no cursor,
 	// and keyset pagination cannot repeat the row.
 	firstPage := getHistoryPage[syncjob.MuxHistoryItem](t, router, "/api/history/muxes?limit=1")
 	if len(firstPage.Items) != 1 || firstPage.Items[0].ID != muxRow.ID {
 		t.Fatalf("history page 1 = %+v, want only row %d", firstPage.Items, muxRow.ID)
 	}
-	if firstPage.NextBeforeID != muxRow.ID {
-		t.Fatalf("history page 1 next_before_id = %d, want the last returned id %d", firstPage.NextBeforeID, muxRow.ID)
+	if firstPage.NextBeforeID != 0 {
+		t.Fatalf("history page 1 next_before_id = %d, want no cursor on the last page", firstPage.NextBeforeID)
 	}
 	secondPage := getHistoryPage[syncjob.MuxHistoryItem](t, router,
-		fmt.Sprintf("/api/history/muxes?limit=1&before_id=%d", firstPage.NextBeforeID))
+		fmt.Sprintf("/api/history/muxes?limit=1&before_id=%d", muxRow.ID))
 	if len(secondPage.Items) != 0 || secondPage.NextBeforeID != 0 {
 		t.Fatalf("history page 2 = %+v (next %d), want an empty last page without row %d",
 			secondPage.Items, secondPage.NextBeforeID, muxRow.ID)

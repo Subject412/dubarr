@@ -1,7 +1,9 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import {
   ApiError,
+  api,
   type ApproveQueueTrack,
   type DonorState,
   type LibrarySearchItem,
@@ -9,6 +11,7 @@ import {
   type QueueIdentifyParse,
   type QueueIdentifyResponse,
   type WatchFile,
+  type WatchFileAssignment,
   type WatchFileCandidate,
   type WatchFileTrack,
   type WatchOptions,
@@ -17,6 +20,7 @@ import {
 import { DEFAULT_SETTINGS } from '../lib/defaults'
 import { cn } from '../lib/cn'
 import {
+  queryKeys,
   useApproveQueueItem,
   useDebouncedValue,
   useDismissQueueItem,
@@ -26,7 +30,6 @@ import {
   useRejectQueueItem,
   useSaveWatchOptions,
   useSettings,
-  useWatchFiles,
 } from '../lib/hooks'
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
 
@@ -163,6 +166,107 @@ function languageList(codes: string[]): string {
 }
 
 /**
+ * The operator's language choices: queue row id, then probed stream index.
+ * It is a request, never a stored value — every rendering still comes from the
+ * server's `?assign=` answer, so the page cannot out-vote the policy.
+ */
+type AssignmentMap = Record<number, Record<number, string>>
+
+/** The distinct languages the row offers as suggestions, in the order they arrived. */
+function languageSuggestions(candidate: WatchFileCandidate): string[] {
+  const seen = new Set<string>()
+  for (const code of [...candidate.target_languages, ...candidate.vault_languages]) {
+    const trimmed = code.trim()
+    if (trimmed) seen.add(trimmed)
+  }
+  return Array.from(seen)
+}
+
+/**
+ * Whether the donor file itself carries a usable tag. `und` (and an empty tag)
+ * is not one: the operator names it and the server archives what they chose.
+ * Read from `language_raw`, never from the assigned verdict, so the field stays
+ * editable while an assignment is being applied to the listing.
+ */
+function fileTagged(track: WatchFileTrack): boolean {
+  const raw = track.language_raw.trim().toLowerCase()
+  return track.language !== '' && raw !== '' && raw !== 'und'
+}
+
+/**
+ * The language control in one track row. An untagged track is named here; a
+ * correctly tagged one is read-only until the operator confirms a change. A
+ * confirmed change is recorded as an assignment carrying the current language,
+ * which is what marks the approval as `language_confirmed`.
+ */
+function TrackLanguageCell({
+  track,
+  assignment,
+  listId,
+  onAssign,
+}: {
+  track: WatchFileTrack
+  assignment?: string
+  listId: string
+  onAssign: (streamIndex: number, language: string) => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  const editable = !fileTagged(track) || assignment !== undefined
+  const value = assignment ?? track.language
+
+  if (!editable) {
+    return confirming ? (
+      <div className="mt-1" data-testid={`track-language-confirm-${track.stream_index}`}>
+        <p className="text-[11px] text-amber-300/90">Change this track&apos;s language?</p>
+        <div className="mt-1 flex flex-wrap gap-1">
+          <Button variant="secondary" size="sm" onClick={() => setConfirming(false)}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              // Recording the current language as the operator's choice is what
+              // makes the approval a confirmed one; the field then unlocks.
+              onAssign(track.stream_index, track.language)
+              setConfirming(false)
+            }}
+          >
+            Confirm change
+          </Button>
+        </div>
+      </div>
+    ) : (
+      <Button
+        variant="secondary"
+        size="sm"
+        className="mt-1"
+        onClick={() => setConfirming(true)}
+      >
+        Change language
+      </Button>
+    )
+  }
+
+  return (
+    <label className="mt-1 flex flex-col gap-1" data-testid={`track-language-${track.stream_index}`}>
+      <span className="text-[11px] text-amber-300/90">
+        {value.trim() === '' ? 'Choose a language' : 'Language'}
+      </span>
+      <input
+        value={value}
+        list={listId}
+        placeholder="pl"
+        autoComplete="off"
+        aria-label={`Language for track ${track.stream_index}`}
+        onChange={(event) => onAssign(track.stream_index, event.target.value)}
+        className="w-24 rounded-md border border-ink-700 bg-ink-950 px-2 py-1 text-xs text-zinc-100 focus:border-accent-500 focus:outline-none"
+      />
+    </label>
+  )
+}
+
+/**
  * The donor's probed tracks with their verdicts. Only a wanted track can be
  * ticked: the server refuses a selection it would not take, so the page never
  * offers one that can only fail.
@@ -170,14 +274,26 @@ function languageList(codes: string[]): string {
 function TrackTable({
   tracks,
   selected,
+  assignments,
+  suggestions,
   onToggle,
+  onAssign,
 }: {
   tracks: WatchFileTrack[]
   selected: number[]
+  assignments: Record<number, string>
+  suggestions: string[]
   onToggle: (track: WatchFileTrack) => void
+  onAssign: (streamIndex: number, language: string) => void
 }) {
+  const listId = useId()
   return (
     <div className="mt-4 overflow-x-auto">
+      <datalist id={listId}>
+        {suggestions.map((language) => (
+          <option key={language} value={language} />
+        ))}
+      </datalist>
       <table className="w-full text-left text-xs" data-testid="donor-tracks">
         <thead className="text-[11px] uppercase tracking-wider text-zinc-500">
           <tr>
@@ -194,9 +310,17 @@ function TrackTable({
             const label = track.language || 'untagged'
             return (
               <tr key={track.stream_index} data-testid={`donor-track-${track.stream_index}`}>
-                <td className="py-1.5 pr-3 text-zinc-300">
-                  {track.language_raw || '—'}
-                  <span className="ml-1 text-zinc-500">({label})</span>
+                <td className="py-1.5 pr-3 align-top text-zinc-300">
+                  <div>
+                    {track.language_raw || '—'}
+                    <span className="ml-1 text-zinc-500">({label})</span>
+                  </div>
+                  <TrackLanguageCell
+                    track={track}
+                    assignment={assignments[track.stream_index]}
+                    listId={listId}
+                    onAssign={onAssign}
+                  />
                 </td>
                 <td className="py-1.5 pr-3 text-zinc-400">
                   {track.codec || '—'} · {track.channels}ch
@@ -525,11 +649,14 @@ function statePanelClass(state: DonorState): string {
 
 function DonorRow({
   file,
+  assignments,
+  approveError,
   onApprove,
   onReject,
   onDismiss,
   onIdentify,
   onMatch,
+  onAssign,
   approving,
   rejecting,
   dismissing,
@@ -537,11 +664,16 @@ function DonorRow({
   identifyingKind,
 }: {
   file: WatchFile
+  /** The operator's language choices for this row, by stream index. */
+  assignments: Record<number, string>
+  /** The refusal the server sent back for this row's approval, verbatim. */
+  approveError: Error | null
   onApprove: (id: number, tracks: ApproveQueueTrack[]) => void
   onReject: (id: number) => void
   onDismiss: (id: number) => void
   onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
   onMatch: (id: number, libraryCacheId: number) => Promise<unknown>
+  onAssign: (streamIndex: number, language: string) => void
   approving: boolean
   rejecting: boolean
   dismissing: boolean
@@ -580,17 +712,30 @@ function DonorRow({
   const hint = stateHint(state)
   const actionable = candidate !== null && canReject(state)
   const busy = approving || rejecting || dismissing
+  // The server's `untagged` verdict is the one a language assignment changes:
+  // such a track cannot be wanted until the operator names it, so the row says
+  // so before the click instead of letting the server refuse the approval.
+  const untagged = tracks.filter(
+    (track) => track.reason === 'untagged' && (assignments[track.stream_index] ?? '').trim() === '',
+  )
   const blockReason =
     candidate === null
       ? null
-      : state === 'nothing_wanted'
-        ? candidate.state_reason || 'The donor has no track to take.'
-        : state === 'ready' && selected.length === 0
-          ? 'Select at least one donor track to approve.'
-          : null
+      : untagged.length > 0
+        ? `Choose a language for track ${untagged.map((track) => track.stream_index).join(', ')} before approval.`
+        : state === 'nothing_wanted'
+          ? candidate.state_reason || 'The donor has no track to take.'
+          : state === 'ready' && selected.length === 0
+            ? 'Select at least one donor track to approve.'
+            : null
   const selectedTracks = tracks.filter(
     (track) => trackSelectable(track) && selected.includes(track.stream_index),
   )
+  // A selected track whose language the operator cleared is not approvable: the
+  // archive would get no tag.
+  const missingLanguage =
+    untagged.length > 0 ||
+    selectedTracks.some((track) => (assignments[track.stream_index] ?? track.language).trim() === '')
   const provenance = candidate ? matchProvenance(candidate) : null
   const targetLanguageText =
     candidate && !candidate.target_languages_known
@@ -657,10 +802,16 @@ function DonorRow({
     if (!candidate) return
     onApprove(
       candidate.id,
-      selectedTracks.map((track) => ({
-        stream_index: track.stream_index,
-        lang_iso2: track.language,
-      })),
+      selectedTracks.map((track) => {
+        const assigned = assignments[track.stream_index]
+        return {
+          stream_index: track.stream_index,
+          lang_iso2: (assigned ?? track.language).trim(),
+          // Naming an untagged track or overriding a tag is the operator's
+          // confirmation; an untouched tag is not confirmed.
+          language_confirmed: assigned !== undefined || track.language === '',
+        }
+      }),
     )
   }
 
@@ -739,7 +890,14 @@ function DonorRow({
         )}
 
         {candidate && tracks.length > 0 && (
-          <TrackTable tracks={tracks} selected={selected} onToggle={toggleTrack} />
+          <TrackTable
+            tracks={tracks}
+            selected={selected}
+            assignments={assignments}
+            suggestions={languageSuggestions(candidate)}
+            onToggle={toggleTrack}
+            onAssign={onAssign}
+          />
         )}
 
         {candidate && canIdentify(state) && (
@@ -784,6 +942,14 @@ function DonorRow({
 
         {candidate && (actionable || showsApprove(state) || showsDismiss(state)) && (
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-ink-800 pt-4">
+            {approveError && (
+              <p
+                data-testid="donor-approve-error"
+                className="mr-auto text-xs text-red-400"
+              >
+                {approveError.message}
+              </p>
+            )}
             {blockReason && showsApprove(state) && (
               <p
                 id={blockHintId}
@@ -807,7 +973,9 @@ function DonorRow({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={busy || state !== 'ready' || selectedTracks.length === 0}
+                disabled={
+                  busy || state !== 'ready' || selectedTracks.length === 0 || missingLanguage
+                }
                 aria-describedby={blockReason ? blockHintId : undefined}
                 onClick={approve}
               >
@@ -948,14 +1116,56 @@ function EmptyDonors({ configured }: { configured: boolean }) {
 }
 
 export function DonorsPage() {
-  const files = useWatchFiles()
+  // Language choices live here because they are the listing's query: a change
+  // refetches `/api/watch/files?assign=…` and the server answers with the
+  // recomputed verdict. Debounced so a typed word is one read, and never
+  // merged into the payload — the server stays the one authority.
+  const [assignments, setAssignments] = useState<AssignmentMap>({})
+  const debouncedAssignments = useDebouncedValue(assignments, 250)
+  const assignmentList = useMemo<WatchFileAssignment[]>(() => {
+    const entries: WatchFileAssignment[] = []
+    const queueIds = Object.keys(debouncedAssignments)
+      .map(Number)
+      .sort((a, b) => a - b)
+    for (const queueId of queueIds) {
+      const row = debouncedAssignments[queueId] ?? {}
+      const streams = Object.keys(row)
+        .map(Number)
+        .sort((a, b) => a - b)
+      for (const streamIndex of streams) {
+        entries.push({ queueId, streamIndex, language: row[streamIndex] })
+      }
+    }
+    return entries
+  }, [debouncedAssignments])
+  const files = useQuery({
+    queryKey: [...queryKeys.watchFiles, 'assign', assignmentList],
+    queryFn: () => api.watchFiles(assignmentList),
+    // Keep the row on screen while the assigned listing is in flight: a
+    // disappearing page would drop the operator out of the field they are
+    // typing in.
+    placeholderData: (previous) => previous,
+    staleTime: 5_000,
+  })
   const approve = useApproveQueueItem()
   const reject = useRejectQueueItem()
   const dismiss = useDismissQueueItem()
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
   const items = files.data?.items ?? []
-  const actionError = approve.error ?? reject.error ?? dismiss.error
+  // A refused approval is the row's own sentence, shown beside it verbatim; the
+  // page alert keeps the other actions' failures so nothing is said twice.
+  const approveRefusal =
+    approve.error instanceof ApiError && approve.error.status === 409 ? approve.error : null
+  const actionError =
+    (approve.error && !approveRefusal ? approve.error : null) ?? reject.error ?? dismiss.error
+
+  const assignLanguage = (queueId: number, streamIndex: number, language: string) => {
+    setAssignments((current) => ({
+      ...current,
+      [queueId]: { ...(current[queueId] ?? {}), [streamIndex]: language },
+    }))
+  }
 
   return (
     <div className="space-y-4">
@@ -1004,7 +1214,14 @@ export function DonorsPage() {
             <DonorRow
               key={candidate ? `candidate-${candidate.id}` : file.path}
               file={file}
+              assignments={assignments[candidate?.id ?? -1] ?? {}}
+              approveError={
+                approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
+              }
               onApprove={(id, tracks) => approve.mutate({ id, tracks })}
+              onAssign={(streamIndex, language) => {
+                if (candidate) assignLanguage(candidate.id, streamIndex, language)
+              }}
               onReject={(id) => reject.mutate(id)}
               onDismiss={(id) => dismiss.mutate(id)}
               onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}

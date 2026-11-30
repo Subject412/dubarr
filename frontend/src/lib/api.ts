@@ -661,10 +661,31 @@ export type QueueApproveResponse = {
   approved: boolean
 }
 
-/** One explicitly selected donor track: ffprobe's stream index and its language. */
+/** One explicitly selected donor track: ffprobe's stream index and the language to archive. */
 export type ApproveQueueTrack = {
   stream_index: number
   lang_iso2: string
+  /**
+   * Whether the operator named the language (#197). An untagged track must be
+   * named before approval, and a tag the operator changed from the probe's own
+   * is refused without this, so it is always sent.
+   */
+  language_confirmed: boolean
+}
+
+/**
+ * One operator language assignment for a donor row (#197), previewed as
+ * `?assign=<queue>:<stream>:<language>`. The listing recomputes the same tracks
+ * approve will, so the page's wanted/not-wanted rendering cannot disagree with
+ * what the server accepts.
+ */
+export type WatchFileAssignment = {
+  /** The import_queue row's id: the candidate the approve route acts on. */
+  queueId: number
+  /** ffprobe's container-wide stream index. */
+  streamIndex: number
+  /** The language spelling the operator typed; the server resolves it. */
+  language: string
 }
 
 /**
@@ -1326,7 +1347,27 @@ export const api = {
   browse: (path: string) =>
     request<BrowseResponse>(`/api/system/browse?path=${encodeURIComponent(path)}`),
   health: () => request<Health>('/api/health'),
-  watchFiles: () => request<WatchFilesResponse>('/api/watch/files'),
+  /**
+   * The donor listing. `assign` carries the operator's language assignments,
+   * sent as `?assign=<queue>:<stream>:<language>`, so the server recomputes the
+   * tracks approve would with them; an empty list is the stored-tagging read.
+   * The argument is validated rather than typed because `useWatchFiles` hands
+   * this function to React Query, which calls it with a query context object —
+   * anything that is not an assignment array means "no assignment".
+   */
+  watchFiles: (assign?: unknown) => {
+    const entries: WatchFileAssignment[] = Array.isArray(assign)
+      ? (assign as WatchFileAssignment[])
+      : []
+    const query = entries
+      .filter((entry) => entry.language.trim() !== '')
+      .map(
+        (entry) =>
+          `assign=${entry.queueId}:${entry.streamIndex}:${encodeURIComponent(entry.language.trim())}`,
+      )
+      .join('&')
+    return request<WatchFilesResponse>(`/api/watch/files${query ? `?${query}` : ''}`)
+  },
   searchLibrary: (q: string) =>
     request<LibrarySearchResponse>(`/api/imports/search-library?q=${encodeURIComponent(q)}`),
   /** Radarr as one flat, server-paged list. */

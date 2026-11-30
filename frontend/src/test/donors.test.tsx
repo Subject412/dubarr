@@ -20,6 +20,7 @@ const readyCandidate = {
   target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
   target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
   parse_confidence: 'exact',
+  matched_by: 'tmdb',
   parsed_title: 'Minions and Monsters',
   parsed_year: 2026,
   target_languages: ['pl', 'en'],
@@ -325,6 +326,100 @@ const rejectedFile = {
   },
 }
 
+/** The same row after a manual pick: `manual` confidence and no evidence. */
+const manualMatchFile = {
+  path: '/watch/Manual Match 2026.mkv',
+  filename: 'Manual Match 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:20:00Z',
+  candidate: { ...readyCandidate, id: 31, parse_confidence: 'manual', matched_by: '' },
+}
+
+/** A row matched before `matched_by` was persisted: exact, but no source. */
+const legacyExactFile = {
+  path: '/watch/Legacy Exact 2026.mkv',
+  filename: 'Legacy Exact 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:21:00Z',
+  candidate: { ...readyCandidate, id: 32, matched_by: undefined },
+}
+
+/** An auto-accepted extraction: the gate approved it without the operator. */
+const autoAcceptedFile = {
+  path: '/watch/Auto Accepted 2026.mkv',
+  filename: 'Auto Accepted 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:22:00Z',
+  candidate: { ...approvedFile.candidate, id: 33, auto_accepted: true },
+}
+
+/** A multi-episode donor: every parsed number, never an automatic match. */
+const multiEpisodeFile = {
+  path: '/watch/Show S01E01E02 1080p.mkv',
+  filename: 'Show S01E01E02 1080p.mkv',
+  file_size: 700,
+  modified_at: '2026-11-29T10:23:00Z',
+  candidate: {
+    ...seriesFile.candidate,
+    id: 34,
+    parsed_season_numbers: [1],
+    parsed_episode_numbers: [1, 2],
+    multi_episode: true,
+  },
+}
+
+/** GET /api/queue/7/upgrade: the archived track an upgrade would replace. */
+const upgradePreview = {
+  queue_id: 7,
+  library_cache_id: 1,
+  library_title: 'Minions and Monsters',
+  year: 2026,
+  target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+  language: 'pl',
+  old: {
+    track_id: 41,
+    file_path: '/vault/Movies/Minions and Monsters (2026).pl.mka',
+    sha256: 'old-sha',
+    codec: 'ac3',
+    channels: '5.1',
+    channel_count: 6,
+    bitrate_bps: 640000,
+    size: 104857600,
+  },
+  new: {
+    stream_index: 1,
+    language: 'pl',
+    codec: 'eac3',
+    channels: '5.1',
+    channel_count: 6,
+    bitrate_bps: 768000,
+  },
+  mux: true,
+  affected_targets: [
+    {
+      job_id: 12,
+      target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+      status: 'completed',
+    },
+  ],
+  preview_hash: 'preview-hash-1',
+}
+
+/** The same row's English track: a second, different preview. */
+const upgradePreviewTrack2 = {
+  ...upgradePreview,
+  language: 'en',
+  new: {
+    stream_index: 2,
+    language: 'en',
+    codec: 'ac3',
+    channels: 'stereo',
+    channel_count: 2,
+    bitrate_bps: 192000,
+  },
+  preview_hash: 'preview-hash-2',
+}
+
 const libraryResults = [
   { id: 21, title: 'Kraina Lodu', year: 2013, media_type: 'movie', original_language_iso2: 'en' },
 ]
@@ -485,6 +580,8 @@ type DonorsFetchOptions = {
   files?: unknown[]
   /** The listing served after a successful match, so a test can model a row that gains tracks. */
   filesAfterMatch?: unknown[]
+  /** The listing served after a successful requeue, so a test can model the row back in review. */
+  filesAfterRequeue?: unknown[]
   /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
   assignedFiles?: unknown[]
   /** The approve route's answer; a 409 is the server's language refusal. */
@@ -498,6 +595,16 @@ type DonorsFetchOptions = {
   identify?: { body: unknown; status?: number }
   /** Status for the match route, so a test can model a refused pick. */
   matchStatus?: number
+  /** The replacement preview; a fixture can model a refusal instead. */
+  upgrade?: { body: unknown; status?: number }
+  /** A per-stream preview, so two tracks can answer differently. */
+  upgradeByStream?: Record<number, unknown>
+  /** Delays (ms) keyed by stream index, to model a slow preview. */
+  upgradeDelayMs?: Record<number, number>
+  /** The GET answer after the first preview read; models a failed 409 refetch. */
+  upgradeRefetch?: { body: unknown; status?: number }
+  /** The replacement confirm's answer; a 409 models a stale preview. */
+  upgradeApply?: { body: unknown; status?: number }
   onPut?: (body: { settings: Record<string, unknown> }) => void
 }
 
@@ -509,6 +616,9 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   const files = options.files ?? [readyFile, shrekFile]
   const settings = options.settings ?? settingsBody('manual')
   let matched = false
+  // A successful requeue returns the row to the pending listing.
+  let requeued = false
+  let upgradeGets = 0
   // A successful dismissal records the acknowledgement, so the next listing
   // omits the failed row exactly as the server's visibility rule does.
   let dismissed = false
@@ -535,7 +645,12 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         configured: true,
         scan_error: options.scanError ?? '',
         policy_error: options.policyError ?? '',
-        items: matched && options.filesAfterMatch ? options.filesAfterMatch : listed,
+        items:
+          matched && options.filesAfterMatch
+            ? options.filesAfterMatch
+            : requeued && options.filesAfterRequeue
+              ? options.filesAfterRequeue
+              : listed,
       })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -569,6 +684,27 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       matched = true
       return jsonResponse({ state: 'ready', state_reason: '1 of 2 donor tracks is wanted.' })
     }
+    if (/\/api\/queue\/\d+\/upgrade/.test(url)) {
+      if (isMethod(init, 'GET')) {
+        const stream = Number(new URL(url, 'http://localhost').searchParams.get('stream_index'))
+        const delay = options.upgradeDelayMs?.[stream] ?? 0
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay))
+        upgradeGets += 1
+        if (upgradeGets > 1 && options.upgradeRefetch) {
+          return jsonResponse(options.upgradeRefetch.body, options.upgradeRefetch.status ?? 200)
+        }
+        const body = options.upgradeByStream?.[stream]
+        if (body) return jsonResponse(body)
+        const answer = options.upgrade
+        return answer
+          ? jsonResponse(answer.body, answer.status ?? 200)
+          : jsonResponse(upgradePreview)
+      }
+      const answer = options.upgradeApply
+      return answer
+        ? jsonResponse(answer.body, answer.status ?? 200)
+        : jsonResponse({ approved: true, replacing: true })
+    }
     if (/\/api\/queue\/\d+\/approve/.test(url)) {
       return options.approve
         ? jsonResponse(options.approve.body, options.approve.status ?? 200)
@@ -576,6 +712,10 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
     }
     if (/\/api\/queue\/\d+\/reject/.test(url)) {
       return jsonResponse({ id: 7, status: 'ignored' })
+    }
+    if (/\/api\/queue\/\d+\/requeue/.test(url)) {
+      requeued = true
+      return jsonResponse({ id: 33, status: 'pending_approval' })
     }
     if (/\/api\/queue\/\d+\/dismiss/.test(url)) {
       dismissed = true
@@ -806,15 +946,18 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(unreadable).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   })
 
-  it('shows post-approval and terminal rows with no actions, and a failed row with its error and Dismiss', async () => {
+  it('shows terminal rows with no actions, the requeue undo on an extraction, and a failed row with its error and Dismiss', async () => {
     vi.stubGlobal(
       'fetch',
       donorsFetch({ files: [approvedFile, completedFile, failedFile, rejectedFile] }),
     )
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
+    const approved = await screen.findByTestId('donor-item-13')
+    expect(within(approved).getByTestId('donor-state')).toHaveTextContent('Approved')
+    expect(within(approved).getByRole('button', { name: 'Return to review' })).toBeEnabled()
+
     for (const [id, label] of [
-      [13, 'Approved'],
       [9, 'Completed'],
       [10, 'Rejected'],
     ] as const) {
@@ -829,6 +972,7 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(failed).getByRole('button', { name: 'Dismiss' })).toBeEnabled()
     expect(within(failed).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(within(failed).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(within(failed).queryByRole('button', { name: 'Return to review' })).not.toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -889,7 +1033,9 @@ describe('donor page states, tracks and explicit approval', () => {
     const manual = screen.getByRole('button', { name: 'manual' })
     expect(manual).toHaveAttribute('aria-pressed', 'true')
     await user.click(screen.getByRole('button', { name: 'automatic' }))
-    expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(/saved only/i)
+    expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(
+      /vault upgrades are always manual/i,
+    )
   })
 
   it('invalidates the watch-file query after approve, reject and match, and has no queue key', async () => {
@@ -1151,6 +1297,311 @@ describe('donor identify evidence', () => {
       /arr could not parse this release name/,
     )
     unparsableRender.unmount()
+  })
+})
+
+describe('donor match evidence and multi-episode', () => {
+  it('shows the persisted match evidence', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent(
+      'Matched automatically by TMDB id.',
+    )
+  })
+
+  it('shows matched by hand for a manual pick', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [manualMatchFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-31')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Matched by hand.')
+  })
+
+  it('shows — for a legacy exact match', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [legacyExactFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-32')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Match evidence: —')
+  })
+
+  it('shows every episode number for a multi-episode donor', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-34')
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Series not supported')
+    expect(within(row).getByText('S01E01E02')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-multi-episode-hint')).toHaveTextContent(
+      'Multi-episode files are never auto-matched.',
+    )
+  })
+
+  it('separates seasons for a multi-season donor', async () => {
+    const multiSeasonFile = {
+      ...multiEpisodeFile,
+      candidate: {
+        ...multiEpisodeFile.candidate,
+        id: 35,
+        parsed_season_numbers: [1, 2],
+        parsed_episode_numbers: [1, 2],
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [multiSeasonFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-35')
+    expect(within(row).getByText('S01 S02 E01E02')).toBeInTheDocument()
+    expect(within(row).queryByText('S01S02E01E02')).not.toBeInTheDocument()
+  })
+
+  it('automatic notice names the 3× yes rule', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], settings: settingsBody('automatic') }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const notice = await screen.findByTestId('process-mode-notice')
+    expect(notice).toHaveTextContent(
+      'Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual.',
+    )
+  })
+
+  it('badges an auto-accepted extraction', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [autoAcceptedFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-33')
+    expect(within(row).getByTestId('donor-auto-accepted')).toHaveTextContent(
+      'Approved automatically',
+    )
+  })
+
+  it('offers requeue as the undo for an automatic approval', async () => {
+    const pendingFile = {
+      ...autoAcceptedFile,
+      candidate: {
+        ...readyCandidate,
+        id: 33,
+        status: 'pending_approval',
+        auto_accepted: false,
+        state: 'ready',
+        state_reason: '1 of 3 donor tracks is wanted.',
+      },
+    }
+    const fetchMock = donorsFetch({
+      files: [autoAcceptedFile],
+      filesAfterRequeue: [pendingFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-33')
+    expect(within(row).getByTestId('donor-auto-accepted')).toHaveTextContent(
+      'Approved automatically',
+    )
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+
+    await user.click(within(row).getByRole('button', { name: 'Return to review' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/33/requeue', 'POST')).toHaveLength(1),
+    )
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+    await waitFor(() =>
+      expect(within(row).queryByTestId('donor-auto-accepted')).not.toBeInTheDocument(),
+    )
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Ready')
+    expect(
+      within(row).queryByRole('button', { name: 'Return to review' }),
+    ).not.toBeInTheDocument()
+  })
+})
+
+describe('vault audio upgrade', () => {
+  it('upgrade preview shows old and new audio', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], upgrade: { body: upgradePreview } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+
+    const panel = await within(row).findByTestId('upgrade-preview')
+    expect(panel).toHaveAttribute('role', 'status')
+    expect(
+      within(panel).getByRole('heading', { name: /Replace vault audio for track 1/ }),
+    ).toHaveFocus()
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('ac3')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('5.1')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('640 kbps')
+    expect(within(panel).getByTestId('upgrade-old')).toHaveTextContent('100.0 MiB')
+    expect(within(panel).getByTestId('upgrade-new')).toHaveTextContent('eac3')
+    expect(within(panel).getByTestId('upgrade-new')).toHaveTextContent('768 kbps')
+    expect(within(panel).getByTestId('upgrade-mux')).toHaveTextContent(
+      /target still lacks this language/i,
+    )
+    expect(within(panel).getByTestId('upgrade-targets')).toHaveTextContent(
+      '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+    )
+  })
+
+  it('upgrade confirm posts the preview hash and refetches', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgrade: { body: upgradePreview },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const before = calls(fetchMock, '/api/watch/files', 'GET').length
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    await within(row).findByTestId('upgrade-preview')
+    await user.click(within(row).getByRole('button', { name: /Confirm replacement/ }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/upgrade', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        stream_index: 1,
+        language: 'pl',
+        preview_hash: 'preview-hash-1',
+      })
+    })
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
+    )
+  })
+
+  it('upgrade conflict shows the server sentence', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgrade: { body: upgradePreview },
+      upgradeApply: {
+        status: 409,
+        body: { error: 'the upgrade preview is stale; refresh it' },
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    await within(row).findByTestId('upgrade-preview')
+    const previews = calls(fetchMock, '/api/queue/7/upgrade', 'GET').length
+    await user.click(within(row).getByRole('button', { name: /Confirm replacement/ }))
+
+    expect(await within(row).findByTestId('upgrade-error')).toHaveTextContent(
+      'the upgrade preview is stale; refresh it',
+    )
+    expect(within(row).getByTestId('upgrade-error')).toHaveAttribute('role', 'alert')
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/7/upgrade', 'GET').length).toBeGreaterThan(previews),
+    )
+  })
+
+  it('ignores a preview that resolves after another track was opened', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgradeByStream: { 1: upgradePreview, 2: upgradePreviewTrack2 },
+      upgradeDelayMs: { 1: 200 },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    await user.click(
+      within(within(row).getByTestId('donor-track-2')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+
+    const panel = await within(row).findByTestId('upgrade-preview')
+    await waitFor(() =>
+      expect(within(panel).getByTestId('upgrade-new')).toHaveTextContent('192 kbps'),
+    )
+    // The slower track-1 answer arrives after the panel moved to track 2; it
+    // must not overwrite the panel or the hash the confirm posts.
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    expect(within(panel).getByTestId('upgrade-new')).not.toHaveTextContent('768 kbps')
+    expect(
+      within(panel).getByRole('heading', { name: /Replace vault audio for track 2/ }),
+    ).toBeInTheDocument()
+
+    await user.click(within(panel).getByRole('button', { name: /Confirm replacement/ }))
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/upgrade', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        stream_index: 2,
+        language: 'en',
+        preview_hash: 'preview-hash-2',
+      })
+    })
+  })
+
+  it('closes the panel when the conflict refetch fails', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      upgrade: { body: upgradePreview },
+      upgradeRefetch: { status: 500, body: { error: 'could not preview the upgrade' } },
+      upgradeApply: {
+        status: 409,
+        body: { error: 'the upgrade preview is stale; refresh it' },
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    const panel = await within(row).findByTestId('upgrade-preview')
+    await user.click(within(panel).getByRole('button', { name: /Confirm replacement/ }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/7/upgrade', 'GET')).toHaveLength(2),
+    )
+    // No fresh preview means nothing safe to confirm: the panel closes instead
+    // of leaving an enabled Confirm on the stale hash.
+    await waitFor(() =>
+      expect(screen.queryByTestId('upgrade-preview')).not.toBeInTheDocument(),
+    )
+    expect(screen.queryByRole('button', { name: /Confirm replacement/ })).not.toBeInTheDocument()
   })
 })
 

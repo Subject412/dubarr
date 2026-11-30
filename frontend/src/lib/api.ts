@@ -374,6 +374,19 @@ export type WatchFileCandidate = {
   target_filename: string
   target_path: string
   parse_confidence?: string
+  /**
+   * The evidence an automatic match used ("tmdb" | "imdb" | "tvdb" |
+   * "title_year"); empty on a manual pick and on rows matched before it was
+   * persisted. Only meaningful while `parse_confidence` is `exact`.
+   */
+  matched_by?: string
+  /** The persisted parse coordinates, so a multi-episode donor can show every number. */
+  parsed_season_numbers?: number[]
+  parsed_episode_numbers?: number[]
+  /** True when the parse covered more than one episode; such files never auto-match. */
+  multi_episode?: boolean
+  /** True when the gate approved this row without the operator; a requeue clears it. */
+  auto_accepted?: boolean
   /** What arr made of the dropped filename; shown when the title is not in the library. */
   parsed_title: string
   parsed_year: number
@@ -467,6 +480,71 @@ export type LibrarySearchItem = {
 
 export type LibrarySearchResponse = {
   items: LibrarySearchItem[]
+}
+
+/**
+ * One archived track a vault upgrade would replace. `size` is the on-disk size
+ * the server read; the other values are the `audio_tracks` row.
+ */
+export type QueueUpgradeOldTrack = {
+  track_id: number
+  file_path: string
+  sha256: string
+  codec: string
+  channels: string
+  channel_count: number
+  bitrate_bps: number
+  size: number
+}
+
+/** The donor stream an upgrade would archive in place of the old track. */
+export type QueueUpgradeNewTrack = {
+  stream_index: number
+  language: string
+  codec: string
+  channels: string
+  channel_count: number
+  bitrate_bps: number
+}
+
+/** One completed mux that published the old track; re-muxing is the operator's job. */
+export type QueueUpgradeAffectedTarget = {
+  job_id: number
+  target_path: string
+  status: string
+}
+
+/**
+ * GET /api/queue/{id}/upgrade: the replacement preview. `preview_hash` travels
+ * back on the confirm, where the server recomputes it and refuses a mismatch as
+ * a 409, so the operator confirms the file and track they actually saw.
+ */
+export type QueueUpgradePreview = {
+  queue_id: number
+  library_cache_id: number
+  library_title: string
+  year: number
+  target_path: string
+  language: string
+  old: QueueUpgradeOldTrack
+  new: QueueUpgradeNewTrack
+  /** Whether the replacement is also muxed into a target that still lacks the language. */
+  mux: boolean
+  affected_targets: QueueUpgradeAffectedTarget[]
+  preview_hash: string
+}
+
+/** POST /api/queue/{id}/upgrade: the approval was recorded and replaces archived audio. */
+export type QueueUpgradeApplied = {
+  approved: boolean
+  replacing: boolean
+}
+
+/** The confirm body; `language` names an untagged donor track. */
+export type QueueUpgradeRequest = {
+  stream_index: number
+  language?: string
+  preview_hash: string
 }
 
 // --- Library hierarchy (#56) -------------------------------------------------
@@ -1665,6 +1743,14 @@ export const api = {
   dismissQueueItem: (id: number) =>
     request<QueueTransition>(`/api/queue/${id}/dismiss`, { method: 'POST' }),
   /**
+   * Withdraws an approved extraction before it finishes: `extracting` returns
+   * to `pending_approval`, and the server clears `auto_accepted` so an
+   * auto-accepted donor comes back to the operator's review. The match evidence
+   * survives — it describes the match, not the approval.
+   */
+  requeueQueueItem: (id: number) =>
+    request<QueueTransition>(`/api/queue/${id}/requeue`, { method: 'POST' }),
+  /**
    * Asks arr's own parser to identify the release; title overrides the filename
    * stem, and kind names the arr library when the server asked the operator to
    * choose (409 ambiguous_kind). Absent keys are omitted, never sent as
@@ -1688,6 +1774,27 @@ export const api = {
           ? { library_cache_id: libraryCacheId }
           : { library_cache_id: libraryCacheId, confidence },
       ),
+    }),
+  /**
+   * Reads the replacement preview for one donor stream: the archived track it
+   * would replace, the donor track itself, and the completed muxes still
+   * carrying the old bytes. `language` names an untagged donor track; without
+   * it the server refuses one.
+   */
+  getQueueUpgrade: (id: number, streamIndex: number, language?: string) => {
+    const params = new URLSearchParams({ stream_index: String(streamIndex) })
+    if (language) params.set('language', language)
+    return request<QueueUpgradePreview>(`/api/queue/${id}/upgrade?${params.toString()}`)
+  },
+  /**
+   * Confirms the replacement the operator previewed. The server recomputes the
+   * preview hash and answers 409 when anything changed, so a stale panel never
+   * writes.
+   */
+  upgradeQueueItem: (id: number, body: QueueUpgradeRequest) =>
+    request<QueueUpgradeApplied>(`/api/queue/${id}/upgrade`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
   tokens: () => request<ApiTokensResponse>('/api/auth/tokens'),
   createToken: (name: string) =>

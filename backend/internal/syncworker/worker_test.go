@@ -43,6 +43,9 @@ type fakeMuxer struct {
 	result mux.Result
 	err    error
 	jobs   []mux.Job
+	// check observes a job at the muxer, for assertions about what the worker
+	// staged or handed over.
+	check func(job mux.Job)
 	// after runs once the publish returns, simulating a seam that observes a
 	// shutdown cancellation between mux and the terminal status write.
 	after func()
@@ -50,6 +53,9 @@ type fakeMuxer struct {
 
 func (f *fakeMuxer) Mux(_ context.Context, job mux.Job) (mux.Result, error) {
 	f.jobs = append(f.jobs, job)
+	if f.check != nil {
+		f.check(job)
+	}
 	if f.after != nil {
 		f.after()
 	}
@@ -86,6 +92,18 @@ func newRig(t *testing.T) *rig {
 	ss := settings.New(st.DB)
 	if err := ss.Seed(context.Background(), filepath.Join(dir, "data")); err != nil {
 		t.Fatalf("seed settings: %v", err)
+	}
+	// These tests drive the analysis -> mux chain. Automatic starts the mux
+	// without a click; Manual has its own tests (setManualMux).
+	muxRaw, err := json.Marshal(settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+	if err != nil {
+		t.Fatalf("marshal mux.options: %v", err)
+	}
+	if err := ss.Set(context.Background(), settings.KeyMuxOptions, muxRaw); err != nil {
+		t.Fatalf("set mux.options: %v", err)
 	}
 	work := filepath.Join(dir, "work")
 	if err := os.MkdirAll(work, 0o700); err != nil {
@@ -211,6 +229,31 @@ func newWorkerLogging(t *testing.T, r *rig, ex Executor, mx Muxer, rs Rescanner,
 	return w
 }
 
+// processPass runs one drain pass, the worker loop's unit between ticks. In
+// Automatic mode it carries a queued job from analysis through mux; a job
+// failure is recorded on the row rather than returned.
+func processPass(t *testing.T, w *Worker) {
+	t.Helper()
+	w.drain(context.Background())
+}
+
+// processPassCtx is processPass with a caller-supplied context, so a shutdown
+// cancellation can be observed mid-pass.
+func processPassCtx(t *testing.T, w *Worker, ctx context.Context) {
+	t.Helper()
+	w.drain(ctx)
+}
+
+// setManualMux puts a rig back on the shipped Manual default: analysis runs,
+// but only a request marker (or a later switch to Automatic) starts the mux.
+func setManualMux(t *testing.T, r *rig) {
+	t.Helper()
+	setMuxOptions(t, r.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessManual,
+	})
+}
+
 func stableReport() analyze.Report {
 	return analyze.Report{
 		Verdict:        analyze.VerdictOK,
@@ -230,13 +273,7 @@ func TestProcessOnceRunsExecuteMuxRescanChain(t *testing.T) {
 	rs := &fakeRescanner{}
 	w := newWorker(t, r, ex, mx, rs)
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil {
-		t.Fatalf("ProcessOnce: %v", err)
-	}
-	if !processed {
-		t.Fatal("ProcessOnce processed = false, want true")
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 || ex.calls[0] != jobID {
 		t.Fatalf("Execute calls = %v, want [%d]", ex.calls, jobID)
 	}
@@ -285,7 +322,7 @@ func TestProcessOnceRunsExecuteMuxRescanChain(t *testing.T) {
 func TestProcessOnceToleratesRetiredKeepBakRow(t *testing.T) {
 	ctx := context.Background()
 	r := newRig(t)
-	legacy := json.RawMessage(`{"keep_bak":true,"track_title_in_mkv":"Polski Dubbing"}`)
+	legacy := json.RawMessage(`{"keep_bak":true,"track_title_in_mkv":"Polski Dubbing","process_mode":"automatic"}`)
 	if _, err := r.store.DB.Exec(
 		`UPDATE settings SET value = ? WHERE key = ?`, string(legacy), settings.KeyMuxOptions,
 	); err != nil {
@@ -296,9 +333,7 @@ func TestProcessOnceToleratesRetiredKeepBakRow(t *testing.T) {
 
 	mx := &fakeMuxer{}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
-	if _, err := w.ProcessOnce(ctx); err != nil {
-		t.Fatalf("ProcessOnce: %v", err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 1 {
 		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 	}
@@ -328,10 +363,7 @@ func TestProcessOnceFailsUnmuxableVerdictWithoutMux(t *testing.T) {
 	mx := &fakeMuxer{}
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 0 {
 		t.Fatalf("Mux called %d times for a drifting verdict, want 0", len(mx.jobs))
 	}
@@ -351,10 +383,7 @@ func TestProcessOnceMuxFailureFailsJobAndCleansStaging(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()},
 		&fakeMuxer{err: errors.New("mux: mkvmerge failed\nsecond line")}, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
 	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "mux: mkvmerge failed" {
 		t.Fatalf("status/message = %q/%q, want failed/first line", rec.Status, rec.ErrorMessage)
@@ -370,10 +399,7 @@ func TestProcessOncePanicIsRecordedAsJobFailure(t *testing.T) {
 	audio := r.stage(t, jobID)
 	w := newWorker(t, r, &fakeExecutor{panic: "boom"}, &fakeMuxer{}, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
 	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "panic") {
 		t.Fatalf("status/message = %q/%q, want failed mentioning panic", rec.Status, rec.ErrorMessage)
@@ -401,9 +427,7 @@ func TestProcessOnceExecuteErrorMarksFailed(t *testing.T) {
 	jobID := r.newJob(t)
 	w := newWorker(t, r, &fakeExecutor{err: errors.New("engine missing\nstack")}, &fakeMuxer{}, &fakeRescanner{})
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
 	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "engine missing" {
 		t.Fatalf("status/message = %q/%q", rec.Status, rec.ErrorMessage)
@@ -418,9 +442,7 @@ func TestProcessOnceRescanFailureKeepsJobDone(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()},
 		&fakeMuxer{}, &fakeRescanner{err: errors.New("arrrescan: connection refused")})
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
 	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q, want completed despite rescan failure", rec.Status)
@@ -443,10 +465,7 @@ func TestProcessOncePublishedJobSurvivesShutdownCancellation(t *testing.T) {
 	mx := &fakeMuxer{after: cancel}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(ctx)
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPassCtx(t, w, ctx)
 	if len(mx.jobs) != 1 {
 		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 	}
@@ -566,7 +585,8 @@ func TestProcessOnceSeparateModeSkipsRescanAndRecordsOutputPath(t *testing.T) {
 		WorkDir: r.workDir, VaultDir: vaultDir, OutputDir: outDir,
 	})
 	setMuxOptions(t, r.settings, settings.MuxOptions{
-		OutputMode: settings.MuxOutputSeparate,
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessAutomatic,
 	})
 
 	jobID := r.newJob(t)
@@ -576,9 +596,7 @@ func TestProcessOnceSeparateModeSkipsRescanAndRecordsOutputPath(t *testing.T) {
 	rs := &fakeRescanner{}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, rs)
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 1 {
 		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 	}
@@ -630,7 +648,8 @@ func TestProcessOnceSeparateModeRejectsVaultOutputDir(t *testing.T) {
 		t.Fatalf("write storage.paths row: %v", err)
 	}
 	setMuxOptions(t, r.settings, settings.MuxOptions{
-		OutputMode: settings.MuxOutputSeparate,
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessAutomatic,
 	})
 
 	jobID := r.newJob(t)
@@ -638,9 +657,7 @@ func TestProcessOnceSeparateModeRejectsVaultOutputDir(t *testing.T) {
 	mx := &fakeMuxer{}
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 0 {
 		t.Fatalf("Mux ran with an output dir inside the vault: %+v", mx.jobs)
 	}
@@ -667,16 +684,15 @@ func TestProcessOnceSeparateModeRequiresExistingOutputDir(t *testing.T) {
 				WorkDir: r.workDir, VaultDir: filepath.Join(t.TempDir(), "vault"), OutputDir: tc.dir,
 			})
 			setMuxOptions(t, r.settings, settings.MuxOptions{
-				OutputMode: settings.MuxOutputSeparate,
+				OutputMode:  settings.MuxOutputSeparate,
+				ProcessMode: settings.MuxProcessAutomatic,
 			})
 			jobID := r.newJob(t)
 			r.stage(t, jobID)
 			mx := &fakeMuxer{}
 			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 
-			if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-				t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-			}
+			processPass(t, w)
 			if len(mx.jobs) != 0 {
 				t.Fatalf("Mux ran without a usable output dir: %+v", mx.jobs)
 			}
@@ -753,11 +769,13 @@ func TestProcessOnceAppliesTranscodeRule(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
-	if len(tr.probes) != 1 || tr.probes[0] != "libopus" {
-		t.Fatalf("encoder probes = %v, want [libopus]", tr.probes)
+	processPass(t, w)
+	// One probe per step: the analysis checks the rule's encoder before it
+	// spends an analysis, and the mux step re-checks it because the plan is
+	// rebuilt from the persisted report and the settings may have changed
+	// while the job waited at ready_for_review.
+	if len(tr.probes) != 2 || tr.probes[0] != "libopus" || tr.probes[1] != "libopus" {
+		t.Fatalf("encoder probes = %v, want [libopus libopus]", tr.probes)
 	}
 	if len(tr.requests) != 1 {
 		t.Fatalf("transcode requests = %d, want 1", len(tr.requests))
@@ -820,9 +838,7 @@ func TestProcessOnceWithoutRulesKeepsStagedCopy(t *testing.T) {
 			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 			w.transcoder = tr
 
-			if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-				t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-			}
+			processPass(t, w)
 			if len(tr.probes) != 0 || len(tr.requests) != 0 {
 				t.Fatalf("transcoder used without rules: probes=%v requests=%d", tr.probes, len(tr.requests))
 			}
@@ -846,9 +862,7 @@ func TestProcessOnceMissingEncoderFailsBeforeExecute(t *testing.T) {
 	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 0 || len(mx.jobs) != 0 || len(tr.requests) != 0 {
 		t.Fatalf("work happened without the encoder: exec=%v mux=%d transcode=%d", ex.calls, len(mx.jobs), len(tr.requests))
 	}
@@ -874,9 +888,7 @@ func TestProcessOnceTranscodeVerificationFailureFailsJob(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(mx.jobs) != 0 {
 		t.Fatalf("mux ran after a failed encode: %+v", mx.jobs)
 	}
@@ -903,10 +915,7 @@ func TestProcessOnceContainerRefusalIsTerminalFailure(t *testing.T) {
 		mux.ErrUnsupportedContainer, r.target)}
 	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 {
 		t.Fatalf("executor called %d times, want exactly 1 (no retry)", len(ex.calls))
 	}
@@ -925,9 +934,7 @@ func TestProcessOnceContainerRefusalIsTerminalFailure(t *testing.T) {
 	}
 
 	// Terminal means the row is not requeued: a second pass finds no work.
-	if again, err := w.ProcessOnce(context.Background()); err != nil || again {
-		t.Fatalf("second ProcessOnce = %v/%v, want false/nil (job must not be retried)", again, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 || len(mx.jobs) != 1 {
 		t.Fatalf("job was retried: executor %d, mux %d calls", len(ex.calls), len(mx.jobs))
 	}
@@ -997,9 +1004,7 @@ func TestProcessOnceTargetChangedRequeuesJob(t *testing.T) {
 	// reports the requeued job as processed: this call did run it, and the row
 	// is simply queued again for a later pass.
 	r.stage(t, jobID)
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("second ProcessOnce = %v/%v, want true/nil (run again, still queued)", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 2 || len(mx.jobs) != 2 {
 		t.Fatalf("executor %d, mux %d calls, want the job to run again in a later pass", len(ex.calls), len(mx.jobs))
 	}
@@ -1078,9 +1083,7 @@ func TestDrainSkipsRequeuedJobAndRunsTheJobsBehindIt(t *testing.T) {
 	// The pass ended on an empty unvisited set, not by re-running anything: a
 	// fresh pass (visited starts empty) still selects the requeued row.
 	r.stage(t, requeuedID)
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("next ProcessOnce = %v/%v, want true/nil for the requeued row in a new pass", processed, err)
-	}
+	processPass(t, w)
 	if got := mx.count(requeuedID); got != 2 {
 		t.Fatalf("requeued job muxed %d times over two passes, want 2", got)
 	}
@@ -1209,10 +1212,7 @@ func TestProcessOnceAppliesDriftTempoInOneEncode(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: driftReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 1 {
 		t.Fatalf("Transcode calls = %d, want exactly 1 (tempo and codec in one pass)", len(tr.requests))
 	}
@@ -1316,10 +1316,7 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 0 || len(tr.probes) != 0 {
 		t.Fatalf("transcoder used for a cut: probes=%v requests=%d", tr.probes, len(tr.requests))
 	}
@@ -1349,10 +1346,7 @@ func TestProcessOnceTempoNeedsItsEncoder(t *testing.T) {
 	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(ex.calls) != 1 {
 		t.Fatalf("executor calls = %d, want 1: the check can only run after the report exists", len(ex.calls))
 	}
@@ -1422,9 +1416,7 @@ func TestProcessOncePiecewiseReencodesOnceWithZeroSync(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 1 {
 		t.Fatalf("Transcode calls = %d, want exactly 1 for a 2-segment cut", len(tr.requests))
 	}
@@ -1555,9 +1547,7 @@ func TestProcessOncePiecewiseReportsTailSilence(t *testing.T) {
 			w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 			w.transcoder = tr
 
-			if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-				t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-			}
+			processPass(t, w)
 			if len(mx.jobs) != 1 {
 				t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
 			}
@@ -1615,9 +1605,7 @@ func TestProcessOncePiecewiseStartsTheTrackAtZero(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.segments) != 1 || len(tr.segments[0]) != 2 {
 		t.Fatalf("recorded segments = %v, want the plan's 2", tr.segments)
 	}
@@ -1656,9 +1644,7 @@ func TestProcessOncePiecewiseUsesTheRuleCodec(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 1 {
 		t.Fatalf("Transcode calls = %d, want 1", len(tr.requests))
 	}
@@ -1697,10 +1683,7 @@ func TestProcessOncePiecewiseRejectionFallsBackToMedian(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	processed, err := w.ProcessOnce(context.Background())
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.requests) != 0 || len(tr.probes) != 0 {
 		t.Fatalf("transcoder used for a rejected cut: probes=%v requests=%d", tr.probes, len(tr.requests))
 	}
@@ -1733,9 +1716,7 @@ func TestProcessOncePiecewiseNeedsAnEncoder(t *testing.T) {
 	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
 	w.transcoder = tr
 
-	if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	processPass(t, w)
 	if len(tr.probes) != 1 || tr.probes[0] != "flac" {
 		t.Fatalf("encoder probes = %v, want [flac]", tr.probes)
 	}
@@ -1777,9 +1758,7 @@ func TestProcessOncePiecewiseSingleSegmentTakesTheOrdinaryPath(t *testing.T) {
 		w := newWorker(t, r, &fakeExecutor{report: single()}, mx, &fakeRescanner{})
 		w.transcoder = tr
 
-		if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-			t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-		}
+		processPass(t, w)
 		if len(tr.requests) != 0 || len(tr.probes) != 0 {
 			t.Fatalf("one segment was rendered: probes=%v requests=%d", tr.probes, len(tr.requests))
 		}
@@ -1818,9 +1797,7 @@ func TestProcessOncePiecewiseSingleSegmentTakesTheOrdinaryPath(t *testing.T) {
 		w := newWorker(t, r, &fakeExecutor{report: single()}, mx, &fakeRescanner{})
 		w.transcoder = tr
 
-		if processed, err := w.ProcessOnce(context.Background()); err != nil || !processed {
-			t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-		}
+		processPass(t, w)
 		if len(tr.requests) != 1 {
 			t.Fatalf("Transcode calls = %d, want the rule's single pass", len(tr.requests))
 		}

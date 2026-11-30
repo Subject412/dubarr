@@ -79,7 +79,6 @@ func TestFailedJobLogsErrorLineWithStageAndKeepsSentinel(t *testing.T) {
 	r := newRig(t)
 	failingID := r.newJob(t) // lowest id: ProcessOnce picks it first
 	muxID := r.newJob(t)
-	r.stage(t, muxID)
 
 	ex := funcExecutor(func(_ context.Context, id int64) (analyze.Report, error) {
 		if id == failingID {
@@ -116,9 +115,14 @@ func TestFailedJobLogsErrorLineWithStageAndKeepsSentinel(t *testing.T) {
 	}
 
 	// ProcessOnce logs a job error and swallows it (only a store failure is
-	// returned), so errors.Is is observed on the chain processJob returns —
-	// the same wrapper the logged line names. A real mux sentinel survives it.
-	jobErr := w.processJob(context.Background(), muxID)
+	// returned), so errors.Is is observed on the chain muxJob returns — the
+	// same wrapper the logged line names. A real mux sentinel survives it.
+	// The analysis pass runs first and parks the row; muxJob is the step that
+	// reaches the muxer.
+	if err := w.processJob(context.Background(), muxID); err != nil {
+		t.Fatalf("processJob(job %d): %v", muxID, err)
+	}
+	jobErr := w.muxJob(context.Background(), muxID)
 	if jobErr == nil {
 		t.Fatal("processJob returned nil for a mux that failed")
 	}

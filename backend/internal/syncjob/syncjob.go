@@ -429,15 +429,17 @@ func publicStatus(status store.SyncJobStatus) string {
 }
 
 // Execute resolves references and runs the multi-point analysis for one job.
-// It is the M5 hand-off seam; no goroutine in main.go calls it.
+// It is the worker's analysis seam; no goroutine in main.go calls it.
 //
 // Staging is Copy-on-Work: vault files are only opened read-only and their
 // copies are SHA-256 verified. On failure the staging directory is removed; on
-// success it is kept for M5's preview/mux stages, which clean it up after mux.
+// success it is kept for the worker's mux step, which cleans it up.
 //
-// Execute claims a still-queued row, records the report and parks it
-// (ready_for_review) without completing it: the mux's terminal transitions
-// belong to the worker, so an analysis alone never marks a job done.
+// Execute is status-preserving: it claims nothing, parks nothing and fails
+// nothing. The worker owns every lifecycle move, so an analysis called on a
+// queued or an already-claimed (analyzing) row runs and records its report but
+// leaves the row exactly where it found it. A failure is returned to the
+// caller, which records it through the transition table.
 func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, error) {
 	rec, ok, err := s.store.SyncJobByID(ctx, jobID)
 	if err != nil {
@@ -447,27 +449,18 @@ func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, err
 		return analyze.Report{}, fmt.Errorf("syncjob: job %d not found", jobID)
 	}
 	switch rec.Status {
-	case store.SyncJobQueued:
-		claimed, err := s.store.ClaimSyncJob(ctx, jobID)
-		if err != nil {
-			return analyze.Report{}, err
-		}
-		if !claimed {
-			return analyze.Report{}, fmt.Errorf("syncjob: job %d is no longer queued", jobID)
-		}
-	case store.SyncJobAnalyzing:
-		// The worker claimed it before handing over the analysis.
+	case store.SyncJobQueued, store.SyncJobAnalyzing:
+		// A queued row is analysed without being claimed; the worker normally
+		// claims it first so a second worker cannot pick the same row up.
 	default:
 		return analyze.Report{}, fmt.Errorf("syncjob: job %d is %s, want queued or analyzing", jobID, rec.Status)
 	}
-	run, execErr := s.runAnalysis(ctx, rec)
-	if execErr != nil {
-		_, _ = s.store.FailSyncJob(context.WithoutCancel(ctx), jobID, execErr.Error())
-		return analyze.Report{}, execErr
+	run, err := s.runAnalysis(ctx, rec)
+	if err != nil {
+		return analyze.Report{}, err
 	}
 	offset, err := medianOffset(run.Report.OffsetsMS)
 	if err != nil {
-		_, _ = s.store.FailSyncJob(context.WithoutCancel(ctx), jobID, err.Error())
 		return analyze.Report{}, err
 	}
 	// The row records what the job did, not what the setting asked for: a
@@ -476,14 +469,6 @@ func (s *Service) Execute(ctx context.Context, jobID int64) (analyze.Report, err
 	if err := s.store.RecordSyncJobReport(ctx, jobID, string(run.Report.SyncMethod), offset,
 		run.Report, "", run.Source, run.Fallback); err != nil {
 		return analyze.Report{}, err
-	}
-	// The report is recorded, so the job now waits for its mux. The worker
-	// repeats this move idempotently for an executor seam that does not write
-	// the row itself.
-	if parked, err := s.store.ParkSyncJobForReview(ctx, jobID); err != nil {
-		return analyze.Report{}, err
-	} else if !parked {
-		return analyze.Report{}, fmt.Errorf("syncjob: job %d is no longer analyzing", jobID)
 	}
 	return run.Report, nil
 }

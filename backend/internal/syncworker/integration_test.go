@@ -115,6 +115,18 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	if err := ss.Seed(context.Background(), filepath.Join(dir, "data")); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
+	// One pass must carry the job from analysis through the mux, so this test
+	// runs the Automatic mode the Mux Queue switch enables.
+	muxRaw, err := json.Marshal(settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+	if err != nil {
+		t.Fatalf("marshal mux.options: %v", err)
+	}
+	if err := ss.Set(context.Background(), settings.KeyMuxOptions, muxRaw); err != nil {
+		t.Fatalf("set mux.options: %v", err)
+	}
 	work := filepath.Join(dir, "work")
 	media := filepath.Join(dir, "library")
 	if err := os.MkdirAll(work, 0o700); err != nil {
@@ -235,10 +247,7 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	processed, err := w.ProcessOnce(ctx)
-	if err != nil || !processed {
-		t.Fatalf("ProcessOnce = %v/%v, want true/nil", processed, err)
-	}
+	w.drain(ctx)
 
 	final, _, err := st.SyncJobByID(context.Background(), rec.ID)
 	if err != nil {

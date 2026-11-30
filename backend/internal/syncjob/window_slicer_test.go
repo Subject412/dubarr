@@ -129,8 +129,8 @@ func TestFallbackOnTwoSuspects(t *testing.T) {
 	equalCheckpoints(t, report, h.referenceReport(t, h.modeDuration()))
 
 	rec := h.job(t, jobID)
-	if rec.Status != store.SyncJobReadyForReview {
-		t.Fatalf("status = %q, want ready_for_review (the mux is the worker's step)", rec.Status)
+	if rec.Status != store.SyncJobAnalyzing {
+		t.Fatalf("status = %q, want analyzing (Execute is status-preserving; parking is the worker's step)", rec.Status)
 	}
 	if rec.AnalysisSource != analyze.AnalysisSourceFull || rec.AnalysisFallback != "2-suspect-windows" {
 		t.Fatalf("analysis = %q/%q, want full/2-suspect-windows", rec.AnalysisSource, rec.AnalysisFallback)
@@ -226,8 +226,8 @@ func TestShortWindowFallsBack(t *testing.T) {
 				t.Error("fallback report has no verdict")
 			}
 			rec := h.job(t, jobID)
-			if rec.Status != store.SyncJobReadyForReview {
-				t.Fatalf("status = %q, want ready_for_review", rec.Status)
+			if rec.Status != store.SyncJobAnalyzing {
+				t.Fatalf("status = %q, want analyzing", rec.Status)
 			}
 			if rec.AnalysisSource != analyze.AnalysisSourceFull || rec.AnalysisFallback != tc.want {
 				t.Fatalf("analysis = %q/%q, want full/%s", rec.AnalysisSource, rec.AnalysisFallback, tc.want)
@@ -459,6 +459,11 @@ func (h *harness) execute(t *testing.T, jobID int64) (analyze.Report, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// Execute is status-preserving, so stand in for the worker's claim: the job
+	// must be analyzing before the analysis runs, exactly as in production.
+	if _, err := h.f.db.ClaimSyncJob(ctx, jobID); err != nil {
+		t.Fatalf("ClaimSyncJob(%d): %v", jobID, err)
+	}
 	return h.f.svc.Execute(ctx, jobID)
 }
 

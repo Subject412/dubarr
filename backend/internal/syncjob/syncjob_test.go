@@ -536,6 +536,11 @@ func TestExecuteEndToEnd(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	// Execute is status-preserving, so the worker's claim happens first; the
+	// analysis then leaves the row exactly as it found it.
+	if _, err := f.db.ClaimSyncJob(ctx, job.ID); err != nil {
+		t.Fatalf("ClaimSyncJob: %v", err)
+	}
 	report, err := f.svc.Execute(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -562,8 +567,8 @@ func TestExecuteEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(got.Body.Bytes(), &final); err != nil {
 		t.Fatalf("decode final: %v", err)
 	}
-	// Execute parks the analysed job for its mux; completing it is the worker's
-	// step, so the Studio sees the job as running rather than done.
+	// Execute records the report without moving the row; the worker parks it
+	// and owns the mux, so the Studio sees the claimed job as running.
 	if final.Status != StatusRunning || final.Report == nil {
 		t.Fatalf("final status/report = %q/%v, want running + report", final.Status, final.Report)
 	}

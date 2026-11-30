@@ -683,8 +683,11 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		return
 	}
 	// Re-read the posture after the probe: an operator switching to manual while
-	// the donor is being read must not be approved. The guarded store write
-	// remains the real protection; this keeps the gate honest earlier.
+	// the donor is being read must not be approved. This narrows the window but
+	// cannot close it: the mode is a settings fact, not a row fact, so the
+	// guarded UPDATE (status and parse_confidence) cannot carry it. A flip
+	// between this read and the write can still approve one row; the window is
+	// the projection and the approval write, with no probe in it.
 	mode = s.watchProcessMode(ctx)
 	view := projectDonor(summary, donorObservationFor(summary), s.languagesPolicy(ctx), vault, nil, media, nil)
 	identity := donor.IdentityOutcome(summary.IdentityOutcome)

@@ -33,7 +33,7 @@ describe('AppShell navigation', () => {
     expect(links.some((link) => link.getAttribute('href') === '/logs')).toBe(true)
   })
 
-  it('orders the primary routes Library, Donor Queue, Radarr, Sonarr, Sync Studio', async () => {
+  it('orders the primary routes Library, Donor Queue, Mux Queue, Radarr, Sonarr, Sync Studio', async () => {
     mockAuthenticatedAdmin()
     renderWithProviders(<App />, { route: '/library' })
 
@@ -42,9 +42,10 @@ describe('AppShell navigation', () => {
     const hrefs = within(aside)
       .getAllByRole('link')
       .map((link) => link.getAttribute('href'))
-    expect(hrefs.slice(0, 5)).toEqual([
+    expect(hrefs.slice(0, 6)).toEqual([
       '/vault',
       '/donors',
+      '/mux',
       '/library/radarr',
       '/library/sonarr',
       '/sync',

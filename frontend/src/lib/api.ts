@@ -1164,6 +1164,43 @@ export type SyncJobsResponse = {
   items: SyncJob[]
 }
 
+/**
+ * One row of GET /api/sync/queue: a live job joined to its media identity and
+ * parsed report. `state` is the persisted status (not the public job
+ * vocabulary), so the page names queued/held/analyzing/ready_for_review/muxing
+ * plus an undismissed failed row exactly. `can_start` and `can_dismiss` are the
+ * actions the server would accept right now, so the page never offers a button
+ * the request would refuse.
+ */
+export type MuxQueueItem = {
+  id: number
+  state: string
+  media_title: string
+  media_year: number
+  media_type: string
+  /** Absent for a movie; present when the target is a series episode. */
+  season_number?: number | null
+  episode_number?: number | null
+  target_filename: string
+  /** `audio_tracks.lang_iso2`; `language_name` is the name the mux writes. */
+  language: string
+  language_name: string
+  calculated_offset_ms: number
+  verdict: string
+  precision_ms: number
+  /** The server-owned sentence for this row: a hold reason or the recorded error. */
+  state_reason: string
+  error_message?: string
+  can_start: boolean
+  can_dismiss: boolean
+  updated_at?: string
+}
+
+/** GET /api/sync/queue: five live states plus undismissed failed, oldest first. */
+export type MuxQueueResponse = {
+  items: MuxQueueItem[]
+}
+
 export type CreateSyncJobBody = {
   vault_track_id: number
   target_library_cache_id: number
@@ -1424,6 +1461,24 @@ export const api = {
       `/api/sync/jobs${status ? `?status=${encodeURIComponent(status)}` : ''}`,
     ),
   syncJob: (id: number) => request<SyncJob>(`/api/sync/jobs/${id}`),
+  /** The Mux Queue: the five live states plus undismissed failed rows, oldest first. */
+  muxQueue: () => request<MuxQueueResponse>('/api/sync/queue'),
+  /**
+   * Records the operator's durable start request for a parked job. The worker
+   * picks the marker up on its next pass, so the click survives a restart.
+   */
+  startMuxJob: (id: number) =>
+    request<{ id: number; requested: boolean }>(`/api/sync/jobs/${id}/mux`, {
+      method: 'POST',
+    }),
+  /**
+   * Acknowledges a failed job: the row leaves the Mux Queue and keeps its error
+   * and failed status for history.
+   */
+  dismissSyncJob: (id: number) =>
+    request<{ id: number; dismissed: boolean }>(`/api/sync/jobs/${id}/dismiss`, {
+      method: 'POST',
+    }),
   createSyncJob: (body: CreateSyncJobBody) =>
     request<SyncJob>('/api/sync/jobs', {
       method: 'POST',

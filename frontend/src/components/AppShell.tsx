@@ -35,6 +35,7 @@ const navItems: NavItem[] = [
   // is two pages named after the product they read (#193).
   { to: '/vault', label: 'Library', icon: '♫', hint: 'M3' },
   { to: '/donors', label: 'Donor Queue', icon: '✓' },
+  { to: '/mux', label: 'Mux Queue', icon: '⇄' },
   { to: '/library/radarr', label: 'Radarr', icon: '▤' },
   { to: '/library/sonarr', label: 'Sonarr', icon: '▥' },
   { to: '/sync', label: 'Sync Studio', icon: '◉', hint: 'M5' },

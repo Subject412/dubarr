@@ -27,6 +27,7 @@ import {
   type LogLevel,
   type LogsQuery,
   type LogsResponse,
+  type MuxQueueResponse,
   type QueueApproveResponse,
   type QueueIdentifyResponse,
   type QueueMatchResponse,
@@ -42,7 +43,6 @@ import {
   type VaultPlanResponse,
   type VaultResponse,
   type WatchFilesResponse,
-  type WatchOptions,
 } from './api'
 import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
 
@@ -61,6 +61,8 @@ export const queryKeys = {
    */
   syncJobsList: (status?: SyncJobStatus) => ['sync', 'jobs', 'list', status ?? 'all'] as const,
   syncJob: (id: number) => ['sync', 'jobs', id] as const,
+  /** The Mux Queue read; every start or dismiss invalidates it as one key. */
+  muxQueue: ['sync', 'queue'] as const,
   browse: (path: string) => ['browse', path] as const,
   librarySearch: (q: string) => ['library', 'search', q] as const,
   /** Prefix `['library','health']`; the Library page invalidates it as one key. */
@@ -245,23 +247,6 @@ export function useWatchFiles(): UseQueryResult<WatchFilesResponse> {
   })
 }
 
-/**
- * Saves the Watch Folder's process mode. The settings decoder is strict, so the
- * caller passes the complete `watch.options` section (cadence + stability +
- * mode); the returned envelope replaces the settings cache and the donor list is
- * invalidated because a reload should re-read the same stored value.
- */
-export function useSaveWatchOptions(): UseMutationResult<SettingsEnvelope, Error, WatchOptions> {
-  const client = useQueryClient()
-  return useMutation({
-    mutationFn: (section) => api.saveSettings({ 'watch.options': section }),
-    onSuccess: (data) => {
-      client.setQueryData(queryKeys.settings, data)
-      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
-    },
-  })
-}
-
 export function useVault(): UseQueryResult<VaultResponse> {
   return useQuery({
     queryKey: queryKeys.vault,
@@ -341,6 +326,49 @@ export function useCreateSyncJob(): UseMutationResult<SyncJob, Error, CreateSync
     onSuccess: (job) => {
       client.setQueryData(queryKeys.syncJob(job.id), job)
       void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+    },
+  })
+}
+
+/** The Mux Queue read: five live states plus undismissed failed, oldest first. */
+export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
+  return useQuery({
+    queryKey: queryKeys.muxQueue,
+    queryFn: api.muxQueue,
+    staleTime: 5_000,
+  })
+}
+
+/**
+ * Records the durable start request for a parked job and re-reads the queue so
+ * the row reflects the state the server now reports. A refused start surfaces
+ * as the mutation's error; the row itself is not guessed forward.
+ */
+export function useStartMux(): UseMutationResult<
+  { id: number; requested: boolean },
+  Error,
+  number
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.startMuxJob(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    },
+  })
+}
+
+/** Acknowledges a failed job; the refetched queue no longer lists it. */
+export function useDismissSyncJob(): UseMutationResult<
+  { id: number; dismissed: boolean },
+  Error,
+  number
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.dismissSyncJob(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
     },
   })
 }

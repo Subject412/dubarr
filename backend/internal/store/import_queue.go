@@ -142,6 +142,11 @@ type ImportApproval struct {
 	// ForceIgnoreTagFilter records "approve without waiting for tags": the job
 	// born from this row starts queued even when the gate refuses the target.
 	ForceIgnoreTagFilter bool
+	// AutoAccepted records that the gate approved this row without the
+	// operator. It is a badge on one approval, not a queue state: the row is
+	// extracting like any other, and a requeue drops the member so the badge
+	// cannot outlive the approval that earned it.
+	AutoAccepted bool
 }
 
 // ApproveImportCandidate records an approval's explicit track selection, the
@@ -222,6 +227,9 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	if approval.ForceIgnoreTagFilter {
 		doc[forceJSONKey] = json.RawMessage("true")
 	}
+	if approval.AutoAccepted {
+		doc[autoAcceptedJSONKey] = json.RawMessage("true")
+	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return fmt.Errorf("store: encode import candidate document: %w", err)
@@ -271,6 +279,11 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 // not_in_library, ambiguous or unparsed and still be unmatched.
 const identityJSONKey = "identity"
 
+// autoAcceptedJSONKey is the parsed_raw_json member recording that the gate
+// approved one row without the operator. Approve writes it; requeue deletes it,
+// so the badge belongs to the live approval and never survives its withdrawal.
+const autoAcceptedJSONKey = "auto_accepted"
+
 // ImportIdentity is the persisted arr parse outcome for a dropped file.
 //
 // Outcome's vocabulary is owned by internal/donor; this package only stores and
@@ -282,6 +295,17 @@ type ImportIdentity struct {
 	Title     string `json:"title,omitempty"`
 	Year      int    `json:"year,omitempty"`
 	MediaType string `json:"media_type,omitempty"`
+	// MatchedBy is the evidence that produced the automatic match:
+	// "tmdb" | "imdb" | "tvdb" | "title_year". Empty when no match was written
+	// (not_in_library / ambiguous / unparsed) and on a manual pick. The
+	// vocabulary is owned by internal/queue; this package only stores it.
+	MatchedBy string `json:"matched_by,omitempty"`
+	// SeasonNumbers and EpisodeNumbers are the parsed coordinates, kept so the
+	// card can show every number of a multi-episode release without a second
+	// arr call. MultiEpisode is the derived "not one plain episode" flag.
+	SeasonNumbers  []int `json:"season_numbers,omitempty"`
+	EpisodeNumbers []int `json:"episode_numbers,omitempty"`
+	MultiEpisode   bool  `json:"multi_episode,omitempty"`
 }
 
 // RecordImportIdentity persists what arr made of the dropped filename in the
@@ -402,6 +426,20 @@ type ImportCandidateSummary struct {
 	ParsedTitle     string
 	ParsedYear      int
 	ParsedMediaType string
+	// MatchedBy is the persisted match evidence ("tmdb" | "imdb" | "tvdb" |
+	// "title_year"). It is only meaningful when ParseConfidence is exact; a
+	// manual pick leaves it empty and a legacy exact row may have none, in which
+	// case the card shows "—" rather than guessing.
+	MatchedBy string
+	// ParsedSeasonNumbers, ParsedEpisodeNumbers and ParsedMultiEpisode are the
+	// persisted parse coordinates, so a multi-episode donor shows every number
+	// without a second arr call.
+	ParsedSeasonNumbers  []int
+	ParsedEpisodeNumbers []int
+	ParsedMultiEpisode   bool
+	// AutoAccepted reports that the gate approved this row without the
+	// operator; it is cleared by a requeue.
+	AutoAccepted bool
 	// ErrorMessage is the recorded extraction error for a failed row; empty
 	// otherwise.
 	ErrorMessage string
@@ -484,6 +522,15 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 			c.ParsedTitle = identity.Title
 			c.ParsedYear = identity.Year
 			c.ParsedMediaType = identity.MediaType
+			c.MatchedBy = identity.MatchedBy
+			c.ParsedSeasonNumbers = identity.SeasonNumbers
+			c.ParsedEpisodeNumbers = identity.EpisodeNumbers
+			c.ParsedMultiEpisode = identity.MultiEpisode
+		}
+		if blob, ok := doc[autoAcceptedJSONKey]; ok {
+			if err := json.Unmarshal(blob, &c.AutoAccepted); err != nil {
+				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d auto_accepted: %w", c.ID, err)
+			}
 		}
 	}
 	if c.Eligibility == "" {
@@ -579,11 +626,64 @@ func (s *Store) RejectImportCandidate(ctx context.Context, id int64) error {
 // A refused requeue names the domain the row is stuck in rather than one fixed
 // sentinel: an approval-side row (pending_approval or ignored) reports
 // ErrImportCandidateState, an extracting or terminal row ErrImportExtractionState.
+//
+// The requeue also drops the auto_accepted member: the badge records one
+// approval, and a row back in the queue has no approval to show.
 func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 	if err := assertImportMove(ImportExtracting, ImportPendingApproval); err != nil {
 		return fmt.Errorf("store: requeue import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportPendingApproval, importStateMissFromStatus, "")
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin import candidate %d requeue: %w", id, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	var raw sql.NullString
+	err = tx.QueryRowContext(ctx,
+		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrImportCandidateNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: read import candidate %d: %w", id, err)
+	}
+	set, setArgs, err := encodeWithoutJSONMember(id, raw, autoAcceptedJSONKey)
+	if err != nil {
+		return err
+	}
+	if err := transitionImportRow(ctx, tx, id, ImportPendingApproval, importStateMissFromStatus, set, setArgs...); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit import candidate %d requeue: %w", id, err)
+	}
+	return nil
+}
+
+// encodeWithoutJSONMember removes one member from parsed_raw_json and returns
+// the SET fragment that writes the document back. A blank document or a missing
+// member yields an empty fragment, so the caller's UPDATE leaves the column
+// untouched; malformed JSON is an error rather than a silently discarded
+// document.
+func encodeWithoutJSONMember(id int64, raw sql.NullString, key string) (string, []any, error) {
+	payload := strings.TrimSpace(raw.String)
+	if !raw.Valid || payload == "" || payload == "null" {
+		return "", nil, nil
+	}
+	doc := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+		return "", nil, fmt.Errorf("store: import candidate %d: parsed_raw_json is not a JSON object: %w", id, err)
+	}
+	if _, ok := doc[key]; !ok {
+		return "", nil, nil
+	}
+	delete(doc, key)
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return "", nil, fmt.Errorf("store: encode import candidate %d document: %w", id, err)
+	}
+	return "parsed_raw_json = ?", []any{string(encoded)}, nil
 }
 
 // MarkImportCompleted records a successful extraction: extracting -> completed.

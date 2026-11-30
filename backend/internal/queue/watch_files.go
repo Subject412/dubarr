@@ -77,6 +77,19 @@ type WatchFileCandidate struct {
 	// are what a not-in-library row shows in place of a library title.
 	ParsedTitle string `json:"parsed_title"`
 	ParsedYear  int    `json:"parsed_year"`
+	// MatchedBy is the persisted evidence of an automatic match ("tmdb" |
+	// "imdb" | "tvdb" | "title_year"); it is only meaningful while
+	// ParseConfidence is exact. A manual pick leaves it empty.
+	MatchedBy string `json:"matched_by,omitempty"`
+	// ParsedSeasonNumbers/ParsedEpisodeNumbers/MultiEpisode are the persisted
+	// parse coordinates, so a multi-episode donor can show every number
+	// without a second arr call.
+	ParsedSeasonNumbers  []int `json:"parsed_season_numbers,omitempty"`
+	ParsedEpisodeNumbers []int `json:"parsed_episode_numbers,omitempty"`
+	MultiEpisode         bool  `json:"multi_episode,omitempty"`
+	// AutoAccepted reports that the gate approved this row without the
+	// operator; a requeue clears it.
+	AutoAccepted bool `json:"auto_accepted,omitempty"`
 	// TargetLanguages are the target's audio languages from the arr mirror;
 	// TargetLanguagesKnown is false when arr reported none (the selection then
 	// assumes the target lacks every language).
@@ -355,6 +368,11 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		ParseConfidence:      row.ParseConfidence,
 		ParsedTitle:          row.ParsedTitle,
 		ParsedYear:           row.ParsedYear,
+		MatchedBy:            row.MatchedBy,
+		ParsedSeasonNumbers:  row.ParsedSeasonNumbers,
+		ParsedEpisodeNumbers: row.ParsedEpisodeNumbers,
+		MultiEpisode:         row.ParsedMultiEpisode,
+		AutoAccepted:         row.AutoAccepted,
 		TargetLanguages:      view.TargetLanguages,
 		TargetLanguagesKnown: view.TargetLanguagesKnown,
 		VaultLanguages:       view.VaultLanguages,

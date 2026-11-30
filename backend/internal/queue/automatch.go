@@ -36,6 +36,23 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
+// Match evidence vocabulary: the one place the four matched_by values are
+// declared. A store reader only stores the string and the card only renders it;
+// no other package retypes these spellings.
+const (
+	// MatchByTmdb is an automatic match proved by a TMDB id.
+	MatchByTmdb = "tmdb"
+	// MatchByImdb is an automatic match proved by an IMDb id after the TMDB
+	// rung missed.
+	MatchByImdb = "imdb"
+	// MatchByTvdb is an automatic match proved by a TVDB id plus coordinates.
+	MatchByTvdb = "tvdb"
+	// MatchByTitleYear is an automatic match proved by the title path (a movie's
+	// title+year, or an episode's title+coordinates) because no usable id was
+	// present.
+	MatchByTitleYear = "title_year"
+)
+
 // autoMatchRowCap bounds how many unmatched rows one retry pass visits. A
 // library pass can leave a long backlog, and each row may cost one parse per
 // configured kind, so the retry is deliberately a slice: the rest is visited by
@@ -89,6 +106,9 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 
 	hits := make([]store.LibraryCandidate, 0, 2)
 	seen := make(map[int64]struct{}, 2)
+	// evidence records how each hit was proved, so the winning hit's matched_by
+	// is the ladder rung that produced it, not a guess after the fact.
+	evidence := make(map[int64]string, 2)
 	// firstParsed is the first kind that proved anything — a title or an id.
 	// Its verdict is what the persisted identity records when the match is not
 	// unique; a tie or a title absent from the mirror still has an identity to
@@ -128,8 +148,9 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			firstParsed = &parsedIdentity{result: parsed, mediaType: mediaType}
 		}
 
+		provedByID := identityPresent(id)
 		var matches []store.LibraryCandidate
-		if identityPresent(id) {
+		if provedByID {
 			// The same seam identify reads through: one identity lookup
 			// implementation, one counter, so the two paths cannot drift on
 			// which store query an arr id produces.
@@ -147,6 +168,11 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 			}
 			seen[match.ID] = struct{}{}
 			hits = append(hits, match)
+			if provedByID {
+				evidence[match.ID] = matchEvidence(id, mediaType, match)
+			} else {
+				evidence[match.ID] = MatchByTitleYear
+			}
 		}
 	}
 
@@ -155,7 +181,7 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 		// Record what arr proved before the match is written: the identity
 		// guard only accepts an unmatched row, and a manual match or approval
 		// that races this pass must win.
-		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, firstParsed); err != nil {
+		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, firstParsed, evidence[hits[0].ID]); err != nil {
 			return err
 		}
 		applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, hits[0].ID)
@@ -177,14 +203,14 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 		if firstParsed != nil {
 			outcome = donor.IdentityNotInLibrary
 		}
-		return s.recordIdentity(ctx, queueRowID, outcome, firstParsed)
+		return s.recordIdentity(ctx, queueRowID, outcome, firstParsed, "")
 	default:
 		// A tie is a decision the operator owns: two exact rows, or one exact
 		// row in each configured kind. Nothing is matched, but the tie is
 		// recorded so identify is the offered next step.
 		slog.Default().Info("queue auto-match: tie, leaving the row unmatched",
 			"component", "queue", "queue_id", queueRowID, "candidates", len(hits))
-		return s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed)
+		return s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed, "")
 	}
 }
 
@@ -195,20 +221,44 @@ type parsedIdentity struct {
 	mediaType string
 }
 
-// recordIdentity persists one parse outcome. A refused write (the row was
-// matched or left pending_approval meanwhile) is not an error: the racing
-// operator action is the truth.
-func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome donor.IdentityOutcome, parsed *parsedIdentity) error {
-	identity := store.ImportIdentity{Outcome: string(outcome)}
+// recordIdentity persists one parse outcome and, when the pass matched, the
+// evidence that produced the match. A refused write (the row was matched or left
+// pending_approval meanwhile) is not an error: the racing operator action is the
+// truth.
+func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome donor.IdentityOutcome, parsed *parsedIdentity, matchedBy string) error {
+	identity := store.ImportIdentity{Outcome: string(outcome), MatchedBy: matchedBy}
 	if parsed != nil {
 		identity.Title = parsed.result.Title
 		identity.Year = parsed.result.Year
 		identity.MediaType = parsed.mediaType
+		identity.SeasonNumbers = parsed.result.SeasonNumbers
+		identity.EpisodeNumbers = parsed.result.EpisodeNumbers
+		identity.MultiEpisode = parsed.result.MultiEpisode
 	}
 	if _, err := s.store.RecordImportIdentity(ctx, queueRowID, identity); err != nil {
 		return err
 	}
 	return nil
+}
+
+// matchEvidence names the ladder rung that produced one external-id hit. The
+// TMDB rung only answers when the hit carries the tmdb id that was looked up;
+// an IMDb hit after a TMDB miss is therefore imdb, not tmdb. An episode hit is
+// always tvdb, because that is the only identity rung an episode has.
+func matchEvidence(id store.LibraryExternalID, mediaType string, hit store.LibraryCandidate) string {
+	switch mediaType {
+	case "movie":
+		if id.TmdbID > 0 && hit.TMDBID == id.TmdbID {
+			return MatchByTmdb
+		}
+		if imdb := strings.TrimSpace(id.ImdbID); imdb != "" &&
+			strings.EqualFold(strings.TrimSpace(hit.IMDBID), imdb) {
+			return MatchByImdb
+		}
+	case "episode":
+		return MatchByTvdb
+	}
+	return MatchByTitleYear
 }
 
 // AutoMatchPath resolves a newly recorded donor's queue row and auto-matches it.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -394,6 +395,99 @@ func TestRecordImportIdentityPreservesOtherMembers(t *testing.T) {
 	}
 	if _, ok := doc[identityJSONKey]; !ok {
 		t.Errorf("identity member missing: %v", doc)
+	}
+}
+
+// TestSummaryExposesMatchedByAndParseNumbers pins the identity document
+// round-trip the donor card reads: the match evidence and the parsed
+// coordinates survive the approval, and the auto-accepted badge is exposed
+// beside them.
+func TestSummaryExposesMatchedByAndParseNumbers(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/show.mkv", "show.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if applied, err := s.RecordImportIdentity(ctx, 1, ImportIdentity{
+		Outcome:        "exact",
+		Title:          "The Show",
+		Year:           2020,
+		MediaType:      "episode",
+		MatchedBy:      "tvdb",
+		SeasonNumbers:  []int{1},
+		EpisodeNumbers: []int{1, 2},
+		MultiEpisode:   true,
+	}); err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+	}
+	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{
+		Tracks:       []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
+		AutoAccepted: true,
+	}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+
+	got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("summary: ok=%v err=%v", ok, err)
+	}
+	if got.MatchedBy != "tvdb" {
+		t.Errorf("matched_by = %q, want tvdb", got.MatchedBy)
+	}
+	if !slices.Equal(got.ParsedSeasonNumbers, []int{1}) ||
+		!slices.Equal(got.ParsedEpisodeNumbers, []int{1, 2}) {
+		t.Errorf("parsed coordinates = %v/%v, want [1]/[1 2]",
+			got.ParsedSeasonNumbers, got.ParsedEpisodeNumbers)
+	}
+	if !got.ParsedMultiEpisode {
+		t.Error("multi_episode = false, want true")
+	}
+	if !got.AutoAccepted {
+		t.Error("auto_accepted = false, want true")
+	}
+}
+
+// TestRequeueClearsAutoAccepted pins the badge's lifetime: an approval writes
+// auto_accepted, and withdrawing it back to the queue deletes the member so a
+// requeued row cannot keep the badge.
+func TestRequeueClearsAutoAccepted(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	if err := s.ApproveImportCandidate(ctx, 1, ImportApproval{
+		Tracks:       []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}},
+		AutoAccepted: true,
+	}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+	if got, ok, err := s.ImportCandidateSummaryByID(ctx, 1); err != nil || !ok || !got.AutoAccepted {
+		t.Fatalf("approved summary = (ok=%v auto=%v err=%v), want auto_accepted", ok, got.AutoAccepted, err)
+	}
+
+	if err := s.RequeueImportCandidate(ctx, 1); err != nil {
+		t.Fatalf("RequeueImportCandidate: %v", err)
+	}
+	got, ok, err := s.ImportCandidateSummaryByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("requeued summary: ok=%v err=%v", ok, err)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted survived the requeue")
+	}
+	if _, ok := readParsedDoc(t, s, 1)[autoAcceptedJSONKey]; ok {
+		t.Errorf("parsed_raw_json still carries %q after the requeue", autoAcceptedJSONKey)
 	}
 }
 

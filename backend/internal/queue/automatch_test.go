@@ -95,6 +95,124 @@ func TestAutoMatchMatchesSingleExactMovie(t *testing.T) {
 	}
 }
 
+// TestAutoMatchPersistsMatchedByTmdb pins the strongest rung: an automatic
+// match by the arr-returned TMDB id records "tmdb" as its evidence.
+func TestAutoMatchPersistsMatchedByTmdb(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001, TmdbID: 808},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 808})
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByTmdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTmdb)
+	}
+}
+
+// TestAutoMatchPersistsMatchedByImdbWhenTmdbMisses pins the ladder: the parse
+// carried a TMDB id the mirror does not know, so the IMDb fallback produced the
+// hit and that is the evidence recorded, not the id the parse preferred.
+func TestAutoMatchPersistsMatchedByImdbWhenTmdbMisses(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001, TmdbID: 999, ImdbID: "tt0126029"},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{ImdbID: "tt0126029"})
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByImdb {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByImdb)
+	}
+}
+
+// TestAutoMatchPersistsMatchedByTitleYear pins the title path: a parse with no
+// usable id matches by title+year and records that rung.
+func TestAutoMatchPersistsMatchedByTitleYear(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByTitleYear {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTitleYear)
+	}
+}
+
+// TestAutoMatchNotInLibraryHasNoMatchedBy pins the empty evidence: a parse
+// proved a title the mirror lacks, so there is no match and nothing to claim.
+func TestAutoMatchNotInLibraryHasNoMatchedBy(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("an absent title was matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+		t.Errorf("identity outcome = %q, want not_in_library", got.IdentityOutcome)
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want empty for a not-in-library row", got.MatchedBy)
+	}
+}
+
+// TestManualMatchLeavesMatchedByEmpty pins the provenance boundary: a human
+// pick is parse_confidence=manual and carries no automatic evidence, and a
+// later automatic pass never rewrites it.
+func TestManualMatchLeavesMatchedByEmpty(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001, TmdbID: 808},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	cacheID := h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 808})
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+	st := &store.Store{DB: h.db}
+	if err := st.SetImportCandidateLibraryMatch(context.Background(), queueID, cacheID); err != nil {
+		t.Fatalf("SetImportCandidateLibraryMatch: %v", err)
+	}
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch after a manual pick: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.ParseConfidence != "manual" {
+		t.Errorf("parse_confidence = %q, want manual", got.ParseConfidence)
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want empty for a manual pick", got.MatchedBy)
+	}
+}
+
 // TestAutoMatchLeavesTiesAndNonExactAlone is the table of cases that must stay
 // manual: zero candidates, two exact candidates, a year mismatch and a fuzzy
 // lower-scoring candidate next to an exact one.

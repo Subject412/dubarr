@@ -27,7 +27,7 @@ import { presetLabel } from '../lib/strategy'
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
 
-const statusView: Record<SyncJobStatus | 'ready_for_review', { tone: Tone; label: string }> = {
+const statusView: Record<SyncJobStatus, { tone: Tone; label: string }> = {
   queued: { tone: 'neutral', label: 'queued' },
   running: { tone: 'accent', label: 'running' },
   done: { tone: 'success', label: 'done' },
@@ -44,8 +44,14 @@ const statusView: Record<SyncJobStatus | 'ready_for_review', { tone: Tone; label
   cancelled: { tone: 'neutral', label: 'cancelled' },
 }
 
+function isSyncJobStatus(status: string): status is SyncJobStatus {
+  return status in statusView
+}
+
 function statusBadge(status: string) {
-  return statusView[status as SyncJobStatus] ?? { tone: 'neutral' as Tone, label: status }
+  return isSyncJobStatus(status)
+    ? statusView[status]
+    : { tone: 'neutral' as Tone, label: status }
 }
 
 /**

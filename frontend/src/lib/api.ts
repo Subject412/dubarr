@@ -188,9 +188,13 @@ export type SecurityOptions = {
 
 export type MuxOutputMode = 'replace' | 'separate'
 
+export type MuxProcessMode = 'manual' | 'automatic'
+
 export type MuxOptions = {
   /** replace: atomically overwrite the Target; separate: write to output_dir (ADR-0011). */
   output_mode: MuxOutputMode
+  /** manual: park the analysed job at ready_for_review; automatic: mux it unprompted. */
+  process_mode: MuxProcessMode
 }
 
 /**
@@ -877,6 +881,7 @@ export type SyncJobStatus =
   | 'failed'
   | 'held'
   | 'cancelled'
+  | 'ready_for_review'
 
 /**
  * The closed vocabulary a held (or cancelled) job carries (`store.HeldReason*`).
@@ -1388,14 +1393,9 @@ export const api = {
    * The donor listing. `assign` carries the operator's language assignments,
    * sent as `?assign=<queue>:<stream>:<language>`, so the server recomputes the
    * tracks approve would with them; an empty list is the stored-tagging read.
-   * The argument is validated rather than typed because `useWatchFiles` hands
-   * this function to React Query, which calls it with a query context object —
-   * anything that is not an assignment array means "no assignment".
    */
-  watchFiles: (assign?: unknown) => {
-    const entries: WatchFileAssignment[] = Array.isArray(assign)
-      ? (assign as WatchFileAssignment[])
-      : []
+  watchFiles: (assign?: WatchFileAssignment[]) => {
+    const entries = assign ?? []
     const query = entries
       .filter((entry) => entry.language.trim() !== '')
       .map(

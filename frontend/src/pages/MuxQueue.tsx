@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { MuxQueueItem } from '../lib/api'
 import { useDismissSyncJob, useMuxQueue, useStartMux } from '../lib/hooks'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
@@ -68,12 +69,15 @@ function languageLabel(item: MuxQueueItem): string {
 function MuxQueueRow({
   item,
   starting,
+  startRequested,
   dismissing,
   onStart,
   onDismiss,
 }: {
   item: MuxQueueItem
   starting: boolean
+  /** This page recorded a start request the server has not claimed yet. */
+  startRequested: boolean
   dismissing: boolean
   onStart: () => void
   onDismiss: () => void
@@ -104,10 +108,16 @@ function MuxQueueRow({
         <div className="flex flex-wrap items-center gap-1.5">
           {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
           <Badge tone={state.tone}>{state.label}</Badge>
-          {item.can_start && (
-            <Button size="sm" disabled={starting} onClick={onStart}>
-              Start mux
+          {startRequested ? (
+            <Button size="sm" disabled>
+              Requested
             </Button>
+          ) : (
+            item.can_start && (
+              <Button size="sm" disabled={starting} onClick={onStart}>
+                Start mux
+              </Button>
+            )
           )}
           {item.can_dismiss && (
             <Button size="sm" variant="secondary" disabled={dismissing} onClick={onDismiss}>
@@ -150,6 +160,10 @@ export function MuxQueuePage() {
   const queue = useMuxQueue()
   const start = useStartMux()
   const dismiss = useDismissSyncJob()
+  // A start is a durable request: the row keeps reading `ready_for_review`
+  // until the worker claims it, so the page remembers its own click instead of
+  // offering a second Start the server would refuse with a 409.
+  const [requested, setRequested] = useState<ReadonlySet<number>>(new Set())
   const items = queue.data?.items ?? []
   const actionError = start.error ?? dismiss.error
 
@@ -193,8 +207,14 @@ export function MuxQueuePage() {
                 key={item.id}
                 item={item}
                 starting={start.isPending && start.variables === item.id}
+                startRequested={item.state === 'ready_for_review' && requested.has(item.id)}
                 dismissing={dismiss.isPending && dismiss.variables === item.id}
-                onStart={() => start.mutate(item.id)}
+                onStart={() =>
+                  start.mutate(item.id, {
+                    onSuccess: () =>
+                      setRequested((current) => new Set(current).add(item.id)),
+                  })
+                }
                 onDismiss={() => dismiss.mutate(item.id)}
               />
             ))}

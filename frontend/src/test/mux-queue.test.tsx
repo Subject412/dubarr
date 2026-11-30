@@ -251,6 +251,28 @@ describe('Mux Queue actions', () => {
     expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
   })
 
+  it('does not offer a second Start when the server still lists the row ready_for_review', async () => {
+    const user = userEvent.setup()
+    // The start request is durable: the listing keeps the row ready until the
+    // worker claims it, so the refetch must not resurrect the button.
+    const { fetchMock, calls } = muxFetch({ items: [readyItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-7')
+    await user.click(within(row).getByRole('button', { name: 'Start mux' }))
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('mux-row-7')).getByRole('button', { name: 'Requested' }),
+      ).toBeDisabled()
+    })
+    expect(
+      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start mux' }),
+    ).toBeNull()
+    expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
+  })
+
   it('dismisses a failed job through the dismiss route and drops the row', async () => {
     const user = userEvent.setup()
     const { fetchMock, calls } = muxFetch({

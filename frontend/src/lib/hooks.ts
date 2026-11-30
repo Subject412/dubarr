@@ -42,6 +42,7 @@ import {
   type VaultOrganiseScope,
   type VaultPlanResponse,
   type VaultResponse,
+  type WatchFileAssignment,
   type WatchFilesResponse,
 } from './api'
 import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
@@ -237,12 +238,19 @@ export function useLibraryMovie(id: number): UseQueryResult<LibraryMovieResource
 
 /**
  * The Donor Queue listing: every media file currently in the Watch Folder,
- * joined to its candidate row when the scanner has recorded one.
+ * joined to its candidate row when the scanner has recorded one. `assignments`
+ * are the operator's in-flight language picks, sent as `?assign=…` so the
+ * server recomputes the verdict; the key carries them, and the previous page
+ * stays on screen while the recomputed read is in flight.
  */
-export function useWatchFiles(): UseQueryResult<WatchFilesResponse> {
+export function useWatchFiles(
+  assignments?: WatchFileAssignment[],
+): UseQueryResult<WatchFilesResponse> {
+  const assigned = (assignments?.length ?? 0) > 0
   return useQuery({
-    queryKey: queryKeys.watchFiles,
-    queryFn: api.watchFiles,
+    queryKey: assigned ? [...queryKeys.watchFiles, 'assign', assignments] : queryKeys.watchFiles,
+    queryFn: () => api.watchFiles(assignments),
+    placeholderData: (previous) => previous,
     staleTime: 5_000,
   })
 }
@@ -330,12 +338,25 @@ export function useCreateSyncJob(): UseMutationResult<SyncJob, Error, CreateSync
   })
 }
 
+/**
+ * The Mux Queue lists every job that has not finished yet. Poll while any such
+ * row remains: a start records a durable request and the row still reads
+ * `ready_for_review` until the worker claims it, so without the poll the page
+ * would keep offering a button the server would now refuse.
+ */
+function hasLiveRow(data?: MuxQueueResponse): boolean {
+  return (data?.items ?? []).some(
+    (item) => item.state !== 'completed' && item.state !== 'cancelled',
+  )
+}
+
 /** The Mux Queue read: five live states plus undismissed failed, oldest first. */
 export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
   return useQuery({
     queryKey: queryKeys.muxQueue,
     queryFn: api.muxQueue,
     staleTime: 5_000,
+    refetchInterval: (query) => (hasLiveRow(query.state.data) ? 3_000 : false),
   })
 }
 

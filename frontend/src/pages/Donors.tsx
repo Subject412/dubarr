@@ -1,9 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import {
   ApiError,
-  api,
   type ApproveQueueTrack,
   type DonorState,
   type LibrarySearchItem,
@@ -17,7 +15,6 @@ import {
 } from '../lib/api'
 import { cn } from '../lib/cn'
 import {
-  queryKeys,
   useApproveQueueItem,
   useDebouncedValue,
   useDismissQueueItem,
@@ -25,6 +22,7 @@ import {
   useLibrarySearch,
   useMatchQueueItem,
   useRejectQueueItem,
+  useWatchFiles,
 } from '../lib/hooks'
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
@@ -1048,15 +1046,7 @@ export function DonorsPage() {
     }
     return entries
   }, [debouncedAssignments])
-  const files = useQuery({
-    queryKey: [...queryKeys.watchFiles, 'assign', assignmentList],
-    queryFn: () => api.watchFiles(assignmentList),
-    // Keep the row on screen while the assigned listing is in flight: a
-    // disappearing page would drop the operator out of the field they are
-    // typing in.
-    placeholderData: (previous) => previous,
-    staleTime: 5_000,
-  })
+  const files = useWatchFiles(assignmentList)
   const approve = useApproveQueueItem()
   const reject = useRejectQueueItem()
   const dismiss = useDismissQueueItem()

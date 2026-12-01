@@ -47,8 +47,12 @@
 // copied stream-by-stream with ffmpeg -map 0:<index> -c copy into the same
 // .mka shape. mkvmerge's audio-count cross-check is Matroska-only. Each extracted
 // file is re-probed: codec and channel count must match the donor track and the
-// duration must stay within DurationTolerance of that track's own donor duration
-// (a per-track duration, falling back to the container duration when the file
-// carries none). The worker is serialized (concurrency 1) and reaps staging
-// directories left behind by a previous boot at startup.
+// length must stay within DurationTolerance of that track's own donor duration
+// (a per-track duration, falling back to the container duration when the donor
+// carries none). That length is measured from the audio packet timeline — last
+// packet end minus first packet start — because ffprobe's duration for a raw
+// elementary stream such as ADTS is only a bitrate estimate; the probe's number
+// is used only when the file exposes no packet timing. The worker is serialized
+// (concurrency 1) and reaps staging directories left behind by a previous boot
+// at startup.
 package extract

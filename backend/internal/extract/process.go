@@ -130,7 +130,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 	}
 
 	for i, out := range outputs {
-		if err := validateExtraction(ctx, w.prober, out, tracks[i].Track, durations[i]); err != nil {
+		if err := w.validateExtraction(ctx, out, tracks[i].Track, durations[i]); err != nil {
 			return nil, err
 		}
 	}
@@ -142,8 +142,9 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 			return nil, fmt.Errorf("extract: probe staged output %s: %w", out, err)
 		}
 		got := info.Tracks[0]
-		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d duration=%v",
-			job.ID, out, got.Codec, got.Channels, info.Duration)
+		length, source := w.extractionLength(ctx, out, info)
+		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d probed duration=%v measured=%v from %s",
+			job.ID, out, got.Codec, got.Channels, info.Duration, length, source)
 		staged = append(staged, StagedTrack{
 			StreamIndex:  tracks[i].Track.Index,
 			Path:         out,
@@ -427,8 +428,9 @@ func (w *Worker) audioTracks(ctx context.Context, donor string) ([]mkvAudioTrack
 	return tracks, nil
 }
 
-// measureDonorTrack extracts one donor track to a scratch file and probes it,
-// giving its own duration independently of mkvmerge's identification version.
+// measureDonorTrack extracts one donor track to a scratch file, giving its own
+// duration independently of mkvmerge's identification version. The scratch file
+// is a raw elementary stream, so it is measured the same way a staged output is.
 func (w *Worker) measureDonorTrack(ctx context.Context, donor string, id int) (time.Duration, error) {
 	bin, err := w.mkvextractBinary()
 	if err != nil {
@@ -448,7 +450,9 @@ func (w *Worker) measureDonorTrack(ctx context.Context, donor string, id int) (t
 	if err != nil {
 		return 0, fmt.Errorf("probe extracted donor track %d: %w", id, err)
 	}
-	return info.Duration, nil
+	length, source := w.extractionLength(ctx, out, info)
+	w.debugf("extract: measured donor track %d: %v from %s", id, length, source)
+	return length, nil
 }
 
 // audioPosition maps a probed track's container-wide stream index to its
@@ -504,13 +508,83 @@ func parseTagDuration(raw string) time.Duration {
 		time.Duration(math.Round(seconds*float64(time.Second)))
 }
 
+// measureAudioLength measures a file's audio timeline from its packets: the
+// last packet end minus the first packet start. It is the honest length for
+// every shape the extractor writes, including a raw elementary stream (ADTS,
+// AC-3, DTS), where ffprobe's format duration is only a bitrate estimate. ok is
+// false when no packet timing parsed, so the caller can fall back; the error is
+// a failed ffprobe invocation, not a measurement.
+func (w *Worker) measureAudioLength(ctx context.Context, path string) (time.Duration, bool, error) {
+	bin, err := ffprobeBinary()
+	if err != nil {
+		return 0, false, err
+	}
+	outp, err := w.run(ctx, bin, "-v", "error", "-select_streams", "a:0",
+		"-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path)
+	if err != nil {
+		return 0, false, fmt.Errorf("ffprobe %s packets: %w: %s", path, err, firstLine(outp))
+	}
+
+	var start, end float64
+	found := false
+	for _, line := range strings.Split(string(outp), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		pts, err := strconv.ParseFloat(strings.TrimSpace(fields[0]), 64)
+		if err != nil {
+			// N/A or a malformed row: no timing on this packet.
+			continue
+		}
+		packetEnd := pts
+		if len(fields) > 1 {
+			if dur, err := strconv.ParseFloat(strings.TrimSpace(fields[1]), 64); err == nil {
+				packetEnd = pts + dur
+			}
+		}
+		if !found {
+			start, end = pts, packetEnd
+			found = true
+			continue
+		}
+		start = math.Min(start, pts)
+		end = math.Max(end, packetEnd)
+	}
+	if !found || end <= start {
+		return 0, false, nil
+	}
+	return time.Duration(math.Round((end - start) * float64(time.Second))), true, nil
+}
+
+// extractionLength returns the length to validate against and the source it came
+// from: the audio packet timeline when it is exposed, else the probe's duration
+// (the pre-existing number, kept as a fallback so a degraded measurement never
+// becomes a new row failure).
+func (w *Worker) extractionLength(ctx context.Context, path string, info *probe.MediaInfo) (time.Duration, string) {
+	measured, ok, err := w.measureAudioLength(ctx, path)
+	if err != nil {
+		w.logf("extract: measure %s from packets: %v; using the probe duration %v", path, err, info.Duration)
+	}
+	if ok {
+		return measured, "packets"
+	}
+	return info.Duration, "probe"
+}
+
 // validateExtraction re-probes an extracted file and checks it against the
 // donor track it came from.
-func validateExtraction(ctx context.Context, prober *probe.Prober, path string, donor probe.AudioTrack, donorDuration time.Duration) error {
-	extracted, err := prober.Probe(ctx, path)
+func (w *Worker) validateExtraction(ctx context.Context, path string, donor probe.AudioTrack, donorDuration time.Duration) error {
+	extracted, err := w.prober.Probe(ctx, path)
 	if err != nil {
 		return fmt.Errorf("extract: probe output %s: %w", path, err)
 	}
+	return w.validateProbedExtraction(ctx, path, extracted, donor, donorDuration)
+}
+
+// validateProbedExtraction applies the extraction checks to an already-probed
+// output. It is the seam that lets a test supply the probe result, including a
+// deliberately wrong Duration, so the duration check can be shown to read the
+// packet timeline rather than that field; production always enters through
+// validateExtraction's own probe.
+func (w *Worker) validateProbedExtraction(ctx context.Context, path string, extracted *probe.MediaInfo, donor probe.AudioTrack, donorDuration time.Duration) error {
 	if len(extracted.Tracks) != 1 {
 		return fmt.Errorf("extract: output %s has %d audio tracks, want exactly 1", path, len(extracted.Tracks))
 	}
@@ -521,9 +595,10 @@ func validateExtraction(ctx context.Context, prober *probe.Prober, path string, 
 	if got.Channels != donor.Channels {
 		return fmt.Errorf("extract: output %s has %d channels, donor %d", path, got.Channels, donor.Channels)
 	}
-	if delta := extracted.Duration - donorDuration; delta > DurationTolerance || delta < -DurationTolerance {
+	length, _ := w.extractionLength(ctx, path, extracted)
+	if delta := length - donorDuration; delta > DurationTolerance || delta < -DurationTolerance {
 		return fmt.Errorf("extract: output %s duration %v differs from donor %v by more than %v",
-			path, extracted.Duration, donorDuration, DurationTolerance)
+			path, length, donorDuration, DurationTolerance)
 	}
 	return nil
 }
@@ -538,6 +613,12 @@ func (w *Worker) mkvextractBinary() (string, error) {
 
 func (w *Worker) ffmpegBinary() (string, error) {
 	return resolveTool(w.ffmpeg, "ffmpeg")
+}
+
+// ffprobeBinary resolves ffprobe for the packet-timeline measurement. It is not
+// pinnable: measurement uses the same binary the prober already uses.
+func ffprobeBinary() (string, error) {
+	return resolveTool("", "ffprobe")
 }
 
 func resolveTool(pinned, name string) (string, error) {

@@ -36,7 +36,8 @@ require one (ADR-0014: an identifier is the identity). A token that names no
 mirrored title is `not_in_library`, never a title match.
 
 Unknown target audio is a refusal, not "the target lacks everything": the gate
-cannot prove the gap it is filling. Series and multi-episode donors stay parked.
+cannot prove the gap it is filling. Multi-episode donors stay parked, and a
+series donor is never the gate's decision (see the amendment below).
 
 The match is written before the approval, so the gate re-reads the persisted row
 rather than trusting its own decision. The gate runs once, on the match
@@ -83,5 +84,22 @@ identical can be told apart. A legacy exact row without evidence renders `—`.
 - An existing install stays gated until the operator flips the switch, which is
   the only safe default for a program that writes into a media library.
 
-Status: accepted. Amends nothing; ADR-0015 governs the replacement action this
-gate refuses to perform. Issue #130.
+## Amendment — series donors are processed by hand
+
+This decision's gate is unchanged and stays movie-only. What the original text
+recorded as "series and multi-episode donors stay parked" described the pipeline
+of the time, not a rule about series: there was no episode path to drive.
+
+A single-episode series donor is now matched, approved, extracted and muxed by
+the operator exactly as a movie donor is, against the episode coordinate it
+names. The gate above is scoped to movies — it refuses anything whose media
+type is not `movie` — so an exact episode match still waits for a click. That
+clause is the reason, not a claim that the media type is unsupported. Extending
+auto-accept to a season coordinate would need its own decision, and none is
+taken here.
+
+A multi-episode donor remains parked: it cannot be muxed into one target, so it
+is refused before any I/O whether or not an operator matched it.
+
+Status: accepted, as amended below. Amends nothing; ADR-0015 governs the
+replacement action this gate refuses to perform. Issue #130.

@@ -67,7 +67,7 @@ A real Dubarr + Sonarr + Radarr stack runs in `~/lab/dubarr`, reached only throu
 
 ## Classify the request
 
-- A question or investigation that changes no file — you answer it, using `explore` when the answer needs digging.
+- A question or investigation that changes no file — `explore` answers it when it needs digging, and you relay that answer. You do not dig through app code yourself: scoping a change is never your read.
 - A docs-only edit to a protected file — yours to make.
 - A one-line change — `coder`, then `tester`, then `review`.
 - Anything else — the pipeline below.
@@ -76,7 +76,7 @@ A real Dubarr + Sonarr + Radarr stack runs in `~/lab/dubarr`, reached only throu
 
 One stage at a time; each report arrives before the next stage starts.
 
-1. **Plan** — `planner` gets the goal, the files, the `AGENTS.md` constraints, the acceptance criteria and the out-of-scope. It writes `docs/plans/<slug>.md`, returning the path plus ≤15 lines.
+1. **Plan** — `planner` gets the goal, the `explore` map of the files, the `AGENTS.md` constraints, the acceptance criteria and the out-of-scope; it reads the files itself. It writes `docs/plans/<slug>.md`, returning the path plus ≤15 lines.
 2. **Code** — `coder` gets that plan path and one exact slice: its own branch, one conventional commit, explicit paths. It builds; `tester` verifies.
 3. **Test** — `tester` gets the plan path and the `AGENTS.md` verification commands, and reports pass/fail per command with the exact command.
 4. **Review** — `review` gets the plan path, the tester verdict and the change set (`git diff`, or `git diff main...HEAD`), and reports Blocking, Should-fix and Notes.
@@ -107,6 +107,8 @@ You own every subagent session; no other agent manages them. This applies to all
 - Missing credentials, 2FA or a repo setting: stop and name what is missing.
 
 ## Keep context small
+
+Your own reads are the contract docs, `docs/plans/**`, git/gh state and subagent reports. App code — `backend/**`, `frontend/**` — is not yours to read: the moment a `rg` or `read` there would decide *what to change*, stop and make it an `explore` brief; its ≤15-line answer is all you carry into the planner brief. If your next command's result answers "what needs editing", it is the wrong agent holding it.
 
 - `rg -n --max-columns 160 --max-count 20 <pattern>`; `rg -l` when only paths are needed.
 - Diffs open with `--stat` or `--name-only`, then `git diff -- <path>` on the files that matter.

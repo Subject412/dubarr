@@ -353,8 +353,9 @@ const autoAcceptedJSONKey = "auto_accepted"
 //
 // Outcome's vocabulary is owned by internal/donor; this package only stores and
 // returns it, so the strings are not re-declared here. MediaType is the parsed
-// kind ("movie", "episode") so a later projection can park a series donor
-// without a second arr call.
+// kind ("movie", "episode"), persisted with the outcome so the queue projection
+// and the approval boundary can tell a movie from an episode without a second
+// arr call.
 type ImportIdentity struct {
 	Outcome   string `json:"outcome"`
 	Title     string `json:"title,omitempty"`

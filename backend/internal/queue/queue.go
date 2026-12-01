@@ -206,8 +206,8 @@ const approveProbeTimeout = 30 * time.Second
 // one implementation below.
 var (
 	// errApproveConflict is a request the current row cannot satisfy: a stale
-	// selection, a missing target, a series donor, a language the file does not
-	// carry, or a row that left pending_approval meanwhile.
+	// selection, a missing target, a multi-episode donor, a language the file
+	// does not carry, or a row that left pending_approval meanwhile.
 	errApproveConflict = errors.New("approval conflict")
 	// errApproveNotFound is a referenced row that does not exist (the matched
 	// library target).
@@ -344,12 +344,25 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 	return media, nil
 }
 
+// multiEpisodeDonorRefusal is the listing's sentence for a multi-episode donor
+// (watch_files.go, donorReason for StateMultiEpisodeParked). Approve and upgrade
+// refuse the same row with the same words, so an operator who matched it by hand
+// reads one rule rather than two.
+const multiEpisodeDonorRefusal = "This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it."
+
 // approveTarget is the cheap half of an approval: resolve the effective library
 // cache id, read the matched target and refuse the cases the page already
-// parks (a series donor, a target that is not a regular file). It is split out
-// so the HTTP handler can refuse those before paying an ffprobe, and the gate
-// can evaluate them before its probe; the errors are the shared typed refusals.
+// parks (a multi-episode donor, a media type the queue cannot mux, a target that
+// is not a regular file). It is split out so the HTTP handler can refuse those
+// before paying an ffprobe, and the gate can evaluate them before its probe; the
+// errors are the shared typed refusals.
 func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest) (int64, store.LibraryTarget, error) {
+	// One approval names one target file, so a parse that named several
+	// episodes is refused before any read. This holds even for a row the
+	// operator matched by hand.
+	if summary.ParsedMultiEpisode {
+		return 0, store.LibraryTarget{}, approveConflictf(multiEpisodeDonorRefusal)
+	}
 	cacheID := summary.MatchedLibraryCacheID
 	if req.LibraryCacheID != 0 {
 		if cacheID != 0 && cacheID != req.LibraryCacheID {
@@ -367,8 +380,10 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 	if !targetFound {
 		return 0, store.LibraryTarget{}, approveNotFoundf("library target not found")
 	}
-	if target.MediaType == "episode" {
-		return 0, store.LibraryTarget{}, approveConflictf("series donors are not yet supported")
+	if target.MediaType != "movie" && target.MediaType != "episode" {
+		// Defensive: arr_library_cache.media_type is CHECKed to these two, so
+		// this only catches a corrupt row. It is not a series refusal.
+		return 0, store.LibraryTarget{}, approveConflictf("the matched library row has a media type the queue cannot mux")
 	}
 	// The listing parks this same row as target_missing, so approve must refuse
 	// it with the page's sentence before anything writes: a job for a target
@@ -871,10 +886,10 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 // and an empty tag is what marks the operator's naming as a confirmation.
 //
 // Every refusal is the approve vocabulary (409 conflict / 404 not found): a row
-// that left pending_approval, no matched target, a series donor, a missing
-// target file, an absent, untagged, commentary, duplicate-language or
-// policy-refused donor stream, no vault track for the language, and a vault
-// file that is no longer on disk.
+// that left pending_approval, a multi-episode donor, a media type the queue
+// cannot mux, no matched target, a missing target file, an absent, untagged,
+// commentary, duplicate-language or policy-refused donor stream, no vault track
+// for the language, and a vault file that is no longer on disk.
 func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex int, languageOverride string) (upgradePreview, string, error) {
 	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
@@ -885,6 +900,11 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	}
 	if summary.Status != string(store.ImportPendingApproval) {
 		return upgradePreview{}, "", approveConflictf("queue item is no longer pending approval")
+	}
+	// One replacement names one target file, the same rule approve enforces;
+	// refuse it before reading the target or probing the donor.
+	if summary.ParsedMultiEpisode {
+		return upgradePreview{}, "", approveConflictf(multiEpisodeDonorRefusal)
 	}
 	cacheID := summary.MatchedLibraryCacheID
 	if cacheID == 0 {
@@ -897,8 +917,8 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if !targetFound {
 		return upgradePreview{}, "", approveNotFoundf("library target not found")
 	}
-	if target.MediaType == "episode" {
-		return upgradePreview{}, "", approveConflictf("series donors are not yet supported")
+	if target.MediaType != "movie" && target.MediaType != "episode" {
+		return upgradePreview{}, "", approveConflictf("the matched library row has a media type the queue cannot mux")
 	}
 	if !isRegularFile(target.TargetPath) {
 		return upgradePreview{}, "", approveConflictf("The matched target file is missing; refresh the library.")

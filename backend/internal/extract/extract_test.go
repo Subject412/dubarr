@@ -150,6 +150,59 @@ func buildMP4Donor(t *testing.T, dir, name, lang string, seconds float64, channe
 	return out
 }
 
+// buildAACMatroskaDonor renders an AAC track and re-muxes it into Matroska, so
+// the Matroska extraction branch sees the donor shape issue #212's follow-up
+// reported: a lossless copy of an AAC stream.
+func buildAACMatroskaDonor(t *testing.T, dir, name, lang string, seconds float64, channels int) string {
+	t.Helper()
+	src := buildMP4Donor(t, dir, "aac-source.mp4", lang, seconds, channels)
+	mkvmerge := tool(t, "mkvmerge")
+	out := filepath.Join(dir, name)
+	if outp, err := exec.Command(mkvmerge, "-o", out, "--quiet",
+		"--language", "0:"+lang, src).CombinedOutput(); err != nil {
+		t.Fatalf("mkvmerge aac donor: %v: %s", err, outp)
+	}
+	return out
+}
+
+// extractRawADTS extracts a donor's first audio track with mkvextract into path,
+// producing the raw elementary stream the extraction worker stages. ffprobe can
+// only estimate such a file's duration from the bitrate, which is the trap these
+// tests exercise.
+func extractRawADTS(t *testing.T, donor, path string) string {
+	t.Helper()
+	mkvextract := tool(t, "mkvextract")
+	if outp, err := exec.Command(mkvextract, "tracks", donor, "0:"+path).CombinedOutput(); err != nil {
+		t.Fatalf("mkvextract aac track: %v: %s", err, outp)
+	}
+	return path
+}
+
+// aacFixtureSeconds is the audio length the AAC fixtures are generated with.
+// Their length is known by construction, so no test reads it back from the
+// identification tool or from ffprobe's estimate.
+const aacFixtureSeconds = 5
+
+// aacFixtureLength is that length as a duration, the donor claim a complete
+// extraction is expected to satisfy.
+const aacFixtureLength = aacFixtureSeconds * time.Second
+
+// injectedProbeDuration is the length live job 549's ffprobe reported for a
+// 599.999 s raw ADTS track. Tests inject it into the probe result a validation
+// sees; the duration check must not read it back.
+const injectedProbeDuration = 9*time.Minute + 44*time.Second + 658*time.Millisecond
+
+// probedAs reports what the validation sees for a raw extraction of path except
+// for the Duration field, which is deliberately whatever the test says. It is
+// the seam's input: the real file's packets supply the truth.
+func probedAs(path string, duration time.Duration) *probe.MediaInfo {
+	return &probe.MediaInfo{
+		Path:     path,
+		Duration: duration,
+		Tracks:   []probe.AudioTrack{{Index: 0, Codec: "aac", Channels: 2}},
+	}
+}
+
 type harness struct {
 	t        *testing.T
 	ctx      context.Context
@@ -740,21 +793,219 @@ func TestValidateExtractionRejectsMismatch(t *testing.T) {
 		t.Fatalf("probe fixture: %v", err)
 	}
 
-	if err := validateExtraction(h.ctx, h.worker.prober, out, donor, info.Duration); err != nil {
+	if err := h.worker.validateExtraction(h.ctx, out, donor, info.Duration); err != nil {
 		t.Fatalf("matching track rejected: %v", err)
 	}
 	badCodec := donor
 	badCodec.Codec = "aac"
-	if err := validateExtraction(h.ctx, h.worker.prober, out, badCodec, info.Duration); err == nil {
+	if err := h.worker.validateExtraction(h.ctx, out, badCodec, info.Duration); err == nil {
 		t.Error("codec mismatch accepted")
 	}
 	badChannels := donor
 	badChannels.Channels = 6
-	if err := validateExtraction(h.ctx, h.worker.prober, out, badChannels, info.Duration); err == nil {
+	if err := h.worker.validateExtraction(h.ctx, out, badChannels, info.Duration); err == nil {
 		t.Error("channel mismatch accepted")
 	}
-	if err := validateExtraction(h.ctx, h.worker.prober, out, donor, info.Duration+DurationTolerance+time.Second); err == nil {
+	if err := h.worker.validateExtraction(h.ctx, out, donor, info.Duration+DurationTolerance+time.Second); err == nil {
 		t.Error("duration mismatch accepted")
+	}
+}
+
+// TestMeasureAudioLengthFromPacketTiming proves the primitive from fixed ffprobe
+// output alone: the length is the last packet's end minus the first packet's
+// start, never the format duration. No file and no real ffprobe are involved, so
+// the assertion cannot be rescued by a toolchain whose ADTS estimate happens to
+// be accurate.
+func TestMeasureAudioLengthFromPacketTiming(t *testing.T) {
+	cases := []struct {
+		name string
+		csv  string
+		want time.Duration
+	}{
+		{
+			// Two packets of 32 ms starting at 0: last end 5.032, first start 0.
+			name: "zero start",
+			csv:  "0.000000,0.032000\n5.000000,0.032000\n",
+			want: 5*time.Second + 32*time.Millisecond,
+		},
+		{
+			// The same span offset by 10 s: the first start is subtracted, and a
+			// row without timing is skipped rather than aborting the parse.
+			name: "non-zero start with a gap row",
+			csv:  "10.000000,0.032000\nN/A,N/A\n15.000000,0.032000\n",
+			want: 5*time.Second + 32*time.Millisecond,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w, err := New(Dependencies{
+				Store:  h.db,
+				Prober: h.worker.prober,
+				Logf:   func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatalf("extract.New: %v", err)
+			}
+			var called []string
+			w.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				called = append([]string{name}, args...)
+				return []byte(tc.csv), nil
+			}
+
+			got, ok, err := w.measureAudioLength(h.ctx, "packets.mka")
+			if err != nil {
+				t.Fatalf("measureAudioLength: %v", err)
+			}
+			if !ok {
+				t.Fatal("measureAudioLength reported no packet timing for a parseable CSV")
+			}
+			if delta := got - tc.want; delta > time.Millisecond || delta < -time.Millisecond {
+				t.Errorf("measured length = %v, want %v", got, tc.want)
+			}
+			joined := strings.Join(called, " ")
+			if !strings.Contains(joined, "-select_streams a:0") ||
+				!strings.Contains(joined, "packet=pts_time,duration_time") {
+				t.Errorf("measurement command = %q, want an audio packet-timing query", joined)
+			}
+		})
+	}
+}
+
+// TestMeasureAudioLengthRawADTSIsExact is the live job 549 shape: mkvextract
+// writes a raw ADTS elementary stream. The measured length must come from the
+// packet timeline and match the length the fixture was generated with; the
+// probe's duration field is not consulted at all.
+func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	donor := buildAACMatroskaDonor(t, dir, "AAC Donor.mkv", "pol", aacFixtureSeconds, 2)
+	raw := extractRawADTS(t, donor, filepath.Join(dir, "raw.mka"))
+
+	info, err := h.worker.prober.Probe(h.ctx, raw)
+	if err != nil {
+		t.Fatalf("probe raw output: %v", err)
+	}
+	if !strings.Contains(info.Format, "aac") || isMatroskaFormat(info.Format) {
+		t.Fatalf("raw output format = %q, want a raw ADTS elementary stream", info.Format)
+	}
+
+	got, ok, err := h.worker.measureAudioLength(h.ctx, raw)
+	if err != nil {
+		t.Fatalf("measureAudioLength: %v", err)
+	}
+	if !ok {
+		t.Fatal("measureAudioLength found no packet timing in a raw ADTS stream")
+	}
+	if delta := got - aacFixtureLength; delta > 100*time.Millisecond || delta < -100*time.Millisecond {
+		t.Errorf("measured length = %v, want the generated %v ±100ms", got, aacFixtureLength)
+	}
+}
+
+// TestValidateExtractionAcceptsRawADTSLength is the acceptance live job 549
+// failed: a complete raw ADTS extraction validates against its donor length even
+// when the probe result it is handed reports a wildly wrong duration. The wrong
+// number is injected, so no tool's estimate decides whether this runs.
+func TestValidateExtractionAcceptsRawADTSLength(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	donor := buildAACMatroskaDonor(t, dir, "Complete Donor.mkv", "pol", aacFixtureSeconds, 2)
+	raw := extractRawADTS(t, donor, filepath.Join(dir, "raw.mka"))
+
+	track := probe.AudioTrack{Index: 0, Codec: "aac", Channels: 2}
+	err := h.worker.validateProbedExtraction(h.ctx, raw, probedAs(raw, injectedProbeDuration), track, aacFixtureLength)
+	if err != nil {
+		t.Fatalf("complete raw ADTS extraction rejected: %v", err)
+	}
+}
+
+// TestValidateExtractionRejectsTruncatedRawStream is the teeth test: a raw
+// stream far shorter than its donor claim must still fail, naming the measured
+// length and the donor claim rather than the injected probe duration.
+func TestValidateExtractionRejectsTruncatedRawStream(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	donor := buildAACMatroskaDonor(t, dir, "Short Donor.mkv", "pol", aacFixtureSeconds, 2)
+	raw := extractRawADTS(t, donor, filepath.Join(dir, "raw.mka"))
+
+	measured, ok, err := h.worker.measureAudioLength(h.ctx, raw)
+	if err != nil || !ok {
+		t.Fatalf("measureAudioLength = (%v, %v, %v), want a packet timeline", measured, ok, err)
+	}
+	const donorClaim = 25 * time.Second
+	track := probe.AudioTrack{Index: 0, Codec: "aac", Channels: 2}
+	err = h.worker.validateProbedExtraction(h.ctx, raw, probedAs(raw, injectedProbeDuration), track, donorClaim)
+	if err == nil {
+		t.Fatal("a raw stream far shorter than its donor claim was accepted")
+	}
+	for _, want := range []string{donorClaim.String(), measured.String(), DurationTolerance.String()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err.Error(), want)
+		}
+	}
+	// The injected probe duration must not appear: it is not the measured length.
+	if strings.Contains(err.Error(), injectedProbeDuration.String()) {
+		t.Errorf("error = %q, names the injected probe duration instead of the measurement", err.Error())
+	}
+}
+
+// TestValidateExtractionFallsBackToProbeDuration pins the degraded measurement:
+// with no packet timing exposed, the probe result's duration is used, so an
+// exact match still passes and a 15 s gap still fails.
+func TestValidateExtractionFallsBackToProbeDuration(t *testing.T) {
+	h := newHarness(t)
+	w, err := New(Dependencies{
+		Store:  h.db,
+		Prober: h.worker.prober,
+		Logf:   func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	// An ffprobe that prints nothing models a demuxer exposing no packet timing.
+	w.run = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+
+	track := probe.AudioTrack{Index: 0, Codec: "aac", Channels: 2}
+	info := probedAs("unmeasured.mka", injectedProbeDuration)
+	if err := w.validateProbedExtraction(h.ctx, info.Path, info, track, injectedProbeDuration); err != nil {
+		t.Fatalf("probe-duration match rejected: %v", err)
+	}
+	if err := w.validateProbedExtraction(h.ctx, info.Path, info, track, injectedProbeDuration+15*time.Second); err == nil {
+		t.Fatal("a 15s gap against the fallback duration was accepted")
+	}
+}
+
+// TestExtractionOfAACDonorValidates is the end-to-end acceptance test for the
+// happy path: an approved AAC track in a Matroska donor reaches completed, and
+// the staged file is the raw elementary stream mkvextract writes.
+func TestExtractionOfAACDonorValidates(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	donor := buildAACMatroskaDonor(t, dir, "Series S01E01 720p PL.mkv", "pol", aacFixtureSeconds, 2)
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: 0, LangISO2: "pl", Mux: true,
+	}})
+
+	processed, err := h.worker.ProcessOnce(h.ctx)
+	if err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	staged := h.stagedByLang(id, ".pl.")
+	if staged == "" {
+		t.Fatal("no staged .pl. output")
+	}
+	info, err := h.worker.prober.Probe(h.ctx, staged)
+	if err != nil {
+		t.Fatalf("probe staged: %v", err)
+	}
+	if len(info.Tracks) != 1 || info.Tracks[0].Codec != "aac" || info.Tracks[0].Channels != 2 {
+		t.Fatalf("staged track = %+v, want one aac/2ch track", info.Tracks)
+	}
+	if isMatroskaFormat(info.Format) {
+		t.Errorf("staged format = %q, want the raw elementary stream mkvextract writes", info.Format)
 	}
 }
 

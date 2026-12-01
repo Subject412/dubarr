@@ -23,8 +23,8 @@ import (
 )
 
 // watchProbeTimeout bounds the one ffprobe read the listing performs per
-// identified movie donor. The donor is a local watch-folder file, and a page
-// load must still answer when one file makes ffprobe hang.
+// probed donor. The donor is a local watch-folder file, and a page load must
+// still answer when one file makes ffprobe hang.
 const watchProbeTimeout = 5 * time.Second
 
 // WatchFileTrack is one probed audio track of the donor with the set-difference
@@ -98,7 +98,7 @@ type WatchFileCandidate struct {
 	// VaultLanguages are the languages the vault already holds for the title.
 	VaultLanguages []string `json:"vault_languages"`
 	// Tracks is the per-track set difference. It is [] for a non-identified,
-	// series, target-missing, unreadable or post-approval row.
+	// multi-episode, target-missing, unreadable or post-approval row.
 	Tracks []WatchFileTrack `json:"tracks"`
 	// ErrorMessage is the recorded extraction error a failed row shows
 	// verbatim; empty otherwise.
@@ -138,10 +138,10 @@ type WatchFilesResponse struct {
 //
 // The listing is a read: it walks the disk once, issues one SELECT for the
 // candidate map and one batched SELECT for the vault languages, and probes only
-// a matched movie whose target is a regular file. It never scans, records,
-// updates or deletes a row, so a file with no row appears as not picked up and
-// a ghost row whose file is gone is absent by construction (rendering is keyed
-// by the walk).
+// a matched single-episode row whose target is a regular file. It never scans,
+// records, updates or deletes a row, so a file with no row appears as not picked
+// up and a ghost row whose file is gone is absent by construction (rendering is
+// keyed by the walk).
 //
 // The optional, repeatable `assign=<queue_id>:<stream_index>:<language>` query
 // recomputes the per-track decision with the operator's language assignments,
@@ -451,35 +451,19 @@ func projectDonor(row store.ImportCandidateSummary, observation donor.Observatio
 }
 
 // donorObservationFor builds the one donor.Observation for a queue row: the
-// persisted status, whether it carries a library identity, the media type that
-// decides its park, and whether the matched target is a real file. Everything
-// the probe supplies (Tracks, DonorUnreadable) is left to the caller, so a test
-// and the listing project the same row the same way.
+// persisted status, whether it carries a library identity, whether its parse
+// named more than one episode, and whether the matched target is a real file.
+// Everything the probe supplies (Tracks, DonorUnreadable) is left to the caller,
+// so a test and the listing project the same row the same way.
 func donorObservationFor(row store.ImportCandidateSummary) donor.Observation {
 	return donor.Observation{
 		HasRow:       true,
 		Status:       store.ImportStatus(row.Status),
 		Matched:      row.Matched,
 		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
-		MediaType:    matchedOrParsedMediaType(row),
+		MultiEpisode: row.ParsedMultiEpisode,
 		TargetExists: row.Matched && isRegularFile(row.TargetPath),
 	}
-}
-
-// matchedOrParsedMediaType resolves which media type decides a row's park. A
-// matched row's library media type wins over the persisted parse type (#188):
-// the library row the operator matched to is the truth, and a stale parse of the
-// dropped filename decides only while the row is unmatched.
-//
-// A matched row whose library media type is empty does not fall back to the
-// parse: the cache row is the media identity, so an empty type is simply not a
-// series and the match's own target decides (an absent target reads
-// target_missing).
-func matchedOrParsedMediaType(row store.ImportCandidateSummary) string {
-	if row.Matched {
-		return row.MediaType
-	}
-	return row.ParsedMediaType
 }
 
 // donorReason is the one sentence for a projected donor state. Every state the
@@ -502,9 +486,9 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 	case donor.StateNothingWanted:
 		return "Nothing to take: " + nothingWantedDetail(decisions) + "."
 	case donor.StateNotInLibrary:
-		return "Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item."
-	case donor.StateSeriesUnsupported:
-		return "Series donors are not yet supported. This file stays in the queue; reject it to clear it."
+		return "No mirrored title matches this release. Add it in Radarr/Sonarr and refresh the library, or pick the library item by hand."
+	case donor.StateMultiEpisodeParked:
+		return multiEpisodeDonorRefusal
 	case donor.StateTargetMissing:
 		return "The matched target file is missing; refresh the library."
 	case donor.StateDonorUnreadable:

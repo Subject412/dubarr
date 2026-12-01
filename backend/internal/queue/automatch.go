@@ -581,8 +581,8 @@ func perfectMatch(row store.ImportCandidateSummary, identity donor.IdentityOutco
 	if strings.TrimSpace(row.MatchedBy) == "" {
 		return false
 	}
-	// Series and multi-episode donors stay parked: dubarr has no series
-	// pipeline, and one approval names one episode.
+	// Auto-accept is scoped to movies (ADR-0026): an exact episode match is the
+	// operator's decision, and a multi-episode release never has one mux target.
 	if row.MediaType != "movie" || row.ParsedMultiEpisode {
 		return false
 	}
@@ -638,9 +638,9 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		return
 	}
 	// The cheap half of the predicate first: no probe or vault read for a row
-	// no clause could approve anyway. The media, episode and target clauses are
-	// here too, so a matched Sonarr episode or a target that is gone never pays
-	// an ffprobe inside the single-flight ingest worker.
+	// no clause could approve anyway. The movie-only, multi-episode and target
+	// clauses are here too, so a matched episode or a target that is gone never
+	// pays an ffprobe inside the single-flight ingest worker.
 	if summary.Status != string(store.ImportPendingApproval) ||
 		!summary.Matched || summary.MatchedLibraryCacheID <= 0 ||
 		summary.ParseConfidence != "exact" ||
@@ -659,8 +659,8 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 	}
 
 	// The same cheap target resolution the HTTP approval runs, before the probe:
-	// a vanished cache row, a series donor or a missing target refuses without
-	// reading the donor.
+	// a vanished cache row, a non-movie target or a missing target refuses
+	// without reading the donor.
 	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{})
 	if err != nil {
 		slog.Default().Debug("queue auto-accept: target refused, leaving the row pending",

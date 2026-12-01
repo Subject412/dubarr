@@ -122,6 +122,190 @@ func TestListLibrarySearchLimitsToTwenty(t *testing.T) {
 	}
 }
 
+// searchEpisodeRow is one episode cache row an operator would pick by hand.
+type searchEpisodeRow struct {
+	title   string
+	season  int
+	episode int
+}
+
+// episodeSearchFixture seeds one sonarr instance plus one episode cache row per
+// coordinate and returns the ids in insertion order.
+func episodeSearchFixture(t *testing.T, s *Store, ctx context.Context, rows ...searchEpisodeRow) []int64 {
+	t.Helper()
+	res, err := s.DB.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		 VALUES ('series', 'sonarr', 'http://sonarr.invalid', x'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert sonarr instance: %v", err)
+	}
+	instanceID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("instance id: %v", err)
+	}
+	ids := make([]int64, 0, len(rows))
+	for i, row := range rows {
+		res, err := s.DB.ExecContext(ctx,
+			`INSERT INTO arr_library_cache
+			 (arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+			  year, season_number, episode_number, target_file_path, audio_languages_json,
+			  eligibility_status)
+			 VALUES (?, 'episode', ?, ?, 'en', 1998, ?, ?, ?, '["en"]', 'eligible')`,
+			instanceID, i+1, row.title, row.season, row.episode, fmt.Sprintf("/tv/%d.mkv", i+1))
+		if err != nil {
+			t.Fatalf("insert episode row %q S%dE%d: %v", row.title, row.season, row.episode, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("episode row id: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// TestListLibrarySearchQualifiesWithSeasonEpisode pins the live-lab failure: the
+// title term alone answers 20 rows and the wanted episode is beyond them, so a
+// "title SxxExx" query must narrow by the coordinate instead of merely being
+// matched as text.
+func TestListLibrarySearchQualifiesWithSeasonEpisode(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	rows := make([]searchEpisodeRow, 0, 31)
+	for i := 1; i <= 30; i++ {
+		rows = append(rows, searchEpisodeRow{title: "Show", season: 1, episode: i})
+	}
+	rows = append(rows, searchEpisodeRow{title: "Show", season: 2, episode: 5})
+	ids := episodeSearchFixture(t, s, ctx, rows...)
+	want := ids[len(ids)-1]
+
+	all, err := s.ListLibrarySearch(ctx, "Show")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(title only): %v", err)
+	}
+	if len(all) != LibrarySearchLimit {
+		t.Fatalf("title-only results = %d, want the %d-row cap", len(all), LibrarySearchLimit)
+	}
+
+	for _, q := range []string{"Show S02E05", "Show s2e5", "show S02E05", "Show  S2E05"} {
+		got, err := s.ListLibrarySearch(ctx, q)
+		if err != nil {
+			t.Fatalf("ListLibrarySearch(%q): %v", q, err)
+		}
+		if len(got) != 1 || got[0].ID != want {
+			t.Fatalf("ListLibrarySearch(%q) = %+v, want just the S02E05 row %d", q, got, want)
+		}
+	}
+}
+
+// TestListLibrarySearchByCoordinateAlone pins that a coordinate names rows on
+// its own, and that adding a title narrows the coordinate rather than replacing
+// it: the S00E02 row (specials) must not answer "Show S01E02".
+func TestListLibrarySearchByCoordinateAlone(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ids := episodeSearchFixture(t, s, ctx,
+		searchEpisodeRow{title: "Show", season: 0, episode: 2},
+		searchEpisodeRow{title: "Show", season: 1, episode: 2},
+		searchEpisodeRow{title: "Other Show", season: 1, episode: 3},
+	)
+	specials, target := ids[0], ids[1]
+
+	got, err := s.ListLibrarySearch(ctx, "S01E02")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(S01E02): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != target {
+		t.Fatalf("coordinate-only results = %+v, want just the S01E02 row %d", got, target)
+	}
+
+	got, err = s.ListLibrarySearch(ctx, "Show S01E02")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(Show S01E02): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != target {
+		t.Fatalf("title+coordinate results = %+v, want just %d (not the S00E02 row %d)", got, target, specials)
+	}
+}
+
+// TestListLibrarySearchMalformedCoordinateStaysTitle pins that a token the
+// parser cannot read descends to title text: never a filter the operator cannot
+// see or disable.
+func TestListLibrarySearchMalformedCoordinateStaysTitle(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ids := episodeSearchFixture(t, s, ctx,
+		searchEpisodeRow{title: "Show", season: 1, episode: 1},
+		searchEpisodeRow{title: "Show S01E Extras", season: 0, episode: 0},
+	)
+	literal := ids[1]
+
+	got, err := s.ListLibrarySearch(ctx, "Show S01E")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(Show S01E): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != literal {
+		t.Fatalf("malformed-token results = %+v, want the literal-title row %d", got, literal)
+	}
+}
+
+// TestListLibrarySearchAcceptsPastedCoordinate pins the two shapes an operator
+// actually pastes: a token welded to the title, and a token inside a release
+// name whose separator debris must not survive into the title term.
+func TestListLibrarySearchAcceptsPastedCoordinate(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ids := episodeSearchFixture(t, s, ctx,
+		searchEpisodeRow{title: "Winnie the Pooh", season: 1, episode: 1},
+		searchEpisodeRow{title: "Winnie the Pooh", season: 1, episode: 2},
+		searchEpisodeRow{title: "Show 1080p", season: 1, episode: 2},
+	)
+	welded, release := ids[0], ids[2]
+
+	got, err := s.ListLibrarySearch(ctx, "WinnieS01E01")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(WinnieS01E01): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != welded {
+		t.Fatalf("welded-token results = %+v, want just the S01E01 row %d", got, welded)
+	}
+
+	got, err = s.ListLibrarySearch(ctx, "Show.S01E02.1080p")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(Show.S01E02.1080p): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != release {
+		t.Fatalf("release-name results = %+v, want just the S01E02 row %d", got, release)
+	}
+
+	// A token followed by more word characters is not a coordinate: "S01E01x"
+	// is searched as title text, so it must not surface the S01E01 row.
+	got, err = s.ListLibrarySearch(ctx, "S01E01x")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(S01E01x): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("welded-tail results = %+v, want none (title text, not a filter)", got)
+	}
+}
+
 func TestLibraryTargetByID(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {

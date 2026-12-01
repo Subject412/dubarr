@@ -22,19 +22,20 @@ const (
 	// for. Dubarr never adds anything to arr; the operator adds it there and
 	// refreshes the library.
 	StateNotInLibrary State = "not_in_library"
-	// StateSeriesUnsupported is an episode/series donor. It is parked, not
-	// hidden: the row stays visible with a plain reason and can be rejected.
-	StateSeriesUnsupported State = "series_unsupported"
-	// StateTargetMissing is a movie identity whose matched target path is
-	// empty or not a regular file.
+	// StateMultiEpisodeParked is a donor whose persisted parse named more than
+	// one episode. It is parked, not hidden: one approval muxes into one target
+	// file, so the row stays visible with a plain reason and can be rejected.
+	StateMultiEpisodeParked State = "multi_episode_parked"
+	// StateTargetMissing is a matched donor whose target path is empty or not a
+	// regular file.
 	StateTargetMissing State = "target_missing"
 	// StateDonorUnreadable is a donor ffprobe could not read.
 	StateDonorUnreadable State = "donor_unreadable"
-	// StateNothingWanted is a probed movie with zero wanted tracks: everything
+	// StateNothingWanted is a probed donor with zero wanted tracks: everything
 	// the donor has is already in the target and the vault, outside the donor
 	// languages, commentary or untagged.
 	StateNothingWanted State = "nothing_wanted"
-	// StateReady is a probed movie with at least one wanted track and a target
+	// StateReady is a probed donor with at least one wanted track and a target
 	// file. It is the only state that can be approved.
 	StateReady State = "ready"
 	// StateApproved is import_queue.status = extracting: the operator's intent
@@ -54,7 +55,7 @@ var allStates = []State{
 	StateNotPickedUp,
 	StateNotIdentified,
 	StateNotInLibrary,
-	StateSeriesUnsupported,
+	StateMultiEpisodeParked,
 	StateTargetMissing,
 	StateDonorUnreadable,
 	StateNothingWanted,
@@ -84,7 +85,7 @@ func (s State) Terminal() bool {
 // not pending because there is no row yet to transition.
 func (s State) Pending() bool {
 	switch s {
-	case StateNotIdentified, StateNotInLibrary, StateSeriesUnsupported,
+	case StateNotIdentified, StateNotInLibrary, StateMultiEpisodeParked,
 		StateTargetMissing, StateDonorUnreadable, StateNothingWanted, StateReady:
 		return true
 	default:
@@ -133,11 +134,10 @@ type Observation struct {
 	// Identity is the persisted parse outcome; empty when never attempted. It
 	// is only a gate when !Matched.
 	Identity IdentityOutcome
-	// MediaType is the media type of the row's media identity: "movie",
-	// "episode" or "series", empty when unknown. The caller resolves the
-	// precedence — a matched row's library media type beats the persisted parse
-	// type — so the projection never has two candidates to choose between.
-	MediaType string
+	// MultiEpisode reports that the persisted parse named more than one episode
+	// (a season pack or a multi-episode release). One approval muxes into one
+	// target, so it parks the row before the match is consulted.
+	MultiEpisode bool
 	// TargetExists reports whether the matched target path is a regular file.
 	TargetExists bool
 	// DonorUnreadable reports that ffprobe could not read the donor.
@@ -148,13 +148,13 @@ type Observation struct {
 
 // Derive projects the resting state of a donor. It is pure: same observation,
 // same state. Precedence is persisted status first (terminal and approved are
-// final projections), then pending: series -> match -> target -> probe ->
-// wanted.
+// final projections), then pending: multi-episode -> match -> target -> probe
+// -> wanted.
 //
-// The media type precedes the match because dubarr has no series pipeline: an
-// episode the parse recognised stays a series donor whether or not the mirror
-// has it, so the card says why it is parked instead of asking the operator to
-// add a title dubarr cannot yet take.
+// A multi-episode donor precedes the match because one approval muxes into one
+// target file, so there is no single episode to hand it to. Nothing else about
+// the release's media type reaches the projection: a single episode takes the
+// same match/target/probe path as a movie.
 func Derive(o Observation) State {
 	if !o.HasRow {
 		return StateNotPickedUp
@@ -175,11 +175,11 @@ func Derive(o Observation) State {
 		// unknown status read as "identity not proved".
 		return StateNotIdentified
 	}
-	// A media type that names a series is parked before the match is consulted:
-	// dubarr has no series pipeline, so an episode stays a series donor whether
-	// or not the mirror happens to have it (there is nowhere to mux it).
-	if o.MediaType == "episode" || o.MediaType == "series" {
-		return StateSeriesUnsupported
+	// One approval, one target: a donor the parse found more than one episode
+	// in has nowhere single to land, so it is parked before the match is
+	// consulted.
+	if o.MultiEpisode {
+		return StateMultiEpisodeParked
 	}
 	if !o.Matched {
 		// Before a match exists the parse outcome is the only evidence there
@@ -206,16 +206,13 @@ func Derive(o Observation) State {
 }
 
 // NeedsProbe reports whether [Derive]'s answer for o depends on the donor's
-// probe. It is true exactly for a pending, matched, non-series row with a
+// probe. It is true exactly for a pending, matched, single-episode row with a
 // regular target that is not already known unreadable: every other observation
-// is answered by the persisted status, the match, the media type or the target
-// stat alone. Callers use it to decide whether to do I/O; Derive is still called
-// exactly once, after the probe.
+// is answered by the persisted status, the multi-episode flag, the match or the
+// target stat alone. Callers use it to decide whether to do I/O; Derive is still
+// called exactly once, after the probe.
 func NeedsProbe(o Observation) bool {
-	if !o.HasRow || o.Status != store.ImportPendingApproval || !o.Matched {
-		return false
-	}
-	if o.MediaType == "episode" || o.MediaType == "series" {
+	if !o.HasRow || o.Status != store.ImportPendingApproval || !o.Matched || o.MultiEpisode {
 		return false
 	}
 	return o.TargetExists && !o.DonorUnreadable

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -87,6 +88,59 @@ func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, co
 	id, err := res.LastInsertId()
 	if err != nil {
 		t.Fatalf("vault track id: %v", err)
+	}
+	return id
+}
+
+// seedSeriesVaultTrack writes one archived episode track for the matched
+// episode row: a series vault_media plus an audio_tracks row at the cache row's
+// season/episode, so VaultTracksForTarget resolves it exactly like a movie.
+func (u *upgradeFixture) seedSeriesVaultTrack(t *testing.T, lang, name, sha string, content []byte) int64 {
+	t.Helper()
+	ctx := context.Background()
+	var (
+		title           string
+		year            int64
+		season, episode int64
+	)
+	if err := u.db.QueryRowContext(ctx,
+		`SELECT title, COALESCE(year, 0), COALESCE(season_number, 0), COALESCE(episode_number, 0)
+		   FROM arr_library_cache ORDER BY id LIMIT 1`).
+		Scan(&title, &year, &season, &episode); err != nil {
+		t.Fatalf("read matched episode row: %v", err)
+	}
+	res, err := u.db.ExecContext(ctx,
+		`INSERT INTO vault_media (media_type, title, year, vault_folder_path) VALUES ('series', ?, ?, ?)`,
+		title, year, u.vaultDir)
+	if err != nil {
+		t.Fatalf("insert series vault media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("series vault media id: %v", err)
+	}
+
+	rel := filepath.ToSlash(filepath.Join("tvseries", name))
+	path := filepath.Join(u.vaultDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create series vault folder: %v", err)
+	}
+	if err := os.WriteFile(path, content, 0o444); err != nil {
+		t.Fatalf("write series vault track: %v", err)
+	}
+
+	res, err = u.db.ExecContext(ctx,
+		`INSERT INTO audio_tracks
+		 (vault_media_id, season_number, episode_number, group_uuid, lang_iso2, variant,
+		  file_path, sha256, codec, channels, channel_count, bitrate_bps)
+		 VALUES (?, ?, ?, ?, ?, 'dubbing', ?, ?, 'ac3', '5.1', 6, 640000)`,
+		mediaID, season, episode, "group-"+lang, lang, rel, sha)
+	if err != nil {
+		t.Fatalf("insert series vault track: %v", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("series vault track id: %v", err)
 	}
 	return id
 }
@@ -281,6 +335,57 @@ func TestUpgradePreviewRefusesNoVaultTrack(t *testing.T) {
 	}
 	if status, _ := u.statusOf(t, id); status != "pending_approval" {
 		t.Errorf("status = %q, want the row left pending", status)
+	}
+}
+
+// TestUpgradePreviewAcceptsEpisodeTarget is the upgrade half of the write
+// boundary: an episode target resolves its series vault track at the exact
+// season/episode and previews the replacement, with no series refusal.
+func TestUpgradePreviewAcceptsEpisodeTarget(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "The Show S01E02 [ArcA310].mkv", "eligible", `["en"]`)
+	cacheID := u.cacheIDOf(t, id)
+	u.makeMatchedEpisode(t, id, 1, 2)
+	oldID := u.seedSeriesVaultTrack(t, "pl", "The Show S01E02.pl.mka", "old-sha", []byte("old polish audio"))
+	var targetPath string
+	if err := u.db.QueryRow(
+		`SELECT target_file_path FROM arr_library_cache WHERE id = ?`, cacheID).Scan(&targetPath); err != nil {
+		t.Fatalf("read episode target: %v", err)
+	}
+
+	preview := u.preview(t, id, "1")
+
+	if preview.QueueID != id || preview.LibraryCacheID != cacheID {
+		t.Errorf("queue/cache = %d/%d, want %d/%d", preview.QueueID, preview.LibraryCacheID, id, cacheID)
+	}
+	if preview.Language != "pl" || preview.TargetPath != targetPath {
+		t.Errorf("language/target = %q/%q, want pl/%q", preview.Language, preview.TargetPath, targetPath)
+	}
+	if preview.Old.TrackID != oldID || preview.Old.FilePath != "tvseries/The Show S01E02.pl.mka" {
+		t.Errorf("old track = %+v, want the series vault track %d", preview.Old, oldID)
+	}
+}
+
+// TestUpgradePreviewRefusesMultiEpisodeDonor keeps the multi-episode rule on the
+// upgrade path too: one replacement names one target, so the preview is a 409
+// with the listing's own sentence, before the donor is probed.
+func TestUpgradePreviewRefusesMultiEpisodeDonor(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "The Show S01E01E02 [ArcA310].mkv", "eligible", `["en"]`)
+	u.makeMatchedEpisode(t, id, 1, 1)
+	u.seedSeriesVaultTrack(t, "pl", "The Show S01E01.pl.mka", "old-sha", []byte("old polish audio"))
+	u.seedMultiEpisodeIdentity(t, id)
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview multi-episode = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	want := donorReason(donor.StateMultiEpisodeParked, store.ImportCandidateSummary{}, nil)
+	if got := errorMessage(t, rec); got != want {
+		t.Errorf("refusal = %q, want the listed state sentence %q", got, want)
+	}
+	if u.probeCalls != 0 {
+		t.Errorf("probe calls = %d, want the refusal before any probe", u.probeCalls)
 	}
 }
 

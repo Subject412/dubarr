@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -33,6 +34,9 @@ type harness struct {
 	// seq keeps the vault paths seedSyncJob writes unique per test: audio_tracks
 	// .file_path is UNIQUE.
 	seq int
+	// svc is the same Service the routes use, so a test can drive the
+	// auto-accept gate directly.
+	svc *Service
 }
 
 // harnessProbeJSON is the default donor probe: one video, a Polish 5.1 dub and
@@ -82,7 +86,7 @@ func newHarness(t *testing.T) *harness {
 		},
 		CacheSize: -1,
 	})
-	RegisterRoutes(h.mux, Dependencies{
+	h.svc = RegisterRoutes(h.mux, Dependencies{
 		DB:       st.DB,
 		Settings: settingsStore,
 		Prober:   h.prober,
@@ -754,6 +758,52 @@ func (h *harness) queueStatus(t *testing.T, id int64) string {
 	return status
 }
 
+// autoAccepted reads the approval badge the gate writes.
+func (h *harness) autoAccepted(t *testing.T, id int64) bool {
+	t.Helper()
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("decode parsed_raw_json: %v (%s)", err, raw)
+	}
+	var auto bool
+	if blob, ok := doc["auto_accepted"]; ok {
+		if err := json.Unmarshal(blob, &auto); err != nil {
+			t.Fatalf("decode auto_accepted: %v", err)
+		}
+	}
+	return auto
+}
+
+// makeMatchedEpisode turns the row's matched cache entry into an episode of the
+// given coordinate, the shape a manual Sonarr pick writes.
+func (h *harness) makeMatchedEpisode(t *testing.T, queueID int64, season, episode int) {
+	t.Helper()
+	if _, err := h.db.Exec(
+		`UPDATE arr_library_cache SET media_type = 'episode', season_number = ?, episode_number = ?
+		 WHERE id = (SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`,
+		season, episode, queueID); err != nil {
+		t.Fatalf("make episode row: %v", err)
+	}
+}
+
+// seedMultiEpisodeIdentity persists a parse that named more than one episode, so
+// the write boundaries can be tested without an arr call.
+func (h *harness) seedMultiEpisodeIdentity(t *testing.T, queueID int64) {
+	t.Helper()
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
+		`{"identity":{"outcome":"exact","title":"The Show","year":2020,"media_type":"episode",`+
+			`"matched_by":"tvdb","season_numbers":[1],"episode_numbers":[1,2],"multi_episode":true}}`,
+		queueID); err != nil {
+		t.Fatalf("seed multi-episode identity: %v", err)
+	}
+}
+
 func TestApproveCarriesExplicitTrackIndexes(t *testing.T) {
 	h := newHarness(t)
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
@@ -865,22 +915,91 @@ func TestApproveRejectsTrackOutsideDonorLanguages(t *testing.T) {
 	}
 }
 
-func TestApproveRejectsSeriesDonor(t *testing.T) {
+// TestApproveAcceptsEpisodeTarget is the write boundary U1 unparks into: a
+// single-episode target is approved like a movie, through the same guarded
+// pending_approval write, and the selection is recorded.
+func TestApproveAcceptsEpisodeTarget(t *testing.T) {
 	h := newHarness(t)
-	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
-	if _, err := h.db.Exec(
-		`UPDATE arr_library_cache SET media_type = 'episode', season_number = 1, episode_number = 2
-		 WHERE id = (SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`, id); err != nil {
-		t.Fatalf("make series row: %v", err)
+	id := h.seedCandidate(t, "The Show S01E02 [ArcA310].mkv", "eligible", `["en"]`)
+	h.makeMatchedEpisode(t, id, 1, 2)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve episode = %d, want 200, body %s", rec.Code, rec.Body.String())
 	}
+	if status := h.queueStatus(t, id); status != "extracting" {
+		t.Errorf("status = %q, want extracting", status)
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 || got[0].StreamIndex != 1 || got[0].LangISO2 != "pl" || !got[0].Mux {
+		t.Errorf("selection = %+v, want one muxed pl entry", got)
+	}
+}
+
+// TestApproveRefusesMultiEpisodeDonor pins the multi-episode rule at the write
+// boundary: one approval names one target, so a row whose parse named several
+// episodes is refused before any probe and stays pending_approval. The sentence
+// is the listing's own, not a second wording.
+func TestApproveRefusesMultiEpisodeDonor(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "The Show S01E01E02 [ArcA310].mkv", "eligible", `["en"]`)
+	h.makeMatchedEpisode(t, id, 1, 1)
+	h.seedMultiEpisodeIdentity(t, id)
 
 	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
 		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("approve series = %d, want 409, body %s", rec.Code, rec.Body.String())
+		t.Fatalf("approve multi-episode = %d, want 409, body %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "series donors") {
-		t.Errorf("response %s does not say series donors are unsupported", rec.Body.String())
+	want := donorReason(donor.StateMultiEpisodeParked, store.ImportCandidateSummary{}, nil)
+	if got := errorMessage(t, rec); got != want {
+		t.Errorf("refusal = %q, want the listed state sentence %q", got, want)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	if h.probeCalls != 0 {
+		t.Errorf("probe calls = %d, want the refusal before any probe", h.probeCalls)
+	}
+}
+
+// TestAutoAcceptSkipsEpisodeTarget keeps ADR-0026's movie-only rule at the
+// integration boundary: a matched, exact episode row is left pending_approval
+// without a probe, so auto-accept never archives series audio.
+func TestAutoAcceptSkipsEpisodeTarget(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "The Show S01E02 [ArcA310].mkv", "eligible", `["en"]`)
+	h.makeMatchedEpisode(t, id, 1, 2)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET parse_confidence = 'exact', parsed_raw_json = ?
+		 WHERE id = ?`,
+		`{"identity":{"outcome":"exact","title":"The Show","year":2020,"media_type":"episode",`+
+			`"matched_by":"tvdb","season_numbers":[1],"episode_numbers":[2]}}`, id); err != nil {
+		t.Fatalf("seed exact episode identity: %v", err)
+	}
+	raw, err := json.Marshal(settings.WatchOptions{
+		ScanIntervalSec:           60,
+		StabilityCheckIntervalSec: 4,
+		ProcessMode:               settings.WatchProcessAutomatic,
+	})
+	if err != nil {
+		t.Fatalf("marshal watch options: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyWatchOptions, raw); err != nil {
+		t.Fatalf("set watch options: %v", err)
+	}
+
+	h.svc.autoAccept(context.Background(), id)
+
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	if h.autoAccepted(t, id) {
+		t.Error("auto_accepted = true, want the episode left for the operator")
+	}
+	if h.probeCalls != 0 {
+		t.Errorf("probe calls = %d, want the episode refused before the probe", h.probeCalls)
 	}
 }
 

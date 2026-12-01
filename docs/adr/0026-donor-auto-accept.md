@@ -92,10 +92,11 @@ of the time, not a rule about series: there was no episode path to drive.
 
 A single-episode series donor is now matched, approved, extracted and muxed by
 the operator exactly as a movie donor is, against the episode coordinate it
-names. The reason it is not auto-accepted is this decision's own gate, not the
-media type: the gate requires a movie, so an exact episode match still waits for
-a click. Extending auto-accept to a season coordinate would need its own
-decision, and none is taken here.
+names. The gate above is scoped to movies — it refuses anything whose media
+type is not `movie` — so an exact episode match still waits for a click. That
+clause is the reason, not a claim that the media type is unsupported. Extending
+auto-accept to a season coordinate would need its own decision, and none is
+taken here.
 
 A multi-episode donor remains parked: it cannot be muxed into one target, so it
 is refused before any I/O whether or not an operator matched it.

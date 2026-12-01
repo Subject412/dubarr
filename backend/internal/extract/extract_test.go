@@ -178,6 +178,24 @@ func extractRawADTS(t *testing.T, donor, path string) string {
 	return path
 }
 
+// aacEstimateGapSeconds is the fixture length used where a test must prove the
+// probe's bitrate estimate is wrong by more than DurationTolerance. The live
+// donor was 5% short; a 90 s track is then 4.5 s off, comfortably outside the
+// 2 s band, so the old code that compared the probe duration must fail.
+const aacEstimateGapSeconds = 90
+
+// requireProbeEstimateOutsideTolerance fails the test when the fixture cannot
+// tell the packet timeline from ffprobe's bitrate estimate: the difference
+// between the two must exceed the tolerance, or a validate-level case built on
+// it would stay green if the guard went back to the probe's number.
+func requireProbeEstimateOutsideTolerance(t *testing.T, info *probe.MediaInfo, donorDuration time.Duration) {
+	t.Helper()
+	if delta := info.Duration - donorDuration; delta <= DurationTolerance && delta >= -DurationTolerance {
+		t.Fatalf("fixture cannot distinguish packet timing from the probe estimate: probe=%v donor=%v (±%v)",
+			info.Duration, donorDuration, DurationTolerance)
+	}
+}
+
 type harness struct {
 	t        *testing.T
 	ctx      context.Context
@@ -793,7 +811,7 @@ func TestValidateExtractionRejectsMismatch(t *testing.T) {
 func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()
-	donor := buildAACMatroskaDonor(t, dir, "AAC Donor.mkv", "pol", 10, 2)
+	donor := buildAACMatroskaDonor(t, dir, "AAC Donor.mkv", "pol", aacEstimateGapSeconds, 2)
 	raw := extractRawADTS(t, donor, filepath.Join(dir, "raw.mka"))
 
 	info, err := h.worker.prober.Probe(h.ctx, raw)
@@ -812,6 +830,7 @@ func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 	if want <= 0 {
 		t.Fatalf("donor tag duration = %v, want a positive tag_duration", want)
 	}
+	requireProbeEstimateOutsideTolerance(t, info, want)
 
 	got, ok, err := h.worker.measureAudioLength(h.ctx, raw)
 	if err != nil {
@@ -823,20 +842,39 @@ func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 	if delta := got - want; delta > 100*time.Millisecond || delta < -100*time.Millisecond {
 		t.Errorf("measured length = %v, want %v ±100ms (the probe's format duration was %v)", got, want, info.Duration)
 	}
+	// The whole point: the measurement must differ from the estimate ffprobe
+	// reports for this file. A primitive that returns the probe duration would
+	// cancel this assertion out, so the test would fail instead of passing on a
+	// reverted guard.
+	if delta := got - info.Duration; delta > -DurationTolerance && delta < DurationTolerance {
+		t.Fatalf("measured length %v is within %v of the probe estimate %v: the fixture cannot prove the measurement",
+			got, DurationTolerance, info.Duration)
+	}
 }
 
 // TestValidateExtractionAcceptsRawADTSLength is the acceptance the live job
 // failed: a complete raw ADTS extraction validates against its own donor track.
+// The fixture's probe estimate is outside the tolerance, so the guard's old
+// behaviour (comparing that estimate) fails this test.
 func TestValidateExtractionAcceptsRawADTSLength(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()
-	donor := buildAACMatroskaDonor(t, dir, "Complete Donor.mkv", "pol", 10, 2)
+	donor := buildAACMatroskaDonor(t, dir, "Complete Donor.mkv", "pol", aacEstimateGapSeconds, 2)
 	raw := extractRawADTS(t, donor, filepath.Join(dir, "raw.mka"))
 
 	mkvTracks, err := h.worker.audioTracks(h.ctx, donor)
 	if err != nil || len(mkvTracks) != 1 || mkvTracks[0].Duration <= 0 {
 		t.Fatalf("audioTracks = (%+v, %v), want one audio track with a tag duration", mkvTracks, err)
 	}
+	info, err := h.worker.prober.Probe(h.ctx, raw)
+	if err != nil {
+		t.Fatalf("probe raw output: %v", err)
+	}
+	// Reverting validateExtraction to extracted.Duration compares exactly this
+	// pair, so the fixture must put it outside the band before the pass means
+	// anything.
+	requireProbeEstimateOutsideTolerance(t, info, mkvTracks[0].Duration)
+
 	track := probe.AudioTrack{Index: 0, Codec: "aac", Channels: 2}
 	if err := h.worker.validateExtraction(h.ctx, raw, track, mkvTracks[0].Duration); err != nil {
 		t.Fatalf("complete raw ADTS extraction rejected: %v", err)
@@ -907,7 +945,7 @@ func TestValidateExtractionFallsBackToProbeDuration(t *testing.T) {
 func TestExtractionOfAACDonorValidates(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()
-	donor := buildAACMatroskaDonor(t, dir, "Series S01E01 720p PL.mkv", "pol", 30, 2)
+	donor := buildAACMatroskaDonor(t, dir, "Series S01E01 720p PL.mkv", "pol", aacEstimateGapSeconds, 2)
 	id := h.seedApproved(donor, []store.ImportTrackSelection{{
 		StreamIndex: 0, LangISO2: "pl", Mux: true,
 	}})
@@ -933,6 +971,13 @@ func TestExtractionOfAACDonorValidates(t *testing.T) {
 	if isMatroskaFormat(info.Format) {
 		t.Errorf("staged format = %q, want the raw elementary stream mkvextract writes", info.Format)
 	}
+	mkvTracks, err := h.worker.audioTracks(h.ctx, donor)
+	if err != nil || len(mkvTracks) != 1 || mkvTracks[0].Duration <= 0 {
+		t.Fatalf("audioTracks = (%+v, %v), want one audio track with a tag duration", mkvTracks, err)
+	}
+	// The completed row above is only evidence when the estimate the old guard
+	// used is outside the band: otherwise a reverted guard would also complete.
+	requireProbeEstimateOutsideTolerance(t, info, mkvTracks[0].Duration)
 }
 
 // TestExtractionCopiesNonMatroskaDonorStream covers issue #212: an MP4 donor

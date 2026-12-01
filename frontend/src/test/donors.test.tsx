@@ -178,7 +178,7 @@ const notInLibraryFile = {
     matched: false,
     state: 'not_in_library',
     state_reason:
-      'Not in the synced library. Add it in Radarr/Sonarr and refresh the library, or pick a library item.',
+      'No mirrored title matches this release. Add it in Radarr/Sonarr and refresh the library, or pick the library item by hand.',
     library_title: '',
     year: 0,
     media_type: 'movie',
@@ -210,28 +210,24 @@ const notIdentifiedFile = {
   },
 }
 
-const seriesFile = {
+/** A matched single-episode donor: the same path as a movie, one target file. */
+const episodeReadyFile = {
   path: '/watch/Show S01E02 1080p.mkv',
   filename: 'Show S01E02 1080p.mkv',
   file_size: 700,
   modified_at: '2026-11-29T10:16:00Z',
   candidate: {
-    ...notInLibraryFile.candidate,
+    ...readyCandidate,
     id: 5,
-    matched: true,
     media_type: 'episode',
     season_number: 1,
     episode_number: 2,
-    state: 'series_unsupported',
-    state_reason:
-      'Series donors are not yet supported. This file stays in the queue; reject it to clear it.',
     library_title: 'Show',
     year: 2020,
     target_filename: 'Show S01E02.mkv',
     target_path: '/media/Shows/Show/S01/Show S01E02.mkv',
     parsed_title: 'Show',
     parsed_year: 2020,
-    tracks: [],
   },
 }
 
@@ -360,11 +356,16 @@ const multiEpisodeFile = {
   file_size: 700,
   modified_at: '2026-11-29T10:23:00Z',
   candidate: {
-    ...seriesFile.candidate,
+    ...episodeReadyFile.candidate,
     id: 34,
+    matched: false,
+    state: 'multi_episode_parked',
+    state_reason:
+      'This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it.',
     parsed_season_numbers: [1],
     parsed_episode_numbers: [1, 2],
     multi_episode: true,
+    tracks: [],
   },
 }
 
@@ -822,10 +823,12 @@ describe('donor page states, tracks and explicit approval', () => {
     const row = await screen.findByTestId('donor-item-3')
     expect(within(row).getByText('Kraina Lodu (2013)')).toBeInTheDocument()
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
-      /Add it in Radarr\/Sonarr and refresh the library/,
+      /No mirrored title matches this release/,
     )
     expect(within(row).getByRole('button', { name: /Identify with arr/ })).toBeInTheDocument()
-    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+    expect(
+      within(row).getByPlaceholderText('Search the arr library… (title, or title S01E02)'),
+    ).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
   })
@@ -915,18 +918,31 @@ describe('donor page states, tracks and explicit approval', () => {
     })
   })
 
-  it('shows a series donor parked with a plain reason and Reject only', async () => {
-    vi.stubGlobal('fetch', donorsFetch({ files: [seriesFile] }))
+  it('shows a matched episode ready and approvable', async () => {
+    const fetchMock = donorsFetch({ files: [episodeReadyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-5')
-    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Series not supported')
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Ready')
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
-      /Series donors are not yet supported/,
+      /1 of 3 donor tracks is wanted/,
     )
+    expect(within(row).getByText('S01E02')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-tracks')).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+    const approve = within(row).getByRole('button', { name: 'Approve' })
+    expect(approve).toBeEnabled()
+
+    await user.click(approve)
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/5/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
+      })
+    })
   })
 
   it('shows the target-missing and donor-unreadable sentences without an Approve', async () => {
@@ -1327,16 +1343,22 @@ describe('donor match evidence and multi-episode', () => {
     expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Match evidence: —')
   })
 
-  it('shows every episode number for a multi-episode donor', async () => {
+  it('shows a multi-episode donor parked with every parsed number and Reject only', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-34')
-    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Series not supported')
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Multi-episode')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /names more than one episode/,
+    )
     expect(within(row).getByText('S01E01E02')).toBeInTheDocument()
     expect(within(row).getByTestId('donor-multi-episode-hint')).toHaveTextContent(
       'Multi-episode files are never auto-matched.',
     )
+    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
   })
 
   it('separates seasons for a multi-season donor', async () => {

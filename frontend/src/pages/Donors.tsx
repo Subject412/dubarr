@@ -36,7 +36,7 @@ const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | '
   not_picked_up: { tone: 'neutral', label: 'Not picked up' },
   not_identified: { tone: 'warning', label: 'Not identified' },
   not_in_library: { tone: 'warning', label: 'Not in library' },
-  series_unsupported: { tone: 'warning', label: 'Series not supported' },
+  multi_episode_parked: { tone: 'warning', label: 'Multi-episode' },
   target_missing: { tone: 'warning', label: 'Target missing' },
   donor_unreadable: { tone: 'danger', label: 'Donor unreadable' },
   nothing_wanted: { tone: 'neutral', label: 'Nothing to take' },
@@ -73,7 +73,7 @@ function stateHint(state: DonorState): string | null {
 const pendingStates: DonorState[] = [
   'not_identified',
   'not_in_library',
-  'series_unsupported',
+  'multi_episode_parked',
   'target_missing',
   'donor_unreadable',
   'nothing_wanted',
@@ -450,7 +450,7 @@ function LibrarySearchBox({ onSelect }: { onSelect: (entry: LibrarySearchItem) =
       <Input
         value={query}
         onChange={(event) => setQuery(event.target.value)}
-        placeholder="Search the arr library…"
+        placeholder="Search the arr library… (title, or title S01E02)"
         aria-label="Search the arr library"
         autoComplete="off"
       />

@@ -319,7 +319,7 @@ export type DonorState =
   | 'not_picked_up'
   | 'not_identified'
   | 'not_in_library'
-  | 'series_unsupported'
+  | 'multi_episode_parked'
   | 'target_missing'
   | 'donor_unreadable'
   | 'nothing_wanted'

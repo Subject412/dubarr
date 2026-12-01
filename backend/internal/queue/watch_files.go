@@ -451,36 +451,19 @@ func projectDonor(row store.ImportCandidateSummary, observation donor.Observatio
 }
 
 // donorObservationFor builds the one donor.Observation for a queue row: the
-// persisted status, whether it carries a library identity, the media type it
-// describes, whether its parse named more than one episode, and whether the
-// matched target is a real file. Everything the probe supplies (Tracks,
-// DonorUnreadable) is left to the caller, so a test and the listing project the
-// same row the same way.
+// persisted status, whether it carries a library identity, whether its parse
+// named more than one episode, and whether the matched target is a real file.
+// Everything the probe supplies (Tracks, DonorUnreadable) is left to the caller,
+// so a test and the listing project the same row the same way.
 func donorObservationFor(row store.ImportCandidateSummary) donor.Observation {
 	return donor.Observation{
 		HasRow:       true,
 		Status:       store.ImportStatus(row.Status),
 		Matched:      row.Matched,
 		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
-		MediaType:    matchedOrParsedMediaType(row),
 		MultiEpisode: row.ParsedMultiEpisode,
 		TargetExists: row.Matched && isRegularFile(row.TargetPath),
 	}
-}
-
-// matchedOrParsedMediaType resolves which media type describes a row. A matched
-// row's library media type wins over the persisted parse type (#188): the
-// library row the operator matched to is the truth, and a stale parse of the
-// dropped filename decides only while the row is unmatched.
-//
-// A matched row whose library media type is empty does not fall back to the
-// parse: the cache row is the media identity, so an empty type simply does not
-// describe the target (an absent target reads target_missing).
-func matchedOrParsedMediaType(row store.ImportCandidateSummary) string {
-	if row.Matched {
-		return row.MediaType
-	}
-	return row.ParsedMediaType
 }
 
 // donorReason is the one sentence for a projected donor state. Every state the
@@ -505,7 +488,7 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 	case donor.StateNotInLibrary:
 		return "No mirrored title matches this release. Add it in Radarr/Sonarr and refresh the library, or pick the library item by hand."
 	case donor.StateMultiEpisodeParked:
-		return "This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it."
+		return multiEpisodeDonorRefusal
 	case donor.StateTargetMissing:
 		return "The matched target file is missing; refresh the library."
 	case donor.StateDonorUnreadable:

@@ -134,11 +134,6 @@ type Observation struct {
 	// Identity is the persisted parse outcome; empty when never attempted. It
 	// is only a gate when !Matched.
 	Identity IdentityOutcome
-	// MediaType is the media type of the row's media identity: "movie",
-	// "episode" or "series", empty when unknown. The caller resolves the
-	// precedence — a matched row's library media type beats the persisted parse
-	// type — so the projection never has two candidates to choose between.
-	MediaType string
 	// MultiEpisode reports that the persisted parse named more than one episode
 	// (a season pack or a multi-episode release). One approval muxes into one
 	// target, so it parks the row before the match is consulted.
@@ -157,9 +152,9 @@ type Observation struct {
 // -> wanted.
 //
 // A multi-episode donor precedes the match because one approval muxes into one
-// target file, so there is no single episode to hand it to. The media type is
-// not a park: a single episode takes the same match/target/probe path as a
-// movie.
+// target file, so there is no single episode to hand it to. Nothing else about
+// the release's media type reaches the projection: a single episode takes the
+// same match/target/probe path as a movie.
 func Derive(o Observation) State {
 	if !o.HasRow {
 		return StateNotPickedUp

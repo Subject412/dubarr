@@ -227,7 +227,7 @@ An arr-style identifier written into a dropped filename: `{tmdb-808}` / `[tmdb-8
 _Avoid_: release tag, id guess
 
 **Multi-episode Donor**:
-A donor file naming more than one episode (`S01E01E02`, a season pack). It never auto-matches a single coordinate and never auto-accepts; the card shows every parsed number and the row stays parked with the series donors.
+A donor file naming more than one episode (`S01E01E02`, a season pack). It never auto-matches a single coordinate and never auto-accepts; the card shows every parsed number and the row stays parked. A single-episode series donor is not a different case: it queues, matches, approves, extracts and muxes exactly as a movie donor does.
 _Avoid_: double episode, batch
 
 ### Output and processing

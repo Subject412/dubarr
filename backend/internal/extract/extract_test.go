@@ -811,6 +811,67 @@ func TestValidateExtractionRejectsMismatch(t *testing.T) {
 	}
 }
 
+// TestMeasureAudioLengthFromPacketTiming proves the primitive from fixed ffprobe
+// output alone: the length is the last packet's end minus the first packet's
+// start, never the format duration. No file and no real ffprobe are involved, so
+// the assertion cannot be rescued by a toolchain whose ADTS estimate happens to
+// be accurate.
+func TestMeasureAudioLengthFromPacketTiming(t *testing.T) {
+	cases := []struct {
+		name string
+		csv  string
+		want time.Duration
+	}{
+		{
+			// Two packets of 32 ms starting at 0: last end 5.032, first start 0.
+			name: "zero start",
+			csv:  "0.000000,0.032000\n5.000000,0.032000\n",
+			want: 5*time.Second + 32*time.Millisecond,
+		},
+		{
+			// The same span offset by 10 s: the first start is subtracted, and a
+			// row without timing is skipped rather than aborting the parse.
+			name: "non-zero start with a gap row",
+			csv:  "10.000000,0.032000\nN/A,N/A\n15.000000,0.032000\n",
+			want: 5*time.Second + 32*time.Millisecond,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w, err := New(Dependencies{
+				Store:  h.db,
+				Prober: h.worker.prober,
+				Logf:   func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatalf("extract.New: %v", err)
+			}
+			var called []string
+			w.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				called = append([]string{name}, args...)
+				return []byte(tc.csv), nil
+			}
+
+			got, ok, err := w.measureAudioLength(h.ctx, "packets.mka")
+			if err != nil {
+				t.Fatalf("measureAudioLength: %v", err)
+			}
+			if !ok {
+				t.Fatal("measureAudioLength reported no packet timing for a parseable CSV")
+			}
+			if delta := got - tc.want; delta > time.Millisecond || delta < -time.Millisecond {
+				t.Errorf("measured length = %v, want %v", got, tc.want)
+			}
+			joined := strings.Join(called, " ")
+			if !strings.Contains(joined, "-select_streams a:0") ||
+				!strings.Contains(joined, "packet=pts_time,duration_time") {
+				t.Errorf("measurement command = %q, want an audio packet-timing query", joined)
+			}
+		})
+	}
+}
+
 // TestMeasureAudioLengthRawADTSIsExact is the live job 549 shape: mkvextract
 // writes a raw ADTS elementary stream. The measured length must come from the
 // packet timeline and match the length the fixture was generated with; the

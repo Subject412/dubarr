@@ -56,11 +56,13 @@ type LibrarySearchItem struct {
 
 // libraryCoordinatePattern is the one S<season>E<episode> token the manual
 // library search understands. Matching is case-insensitive, zero padding is
-// optional (S1E2 and S01E02 are the same coordinate), and the token must stand
-// on its own word boundary so a title that happens to contain "...E2" is not
-// read as a coordinate. A malformed token ("Show S01E") does not match at all
-// and stays title text.
-var libraryCoordinatePattern = regexp.MustCompile(`(?i)\bS(\d{1,4})E(\d{1,4})\b`)
+// optional (S1E2 and S01E02 are the same coordinate), and the token may follow
+// a title directly ("WinnieS01E01") as well as stand on its own: an operator
+// pasting a release name is not required to space it. The trailing word
+// boundary stays, so a token welded to further word characters ("S01E01x") is
+// not read as a coordinate. A malformed token ("Show S01E") does not match at
+// all and stays title text.
+var libraryCoordinatePattern = regexp.MustCompile(`(?i)S(\d{1,4})E(\d{1,4})\b`)
 
 // libraryCoordinate is a parsed SxxExx narrowing of a library search.
 type libraryCoordinate struct {
@@ -68,13 +70,19 @@ type libraryCoordinate struct {
 	episode int
 }
 
+// libraryCoordinateSeparators are the characters a release name puts between a
+// title and its coordinate. They are dropped from the title term left behind,
+// so a pasted "Show.S01E02.1080p" searches "Show 1080p", not "Show. .1080p".
+const libraryCoordinateSeparators = " ._-"
+
 // splitLibrarySearchCoordinate separates the coordinate an operator typed from
 // the remaining title term. found is false when q carries no readable token, in
 // which case title is q unchanged and the caller searches by title alone.
 //
-// The token is removed together with the separators around it, so "Show.S01E01"
-// and "Show S01E01" both leave "Show"; a query that was only a coordinate
-// leaves an empty title, which the caller reads as "search by coordinate alone".
+// The token is removed together with the separators around it, so
+// "Show.S01E01", "Show S01E01" and "ShowS01E01" all leave "Show"; a query that
+// was only a coordinate leaves an empty title, which the caller reads as
+// "search by coordinate alone".
 func splitLibrarySearchCoordinate(q string) (title string, coord *libraryCoordinate, found bool) {
 	loc := libraryCoordinatePattern.FindStringSubmatchIndex(q)
 	if loc == nil {
@@ -88,8 +96,9 @@ func splitLibrarySearchCoordinate(q string) (title string, coord *libraryCoordin
 	if err != nil {
 		return q, nil, false
 	}
-	rest := strings.Join(strings.Fields(q[:loc[0]]+" "+q[loc[1]:]), " ")
-	rest = strings.TrimRight(rest, " ._-")
+	left := strings.TrimRight(q[:loc[0]], libraryCoordinateSeparators)
+	right := strings.TrimLeft(q[loc[1]:], libraryCoordinateSeparators)
+	rest := strings.Join(strings.Fields(left+" "+right), " ")
 	return rest, &libraryCoordinate{season: season, episode: episode}, true
 }
 
@@ -97,8 +106,9 @@ func splitLibrarySearchCoordinate(q string) (title string, coord *libraryCoordin
 // whose title contains q (case-insensitive substring), ordered by title, year
 // and episode so repeated searches are stable.
 //
-// A title term may also carry one S<season>E<episode> token ("Show S01E02"). It
-// is removed from the title and becomes an exact coordinate narrowing
+// A title term may also carry one S<season>E<episode> token ("Show S01E02",
+// "WinnieS01E01"). It is removed from the title and becomes an exact coordinate
+// narrowing
 // (season_number and episode_number), because a localized series title is not
 // enough to reach the wanted episode: the title-only view is capped and the
 // real target can fall outside it. A coordinate with no remaining title

@@ -262,6 +262,50 @@ func TestListLibrarySearchMalformedCoordinateStaysTitle(t *testing.T) {
 	}
 }
 
+// TestListLibrarySearchAcceptsPastedCoordinate pins the two shapes an operator
+// actually pastes: a token welded to the title, and a token inside a release
+// name whose separator debris must not survive into the title term.
+func TestListLibrarySearchAcceptsPastedCoordinate(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ids := episodeSearchFixture(t, s, ctx,
+		searchEpisodeRow{title: "Winnie the Pooh", season: 1, episode: 1},
+		searchEpisodeRow{title: "Winnie the Pooh", season: 1, episode: 2},
+		searchEpisodeRow{title: "Show 1080p", season: 1, episode: 2},
+	)
+	welded, release := ids[0], ids[2]
+
+	got, err := s.ListLibrarySearch(ctx, "WinnieS01E01")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(WinnieS01E01): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != welded {
+		t.Fatalf("welded-token results = %+v, want just the S01E01 row %d", got, welded)
+	}
+
+	got, err = s.ListLibrarySearch(ctx, "Show.S01E02.1080p")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(Show.S01E02.1080p): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != release {
+		t.Fatalf("release-name results = %+v, want just the S01E02 row %d", got, release)
+	}
+
+	// A token followed by more word characters is not a coordinate: "S01E01x"
+	// is searched as title text, so it must not surface the S01E01 row.
+	got, err = s.ListLibrarySearch(ctx, "S01E01x")
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(S01E01x): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("welded-tail results = %+v, want none (title text, not a filter)", got)
+	}
+}
+
 func TestLibraryTargetByID(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {

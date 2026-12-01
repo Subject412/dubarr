@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -52,9 +54,57 @@ type LibrarySearchItem struct {
 	OriginalLanguage string `json:"original_language_iso2"`
 }
 
+// libraryCoordinatePattern is the one S<season>E<episode> token the manual
+// library search understands. Matching is case-insensitive, zero padding is
+// optional (S1E2 and S01E02 are the same coordinate), and the token must stand
+// on its own word boundary so a title that happens to contain "...E2" is not
+// read as a coordinate. A malformed token ("Show S01E") does not match at all
+// and stays title text.
+var libraryCoordinatePattern = regexp.MustCompile(`(?i)\bS(\d{1,4})E(\d{1,4})\b`)
+
+// libraryCoordinate is a parsed SxxExx narrowing of a library search.
+type libraryCoordinate struct {
+	season  int
+	episode int
+}
+
+// splitLibrarySearchCoordinate separates the coordinate an operator typed from
+// the remaining title term. found is false when q carries no readable token, in
+// which case title is q unchanged and the caller searches by title alone.
+//
+// The token is removed together with the separators around it, so "Show.S01E01"
+// and "Show S01E01" both leave "Show"; a query that was only a coordinate
+// leaves an empty title, which the caller reads as "search by coordinate alone".
+func splitLibrarySearchCoordinate(q string) (title string, coord *libraryCoordinate, found bool) {
+	loc := libraryCoordinatePattern.FindStringSubmatchIndex(q)
+	if loc == nil {
+		return q, nil, false
+	}
+	season, err := strconv.Atoi(q[loc[2]:loc[3]])
+	if err != nil {
+		return q, nil, false
+	}
+	episode, err := strconv.Atoi(q[loc[4]:loc[5]])
+	if err != nil {
+		return q, nil, false
+	}
+	rest := strings.Join(strings.Fields(q[:loc[0]]+" "+q[loc[1]:]), " ")
+	rest = strings.TrimRight(rest, " ._-")
+	return rest, &libraryCoordinate{season: season, episode: episode}, true
+}
+
 // ListLibrarySearch returns up to LibrarySearchLimit arr_library_cache rows
 // whose title contains q (case-insensitive substring), ordered by title, year
 // and episode so repeated searches are stable.
+//
+// A title term may also carry one S<season>E<episode> token ("Show S01E02"). It
+// is removed from the title and becomes an exact coordinate narrowing
+// (season_number and episode_number), because a localized series title is not
+// enough to reach the wanted episode: the title-only view is capped and the
+// real target can fall outside it. A coordinate with no remaining title
+// searches by coordinate alone. This is a filter the operator typed, never a
+// hidden one; a malformed token stays title text like any other spelling.
+// Media kind is not narrowed: the search returns whatever the mirror holds.
 //
 // LIKE wildcards in q are escaped: a literal "%" is matched as text, never as
 // "everything". An empty/blank query returns no rows instead of the whole
@@ -64,14 +114,28 @@ func (s *Store) ListLibrarySearch(ctx context.Context, q string) ([]LibrarySearc
 	if term == "" {
 		return []LibrarySearchItem{}, nil
 	}
-	pattern := likeContainsPattern(term)
+	title, coord, _ := splitLibrarySearchCoordinate(term)
+	predicates := make([]string, 0, 2)
+	args := make([]any, 0, 3)
+	if title != "" {
+		predicates = append(predicates, "title LIKE ?"+likeEscapeSQL)
+		args = append(args, likeContainsPattern(title))
+	}
+	if coord != nil {
+		predicates = append(predicates, "season_number = ? AND episode_number = ?")
+		args = append(args, coord.season, coord.episode)
+	}
+	if len(predicates) == 0 {
+		return []LibrarySearchItem{}, nil
+	}
+	args = append(args, LibrarySearchLimit)
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id, title, COALESCE(year, 0), media_type, season_number, episode_number,
 		       COALESCE(original_language_iso2, '')
 		FROM arr_library_cache
-		WHERE title LIKE ?`+likeEscapeSQL+`
+		WHERE `+strings.Join(predicates, " AND ")+`
 		ORDER BY title COLLATE NOCASE, year, season_number, episode_number, id
-		LIMIT ?`, pattern, LibrarySearchLimit)
+		LIMIT ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: search library: %w", err)
 	}

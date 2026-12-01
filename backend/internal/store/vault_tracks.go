@@ -331,8 +331,8 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 //
 // Movie rows match vault_media by tmdb_id, then tvdb_id when tmdb is absent,
 // then title+year, and only tracks with no season/episode. Episode rows match
-// the series vault_media and the exact season/episode track; series donors are
-// parked today, so the map may be empty for them.
+// the series vault_media and the exact season/episode track; an episode row
+// whose vault holds no track yet is simply absent from the map.
 func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) (map[int64]map[string]int64, error) {
 	out := make(map[int64]map[string]int64, len(cacheIDs))
 	ids := uniqueIDs(cacheIDs)

@@ -111,39 +111,66 @@ func TestDeriveStates(t *testing.T) {
 			want: StateNotInLibrary,
 		},
 		{
-			name: "an unmatched episode parse parks as a series donor",
+			name: "an unmatched episode whose title is absent from the mirror is not in library",
 			obs: Observation{
-				// The parse proved an episode even though no mirror row exists:
-				// there is no series pipeline to hand it to, so it is parked
-				// rather than sent to the operator's "add it in Sonarr" path.
+				// The live Sonarr rows: the parse proved an episode, but the
+				// localized title is absent from the English mirror, so the
+				// card offers the manual picker instead of a park.
 				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
 				MediaType: "episode",
 			},
-			want: StateSeriesUnsupported,
+			want: StateNotInLibrary,
 		},
 		{
-			name: "matched episode parks",
+			name: "matched episode with a target and wanted tracks is ready",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
 				MediaType: "episode", TargetExists: true, Tracks: wanted(1),
 			},
-			want: StateSeriesUnsupported,
+			want: StateReady,
 		},
 		{
-			name: "matched series parks",
+			name: "series media type is not special",
 			obs: Observation{
+				// A matched row's library media type is 'episode' or 'movie' by
+				// schema; a 'series' value is impossible, and the projection
+				// must not park on the label alone.
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
 				MediaType: "series", TargetExists: true, Tracks: wanted(1),
 			},
-			want: StateSeriesUnsupported,
+			want: StateReady,
 		},
 		{
-			name: "series precedes a missing target",
+			name: "matched episode without a target is target missing",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
 				MediaType: "episode", TargetExists: false,
 			},
-			want: StateSeriesUnsupported,
+			want: StateTargetMissing,
+		},
+		{
+			name: "matched multi-episode donor parks",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "episode", MultiEpisode: true, TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateMultiEpisodeParked,
+		},
+		{
+			name: "unmatched multi-episode donor parks before the identity",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
+				MediaType: "episode", MultiEpisode: true,
+			},
+			want: StateMultiEpisodeParked,
+		},
+		{
+			name: "multi-episode precedes a missing target",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
+				MediaType: "episode", MultiEpisode: true, TargetExists: false,
+			},
+			want: StateMultiEpisodeParked,
 		},
 		{
 			name: "matched row with an unparsed identity reaches ready",
@@ -278,10 +305,18 @@ func TestNeedsProbe(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "matched episode needs no probe",
+			name: "matched episode with a target needs the probe",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
 				MediaType: "episode", TargetExists: true,
+			},
+			want: true,
+		},
+		{
+			name: "matched multi-episode donor needs no probe",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				MediaType: "episode", MultiEpisode: true, TargetExists: true,
 			},
 			want: false,
 		},
@@ -337,20 +372,22 @@ func TestStateActions(t *testing.T) {
 	}
 }
 
-// TestUnmatchedEpisodeParseProjectsSeriesUnsupported pins the ordering rule the
-// auto-accept gate leans on: an episode the parse recognised is a series donor
-// even before (or without) a match, because dubarr has no series pipeline to
-// hand it to. Only a movie may reach ready.
-func TestUnmatchedEpisodeParseProjectsSeriesUnsupported(t *testing.T) {
+// TestMediaTypeDoesNotPark pins that the projection has no media-type park:
+// only the multi-episode flag parks a row. An episode the parse recognised
+// waits for its match like any movie, which is what makes the manual picker the
+// route for a localized Sonarr title.
+func TestMediaTypeDoesNotPark(t *testing.T) {
 	tests := []struct {
 		name string
 		obs  Observation
+		want State
 	}{
 		{
 			name: "unmatched episode with no parse outcome",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, MediaType: "episode",
 			},
+			want: StateNotIdentified,
 		},
 		{
 			name: "unmatched episode whose title is absent from the mirror",
@@ -358,6 +395,7 @@ func TestUnmatchedEpisodeParseProjectsSeriesUnsupported(t *testing.T) {
 				HasRow: true, Status: store.ImportPendingApproval, MediaType: "episode",
 				Identity: IdentityNotInLibrary,
 			},
+			want: StateNotInLibrary,
 		},
 		{
 			name: "unmatched series with an unparsed name",
@@ -365,15 +403,17 @@ func TestUnmatchedEpisodeParseProjectsSeriesUnsupported(t *testing.T) {
 				HasRow: true, Status: store.ImportPendingApproval, MediaType: "series",
 				Identity: IdentityUnparsed,
 			},
+			want: StateNotIdentified,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := Derive(tt.obs); got != StateSeriesUnsupported {
-				t.Fatalf("Derive() = %q, want %q", got, StateSeriesUnsupported)
+			got := Derive(tt.obs)
+			if got != tt.want {
+				t.Fatalf("Derive() = %q, want %q", got, tt.want)
 			}
-			if got := Derive(tt.obs); got.CanApprove() {
-				t.Errorf("%q is approvable, want a parked series donor", got)
+			if got == StateMultiEpisodeParked {
+				t.Errorf("%q is parked on its media type, want only multi-episode parked", got)
 			}
 		})
 	}

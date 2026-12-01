@@ -619,7 +619,8 @@ func TestAutoMatchDoesNotOverwriteOnArrFailure(t *testing.T) {
 }
 
 // TestAutoMatchEpisodeIdentityParks records an episode parse as media_type
-// episode, and the donor projection parks it instead of offering approve.
+// episode; the donor projection keeps it out of the multi-episode park and
+// probes it like a movie, so the manual picker can take it to ready.
 func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
@@ -643,8 +644,12 @@ func TestAutoMatchEpisodeIdentityParks(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "episode" || got.ParsedTitle != "The Show" {
 		t.Fatalf("identity = %+v, want exact/episode with the series title", got)
 	}
-	if state := donor.Derive(donorObservationFor(got)); state != donor.StateSeriesUnsupported {
-		t.Errorf("Derive = %q, want %q", state, donor.StateSeriesUnsupported)
+	obs := donorObservationFor(got)
+	if !donor.NeedsProbe(obs) {
+		t.Error("NeedsProbe = false, want the matched episode probed like a movie")
+	}
+	if state := donor.Derive(obs); state == donor.StateMultiEpisodeParked {
+		t.Errorf("Derive = %q, want a single episode not parked", state)
 	}
 }
 
@@ -825,7 +830,7 @@ func TestAutoMatchByTmdbDoesNotFallBackToTitle(t *testing.T) {
 
 // TestAutoMatchEpisodeByTvdb matches an episode by the tvdb id plus the
 // coordinates arr named even when the series spelling disagrees; the donor
-// projection still parks a series donor.
+// projection treats the result as a single episode to probe, not a park.
 func TestAutoMatchEpisodeByTvdb(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: arrmock.ParseResponse{
@@ -858,8 +863,12 @@ func TestAutoMatchEpisodeByTvdb(t *testing.T) {
 	if got.IdentityOutcome != string(donor.IdentityExact) || got.ParsedMediaType != "episode" {
 		t.Fatalf("identity = %+v, want exact with media_type episode", got)
 	}
-	if state := donor.Derive(donorObservationFor(got)); state != donor.StateSeriesUnsupported {
-		t.Errorf("Derive = %q, want %q", state, donor.StateSeriesUnsupported)
+	obs := donorObservationFor(got)
+	if !donor.NeedsProbe(obs) {
+		t.Error("NeedsProbe = false, want the matched episode probed like a movie")
+	}
+	if state := donor.Derive(obs); state == donor.StateMultiEpisodeParked {
+		t.Errorf("Derive = %q, want a single episode not parked", state)
 	}
 }
 

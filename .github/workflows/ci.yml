@@ -76,3 +76,17 @@ jobs:
       - name: Build
         working-directory: frontend
         run: npm run build
+      # backend/web is committed because the Go binary embeds it, so a stale or
+      # hand-made bundle would otherwise pass CI while go build embedded junk.
+      # --porcelain (not just git diff) also catches a leftover stale chunk that
+      # the build no longer emits, and names every differing path.
+      - name: Committed bundle matches build
+        run: |
+          set -euo pipefail
+          drift=$(git status --porcelain -- backend/web)
+          if [ -n "$drift" ]; then
+            echo "::error::backend/web is stale or hand-built; commit the output of 'npm run build':"
+            echo "$drift"
+            git --no-pager diff --stat -- backend/web
+            exit 1
+          fi

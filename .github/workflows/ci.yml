@@ -75,12 +75,13 @@ jobs:
         run: npm test
       # vite.config.ts sets emptyOutDir: false so the build cannot delete
       # backend/web/doc.go out from under `//go:embed *`. The cost is that an
-      # orphaned chunk from an older build survives byte-identical. Delete the
-      # emitted paths (index.html plus assets/; public/ is copied to the root
-      # and left alone, doc.go likewise) so a stale tracked chunk comes back as
-      # a deletion below instead of hiding.
+      # orphaned file from an older build survives byte-identical. Delete
+      # everything except doc.go, not just index.html and assets/, because
+      # frontend/public/ is copied to the root of backend/web too, so a deleted
+      # public file would otherwise leave a stale copy that the check below
+      # cannot see. doc.go stays so `//go:embed *` still has a file.
       - name: Clear emitted bundle
-        run: rm -rf backend/web/assets backend/web/index.html
+        run: find backend/web -mindepth 1 ! -name doc.go -delete
       - name: Build
         working-directory: frontend
         run: npm run build

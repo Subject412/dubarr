@@ -73,13 +73,22 @@ jobs:
       - name: Test
         working-directory: frontend
         run: npm test
+      # vite.config.ts sets emptyOutDir: false so the build cannot delete
+      # backend/web/doc.go out from under `//go:embed *`. The cost is that an
+      # orphaned chunk from an older build survives byte-identical. Delete the
+      # emitted paths (index.html plus assets/; public/ is copied to the root
+      # and left alone, doc.go likewise) so a stale tracked chunk comes back as
+      # a deletion below instead of hiding.
+      - name: Clear emitted bundle
+        run: rm -rf backend/web/assets backend/web/index.html
       - name: Build
         working-directory: frontend
         run: npm run build
       # backend/web is committed because the Go binary embeds it, so a stale or
       # hand-made bundle would otherwise pass CI while go build embedded junk.
-      # --porcelain (not just git diff) also catches a leftover stale chunk that
-      # the build no longer emits, and names every differing path.
+      # With the tree cleared above, a chunk the build no longer emits shows as
+      # a deletion, a changed or missing file as a modification, and a new hash
+      # as untracked; the porcelain lines name every path.
       - name: Committed bundle matches build
         run: |
           set -euo pipefail

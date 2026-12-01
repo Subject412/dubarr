@@ -11,6 +11,58 @@ change.
 
 _Nothing yet._
 
+## [0.10.0] - 2026-12-01
+
+A release about the other half of the library: donor files that belong to a
+series are no longer a dead end.
+
+### Donors
+
+- **Series donors are processed.** A dropped episode file is matched to its
+  episode coordinate, approved, extracted into the Audio Vault under the
+  series/season template and given a sync job — the path a movie donor already
+  took. It used to read *"Series donors are not yet supported. This file stays in
+  the queue; reject it to clear it."* and stay there.
+- **Multi-episode donors have their own state.** A file naming more than one
+  episode (`S01E01E02`, a season pack) cannot be muxed into one target: it stays
+  parked, shows every parsed number, and is refused at approve/upgrade before any
+  work starts.
+- **The manual library search takes a coordinate**: `Title S01E02`,
+  `Title.S01E02` or `TitleS01E01` pins the search to that episode, which is the
+  way past the 20-row cap to the season-1 row. Needed because Sonarr's parse of a
+  localised title returns no candidates at all.
+- **Auto-accept is unchanged and still movie-only.** An exact episode match waits
+  for the operator (ADR-0026, amended to say so).
+
+No migration: the queue's status vocabulary and the cached `media_type` already
+covered episodes, and the new state is a projection rather than a stored status.
+
+### Extraction
+
+- **A complete extraction is no longer refused for being "short".** The duration
+  guard compared the donor's duration against a *bitrate estimate* of the
+  extracted file — for raw elementary streams (`mkvextract` writes ADTS, not
+  Matroska) that estimate can be 15 s off a ten-minute track, so a correct
+  extraction failed. The guard now measures the extracted audio from its packet
+  timings; the tolerance, the extraction command and the bytes written to the
+  vault are unchanged, and a genuinely truncated extraction is still rejected.
+
+### Tooling
+
+- **CI rejects a stale or hand-made SPA bundle.** The committed `backend/web` is
+  what the Go binary embeds, so the frontend job now clears the emitted paths,
+  builds, and fails if the result differs from what is committed — naming every
+  drifted path.
+
+### Known limits
+
+- A full dub that shares no language with the target still cannot be proven by
+  the sync engine and stays refused (`out_of_range`) rather than muxed; that is
+  the evidence rule, not a media-type limit.
+- The vault row still records the bitrate-estimated duration and stores raw ADTS
+  under a `.mka` extension (#242), and the image's `mkvmerge` 74 fails to parse
+  identification JSON for one donor that v103 handles (#243).
+
 ## [0.9.0] - 2026-11-30
 
 A release about the library telling the truth: monitored means what Radarr and

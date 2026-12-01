@@ -5,7 +5,7 @@ Use these; do not assume anything else is installed.
 - Search: `rg` 15 (prefer `rg -n --max-columns 160 --max-count 20`, or `rg -l` for paths). `fd` for paths.
 - Filter/trim: `head`, `tail`, `grep`, `wc`, `sort`, `uniq`, `cut`, `tr`, `sed -n`, `jq`.
 - Git/GitHub: `git` 2.56, `gh` 2.106 (authenticated as Subject412).
-- Build: `go` 1.27, `cargo`/`rustc` 1.100, `docker` + compose. `frontend/node_modules` is installed but there is **no `node`/`npm`/`pnpm` binary** on this machine (probed 2026-12-01, after three agents lost time to the old claim): do not plan a local frontend gate or a local `backend/web` rebuild. CI runs those gates, and the committed bundle is proven there. If a bundle genuinely must be emitted locally, the Bun runtime bundled inside opencode (`BUN_BE_BUN=1`) can run the same entrypoints — state that in the report, because it is not the toolchain CI uses.
+- Build: `go` 1.27, `cargo`/`rustc` 1.100, `docker` + compose. `frontend/node_modules` is installed but there is **no `node`/`npm`/`pnpm` binary** on this machine (probed 2026-12-01, after three agents lost time to the old claim): do not plan a local frontend gate, and do not emit `backend/web` locally at all. CI builds the SPA, and the workflow fails if the result differs from the committed bundle, so CI is the only authority on either.
 - Media: `ffmpeg`, `ffprobe`, `mkvmerge` on PATH. DB: `sqlite3`.
 - Also: `bat`, `eza`, `sd`, `make`, `duf`.
 

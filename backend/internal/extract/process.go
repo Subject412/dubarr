@@ -576,6 +576,15 @@ func (w *Worker) validateExtraction(ctx context.Context, path string, donor prob
 	if err != nil {
 		return fmt.Errorf("extract: probe output %s: %w", path, err)
 	}
+	return w.validateProbedExtraction(ctx, path, extracted, donor, donorDuration)
+}
+
+// validateProbedExtraction applies the extraction checks to an already-probed
+// output. It is the seam that lets a test supply the probe result, including a
+// deliberately wrong Duration, so the duration check can be shown to read the
+// packet timeline rather than that field; production always enters through
+// validateExtraction's own probe.
+func (w *Worker) validateProbedExtraction(ctx context.Context, path string, extracted *probe.MediaInfo, donor probe.AudioTrack, donorDuration time.Duration) error {
 	if len(extracted.Tracks) != 1 {
 		return fmt.Errorf("extract: output %s has %d audio tracks, want exactly 1", path, len(extracted.Tracks))
 	}

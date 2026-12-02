@@ -1,6 +1,8 @@
 # Lab sync bench — one resumable harness (`synctest.sh`)
 
 Status: implemented (U1–U4); harness lives in `~/lab/dubarr/tests`, not in the repo.
+The listening-sheet amendment (`listen/results.md`, U3/U4) is pending: the
+harness is changed after the re-run in flight, which must not be disturbed.
 Scope: `~/lab/dubarr/tests` only. The harness is lab equipment and is **not**
 committed to the repo; this plan doc is the only repo artefact.
 Related, separate, **out of scope**: `docs/plans/extract-duration-truth.md`
@@ -22,8 +24,9 @@ entry point, `tests/synctest.sh`, that:
 3. is **resumable**: a finished case is skipped, an interrupted one retried,
    the aggregate rebuilt from per-case records at any time;
 4. leaves a **numbered A/B listen set** (`listen/01.mkv` … `listen/153.mkv`,
-   hardlinks) plus a machine-readable `listen/manifest.csv` and a human
-   `listen/index.md`;
+   hardlinks) plus a machine-readable `listen/manifest.csv`, a human
+   `listen/index.md`, and a human listening sheet `listen/results.md` whose
+   comment column survives every rebuild;
 5. exits 0 when every requested case was attempted, whatever the case
    outcomes; non-zero only when the bench itself cannot proceed.
 
@@ -328,6 +331,92 @@ artifact state is a separate fact and is never inferred from it.
 - `--index` is idempotent and read-only apart from `listen/` and the two
   aggregate files; it also prunes `cases/*/*/muxed/` for finished cases.
 
+### Listening sheet (`listen/results.md`)
+
+`index.md` is for scanning. `results.md` is the sheet the owner listens from:
+one row per playable file, the verdict column reserved for him. Column order is
+fixed: `# | what was changed | what to look for | my comment`.
+
+**Row set.** One row per `produced=Y` number that has a `listen/NN.mkv`, in
+number order (`NN`: `01`…`99`, then `100`…`153`). This is the same rule that
+makes
+a case finished for the human pass, so a `produced=Y` case with a missing
+artifact stays in `index.md`'s missing section and gets no sheet row.
+
+**What is generated.** Columns 1–3 only. Column 1 is the number; column 2 is the
+variant's phrase from the table below with the case's own values substituted
+when its `ground-truth.json` states them; column 3 is the variant's fixed
+listening hint. The generated header is fixed:
+
+```
+# Listening results
+
+One row per produced file in `listen/`, in number order. Open `NN.mkv`, switch
+video between **ENG -> PL raw (donor, no processing) -> PL synced (dubarr)** at
+the marks in the case's `notes.md`, then write your verdict in the **my
+comment** column. The first three columns are rebuilt by `synctest.sh`; the
+comment column is yours and is never overwritten. Do not use `|` in a comment:
+a malformed row makes `--index` refuse and change nothing.
+```
+
+**Carry-over.** The comment cell is parsed by number and written back verbatim.
+A new row starts with an empty comment. A non-empty comment is **never**
+replaced, and no run overwrites the cell with generated text. Free text below
+the table (up to `## Kept comments`) is also carried over verbatim, so owner
+notes under the table survive.
+
+**Regeneration.** The sheet is emitted by the same aggregate function that
+builds `index.md`: `--index`, at start, after every case, and at the end of a
+run. There is no separate command and no per-case sheet writer. Emission is
+read-modify-write with a compare-and-swap: re-hash the file immediately before
+`mv`; if it changed while rendering, re-read and merge once more; a second
+change exits 2 and leaves it untouched. A comment saved during a run is
+therefore not lost.
+
+**Parse rules (the safety rule).** After stripping the outer pipes, a table row
+must have exactly 4 cells; the header must be the line above; row numbers must
+be unique. A comment containing `|` produces a fifth cell and therefore does not
+parse — the header says so. If an existing `results.md` does not parse (bad
+header, wrong cell count, duplicate number, unreadable `## Kept comments` line),
+`--index` exits **2** and leaves the file byte-identical; it is never rewritten
+from a partial parse. A missing `results.md` is not an error: it is created.
+
+**Kept comments.** A number with a non-empty comment that is no longer in the
+row set (the case now measures `produced=N`, or its `listen/NN.mkv` vanished)
+keeps its comment in a `## Kept comments` block at the bottom, as raw
+`NN — <comment>` lines (em dash), sorted by number. The block is omitted when
+empty. Nothing a human wrote is ever deleted.
+
+**Copy — `what was changed` and `what to look for`, one row per variant.** Values
+are read from the case's `ground-truth.json` where it names them (`atrim=start=`
+head cut, `adelay=` head delay, `apad=pad_dur=` tail pad, `lowpass=f=`, `atempo=`
+speed-up, the `between(t,…)` windows for `corrupt`) and printed inside the
+phrase; where the record names no number, the value in this table is used. The
+`split/concat` filter carries no position, so the gap positions here are the
+variant definition (as fixed in `tools/gen2.sh`), not per-case data.
+`audio_delta_s` is never read: it lies for the 8-channel/FLAC pairs (truth
+model, above).
+
+| variant | what was changed | what to look for |
+|---|---|---|
+| baseline | untouched donor (nothing was changed) | constant offset: both Polish tracks should line up end to end. Toggle ENG -> PL raw -> PL synced at 0:30, 5:00 and 9:30. |
+| baseline_pw | untouched donor, piecewise enabled (nothing was changed) | same as baseline, one segment: no audible seam, and both Polish tracks line up end to end. |
+| delay | 2.0 s of silence added at the head | the dub starts 2 s late; the synced track should catch that up once and then stay on the raw track for the rest. |
+| trimhead | 1.5 s cut from the head | the dub starts 1.5 s early; listen to the first 30 s for a clean join, then check sync still holds at 5:00 and 9:30. |
+| drift2001 | 0.1 % speed-up (about 0.6 s over this 10-minute file) | almost constant; the two Polish tracks should stay together, with the honest test near the end. |
+| drift03 | 0.3 % speed-up (about 1.8 s over this 10-minute file) | slow steady drift: compare 0:30 with 9:30; the synced track must not lag further and further. |
+| pal | PAL 25 -> 23.976 (4.27 % faster) | the dub runs ahead of the film by seconds within minutes; compare 0:30 with 5:00 and 9:30, and expect a refusal rather than a partial match. |
+| speed25 | 2.5x speed-up (the dub is less than half as long) | the dub cannot match the film at any point; expect a refusal. Confirm the synced track is unusable rather than accidentally aligned near the start. |
+| insert20 | 20 s of absent audio inserted at 270 s | both Polish tracks carry the same 20 s of noise around 4:30; the synced track must not delete it and must stay aligned after it. |
+| remove20 | 20 s cut at 270 s | 20 s of the film is missing from the dub at 4:30; after the jump the synced track must follow the raw one, not stay 20 s behind. |
+| twocuts20 | 20 s cut at 180 s and 20 s at 420 s | two jumps, at 3:00 and 7:00; check both joins and that sync holds between them and after 7:00. |
+| twocuts15 | 15 s cut at 270 s and 15 s at 315 s, with 30 s kept between them | two nearby jumps at 4:30 and 5:15; the synced track should step at both instead of merging them into one. |
+| tail60 | 60 s of silence added at the tail | constant offset plus a silent overhang at the end; sync should hold through the film and the extra silence must not shift the aligned part. |
+| driftcut20 | 0.1 % speed-up plus a 20 s cut at 270 s | one jump at 4:30 on top of a slow drift; the synced track should step at the cut and still follow the drift afterwards. |
+| lowpass | reference low-passed at 2 kHz (both Polish tracks are muffled) | the raw track is dull by design; judge timing only. The synced track should still line up with the muffled raw one. |
+| corrupt | two 80 s windows silenced (110–190 s and 290–370 s) | long silent stretches around 2–3 min and 5–6 min; the synced track should hold before and after them, and any fallback must not throw the offset off. |
+| cut60 | 60 s cut at 270 s | a full minute missing at 4:30; expect a refusal. Check whether the synced track is aligned before the cut and where it ends up after it. |
+
 ### Space budget
 
 153 A/B files at 0.1–0.5 GB ≈ 60 G; donors already occupy 65 G. Per case the
@@ -344,6 +433,8 @@ All paths under `~/lab/dubarr/tests` unless stated.
 - `synctest.sh` — the harness (U2/U3).
 - `tools/ab.sh` — `ab2.sh` moved; adds `<pre_count>` and the `pl_added` check (U2).
 - `listen/manifest.csv`, `listen/index.md`, `listen/NN.mkv` (U3, generated).
+- `listen/results.md` (U3, generated; the comment column is human-owned and
+  carried over by number).
 - `archive/2026-12-01/` — 21 `rows/`, 21 `reports/`, `results.csv`,
   `table.md`, `failed.log`, a one-paragraph `README.md` (U1).
 - `plan.tsv.sha256` (U1).
@@ -446,9 +537,17 @@ aborts within seconds with the queue's `state_reason` in `case.tsv`.
 - Default run: pass 1 (9 baselines, plan order), pass 2 (144 others), resume,
   aggregate after each case, final `dubarr-lab reset`, exit-code policy.
 - `--list` and the summary line (`attempted=N produced=M failed=K wall=…`).
+- Listening sheet `listen/results.md`: parse the existing file (table rows,
+  free text, kept lines), rebuild the row set (`produced=Y` **and**
+  `listen/NN.mkv`, number order), emit header + columns 1–3 + `## Kept
+  comments` via temp + `mv`, and merge the human comment cell by number.
+  Values for column 2 come from `ground-truth.json` with the table above as the
+  fallback. Unparseable input → exit 2, file untouched. Same function as the
+  `--index` aggregate; no separate command.
 
 Leaves: `--index` after the two U2 cases yields a 153-row manifest (1
-produced, 1 failed, 151 not run) and a matching `index.md`.
+produced, 1 failed, 151 not run) and a matching `index.md`; `results.md` exists
+with one row and the owner's comments already in it are still there.
 
 ### U4 — docs
 
@@ -459,6 +558,13 @@ baseline caveat, what the manifest columns mean, why a case can be `N` in
 seconds). `variants.tsv` unchanged; the README says the harness records the
 expected sentence but never gates on it. No reference to `night.sh`,
 `run2.sh`, `collect.sh`, `table.sh`, `row.csv`, `results.csv`, `table.md`.
+
+The sheet is documented in both, in one paragraph each: `START-HERE.md` says to
+open `listen/results.md`, read **what to look for** before playing the file,
+listen, and write the verdict under **my comment** (it survives every run);
+`README.md` says what the sheet is, that the first three columns are rebuilt
+while the comment column is not, that `|` is not allowed in a comment, and that
+a comment for a number that no longer produces is kept in `## Kept comments`.
 
 Leaves: docs describe only files that exist.
 
@@ -487,6 +593,18 @@ aggregate consistency, lab on baseline.
   missing as a missing artifact (never recreates it — see the listen-set rule);
   a plan checksum mismatch aborts before `listen/` is touched, so numbers never
   shift.
+- **Sheet edited by hand or malformed**: a `results.md` that does not parse
+  (header missing, a row with anything but 4 cells, a duplicate number, a bad
+  kept line) makes `--index` exit 2 and leaves the file byte-identical; it is
+  never rewritten from a partial parse, so a typo can cost a re-run but never a
+  comment.
+- **Comment on a number that stops producing**: kept verbatim under
+  `## Kept comments` as `NN — <comment>`, never dropped; it returns to the
+  table if that number produces again.
+- **Comment containing `|`**: the row no longer parses, so `--index` exits 2 and
+  changes nothing. The generated header states the rule.
+- **Human saves while the sheet is being rebuilt**: the emit re-hashes before
+  `mv` and re-merges once; a second concurrent change exits 2 untouched.
 - **Numbering drift**: `plan.tsv.sha256` mismatch → exit 2.
 - **Settings PUT rejected or not applied**: exit 2, not a case outcome (the
   last run's silent default-settings bug is the precedent).
@@ -560,6 +678,12 @@ aggregate consistency, lab on baseline.
    files (the harness stays outside the repo).
 10. A full run's exit code is 0 when every case was attempted, including
     cases that produced nothing.
+11. `listen/results.md` has exactly one row per produced case whose
+    `listen/NN.mkv` exists, in number order, with columns
+    `# | what was changed | what to look for | my comment`; a comment seeded on
+    one number survives `--index` verbatim while a second produced number keeps
+    a blank comment; and an unparseable `results.md` makes `--index` exit 2 and
+    leaves the file byte-identical (no partial rewrite).
 
 ## Test plan (exact commands, SHORT acceptance — no 153-case run)
 
@@ -582,6 +706,10 @@ rg -n '\b(docker|podman|node|npm|python)\b' synctest.sh tools/*.sh
 ffprobe -v error -show_entries stream=index:stream_tags=title -of csv=p=0 listen/01.mkv
 # expect: 4 streams, "PL synced (dubarr)" and "PL raw (donor, no processing)"
 jq -e '.video_identical == true and .pl_added == true' cases/shrek/baseline/ab-check.json
+
+# 1b. a second produced number, so the sheet test has two rows
+./synctest.sh --case shrek/trimhead
+# expect: exit 0; produced=Y; listen/04.mkv exists
 
 # 2. the 7.1 blocker must fail fast, never wait 600 s
 start=$(date +%s)
@@ -628,6 +756,38 @@ ls listen/*.mkv | wc -l                       # equal again
 # 5. leave the lab on the frozen baseline
 dubarr-lab reset
 dubarr-lab status | head -4
+```
+
+### Listening sheet (`listen/results.md`)
+
+```bash
+cd ~/lab/dubarr/tests
+
+# 6. structure: one row per produced file, header + columns, no extras
+./synctest.sh --index
+head -12 listen/results.md
+awk -F'|' '/^\| [0-9]/ {print $2}' listen/results.md | tr -d ' '      # 01 04
+ls listen/*.mkv | wc -l
+awk -F'|' '/^\| [0-9]/ {n++} END{print n+0}' listen/results.md         # equal
+
+# 7. a seeded comment survives; a new row starts blank
+awk '/^\| 01 \|/ { sub(/\|[[:space:]]*\|[[:space:]]*$/, "| seeded comment |") } {print}' \
+  listen/results.md > /tmp/results.tmp && mv /tmp/results.tmp listen/results.md
+grep -c '^| 01 |.*| seeded comment |$' listen/results.md                 # expect 1
+./synctest.sh --index
+grep -c '^| 01 |.*| seeded comment |$' listen/results.md                 # expect 1
+awk -F'|' '/^\| 04 \|/ {gsub(/[[:space:]]/,"",$5); print "["$5"]"}' \
+  listen/results.md                                                      # expect []
+
+# 8. unparseable sheet: exit 2, file untouched
+cp listen/results.md /tmp/results.md.keep
+printf '| 01 | not a four-cell row |\n' > listen/results.md
+before=$(sha256sum listen/results.md | cut -d' ' -f1)
+./synctest.sh --index; echo "exit=$?"                                    # expect exit=2
+test "$before" = "$(sha256sum listen/results.md | cut -d' ' -f1)"        # untouched
+cp /tmp/results.md.keep listen/results.md
+./synctest.sh --index
+grep -c '^| 01 |.*| seeded comment |$' listen/results.md                 # expect 1 again
 ```
 
 A full run is started later, by the owner, with

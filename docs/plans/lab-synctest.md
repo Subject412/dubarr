@@ -134,11 +134,44 @@ For case `<pair>/<variant>` at number `n`, `NN`, `d = cases/<pair>/<variant>`:
 6. **Candidate**: poll `GET /api/watch/files` every 3 s up to
    `CANDIDATE_WAIT` for `filename == <donor>`; take `.candidate`. If
    `state == not_in_library`, run the existing `identify` + `match` sequence
-   (`run2.sh:131-138`). No candidate in time → case outcome `produced=N`,
+   (`run2.sh:131-138`). When `identify` answers with **no candidates** — the
+   donor release name is Polish and the mirrored library title is English, as
+   for `minions`, `winnie02` and `winnie03` (51 cases in the full run) — do not
+   give up: resolve the library item from the case's known target path with a
+   read-only lookup, in the same style as the queue fallback:
+   `sqlite3 -readonly state/dubarr/config/dubarr.db "select id from
+   arr_library_cache where target_file_path = '/media/' || <pairs.tsv
+   target>"`, then `POST /api/queue/<cid>/match` with
+   `{"library_cache_id": <id>}`. The path is the case's `pairs.tsv` target
+   column (relative to `media/content`; the cache stores it under `/media/`),
+   and the lookup must find exactly one row (all 9 pairs resolve to 1 today;
+   zero or several → `produced=N` naming the count and the path). This is the
+   bench doing by hand what the operator does in the UI — picking the queue
+   item's library target — not new product behaviour and not an app change. If
+   the lookup finds nothing, or the match is refused, the case is `produced=N`
+   with `identify found no library candidate and no arr_library_cache row for
+   /media/<target>` or `match refused: HTTP <code> <body>`. Transient states —
+   `not_picked_up`, `not_identified`, and `not_in_library` before the
+   identify+match pass — keep polling. Every other state is handed to step 7,
+   which approves `ready` and `nothing_wanted` and records `produced=N` with
+   the reason for the rest. No candidate in time → case outcome `produced=N`,
    reason `donor never appeared in the watch folder after Ns`.
 7. **Approve** with the existing body (`run2.sh:143-153`: wanted tracks, else
-   all; `lang_iso2` from the tag else `pl`; `language_confirmed:true`). Non-2xx
-   → case outcome `approve refused: <body>`.
+   all; `lang_iso2` from the tag else `pl`; `language_confirmed:true`). The
+   candidate is **re-read** from `GET /api/watch/files` first: after an
+   `identify`/`match` it may still be in a state that cannot be approved
+   (`target_missing`, `donor_unreadable`, `multi_episode_parked`), and
+   approval is legal only from `pending_approval`. A state that is neither
+   `ready` nor `nothing_wanted` → `produced=N` with its `state_reason`.
+   `nothing_wanted` **is approvable**: it is a candidate *reason* (the set
+   difference found no wanted track), not a terminal state, and the existing
+   body's `else all` rule applies exactly as it did in `run2.sh` — the case
+   must not abort on that state. Naming an untagged `und` track `pl` lets it
+   take part in the set difference (`donor.DecideWithAssignment`), which is how
+   the 17 `nothing_wanted` minions cases in the full run can still produce. If
+   the assignment leaves nothing wanted the server refuses, and the case is
+   `produced=N` with `approve refused: <body>`. Non-2xx → case outcome
+   `approve refused: <body>`.
 8. **Fail-fast wait** (the core change). `before = max job id`. Every 2 s, up
    to `JOB_WAIT`:
    - `GET /api/sync/jobs`: any `id > before` → take the max, go to 9.
@@ -459,6 +492,29 @@ aggregate consistency, lab on baseline.
   last run's silent default-settings bug is the precedent).
 - **Queue row fails before a job** (the 7.1 blocker): `produced=N`, reason =
   `state_reason`, seconds not minutes.
+- **Candidate with no wanted track** (`nothing_wanted`): a reason on a
+  non-terminal candidate, not a stop sign. The case approves every track with
+  the normal body (`lang_iso2` from the tag else `pl`,
+  `language_confirmed:true`) and continues into extraction and analysis exactly
+  like `ready`. Expected outcome: the naming makes the untagged `und` track
+  take part in the set difference (the full run's 17 such cases were all
+  `minions`), so the case produces; if the assignment still leaves nothing
+  wanted, the expected failure is `produced=N` with reason
+  `approve refused: <body>` (`donor track N is not wanted (...)`), never a
+  silent abort on the candidate state.
+- **Release the title matcher cannot place** (Polish donor name, English
+  library title; movies and series alike — `minions`, `winnie02`, `winnie03`,
+  51 cases in the full run): `identify` answers zero candidates; that is a
+  legal answer, not an error. The lifecycle resolves `arr_library_cache.id` by
+  the case's known target path (`target_file_path = '/media/' || <pairs.tsv
+  target>`) and matches that id. Expected outcome: the fallback finds the row
+  and the case proceeds through the normal lifecycle (whether it produces is
+  then the lifecycle's verdict, not the matcher's). If the lookup finds nothing
+  or the match is refused: `produced=N`, reason `identify found no library
+  candidate and no arr_library_cache row for /media/<target>` (or
+  `match refused: …`), naming the path so a mirror gap stays visible. The
+  fallback is the bench making the pick a human would make by hand; product
+  matching is unchanged.
 - **Job `held`/`cancelled`/`failed`**: `produced=N` with `error_message` or
   `report.reason`; no listen file.
 - **Mux done but no Polish track added**: `produced=N`, reason stated; no A/B

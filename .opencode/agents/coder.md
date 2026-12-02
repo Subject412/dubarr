@@ -62,6 +62,9 @@ permissions:
   - action: edit
     resource: "*.db-*"
     effect: deny
+  - action: edit
+    resource: "/home/*/lab/dubarr/tests/**"
+    effect: allow
   - action: subagent
     resource: "*"
     effect: deny

@@ -96,7 +96,7 @@
   },
   "agents": {
     "explore": {
-      "model": "opencode-go/beam-free",
+      "model": "opencode/mimo-v2.6-flash-free",
       "steps": 100
     },
     "planner": {
@@ -110,7 +110,7 @@
       "steps": 100
     },
     "tester": {
-      "model": "opencode-go/beam-free",
+      "model": "opencode/mimo-v2.6-flash-free",
       "steps": 200
     }
   }

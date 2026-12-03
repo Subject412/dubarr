@@ -53,7 +53,13 @@ sees 0 without the application block is looking at a different job.
 ## A rejected plan transcodes nothing
 
 A join is accepted only where both neighbouring runs are confident and the
-offset step across it clears the floor. Otherwise the segmentation is rejected:
+offset step across it clears the floor. A single unreadable checkpoint
+straddling the join does not veto it when the confident checkpoints either side
+disagree by that step and the straddler sits within `split_penalty_ms` of one of
+them: the join is then placed between the straddler and the other side, and two
+unreadable checkpoints at a join still refuse it — a deletion drops exactly one
+window across the join by construction, and that window's offset still says
+which side it belongs to. Otherwise the segmentation is rejected:
 no audio is re-encoded, the job keeps the dominant offset, and it surfaces for
 review with the reason in `review_reason`. A film with no cut stays an ordinary
 single-offset job, which is why piecewise is off by default and absent from every

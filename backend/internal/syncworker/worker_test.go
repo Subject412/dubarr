@@ -1938,7 +1938,7 @@ func TestProcessOnceTrimsOverlongDubAndReportsIt(t *testing.T) {
 	trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
 	mx := &fakeMuxer{filmMS: 600000}
 	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
-		Path: trimmedPath, BeforeMS: 600000, SourceMS: 600000, AfterMS: 537500, Trimmed: true,
+		Path: trimmedPath, BeforeMS: 600000, AfterMS: 537500, Trimmed: true,
 	}}
 	report := offsetReport(2500)
 	report.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}
@@ -2019,49 +2019,43 @@ func TestProcessOnceTrimsOverlongDubAndReportsIt(t *testing.T) {
 	}
 }
 
-// TestProcessOnceReportsTheMeasuredTrimNotTheRequestedCut is #240's regression
-// guard: the reported trim is TrimCopy's measured source length minus its
-// measured output, not whatever length the request happened to carry.
+// TestProcessOnceReportsTheMeasuredTrimNotTheRequestedCut is #240's guard: the
+// worker reports TrimCopy's own measured source-minus-output delta, not the
+// overhang implied by the film length, offset and requested cut. Here the cut
+// is 597500 ms (film 600000 - offset 2500), which would imply 62500 ms, while
+// the copy measurably went from 660000 ms to 600000 ms: 60000 ms.
 func TestProcessOnceReportsTheMeasuredTrimNotTheRequestedCut(t *testing.T) {
-	cases := []struct {
-		name                        string
-		before, source, after, want int64
-	}{
-		{"measured delta", 660000, 660000, 600000, 60000},
-		{"a requested length is not the measurement", 720000, 660000, 600000, 60000},
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
+		Path: trimmedPath, BeforeMS: 660000, AfterMS: 600000, Trimmed: true,
+	}}
+	w := newWorker(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(tr.trimRequests) != 1 || tr.trimRequests[0].CutMS != 597500 {
+		t.Fatalf("trim requests = %+v, want one cut at 597500", tr.trimRequests)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newRig(t)
-			jobID := r.newJob(t)
-			r.stage(t, jobID)
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	if got := mx.jobs[0].Report.Application; got == nil || got.TrimmedMS != 60000 {
+		t.Fatalf("mux report application = %+v, want trimmed_ms 60000", got)
+	}
 
-			trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
-			mx := &fakeMuxer{filmMS: 600000}
-			tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
-				Path: trimmedPath, BeforeMS: tc.before, SourceMS: tc.source, AfterMS: tc.after, Trimmed: true,
-			}}
-			w := newWorker(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, &fakeRescanner{})
-			w.transcoder = tr
-
-			processPass(t, w)
-
-			if len(mx.jobs) != 1 {
-				t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
-			}
-			if got := mx.jobs[0].Report.Application; got == nil || got.TrimmedMS != tc.want {
-				t.Fatalf("mux report application = %+v, want trimmed_ms %d", got, tc.want)
-			}
-
-			var stored analyze.Report
-			rec := jobRec(t, r, jobID)
-			if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
-				t.Fatalf("unmarshal stored report: %v", err)
-			}
-			if stored.Application == nil || stored.Application.TrimmedMS != tc.want {
-				t.Fatalf("stored application = %+v, want trimmed_ms %d", stored.Application, tc.want)
-			}
-		})
+	var stored analyze.Report
+	rec := jobRec(t, r, jobID)
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.TrimmedMS != 60000 {
+		t.Fatalf("stored application = %+v, want trimmed_ms 60000", stored.Application)
 	}
 }
 
@@ -2087,7 +2081,7 @@ func TestProcessOnceTrimSignFollowsTheOffset(t *testing.T) {
 			trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
 			mx := &fakeMuxer{filmMS: 600000}
 			tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
-				Path: trimmedPath, BeforeMS: 660000, SourceMS: 660000, AfterMS: tc.cut, Trimmed: true,
+				Path: trimmedPath, BeforeMS: 660000, AfterMS: tc.cut, Trimmed: true,
 			}}
 			w := newWorker(t, r, &fakeExecutor{report: offsetReport(tc.offset)}, mx, &fakeRescanner{})
 			w.transcoder = tr
@@ -2449,7 +2443,7 @@ func TestProcessOnceSeparateModeMuxesTheTrimmedAudio(t *testing.T) {
 	dest := filepath.Join(resolvedOut, "Movie (2020) [ArcA310].dubarr.mkv")
 	mx := &fakeMuxer{filmMS: 600000, result: mux.Result{OutputPath: dest}}
 	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
-		Path: trimmedPath, BeforeMS: 660000, SourceMS: 660000, AfterMS: 597500, Trimmed: true,
+		Path: trimmedPath, BeforeMS: 660000, AfterMS: 597500, Trimmed: true,
 	}}
 	rs := &fakeRescanner{}
 	w := newWorker(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, rs)

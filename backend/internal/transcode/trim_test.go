@@ -76,9 +76,6 @@ func TestTrimCopyIsLosslessStreamCopy(t *testing.T) {
 	if res.Codec != "flac" || res.Channels != 2 {
 		t.Fatalf("result = %+v, want FLAC stereo", res)
 	}
-	if res.SourceMS <= 0 || res.SourceMS != res.BeforeMS {
-		t.Fatalf("result = %+v, want SourceMS from the fresh probe", res)
-	}
 	if !hasArgs(res.Command, "-c", "copy") {
 		t.Fatalf("argv is not a stream copy: %v", res.Command)
 	}
@@ -114,9 +111,6 @@ func TestTrimCopyLeavesAFittingDubAlone(t *testing.T) {
 		}
 		if res.Trimmed || res.Path != src {
 			t.Fatalf("cut %d: result = %+v, want the untouched input", cut, res)
-		}
-		if res.SourceMS <= 0 || res.SourceMS != res.BeforeMS {
-			t.Fatalf("cut %d: result = %+v, want SourceMS from the fresh probe", cut, res)
 		}
 		if _, err := os.Stat(out); !os.IsNotExist(err) {
 			t.Fatalf("cut %d: TrimCopy wrote an output for a fitting dub", cut)

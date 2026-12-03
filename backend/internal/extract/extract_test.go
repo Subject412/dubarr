@@ -617,6 +617,62 @@ func TestExtractionValidatesPerTrackDonorDuration(t *testing.T) {
 	h.assertStagedTrack(h.stagedByLang(id, ".en."), "pcm_s16le", 1, 10*time.Second)
 }
 
+// TestExtractionOfShorterTrackInLongerContainer is #251 row A in miniature: a
+// real remux shape with no per-track duration in either tool, so the container
+// (the longer track) is the only metadata either tool can offer. Both tracks are
+// PCM with the same channel count, so nothing but the packet timeline can tell
+// the approved 3s Polish track from the 10s container. Approving only the short
+// track must complete and stage it at its own length; falling back to the
+// container would exceed DurationTolerance and fail the job.
+func TestExtractionOfShorterTrackInLongerContainer(t *testing.T) {
+	h := newHarness(t)
+	donor := buildUntaggedAudioDonor(t, t.TempDir(), "Shorter Track Donor.mkv",
+		testDonorTrack{lang: "pol", seconds: 3, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 10, channels: 1})
+
+	media, err := h.worker.prober.Probe(h.ctx, donor)
+	if err != nil {
+		t.Fatalf("probe donor: %v", err)
+	}
+	if len(media.Tracks) != 2 {
+		t.Fatalf("donor audio tracks = %d, want 2", len(media.Tracks))
+	}
+	if delta := media.Duration - 10*time.Second; delta > 200*time.Millisecond || delta < -200*time.Millisecond {
+		t.Fatalf("donor container duration = %v, want the 10s track's length", media.Duration)
+	}
+	for _, track := range media.Tracks {
+		if track.Duration != 0 {
+			t.Fatalf("stream %d duration = %v, want 0 (statistics tags stripped)", track.Index, track.Duration)
+		}
+	}
+
+	short := media.Tracks[0]
+	if gap := 10*time.Second - 3*time.Second; gap <= DurationTolerance {
+		t.Fatalf("container gap %v not greater than DurationTolerance %v; the fixture cannot catch a container fallback", gap, DurationTolerance)
+	}
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: short.Index, LangISO2: "pl", Mux: true,
+	}})
+
+	processed, err := h.worker.ProcessOnce(h.ctx)
+	if err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed with no error (probed pl track duration %v, container %v)",
+			status, msg, short.Duration, media.Duration)
+	}
+	entries, err := os.ReadDir(h.stagingDir(id))
+	if err != nil {
+		t.Fatalf("staging dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("staged files = %d, want only the approved pl track", len(entries))
+	}
+	// 3s, not the 10s container the untagged donor advertises.
+	h.assertStagedTrack(h.stagedByLang(id, ".pl."), "pcm_s16le", 1, 3*time.Second)
+}
+
 func TestExtractionFailsOnCorruptDonorAndWipesStaging(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()

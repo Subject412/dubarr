@@ -7,7 +7,7 @@ Self-hosted **arr for audio**: a curated vault of extracted audio tracks for the
 - DSP: pure Go, in-process (`backend/internal/dsp`: `wav`, `correlate`; f32, `go-fft/fft` pinned exactly). Reads WAV PCM slices. `offset_ms = t_target − t_donor`. One job at a time; checkpoints inside a job run in parallel up to `sync.defaults.parallel_checkpoints`.
 - Frontend: React 19 + TypeScript 7 + Vite 8 + Tailwind 4 (`@tailwindcss/vite`, `@theme` in CSS); react-router 7; tanstack-query 5; no charting library — Sync Studio draws a plain SVG checkpoint chart. Dark *arr-style UI. Lint: `oxlint`.
 - External tools: `ffmpeg`, `ffprobe`, `mkvmerge` on PATH; `/api/health` reports availability.
-- No Python anywhere. No app settings or secrets in env vars. Bootstrap flags: `--data-dir`/`--listen`/`--desktop`, plus `--log-level`/`--log-file` (ADR-0013) and the one-shot `rekey --keyfile` (ADR-0008); PUID/PGID in Docker.
+- No Python in the application or its build. No app settings or secrets in env vars. Bootstrap flags: `--data-dir`/`--listen`/`--desktop`, plus `--log-level`/`--log-file` (ADR-0013) and the one-shot `rekey --keyfile` (ADR-0008); PUID/PGID in Docker.
 
 ## Commands
 - Backend: `cd backend && go build ./cmd/dubarr && go test ./... && go vet ./...`
@@ -51,7 +51,7 @@ Anything with phases — a sync job, an import queue row, a vault organise run �
 - Subagents: no system installs, no destructive commands, no `git push`, no protected-file edits.
 
 ## Subagent tooling
-The harness is local-only: `.opencode/` is ignored by git and not versioned, so a clone carries none of it and the pipeline above runs only where the operator's harness sits beside the checkout. Where it is present, a subagent's allowed edit paths, shell commands and child agents are its `permissions:` block in `.opencode/agents/<agent>.md` (for `explore`, `.opencode/opencode.json`). `.opencode/TOOLBOX.md` lists what is installed, not what is permitted — read both before briefing a command.
+A subagent's allowed edit paths, shell commands and child agents are its `permissions:` block in `.opencode/agents/<agent>.md` (for `explore`, `.opencode/opencode.json`). `.opencode/TOOLBOX.md` lists what is installed, not what is permitted — read both before briefing a command. The harness is local tooling, not application code: it is not built into the image and its helper scripts are not part of the Go or TypeScript sources.
 
 - The orchestrator reads the target agent's permission block before writing a brief, and names the tools the slice actually needs.
 - A refused command is reported back as `BLOCKED: <command> — <error>`, with the rule that refused it; never retried as a variant, never worked around, never delegated to another agent.

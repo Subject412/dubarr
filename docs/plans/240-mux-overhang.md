@@ -359,6 +359,12 @@ publishing; an output that grows the container by more than 1 s fails with
 
 ### Phase 3 — `syncworker` orchestration, report, UI, end-to-end proof
 
+Delivered in two units. **3a** (done) is the backend wiring in `worker.go`, the
+`analyze` field and the real-chain test update; it proves the copy trim on real
+media only through the existing ~+1200 ms chain. **3b** (open) is the SPA
+`sync-trimmed` line and the generated-media E2E `integration_trim_test.go`;
+Phase 3 is not closed until 3b lands.
+
 Files:
 - `backend/internal/syncworker/worker.go`
 - `backend/internal/syncworker/worker_test.go` (fakes + unit tests)
@@ -454,10 +460,17 @@ Verification: `cd backend && go build ./cmd/dubarr && go test ./... && go vet
 ./...`. SPA: CI only (`npm run lint`, `npm test`, `npm run build` in
 `.github/workflows/ci.yml`); there is no local `node`/`npm` and none is planned.
 
-Acceptance: both offset signs publish an added track no longer than the film
-+250 ms and report the measured trim; a fitting dub reports nothing and its
-output is unchanged; a rule-matched job carries the trim in its single encode;
-`output_mode=separate` gets the trimmed deliverable; the whole suite is green.
+Acceptance: **3a** is proved by the existing real-tool chain,
+`syncworker.TestProcessOnceRunsRealExecuteMuxRescanChain`: a real 30 s target, a
+real 30 s dub and a ~+1200 ms offset publish an added track no longer than the
+film (+250 ms) and report the measured trim. That is the only real-media proof in
+3a; the **negative sign**, **fitting dub**, **rule encode** and **separate
+mode** paths are fake-only (worker unit tests with the fake transcoder/muxer)
+until **3b**. 3b adds the generated-media E2E (`integration_trim_test.go`) that
+proves those four paths on real media, plus the SPA `sync-trimmed` line. Phase 3
+is not closed until 3b lands and both gates are green:
+`cd backend && go build ./cmd/dubarr && go test ./... && go vet ./...`, and the
+SPA's CI `npm run lint` / `npm test` / `npm run build`.
 
 ## Edge cases
 

@@ -2162,6 +2162,79 @@ func TestPiecewiseDisabledIgnoresAScriptedDensePlan(t *testing.T) {
 	}
 }
 
+// TestPiecewiseRemove20StraddlingCheckpointIsOK is #247's report-level proof:
+// the lab's remove20 fixture — a 20 s deletion at 270 s whose straddling
+// checkpoint has quality 0.069 — must reach classify as a two-segment render,
+// so the verdict is ok/piecewise with the segmentation's residual as its drift.
+// Pre-fix the segmenter vetoed the join, and the lone low-quality point made the
+// report `unreliable` with no plan at all.
+func TestPiecewiseRemove20StraddlingCheckpointIsOK(t *testing.T) {
+	eng := &scriptedEngine{
+		offsets: []float64{
+			-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+			19671.5, 19672.125, 19671.5, 19672, 19664.625, 19667.375,
+		},
+		qualities: []float64{
+			0.367, 0.423, 0.429, 0.343, 0.544, 0.437,
+			0.069, 0.179, 0.228, 0.202, 0.204, 0.222,
+		},
+	}
+	cfg := DefaultConfig()
+	cfg.ParallelCheckpoints = 1
+	cfg.Piecewise.Enabled = true
+	cfg.Piecewise.StepSec = 45
+	cfg.Piecewise.WindowSec = 60
+	req := request(t.TempDir())
+	req.DurationSec = 600
+
+	rep, err := Analyze(context.Background(), eng, cfg, req)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if len(rep.Checkpoints) != 12 {
+		t.Fatalf("checkpoints = %d, want the dense plan's 12", len(rep.Checkpoints))
+	}
+	// The headline: a lone unreadable straddler must not demote the whole
+	// report to unreliable when the join around it was measured.
+	if rep.Verdict != VerdictOK || rep.Classification != ClassificationPiecewise {
+		t.Fatalf("verdict/classification = %q/%q, want %q/%q (piecewise %+v)",
+			rep.Verdict, rep.Classification, VerdictOK, ClassificationPiecewise, rep.Piecewise)
+	}
+	if rep.Piecewise == nil {
+		t.Fatal("report.Piecewise is nil: the dense plan ran and must be reported")
+	}
+	if rep.Piecewise.RejectedReason != "" {
+		t.Fatalf("rejected: %q (segments %+v, boundaries %+v)",
+			rep.Piecewise.RejectedReason, rep.Piecewise.Segments, rep.Piecewise.Boundaries)
+	}
+	if len(rep.Piecewise.Segments) != 2 || len(rep.Piecewise.Boundaries) != 1 {
+		t.Fatalf("segments/boundaries = %d/%d, want 2/1: %+v",
+			len(rep.Piecewise.Segments), len(rep.Piecewise.Boundaries), rep.Piecewise.Segments)
+	}
+	if got := math.Abs(rep.Piecewise.Boundaries[0].AtSec - 270); got > 5 {
+		t.Fatalf("boundary at %v s, want 270 ± 5", rep.Piecewise.Boundaries[0].AtSec)
+	}
+	if rep.ReviewReason != "" {
+		t.Fatalf("review reason = %q, want none: the plan was accepted", rep.ReviewReason)
+	}
+	if got, want := rep.MaxDriftMS, 25.5625; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("max_drift_ms = %v, want the segmentation's residual %v", got, want)
+	}
+	// The plan tiles the film: concat needs segment 2 to start at the boundary
+	// and the last segment to end at the film's duration.
+	first, second := rep.Piecewise.Segments[0], rep.Piecewise.Segments[1]
+	if first.StartSec != 0 {
+		t.Fatalf("first segment starts at %v s, want 0", first.StartSec)
+	}
+	if second.StartSec != rep.Piecewise.Boundaries[0].AtSec {
+		t.Fatalf("second segment starts at %v s but the boundary is %v s",
+			second.StartSec, rep.Piecewise.Boundaries[0].AtSec)
+	}
+	if second.EndSec != 600 {
+		t.Fatalf("second segment ends at %v s, want the film's 600", second.EndSec)
+	}
+}
+
 // TestIntegrationPiecewiseAcceptedIsOK is the acceptance-criteria end-to-end
 // case, on real audio: a 25-minute timeline the donor re-cuts by 1.5 s at
 // 675 s. With segmentation on, the job is `ok`/`piecewise`, one boundary is

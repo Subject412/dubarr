@@ -132,32 +132,18 @@ const modelOverlapSec = 2.0
 
 // cutTruth is one join the fake engine knows: the true cut J, the deletion
 // step S, the left offset, and the probe-centre range that belongs to it.
-//
-// rightMS is retained only until Unit 2 migrates the report-level tests in
-// analyze_test.go to stepSec; it is derived from stepSec when both are present.
 type cutTruth struct {
 	from, to float64
 	cutSec   float64
 	stepSec  float64 // S, for the right-flank documentation test
 	leftMS   float64 // oL
-	rightMS  float64 // legacy: Unit 2 removes it
 }
 
 // resumeSec is where donor content starts matching the right flank again.
-func (t cutTruth) resumeSec() float64 {
-	if t.stepSec > 0 {
-		return t.cutSec + t.stepSec
-	}
-	return t.cutSec + (t.rightMS-t.leftMS)/1000
-}
+func (t cutTruth) resumeSec() float64 { return t.cutSec + t.stepSec }
 
 // rightOffsetMS is the right flank's explicit donor offset.
-func (t cutTruth) rightOffsetMS() float64 {
-	if t.rightMS != 0 {
-		return t.rightMS
-	}
-	return t.leftMS + t.stepSec*1000
-}
+func (t cutTruth) rightOffsetMS() float64 { return t.leftMS + t.stepSec*1000 }
 
 // probeAnswerEngine answers the probe jobs the scripted prober returns, with
 // the live model: a left probe matches while at least overlapSec of its window

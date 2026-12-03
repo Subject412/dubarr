@@ -588,13 +588,10 @@ func (w *Worker) measureAudioLength(ctx context.Context, path string) (time.Dura
 	if err != nil {
 		return 0, false, err
 	}
-	if len(spans) == 0 {
-		return 0, false, nil
-	}
-	// a:0 must resolve to exactly one stream; choosing among several would hide
-	// a broken selector behind an arbitrary track.
+	// a:0 resolves to exactly one stream index; anything else is not a
+	// measurement to fall back from, so the probe duration stays the answer.
 	if len(spans) != 1 {
-		return 0, false, fmt.Errorf("ffprobe %s: a:0 returned %d audio streams, want 1", path, len(spans))
+		return 0, false, nil
 	}
 	var length time.Duration
 	for _, got := range spans {

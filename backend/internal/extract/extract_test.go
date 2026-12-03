@@ -1305,10 +1305,15 @@ func TestValidateExtractionFallsBackToProbeDuration(t *testing.T) {
 
 // TestValidateExtractionNamesPacketSourceOnMismatch pins the diagnostic that
 // discriminates row C's two candidates: a failed comparison over a real file
-// says the output length came from the packet timeline, and still names both
-// durations and the tolerance.
+// says the output length came from the packet timeline, still names both
+// durations and the tolerance, and logs the numbers before the check — a line
+// emitted after a failing comparison would never be reached.
 func TestValidateExtractionNamesPacketSourceOnMismatch(t *testing.T) {
 	h := newHarness(t)
+	var logs []string
+	h.worker.debugf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
 	out := buildDonor(t, t.TempDir(), "probe.mka", "pol")
 	measured, ok, err := h.worker.measureAudioLength(h.ctx, out)
 	if err != nil || !ok {
@@ -1324,6 +1329,21 @@ func TestValidateExtractionNamesPacketSourceOnMismatch(t *testing.T) {
 	for _, want := range []string{"from packets", measured.String(), claim.String(), DurationTolerance.String()} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to name %q", err.Error(), want)
+		}
+	}
+
+	var diagnostic string
+	for _, line := range logs {
+		if strings.Contains(line, "donor reference") {
+			diagnostic = line
+		}
+	}
+	if diagnostic == "" {
+		t.Fatalf("logs = %v, want a pre-comparison diagnostic carrying the donor reference", logs)
+	}
+	for _, want := range []string{measured.String(), "from packets", claim.String()} {
+		if !strings.Contains(diagnostic, want) {
+			t.Errorf("diagnostic = %q, want it to carry %q", diagnostic, want)
 		}
 	}
 }

@@ -36,9 +36,8 @@ target/
 .master.key
 *.keyfile
 
-# Local agent harness & tool state — never published
+# Local agent / tool state — never uploaded
 .hermes/
-.opencode/
 .claude/
 .codex/
 .cursor/

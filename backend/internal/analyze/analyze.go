@@ -523,6 +523,11 @@ type Request struct {
 	// and have it derived from the headers of the two staged WAVs, which only
 	// exist after a full decode. Zero is never a valid duration for a window
 	// plan — it would clamp every checkpoint to the start of the file.
+	//
+	// On the whole-file path a positive value is an upper bound, not the
+	// length the decoder will honour: the headers of the staged WAVs are the
+	// truth, and the caller clamps to them before planning
+	// (`syncjob.runWhole`).
 	DurationSec float64
 	// Reference resolution inputs, forwarded to reflang.Resolve.
 	TargetTracks     []probe.AudioTrack
@@ -720,7 +725,10 @@ type Application struct {
 // The engine's echo of what it analysed (sync.Analyzed.Len) is read for one
 // purpose only: a checkpoint whose slice came back more than one sample shorter
 // than planned fails with [ErrShortWindow], checkpoint-indexed, and no report
-// is returned. It never contributes a position.
+// is returned. It never contributes a position. A short echo is still a failed
+// checkpoint; what the fallback changes is its base, not this check: the
+// whole-file plan is made from the staged WAVs the engine will read, so it
+// cannot ask for audio those decodes do not hold (`syncjob.runWhole`).
 //
 // # A windowed plan needs a duration
 //

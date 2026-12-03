@@ -17,9 +17,11 @@ package syncjob
 //     the test for why they are an engine reference, not a seek reference.
 //  2. TestWindowedFallbackReproducesFullReport — one window is made to look
 //     suspect, the full-decode fallback runs, and its report must equal the
-//     full-decode report of the same plan (`json` equality of OffsetsMS),
-//     because ONE PLAN, TWO MODES: both modes consume the identical plan, so a
-//     fallback cannot change what a report means.
+//     full-decode report of the same plan (`json` equality of OffsetsMS):
+//     one plan, two modes — when that plan was servable. A probe base that
+//     overstated the decodes makes the fallback report the plan the audio can
+//     serve (runWhole clamps it to the staged WAVs), so the two modes share a
+//     plan only as far as the inputs can supply it.
 //
 // The whole-job equivalence on both fixtures (full vs windows through the real
 // job) lives in internal/acceptance/windowed_test.go, where the service's
@@ -418,8 +420,10 @@ func goldenStreamOf(t *testing.T, golden parityGolden, side string) int {
 // [ErrShortWindow] before the gate would accept it — the shape a truncated
 // window has in production), the job escalates to the whole-track decode, and
 // the report that comes back must be the full-decode report of the same plan:
-// same plan, same audio, so `json` equality of OffsetsMS. That is ONE PLAN, TWO
-// MODES stated as an assertion rather than a comment.
+// same plan, same audio, so `json` equality of OffsetsMS. That is one plan, two
+// modes — when that plan was servable — stated as an assertion rather than a
+// comment: the fallback is compared to runWhole, which plans from the decoded
+// WAVs, not to the probe plan the windowed attempt used.
 //
 // The whole-track decodes are performed once; the fallback rereads the WAVs the
 // full pass produced (the service's wholeDecode seam), so this compares two

@@ -155,6 +155,13 @@ type Window struct {
 // A plan that would read past the duration base — more than one sample of
 // slack, i.e. beyond what snapping can explain — is refused with
 // [ErrWindowPlan] rather than shortened: a short window is not data (INV-WIN).
+//
+// The caller owns the base it hands in: the duration must be audio the inputs
+// can actually supply. A container estimate that overstates the decodes — a
+// probed track a few samples longer than the WAV a decode emits — is the
+// caller's to clamp before this point; the planner reads no file and cannot
+// discover the difference. It refuses the plan it was given and never trims a
+// window that escapes the base.
 func PlanWindows(dur Timing, pcts []int, window float64) ([]Window, error) {
 	base := dur.DurationSec()
 	if math.IsNaN(base) || math.IsInf(base, 0) || base <= 0 {

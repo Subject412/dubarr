@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
+	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -238,6 +239,119 @@ func TestShortWindowFallsBack(t *testing.T) {
 	}
 }
 
+// TestLongerDonorCompletesAnalysis is issue #249's acceptance row: a donor 60 s
+// longer than the film. The container claims a 600.021 s target track while the
+// whole decode holds 600.0135 s, so the windowed 85 % window ends past the audio
+// and its echo comes back short. The fallback must still complete: its plan is
+// made from the decoded WAVs, so the tail checkpoint reads exactly the audio the
+// target holds and the job records full + 1-short-window.
+func TestLongerDonorCompletesAnalysis(t *testing.T) {
+	const (
+		probeTarget   = 600021 * time.Millisecond // 600.021 s
+		probeDonor    = 660000 * time.Millisecond // 660.000 s, 60 s longer
+		decodedTarget = 600013500 * time.Microsecond
+		decodedDonor  = probeDonor
+	)
+	h := newHarness(t,
+		withDurations(probeTarget, probeDonor),
+		withDecodedDurations(decodedTarget, decodedDonor))
+	// The first windowed pass at 85 % reads 7.5 ms less than it planned: its
+	// decode ends at the target's real tail, not the container's claim.
+	script := flatScript(-340)
+	script["85"] = []answer{{offsetMS: -340, quality: 0.9, analyzedLen: 189.9925}}
+	h.engine.script = script
+
+	jobID := h.newJob(t, analyze.AnalysisSourceWindows)
+	report, source, fallback, err := h.execute(t, jobID)
+	if err != nil {
+		t.Fatalf("Execute: %v (a longer donor must not fail the job)", err)
+	}
+	if source != analyze.AnalysisSourceFull || fallback != "1-short-window" {
+		t.Fatalf("analysis = %q/%q, want full/1-short-window", source, fallback)
+	}
+	if got, want := len(report.Checkpoints), len(analyze.DefaultCheckpointPositionsPct); got != want {
+		t.Fatalf("checkpoints = %d, want %d", got, want)
+	}
+	if got := h.wholeDecodeCount(); got != 2 {
+		t.Errorf("whole-track decodes = %d, want 2", got)
+	}
+
+	decodedTargetSec := decodedTarget.Seconds()
+	oneSample := 1.0 / windowSampleRate
+	checkpoint := checkpointAt(t, report, 85)
+	if want := 410.0135; math.Abs(checkpoint.SliceStartSec-want) > 1e-9 {
+		t.Errorf("85%% slice_start_sec = %v, want %v", checkpoint.SliceStartSec, want)
+	}
+	if want := sliceLenSec(analyze.DefaultConfig()); checkpoint.SliceLenSec != want {
+		t.Errorf("85%% slice_len_sec = %v, want %v", checkpoint.SliceLenSec, want)
+	}
+	if end := checkpoint.SliceStartSec + checkpoint.SliceLenSec; math.Abs(end-decodedTargetSec) > oneSample {
+		t.Errorf("85%% window ends at %.6f s, decoded target ends at %.6f s", end, decodedTargetSec)
+	}
+}
+
+// TestShorterDonorKeepsTodaysFallback is acceptance 3: an equal-or-shorter donor
+// must plan exactly as it did before the clamp. The probe base is servable, so
+// the whole-file pass keeps it and the six checkpoints are the pre-change plan
+// field by field; the fallback reason is unchanged too.
+func TestShorterDonorKeepsTodaysFallback(t *testing.T) {
+	const (
+		probeTarget   = 600021 * time.Millisecond
+		probeDonor    = 600000 * time.Millisecond // equal-or-shorter shape
+		decodedTarget = 600013500 * time.Microsecond
+		decodedDonor  = probeDonor
+	)
+	h := newHarness(t,
+		withDurations(probeTarget, probeDonor),
+		withDecodedDurations(decodedTarget, decodedDonor))
+	script := flatScript(-340)
+	script["85"] = []answer{{offsetMS: -340, quality: 0.9, analyzedLen: 189.9925}}
+	h.engine.script = script
+
+	jobID := h.newJob(t, analyze.AnalysisSourceWindows)
+	report, source, fallback, err := h.execute(t, jobID)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if source != analyze.AnalysisSourceFull || fallback != "1-short-window" {
+		t.Fatalf("analysis = %q/%q, want full/1-short-window", source, fallback)
+	}
+
+	checkpoint := checkpointAt(t, report, 85)
+	if want := 410.0; math.Abs(checkpoint.SliceStartSec-want) > 1e-9 {
+		t.Errorf("85%% slice_start_sec = %v, want %v", checkpoint.SliceStartSec, want)
+	}
+	if want := sliceLenSec(analyze.DefaultConfig()); checkpoint.SliceLenSec != want {
+		t.Errorf("85%% slice_len_sec = %v, want %v", checkpoint.SliceLenSec, want)
+	}
+
+	// The plan the mode decision made from the probe timings before the clamp:
+	// this pair must reproduce it exactly.
+	probeTiming := analyze.Timing{
+		Target: analyze.SourceTiming{DurationSec: probeTarget.Seconds(), OriginKnown: true},
+		Donor:  analyze.SourceTiming{DurationSec: probeDonor.Seconds(), OriginKnown: true},
+	}
+	want, err := analyze.PlanWindows(probeTiming, analyze.DefaultCheckpointPositionsPct,
+		sliceLenSec(analyze.DefaultConfig()))
+	if err != nil {
+		t.Fatalf("reference plan: %v", err)
+	}
+	if len(report.Checkpoints) != len(want) {
+		t.Fatalf("checkpoints = %d, want %d", len(report.Checkpoints), len(want))
+	}
+	for i := range want {
+		got := report.Checkpoints[i]
+		if math.Abs(got.SliceStartSec-want[i].FilmStartSec) > 1e-9 {
+			t.Errorf("checkpoint %d%% slice_start_sec = %v, want %v",
+				got.PositionPct, got.SliceStartSec, want[i].FilmStartSec)
+		}
+		if got.SliceLenSec != want[i].LenSec {
+			t.Errorf("checkpoint %d%% slice_len_sec = %v, want %v",
+				got.PositionPct, got.SliceLenSec, want[i].LenSec)
+		}
+	}
+}
+
 // TestDecodedSecondsCounter is the structural speed gate: a windowed job reads
 // the windows it planned and nothing else, a full job reads both whole tracks.
 func TestDecodedSecondsCounter(t *testing.T) {
@@ -311,16 +425,21 @@ func TestLogLines(t *testing.T) {
 // harness is one fixture wired to stubs: no ffmpeg, no media, no ffprobe, and
 // a scripted engine. Everything below those seams is the production path.
 type harness struct {
-	t          *testing.T
-	f          *fixture
-	logs       *bytes.Buffer
-	engine     *stubEngine
-	decode     *decodeStub
-	targetDur  time.Duration
-	donorDur   time.Duration
-	targetPath string
-	libID      int64
-	plID       int64
+	t         *testing.T
+	f         *fixture
+	logs      *bytes.Buffer
+	engine    *stubEngine
+	decode    *decodeStub
+	targetDur time.Duration
+	donorDur  time.Duration
+	// decodedTarget/decodedDonor are what the two whole-track decodes really
+	// hold. They default to the probe durations; a fixture whose container
+	// claim overstates the decode sets them apart (issue #249).
+	decodedTarget time.Duration
+	decodedDonor  time.Duration
+	targetPath    string
+	libID         int64
+	plID          int64
 
 	mu           sync.Mutex
 	wholeDecodes int
@@ -332,6 +451,15 @@ type harnessOption func(*harness)
 func withDurations(target, donor time.Duration) harnessOption {
 	return func(h *harness) {
 		h.targetDur, h.donorDur = target, donor
+	}
+}
+
+// withDecodedDurations sets what the two whole-track decodes really hold,
+// independently of what the containers claim: the probe can promise a tail the
+// decoder never writes (issue #249).
+func withDecodedDurations(target, donor time.Duration) harnessOption {
+	return func(h *harness) {
+		h.decodedTarget, h.decodedDonor = target, donor
 	}
 }
 
@@ -347,6 +475,15 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 	}
 	for _, opt := range opts {
 		opt(h)
+	}
+	// A fixture that does not distinguish probe from decode decodes exactly
+	// what its containers stated, which is the healthy pair every older test
+	// uses.
+	if h.decodedTarget == 0 {
+		h.decodedTarget = h.targetDur
+	}
+	if h.decodedDonor == 0 {
+		h.decodedDonor = h.donorDur
 	}
 	h.engine = h.newStub(nil)
 
@@ -411,17 +548,17 @@ func (h *harness) probe(ctx context.Context, path string) (probe.MediaInfo, erro
 }
 
 // wholeDecode stands in for the two whole-track decodes. It writes a header
-// declaring the source's own length, because the setting-full path derives its
-// duration from those headers — so the plan it analyses is the plan the
-// container timings describe. No samples are written; the stub engine reads
-// nothing.
+// declaring what the decode really holds — the probe's own length unless the
+// fixture says the container overstates it — because the setting-full path and
+// the fallback derive their plan from those headers. No samples are written;
+// the stub engine reads only the frame count.
 func (h *harness) wholeDecode(ctx context.Context, ffmpeg, input string, stream int, filter, out string) error {
 	h.mu.Lock()
 	h.wholeDecodes++
 	h.mu.Unlock()
-	dur := h.targetDur
+	dur := h.decodedTarget
 	if input != h.targetPath {
-		dur = h.donorDur
+		dur = h.decodedDonor
 	}
 	return writeHeaderOnlyWAV(out, dur, windowSampleRate)
 }
@@ -559,10 +696,14 @@ func (d *decodeStub) at(preroll float64) []string {
 	return out
 }
 
-// answer is one scripted engine result.
+// answer is one scripted engine result. analyzedLen is what the engine says it
+// read, in seconds; 0 means "exactly the planned length". A non-zero value lets
+// a fixture echo a short window (a decode that ended before the plan did)
+// without changing the plan itself.
 type answer struct {
-	offsetMS float64
-	quality  float64
+	offsetMS    float64
+	quality     float64
+	analyzedLen float64
 }
 
 // stubEngine answers every engine call from a script keyed by the window the
@@ -595,12 +736,74 @@ func (e *stubEngine) Run(ctx context.Context, job syncpkg.Job) (syncpkg.Result, 
 		nth = len(answers)
 	}
 	a := answers[nth-1]
+	analyzedLen := a.analyzedLen
+	if whole {
+		// A whole-file job reads the two staged WAVs, so it can only echo what
+		// they hold: the same rounding and truncation sync.Runner applies. A
+		// reference analysis over paths that were never decoded (the harness's
+		// byte-identical reference report) keeps the plan's own length.
+		decoded, ok, err := wholeAnalyzedLen(job)
+		if err != nil {
+			return syncpkg.Result{}, err
+		}
+		if ok {
+			analyzedLen = decoded
+		}
+	}
+	if analyzedLen == 0 {
+		analyzedLen = job.SliceLenSec
+	}
 	return syncpkg.Result{
 		OffsetMS:           a.offsetMS,
 		CorrelationQuality: a.quality,
 		SampleRate:         windowSampleRate,
-		Analyzed:           syncpkg.Analyzed{Start: job.SliceStartSec, Len: job.SliceLenSec},
+		Analyzed:           syncpkg.Analyzed{Start: job.SliceStartSec, Len: analyzedLen},
 	}, nil
+}
+
+// wholeAnalyzedLen is how much audio a whole-file job really reads: the start
+// and length rounded to frames exactly as sync.Runner does, truncated at the
+// shorter of the two WAVs' last frame. The one-sample edge between the plan's
+// seconds and the frame grid is absorbed here, as the echo check absorbs it.
+//
+// ok is false when the paths are not on disk: the harness's reference report
+// analyses planned paths that were never decoded, and keeps the old behaviour
+// of echoing the plan.
+func wholeAnalyzedLen(job syncpkg.Job) (seconds float64, ok bool, err error) {
+	for _, path := range []string{job.TargetPath, job.DonorPath} {
+		if _, statErr := os.Stat(path); statErr != nil {
+			return 0, false, nil
+		}
+	}
+	minFrames := int64(-1)
+	rate := uint32(0)
+	for _, path := range []string{job.TargetPath, job.DonorPath} {
+		reader, openErr := wav.Open(path)
+		if openErr != nil {
+			return 0, false, fmt.Errorf("stubEngine: %w", openErr)
+		}
+		frames := reader.Frames()
+		if rate == 0 {
+			rate = reader.SampleRate()
+		}
+		reader.Close()
+		if minFrames < 0 || frames < minFrames {
+			minFrames = frames
+		}
+	}
+	if rate == 0 {
+		return 0, false, fmt.Errorf("stubEngine: decoded pair states a 0 Hz sample rate")
+	}
+	start := int64(math.Round(job.SliceStartSec * float64(rate)))
+	if start >= minFrames {
+		return 0, false, fmt.Errorf("stubEngine: slice start %.6f s is at or past the decoded pair's %.6f s",
+			job.SliceStartSec, float64(minFrames)/float64(rate))
+	}
+	length := int64(math.Round(job.SliceLenSec * float64(rate)))
+	if available := minFrames - start; length > available {
+		length = available
+	}
+	return float64(length) / float64(rate), true, nil
 }
 
 // windowKey names the window an engine job belongs to. A windowed job points at
@@ -699,5 +902,12 @@ func writeHeaderOnlyWAV(path string, duration time.Duration, sampleRate int) err
 			return err
 		}
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o600)
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	// The declared data chunk has to exist in the file: wav.Open clamps a
+	// declared chunk to the bytes the file really holds, so a header with no
+	// samples behind it reads as zero frames. Extend sparsely rather than
+	// writing the silence: the fixture declares audio, so the file must hold it.
+	return os.Truncate(path, int64(buf.Len())+int64(dataSize))
 }

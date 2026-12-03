@@ -34,6 +34,13 @@ var ErrNoDuration = errors.New("windowed analysis needs a positive duration")
 // its peak on less material, which is a weak checkpoint masquerading as data.
 // The caller treats it as "window suspect" (re-decode or fall back), never as
 // a real offset.
+//
+// A window planned to end at a source's own end is short by construction: a
+// container duration overstates what a decode emits by a few samples, so the
+// tail checkpoint cannot read the last samples of its plan. The job's fallback
+// answers that, not this check: the whole-file path plans from the decoded WAV
+// length (`syncjob.runWhole`), so its base cannot ask for audio the decodes do
+// not hold. The sentinel and its one-sample tolerance are unchanged.
 var ErrShortWindow = errors.New("engine analysed less audio than planned")
 
 // Slice is what the engine is given for one window: the files to read and the

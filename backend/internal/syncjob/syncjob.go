@@ -40,6 +40,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/dsp/mfcc"
+	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/reflang"
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -962,8 +963,10 @@ type analysisMode struct {
 	// reasonPlanInvalid. Empty when Source is windows.
 	Reason string
 	// DurationSec is the window plan's duration base: the shorter of the two
-	// analysis inputs. It is 0 for a full mode chosen before any duration was
-	// known, where Analyze derives its own base from the staged WAV headers.
+	// analysis inputs, from the container probe. It is the windowed plan's
+	// base and, for the whole-file path, only an upper bound — runWhole caps
+	// it by the decoded WAVs, which are what the engine will really read. It
+	// is 0 for a full mode chosen before any duration was known.
 	DurationSec float64
 	// Checkpoints is how many windows the plan holds; it is what the mode log
 	// line reports as `windows=N`.
@@ -1042,6 +1045,58 @@ func wholeDecodeSeconds(t SourceTimings) float64 {
 	return math.Max(0, t.Target.Duration.Seconds()) + math.Max(0, t.Donor.Duration.Seconds())
 }
 
+// decodedWAVSeconds is how much audio a whole decode actually wrote at path:
+// the frames the file holds divided by the rate they were produced at. It reads
+// only the header — no samples — and refuses a file that holds no audio, so a
+// plan can never be built on a zero that means "the decode wrote nothing".
+func decodedWAVSeconds(path string) (float64, error) {
+	reader, err := wav.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+	rate := reader.SampleRate()
+	frames := reader.Frames()
+	if rate == 0 {
+		return 0, fmt.Errorf("decoded WAV %s states a 0 Hz sample rate", path)
+	}
+	seconds := float64(frames) / float64(rate)
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 {
+		return 0, fmt.Errorf("decoded WAV %s holds no audio (%d frames at %d Hz)",
+			path, frames, rate)
+	}
+	return seconds, nil
+}
+
+// planBaseSec is the duration base a whole-file plan is made from: the smaller
+// of the two decoded lengths, capped by the mode's carried base when it had one
+// (carried <= 0 is no claim). It never grows the carried base: a servable probe
+// base keeps the plan byte-identical, and a base that overstated the decodes
+// shrinks to what the engine will really read instead of asking for samples
+// nobody has.
+func planBaseSec(carried, targetDecoded, donorDecoded float64) (float64, error) {
+	for _, side := range []struct {
+		name    string
+		seconds float64
+	}{
+		{"target", targetDecoded},
+		{"donor", donorDecoded},
+	} {
+		if math.IsNaN(side.seconds) || math.IsInf(side.seconds, 0) || side.seconds <= 0 {
+			return 0, fmt.Errorf("decoded %s duration %v is not a positive finite number",
+				side.name, side.seconds)
+		}
+	}
+	base := math.Min(targetDecoded, donorDecoded)
+	if math.IsNaN(carried) || math.IsInf(carried, 0) {
+		return 0, fmt.Errorf("carried duration base %v is not a finite number", carried)
+	}
+	if carried > 0 {
+		base = math.Min(base, carried)
+	}
+	return base, nil
+}
+
 // windowsFromReport is the plan the analysis actually ran, as far as the
 // policy needs it: position and length per checkpoint. Taking it from the
 // report rather than planning again means the retry and the suspect test judge
@@ -1073,10 +1128,13 @@ func maxLagMS(windows []analyze.Window) float64 {
 }
 
 // runWhole decodes both whole tracks exactly as the job always has — same argv,
-// no slicer — and analyses them. The duration base is the mode's when the
-// decision had one (the fallback, so its slice fields stay comparable with the
-// windowed attempt) and Analyze's own WAV-derived base when it did not (the
-// setting said full).
+// no slicer — and analyses them. When the mode carried a duration base, the
+// plan is made from the smaller of that base and the two decoded lengths (never
+// grown): a servable probe base plans exactly as before, and one that overstated
+// the decodes shrinks to the audio the engine will really read, so the tail
+// checkpoint cannot ask for samples the WAVs do not have. A full mode that
+// carried none leaves Analyze to derive each source's own length from the same
+// WAVs, which keeps the piecewise target length the film's.
 func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun) (analysisRun, error) {
 	decode := s.wholeDecode
 	if decode == nil {
@@ -1090,11 +1148,38 @@ func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun
 		jr.decode.filter, jr.decode.donorWAV); err != nil {
 		return analysisRun{}, fmt.Errorf("syncjob: decode donor: %w", err)
 	}
+	// The probe that chose a mode describes the container, not the decode: it
+	// can claim a tail the encoder never wrote. The staged WAVs are the truth
+	// the engine reads, so the whole-file plan is made from them. A read error
+	// is loud — falling back to the probe number is the bug this replaces.
+	targetDecoded, err := decodedWAVSeconds(jr.decode.targetWAV)
+	if err != nil {
+		return analysisRun{}, fmt.Errorf("syncjob: whole decode duration: %w", err)
+	}
+	donorDecoded, err := decodedWAVSeconds(jr.decode.donorWAV)
+	if err != nil {
+		return analysisRun{}, fmt.Errorf("syncjob: whole decode duration: %w", err)
+	}
+	base, err := planBaseSec(jr.req.DurationSec, targetDecoded, donorDecoded)
+	if err != nil {
+		return analysisRun{}, fmt.Errorf("syncjob: whole decode duration: %w", err)
+	}
 	cfg := jr.cfg
 	cfg.Slicer = nil
 	cfg.AnalysisSource = analyze.AnalysisSourceFull
 	cfg.Engines = jr.engines
-	report, err := analyze.Analyze(ctx, engine, cfg, jr.req)
+	req := jr.req
+	if jr.req.DurationSec > 0 {
+		// A carried base is the mode's claim (the windowed plan's number) and
+		// an upper bound for this pass. A full mode that carried none leaves
+		// DurationSec at 0, so Analyze still derives each source's own length
+		// from the staged WAVs: its duration base is the same min, but the
+		// target length it hands tileToFilm stays the film's, not the shorter
+		// donor's. Overwriting it would shrink a piecewise plan's tail to the
+		// donor.
+		req.DurationSec = base
+	}
+	report, err := analyze.Analyze(ctx, engine, cfg, req)
 	if err != nil {
 		return analysisRun{}, err
 	}

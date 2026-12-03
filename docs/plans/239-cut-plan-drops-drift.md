@@ -1,6 +1,6 @@
 # A cut plan that still drifts must say so, in ms/s
 
-Status: proposed (planner output; not implemented)
+Status: partially implemented — P1 and P2 are committed on `fix/239-cut-plan-drops-drift`; this correction pass adds the ≥4-point minimum and the `MaxResidualMS` guard as pending work.
 Branch: `fix/239-cut-plan-drops-drift`, based on `main` (HEAD `0a4dba3`)
 Date: 2026-12-03
 Authority: `AGENTS.md`, `VISION.md`, `GLOSSARY.md` (Segment, Piecewise Sync,
@@ -71,19 +71,29 @@ render :635-642), so this is backend-only.
    segmenter's own keep rule — and finite position/offset. This also excludes
    the low-quality straddler a join may have been excused on; it is not part of
    the run's evidence.
-5. If fewer than three survive, skip the segment (nothing to fit).
+5. If fewer than four survive, skip the segment. Three points are not a sample:
+   with only three pairwise slopes the median is the single pair that straddles
+   a poisoned end point, so one bad match *becomes* the slope and no spare point
+   is left to convict it. Four is the smallest run worth fitting.
 6. Fit each surviving segment on its own points with `FitTimeline` — the
    existing robust line and the existing drift rule (`ShapeDrift` =
    `R2 >= th.FitR2Min && |slope| >= th.DriftSlopeFloorMSPerSec`) — using one
    synthetic `Window{FilmStartSec: centre}` per point (`FitTimeline` reads no
-   other `Window` field). This reuses `fitLine`/`trustedCheckpoints`; no new
-   slope maths is introduced.
+   other `Window` field). Then require `fit.MaxResidualMS <=
+   th.AboveDriftResidualMS` as well: `rSquared` is taken about zero
+   (`fit.go:170-198`), so a segment with a large absolute offset keeps R² near 1
+   even for a bad line; the residual is what catches a poisoned endpoint that
+   the slope alone would let through. This reuses `fitLine`/`trustedCheckpoints`
+   and the existing residual field; no new slope maths is introduced.
 7. Return the signed slope of the segment with the largest `|slope|` among
    `ShapeDrift` segments, plus its zero-based index; ties keep the lower index.
    `ok` is false when no segment fits as a drift.
 8. Treat a zero-valued `Thresholds` (hand-built test report, pre-echo report)
-   as `DefaultThresholds` when `FitR2Min <= 0 || DriftSlopeFloorMSPerSec <= 0`.
-   With a literal zero table every non-zero R² would classify as a drift.
+   as `DefaultThresholds` when `FitR2Min <= 0 || DriftSlopeFloorMSPerSec <= 0
+   || AboveDriftResidualMS <= 0`. With a literal zero table every non-zero R²
+   would classify as a drift, and the new residual gate would reject every
+   segment before that; a table that sets only the two fit limits would do the
+   same on the residual alone.
 
 No temporal filtering across the boundary, no cross-segment pair ever enters a
 fit.
@@ -101,9 +111,10 @@ if slope, seg, ok := analyze.ResidualDrift(report.Checkpoints, report.Piecewise,
 ```
 
 Examples: `re-encoded (piecewise, 2 segments)` (unchanged, clean cut) and
-`re-encoded (piecewise, 3 segments); residual drift 4.00 ms/s in segment 2`.
-Segment numbers are 1-based because the note is operator-facing. `%.2f` keeps
-the number readable; the slope is only reported when it cleared the 1.0 ms/s
+`re-encoded (piecewise, 3 segments); residual drift 4.00 ms/s in segment 3`
+(index 2 of a three-segment plan). The helper returns a **zero-based** index;
+the sentence prints `seg+1`, **1-based** for the operator. `%.2f` keeps the
+number readable; the slope is only reported when it cleared the 1.0 ms/s
 drift floor. No `float64` field is added to `Application`: the UI's contract is
 the sentence, and the helper's unit test pins the numeric value.
 
@@ -124,7 +135,7 @@ the sentence, and the helper's unit test pins the numeric value.
   The existing `piecewiseCutReport()` has no `Checkpoints`, so its old note is
   unchanged byte for byte.
 - **Clean cut:** within-segment slope below the floor → base note only.
-- **Run < 3 confident points / a point exactly on a boundary:** skipped or
+- **Run < 4 confident points / a point exactly on a boundary:** skipped or
   assigned left by the half-open interval; the midpoint construction means a
   kept point is never within half a step of an interior boundary.
 - **Restart / manual mode:** `applyReportPlan` runs at analysis *and* at mux,
@@ -143,7 +154,10 @@ the sentence, and the helper's unit test pins the numeric value.
    rejected plan) gets no residual-drift sentence.
 3. The value comes only from within-segment checkpoints fitted by the robust
    helper, never from `Fit.SlopeMSPerSec`; a test pins a contaminated global
-   slope against the true within-segment value.
+   slope against the true within-segment value. A drift is narrated only from a
+   segment with at least four confident points whose `MaxResidualMS` is within
+   `AboveDriftResidualMS`; a three-point run or a poisoned endpoint yields no
+   sentence.
 4. Tests: `analyze` asserts `ResidualDrift`'s value and index; `syncworker`
    asserts the exact note on a hand-built report and its absence on a flat cut
    and a tempo report.
@@ -162,8 +176,16 @@ cd backend && go test ./internal/syncworker -run 'TestProcessOncePiecewise' -v
 
 Analyze (new tests in `segment_test.go`):
 
-- `TestResidualDriftWorstSegment`: 3 segments; segment 2 drifts 4.0 ms/s,
-  segment 3 drifts 2.5 ms/s → `(4.0, 2, true)`.
+- `TestResidualDriftWorstSegment`: 3 segments (indices 0..2); index 1 drifts
+  2.5 ms/s and index 2 drifts 4.0 ms/s → `(4.0, 2, true)`, and the note built
+  from it says `segment 3`.
+- `TestResidualDriftThreePointsAreNotEnough`: a 3-point run whose end point is an
+  outlier → `ok == false`: the guard skips the segment before the median can
+  adopt the poisoned pair as its slope.
+- `TestResidualDriftRejectsPoisonedEndpoint`: a 5-point run on a 4.0 ms/s line
+  with one end point displaced beyond `AboveDriftResidualMS` → `ok == false`,
+  while the same run without the displacement is `(4.0, 0, true)`: the slope
+  survives, the residual convicts.
 - `TestResidualDriftIgnoresCrossBoundaryPairs`: a 2 s step at 1500 s with flat
   runs → `ok == false`; assert the global `FitTimeline` slope over all points
   is large in the same test, documenting the contamination.
@@ -173,8 +195,14 @@ Analyze (new tests in `segment_test.go`):
   them).
 - `TestResidualDriftNoCut`: nil/one-segment/rejected `Piecewise` → false.
 - `TestResidualDriftZeroThresholdsUsesDefaults`: flat run, zero table → false.
-- `TestResidualDriftExcludesLowQuality`: an outlier below `LowQuality` inside a
-  run does not move the slope.
+- `TestResidualDriftExcludesLowQuality`: five points in one segment, all on the
+  same 4.0 ms/s line, with three below `LowQuality` → `ok == false`, because the
+  gate leaves two points and step 5 skips the segment. Without the explicit gate
+  `FitTimeline` sees fewer than three trusted points, falls back to all five,
+  and returns a drift — so this is the test that proves the gate ran. The old
+  two-good-plus-one-bad shape could not: dropping the single bad point left two,
+  step 5 skipped the segment, and `ok == false` came from the skip alone — it
+  said nothing about whether the gate or the fit had excluded the point.
 
 Worker (new/updated tests in `worker_test.go`, via `processPass` so the note
 survives the stored JSON and the mux-time recomputation):
@@ -210,7 +238,10 @@ decode is unaffected.
 ## Phases
 
 1. **Analyze measurement (TDD).** Failing `ResidualDrift` tests, then the
-   helper as specified; keep `FitTimeline`, `BuildSegments` and `classify`
+   helper as specified, including its robustness guards — the four-point
+   minimum and the `MaxResidualMS <= AboveDriftResidualMS` check — with their
+   tests (`ThreePointsAreNotEnough`, `RejectsPoisonedEndpoint`,
+   `ExcludesLowQuality`); keep `FitTimeline`, `BuildSegments` and `classify`
    untouched. Run the analyze focused test and `go test ./internal/analyze`.
 2. **Worker sentence (TDD).** Failing note test (drift + contaminated global
    fit), then the four-line change in the `piecewiseRender` arm; add the two

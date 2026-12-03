@@ -49,22 +49,24 @@ const (
 	// zeroed quality, NaN), not a separator: live matches run as low as 0.126
 	// and live failures as high as 0.365.
 	fineJoinMinQuality = 0.05
-	// fineJoinMatchZFloor is the correlation confidence a zero-lag peak needs
-	// to count as a match. Live true matches carry MatchZ 8.98–26.75, so 4.0
-	// sits safely below the observed minimum; a coincidental zero-lag peak on
-	// music or silence (weaker) is no information, never a lo update.
-	fineJoinMatchZFloor = 4.0
+	// fineJoinZFloor is the correlation confidence a probe's peak needs to
+	// testify, whether it sits at zero lag (a match) or at the correlator's
+	// search edge (a fail). Live true matches carry MatchZ 11.137–26.752 and
+	// the live true fails 5.857–8.98, so 4.0 sits below both bands; a weaker
+	// peak on music or silence is no information, never a lo or hi update.
+	fineJoinZFloor = 4.0
 	// fineJoinBisectionProbes is the most bisection positions one join may
-	// spend after its control; the control proves the left side exists and
-	// anchors every later fail.
+	// spend, whatever its control cost. The control proves the left side exists
+	// and anchors every later fail; it and its retry consume the position
+	// budget only, never a bisection.
 	fineJoinBisectionProbes = 6
 	// fineJoinMaxPositions is the control (or its retry) plus the bisections:
-	// one correlated position each. A join that cannot reach a ≤4 s bracket in
-	// this many is refused, not rendered coarse.
-	fineJoinMaxPositions = 7
-	// fineJoinJobProbeCap bounds the whole job: three joins at seven
-	// positions. Beyond it an unrefined triggering join is refused.
-	fineJoinJobProbeCap = 21
+	// one correlated position each, eight in the worst case. A join that
+	// cannot reach a ≤4 s bracket in this many is refused, not rendered coarse.
+	fineJoinMaxPositions = 8
+	// fineJoinJobProbeCap bounds the whole job: three joins at eight positions.
+	// Beyond it an unrefined triggering join is refused.
+	fineJoinJobProbeCap = 24
 
 	// fineJoinFirstProbeID keeps probe window ids clear of every checkpoint
 	// percentage (1..99): the production slicer names its files by that id.
@@ -113,9 +115,10 @@ func fineJoinTriggers(j joinEvidence, uncertaintySec float64) bool {
 // lower edge must match before the bisection is trusted; it anchors every fail
 // and proves the left offset is corroborated. One quiet or failed control is
 // retried a quarter window in (still pre-cut) before the join is refused; both
-// correlations count against the join's positions. A no-information probe moves
-// the position, never the bracket. Six bisections or a bracket no wider than
-// 2 × [fineJoinSafeSec] end it, and the join is the bracket's midpoint.
+// correlations count against the join's positions, neither against its
+// bisections. A no-information probe moves the position, never the bracket.
+// Six bisections or a bracket no wider than 2 × [fineJoinSafeSec] end it, and
+// the join is the bracket's midpoint.
 //
 // A join that could not be narrowed — or any triggering join when no prober is
 // plumbed through — rejects the plan with the shared boundaryUnconfident prefix;
@@ -183,6 +186,7 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 		lo, hi := join.leftCenter, join.rightCenter
 		tried := map[float64]bool{lo: true}
 		used := 0
+		bisections := 0
 
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("analyze: fine join placement: %w", err)
@@ -192,7 +196,8 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 		// a fail or no-info here usually means the left side is not where the
 		// plan says. But one quiet control (music, silence) must not refuse an
 		// exact join, so retry a quarter window in — still before the cut —
-		// once before refusing. Both correlations count against the budget.
+		// once before refusing. Both correlations count against the position
+		// budget; neither spends a bisection.
 		position := lo
 		used++
 		spent++
@@ -230,7 +235,7 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 			}
 		}
 
-		for hi-lo > 2*fineJoinSafeSec && used < budget && used-1 < fineJoinBisectionProbes {
+		for hi-lo > 2*fineJoinSafeSec && used < budget && bisections < fineJoinBisectionProbes {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("analyze: fine join placement: %w", err)
 			}
@@ -241,6 +246,7 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 			tried[position] = true
 			used++
 			spent++
+			bisections++
 			report, err := probePosition(ctx, probeEngine, cfg, prober, slicer,
 				position, join.leftOffset, fineJoinProbeSec, probeID)
 			probeID++
@@ -335,8 +341,8 @@ func nextProbePosition(lo, hi, last float64, tried map[float64]bool) (float64, b
 
 // logProbe is one probe position's diagnostic: the bracket it was read against,
 // the lag that classified it, and the echo fields that separate a decode
-// failure from a short slice. MatchZ is logged and gates a zero-lag match (see
-// [fineJoinMatchZFloor]).
+// failure from a short slice. MatchZ is logged and is the confidence gate for a
+// match and a fail alike (see [fineJoinZFloor]).
 func logProbe(coarse, position float64, role string, lo, hi float64, report probeReport) {
 	slog.Default().Info("analyze: fine join probe",
 		"boundary_sec", coarse, "probe_sec", position, "role", role,
@@ -393,13 +399,13 @@ const (
 	// error, a short echo).
 	probeCauseDecode probeCause = "decode"
 	// probeCauseQuality: no information — the correlation was below the
-	// [fineJoinMinQuality] sanity floor, its lag was not a finite number, or a
-	// zero-lag peak fell below [fineJoinMatchZFloor]. The raw quality and z in
-	// the log separate the three.
+	// [fineJoinMinQuality] sanity floor, its lag was not a finite number, or
+	// the peak — at zero lag or at the search edge — fell below
+	// [fineJoinZFloor]. The raw quality and z in the log separate the three.
 	probeCauseQuality probeCause = "quality"
-	// probeCauseLag: the peak was usable but further than
-	// [fineJoinToleranceMS] from zero, so this window is not on the pre-cut
-	// side (a window wholly inside the deleted span lands at the search edge).
+	// probeCauseLag: a confident peak further than [fineJoinToleranceMS] from
+	// zero, so this window is not on the pre-cut side (a window wholly inside
+	// the deleted span lands at the search edge).
 	probeCauseLag probeCause = "lag"
 	// probeCauseOK: a usable zero-lag match.
 	probeCauseOK probeCause = "ok"
@@ -414,8 +420,9 @@ type probeReport struct {
 	Cause    probeCause
 	Quality  float64
 	OffsetMS float64
-	// MatchZ is the engine's correlation statistic. A zero-lag peak below
-	// [fineJoinMatchZFloor] is a coincidence, not a match.
+	// MatchZ is the engine's correlation statistic. A peak below
+	// [fineJoinZFloor] — at zero lag or at the search edge — is a coincidence,
+	// not evidence either way.
 	MatchZ        float64
 	TargetSeekSec float64
 	DonorSeekSec  float64
@@ -433,22 +440,23 @@ type probeReport struct {
 }
 
 // probeResultCause classifies a completed probe by its lag, not its quality.
-// A usable measurement (finite lag, quality at or above [fineJoinMinQuality])
-// either sits within [fineJoinToleranceMS] with the confidence of
-// [fineJoinMatchZFloor] (a match) or at the correlator's search edge (a fail).
-// Anything unmeasured is no information: the live 0.126 and 0.365 rows prove
-// quality cannot separate the two, and an unconfident zero-lag peak cannot be
-// told from a coincidence on music or silence.
+// A measured result (finite lag, quality at or above [fineJoinMinQuality]) must
+// also carry the confidence of [fineJoinZFloor] before it testifies: within
+// [fineJoinToleranceMS] it is a match, beyond it a fail at the correlator's
+// search edge. Anything weaker or unmeasured is no information: the live 0.126
+// and 0.365 rows prove quality cannot separate the two, and a quiet peak cannot
+// be told from a coincidence on music or silence — a quiet edge peak must not
+// lower hi, just as a quiet zero-lag peak must not raise lo.
 func probeResultCause(result sync.Result) probeCause {
 	offset := result.OffsetMS
 	switch {
 	case math.IsNaN(offset), math.IsInf(offset, 0),
 		math.IsNaN(result.CorrelationQuality), result.CorrelationQuality < fineJoinMinQuality:
 		return probeCauseQuality
+	case math.IsNaN(result.MatchZ), result.MatchZ < fineJoinZFloor:
+		return probeCauseQuality
 	case abs(offset) > fineJoinToleranceMS:
 		return probeCauseLag
-	case math.IsNaN(result.MatchZ), result.MatchZ < fineJoinMatchZFloor:
-		return probeCauseQuality
 	default:
 		return probeCauseOK
 	}
@@ -457,9 +465,9 @@ func probeResultCause(result sync.Result) probeCause {
 // probeFlank cuts one flank's probe and reports whether it matched at zero lag,
 // with a diagnostic naming why it did or did not. Anything that keeps the probe
 // from testifying — a seek before the head of a file, a decode the frame gate
-// refuses, a short echo, an unmeasured or off-tolerance peak — is an unusable
-// probe: false, no error. Only a cancelled context is an error, because that is
-// the job ending rather than the material refusing.
+// refuses, a short echo, an unmeasured, weak or off-tolerance peak — is an
+// unusable probe: false, no error. Only a cancelled context is an error, because
+// that is the job ending rather than the material refusing.
 func probeFlank(ctx context.Context, engine Engine, cfg Config, prober Prober, slicer Slicer,
 	targetFilmSec, donorFilmSec, lenSec float64, id int) (bool, probeReport, error) {
 

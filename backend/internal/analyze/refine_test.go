@@ -132,14 +132,27 @@ func (p *countingProber) Probe(_ context.Context, targetFilmSec, donorFilmSec, l
 const modelOverlapSec = 2.6
 
 // modelMatchZ is a live-shaped MatchZ for a genuine zero-lag match. The
-// production floor is fineJoinMatchZFloor; live true matches run 8.98–26.75.
+// production floor is fineJoinZFloor; live true matches run 11.137–26.752.
 const modelMatchZ = 12.0
+
+// modelFailZ is a live-shaped MatchZ for a probe at the correlator's search
+// edge. Live true fails run 5.857–8.98, so the floor leaves them fails.
+const modelFailZ = 6.0
 
 // matchResult is echoResult for a probe the fake engine matched at zero lag,
 // carrying the correlation confidence that keeps it a match.
 func matchResult(job sync.Job, offset, quality float64) sync.Result {
 	result := echoResult(job, offset, quality)
 	result.MatchZ = modelMatchZ
+	return result
+}
+
+// failResult is echoResult for a probe that landed at the correlator's search
+// edge: a fail with the confidence of the live fail rows, so the z floor reads
+// it as a fail rather than as quiet material that cannot testify.
+func failResult(job sync.Job, offset, quality float64) sync.Result {
+	result := echoResult(job, offset, quality)
+	result.MatchZ = modelFailZ
 	return result
 }
 
@@ -228,6 +241,8 @@ func (e *probeAnswerEngine) Run(ctx context.Context, job sync.Job) (sync.Result,
 	result := echoResult(job, offset, quality)
 	if math.Abs(offset) <= fineJoinToleranceMS {
 		result.MatchZ = modelMatchZ
+	} else {
+		result.MatchZ = modelFailZ
 	}
 	return result, nil
 }
@@ -270,7 +285,9 @@ func singleJoinPlan(lo, hi float64) Piecewise {
 // TestProbeClassifiesTheLiveRowsByLagNotQuality is the live probe table: valid
 // left matches run as low as q 0.126, and a failed left probe as high as 0.365.
 // Lag separates them by three orders of magnitude, so quality is only a sanity
-// floor and never a separator.
+// floor and never a separator. The z floor applies to both sides: the live
+// 421.625 fail carries 8.98 and stays a fail, while a quiet edge peak is no
+// information.
 func TestProbeClassifiesTheLiveRowsByLagNotQuality(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -280,19 +297,21 @@ func TestProbeClassifiesTheLiveRowsByLagNotQuality(t *testing.T) {
 		want    probeCause
 	}{
 		{"180 control", 0.271, -18.625, modelMatchZ, probeCauseOK},
-		{"180 after 182.3", 0.179, 7312.25, 1.0, probeCauseLag},
-		{"180 after 184.6", 0.184, 7589.375, 1.0, probeCauseLag},
-		{"180 after 186.9", 0.268, 7592.875, 1.0, probeCauseLag},
-		{"180 after 193.9", 0.365, -7596.375, 1.0, probeCauseLag},
-		{"180 after 196.2", 0.287, 7566.125, 1.0, probeCauseLag},
+		{"180 after 182.3", 0.179, 7312.25, modelFailZ, probeCauseLag},
+		{"180 after 184.6", 0.184, 7589.375, modelFailZ, probeCauseLag},
+		{"180 after 186.9", 0.268, 7592.875, modelFailZ, probeCauseLag},
+		{"180 after 193.9", 0.365, -7596.375, modelFailZ, probeCauseLag},
+		{"180 after 196.2", 0.287, 7566.125, modelFailZ, probeCauseLag},
+		{"180 after 182.75 quiet edge", 0.166, -6562.125, 1.0, probeCauseQuality},
 		{"420 control", 0.280, 7.625, modelMatchZ, probeCauseOK},
 		{"420 407.3", 0.245, 5.500, modelMatchZ, probeCauseOK},
 		{"420 409.6", 0.154, 6.000, modelMatchZ, probeCauseOK},
 		{"420 414.9", 0.160, 5.500, modelMatchZ, probeCauseOK},
 		{"420 415.9", 0.150, 5.875, modelMatchZ, probeCauseOK},
 		{"420 417.2", 0.126, 2.125, modelMatchZ, probeCauseOK},
-		{"420 418.3", 0.147, 7397.0, 1.0, probeCauseLag},
-		{"420 418.9", 0.095, 7172.625, 1.0, probeCauseLag},
+		{"420 418.3", 0.147, 7397.0, modelFailZ, probeCauseLag},
+		{"420 421.625", 0.104, 7034.25, 8.98, probeCauseLag},
+		{"420 418.9", 0.095, 7172.625, modelFailZ, probeCauseLag},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -329,6 +348,7 @@ func TestProbeResultCause(t *testing.T) {
 		{"strong zero lag", sync.Result{CorrelationQuality: strong, OffsetMS: 0, MatchZ: modelMatchZ}, probeCauseOK},
 		{"lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS + 1, MatchZ: modelMatchZ}, probeCauseLag},
 		{"negative lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: -fineJoinToleranceMS - 1, MatchZ: modelMatchZ}, probeCauseLag},
+		{"lag above tolerance below the z floor", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS + 1, MatchZ: fineJoinZFloor - 0.1}, probeCauseQuality},
 		{"lag at the tolerance edge", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS, MatchZ: modelMatchZ}, probeCauseOK},
 		{"quality below the floor", sync.Result{CorrelationQuality: math.Nextafter(low, 0), OffsetMS: 0, MatchZ: modelMatchZ}, probeCauseQuality},
 		{"quality at the floor", sync.Result{CorrelationQuality: low, OffsetMS: 0, MatchZ: modelMatchZ}, probeCauseOK},
@@ -362,14 +382,16 @@ func TestProbeResultCause(t *testing.T) {
 	}
 }
 
-// TestProbeMatchConfidenceFloor pins the calibrated MatchZ floor: a zero-lag
-// peak on quiet music or silence is a coincidence, not a match, and raising lo
-// on it would move the join past a deletion the probe never saw. Live true
-// matches run 8.98–26.75, so the floor sits safely below them.
+// TestProbeMatchConfidenceFloor pins the calibrated MatchZ floor on both sides:
+// a zero-lag peak on quiet music or silence is a coincidence, not a match, and
+// raising lo on it would move the join past a deletion the probe never saw; a
+// quiet peak at the search edge is equally no evidence, so it must not lower hi.
+// Live true matches run 11.137–26.752 and live true fails 5.857–8.98, so the
+// floor sits safely below both bands.
 func TestProbeMatchConfidenceFloor(t *testing.T) {
 	const wantFloor = 4.0
-	if fineJoinMatchZFloor != wantFloor {
-		t.Fatalf("match z floor = %v, want %v", fineJoinMatchZFloor, wantFloor)
+	if fineJoinZFloor != wantFloor {
+		t.Fatalf("z floor = %v, want %v", fineJoinZFloor, wantFloor)
 	}
 	if got := probeResultCause(sync.Result{
 		CorrelationQuality: 0.3, OffsetMS: 5.5, MatchZ: wantFloor - 0.1,
@@ -385,6 +407,21 @@ func TestProbeMatchConfidenceFloor(t *testing.T) {
 		CorrelationQuality: 0.3, OffsetMS: 5.5, MatchZ: math.NaN(),
 	}); got != probeCauseQuality {
 		t.Fatalf("zero-lag match without a z = %q, want no information", got)
+	}
+	if got := probeResultCause(sync.Result{
+		CorrelationQuality: 0.3, OffsetMS: 7397.0, MatchZ: wantFloor - 0.1,
+	}); got != probeCauseQuality {
+		t.Fatalf("edge fail below the floor = %q, want no information", got)
+	}
+	if got := probeResultCause(sync.Result{
+		CorrelationQuality: 0.3, OffsetMS: 7397.0, MatchZ: wantFloor,
+	}); got != probeCauseLag {
+		t.Fatalf("edge fail at the floor = %q, want lag", got)
+	}
+	if got := probeResultCause(sync.Result{
+		CorrelationQuality: 0.3, OffsetMS: 7397.0, MatchZ: math.NaN(),
+	}); got != probeCauseQuality {
+		t.Fatalf("edge fail without a z = %q, want no information", got)
 	}
 
 	pw := singleJoinPlan(382.5, 427.5)
@@ -411,7 +448,7 @@ func TestProbeMatchConfidenceFloor(t *testing.T) {
 			if 420-target >= modelOverlapSec {
 				return matchResult(job, 5.5, 0.16), nil
 			}
-			return echoResult(job, 7397.0, 0.147), nil
+			return failResult(job, 7397.0, 0.147), nil
 		}
 	})
 
@@ -561,7 +598,7 @@ func TestRefineJoinsFiftyFiftyWindowIsLeftNotTheEdit(t *testing.T) {
 		case math.Abs(centre-420) < 1e-9:
 			return matchResult(job, -18.625, 0.271), nil
 		default:
-			return echoResult(job, 7397.0, 0.147), nil
+			return failResult(job, 7397.0, 0.147), nil
 		}
 	})
 
@@ -614,11 +651,11 @@ func TestRefineJoinsAbsentSpanMatchesNeitherFlank(t *testing.T) {
 		t.Fatalf("join = %v s, want the narrowed 423.75", got)
 	}
 	leftOffset, leftQuality := engine.answer(engine.truths[0], 424, 8, true)
-	if got := probeResultCause(sync.Result{CorrelationQuality: leftQuality, OffsetMS: leftOffset}); got != probeCauseLag {
+	if got := probeResultCause(sync.Result{CorrelationQuality: leftQuality, OffsetMS: leftOffset, MatchZ: modelFailZ}); got != probeCauseLag {
 		t.Fatalf("left absent-span row = %q, want lag", got)
 	}
 	rightOffset, rightQuality := engine.answer(engine.truths[0], 424, 8, false)
-	if got := probeResultCause(sync.Result{CorrelationQuality: rightQuality, OffsetMS: rightOffset}); got != probeCauseLag {
+	if got := probeResultCause(sync.Result{CorrelationQuality: rightQuality, OffsetMS: rightOffset, MatchZ: modelFailZ}); got != probeCauseLag {
 		t.Fatalf("right absent-span row = %q, want lag", got)
 	}
 }
@@ -633,7 +670,7 @@ func TestFineJoinRightSideCannotMatchBelowJPlusS(t *testing.T) {
 	for p := 405.0; p <= hi; p += 0.5 {
 		target := p - 4
 		offset, quality := engine.answer(truth, target, 8, false)
-		if got := probeResultCause(sync.Result{CorrelationQuality: quality, OffsetMS: offset}); got != probeCauseLag {
+		if got := probeResultCause(sync.Result{CorrelationQuality: quality, OffsetMS: offset, MatchZ: modelFailZ}); got != probeCauseLag {
 			t.Fatalf("right probe at p=%v (window start %v) = %q, want the search edge", p, target, got)
 		}
 	}
@@ -702,12 +739,12 @@ func TestRefineJoinsControlRetryRecovers(t *testing.T) {
 		}
 		centre := target + job.SliceLenSec/2
 		if math.Abs(centre-382.5) < 1e-9 {
-			return echoResult(job, 7397.0, 0.147), nil // the quiet control
+			return failResult(job, 7397.0, 0.147), nil // the control fails at its anchor
 		}
 		if 420-target >= modelOverlapSec {
 			return matchResult(job, 5.5, 0.16), nil
 		}
-		return echoResult(job, 7397.0, 0.147), nil
+		return failResult(job, 7397.0, 0.147), nil
 	})
 
 	if err := refineJoins(context.Background(), engine, cfg, nil,
@@ -730,6 +767,53 @@ func TestRefineJoinsControlRetryRecovers(t *testing.T) {
 	}
 	if got := pw.Boundaries[0].AtSec; math.Abs(got-420) > fineJoinSafeSec {
 		t.Fatalf("join = %v s, want within %v of 420", got, fineJoinSafeSec)
+	}
+}
+
+// TestRefineJoinsControlRetryKeepsTheBisectionBudget is the worst case a retry
+// can reach: the control fails, the retry matches, and the cut sits near the
+// bracket's upper edge, so every bisection only raises lo by a little. Six
+// bisections — not five — are needed to bring the bracket under 8 s. The
+// control and its retry cost positions, never a bisection.
+func TestRefineJoinsControlRetryKeepsTheBisectionBudget(t *testing.T) {
+	pw := singleJoinPlan(382.5, 427.5)
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
+		target, _, ok := parseProbePath(job.TargetPath)
+		if !ok {
+			return sync.Result{}, fmt.Errorf("unexpected non-probe job")
+		}
+		centre := target + job.SliceLenSec/2
+		if math.Abs(centre-382.5) < 1e-9 {
+			return failResult(job, 7397.0, 0.147), nil // the control fails at its anchor
+		}
+		if 427-target >= modelOverlapSec {
+			return matchResult(job, 5.5, 0.16), nil
+		}
+		return failResult(job, 7397.0, 0.147), nil
+	})
+
+	if err := refineJoins(context.Background(), engine, cfg, nil,
+		[]Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if !pw.accepted() {
+		t.Fatalf("plan rejected after a retried control: %q", pw.RejectedReason)
+	}
+	centres := prober.centres()
+	if math.Abs(centres[0]-382.5) > 1e-9 || math.Abs(centres[1]-384.5) > 1e-9 {
+		t.Fatalf("first two positions = %v, want the control at 382.5 and the retry at 384.5", centres)
+	}
+	if len(centres) != 8 {
+		t.Fatalf("positions = %d (%v), want the control, its retry and six bisections", len(centres), centres)
+	}
+	if got, want := pw.Boundaries[0].AtSec, 423.703125; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("join = %v s, want %v: six bisections must be spent", got, want)
+	}
+	if got := math.Abs(pw.Boundaries[0].AtSec - 427); got > fineJoinSafeSec {
+		t.Fatalf("join error = %v s, want ≤ %v", got, fineJoinSafeSec)
 	}
 }
 
@@ -864,7 +948,7 @@ func TestRefineJoinsNoInfoMovesPosition(t *testing.T) {
 		if 420-target >= modelOverlapSec {
 			return matchResult(job, 5.5, 0.16), nil
 		}
-		return echoResult(job, 7397.0, 0.147), nil
+		return failResult(job, 7397.0, 0.147), nil
 	})
 
 	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
@@ -888,9 +972,9 @@ func TestRefineJoinsNoInfoMovesPosition(t *testing.T) {
 	}
 }
 
-// TestRefineJoinsProbeBudget bounds the pathological cases: seven positions per
-// join (the control plus six bisections) and twenty-one per job. Both are
-// refused, not rendered coarse.
+// TestRefineJoinsProbeBudget bounds the pathological cases: eight positions per
+// join (a control or its retry plus six bisections) and twenty-four per job.
+// Both are refused, not rendered coarse.
 func TestRefineJoinsProbeBudget(t *testing.T) {
 	t.Run("per join", func(t *testing.T) {
 		pw, windows := joinPlanFixture(1)
@@ -920,8 +1004,8 @@ func TestRefineJoinsProbeBudget(t *testing.T) {
 		if pw.accepted() {
 			t.Fatal("plan accepted: the per-job probe cap must end in the guard")
 		}
-		if got := len(prober.calls); got != 21 {
-			t.Fatalf("positions = %d, want the 21-position cap", got)
+		if got := len(prober.calls); got != 24 {
+			t.Fatalf("positions = %d, want the 24-position cap", got)
 		}
 		for _, call := range prober.calls {
 			if call.donorFilmSec != call.targetFilmSec {

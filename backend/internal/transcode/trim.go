@@ -19,14 +19,17 @@ const TrimFloorMS int64 = 1000
 // up to one block late.
 //
 // The value is measured, not assumed. The packet-granularity test
-// (TestTrimPacketGranularity) cuts 10 s, 48 kHz sources mid-file at several
-// packet alignments across the codecs the fixtures cover and guards this
-// constant. On the reference host (ffmpeg n9.1) the measured overshoots topped
-// out at FLAC 20 ms, PCM 20 ms, AC3 36 ms and Opus 24 ms. A 4096-sample block
-// at 48 kHz is 85.3 ms — the largest block a vault track is likely to carry —
-// so 100 ms covers both the measurement and that block with the container's
-// millisecond rounding.
-const TrimToleranceMS int64 = 100
+// (TestTrimPacketGranularity) performs the raw `-c copy -t` cut on 10 s sources
+// at a cut one sample past a packet boundary, across 4096-sample FLAC at 48,
+// 44.1, 32 and 22.05 kHz and 48 kHz PCM/AC3/Opus, and guards this constant. On
+// the reference host (ffmpeg n9.1) the measured overshoots were FLAC 85, 93,
+// 128 and 186 ms respectively, PCM 21 ms, AC3 37 ms and Opus 27 ms.
+//
+// The bound is sized for the largest legal lossless block rather than for the
+// fixture: vault FLAC commonly carries 4096-sample frames, which is 186 ms at
+// 22.05 kHz, so 250 ms covers that worst case with the container's millisecond
+// rounding. The mux's 1 s growth bound remains the backstop (ADR-0027).
+const TrimToleranceMS int64 = 250
 
 // TrimCutMS is the position in the staged dub copy that lands on the film's
 // last frame: the amount to keep, in milliseconds. The mux corrects the head
@@ -165,14 +168,13 @@ func (t *Transcoder) TrimCopy(ctx context.Context, req TrimRequest) (TrimResult,
 		return TrimResult{}, fmt.Errorf("%w: probe output: %v", ErrVerify, err)
 	}
 	// Verify enforces the codec/channel identity and the loose duration band;
-	// the tight upper bound below is what keeps the published track on the
-	// film rather than merely somewhere near the cut.
+	// checkTrimBound adds the tight upper bound that keeps the published track
+	// on the film rather than merely somewhere near the cut.
 	if err := Verify(got, Expect{Codec: src.Codec, Channels: src.Channels, DurationMS: req.CutMS}); err != nil {
 		return TrimResult{}, err
 	}
-	if got.DurationMS > req.CutMS+TrimToleranceMS {
-		return TrimResult{}, fmt.Errorf("%w: trimmed to %d ms, want at most %d ms (cut %d ms + %d ms tolerance)",
-			ErrVerify, got.DurationMS, req.CutMS+TrimToleranceMS, req.CutMS, TrimToleranceMS)
+	if err := checkTrimBound(got, req.CutMS); err != nil {
+		return TrimResult{}, err
 	}
 	return TrimResult{
 		Path:     req.Output,
@@ -183,4 +185,20 @@ func (t *Transcoder) TrimCopy(ctx context.Context, req TrimRequest) (TrimResult,
 		Trimmed:  true,
 		Command:  append([]string{ffmpeg}, args...),
 	}, nil
+}
+
+// checkTrimBound enforces the tight upper bound a lossless cut must satisfy:
+// the measured output may overrun the cut by [TrimToleranceMS], no more, and
+// it must be measurable at all. An unmeasurable output after a cut cannot be
+// shown to fit, so it is ErrVerify rather than a silent pass with
+// TrimmedMS 0.
+func checkTrimBound(got StreamInfo, cutMS int64) error {
+	if got.DurationMS <= 0 {
+		return fmt.Errorf("%w: cut to %d ms but the output states no duration", ErrVerify, cutMS)
+	}
+	if got.DurationMS > cutMS+TrimToleranceMS {
+		return fmt.Errorf("%w: trimmed to %d ms, want at most %d ms (cut %d ms + %d ms tolerance)",
+			ErrVerify, got.DurationMS, cutMS+TrimToleranceMS, cutMS, TrimToleranceMS)
+	}
+	return nil
 }

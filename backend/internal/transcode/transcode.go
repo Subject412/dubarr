@@ -205,10 +205,13 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 
 	// The cut is stated on the output timeline, so express the input's length
 	// on that timeline before deciding whether anything overhangs: a
-	// tempo-corrected dub is shorter after the stretch.
-	encodedMS := durationMS
-	if plan.TempoFactor > 0 && plan.TempoFactor != 1 {
-		encodedMS = int64(float64(durationMS) / plan.TempoFactor)
+	// tempo-corrected dub is shorter after the stretch. Use the length freshly
+	// probed from the file this pass reads, never the possibly stale
+	// audio_tracks SourceDurationMS: an unmeasured input cannot justify a cut,
+	// and TrimmedMS must be measured, not inherited.
+	encodedMS := src.DurationMS
+	if encodedMS > 0 && plan.TempoFactor > 0 && plan.TempoFactor != 1 {
+		encodedMS = int64(float64(encodedMS) / plan.TempoFactor)
 	}
 	trimMS := req.TrimMS
 	if len(req.Segments) > 0 {
@@ -262,7 +265,7 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 		// The cut, like the request, is stated on the output timeline.
 		expectedDuration = trimMS
 	case plan.TempoFactor > 0 && plan.TempoFactor != 1:
-		expectedDuration = encodedMS
+		expectedDuration = int64(float64(durationMS) / plan.TempoFactor)
 	}
 	if err := Verify(got, Expect{
 		Codec:      plan.ExpectedCodec(),
@@ -272,12 +275,12 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 		return Result{}, err
 	}
 	trimmedMS := int64(0)
-	if overhang > 0 && got.DurationMS > 0 {
+	if overhang > 0 {
 		// Verify's 2 %/1 s band is too loose for "no longer than the film":
-		// a stream copy may overrun by one block, no more.
-		if got.DurationMS > trimMS+TrimToleranceMS {
-			return Result{}, fmt.Errorf("%w: trimmed to %d ms, want at most %d ms (cut %d ms + %d ms tolerance)",
-				ErrVerify, got.DurationMS, trimMS+TrimToleranceMS, trimMS, TrimToleranceMS)
+		// a stream copy may overrun by one block, no more, and an output that
+		// states no duration cannot be shown to fit.
+		if err := checkTrimBound(got, trimMS); err != nil {
+			return Result{}, err
 		}
 		trimmedMS = encodedMS - got.DurationMS
 		if trimmedMS < 0 {

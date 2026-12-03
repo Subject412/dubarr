@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -283,6 +284,41 @@ func TestTranscodeIgnoresACutPastTheEnd(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(res.Command, " "), "atrim=") {
 		t.Fatalf("argv must carry no atrim for a cut past the end: %v", res.Command)
+	}
+}
+
+func TestTranscodeDoesNotTrimAgainstAStaleSourceDuration(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.mka")
+	out := filepath.Join(dir, "out.mka")
+
+	// The input probe states no duration; audio_tracks.SourceDurationMS is the
+	// stale value. It must not justify a cut: trim arithmetic is measured.
+	stub := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if hasArg(args, "-show_entries") {
+			dur := 0
+			if args[len(args)-1] == out {
+				dur = 10000
+			}
+			return []byte(fmt.Sprintf(
+				`{"streams":[{"codec_name":"flac","codec_type":"audio","channels":2,"duration":"%.6f"}],"format":{"duration":"%.6f"}}`,
+				float64(dur)/1000, float64(dur)/1000)), nil
+		}
+		return nil, os.WriteFile(out, []byte("x"), 0o644)
+	}
+	tr := New(Dependencies{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Run: stub})
+	res, err := tr.Transcode(context.Background(), Request{
+		Input: in, Output: out, Plan: Plan{Codec: CodecFLAC},
+		SourceDurationMS: 10000, TrimMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("Transcode: %v", err)
+	}
+	if res.TrimmedMS != 0 {
+		t.Fatalf("TrimmedMS = %d, want 0: a stale SourceDurationMS must not be trimmed against", res.TrimmedMS)
+	}
+	if strings.Contains(strings.Join(res.Command, " "), "atrim=") {
+		t.Fatalf("argv must carry no atrim without a measured input duration: %v", res.Command)
 	}
 }
 

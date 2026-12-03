@@ -647,7 +647,10 @@ func TestExtractionOfShorterTrackInLongerContainer(t *testing.T) {
 	}
 
 	short := media.Tracks[0]
-	if gap := 10*time.Second - 3*time.Second; gap <= DurationTolerance {
+	if short.Index != 0 {
+		t.Fatalf("short track index = %d, want 0; the fixture's track order drifted", short.Index)
+	}
+	if gap := media.Duration - 3*time.Second; gap <= DurationTolerance {
 		t.Fatalf("container gap %v not greater than DurationTolerance %v; the fixture cannot catch a container fallback", gap, DurationTolerance)
 	}
 	id := h.seedApproved(donor, []store.ImportTrackSelection{{

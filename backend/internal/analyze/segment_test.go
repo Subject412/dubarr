@@ -929,7 +929,8 @@ func TestResidualDriftIgnoresCrossBoundaryPairs(t *testing.T) {
 // TestResidualDriftAssignsByWindowCentre pins the assignment rule: with 60 s
 // windows and a join at 1500 s, the checkpoint starting at 1485 s has its
 // centre at 1515 s and belongs to the right-hand run. A start-based assignment
-// would leave that run with two points and no fit at all.
+// would leave that run with three points — below the four-point minimum — and
+// no fit at all.
 func TestResidualDriftAssignsByWindowCentre(t *testing.T) {
 	plan := cutPlan(
 		Segment{StartSec: 0, EndSec: 1500},
@@ -940,6 +941,7 @@ func TestResidualDriftAssignsByWindowCentre(t *testing.T) {
 		{SliceStartSec: 1485, SliceLenSec: 60, OffsetMS: 1000, Quality: 0.9},
 		{SliceStartSec: 1500, SliceLenSec: 60, OffsetMS: 1060, Quality: 0.9},
 		{SliceStartSec: 1545, SliceLenSec: 60, OffsetMS: 1240, Quality: 0.9},
+		{SliceStartSec: 1590, SliceLenSec: 60, OffsetMS: 1420, Quality: 0.9},
 	}
 
 	slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds)
@@ -995,28 +997,94 @@ func TestResidualDriftZeroThresholdsUsesDefaults(t *testing.T) {
 	}
 }
 
+// TestResidualDriftThreePointsAreNotEnough: three points are not a sample. The
+// median of only three pairwise slopes is the one pair that straddles a bad end
+// point, so one bad match *becomes* the slope; the four-point minimum skips the
+// run before that can happen.
+func TestResidualDriftThreePointsAreNotEnough(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := driftCheckpoints(0, 45, 5, 1000, 0, 0.9)
+	cps = append(cps, driftCheckpoints(1500, 45, 3, 2000, 4.0, 0.9)...)
+	cps[len(cps)-1].OffsetMS += 250 // the poisoned end point
+
+	if slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds); ok {
+		t.Fatalf("ResidualDrift() = (%v, %d, true), want false: three points are not a sample", slope, segment)
+	}
+}
+
+// TestResidualDriftRejectsPoisonedEndpoint: the residual is what convicts a
+// poisoned end point the slope alone would let through. R² is taken about zero,
+// so a large absolute offset keeps it near 1 even for a line the end point has
+// bent; only the maximum distance from that line grows.
+func TestResidualDriftRejectsPoisonedEndpoint(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	clean := append(driftCheckpoints(0, 45, 5, 1000, 4.0, 0.9),
+		driftCheckpoints(1500, 45, 5, 2000, 0, 0.9)...)
+
+	slope, segment, ok := ResidualDrift(clean, plan, DefaultThresholds)
+	if !ok || math.Abs(slope-4.0) > 1e-9 || segment != 0 {
+		t.Fatalf("ResidualDrift(clean) = (%v, %d, %v), want (4.0, 0, true)", slope, segment, ok)
+	}
+
+	poisoned := append([]Checkpoint(nil), clean...)
+	poisoned[4].OffsetMS += 300 // 300 ms past the line: beyond AboveDriftResidualMS
+
+	if slope, segment, ok := ResidualDrift(poisoned, plan, DefaultThresholds); ok {
+		t.Fatalf("ResidualDrift(poisoned) = (%v, %d, true), want false: the residual convicts the end point", slope, segment)
+	}
+}
+
+// TestResidualDriftTieKeepsLowerIndex: two runs of equal |slope| are equally
+// bad, so the reported index has to be deterministic and the lower one.
+func TestResidualDriftTieKeepsLowerIndex(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := append(driftCheckpoints(0, 45, 5, 1000, 4.0, 0.9),
+		driftCheckpoints(1500, 45, 5, 2000, -4.0, 0.9)...)
+
+	slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds)
+	if !ok {
+		t.Fatal("ResidualDrift() ok = false, want one of the equal-magnitude runs reported")
+	}
+	if segment != 0 {
+		t.Fatalf("segment = %d, want 0: a tie keeps the lower index", segment)
+	}
+	if math.Abs(slope-4.0) > 1e-9 {
+		t.Fatalf("slope = %v ms/s, want the lower-index run's +4.0", slope)
+	}
+}
+
 // TestResidualDriftExcludesLowQuality: an unreadable checkpoint inside a run is
-// a non-match, not evidence; it must not move the run's slope.
+// a non-match, not evidence. Five points on one 4.0 ms/s line with three below
+// LowQuality leave only two points, so the run is skipped. Remove the explicit
+// gate and FitTimeline's own fallback (fewer than three trusted points sees them
+// all) would call the same five points a drift — that is what makes this test
+// prove the gate ran rather than the fit having quietly excluded them.
 func TestResidualDriftExcludesLowQuality(t *testing.T) {
 	plan := cutPlan(
 		Segment{StartSec: 0, EndSec: 1500},
 		Segment{StartSec: 1500, EndSec: 3000},
 	)
-	cps := append(driftCheckpoints(0, 45, 5, 1000, 0, 0.9),
-		driftCheckpoints(1500, 45, 5, 2000, 4, 0.9)...)
-	cps = append(cps, Checkpoint{
-		SliceStartSec: 1800, SliceLenSec: 60, OffsetMS: 99_000, Quality: 0.05,
-	})
+	cps := driftCheckpoints(0, 45, 5, 1000, 0, 0.9)
+	run := driftCheckpoints(1500, 45, 5, 2000, 4.0, 0.9)
+	for i := 0; i < 3; i++ {
+		run[i].Quality = 0.05 // below LowQuality: a non-match, not evidence
+	}
+	cps = append(cps, run...)
 
-	slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds)
-	if !ok {
-		t.Fatal("ResidualDrift() ok = false, want the drift in segment 1")
+	if fit := globalFit(run, DefaultThresholds); fit.Shape != ShapeDrift || math.Abs(fit.SlopeMSPerSec-4.0) > 1e-9 {
+		t.Fatalf("ungated run = (%q, %v), want a 4.0 ms/s drift: the test would not prove the gate", fit.Shape, fit.SlopeMSPerSec)
 	}
-	if math.Abs(slope-4.0) > 1e-9 {
-		t.Fatalf("slope = %v ms/s, want 4.0: the low-quality point moved it", slope)
-	}
-	if segment != 1 {
-		t.Fatalf("segment = %d, want 1", segment)
+	if slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds); ok {
+		t.Fatalf("ResidualDrift() = (%v, %d, true), want false: the gate leaves two points", slope, segment)
 	}
 }
 

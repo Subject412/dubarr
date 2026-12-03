@@ -664,19 +664,20 @@ func windowCentreSec(w Window) float64 { return w.FilmStartSec + w.LenSec/2 }
 // could testify.
 //
 // ok is false unless p is an accepted cut (more than one segment) and at least
-// one run fits as [ShapeDrift]. slope then is the signed slope of the run with
-// the largest |slope| (ties keep the lower index) and segment is its zero-based
-// position in p.Segments. A plan that corrects every run leaves nothing to
-// report, which is the common clean-cut case.
+// one run fits as [ShapeDrift] with at least four surviving checkpoints and a
+// maximum residual within th.AboveDriftResidualMS. slope then is the signed
+// slope of the run with the largest |slope| (ties keep the lower index) and
+// segment is its zero-based position in p.Segments. A plan that corrects every
+// run leaves nothing to report, which is the common clean-cut case.
 func ResidualDrift(checkpoints []Checkpoint, p *Piecewise, th Thresholds) (slopeMSPerSec float64, segment int, ok bool) {
 	if p == nil || !p.cut() {
 		return 0, 0, false
 	}
 	// A hand-built or pre-echo report may carry no table at all. With a literal
-	// zero table every non-zero R² and a zero slope clear the drift rule, so a
-	// flat plan would read as a drift; the shipped limits are the honest
-	// fallback.
-	if th.FitR2Min <= 0 || th.DriftSlopeFloorMSPerSec <= 0 {
+	// zero table every non-zero R² and a zero slope clear the drift rule, and
+	// the residual gate would reject every run before that; the shipped limits
+	// are the honest fallback.
+	if th.FitR2Min <= 0 || th.DriftSlopeFloorMSPerSec <= 0 || th.AboveDriftResidualMS <= 0 {
 		th = DefaultThresholds
 	}
 
@@ -714,11 +715,18 @@ func ResidualDrift(checkpoints []Checkpoint, p *Piecewise, th Thresholds) (slope
 			offsets = append(offsets, c.OffsetMS)
 			qualities = append(qualities, c.Quality)
 		}
-		if len(windows) < 3 {
-			continue // nothing to fit
+		if len(windows) < 4 {
+			// Three points are not a sample: the median of only three pairwise
+			// slopes is the single pair that straddles a bad end point, so one
+			// bad match would become the reported drift with no spare point left
+			// to convict it.
+			continue
 		}
 		fit := FitTimeline(windows, offsets, qualities, nil, th)
-		if fit.Shape != ShapeDrift {
+		// R² is taken about zero (rSquared), so a large absolute offset keeps it
+		// near 1 even for a line a poisoned endpoint has bent. The residual is
+		// what catches that endpoint; a run it convicts is not narrated.
+		if fit.Shape != ShapeDrift || fit.MaxResidualMS > th.AboveDriftResidualMS {
 			continue
 		}
 		if !found || abs(fit.SlopeMSPerSec) > abs(slopeMSPerSec) {

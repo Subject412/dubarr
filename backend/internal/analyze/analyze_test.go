@@ -2235,6 +2235,84 @@ func TestPiecewiseRemove20StraddlingCheckpointIsOK(t *testing.T) {
 	}
 }
 
+// TestPiecewiseTwoDeletionsAreOK is #248's report-level proof: the live
+// twocuts20 fixture — 20 s removed at 180 s and at 420 s — must survive the
+// length rule, have its coarse 405 s join placed by the probe bracket, and
+// reach classify as a three-segment render. The verdict is ok/piecewise with
+// the segmentation's residual as its drift, and no review reason: the fine
+// join is a measurement, not a caveat.
+func TestPiecewiseTwoDeletionsAreOK(t *testing.T) {
+	_, offsets, qualities := twoCuts20(t)
+	cfg := twoCutsConfig()
+	prober := &scriptedProber{}
+	cfg.Prober = prober
+	engine := &probeAnswerEngine{
+		base: &scriptedEngine{offsets: offsets, qualities: qualities},
+		truths: []cutTruth{
+			{from: 0, to: 300, cutSec: 180, leftMS: -332.25, rightMS: 19642.125},
+			{from: 300, to: 1e9, cutSec: 420, leftMS: 19671.5, rightMS: 39672.25},
+		},
+	}
+	req := request(t.TempDir())
+	req.DurationSec = 600
+
+	rep, err := Analyze(context.Background(), engine, cfg, req)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if len(rep.Checkpoints) != 12 {
+		t.Fatalf("checkpoints = %d, want the dense plan's 12", len(rep.Checkpoints))
+	}
+	if rep.Piecewise == nil {
+		t.Fatal("report.Piecewise is nil: the dense plan ran and must be reported")
+	}
+	if rep.Piecewise.RejectedReason != "" {
+		t.Fatalf("rejected: %q (segments %+v, boundaries %+v)",
+			rep.Piecewise.RejectedReason, rep.Piecewise.Segments, rep.Piecewise.Boundaries)
+	}
+	if len(rep.Piecewise.Segments) != 3 || len(rep.Piecewise.Boundaries) != 2 {
+		t.Fatalf("segments/boundaries = %d/%d, want 3/2: %+v",
+			len(rep.Piecewise.Segments), len(rep.Piecewise.Boundaries), rep.Piecewise.Segments)
+	}
+	if got := rep.Piecewise.Boundaries[0]; math.Abs(got.AtSec-180) > 1e-9 {
+		t.Fatalf("first boundary at %v s, want the true 180", got.AtSec)
+	}
+	second := rep.Piecewise.Boundaries[1]
+	if math.Abs(second.AtSec-420) > 5 {
+		t.Fatalf("second boundary at %v s, want 420 ± 5", second.AtSec)
+	}
+	if second.UncertaintySec > fineJoinSafeSec {
+		t.Fatalf("second uncertainty = %v s, want ≤ %v", second.UncertaintySec, fineJoinSafeSec)
+	}
+	if len(prober.calls) == 0 {
+		t.Fatal("no probes spent: the 405 join must be placed by the probe bracket")
+	}
+	if rep.Verdict != VerdictOK || rep.Classification != ClassificationPiecewise {
+		t.Fatalf("verdict/classification = %q/%q, want %q/%q (piecewise %+v)",
+			rep.Verdict, rep.Classification, VerdictOK, ClassificationPiecewise, rep.Piecewise)
+	}
+	if rep.ReviewReason != "" {
+		t.Fatalf("review reason = %q, want none: the plan was accepted", rep.ReviewReason)
+	}
+	if got, want := rep.MaxDriftMS, 29.375; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("max_drift_ms = %v, want the segmentation's residual %v", got, want)
+	}
+	// The plan tiles the film around the refined joins: concat needs each
+	// segment to start where the previous one ends and the last to reach 600.
+	segments := rep.Piecewise.Segments
+	if segments[0].StartSec != 0 || segments[0].EndSec != 180 {
+		t.Fatalf("first segment = %v..%v, want 0..180", segments[0].StartSec, segments[0].EndSec)
+	}
+	if segments[1].StartSec != 180 || segments[1].EndSec != second.AtSec {
+		t.Fatalf("second segment = %v..%v, want 180..%v",
+			segments[1].StartSec, segments[1].EndSec, second.AtSec)
+	}
+	if segments[2].StartSec != second.AtSec || segments[2].EndSec != 600 {
+		t.Fatalf("third segment = %v..%v, want %v..600",
+			segments[2].StartSec, segments[2].EndSec, second.AtSec)
+	}
+}
+
 // TestIntegrationPiecewiseAcceptedIsOK is the acceptance-criteria end-to-end
 // case, on real audio: a 25-minute timeline the donor re-cuts by 1.5 s at
 // 675 s. With segmentation on, the job is `ok`/`piecewise`, one boundary is
@@ -2267,7 +2345,15 @@ func TestIntegrationPiecewiseAcceptedIsOK(t *testing.T) {
 	// that stops at 585 s never samples the cut at 675 s.
 	req := request(dir)
 	req.DurationSec = dur
-	rep, err := Analyze(context.Background(), requireEngine(t), cfg, req)
+	// The join is positive, gap-free and 22.5 s wide, so it triggers fine join
+	// placement; a scripted prober for this fixture's known 1.5 s cut supplies
+	// the measurement the production slicer would (#248).
+	cfg.Prober = &scriptedProber{}
+	engine := &probeAnswerEngine{
+		base:   requireEngine(t),
+		truths: []cutTruth{{from: 0, to: 1e9, cutSec: splitSec, leftMS: leadA, rightMS: leadB}},
+	}
+	rep, err := Analyze(context.Background(), engine, cfg, req)
 	if err != nil {
 		t.Fatalf("Analyze: %v", err)
 	}

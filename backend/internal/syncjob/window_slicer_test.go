@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -349,6 +350,91 @@ func TestShorterDonorKeepsTodaysFallback(t *testing.T) {
 			t.Errorf("checkpoint %d%% slice_len_sec = %v, want %v",
 				got.PositionPct, got.SliceLenSec, want[i].LenSec)
 		}
+	}
+}
+
+// TestWindowSlicerProbe is the no-media probe seam (#248): a probe cuts the
+// target at the film position and the donor at its own explicit seek, each
+// carrying that input's timeline correction, returns the Slice the engine
+// reads, never enters the window failure map, and counts its decoded seconds.
+func TestWindowSlicerProbe(t *testing.T) {
+	const (
+		targetFilm       = 420.0
+		donorFilm        = 400.0
+		probeLen         = 8.0
+		targetCorrection = 0.5
+		donorCorrection  = 0.02
+	)
+	jobDir := t.TempDir()
+	var calls []analyze.Window
+	slicer := newWindowSlicer(windowSlicerSpec{
+		jobDir:           jobDir,
+		targetPath:       "/target.mkv",
+		donorPath:        "/donor.mkv",
+		targetCorrection: targetCorrection,
+		donorCorrection:  donorCorrection,
+		decode: func(_ context.Context, _, _ string, _ int, _ string,
+			w analyze.Window, _ Side, _ float64, _ string) error {
+			calls = append(calls, w)
+			return nil
+		},
+	})
+
+	w, slice, err := slicer.Probe(context.Background(), targetFilm, donorFilm, probeLen, 1001)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("decode calls = %d, want one per side", len(calls))
+	}
+	for _, got := range calls {
+		if got.TargetSeekSec != targetFilm+targetCorrection {
+			t.Errorf("target seek = %v, want %v", got.TargetSeekSec, targetFilm+targetCorrection)
+		}
+		if got.DonorSeekSec != donorFilm+donorCorrection {
+			t.Errorf("donor seek = %v, want %v", got.DonorSeekSec, donorFilm+donorCorrection)
+		}
+		if got.FilmStartSec != targetFilm || got.LenSec != probeLen || got.PositionPct != 1001 {
+			t.Errorf("probe window = %+v, want film %v for %v s at id 1001", got, targetFilm, probeLen)
+		}
+	}
+	if w.PositionPct != 1001 || w.FilmStartSec != targetFilm || w.LenSec != probeLen {
+		t.Fatalf("returned window = %+v", w)
+	}
+	if slice.LenSec != probeLen {
+		t.Errorf("slice length = %v, want %v", slice.LenSec, probeLen)
+	}
+	if slice.TargetPath != windowFilePath(jobDir, w, SideTarget) ||
+		slice.DonorPath != windowFilePath(jobDir, w, SideDonor) {
+		t.Errorf("slice paths = %q/%q, want the probe's own window files", slice.TargetPath, slice.DonorPath)
+	}
+	preroll := commonPreroll(WindowPrerollSec, targetFilm+targetCorrection, donorFilm+donorCorrection)
+	if slice.EngineStartSec != preroll {
+		t.Errorf("engine start = %v, want the present pre-roll %v", slice.EngineStartSec, preroll)
+	}
+	if got, want := slicer.DecodedSeconds(), 2*(preroll+probeLen); math.Abs(got-want) > 1e-9 {
+		t.Errorf("decoded seconds = %v, want %v", got, want)
+	}
+	if _, _, ok := slicer.Failure(); ok {
+		t.Error("a probe wrote the window failure map: probe failures are a plan guard, not a job window")
+	}
+
+	// A probe whose decode fails is unusable, not a suspect window: nothing may
+	// reach the retry/fallback policy's map.
+	failing := newWindowSlicer(windowSlicerSpec{
+		jobDir:     jobDir,
+		targetPath: "/target.mkv",
+		donorPath:  "/donor.mkv",
+		decode: func(_ context.Context, _, _ string, _ int, _ string,
+			_ analyze.Window, _ Side, _ float64, _ string) error {
+			return errors.New("decode failed")
+		},
+	})
+	if _, _, err := failing.Probe(context.Background(), targetFilm, donorFilm, probeLen, 1002); err == nil {
+		t.Fatal("Probe = nil error, want the decode failure")
+	}
+	if _, _, ok := failing.Failure(); ok {
+		t.Error("a failed probe entered the window failure map: it must stay a plan guard")
 	}
 }
 

@@ -1,0 +1,333 @@
+package analyze
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math"
+
+	"github.com/Subject412/dubarr/backend/internal/sync"
+)
+
+// Fine join placement (#248): where a re-cut's deletion join was measured only
+// to the midpoint of two confident checkpoints, and that midpoint is too coarse
+// to render.
+//
+// The segmenter places a join between the two raw flanks it may testify about.
+// With a 45 s grid that midpoint can be 22.5 s from the edit, and a deletion
+// rendered at a join 15 s early repeats the last 15 s of the run before it and
+// drops the 15 s after it. A denser global grid is the wrong answer — it is a
+// cost on every job for a handful of joins — so this file narrows one join at a
+// time with a handful of short probes, and refuses the plan when it cannot.
+//
+// Nothing here re-runs the dense plan, changes a window, offset or threshold,
+// or touches the render: it moves [Boundary.AtSec] before [Piecewise.tileToFilm]
+// exactly as the coarse position would have moved, and states the smaller
+// uncertainty it actually measured.
+
+const (
+	// fineJoinSafeSec is the largest coarse uncertainty a join may keep without
+	// a probe: a midpoint 4 s from the edit is inside the owner's 2–5 s budget.
+	fineJoinSafeSec = 4.0
+	// fineJoinProbeSec is the length of one probe window. Half of it is the
+	// bracket a mixed probe can prove, so it is also the final resolution.
+	fineJoinProbeSec = 8.0
+	// fineJoinToleranceMS is how far a probe's lag may sit from zero and still
+	// count as that flank's match. The donor slice already carries the flank's
+	// offset, so a correct side is a zero-lag match.
+	fineJoinToleranceMS = 500.0
+	// fineJoinMaxProbes is the most bracket positions one join may spend.
+	fineJoinMaxProbes = 6
+	// fineJoinJobProbeCap bounds the whole job: four joins at six positions, or
+	// fewer each. Beyond it an unrefined triggering join is refused.
+	fineJoinJobProbeCap = 24
+
+	// fineJoinFirstProbeID keeps probe window ids clear of every checkpoint
+	// percentage (1..99): the production slicer names its files by that id.
+	fineJoinFirstProbeID = 1001
+
+	// fineJoinGuard is the parenthesised truth behind the shared
+	// boundaryUnconfident prefix (see [boundaryUnconfident]).
+	fineJoinGuard = "fine join placement could not narrow the join below 4 s"
+)
+
+// Prober cuts one short probe with an explicit donor seek. Analyze uses it only
+// for fine join placement; the production implementation is *windowSlicer.
+//
+// targetFilmSec and donorFilmSec are the starts of the two slices on their own
+// timelines, so the probe window may straddle the join without the two sides
+// sharing one position. id names the probe's files (it is never a checkpoint
+// percentage). A returned error is an unusable probe, unless ctx is done.
+type Prober interface {
+	Probe(ctx context.Context, targetFilmSec, donorFilmSec, lenSec float64, id int) (Window, Slice, error)
+}
+
+// fineJoinTriggers reports whether one surviving join needs a probe.
+//
+// The trigger is the repeat/drop risk and nothing else: a deletion (positive
+// step) whose flanks are too far apart for the midpoint to be safe, with no gap
+// and no excused straddler — those two shapes already carry a measured
+// position. An insertion is negative-step (the post run starts later in the
+// donor, so the render skips the extra scene cleanly) and does not trigger.
+func fineJoinTriggers(j joinEvidence, uncertaintySec float64) bool {
+	return !j.excused && j.gap == 0 &&
+		j.rightOffset-j.leftOffset > 0 &&
+		uncertaintySec > fineJoinSafeSec
+}
+
+// refineJoins narrows every triggering join of an accepted plan and re-checks
+// the side lengths against the moved positions. It is the only place a plan
+// accepted by [BuildSegments] can become rejected.
+//
+// The bracket starts as the two flank centres. Each probe cuts an
+// fineJoinProbeSec target slice centred on the bracket's midpoint and two donor
+// slices at that flank's offset; a zero-lag match above the quality floor says
+// which side of the edit that window is on. A single usable flank moves the
+// bracket to the probe's own half, a mixed window to its whole width, and an
+// unusable one nowhere. Six positions or a bracket no wider than 2 ×
+// fineJoinSafeSec end it.
+//
+// A join that could not be narrowed — or any triggering join when no prober is
+// plumbed through — rejects the plan with the shared boundaryUnconfident prefix;
+// it never leaves the coarse repeat for the renderer. A cancelled context is
+// returned as an error, never recorded as a rejection.
+func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, plan []Window,
+	built *Piecewise, th Thresholds) error {
+
+	if built == nil || !built.accepted() || len(built.joins) == 0 {
+		return nil
+	}
+	if len(plan) == 0 {
+		return nil
+	}
+	policy := cfg.Piecewise.Normalised()
+	prober := cfg.Prober
+	if prober == nil {
+		if p, ok := slicer.(Prober); ok {
+			prober = p
+		}
+	}
+	probeEngine, ok := cfg.engineFor(TechniqueWaveform)
+	if !ok {
+		probeEngine = engine
+	}
+	// The same lower bound [BuildSegments] uses for the last side: the end of
+	// the last planned window, not the film's duration (which Analyze knows but
+	// the segmenter never did).
+	filmEnd := plan[len(plan)-1].FilmStartSec + plan[len(plan)-1].LenSec
+
+	at := make([]float64, len(built.joins))
+	uncertainty := make([]float64, len(built.joins))
+	for k := range built.joins {
+		at[k] = joinAt(built.joins[k])
+		uncertainty[k] = (built.joins[k].rightCenter - built.joins[k].leftCenter) / 2
+	}
+
+	probeID := fineJoinFirstProbeID
+	spent := 0
+	refined := false
+	rejected := ""
+	for k := range built.joins {
+		join := built.joins[k]
+		if !fineJoinTriggers(join, uncertainty[k]) {
+			continue
+		}
+		if prober == nil || probeEngine == nil {
+			if rejected == "" {
+				rejected = fmt.Sprintf(boundaryUnconfident, at[k], fineJoinGuard)
+			}
+			continue
+		}
+		coarse := at[k]
+		budget := fineJoinMaxProbes
+		if remaining := fineJoinJobProbeCap - spent; remaining < budget {
+			budget = remaining
+		}
+		lo, hi := join.leftCenter, join.rightCenter
+		used := 0
+		for used < budget && hi-lo > 2*fineJoinSafeSec {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("analyze: fine join placement: %w", err)
+			}
+			centre := (lo + hi) / 2
+			start := centre - fineJoinProbeSec/2
+			used++
+			spent++
+
+			leftOK, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
+				start, start-join.leftOffset/1000, fineJoinProbeSec, probeID, th)
+			probeID++
+			if err != nil {
+				return err
+			}
+			rightOK, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
+				start, start-join.rightOffset/1000, fineJoinProbeSec, probeID, th)
+			probeID++
+			if err != nil {
+				return err
+			}
+
+			slog.Default().Info("analyze: fine join probe",
+				"boundary_sec", coarse, "probe_sec", centre,
+				"left", leftOK, "right", rightOK, "lo_sec", lo, "hi_sec", hi)
+			switch {
+			case leftOK && rightOK:
+				// The edit is inside this window: the whole width is the bracket.
+				lo = math.Max(lo, centre-fineJoinProbeSec/2)
+				hi = math.Min(hi, centre+fineJoinProbeSec/2)
+			case leftOK:
+				lo = math.Max(lo, start)
+			case rightOK:
+				hi = math.Min(hi, start+fineJoinProbeSec)
+			}
+		}
+		if hi-lo > 2*fineJoinSafeSec {
+			if rejected == "" {
+				rejected = fmt.Sprintf(boundaryUnconfident, at[k], fineJoinGuard)
+			}
+			continue
+		}
+		at[k] = (lo + hi) / 2
+		uncertainty[k] = (hi - lo) / 2
+		refined = true
+		slog.Default().Info("analyze: fine join placed",
+			"coarse_sec", coarse, "at_sec", at[k],
+			"uncertainty_sec", uncertainty[k], "positions", used)
+	}
+
+	// The moved joins are what the report and the render will use, accepted or
+	// not: they are the measurement that was made, not a guess left alongside.
+	for k := range built.Boundaries {
+		built.Boundaries[k].AtSec = at[k]
+		built.Boundaries[k].UncertaintySec = uncertainty[k]
+	}
+	for k := range built.Segments {
+		if k > 0 {
+			built.Segments[k].StartSec = built.Boundaries[k-1].AtSec
+		}
+		if k < len(built.Boundaries) {
+			built.Segments[k].EndSec = built.Boundaries[k].AtSec
+		}
+	}
+
+	// A refined join can shorten a side that the coarse measurement accepted;
+	// that is the honest rejection, and it names the side like every other
+	// length refusal.
+	if rejected == "" && refined {
+		rejected = fineJoinSideReason(at, filmEnd, policy.MinSegmentSec)
+	}
+	if rejected != "" {
+		built.RejectedReason = rejected
+	}
+	return nil
+}
+
+// fineJoinSideReason re-applies the length rule to the refined positions: a
+// side is the film between its neighbouring joins (0 and the last planned
+// window's end at the outer edges).
+func fineJoinSideReason(at []float64, filmEnd, minSegmentSec float64) string {
+	for k := range at {
+		before := at[k]
+		if k > 0 {
+			before = at[k] - at[k-1]
+		}
+		after := filmEnd - at[k]
+		if k+1 < len(at) {
+			after = at[k+1] - at[k]
+		}
+		var reason string
+		switch {
+		case before < minSegmentSec && after < minSegmentSec:
+			reason = fmt.Sprintf("both sides are shorter than %g s of film", minSegmentSec)
+		case before < minSegmentSec:
+			reason = fmt.Sprintf("%s is shorter than %g s of film", sideBefore, minSegmentSec)
+		case after < minSegmentSec:
+			reason = fmt.Sprintf("%s is shorter than %g s of film", sideAfter, minSegmentSec)
+		}
+		if reason != "" {
+			return fmt.Sprintf(boundaryUnconfident, at[k], reason)
+		}
+	}
+	return ""
+}
+
+// probeFlank cuts one flank's probe and reports whether it matched at zero lag.
+// Anything that keeps the probe from testifying — a seek before the head of a
+// file, a decode the frame gate refuses, a short echo, a weak or off-tolerance
+// peak — is an unusable probe: false, no error. Only a cancelled context is an
+// error, because that is the job ending rather than the material refusing.
+func probeFlank(ctx context.Context, engine Engine, cfg Config, prober Prober, slicer Slicer,
+	targetFilmSec, donorFilmSec, lenSec float64, id int, th Thresholds) (bool, error) {
+
+	if targetFilmSec < 0 || donorFilmSec < 0 ||
+		math.IsNaN(targetFilmSec) || math.IsNaN(donorFilmSec) {
+		return false, nil
+	}
+	w, slice, err := prober.Probe(ctx, targetFilmSec, donorFilmSec, lenSec, id)
+	if err != nil {
+		return false, probeFailure(ctx, err)
+	}
+	defer releaseProbe(prober, slicer, w)
+
+	result, err := runProbeJob(ctx, engine, cfg, slice)
+	if err != nil {
+		return false, probeFailure(ctx, err)
+	}
+	offset := result.OffsetMS
+	if result.CorrelationQuality < th.LowQuality ||
+		math.IsNaN(offset) || math.IsInf(offset, 0) {
+		return false, nil
+	}
+	return abs(offset) <= fineJoinToleranceMS, nil
+}
+
+// probeFailure separates "the job is ending" from "this probe cannot testify".
+func probeFailure(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("analyze: fine join placement: %w", ctx.Err())
+	}
+	slog.Default().Debug("analyze: probe unusable", "error", err)
+	return nil
+}
+
+// releaseProbe removes a probe's files. The prober is normally the slicer too;
+// the separated form covers a caller that sets Config.Prober alone.
+func releaseProbe(prober Prober, slicer Slicer, w Window) {
+	if rel, ok := prober.(interface{ Release(Window) }); ok {
+		rel.Release(w)
+		return
+	}
+	if slicer != nil {
+		slicer.Release(w)
+	}
+}
+
+// runProbeJob is [runJob] for a short probe: the same engine, the same
+// per-job budget, the same echo check, but the search bound is twice the probe
+// length (a probe asks "is the edit inside this window", so the engine must be
+// able to reach either half) rather than the analysed slice's length.
+func runProbeJob(ctx context.Context, engine Engine, cfg Config, slice Slice) (sync.Result, error) {
+	if slice.LenSec <= 0 {
+		return sync.Result{}, fmt.Errorf("analyze: probe slice length %v is not positive", slice.LenSec)
+	}
+	search := 2 * slice.LenSec
+	job := sync.Job{
+		TargetPath:    slice.TargetPath,
+		DonorPath:     slice.DonorPath,
+		SliceStartSec: slice.EngineStartSec,
+		SliceLenSec:   slice.LenSec,
+		WindowSec:     &search,
+	}
+	jobCtx, cancel := context.WithTimeout(ctx, JobTimeout(cfg))
+	defer cancel()
+
+	result, err := engine.Run(jobCtx, job)
+	if err != nil {
+		return sync.Result{}, err
+	}
+	if result.Analyzed.Len < slice.LenSec-1.0/analysisSampleRate {
+		return sync.Result{}, fmt.Errorf("%w: analyzed.len %.6f s, probe %.6f s",
+			ErrShortWindow, result.Analyzed.Len, slice.LenSec)
+	}
+	return result, nil
+}

@@ -40,9 +40,11 @@ type Segment struct {
 
 // A Boundary is where one segment ends and the next begins, in film time.
 type Boundary struct {
-	AtSec          float64 `json:"at_sec"`
-	UncertaintySec float64 `json:"uncertainty_sec"` // half the sampling step
-	StepMS         float64 `json:"step_ms"`         // offset change across it
+	AtSec float64 `json:"at_sec"`
+	// UncertaintySec is how far AtSec may be from the edit: half the anchor
+	// gap, or the probe bracket's half-width when fine join placement ran.
+	UncertaintySec float64 `json:"uncertainty_sec"`
+	StepMS         float64 `json:"step_ms"` // offset change across it
 }
 
 // PiecewisePolicy is the sync.strategy.piecewise block (#84, D5).

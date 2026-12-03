@@ -883,18 +883,8 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 	}
 
 	var run analysisRun
+	slicer := s.newRunSlicer(jr)
 	if mode.Source == analyze.AnalysisSourceWindows {
-		slicer := newWindowSlicer(windowSlicerSpec{
-			ffmpeg:           ffmpeg,
-			jobDir:           staging.Dir,
-			targetPath:       lib.TargetFilePath,
-			targetStream:     pair.Target.Index,
-			donorPath:        donorPath,
-			filter:           jr.decode.filter,
-			targetCorrection: seekCorrection(timings.Target),
-			donorCorrection:  seekCorrection(timings.Donor),
-			decode:           s.windowDecode,
-		})
 		run, err = s.runWindowed(ctx, engine, jr, slicer)
 	} else {
 		run, err = s.runWhole(ctx, engine, jr)
@@ -904,6 +894,25 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 	}
 	succeeded = true
 	return run, nil
+}
+
+// newRunSlicer builds the one window slicer a job's analysis paths share: the
+// windowed checkpoints use it as their [analyze.Slicer], and the whole-file
+// pass uses it as the [analyze.Prober] for fine join placement (#248). Both
+// need the same inputs, stream, filter and timeline corrections, so there is
+// one construction rather than two that could drift.
+func (s *Service) newRunSlicer(jr jobRun) *windowSlicer {
+	return newWindowSlicer(windowSlicerSpec{
+		ffmpeg:           jr.decode.ffmpeg,
+		jobDir:           filepath.Dir(jr.decode.targetWAV),
+		targetPath:       jr.decode.targetPath,
+		targetStream:     jr.decode.targetStream,
+		donorPath:        jr.decode.donorPath,
+		filter:           jr.decode.filter,
+		targetCorrection: seekCorrection(jr.timings.Target),
+		donorCorrection:  seekCorrection(jr.timings.Donor),
+		decode:           s.windowDecode,
+	})
 }
 
 // analysisDecode is one job's decode inputs: the two analysis inputs, their
@@ -1166,6 +1175,13 @@ func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun
 	}
 	cfg := jr.cfg
 	cfg.Slicer = nil
+	// The checkpoints read the two whole WAVs, so the slicer stays out of the
+	// checkpoint path; fine join placement still needs short cuts from the
+	// originals, and this is the same slicer the windowed path would have used.
+	// Without it the full pass would hit the guard on a wide deletion join and
+	// the job would not mux (#248).
+	prober := s.newRunSlicer(jr)
+	cfg.Prober = prober
 	cfg.AnalysisSource = analyze.AnalysisSourceFull
 	cfg.Engines = jr.engines
 	req := jr.req
@@ -1186,7 +1202,7 @@ func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun
 	return analysisRun{
 		Report:     report,
 		Source:     analyze.AnalysisSourceFull,
-		DecodedSec: jr.wholeSec,
+		DecodedSec: jr.wholeSec + prober.DecodedSeconds(),
 	}, nil
 }
 

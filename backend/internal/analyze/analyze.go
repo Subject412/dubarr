@@ -444,6 +444,11 @@ type Config struct {
 	// whole-file behaviour. It must be safe for concurrent use (see
 	// [Slicer]).
 	Slicer Slicer `json:"-"`
+	// Prober cuts one short probe for fine join placement (#248). Nil falls
+	// back to Slicer when it implements [Prober]; a job with neither refuses a
+	// wide positive join rather than render the coarse repeat. It must be safe
+	// for concurrent use, and is normally the same *windowSlicer as Slicer.
+	Prober Prober `json:"-"`
 	// AnalysisSource is [AnalysisSourceWindows], [AnalysisSourceFull], or
 	// empty for full. It is not a report input: it decides whether the
 	// duration must come from the request rather than from the staged WAVs
@@ -909,6 +914,17 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	var piecewise *Piecewise
 	if cfg.Piecewise.Enabled {
 		built := BuildSegments(plan, report.OffsetsMS, report.Qualities, cfg.Piecewise, DefaultThresholds)
+		// A deletion join the dense grid placed only to the midpoint of two
+		// confident windows is narrowed here, before the plan is finalised: a
+		// 405 s join for a true 420 s cut renders 15 s of the previous run
+		// twice and drops the passage it should play. The refinement moves the
+		// join and states the smaller uncertainty it measured, or refuses the
+		// plan; it never leaves the coarse repeat for the renderer.
+		if built.accepted() {
+			if err := refineJoins(ctx, engine, cfg, slicer, plan, &built, DefaultThresholds); err != nil {
+				return Report{}, err
+			}
+		}
 		// The plan is finalised here, where the film's length is known: an
 		// accepted segmentation tiles the target timeline from 0 to the film's
 		// own duration. The segmenter's edges are the windows it sampled — a

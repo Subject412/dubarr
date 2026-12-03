@@ -1,6 +1,6 @@
 # A cut plan that still drifts must say so, in ms/s
 
-Status: partially implemented — P1 and P2 are committed on `fix/239-cut-plan-drops-drift`; this correction pass adds the ≥4-point minimum and the `MaxResidualMS` guard as pending work.
+Status: guards implemented on the branch — P1 and P2 are committed on `fix/239-cut-plan-drops-drift`, including the ≥4-point minimum and the `MaxResidualMS` guard; PR and CI pending.
 Branch: `fix/239-cut-plan-drops-drift`, based on `main` (HEAD `0a4dba3`)
 Date: 2026-12-03
 Authority: `AGENTS.md`, `VISION.md`, `GLOSSARY.md` (Segment, Piecewise Sync,
@@ -135,6 +135,11 @@ the sentence, and the helper's unit test pins the numeric value.
   The existing `piecewiseCutReport()` has no `Checkpoints`, so its old note is
   unchanged byte for byte.
 - **Clean cut:** within-segment slope below the floor → base note only.
+- **Whole-run residual gate:** `MaxResidualMS` is a whole-segment measure, so a
+  real drift run containing one join-adjacent diluted checkpoint more than
+  `AboveDriftResidualMS` off the line is silenced entirely — no note, rather than
+  a mis-narrated slope or index. That is the deliberate under-report direction:
+  the gate can only suppress a sentence, never invent or shift one.
 - **Run < 4 confident points / a point exactly on a boundary:** skipped or
   assigned left by the half-open interval; the midpoint construction means a
   kept point is never within half a step of an interior boundary.

@@ -85,7 +85,7 @@ func TestTrimGeneratedMediaE2E(t *testing.T) {
 			if tc.rule {
 				if ok, detail := transcode.New(transcode.Dependencies{}).EncoderAvailable(
 					context.Background(), "libopus"); !ok {
-					t.Skipf("libopus encoder not available: %s", detail)
+					t.Fatalf("libopus encoder is required for the rule-encode fixture: %s", detail)
 				}
 			}
 			runTrimCase(t, tc)
@@ -104,74 +104,40 @@ func runTrimCase(t *testing.T, tc trimCase) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "data"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+	base := newRigBase(t, "Movie (2020) [ArcA310].mkv")
+	outDir := filepath.Join(base.dir, "output")
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		t.Fatalf("mkdir output: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
-	ss := settings.New(st.DB)
-	if err := ss.Seed(ctx, filepath.Join(dir, "data")); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-
-	work := filepath.Join(dir, "work")
-	vault := filepath.Join(dir, "vault")
-	outDir := filepath.Join(dir, "output")
-	media := filepath.Join(dir, "library")
-	for _, path := range []string{work, vault, outDir, media} {
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", path, err)
-		}
-	}
-	setStoragePaths(t, ss, settings.StoragePaths{
-		WorkDir: work, VaultDir: vault, OutputDir: outDir,
+	setStoragePaths(t, base.settings, settings.StoragePaths{
+		WorkDir: base.workDir, VaultDir: base.vaultDir, OutputDir: outDir,
 	})
 	mode := settings.MuxOutputReplace
 	if separate {
 		mode = settings.MuxOutputSeparate
 	}
-	setMuxOptions(t, ss, settings.MuxOptions{
+	setMuxOptions(t, base.settings, settings.MuxOptions{
 		OutputMode:  mode,
 		ProcessMode: settings.MuxProcessManual,
 	})
-	seedLibraryRoot(t, st, "movie", media)
+	seedLibraryRoot(t, base.store, "movie", base.mediaDir)
 
 	// A real picture the trim's clock can read: testsrc is 40 s of video with
 	// no per-stream duration in Matroska, so the film clock must use its packet
 	// span. The target audio is a real 40 s AC3 "eng" track.
-	target := makeTrimTarget(t, media)
-	videoBefore := videoStreamHash(t, target)
-	targetBefore := sha256File(t, target)
+	makeTrimTarget(t, base.target)
+	videoBefore := videoStreamHash(t, base.target)
+	targetBefore := sha256File(t, base.target)
 
-	dub := makeTrimDub(t, vault, dubSeconds)
-	mediaID, err := st.EnsureVaultMedia(ctx, store.VaultMediaRecord{
-		MediaType: "movie", Title: "Movie", Year: 2020, FolderPath: media,
-	})
-	if err != nil {
-		t.Fatalf("EnsureVaultMedia: %v", err)
-	}
+	dub := makeTrimDub(t, base.vaultDir, dubSeconds)
 	// The rule matcher reads audio_tracks.codec, so the row must carry the real
 	// FLAC metadata ffprobe states, not insertTrack's hard-coded PCM row.
-	trackID := insertProbedTrack(t, st, mediaID, dub)
+	trackID := insertProbedTrack(t, base.store, base.mediaID, dub)
 
-	res, err := st.DB.Exec(`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
-		VALUES ('trim-e2e', 'radarr', 'http://fixture.invalid', X'00', '0000')`)
-	if err != nil {
-		t.Fatalf("insert arr instance: %v", err)
+	r := &rig{
+		store: base.store, settings: base.settings, workDir: base.workDir,
+		target: base.target, libID: base.libID, trackID: trackID,
 	}
-	instanceID, _ := res.LastInsertId()
-	res, err = st.DB.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
-		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 7, 'Movie', 'eng', ?, 'eligible', 1, '["eng"]')`,
-		instanceID, target)
-	if err != nil {
-		t.Fatalf("insert library: %v", err)
-	}
-	libID, _ := res.LastInsertId()
-
-	r := &rig{store: st, settings: ss, workDir: work, target: target, libID: libID, trackID: trackID}
 	if rule {
 		setAudioRules(t, r, `{"rules":[{"enabled":true,"when":{"source_codecs":["flac"],"lang_iso2":"pl"},
 			"then":{"codec":"opus","bitrate_bps":96000,"channels":2}}]}`)
@@ -180,8 +146,8 @@ func runTrimCase(t *testing.T, tc trimCase) {
 
 	counting := &countingTranscoder{Transcoder: transcode.New(transcode.Dependencies{})}
 	w, err := New(Dependencies{
-		Store:    st,
-		Settings: ss,
+		Store:    base.store,
+		Settings: base.settings,
 		// A static analyser: the offsets are exactly the constant the trim and
 		// the mux must agree on, so a mismatch is never the correlator's drift.
 		Executor: &fakeExecutor{report: analyze.Report{
@@ -193,7 +159,7 @@ func runTrimCase(t *testing.T, tc trimCase) {
 		Muxer:      mux.New(mux.Dependencies{}),
 		Rescanner:  &fakeRescanner{},
 		Transcoder: counting,
-		WorkDir:    work,
+		WorkDir:    base.workDir,
 		Interval:   time.Millisecond,
 		Logf:       t.Logf,
 	})
@@ -218,7 +184,7 @@ func runTrimCase(t *testing.T, tc trimCase) {
 		t.Fatalf("parked report already carries trimmed_ms: %s", rec.CheckpointsJSON)
 	}
 
-	if err := st.RequestSyncJobMux(ctx, jobID); err != nil {
+	if err := base.store.RequestSyncJobMux(ctx, jobID); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
 	processed, err = w.ProcessOnce(ctx)
@@ -273,9 +239,9 @@ func runTrimCase(t *testing.T, tc trimCase) {
 			counting.encodes, counting.trims)
 	}
 
-	published := target
+	published := base.target
 	if separate {
-		if got := sha256File(t, target); got != targetBefore {
+		if got := sha256File(t, base.target); got != targetBefore {
 			t.Fatalf("separate mode rewrote the library target (%s -> %s)", targetBefore, got)
 		}
 		resolvedOut, err := filepath.EvalSymlinks(outDir)
@@ -290,10 +256,10 @@ func runTrimCase(t *testing.T, tc trimCase) {
 			t.Fatalf("separate deliverable missing: %v", err)
 		}
 	} else {
-		if got := videoStreamHash(t, target); got != videoBefore {
+		if got := videoStreamHash(t, base.target); got != videoBefore {
 			t.Fatalf("published video hash = %s, want the original %s (the video was re-encoded)", got, videoBefore)
 		}
-		if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
+		if _, err := os.Stat(base.target + ".bak"); !os.IsNotExist(err) {
 			t.Fatalf("publish wrote a backup beside the target (stat err = %v)", err)
 		}
 	}
@@ -319,7 +285,7 @@ func runTrimCase(t *testing.T, tc trimCase) {
 	// Staging is removed with the finished job, as the existing real chain
 	// proves; a leftover directory would make the next run see a different
 	// fixture.
-	if _, err := os.Stat(filepath.Join(work, "jobs", strconv.FormatInt(jobID, 10))); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(base.workDir, "jobs", strconv.FormatInt(jobID, 10))); !os.IsNotExist(err) {
 		t.Fatalf("staging should be removed after a completed job, stat err = %v", err)
 	}
 }
@@ -327,8 +293,9 @@ func runTrimCase(t *testing.T, tc trimCase) {
 // makeTrimTarget writes a 40 s testsrc video and a 40 s AC3 "eng" track into a
 // real Matroska target. Matroska states no per-stream duration for either, so
 // this is also the fixture that forces the film clock onto its packet span.
-func makeTrimTarget(t *testing.T, dir string) string {
+func makeTrimTarget(t *testing.T, target string) {
 	t.Helper()
+	dir := filepath.Dir(target)
 	video := filepath.Join(dir, "testsrc.mkv")
 	runTool(t, "ffmpeg", "-hide_banner", "-v", "error", "-y",
 		"-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=40",
@@ -337,10 +304,8 @@ func makeTrimTarget(t *testing.T, dir string) string {
 	runTool(t, "ffmpeg", "-hide_banner", "-v", "error", "-y",
 		"-f", "lavfi", "-i", "anoisesrc=color=pink:duration=40:sample_rate=48000",
 		"-ac", "2", "-c:a", "ac3", "-b:a", "192k", audio)
-	target := filepath.Join(dir, "Movie (2020) [ArcA310].mkv")
 	// The language option belongs to the audio input, so it precedes it.
 	runTool(t, "mkvmerge", "-o", target, "--quiet", video, "--language", "0:eng", audio)
-	return target
 }
 
 // makeTrimDub writes a FLAC track in the .mka container the vault stages: the
@@ -426,20 +391,23 @@ func insertProbedTrack(t *testing.T, st *store.Store, mediaID int64, path string
 	return id
 }
 
-// videoStreamHash hashes the packet payload of the first video stream with
-// ffmpeg's md5 muxer. A remux keeps those bytes; a re-encode cannot.
+// videoStreamHash hashes the compressed video packets only (no container
+// metadata), so it proves the video bitstream survived the mux untouched. The
+// empty-stream digest is rejected explicitly: ffmpeg would otherwise return it
+// with a zero exit code, and two zero-packet streams would compare equal.
 func videoStreamHash(t *testing.T, path string) string {
 	t.Helper()
-	out, err := exec.Command("ffmpeg", "-v", "error", "-i", path,
-		"-map", "0:v:0", "-c", "copy", "-f", "md5", "-").Output()
+	out, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error",
+		"-i", path, "-map", "0:v", "-c", "copy", "-f", "hash", "-hash", "md5", "-").Output()
 	if err != nil {
 		t.Fatalf("hash video stream of %s: %v", path, err)
 	}
-	hash := strings.TrimSpace(string(out))
-	if hash == "" {
-		t.Fatalf("hash video stream of %s: empty output", path)
+	got := strings.TrimSpace(string(out))
+	const emptyMD5 = "MD5=d41d8cd98f00b204e9800998ecf8427e"
+	if !strings.HasPrefix(got, "MD5=") || got == emptyMD5 {
+		t.Fatalf("video stream hash of %s is empty: %q", path, got)
 	}
-	return hash
+	return got
 }
 
 // packetSpanMS measures one stream's demuxed timeline: max(pts + duration) −

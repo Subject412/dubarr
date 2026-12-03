@@ -94,7 +94,23 @@ type rig struct {
 	trackID  int64
 }
 
-func newRig(t *testing.T) *rig {
+// rigBase is the bootstrap every sync-job test shares: an isolated store with
+// seeded settings, the work/vault/library roots, a vault media row, and one
+// eligible arr library row pointing at the target. The caller owns the target
+// file and the vault track, because those are what its case is about.
+type rigBase struct {
+	dir      string
+	store    *store.Store
+	settings *settings.Store
+	workDir  string
+	vaultDir string
+	mediaDir string
+	target   string
+	libID    int64
+	mediaID  int64
+}
+
+func newRigBase(t *testing.T, targetName string) *rigBase {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "data"))
@@ -106,42 +122,16 @@ func newRig(t *testing.T) *rig {
 	if err := ss.Seed(context.Background(), filepath.Join(dir, "data")); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
-	// These tests drive the analysis -> mux chain. Automatic starts the mux
-	// without a click; Manual has its own tests (setManualMux).
-	muxRaw, err := json.Marshal(settings.MuxOptions{
-		OutputMode:  settings.MuxOutputReplace,
-		ProcessMode: settings.MuxProcessAutomatic,
-	})
-	if err != nil {
-		t.Fatalf("marshal mux.options: %v", err)
-	}
-	if err := ss.Set(context.Background(), settings.KeyMuxOptions, muxRaw); err != nil {
-		t.Fatalf("set mux.options: %v", err)
-	}
-	work := filepath.Join(dir, "work")
-	if err := os.MkdirAll(work, 0o700); err != nil {
-		t.Fatalf("mkdir work: %v", err)
-	}
-	raw, err := json.Marshal(settings.StoragePaths{WorkDir: work, VaultDir: filepath.Join(dir, "vault")})
-	if err != nil {
-		t.Fatalf("marshal storage: %v", err)
-	}
-	if err := ss.Set(context.Background(), settings.KeyStoragePaths, raw); err != nil {
-		t.Fatalf("set storage: %v", err)
-	}
 
+	work := filepath.Join(dir, "work")
+	vault := filepath.Join(dir, "vault")
 	media := filepath.Join(dir, "library")
-	if err := os.MkdirAll(media, 0o700); err != nil {
-		t.Fatalf("mkdir library: %v", err)
+	for _, path := range []string{work, vault, media} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
 	}
-	target := filepath.Join(media, "Movie (2020) [ArcA310].mkv")
-	if err := os.WriteFile(target, []byte("target"), 0o600); err != nil {
-		t.Fatalf("write target: %v", err)
-	}
-	trackPath := filepath.Join(media, "track.pl.mka")
-	if err := os.WriteFile(trackPath, []byte("mka"), 0o600); err != nil {
-		t.Fatalf("write track: %v", err)
-	}
+	setStoragePaths(t, ss, settings.StoragePaths{WorkDir: work, VaultDir: vault})
 
 	mediaID, err := st.EnsureVaultMedia(context.Background(), store.VaultMediaRecord{
 		MediaType: "movie", Title: "Movie", Year: 2020, FolderPath: media,
@@ -149,8 +139,8 @@ func newRig(t *testing.T) *rig {
 	if err != nil {
 		t.Fatalf("EnsureVaultMedia: %v", err)
 	}
-	trackID := insertTrack(t, st.DB, mediaID, trackPath)
 
+	target := filepath.Join(media, targetName)
 	res, err := st.DB.Exec(`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
 		VALUES ('test', 'radarr', 'http://localhost', X'00', '0000')`)
 	if err != nil {
@@ -167,7 +157,34 @@ func newRig(t *testing.T) *rig {
 	}
 	libID, _ := res.LastInsertId()
 
-	return &rig{store: st, settings: ss, workDir: work, target: target, libID: libID, trackID: trackID}
+	return &rigBase{
+		dir: dir, store: st, settings: ss,
+		workDir: work, vaultDir: vault, mediaDir: media,
+		target: target, libID: libID, mediaID: mediaID,
+	}
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	base := newRigBase(t, "Movie (2020) [ArcA310].mkv")
+	// These tests drive the analysis -> mux chain. Automatic starts the mux
+	// without a click; Manual has its own tests (setManualMux).
+	setMuxOptions(t, base.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+	if err := os.WriteFile(base.target, []byte("target"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	trackPath := filepath.Join(base.mediaDir, "track.pl.mka")
+	if err := os.WriteFile(trackPath, []byte("mka"), 0o600); err != nil {
+		t.Fatalf("write track: %v", err)
+	}
+	trackID := insertTrack(t, base.store.DB, base.mediaID, trackPath)
+	return &rig{
+		store: base.store, settings: base.settings, workDir: base.workDir,
+		target: base.target, libID: base.libID, trackID: trackID,
+	}
 }
 
 func insertTrack(t *testing.T, db *sql.DB, mediaID int64, path string) int64 {

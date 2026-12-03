@@ -1,58 +1,72 @@
-# Build context hygiene: no media, secrets, runtime data or host build output
-# may enter the image. Sources and lockfiles stay included.
+# Build context hygiene: no media, secrets, runtime data, fixtures, docs or
+# host build output may enter the image. Sources and lockfiles stay included.
+#
+# This file is not .gitignore: patterns match the path relative to the build
+# context and `*` never crosses `/`, so a bare `*.db` matches only the root.
+# Use `**/` for "anywhere". `work`, `vault`, `data`, `testfiles` and `bin`
+# stay root-anchored on purpose: runtime state lives at the repo root (compose
+# bind mounts), and backend/internal/vault (Go package),
+# frontend/src/components/vault (UI), frontend/src/data or
+# backend/internal/data must stay in the context.
 
-# Version control / tooling
+# Version control, tooling and local agent harness
 .git
 .gitignore
 .github
-*.md
-!frontend/*.md
+.opencode
+.hermes
+.claude
+.codex
+.cursor
 
-# Runtime state and fixtures — never baked into the image
-testfiles/
-data/
-/work/
-/vault/
-work/
-vault/
-cache/
-scratch/
-*.db
-*.db-*
-*.sqlite
-*.sqlite-*
-.master.key
-*.keyfile
-.env
-.env.*
+# Documentation is never needed to build the image
+**/*.md
+
+# Runtime state, fixtures and test data — never baked into the image
+testfiles
+data
+work
+vault
+**/testdata
+docker/config
+docker/media
+
+# Secrets and databases
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.bak
+**/.master.key
+**/*.keyfile
+**/.env
+**/.env.*
 
 # Media
-*.mkv
-*.mp4
-*.avi
-*.mov
-*.m4v
-*.webm
-*.wav
-*.flac
-*.mp3
-*.mka
-*.srt
-*.ass
-*.vtt
+**/*.mkv
+**/*.mp4
+**/*.avi
+**/*.mov
+**/*.m4v
+**/*.webm
+**/*.wav
+**/*.flac
+**/*.mp3
+**/*.mka
+**/*.srt
+**/*.ass
+**/*.vtt
 
 # Host build artifacts (rebuilt inside the image)
-node_modules/
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
-target/
-/bin/
+**/node_modules
+**/dist
+**/target
+bin
 backend/dubarr
 backend/web/**
 !backend/web/doc.go
 
 # Local editor noise
-.DS_Store
-*.swp
-*.log
+**/.DS_Store
+**/*.swp
+**/*.log

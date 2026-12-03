@@ -3,9 +3,11 @@
 #
 # This file is not .gitignore: patterns match the path relative to the build
 # context and `*` never crosses `/`, so a bare `*.db` matches only the root.
-# Use `**/` for "anywhere". `work`, `vault` and `bin` stay root-anchored on
-# purpose: backend/internal/vault (Go package) and
-# frontend/src/components/vault (UI) are sources.
+# Use `**/` for "anywhere". `work`, `vault`, `data`, `testfiles` and `bin`
+# stay root-anchored on purpose: runtime state lives at the repo root (compose
+# bind mounts), and backend/internal/vault (Go package),
+# frontend/src/components/vault (UI), frontend/src/data or
+# backend/internal/data must stay in the context.
 
 # Version control, tooling and local agent harness
 .git
@@ -21,8 +23,8 @@
 **/*.md
 
 # Runtime state, fixtures and test data — never baked into the image
-**/testfiles
-**/data
+testfiles
+data
 work
 vault
 **/testdata

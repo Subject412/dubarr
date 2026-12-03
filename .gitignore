@@ -26,7 +26,7 @@ target/
 *.sqlite-*
 .env
 .env.*
-!.env.example
+!**/.env.example
 
 # Docker appliance runtime dirs (compose bind mounts)
 /docker/config/

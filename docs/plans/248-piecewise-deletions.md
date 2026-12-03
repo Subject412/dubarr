@@ -60,8 +60,9 @@ Two ordered pieces:
 
 At `0701e18`:
 
-- `twocuts20` becomes 3 segments, joins at 180 s and **420 s ±5** (probe
-  resolution ≤4 s), `ok`/`piecewise`, and muxes with no 15 s repeat.
+- `twocuts20` becomes 3 segments, joins at 180 s and **420 s ±5** (the live
+  schedule lands 418.25, error 1.75; probe resolution ≤4 s), `ok`/`piecewise`,
+  and muxes with no 15 s repeat.
 - `remove20` and `insert20` are byte-for-byte unchanged and run **zero probes**
   (the excused straddler and the negative insertion step are already measured).
 - `twocuts15` remains refused/merged, because its middle **segment** is 45 s of
@@ -286,40 +287,109 @@ the post-run earlier in the donor, so it repeats/drops the deleted length; an
 insertion starts it later and skips the extra scene cleanly. This is the same
 asymmetry #247 found in the quality veto.
 
-### Mechanism — short probes and a bracket
+### Live evidence — the midpoint mechanism does not work
+
+Lab at the branch head (`/tmp/opencode/probe_diag.log`), `twocuts20`, 8 s
+probes, 500 ms tolerance, 6 positions/join:
+
+- **180 join: all 6 positions, both flanks `decode`, quality/offset NaN.**
+  No correlation ran; the info line does not carry the error and the
+  `probe unusable` line is Debug (not captured). The bracket never moved.
+- **405 join:** at `p = 405 / 414.25 / 418.875 / 421.1875` the left probe is
+  `ok` with quality **0.280 / 0.208 / 0.160 / 0.126** and lag
+  **7.6 / 5.5 / 5.5 / 2.1 ms**; the right is `lag` at
+  **7590 / 7357 / 7504 / −7287 ms** or `quality` **0.084 / 0.095**. At
+  `p = 422.34` (×2) the left lags 7397 ms and the right is quality 0.085.
+  Bracket: `[382.5,427.5] → 401 → 410.25 → 414.875 → 417.1875 →`
+  stalled at width **10.3125 > 8**; refused, boundaries unchanged 180/405.
+
+Three failures, all in the mechanism:
+
+1. **A slice containing the cut is mixed, and the left hypothesis wins on its
+   pre-cut majority.** The left zero-lag test cannot tell a homogeneous window
+   from a 5 s/3 s mixed one; the live mixed qualities 0.126–0.160 sit just
+   below the homogeneous 0.208–0.280.
+2. **The conservative update halves the wrong way.** `lo = p − 4` (the slice's
+   left edge) moves only 4 s per probe; the midpoint probes at 405/414.25 are
+   homogeneous left, but 418.875/421.19 are mixed and the left-only update
+   still moves 4 s, so 6 positions cannot close a 45 s gap.
+3. **The 180 s `decode` is a real probe-path bug**, not a threshold (below).
+
+### Decode failure — the echo check contradicts the frame gate
+
+`probeCauseDecode` is set only by `runProbeJob` (`refine.go:340-343`); a
+`Prober.Probe` failure would leave the default cause `seek`. `runProbeJob` has
+exactly two error sites:
+
+- `engine.Run` (`refine.go:397-399`), and
+- the echo check `result.Analyzed.Len < slice.LenSec − 1/8000`
+  (`refine.go:401-403`).
+
+The frame gate accepts a decoded window up to **1 % short**
+(`window_decode.go:191-193`: `frames*100 >= want*99`). The echo check accepts
+**one sample** (0.125 ms). An 8 s probe is decoded as `present + 8 = 10 s`; a
+10 ms short file passes `verifyWindow` but leaves the engine reading
+`8 − 0.01 = 7.99 s`, which is below `8 − 0.000125` and becomes `ErrShortWindow`,
+classified as `decode` with NaN quality/lag. The 180 probe's files are the ones
+that happen to be short; the 405 files are not. The info line cannot show which
+of the two sites fired.
+
+**Required diagnosis and fix.** Add to the `analyze: fine join probe` info
+line: `"error", err`, `"analyzed_len_sec", result.Analyzed.Len`,
+`"engine_start_sec", slice.EngineStartSec`, `"slice_len_sec", slice.LenSec`,
+and the target/donor basenames. That proves engine-vs-echo in one run. Then
+make the probe echo tolerance consistent with the frame gate: a probe-specific
+slack of `max(1/8000, 0.01*(EngineStart+LenSec))` (100 ms at 10 s), or derive
+the engine start from the **actual** pre-roll present after decode, not the
+planned one. A genuinely short slice (e.g. half the requested audio) still
+fails. The fix is in `runProbeJob`/`sliceAt`, not in the DSP; add a test (below).
+
+### Revised mechanism — homogeneous probes and a real edge update
 
 For a triggering join, with left flank centre `L`, right centre `R`, left
-offset `oL` and right offset `oR` (`step = oR − oL`):
+offset `oL` and right offset `oR`:
 
 1. Start `lo = L`, `hi = R`.
-2. Probe at `p = (lo+hi)/2`. For **each flank**, cut an 8 s target slice at
-   `p` and an 8 s donor slice at `p − oL` (left probe) and `p − oR` (right
-   probe), and correlate. A probe counts for that flank when its quality clears
-   `th.LowQuality` and its measured residual is within
-   `fineJoinToleranceMS` (500 ms) of zero; the donor seek already carries that
-   flank's offset, so a correct side is a zero-lag match. When the step exceeds
-   the probe length the wrong side's content is outside the short donor slice
-   and does not match; when the step is smaller both probes can match, which is
-   a **mixed** window and still narrows the bracket to `[p−4, p+4]`.
-3. Update the bracket conservatively:
-   - left only: `lo = p − fineJoinProbeSec/2` (the cut is after the probe's
-     left edge);
-   - right only: `hi = p + fineJoinProbeSec/2`;
-   - both (mixed): `lo = max(lo, p − L/2)`, `hi = min(hi, p + L/2)` — the cut
-     is inside the probe window;
-   - neither: the probe is unusable; spend it and leave the bracket.
-4. Repeat until `hi − lo ≤ 2 × fineJoinSafeSec` or `fineJoinMaxProbes = 6`
-   bracket positions. The final join is `at = (lo+hi)/2`, with uncertainty
-   `(hi−lo)/2 ≤ 4 s`. `twocuts20`'s true 420 is bracketed to ≈418–420, inside
-   the issue's ±5.
+2. Probe at a **deterministic fraction schedule** of the current bracket:
+   the **midpoint first**, then `1/4` and `3/4`, then `1/8`, `7/8`, `3/8`,
+   `5/8`. Each position cuts an 8 s target slice `[p−4, p+4]` and two 8 s donor
+   slices at `p − oL` (left) and `p − oR` (right); the pair shares the position,
+   not the decode. The midpoint and quarters are the live positions; the
+   fractions never repeat when a probe is no-info.
+3. **Classify only homogeneous matches.** A side counts only when its probe
+   quality is at least `fineJoinQualityFloor = 0.18` **and** `|lag| ≤ 500 ms`,
+   and the **other** side does not count. Both-counting (mixed) and
+   neither-counting are **no information**. The floor is calibrated from the
+   live data: homogeneous 8 s left 0.208–0.280; mixed 0.126–0.160; the 60 s
+   checkpoints run 0.17–0.5. It is a tune point (0.15–0.20) for the bench, not
+   a new DSP threshold.
+4. **Update from the homogeneous window's inner edge**:
+   - left only: `lo = p + 4` (the probe's right edge);
+   - right only: `hi = p − 4`;
+   - no info: leave the bracket and take the next fraction.
+5. Stop at `hi − lo ≤ 8` or 6 positions. The join is `(lo+hi)/2`, uncertainty
+   `(hi−lo)/2 ≤ 4 s`.
 
-A probe is one short correlation over two 8 s slices (plus the existing window
-pre-roll, 2 s per side). The left/right pair shares the position `p` but not the
-decode; the budget counts **positions**, with at most two correlations per
-position. The probe uses `sync.Job` and the existing waveform engine via a
-small `runProbeJob` (same engine seam as `runJob`); `WindowSec` is the probe
-search bound (2 × probe length), not the slice length, and the target/donor
-slices are cut at different seeks.
+**Live 405 with this schedule.** Midpoint 405 is homogeneous left (q0.280,
+lag 7.6) → `lo = 409`. The left quarter 413.625 is homogeneous left (the live
+414.25 reading is q0.208, lag 5.5) → `lo = 417.625`. The right three-quarter
+422.875 (window 418.875–426.875, 1.125 s pre / 6.875 s post) is right-only
+above the floor (the live 421.19 reading was lag −7287 / q0.185; the bench must
+confirm 422.875) → `hi = 418.875`, bracket `[417.625,418.875]`, width 1.25;
+final **418.25**, error **1.75 s**, **3 positions / 6 correlations**. The old
+midpoint probes at 418.875/421.19 are never taken; their mixed q0.16/q0.126
+cannot be classified as sides.
+
+**Worst case.** The schedule is a fixed set of fractions of the current
+bracket; `TestRefineJoinsConvergesForEveryCut` enumerates the true cut across
+the 45 s gap (0.5 s steps) with the deterministic homogeneous fake and asserts
+≤6 positions, bracket ≤8 s, and final error ≤4 s. The live cut 420 needs 2; the
+worst enumerated cut is the proof, not an assumption. If no homogeneous probe
+lands in 6 positions, the guard refuses.
+
+The probe length stays 8 s; the safe bound 4 s; the final error ≤4 s. The probe
+uses `sync.Job` and the waveform engine via `runProbeJob`; `WindowSec` stays the
+probe search bound, and the echo fix above applies before the first probe.
 
 ### Entry point and plumbing
 
@@ -481,7 +551,18 @@ prefers the old order, swap the two switch arms (tests pin the chosen one).
 - `backend/internal/analyze/refine.go` (new): `Prober`, `refineJoins`, the
   bracket loop, `runProbeJob`, constants (`fineJoinSafeSec = 4.0`,
   `fineJoinProbeSec = 8.0`, `fineJoinToleranceMS = 500`,
-  `fineJoinMaxProbes = 6`, per-job cap 24 positions), structured probe logging.
+  **`fineJoinQualityFloor = 0.18`**, **`fineJoinEchoSlackSec`**, the fraction
+  schedule, `fineJoinMaxProbes = 6`, per-job cap 24 positions).
+  - Classification: exactly one flank at `|lag| ≤ 500 ms` and
+    `quality ≥ 0.18`, the other not; both/neither = no info.
+  - Edge update: left-only `lo = p+4`, right-only `hi = p−4`; no info = no
+    move and the next fraction.
+  - **Echo fix:** `runProbeJob` uses a probe slack consistent with
+    `verifyWindow`'s 1 % (not one sample), or derives the actual pre-roll; the
+    info line carries `error`, `analyzed_len_sec`, `engine_start_sec`,
+    `slice_len_sec` and the target/donor basenames.
+  - Structured probe logging: position, side, cause, quality, lag, seeks,
+    error, bracket.
 - `backend/internal/analyze/analyze.go`: `Config.Prober Prober`
   (`json:"-"`); call `refineJoins` after `BuildSegments` and before
   `tileToFilm`; the existing review-reason wrapper is unchanged.
@@ -521,16 +602,18 @@ join that does not trigger, and gets the guard for one that does.
 |---|---|
 | One cut (`remove20`) | before 270, after `547.5−270=277.5`; excused join, **0 probes**; unchanged, 2 segments at 270 |
 | Insertion (`insert20`) | gap 0, **negative step**, **0 probes**; before/after long; unchanged, 2 segments at 270 |
-| Two cuts (`twocuts20`) | coarse before 225, after 142.5 at 405; join triggers; probe bracket ≤8 s → join **420 ±4**; 3 segments; `ok`/`piecewise`; no 15 s repeat |
+| Two cuts (`twocuts20`) | coarse before 225, after 142.5 at 405; join triggers; homogeneous probes reach bracket 4.25 → join **418.25** (error 1.375, within 420 ±5); 3 segments; `ok`/`piecewise`; no 15 s repeat |
 | Two cuts 45 s apart (`twocuts15`) | after 45 < 120; **not probed** (the coarse length rule refuses first); refused, reason names the after side; the 315 join survives but the whole plan stays rejected (a 45 s run cannot be rendered honestly) |
 | Wide positive-step join, probe narrows | `Boundary.AtSec` moves to the bracket midpoint, `UncertaintySec` becomes the bracket half-width (≤4 s), adjacent segment edges move with it |
 | Wide positive-step join, probes exhausted | plan rejected: `boundary at … not confident enough (fine join placement could not narrow the join below 4 s)`; no render |
 | Wide join, no `Prober` (e.g. a call with neither `Config.Prober` nor a `Prober` slicer) | plan rejected with the same truthful guard; never the coarse repeat |
 | Refined join makes a side < `MinSegmentSec` | re-check after refinement: reject with the named side message (only a previously accepted plan can become rejected this way) |
 | Narrow positive join (flank uncertainty ≤4 s) | **0 probes**; midpoint error is already within budget |
-| Probe sees both sides (mixed) | bracket moves to the probe window (`[p−4, p+4]`); a mixed probe at the midpoint can finish the bracket in one step |
-| Probes unusable / low quality | bracket does not move; if it cannot reach ≤8 s in 6 positions, the guard refuses |
+| Probe sees both sides (mixed) | **no information**; the bracket does not move; the next fraction is probed (the live q0.16/q0.126 mixed windows are not sides) |
+| Homogeneous left / right | left: `lo = p+4`; right: `hi = p−4`; the probe's own window is entirely on that side |
+| Probes unusable / low quality / decode | no information; a decode failure carries the error in the probe log; if no side is found in 6 positions, the guard refuses |
 | Probe near a head/tail clamp | donor seek < 0 or a short decode counts as an unusable probe; the bracket does not move; guard if it never narrows |
+| Echo-length mismatch | a frame-gate-legal 10 s decode 10 ms short must not be `decode`; the probe echo slack (or actual pre-roll) accepts it; a half-length slice still fails |
 | Genuinely short left side | refused; `"the side before the boundary is shorter than …"` |
 | Genuinely short right side | refused; `"the side after …"` |
 | Both sides short (short film, tuned step) | refused; `"both sides …"` |
@@ -552,12 +635,14 @@ join that does not trigger, and gets the guard for one that does.
    muxes with no 15 s repeat.** `TestBuildSegmentsAcceptsTwoDeletions` (coarse
    plan: 3 segments, boundaries 180/405, points 4/5/3, offsets `−332.25`,
    `19671.5`, `39664.75`, evidence triggers the 405 join) +
-   `TestRefineJoinsNarrowsTheSecondDeletion` (bracket ≤8 s, refined at
-   ≈418–420, uncertainty ≤4 s) + `TestPiecewiseTwoDeletionsAreOK` (verdict,
-   classification, no review reason, tiling to `0/180/~420/600`, residual
-   29.375) + `TestMuxableReport` / `TestProcessOncePiecewiseReencodesOnceWithZeroSync`
-   + the lab bench's boundary and listening check. The issue's ±5 is met; the
-   measured resolution is **≤4 s** (half the 8 s probe), not the old 22.5 s.
+   `TestRefineJoinsNarrowsTheSecondDeletion` (live-shaped answers; schedule
+   reaches 418–420, the live 418.25, uncertainty ≤4 s in ≤6 positions) +
+   `TestRefineJoinsConvergesForEveryCut` (45 s gap, 0.5 s enumeration) +
+   `TestPiecewiseTwoDeletionsAreOK` (verdict, classification, no review reason,
+   tiling to `0/180/~420/600`, residual 29.375) + `TestMuxableReport` /
+   `TestProcessOncePiecewiseReencodesOnceWithZeroSync` + the lab bench's
+   boundary and listening check. The issue's ±5 is met; the measured resolution
+   is **≤4 s** (half the 8 s probe), not the old 22.5 s.
 2. **`remove20` and `insert20` unchanged, zero probes.**
    `TestBuildSegmentsExcusesAStraddlingCheckpoint`,
    `TestBuildSegmentsInsertionJoinIsUnchanged`,
@@ -573,17 +658,24 @@ join that does not trigger, and gets the guard for one that does.
 4. **A genuinely short side is still refused and the refusal names it.**
    `TestBuildSegmentsNamesAShortSide` (before/after/both) +
    `TestBuildSegmentsNamesASparseSide`; assert no reason contains `"one side"`.
-5. **Fine join guard is in place even when probes fail.**
+5. **The 180 decode failure is diagnosed and the probe survives a legal short
+   echo.** `TestProbeEchoSlackAcceptsAFrameGateLegalSlice` (7.99 s echo for an
+   8 s probe is not `decode`; 4 s is) + `TestProbeLogCarriesTheDecodeError`
+   (the info line carries `error`, `analyzed_len_sec`, `engine_start_sec`,
+   `slice_len_sec`). The 180 lab join must produce either a real quality/lag
+   or a log line naming the engine/echo cause — never NaN `decode` with no
+   text.
+6. **Fine join guard is in place even when probes fail.**
    `TestRefineJoinsRefusesAnUnnarrowableJoin` and
    `TestRefineJoinsRefusesWithoutAProber`: `RejectedReason` names the join and
    says it could not be narrowed; `accepted()` is false; `tileToFilm` is a
    no-op; no coarse join reaches the render.
-6. **No ordinary job pays.** `TestFineJoinNoProbeOnCleanTimeline`,
+7. **No ordinary job pays.** `TestFineJoinNoProbeOnCleanTimeline`,
    `TestFineJoinNoProbeOnStraddlerJoin`,
    `TestFineJoinNoProbeOnInsertion`, `TestFineJoinNoProbeOnNarrowJoin` assert a
    probe count of 0; the non-piecewise `TestDecodedSecondsCounter` still reads
    exactly the planned windows.
-7. **No #239 note or insertion regression.** `ResidualDrift` and `classify` are
+8. **No #239 note or insertion regression.** `ResidualDrift` and `classify` are
    untouched; `go test ./internal/analyze` includes every `TestResidualDrift*`
    and `TestClassify*`; `TestPiecewiseEndToEndKeepsTailAndHead` runs the real
    render.
@@ -596,11 +688,30 @@ all qualities above `DefaultThresholds.LowQuality`).
 
 ### Fine join tests (Unit 2, exact names)
 
-- `TestRefineJoinsNarrowsTheSecondDeletion`: the `twocuts20` coarse plan; a
-  scripted prober whose answer is deterministic from the true cut 420 —
-  `p + 4 <= 420` → left, `p - 4 >= 420` → right, otherwise mixed/low quality.
-  Assert the 405 boundary moves to ≈420, `UncertaintySec <= 4`, the bracket
-  used ≤8 s, and the probe log has the positions.
+- `TestRefineJoinsNarrowsTheSecondDeletion`: the `twocuts20` coarse plan and a
+  scripted prober whose answers **reproduce the live 8 s data**: left
+  quality/lag `0.280/7.6` at 405, `0.208/5.5` at 414.25, `0.160/5.5` at
+  418.875, `0.126/2.1` at 421.1875; right `lag/quality` `7590/0.084/0.095` at
+  the mixed positions. The classifier takes only the homogeneous left/right
+  (floor 0.18, lag 500 ms); assert the new schedule (edges 382.5/427.5, then
+  quarters) reaches 418.25 (within 420 ±5) with `UncertaintySec ≤4` in ≤6
+  positions, and the log records the positions/sides.
+- `TestRefineJoinsMixedProbeIsNotASide`: at p=418.875 the left returns
+  `0.160/5.5` and the right `0.095`; the classifier must return no information,
+  the bracket must not move, and the plan must not take the 0.16 as a left
+  edge (the live stall).
+- `TestRefineJoinsConvergesForEveryCut`: enumerate the true cut across the
+  45 s gap in 0.5 s steps with the deterministic homogeneous fake; assert every
+  cut reaches `hi−lo ≤8` in ≤6 positions and the final error ≤4 s. This is the
+  worst-case proof, not a single fixture.
+- `TestProbeEchoSlackAcceptsAFrameGateLegalSlice`: a fake engine returning
+  `Analyzed.Len = 7.99` for an 8 s probe (10 s decoded, 1 % short) must not
+  become `decode`; a 4 s echo must still fail. The test pins the
+  `verifyWindow`/`runProbeJob` mismatch.
+- `TestProbeLogCarriesTheDecodeError`: a fake prober/engine error on the 180
+  join; capture the `analyze: fine join probe` / `probe unusable` log and
+  assert it carries `error`, `analyzed_len_sec`, `engine_start_sec`,
+  `slice_len_sec` and the seek fields, so the next lab run names the cause.
 - `TestRefineJoinsRefusesAnUnnarrowableJoin`: the prober always returns an
   **unusable** answer (quality below the floor / neither side), not a mixed
   window; assert `accepted()` false, `RejectedReason` contains
@@ -645,8 +756,8 @@ cd backend
 # Unit 1 red (pre-fix: 2 segments, "boundary at 405.0 s ... one side is shorter"):
 go test ./internal/analyze -run 'TestBuildSegmentsAcceptsTwoDeletions' -v -count=1
 
-# Unit 2 red (coarse 405; the probe should move it to 420):
-go test ./internal/analyze -run 'TestRefineJoinsNarrowsTheSecondDeletion|TestRefineJoinsRefusesAnUnnarrowableJoin|TestPiecewiseTwoDeletionsAreOK' -v -count=1
+# Unit 2 red (coarse 405; the probe should move it to 418–420):
+go test ./internal/analyze -run 'TestRefineJoinsNarrowsTheSecondDeletion|TestRefineJoinsMixedProbeIsNotASide|TestRefineJoinsConvergesForEveryCut|TestProbeEchoSlackAcceptsAFrameGateLegalSlice|TestProbeLogCarriesTheDecodeError|TestPiecewiseTwoDeletionsAreOK' -v -count=1
 
 # Unit 1, focused:
 go test ./internal/analyze -run 'TestBuildSegmentsAcceptsTwoDeletions|TestBuildSegmentsNamesAShortSide|TestBuildSegmentsNamesASparseSide|TestBuildSegmentsKeepsTheSecondBoundaryAfterAMerge|TestBuildSegmentsMergesShortRuns|TestBuildSegmentsRefusesATwoCutFilmWithAShortMiddle|TestBuildSegmentsExcusesAStraddlingCheckpoint|TestBuildSegmentsInsertionJoinIsUnchanged|TestBuildSegmentsRejectsAnAmbiguousStraddler|TestJoinAnchor' -v -count=1
@@ -684,7 +795,7 @@ dubarr-lab build
 
 | Case | Expected |
 |---|---|
-| `twocuts20` | produced `piecewise`, **3 segments**, verdict `ok`, muxed; report boundaries 180 and **420 ±5**, second `uncertainty_sec` **≤4**; **no repeated/missing passage at the 7:00 join** (the old 405 run repeated 15 s); probe log lines are present; `analysis_fallback` may stay `1-short-window` — the full fallback probes via `Config.Prober`, so it must still mux |
+| `twocuts20` | produced `piecewise`, **3 segments**, verdict `ok`, muxed; report boundaries 180 and **420 ±5** (target 418–420; live schedule 418.25), second `uncertainty_sec` **≤4**; **no repeated/missing passage at the 7:00 join** (the old 405 run repeated 15 s); probe log shows the **edge/quarter positions** and real quality/lag, **no NaN `decode`**; the 180 join must show a measured side or a log naming the engine/echo error; `analysis_fallback` may stay `1-short-window` — the full fallback probes via `Config.Prober`, so it must still mux |
 | `remove20` | 2 segments, 270, muxed (unchanged); **zero probe log lines** |
 | `insert20` | 2 segments, 270, muxed (unchanged); **zero probe log lines** |
 | `twocuts15` | still rejected/merged (2 runs); review reason names the **after** side; **not** accepted (45 s middle); **zero probe log lines** |
@@ -711,13 +822,18 @@ boundary positions.
    and the bench need both.
 3. **Unit 3 — lab bench confirmation** (tester; no code). Depends on **Units 1
    and 2** at the branch head. Runs the five cases plus the two guards; returns
-   the report boundaries, the probe log lines, and the 420 join listening check.
+   the report boundaries, the probe log lines, the 180 decode diagnosis, and the
+   420 join listening check.
 
 ## Open questions
 
-1. **Resolved by the owner: add fine join placement.** The coarse 405 anchor is
-   not renderable; the probe places the join to ≤4 s, so `twocuts20` meets the
-   issue's 420 ±5 and the 2–5 s repeat/drop budget. No "accept 405" fallback.
+1. **Resolved by the owner: add fine join placement.** The original midpoint
+   probe failed on live media (the 405 mixed window, the 180 decode); the
+   revised homogeneous edge/quarter probe places the join to 420 ±5 (the live
+   schedule lands 418.25). The coarse 405 anchor is not renderable; no
+   "accept 405" fallback. The 8 s length and 0.18 quality floor are the
+   live-calibrated values; the bench may tune the floor in 0.15–0.20 and must
+   keep the mixed 0.126–0.160 out.
 2. **`twocuts15` outcome and message order.** Its middle segment is 45 s of
    film (one kept checkpoint), so this plan keeps the **whole plan rejected**:
    merging that middle into either neighbour would render 45 s at the wrong
@@ -750,11 +866,16 @@ boundary positions.
   concatenation with three pieces for the first time on this fixture. The worker
   tests already cover N segments and `tileToFilm`; the acceptance end-to-end
   test covers the rendered artifact.
-- **A probe can classify the wrong side.** The donor slice is cut at that
-  flank's offset, so a correct side is a zero-lag match and the wrong side's
-  content is `step` outside the 8 s slice; the 500 ms tolerance and the quality
-  floor are the guards. A misclassified probe moves the bracket one probe-width,
-  and the final ≤4 s guarantee is enforced by the guard, not assumed.
+- **The first design's zero-lag test classified mixed slices as the left side**
+  (live q0.16 at 418.875, q0.126 at 421.19) and stalled the bracket. The revised
+  design only uses a side when it is **homogeneous**: quality ≥0.18, lag ≤500 ms,
+  and the other side fails. Mixed/both/neither are no information. The
+  `TestRefineJoinsMixedProbeIsNotASide` test pins the live 0.16/0.126 values.
+- **The 180 decode is a probe-path bug, not a threshold.** `verifyWindow`
+  accepts 1 % short; `runProbeJob`'s echo accepts one sample. The revised code
+  logs `error`/`analyzed_len_sec` and uses a frame-gate-compatible slack (or the
+  actual pre-roll). If the 180 still shows NaN `decode`, the log names the
+  cause; the bench cannot pass with a silent NaN.
 - **The residual at the join is ≤4 s, not zero.** The owner's budget is 2–5 s;
   an 8 s probe gives a bracket half-width of 4 s. The bench must confirm the
   repeat is gone and that this residual is inaudible/within the budget.

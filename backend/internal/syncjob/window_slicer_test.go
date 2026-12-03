@@ -699,5 +699,12 @@ func writeHeaderOnlyWAV(path string, duration time.Duration, sampleRate int) err
 			return err
 		}
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o600)
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	// The declared data chunk has to exist in the file: wav.Open clamps a
+	// declared chunk to the bytes the file really holds, so a header with no
+	// samples behind it reads as zero frames. Extend sparsely rather than
+	// writing the silence: the fixture declares audio, so the file must hold it.
+	return os.Truncate(path, int64(buf.Len())+int64(dataSize))
 }

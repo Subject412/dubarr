@@ -927,16 +927,24 @@ func (w *Worker) filmDurationMS(ctx context.Context, jobID int64, targetPath str
 }
 
 // applyTrim records the measured cut in the report and names it in the note.
-// Mode is kept from whatever produced the job (copy, a rule encode, a tempo
-// correction); a plain rule encode left the block nil, so it is materialised as
-// re-encoded. A fitting dub never reaches this, so its report is unchanged.
+// Mode is kept from whatever produced the job (a tempo correction, a rule
+// encode), with one correction: the ordinary one-plateau analysis reports
+// {Mode:"copy", Note:"copied untouched"} regardless of the rule this pass may
+// later match, so an encoded job must not keep that claim. A plain rule encode
+// left the block nil, and is materialised as re-encoded. A fitting dub never
+// reaches this, so its report is unchanged.
 func applyTrim(report *analyze.Report, trimmedMS int64, encoded bool) {
 	if report.Application == nil {
-		mode, note := "copy", "copied untouched"
+		report.Application = &analyze.Application{}
+	}
+	if report.Application.Mode == "" || (encoded && report.Application.Mode == "copy") {
 		if encoded {
-			mode, note = "re-encoded", "re-encoded"
+			report.Application.Mode = "re-encoded"
+			report.Application.Note = "re-encoded"
+		} else {
+			report.Application.Mode = "copy"
+			report.Application.Note = "copied untouched"
 		}
-		report.Application = &analyze.Application{Mode: mode, Note: note}
 	}
 	report.Application.TrimmedMS = trimmedMS
 	cut := fmt.Sprintf("trimmed %.3f s past the film", float64(trimmedMS)/1000)

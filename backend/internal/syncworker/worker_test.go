@@ -2164,6 +2164,123 @@ func TestProcessOnceFoldsTrimIntoARuleEncode(t *testing.T) {
 	}
 }
 
+// TestProcessOnceRuleEncodeTrimReplacesTheCopiedMode is the wrong-report case:
+// the ordinary one-plateau analysis reports {Mode:"copy", Note:"copied
+// untouched"} before a rule and a cut are applied, so a rule-encode + trim job
+// must not publish that copy note. The encode rewrote the track, and the report
+// must say so (ADR-0027).
+func TestProcessOnceRuleEncodeTrimReplacesTheCopiedMode(t *testing.T) {
+	r := newRig(t)
+	setAudioRules(t, r, `{"rules":[{"enabled":true,"when":{"source_codecs":["pcm_s16le"],"lang_iso2":"pl"},
+		"then":{"codec":"opus","bitrate_bps":96000,"channels":2}}]}`)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	report := offsetReport(2500)
+	report.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}
+
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{trimmedMS: 62500}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(tr.requests) != 1 {
+		t.Fatalf("Transcode calls = %d, want the rule's single pass", len(tr.requests))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil {
+		t.Fatalf("stored report has no application block: %s", rec.CheckpointsJSON)
+	}
+	if stored.Application.Mode != "re-encoded" {
+		t.Fatalf("application mode = %q, want re-encoded: the rule rewrote the track", stored.Application.Mode)
+	}
+	if got, want := stored.Application.Note, "re-encoded, trimmed 62.500 s past the film"; got != want {
+		t.Fatalf("application note = %q, want %q", got, want)
+	}
+	if strings.Contains(stored.Application.Note, "copied untouched") {
+		t.Fatalf("application note still claims a copy after an encode: %q", stored.Application.Note)
+	}
+	if stored.Application.TrimmedMS != 62500 {
+		t.Fatalf("trimmed_ms = %d, want 62500", stored.Application.TrimmedMS)
+	}
+}
+
+// TestProcessOnceTrimFailureFailsAtTrimStage: a failed lossless cut is a job
+// failure at stage trim, not a mux attempt. Nothing is published, the target
+// and the vault track stay byte-identical, and the existing cleanup still
+// removes the job staging (ADR-0027).
+func TestProcessOnceTrimFailureFailsAtTrimStage(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	audio := r.stage(t, jobID)
+	vaultPath := filepath.Join(filepath.Dir(r.target), "track.pl.mka")
+
+	targetBefore, err := os.ReadFile(r.target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	vaultBefore, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatalf("read vault track: %v", err)
+	}
+
+	var logs []string
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{trimErr: errors.New("ffmpeg: trim copy failed")}
+	w := newWorkerLogging(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, &fakeRescanner{},
+		func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux ran after a failed trim: %+v", mx.jobs)
+	}
+	if len(tr.requests) != 0 {
+		t.Fatalf("Transcode ran after a failed trim: %d requests", len(tr.requests))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "trim copy failed") {
+		t.Fatalf("job = %q/%q, want failed with the trim error", rec.Status, rec.ErrorMessage)
+	}
+	failedAtTrim := 0
+	for _, line := range logs {
+		if strings.Contains(line, fmt.Sprintf("job %d failed at trim", jobID)) {
+			failedAtTrim++
+		}
+	}
+	if failedAtTrim != 1 {
+		t.Fatalf("failure stage lines = %d in %v, want exactly one naming trim", failedAtTrim, logs)
+	}
+
+	targetAfter, err := os.ReadFile(r.target)
+	if err != nil {
+		t.Fatalf("re-read target: %v", err)
+	}
+	if string(targetBefore) != string(targetAfter) {
+		t.Fatal("target changed after a failed trim")
+	}
+	vaultAfter, err := os.ReadFile(vaultPath)
+	if err != nil {
+		t.Fatalf("re-read vault track: %v", err)
+	}
+	if string(vaultBefore) != string(vaultAfter) {
+		t.Fatal("vault track changed after a failed trim")
+	}
+	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("job staging should be cleaned after a trim failure, stat err = %v", err)
+	}
+}
+
 // TestProcessOnceSkipsTrimForPiecewise: a segmented render already tiles the
 // film (ADR-0020), so the worker neither probes the film nor offers a cut, and
 // the one encode carries no TrimMS.

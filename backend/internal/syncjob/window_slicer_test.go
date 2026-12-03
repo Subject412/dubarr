@@ -436,6 +436,23 @@ func TestWindowSlicerProbe(t *testing.T) {
 	if _, _, ok := failing.Failure(); ok {
 		t.Error("a failed probe entered the window failure map: it must stay a plan guard")
 	}
+
+	// The probe decode is gated by the same verifyWindow as any window: a 10 s
+	// file (2 s pre-roll + the 8 s probe) that is 10 ms short is frame-gate
+	// legal — the case that used to reach the analyser's one-sample echo check
+	// as a silent `decode` — while a half-length slice is refused. The echo
+	// slack in analyze.runProbeJob is calibrated against this gate.
+	const want = int64((WindowPrerollSec + probeLen) * windowSampleRate)
+	short := filepath.Join(t.TempDir(), "probe-short.wav")
+	writeFloatWAV(t, short, int(want-int64(0.01*windowSampleRate)), windowSampleRate)
+	if err := verifyWindow(short, want, windowSampleRate); err != nil {
+		t.Fatalf("a 10 ms-short 10 s probe is frame-gate legal, got %v", err)
+	}
+	half := filepath.Join(t.TempDir(), "probe-half.wav")
+	writeFloatWAV(t, half, int(want/2), windowSampleRate)
+	if err := verifyWindow(half, want, windowSampleRate); err == nil {
+		t.Fatal("a half-length probe passed the frame gate")
+	}
 }
 
 // TestDecodedSecondsCounter is the structural speed gate: a windowed job reads

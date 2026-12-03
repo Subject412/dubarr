@@ -2274,12 +2274,16 @@ func TestPiecewiseTwoDeletionsAreOK(t *testing.T) {
 		t.Fatalf("segments/boundaries = %d/%d, want 3/2: %+v",
 			len(rep.Piecewise.Segments), len(rep.Piecewise.Boundaries), rep.Piecewise.Segments)
 	}
-	if got := rep.Piecewise.Boundaries[0]; math.Abs(got.AtSec-180) > 1e-9 {
-		t.Fatalf("first boundary at %v s, want the true 180", got.AtSec)
+	first := rep.Piecewise.Boundaries[0]
+	if math.Abs(first.AtSec-180) > 1e-9 {
+		t.Fatalf("first boundary at %v s, want the true 180", first.AtSec)
 	}
 	second := rep.Piecewise.Boundaries[1]
 	if math.Abs(second.AtSec-420) > 5 {
 		t.Fatalf("second boundary at %v s, want 420 ± 5", second.AtSec)
+	}
+	if second.AtSec < 418 || second.AtSec > 420 {
+		t.Fatalf("second boundary at %v s, want the live schedule's 418–420", second.AtSec)
 	}
 	if second.UncertaintySec > fineJoinSafeSec {
 		t.Fatalf("second uncertainty = %v s, want ≤ %v", second.UncertaintySec, fineJoinSafeSec)
@@ -2300,12 +2304,12 @@ func TestPiecewiseTwoDeletionsAreOK(t *testing.T) {
 	// The plan tiles the film around the refined joins: concat needs each
 	// segment to start where the previous one ends and the last to reach 600.
 	segments := rep.Piecewise.Segments
-	if segments[0].StartSec != 0 || segments[0].EndSec != 180 {
-		t.Fatalf("first segment = %v..%v, want 0..180", segments[0].StartSec, segments[0].EndSec)
+	if segments[0].StartSec != 0 || segments[0].EndSec != first.AtSec {
+		t.Fatalf("first segment = %v..%v, want 0..%v", segments[0].StartSec, segments[0].EndSec, first.AtSec)
 	}
-	if segments[1].StartSec != 180 || segments[1].EndSec != second.AtSec {
-		t.Fatalf("second segment = %v..%v, want 180..%v",
-			segments[1].StartSec, segments[1].EndSec, second.AtSec)
+	if segments[1].StartSec != first.AtSec || segments[1].EndSec != second.AtSec {
+		t.Fatalf("second segment = %v..%v, want %v..%v",
+			segments[1].StartSec, segments[1].EndSec, first.AtSec, second.AtSec)
 	}
 	if segments[2].StartSec != second.AtSec || segments[2].EndSec != 600 {
 		t.Fatalf("third segment = %v..%v, want %v..600",

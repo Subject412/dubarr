@@ -194,9 +194,16 @@ No `cmd/dubarr` edit: the film probe is a method on the already-injected
 
 ## Phases
 
-Each phase is one coder unit, one package (Phase 3 is the integration unit and
-names its two contract-only edits), green on its own, and lands on its own
-branch. Phases 1 and 2 add unused API; nothing changes behaviour until Phase 3.
+Each phase is still one coder unit, one package (Phase 3 is the integration unit
+with its two contract-only edits). **Phase 1 is green on its own**: it adds the
+trim primitives and the `atrim` fold, nothing calls them yet, and
+`go test ./internal/transcode/...` passes. **Phases 2 and 3 land on the same
+branch and are verified together**, because the post-mux growth guard is
+always-on in replace mode: it changes runtime behaviour as soon as it is wired,
+and `syncworker.TestProcessOnceRunsRealExecuteMuxRescanChain` stays red until
+Phase 3 wires the trim and updates that fixture. The branch, not the phase, is
+the gate — `cd backend && go build ./cmd/dubarr && go test ./... && go vet ./...`
+must be green before merge.
 
 ### Phase 1 — `transcode`: the lossless cut and the single-pass fold
 

@@ -86,9 +86,13 @@ type TrimResult struct {
 	Path     string
 	Codec    string
 	Channels int
-	// BeforeMS/AfterMS are the measured input and output lengths.
+	// BeforeMS/AfterMS are the input and output lengths.
 	BeforeMS int64
 	AfterMS  int64
+	// SourceMS is the input length measured by the probe TrimCopy performs
+	// itself. A reported trim must be derived from it rather than from
+	// BeforeMS, which callers may fill from a requested or stale length.
+	SourceMS int64
 	// Trimmed reports whether a cut was applied.
 	Trimmed bool
 	// Command is the exact ffmpeg argv (including argv[0]) for job logs; nil
@@ -132,6 +136,7 @@ func (t *Transcoder) TrimCopy(ctx context.Context, req TrimRequest) (TrimResult,
 			Channels: src.Channels,
 			BeforeMS: src.DurationMS,
 			AfterMS:  src.DurationMS,
+			SourceMS: src.DurationMS,
 		}, nil
 	}
 
@@ -182,6 +187,7 @@ func (t *Transcoder) TrimCopy(ctx context.Context, req TrimRequest) (TrimResult,
 		Channels: got.Channels,
 		BeforeMS: src.DurationMS,
 		AfterMS:  got.DurationMS,
+		SourceMS: src.DurationMS,
 		Trimmed:  true,
 		Command:  append([]string{ffmpeg}, args...),
 	}, nil

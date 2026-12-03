@@ -803,7 +803,7 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 		}
 		if res.Trimmed {
 			audio = res.Path
-			trimmedMS = res.BeforeMS - res.AfterMS
+			trimmedMS = res.SourceMS - res.AfterMS
 		}
 	}
 	if trimmedMS > 0 {

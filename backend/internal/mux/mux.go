@@ -331,7 +331,8 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 	if job.FilmDurationMS > 0 {
 		got, probeErr := m.FilmDurationMS(ctx, workCopy)
 		if probeErr != nil {
-			return Result{}, fmt.Errorf("%w: film duration of %s: %v", ErrTool, filepath.Base(workCopy), probeErr)
+			// FilmDurationMS already wraps ErrTool; add the job context once.
+			return Result{}, fmt.Errorf("mux: film duration of %s: %w", filepath.Base(workCopy), probeErr)
 		}
 		switch {
 		case got == 0:
@@ -392,15 +393,18 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 	if err := m.validatePublished(ctx, probeBin, temp, beforeAudio); err != nil {
 		return Result{}, err
 	}
-	// ADR-0027: a publish never grows the container it replaces. Growth is a
-	// property of the container, so the comparison uses format.duration on both
-	// sides rather than the picture's clock. It runs even when
-	// Job.FilmDurationMS is 0, because the guard must not depend on the
-	// worker's arithmetic; when either side states no duration the comparison
-	// has no operand and is skipped. A refusal is a hard failure: the temp and
-	// the staging go, the target is untouched.
-	if err := m.checkContainerGrowth(ctx, probeBin, workCopy, temp); err != nil {
-		return Result{}, err
+	// ADR-0027: a publish never grows the container it replaces. Separate mode
+	// replaces nothing (ADR-0011), so this bound applies to replace mode only;
+	// there it runs even when Job.FilmDurationMS is 0, because the guard must
+	// not depend on the worker's arithmetic. Growth is a property of the
+	// container, so the comparison uses format.duration on both sides rather
+	// than the picture's clock. When either side states no duration the
+	// comparison has no operand and is skipped. A refusal is a hard failure:
+	// the temp and the staging go, the target is untouched.
+	if mode == OutputModeReplace {
+		if err := m.checkContainerGrowth(ctx, probeBin, workCopy, temp); err != nil {
+			return Result{}, err
+		}
 	}
 
 	// ADR-0018: publish only over the file this call actually copied. A mux
@@ -761,10 +765,12 @@ func (m *Muxer) validatePublished(ctx context.Context, bin, path string, beforeA
 // an overlong audio track reports an inflated format.duration, while its video
 // stream duration and its video packets still describe the film. Audio packets
 // are excluded by -select_streams v:0, so legacy overhang cannot move the
-// result. 0 with a nil error means none of the three stated a length; a probe
-// invocation or decode failure is reported as an error. The packet pass reads
-// the file sequentially without decoding, the same order of I/O as the
-// Copy-on-Work copy the mux already makes.
+// result. 0 with a nil error means none of the three stated a length. A probe
+// invocation or decode failure wraps [ErrTool], so a caller probing a file
+// directly (the sync worker, before it muxes) can classify a tool quirk
+// without inspecting strings. The packet pass reads the file sequentially
+// without decoding, the same order of I/O as the Copy-on-Work copy the mux
+// already makes.
 func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) {
 	bin := m.ffprobePath
 	if bin == "" {
@@ -777,7 +783,7 @@ func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) 
 	out, err := m.probe(ctx, bin, "-v", "error",
 		"-show_entries", "stream=codec_type,duration:format=duration", "-of", "json", path)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: film duration of %s: %v", ErrTool, path, err)
 	}
 	var meta struct {
 		Streams []struct {
@@ -789,7 +795,7 @@ func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) 
 		} `json:"format"`
 	}
 	if err := json.Unmarshal(out, &meta); err != nil {
-		return 0, fmt.Errorf("decode ffprobe output: %v", err)
+		return 0, fmt.Errorf("%w: decode film duration of %s: %v", ErrTool, path, err)
 	}
 	containerMS, containerOK := parseSeconds(meta.Format.Duration)
 
@@ -814,7 +820,7 @@ func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) 
 	out, err = m.probe(ctx, bin, "-v", "error", "-select_streams", "v:0",
 		"-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: video packet timeline of %s: %v", ErrTool, path, err)
 	}
 	if ms, ok := packetSpanMS(out); ok {
 		return ms, nil
@@ -863,7 +869,9 @@ func (m *Muxer) containerDurationMS(ctx context.Context, bin, path string) (int6
 }
 
 // checkContainerGrowth enforces the invariant that a publish never grows the
-// container it replaces (ADR-0027). It compares container durations, because
+// container it replaces (ADR-0027). It is called for replace mode only:
+// separate mode publishes beside the target and replaces nothing, so there is
+// no invariant to enforce (ADR-0011). It compares container durations, because
 // growth is a property of the container rather than of the picture, and fails
 // with [ErrOverlong] when after is more than containerGrowthToleranceMS longer
 // than before. A container that states no duration on either side leaves the

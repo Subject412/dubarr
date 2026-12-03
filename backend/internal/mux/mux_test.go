@@ -2021,3 +2021,58 @@ func TestMuxPublishesAFilmSizedTrack(t *testing.T) {
 		t.Errorf(".bak created by a film-sized publish: %v", err)
 	}
 }
+
+// TestFilmDurationMSWrapsProbeFailuresInErrTool pins the classification the
+// sync worker relies on when it probes directly: a failed invocation and an
+// undecodable reply are both ErrTool, with the path kept in the detail.
+func TestFilmDurationMSWrapsProbeFailuresInErrTool(t *testing.T) {
+	cases := map[string]func(context.Context, string, ...string) ([]byte, error){
+		"invocation failure": func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("probe exploded"), errors.New("exit status 1")
+		},
+		"decode failure": func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("not json at all"), nil
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := New(Dependencies{FfprobePath: "ffprobe", Run: run})
+			_, err := m.FilmDurationMS(context.Background(), "film.mkv")
+			if !errors.Is(err, ErrTool) {
+				t.Fatalf("FilmDurationMS error = %v, want ErrTool", err)
+			}
+			if !strings.Contains(err.Error(), "film.mkv") {
+				t.Errorf("error %q should keep the path detail", err)
+			}
+		})
+	}
+}
+
+// TestSeparateModeSkipsTheGrowthGuard pins the mode asymmetry: separate mode
+// replaces nothing, so a long deliverable is not "growth of the container it
+// replaces" (ADR-0027, ADR-0011). The same +5000 sync that makes replace mode
+// return ErrOverlong publishes here, and the library target is untouched.
+func TestSeparateModeSkipsTheGrowthGuard(t *testing.T) {
+	h := newHarness(t)
+	job, _, dest := h.separateHarness(t)
+	job.SyncOffsetMS = 5000
+	targetHash := sha256File(t, h.target)
+
+	res, err := New(Dependencies{}).Mux(context.Background(), job)
+	if err != nil {
+		t.Fatalf("separate-mode Mux: %v, want a publish (the growth bound does not apply)", err)
+	}
+	if res.OutputPath != dest {
+		t.Fatalf("OutputPath = %q, want %q", res.OutputPath, dest)
+	}
+	if got := sha256File(t, h.target); got != targetHash {
+		t.Errorf("target hash = %s, want unchanged %s", got, targetHash)
+	}
+	if got := probeContainerDurationMS(t, dest); got <= 10000 {
+		t.Errorf("deliverable container = %d ms, want the real ~11000 ms operand the guard must ignore", got)
+	}
+	if _, ok := findAudio(probeFile(t, dest), "pl", "Polish"); !ok {
+		t.Errorf("no pl/Polish track in %+v", audioStreams(probeFile(t, dest)))
+	}
+	noTempsLeft(t, dest)
+}

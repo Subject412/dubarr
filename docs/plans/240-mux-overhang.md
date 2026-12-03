@@ -467,7 +467,10 @@ Tests:
     `.dubarr.mkv` in `output_dir` is ≤ 40.25 s.
 - Existing `integration_test.go` (`:101`): its 30 s target, 30 s dub and ~+1200
   offset now exercise the copy trim for real; extend the decoded report struct
-  with `Application.TrimmedMS` and assert it is ~1200 (1100..1300).
+  with `Application.TrimmedMS` and assert it lies in
+  `1200 − TrimToleranceMS .. 1300` (950..1300): a stream copy cuts on a packet
+  boundary, so the measured delta can land up to the tolerance below the ideal
+  1200 (CI measured 1072 on ubuntu's ffmpeg, 1200 locally).
 - Frontend: `it('reports how much of the dub was trimmed past the film (#240)')`
   (a job with `application.trimmed_ms: 62500` shows `sync-trimmed` with
   `62.5 s`) and `it('says nothing about trimming when the dub fitted')`.

@@ -1015,6 +1015,31 @@ func TestResidualDriftThreePointsAreNotEnough(t *testing.T) {
 	}
 }
 
+// TestResidualDriftCleanThreePointsAreNotEnough pins the four-point floor on a
+// run the residual gate has no reason to refuse: the three points sit exactly
+// on their line (R² = 1, residual 0), so only the sample-size rule can skip
+// them. With a three-point floor this run is reported as the 4.0 ms/s drift it
+// looks like — the number a single bad end point would later manufacture there.
+func TestResidualDriftCleanThreePointsAreNotEnough(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := driftCheckpoints(0, 45, 5, 1000, 0, 0.9)
+	cps = append(cps, driftCheckpoints(1500, 45, 3, 2000, 4.0, 0.9)...)
+
+	// Fixture guard: the run is a textbook drift, so it is the floor and not
+	// the residual gate that has to refuse it.
+	if fit := globalFit(cps[5:], DefaultThresholds); fit.Shape != ShapeDrift || fit.MaxResidualMS > 1e-9 {
+		t.Fatalf("cleaned run = (%q, residual %v ms), want a drift on its line: the fixture is not clean",
+			fit.Shape, fit.MaxResidualMS)
+	}
+
+	if slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds); ok {
+		t.Fatalf("ResidualDrift() = (%v, %d, true), want false: three points are not a sample", slope, segment)
+	}
+}
+
 // TestResidualDriftRejectsPoisonedEndpoint: the residual is what convicts a
 // poisoned end point the slope alone would let through. R² is taken about zero,
 // so a large absolute offset keeps it near 1 even for a line the end point has

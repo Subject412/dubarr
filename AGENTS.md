@@ -51,7 +51,7 @@ Anything with phases — a sync job, an import queue row, a vault organise run �
 - Subagents: no system installs, no destructive commands, no `git push`, no protected-file edits.
 
 ## Subagent tooling
-A subagent's allowed edit paths, shell commands and child agents are its `permissions:` block in `.opencode/agents/<agent>.md` (for `explore`, `.opencode/opencode.json`). `.opencode/TOOLBOX.md` lists what is installed, not what is permitted — read both before briefing a command.
+The harness is local-only: `.opencode/` is ignored by git and not versioned, so a clone carries none of it and the pipeline above runs only where the operator's harness sits beside the checkout. Where it is present, a subagent's allowed edit paths, shell commands and child agents are its `permissions:` block in `.opencode/agents/<agent>.md` (for `explore`, `.opencode/opencode.json`). `.opencode/TOOLBOX.md` lists what is installed, not what is permitted — read both before briefing a command.
 
 - The orchestrator reads the target agent's permission block before writing a brief, and names the tools the slice actually needs.
 - A refused command is reported back as `BLOCKED: <command> — <error>`, with the rule that refused it; never retried as a variant, never worked around, never delegated to another agent.

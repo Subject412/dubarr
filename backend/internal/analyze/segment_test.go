@@ -679,6 +679,268 @@ func TestJoinAnchor(t *testing.T) {
 	}
 }
 
+// TestBuildSegmentsAcceptsTwoDeletions is the live twocuts20 fixture: 20 s
+// removed at 180 s and at 420 s on a 600 s film. Every checkpoint is above the
+// quality floor, so nothing is dropped and the DP finds the three plateaus. The
+// tail run's three kept centres span 90 s, but the film it will render is
+// 547.5 − 405 = 142.5 s — above the shipped 120 s — so the plan must survive at
+// the coarse 405 s join. (Moving that join to the true 420 s is fine join
+// placement, a separate unit; this test pins the coarse plan.)
+//
+// The surviving join evidence must mark the 405 s join triggerable: not
+// excused, no gap, a positive step, and the one-step anchor uncertainty.
+func TestBuildSegmentsAcceptsTwoDeletions(t *testing.T) {
+	windows, err := PlanWindowsEvery(filmTiming(600), 45, 60)
+	if err != nil {
+		t.Fatalf("PlanWindowsEvery: %v", err)
+	}
+	if len(windows) != 12 {
+		t.Fatalf("windows = %d, want the lab's 12", len(windows))
+	}
+	if got := windowCentreSec(windows[9]); got != 427.5 {
+		t.Fatalf("window 9 centre = %v s, want 427.5: the fixture must bracket the 420 s cut", got)
+	}
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, 19642.125, 19672.125,
+		19670.5, 19672.125, 19671.5, 39672.25, 39664.75, 39664.5,
+	}
+	qualities := []float64{
+		0.367, 0.423, 0.429, 0.334, 0.418, 0.174,
+		0.505, 0.179, 0.228, 0.204, 0.392, 0.275,
+	}
+	for i, q := range qualities {
+		if q < DefaultThresholds.LowQuality {
+			t.Fatalf("quality %d = %v, want above the floor %v: twocuts20 drops no point",
+				i, q, DefaultThresholds.LowQuality)
+		}
+	}
+
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	if pw.RejectedReason != "" {
+		t.Fatalf("rejected: %q (segments %+v)", pw.RejectedReason, pw.Segments)
+	}
+	if len(pw.Segments) != 3 || len(pw.Boundaries) != 2 {
+		t.Fatalf("segments/boundaries = %d/%d, want 3/2: %+v",
+			len(pw.Segments), len(pw.Boundaries), pw.Segments)
+	}
+	// The coarse joins are the midpoints of the kept flanks: 157.5/202.5 and
+	// 382.5/427.5. 405 is not the true 420 s cut, and this unit does not move it.
+	if pw.Boundaries[0].AtSec != 180 || pw.Boundaries[1].AtSec != 405 {
+		t.Fatalf("boundaries = %v/%v s, want the coarse 180/405",
+			pw.Boundaries[0].AtSec, pw.Boundaries[1].AtSec)
+	}
+	if pw.Boundaries[0].UncertaintySec != 22.5 || pw.Boundaries[1].UncertaintySec != 22.5 {
+		t.Fatalf("uncertainties = %v/%v s, want 22.5/22.5",
+			pw.Boundaries[0].UncertaintySec, pw.Boundaries[1].UncertaintySec)
+	}
+	if pw.Segments[0].Points != 4 || pw.Segments[1].Points != 5 || pw.Segments[2].Points != 3 {
+		t.Fatalf("points = %d/%d/%d, want 4/5/3",
+			pw.Segments[0].Points, pw.Segments[1].Points, pw.Segments[2].Points)
+	}
+	segments := []float64{-332.25, 19671.5, 39664.75}
+	for k, want := range segments {
+		if got := pw.Segments[k].OffsetMS; math.Abs(got-want) > 1e-9 {
+			t.Fatalf("segment %d offset = %v ms, want %v", k, got, want)
+		}
+	}
+
+	// The evidence Unit 2 reads: one entry per surviving boundary, aligned with
+	// Boundaries, stating the flanks the join sits between.
+	if len(pw.joins) != len(pw.Boundaries) {
+		t.Fatalf("join evidence = %d, want %d (one per surviving boundary)",
+			len(pw.joins), len(pw.Boundaries))
+	}
+	second := pw.joins[1]
+	if second.excused || second.gap != 0 {
+		t.Fatalf("405 s join evidence = %+v, want it not excused and gap-free", second)
+	}
+	if second.leftCenter != 382.5 || second.rightCenter != 427.5 {
+		t.Fatalf("405 s join flanks = %v/%v s, want 382.5/427.5",
+			second.leftCenter, second.rightCenter)
+	}
+	if second.leftOffset != 19671.5 || second.rightOffset != 39672.25 {
+		t.Fatalf("405 s join offsets = %v/%v ms, want 19671.5/39672.25",
+			second.leftOffset, second.rightOffset)
+	}
+	if second.rightOffset-second.leftOffset <= 0 {
+		t.Fatalf("405 s join step = %v ms, want a positive deletion step",
+			second.rightOffset-second.leftOffset)
+	}
+	for k := range pw.joins {
+		if (pw.joins[k].rightCenter-pw.joins[k].leftCenter)/2 != pw.Boundaries[k].UncertaintySec {
+			t.Fatalf("join %d evidence flanks disagree with boundary uncertainty %v",
+				k, pw.Boundaries[k].UncertaintySec)
+		}
+	}
+	// The first join is triggerable too: a 20 s deletion over a clean pair.
+	if first := pw.joins[0]; first.excused || first.gap != 0 || first.rightOffset-first.leftOffset <= 0 {
+		t.Fatalf("180 s join evidence = %+v, want a positive gap-free deletion", first)
+	}
+}
+
+// TestBuildSegmentsNamesAShortSide pins the length rule's measurement and its
+// wording: a side is the film between its neighbouring joins, and the refusal
+// names which side is short. MinSegmentSec is raised to 200 s so a genuine
+// 135 s middle segment stays genuinely short; at the shipped 120 s the same
+// island is a real segment (pinned by twocuts20's 142.5 s tail).
+func TestBuildSegmentsNamesAShortSide(t *testing.T) {
+	policy := DefaultPiecewisePolicy()
+	policy.MinSegmentSec = 200
+	const points = 30
+	before := make([]float64, points)
+	for i := 0; i <= 2; i++ {
+		before[i] = 2500
+	}
+	after := make([]float64, points)
+	for i := 14; i <= 16; i++ {
+		after[i] = 2500
+	}
+	// Eight points at 15/20 put the split at 62.5 s with the film end at 125 s:
+	// both rendered sides are 62.5 s, shorter than 200 s.
+	both := make([]float64, 8)
+	for i := 4; i < 8; i++ {
+		both[i] = 2500
+	}
+	cases := []struct {
+		name    string
+		grid    []Window
+		offsets []float64
+		want    string
+	}{
+		{
+			name:    "the side before the boundary",
+			grid:    denseGrid(points, 45, 60),
+			offsets: before,
+			want:    "the side before the boundary is shorter than 200 s of film",
+		},
+		{
+			name:    "the side after the boundary",
+			grid:    denseGrid(points, 45, 60),
+			offsets: after,
+			want:    "the side after the boundary is shorter than 200 s of film",
+		},
+		{
+			name:    "both sides",
+			grid:    denseGrid(8, 15, 20),
+			offsets: both,
+			want:    "both sides are shorter than 200 s of film",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pw := BuildSegments(tc.grid, tc.offsets, flatQualities(len(tc.grid), 0.9), policy, DefaultThresholds)
+			if !strings.Contains(pw.RejectedReason, tc.want) {
+				t.Fatalf("rejected_reason = %q, want it to contain %q", pw.RejectedReason, tc.want)
+			}
+			if strings.Contains(pw.RejectedReason, "one side") {
+				t.Fatalf("rejected_reason = %q, want the side named", pw.RejectedReason)
+			}
+		})
+	}
+}
+
+// TestBuildSegmentsNamesASparseSide keeps the length rule from swallowing the
+// evidence rule: the two-point island is 90 s of film at a 30 s floor, so it is
+// long enough, and the point count — naming the after side — is what refuses it.
+func TestBuildSegmentsNamesASparseSide(t *testing.T) {
+	const points = 30
+	offsets := make([]float64, points)
+	for i := 14; i <= 15; i++ {
+		offsets[i] = 2500
+	}
+	policy := DefaultPiecewisePolicy()
+	policy.MinSegmentSec = 30
+
+	pw := BuildSegments(denseGrid(points, 45, 60), offsets, flatQualities(points, 0.9), policy, DefaultThresholds)
+	want := "the side after the boundary has fewer than three checkpoints"
+	if !strings.Contains(pw.RejectedReason, want) {
+		t.Fatalf("rejected_reason = %q, want it to contain %q", pw.RejectedReason, want)
+	}
+	if strings.Contains(pw.RejectedReason, "one side") {
+		t.Fatalf("rejected_reason = %q, want the side named", pw.RejectedReason)
+	}
+}
+
+// TestBuildSegmentsKeepsTheSecondBoundaryAfterAMerge pins the join-position
+// invariant: the first join (a 135 s middle at a 200 s floor) merges away, and
+// the surviving second join keeps the position its rule checked — the midpoint
+// of raw 16 and 17, 772.5 s — not a position recomputed after the merge.
+func TestBuildSegmentsKeepsTheSecondBoundaryAfterAMerge(t *testing.T) {
+	const points = 30
+	offsets := make([]float64, points)
+	for i := 14; i <= 16; i++ {
+		offsets[i] = 2500
+	}
+	for i := 17; i < points; i++ {
+		offsets[i] = 5000
+	}
+	policy := DefaultPiecewisePolicy()
+	policy.MinSegmentSec = 200
+
+	pw := BuildSegments(denseGrid(points, 45, 60), offsets, flatQualities(points, 0.9), policy, DefaultThresholds)
+	if len(pw.Segments) != 2 || len(pw.Boundaries) != 1 {
+		t.Fatalf("segments/boundaries = %d/%d, want 2/1: the first join merges away (%+v)",
+			len(pw.Segments), len(pw.Boundaries), pw.Segments)
+	}
+	if got := pw.Boundaries[0].AtSec; got != 772.5 {
+		t.Fatalf("surviving boundary at %v s, want 772.5: the precomputed join position", got)
+	}
+	if got := []int{pw.Segments[0].Points, pw.Segments[1].Points}; got[0] != 17 || got[1] != 13 {
+		t.Fatalf("points = %v, want 17/13 after the merge", got)
+	}
+	if pw.RejectedReason == "" {
+		t.Fatal("rejected_reason is empty: the short first join must still be reported")
+	}
+	var at float64
+	if _, err := fmt.Sscanf(pw.RejectedReason, "boundary at %f s", &at); err != nil {
+		t.Fatalf("rejected_reason = %q, want it to open with the boundary's time: %v", pw.RejectedReason, err)
+	}
+	if got := math.Abs(at - 637.5); got > 1e-9 {
+		t.Fatalf("rejected_reason names %v s, want the merged first join at 637.5 s", at)
+	}
+}
+
+// TestBuildSegmentsRefusesATwoCutFilmWithAShortMiddle is the live twocuts15
+// fixture: 15 s removed at 270 s and at 315 s, so the middle segment is 45 s of
+// film. It is genuinely shorter than 120 s, so the plan stays refused — the
+// coarse length rule refuses it before any probe could be spent — and the reason
+// names the short side, not the one-point middle's symptom.
+func TestBuildSegmentsRefusesATwoCutFilmWithAShortMiddle(t *testing.T) {
+	windows, err := PlanWindowsEvery(filmTiming(600), 45, 60)
+	if err != nil {
+		t.Fatalf("PlanWindowsEvery: %v", err)
+	}
+	if len(windows) != 12 {
+		t.Fatalf("windows = %d, want the lab's 12", len(windows))
+	}
+	if got := windowCentreSec(windows[6]); got != 292.5 {
+		t.Fatalf("window 6 centre = %v s, want 292.5: the fixture must straddle the 270 s join", got)
+	}
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+		14670.5, 29672.125, 29671.5, 29642, 29664.625, 29667.375,
+	}
+	qualities := []float64{
+		0.367, 0.423, 0.429, 0.343, 0.544, 0.385,
+		0.265, 0.207, 0.235, 0.208, 0.264, 0.223,
+	}
+	for i, q := range qualities {
+		if q < DefaultThresholds.LowQuality {
+			t.Fatalf("quality %d = %v, want above the floor %v: twocuts15 drops no point",
+				i, q, DefaultThresholds.LowQuality)
+		}
+	}
+
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	if len(pw.Segments) != 2 {
+		t.Fatalf("segments = %d, want the 2 surviving runs (%+v)", len(pw.Segments), pw.Segments)
+	}
+	const want = "boundary at 270.0 s is not confident enough (the side after the boundary is shorter than 120 s of film)"
+	if pw.RejectedReason != want {
+		t.Fatalf("rejected_reason = %q, want %q", pw.RejectedReason, want)
+	}
+}
+
 // TestBuildSegmentsDroppedPointOffAJoinStaysDropped is invariant 4: the fix
 // excuses a straddler at a join, never re-admits a low-quality point to the DP.
 // The outlier here is away from any boundary, so the plan stays one segment; if
@@ -706,18 +968,23 @@ func TestBuildSegmentsDroppedPointOffAJoinStaysDropped(t *testing.T) {
 	}
 }
 
-// TestBuildSegmentsMergesShortRuns: a three-point island is a measurement
-// accident far more often than an edit, so MinSegmentSec merges it away.
+// TestBuildSegmentsMergesShortRuns: a three-point island at the shipped grid
+// measures 135 s of film, so the default 200 s floor is what makes it a
+// measurement accident rather than an edit here. At the shipped 120 s the same
+// island is a real segment — that is the corrected meaning of the rule, pinned
+// by twocuts20's 142.5 s tail.
 func TestBuildSegmentsMergesShortRuns(t *testing.T) {
 	const points = 30
 	offsets := make([]float64, points)
 	for i := 14; i <= 16; i++ {
 		offsets[i] = 2500
 	}
-	pw := BuildSegments(denseGrid(points, 45, 60), offsets, flatQualities(points, 0.9), DefaultPiecewisePolicy(), DefaultThresholds)
+	policy := DefaultPiecewisePolicy()
+	policy.MinSegmentSec = 200
+	pw := BuildSegments(denseGrid(points, 45, 60), offsets, flatQualities(points, 0.9), policy, DefaultThresholds)
 	if len(pw.Segments) != 1 {
-		t.Fatalf("segments = %d, want 1: a %v s island is shorter than min_segment_sec (%v s)",
-			len(pw.Segments), 2*45.0, DefaultPiecewisePolicy().MinSegmentSec)
+		t.Fatalf("segments = %d, want 1: a 135 s island is shorter than min_segment_sec (%v s)",
+			len(pw.Segments), policy.MinSegmentSec)
 	}
 	if pw.Segments[0].Points != points {
 		t.Fatalf("merged segment covers %d points, want %d", pw.Segments[0].Points, points)

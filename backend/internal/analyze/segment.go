@@ -98,6 +98,12 @@ const (
 const (
 	reasonTooFewPoints  = "too few confident checkpoints"
 	boundaryUnconfident = "boundary at %.1f s is not confident enough (%s)"
+
+	// The two sides of a boundary, in film order. A refusal names the side it
+	// is about and the reason is measured per side; "one side" left the
+	// operator guessing which half of the film the plan could not stand behind.
+	sideBefore = "the side before the boundary"
+	sideAfter  = "the side after the boundary"
 )
 
 // DefaultPiecewisePolicy is the documented default of the sync.strategy.piecewise
@@ -205,6 +211,12 @@ type Piecewise struct {
 	// report instead of the step it removed. Unexported because it is derived
 	// data, not part of the stored shape ([classify] reads it directly).
 	maxResidualMS float64
+
+	// joins is the evidence behind each surviving boundary, aligned with
+	// Boundaries: the raw flanks the join sits between, the gap, and the
+	// confident offsets either side. Unexported because it is what fine join
+	// placement reads, not part of the stored shape.
+	joins []joinEvidence
 }
 
 // accepted reports whether the segmentation is a plan the job can use: nothing
@@ -306,14 +318,14 @@ type pointRun struct {
 //  2. the DP picks the cheapest split points, each new segment paying
 //     SplitPenaltyMS²;
 //  3. more than MaxSegments candidates are merged cheapest-split-first;
-//  4. a boundary survives only if both sides carry at least three points and
-//     MinSegmentSec of film, the medians differ by at least th.MinStepMS(), and
-//     the join is measured: a single unreadable checkpoint straddling it is
-//     excused when the confident flanks themselves disagree by that step and the
-//     straddler attaches to one side within SplitPenaltyMS — which also places
-//     the join on the straddler's side. A gap of two or more points still
-//     merges, as does an ambiguous straddler. Anything else merges the two runs
-//     and records why;
+//  4. a boundary survives only if the film between the neighbouring joins is at
+//     least MinSegmentSec on both sides, each side still carries at least three
+//     points, the medians differ by at least th.MinStepMS(), and the join is
+//     measured: a single unreadable checkpoint straddling it is excused when the
+//     confident flanks themselves disagree by that step and the straddler
+//     attaches to one side within SplitPenaltyMS — which also places the join on
+//     the straddler's side. A gap of two or more points still merges, as does an
+//     ambiguous straddler. Anything else merges the two runs and records why;
 //  5. a plan left with a single run is not a rejection: it is the ordinary
 //     constant-offset job, reported as one segment and no boundaries.
 //
@@ -358,31 +370,33 @@ func BuildSegments(windows []Window, offsets, qualities []float64, p PiecewisePo
 		return out
 	}
 
-	x := make([]float64, len(kept)) // film position of the point, in target seconds
-	y := make([]float64, len(kept)) // its offset, in milliseconds
 	// The raw centres: a join's position is stated on the same grid the
 	// straddler (which is not kept) and the kept edges share.
 	xRaw := make([]float64, n)
 	for i := 0; i < n; i++ {
 		xRaw[i] = windowCentreSec(windows[i])
 	}
+	y := make([]float64, len(kept)) // the kept offsets, in milliseconds
 	for k, i := range kept {
-		x[k] = windowCentreSec(windows[i])
 		y[k] = offsets[i]
 	}
+	// The end of the last planned window is a lower bound on the film's
+	// duration — [BuildSegments] is never handed the film length — so the last
+	// side is never overestimated, only, conservatively, refused.
+	filmEnd := windows[n-1].FilmStartSec + windows[n-1].LenSec
 
 	runs := capRuns(cheapestRuns(segmentCosts(y), p.SplitPenaltyMS*p.SplitPenaltyMS), y, p.MaxSegments)
-	runs, rejected := confidentRuns(runs, x, y, xRaw, kept, offsets, p, th)
+	runs, joins, rejected := confidentRuns(runs, y, xRaw, kept, offsets, filmEnd, p, th)
 	if rejected != "" {
 		out.RejectedReason = rejected
 	}
+	out.joins = joins
 
-	out.Boundaries = make([]Boundary, 0, len(runs))
-	for k := 0; k+1 < len(runs); k++ {
-		anchor := joinAnchorFor(runs[k], runs[k+1], y, kept, offsets, p, th)
+	out.Boundaries = make([]Boundary, 0, len(joins))
+	for k, j := range joins {
 		out.Boundaries = append(out.Boundaries, Boundary{
-			AtSec:          (xRaw[anchor.left] + xRaw[anchor.right]) / 2,
-			UncertaintySec: (xRaw[anchor.right] - xRaw[anchor.left]) / 2,
+			AtSec:          joinAt(j),
+			UncertaintySec: (j.rightCenter - j.leftCenter) / 2,
 			StepMS:         runs[k+1].median - runs[k].median,
 		})
 	}
@@ -548,6 +562,25 @@ type joinAnchor struct {
 	excused     bool
 }
 
+// joinEvidence is the measurement one surviving boundary rests on: the two raw
+// checkpoint centres the join sits between (its position is their midpoint), the
+// unreadable checkpoints the gap held and whether the lone straddler was
+// excused, and the offsets of the last left-flank and first right-flank
+// checkpoints. It is carried so fine join placement can decide, per join,
+// whether the coarse midpoint is good enough to render.
+type joinEvidence struct {
+	leftCenter  float64
+	rightCenter float64
+	gap         int
+	excused     bool
+	leftOffset  float64
+	rightOffset float64
+}
+
+// joinAt is the position a join's two raw anchor centres state: the midpoint,
+// exactly what the report writes as [Boundary.AtSec].
+func joinAt(j joinEvidence) float64 { return (j.leftCenter + j.rightCenter) / 2 }
+
 // joinAnchorFor reads the evidence around one candidate join. a and b are the
 // DP's adjacent runs, y is the kept offsets (indexed by kept position) and
 // offsets is the raw array; the callers map left/right through the raw window
@@ -598,7 +631,23 @@ func joinAnchorFor(a, b pointRun, y []float64, kept []int,
 }
 
 // confidentRuns applies the boundary rules and merges every boundary they
-// refuse, returning the surviving runs and the first rejection it had to state.
+// refuse, returning the surviving runs, one [joinEvidence] per surviving
+// boundary and the first rejection it had to state.
+//
+// A side is measured as the film the render will produce on it — not as the
+// distance between the run's outer centres. With a 60 s window on a 45 s step a
+// three-point run's centres span 90 s while its two steps and window cover
+// 150 s, and a deletion's join sits between two confident windows whose midpoint
+// is not the edit. The measurement is therefore between joins: from this join's
+// position to the previous surviving join (0 for the first, exactly where
+// [Piecewise.tileToFilm] starts the first segment) and to the next surviving
+// join (the end of the last planned window for the last one, a lower bound on
+// the film's duration). It runs before the point-count rule so a genuinely
+// short side is reported as short rather than by the symptom of its evidence.
+//
+// The join positions are measured once, from the raw flanks. A merge on either
+// side leaves the other flank alone, so every surviving join keeps the position
+// its rule checked and the report states — the two cannot drift.
 //
 // The confidence rule is [joinAnchorFor]'s: a join whose gap holds exactly one
 // unreadable checkpoint is judged by the confident flanks and that straddler,
@@ -608,26 +657,52 @@ func joinAnchorFor(a, b pointRun, y []float64, kept []int,
 // The merge is not a guess in the other direction: it says "these two runs are
 // one offset", which is exactly what the 0.4.0 fallback applies, and the job is
 // surfaced for review with the reason.
-func confidentRuns(runs []pointRun, x, y []float64, xRaw []float64, kept []int,
-	offsets []float64, p PiecewisePolicy, th Thresholds) ([]pointRun, string) {
+func confidentRuns(runs []pointRun, y, xRaw []float64, kept []int, offsets []float64,
+	filmEnd float64, p PiecewisePolicy, th Thresholds) ([]pointRun, []joinEvidence, string) {
 	for k := range runs {
 		runs[k].median = medianOf(y[runs[k].first : runs[k].last+1])
+	}
+	joins := make([]joinEvidence, 0, len(runs)-1)
+	for k := 0; k+1 < len(runs); k++ {
+		anchor := joinAnchorFor(runs[k], runs[k+1], y, kept, offsets, p, th)
+		joins = append(joins, joinEvidence{
+			leftCenter:  xRaw[anchor.left],
+			rightCenter: xRaw[anchor.right],
+			gap:         anchor.gap,
+			excused:     anchor.excused,
+			leftOffset:  y[runs[k].last],
+			rightOffset: y[runs[k+1].first],
+		})
 	}
 	minStep := th.MinStepMS()
 	rejected := ""
 	for k := 0; k+1 < len(runs); {
 		a, b := runs[k], runs[k+1]
-		anchor := joinAnchorFor(a, b, y, kept, offsets, p, th)
-		at := (xRaw[anchor.left] + xRaw[anchor.right]) / 2
+		join := joins[k]
+		at := joinAt(join)
+		before := at
+		if k > 0 {
+			before = at - joinAt(joins[k-1])
+		}
+		after := filmEnd - at
+		if k+1 < len(joins) {
+			after = joinAt(joins[k+1]) - at
+		}
 		var reason string
 		switch {
-		case a.last-a.first+1 < piecewiseMinPointsPerSide || b.last-b.first+1 < piecewiseMinPointsPerSide:
-			reason = "one side has fewer than three checkpoints"
-		case x[a.last]-x[a.first] < p.MinSegmentSec || x[b.last]-x[b.first] < p.MinSegmentSec:
-			reason = fmt.Sprintf("one side is shorter than %g s of film", p.MinSegmentSec)
+		case before < p.MinSegmentSec && after < p.MinSegmentSec:
+			reason = fmt.Sprintf("both sides are shorter than %g s of film", p.MinSegmentSec)
+		case before < p.MinSegmentSec:
+			reason = fmt.Sprintf("%s is shorter than %g s of film", sideBefore, p.MinSegmentSec)
+		case after < p.MinSegmentSec:
+			reason = fmt.Sprintf("%s is shorter than %g s of film", sideAfter, p.MinSegmentSec)
+		case a.last-a.first+1 < piecewiseMinPointsPerSide:
+			reason = fmt.Sprintf("%s has fewer than three checkpoints", sideBefore)
+		case b.last-b.first+1 < piecewiseMinPointsPerSide:
+			reason = fmt.Sprintf("%s has fewer than three checkpoints", sideAfter)
 		case abs(b.median-a.median) < minStep:
 			reason = fmt.Sprintf("the offset changes by less than %g ms", minStep)
-		case anchor.gap > 0 && !anchor.excused:
+		case join.gap > 0 && !join.excused:
 			// A gap the straddler did not corroborate: the join itself was
 			// never measured to the segmenter's one-step resolution.
 			reason = "the checkpoint next to the join is not confident"
@@ -643,8 +718,11 @@ func confidentRuns(runs []pointRun, x, y []float64, xRaw []float64, kept []int,
 		merged.median = medianOf(y[merged.first : merged.last+1])
 		runs = append(runs[:k+1], runs[k+2:]...)
 		runs[k] = merged
+		// Drop this join; the neighbouring joins keep their precomputed flanks,
+		// because a merge only extends a run's far edge.
+		joins = append(joins[:k], joins[k+1:]...)
 	}
-	return runs, rejected
+	return runs, joins, rejected
 }
 
 // windowCentreSec is the film position a window's correlation is about: the

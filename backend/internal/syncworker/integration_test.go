@@ -27,6 +27,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 	syncengine "github.com/Subject412/dubarr/backend/internal/sync"
 	"github.com/Subject412/dubarr/backend/internal/syncjob"
+	"github.com/Subject412/dubarr/backend/internal/transcode"
 )
 
 // fakeDecrypter stands in for the AES secret store; arrrescan only needs a
@@ -278,9 +279,13 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	if report.Application == nil {
 		t.Fatalf("report has no application block: %s", final.CheckpointsJSON)
 	}
-	if report.Application.TrimmedMS < 1100 || report.Application.TrimmedMS > 1300 {
-		t.Fatalf("trimmed_ms = %d, want ~1200 (the dub overhang past the film)",
-			report.Application.TrimmedMS)
+	// A stream copy re-times whole packets, so the cut can land up to
+	// TrimToleranceMS short of the ideal 1200 ms overhang on a coarser ffmpeg.
+	// The upper side stays at 1300: landing later would grow the container.
+	trimFloor := 1200 - transcode.TrimToleranceMS
+	if got := report.Application.TrimmedMS; got < trimFloor || got > 1300 {
+		t.Fatalf("trimmed_ms = %d, want %d..1300 (a copy cannot land exactly on the cut; packet granularity is TrimToleranceMS %d)",
+			got, trimFloor, transcode.TrimToleranceMS)
 	}
 
 	// The target now carries the target audio plus the appended pl track.

@@ -103,6 +103,20 @@ func buildAudioDonor(t *testing.T, dir, name string, tracks ...testDonorTrack) s
 	return buildTracksDonor(t, dir, name, false, tracks...)
 }
 
+// buildUntaggedAudioDonor muxes PCM tracks like buildAudioDonor and then strips
+// Matroska's per-track statistics tags. That is the remux shape #251 reported:
+// neither ffprobe nor mkvmerge can state a per-track duration, so only the
+// container and the packet timeline remain.
+func buildUntaggedAudioDonor(t *testing.T, dir, name string, tracks ...testDonorTrack) string {
+	t.Helper()
+	donor := buildAudioDonor(t, dir, name, tracks...)
+	propedit := tool(t, "mkvpropedit")
+	if outp, err := exec.Command(propedit, donor, "--delete-track-statistics-tags").CombinedOutput(); err != nil {
+		t.Fatalf("mkvpropedit: %v: %s", err, outp)
+	}
+	return donor
+}
+
 func buildTracksDonor(t *testing.T, dir, name string, withVideo bool, tracks ...testDonorTrack) string {
 	t.Helper()
 	mkvmerge := tool(t, "mkvmerge")
@@ -603,6 +617,65 @@ func TestExtractionValidatesPerTrackDonorDuration(t *testing.T) {
 	h.assertStagedTrack(h.stagedByLang(id, ".en."), "pcm_s16le", 1, 10*time.Second)
 }
 
+// TestExtractionOfShorterTrackInLongerContainer is #251 row A in miniature: a
+// real remux shape with no per-track duration in either tool, so the container
+// (the longer track) is the only metadata either tool can offer. Both tracks are
+// PCM with the same channel count, so nothing but the packet timeline can tell
+// the approved 3s Polish track from the 10s container. Approving only the short
+// track must complete and stage it at its own length; falling back to the
+// container would exceed DurationTolerance and fail the job.
+func TestExtractionOfShorterTrackInLongerContainer(t *testing.T) {
+	h := newHarness(t)
+	donor := buildUntaggedAudioDonor(t, t.TempDir(), "Shorter Track Donor.mkv",
+		testDonorTrack{lang: "pol", seconds: 3, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 10, channels: 1})
+
+	media, err := h.worker.prober.Probe(h.ctx, donor)
+	if err != nil {
+		t.Fatalf("probe donor: %v", err)
+	}
+	if len(media.Tracks) != 2 {
+		t.Fatalf("donor audio tracks = %d, want 2", len(media.Tracks))
+	}
+	if delta := media.Duration - 10*time.Second; delta > 200*time.Millisecond || delta < -200*time.Millisecond {
+		t.Fatalf("donor container duration = %v, want the 10s track's length", media.Duration)
+	}
+	for _, track := range media.Tracks {
+		if track.Duration != 0 {
+			t.Fatalf("stream %d duration = %v, want 0 (statistics tags stripped)", track.Index, track.Duration)
+		}
+	}
+
+	short := media.Tracks[0]
+	if short.Index != 0 {
+		t.Fatalf("short track index = %d, want 0; the fixture's track order drifted", short.Index)
+	}
+	if gap := media.Duration - 3*time.Second; gap <= DurationTolerance {
+		t.Fatalf("container gap %v not greater than DurationTolerance %v; the fixture cannot catch a container fallback", gap, DurationTolerance)
+	}
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: short.Index, LangISO2: "pl", Mux: true,
+	}})
+
+	processed, err := h.worker.ProcessOnce(h.ctx)
+	if err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed with no error (probed pl track duration %v, container %v)",
+			status, msg, short.Duration, media.Duration)
+	}
+	entries, err := os.ReadDir(h.stagingDir(id))
+	if err != nil {
+		t.Fatalf("staging dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("staged files = %d, want only the approved pl track", len(entries))
+	}
+	// 3s, not the 10s container the untagged donor advertises.
+	h.assertStagedTrack(h.stagedByLang(id, ".pl."), "pcm_s16le", 1, 3*time.Second)
+}
+
 func TestExtractionFailsOnCorruptDonorAndWipesStaging(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()
@@ -825,14 +898,14 @@ func TestMeasureAudioLengthFromPacketTiming(t *testing.T) {
 		{
 			// Two packets of 32 ms starting at 0: last end 5.032, first start 0.
 			name: "zero start",
-			csv:  "0.000000,0.032000\n5.000000,0.032000\n",
+			csv:  "0,0.000000,0.032000\n0,5.000000,0.032000\n",
 			want: 5*time.Second + 32*time.Millisecond,
 		},
 		{
 			// The same span offset by 10 s: the first start is subtracted, and a
 			// row without timing is skipped rather than aborting the parse.
 			name: "non-zero start with a gap row",
-			csv:  "10.000000,0.032000\nN/A,N/A\n15.000000,0.032000\n",
+			csv:  "0,10.000000,0.032000\n0,N/A,N/A\n0,15.000000,0.032000\n",
 			want: 5*time.Second + 32*time.Millisecond,
 		},
 	}
@@ -865,10 +938,265 @@ func TestMeasureAudioLengthFromPacketTiming(t *testing.T) {
 			}
 			joined := strings.Join(called, " ")
 			if !strings.Contains(joined, "-select_streams a:0") ||
-				!strings.Contains(joined, "packet=pts_time,duration_time") {
+				!strings.Contains(joined, "packet=stream_index,pts_time,duration_time") {
 				t.Errorf("measurement command = %q, want an audio packet-timing query", joined)
 			}
 		})
+	}
+}
+
+// TestMeasurePacketSpansGroupsByStreamIndex pins the shared parser: one pass
+// returns a span per container stream index, non-zero starts are subtracted and
+// an N/A row is skipped without losing the stream it belongs to.
+func TestMeasurePacketSpansGroupsByStreamIndex(t *testing.T) {
+	h := newHarness(t)
+	w, err := New(Dependencies{
+		Store:  h.db,
+		Prober: h.worker.prober,
+		Logf:   func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	csv := strings.Join([]string{
+		"1,10.000000,0.032000",
+		"2,0.500000,0.032000",
+		"1,N/A,N/A",
+		"2,5.500000,0.032000",
+		"1,15.000000,0.032000",
+		"2,10.500000,0.032000",
+	}, "\n") + "\n"
+	var called []string
+	w.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		called = append([]string{name}, args...)
+		return []byte(csv), nil
+	}
+
+	spans, err := w.measurePacketSpans(h.ctx, "donor.mkv", "a")
+	if err != nil {
+		t.Fatalf("measurePacketSpans: %v", err)
+	}
+	if len(spans) != 2 {
+		t.Fatalf("spans = %v, want two stream indexes", spans)
+	}
+	for index, want := range map[int]time.Duration{
+		1: 5*time.Second + 32*time.Millisecond,
+		2: 10*time.Second + 32*time.Millisecond,
+	} {
+		got, ok := spans[index]
+		if !ok {
+			t.Fatalf("stream index %d missing from spans %v", index, spans)
+		}
+		if delta := got - want; delta > time.Millisecond || delta < -time.Millisecond {
+			t.Errorf("span[%d] = %v, want %v", index, got, want)
+		}
+	}
+	joined := strings.Join(called, " ")
+	if !strings.Contains(joined, "-select_streams a") ||
+		!strings.Contains(joined, "packet=stream_index,pts_time,duration_time") {
+		t.Errorf("measurement command = %q, want an audio packet-timing query keyed by stream index", joined)
+	}
+}
+
+// TestDonorAudioLengthsMeasuresEachSelectedStream is the #251 shape: a two-track
+// remux with no per-track duration anywhere. The container is the longer track's
+// length, so only the packet spans can tell the selected short track its own.
+func TestDonorAudioLengthsMeasuresEachSelectedStream(t *testing.T) {
+	h := newHarness(t)
+	donor := buildUntaggedAudioDonor(t, t.TempDir(), "Untagged Donor.mkv",
+		testDonorTrack{lang: "pol", seconds: 3, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 10, channels: 1})
+
+	media, err := h.worker.prober.Probe(h.ctx, donor)
+	if err != nil {
+		t.Fatalf("probe donor: %v", err)
+	}
+	if len(media.Tracks) != 2 {
+		t.Fatalf("donor audio tracks = %d, want 2", len(media.Tracks))
+	}
+	if delta := media.Duration - 10*time.Second; delta > 200*time.Millisecond || delta < -200*time.Millisecond {
+		t.Fatalf("donor container duration = %v, want the 10s track's length", media.Duration)
+	}
+	for _, track := range media.Tracks {
+		if track.Duration != 0 {
+			t.Fatalf("stream %d duration = %v, want 0 (statistics tags stripped)", track.Index, track.Duration)
+		}
+	}
+
+	spans, err := h.worker.donorAudioLengths(h.ctx, donor)
+	if err != nil {
+		t.Fatalf("donorAudioLengths: %v", err)
+	}
+	if len(spans) != 2 {
+		t.Fatalf("donor spans = %v, want both audio streams", spans)
+	}
+	for _, want := range []struct {
+		index  int
+		length time.Duration
+	}{
+		{media.Tracks[0].Index, 3 * time.Second},
+		{media.Tracks[1].Index, 10 * time.Second},
+	} {
+		got, ok := spans[want.index]
+		if !ok {
+			t.Fatalf("stream index %d missing from spans %v", want.index, spans)
+		}
+		if delta := got - want.length; delta > 100*time.Millisecond || delta < -100*time.Millisecond {
+			t.Errorf("span[%d] = %v, want about %v", want.index, got, want.length)
+		}
+	}
+}
+
+// TestExtractBranchesUseDonorPacketSpan pins the wiring, not just the resolver:
+// both branches receive a donor packet map that contradicts the track's probe
+// duration and must return the packet span as the reference.
+func TestExtractBranchesUseDonorPacketSpan(t *testing.T) {
+	h := newHarness(t)
+	const packetSpan = 1500 * time.Millisecond
+
+	for _, tc := range []struct {
+		name    string
+		donor   string
+		extract func(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack, packets map[int]time.Duration) ([]string, []time.Duration, error)
+	}{
+		{
+			name:    "matroska",
+			donor:   buildAudioDonor(t, t.TempDir(), "Wired Donor.mkv", testDonorTrack{lang: "pol", seconds: 2, channels: 1}),
+			extract: h.worker.extractMatroska,
+		},
+		{
+			name:    "ffmpeg",
+			donor:   buildMP4Donor(t, t.TempDir(), "Wired Donor.mp4", "und", 2, 2),
+			extract: h.worker.extractWithFFmpeg,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			media, err := h.worker.prober.Probe(h.ctx, tc.donor)
+			if err != nil || len(media.Tracks) != 1 {
+				t.Fatalf("probe donor = (%+v, %v), want one audio track", media, err)
+			}
+			track := media.Tracks[0]
+			// A metadata duration the packet span must override.
+			track.Duration = 9 * time.Second
+			packets := map[int]time.Duration{track.Index: packetSpan}
+
+			_, durations, err := tc.extract(h.ctx, tc.donor, t.TempDir(), "Wired", media,
+				[]selectedTrack{{Track: track, Language: "pl"}}, packets)
+			if err != nil {
+				t.Fatalf("extract: %v", err)
+			}
+			if len(durations) != 1 || durations[0] != packetSpan {
+				t.Fatalf("durations = %v, want [%v] from the donor packet map", durations, packetSpan)
+			}
+		})
+	}
+}
+
+// TestDonorDurationPrecedence pins the reference tiers as one table, so a
+// change to the order is a test failure rather than a bench surprise.
+func TestDonorDurationPrecedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		packets    map[int]time.Duration
+		track      probe.AudioTrack
+		mkv        time.Duration
+		want       time.Duration
+		wantSource string
+	}{
+		{
+			name:       "packets beat a longer stream duration and the tag",
+			packets:    map[int]time.Duration{0: 600 * time.Second, 1: 573*time.Second + 440*time.Millisecond},
+			track:      probe.AudioTrack{Index: 1, Duration: 600 * time.Second},
+			mkv:        601 * time.Second,
+			want:       573*time.Second + 440*time.Millisecond,
+			wantSource: "packets",
+		},
+		{
+			name:       "another stream's span is not substituted",
+			packets:    map[int]time.Duration{0: 600 * time.Second},
+			track:      probe.AudioTrack{Index: 1, Duration: 590 * time.Second},
+			mkv:        601 * time.Second,
+			want:       590 * time.Second,
+			wantSource: "stream",
+		},
+		{
+			name:       "stream duration without packet timing",
+			track:      probe.AudioTrack{Index: 1, Duration: 590 * time.Second},
+			mkv:        601 * time.Second,
+			want:       590 * time.Second,
+			wantSource: "stream",
+		},
+		{
+			name:       "mkvmerge per-track value when packets and stream are absent",
+			track:      probe.AudioTrack{Index: 1},
+			mkv:        594 * time.Second,
+			want:       594 * time.Second,
+			wantSource: "mkvmerge",
+		},
+		{
+			name:       "nothing left for the caller's last resort",
+			track:      probe.AudioTrack{Index: 1},
+			want:       0,
+			wantSource: "none",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, source := donorDuration(tc.packets, tc.track, tc.mkv)
+			if got != tc.want || source != tc.wantSource {
+				t.Errorf("donorDuration = (%v, %q), want (%v, %q)", got, source, tc.want, tc.wantSource)
+			}
+		})
+	}
+}
+
+// TestDonorAudioLengthsFallsBackWhenProbeFails keeps the degraded measurement a
+// log line rather than a row failure: only the selector-"a" donor query fails,
+// every other argv is the real tool.
+func TestDonorAudioLengthsFallsBackWhenProbeFails(t *testing.T) {
+	h := newHarness(t)
+	h.useEnglishReference()
+	donor := buildAudioDonor(t, t.TempDir(), "Tagged Donor.mkv",
+		testDonorTrack{lang: "pol", seconds: 3, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 10, channels: 1})
+
+	w := h.worker
+	var logs []string
+	w.logf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	w.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-select_streams" && args[i+1] == "a" {
+				return []byte("ffprobe: simulated donor pass failure"), fmt.Errorf("exit status 1")
+			}
+		}
+		return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	}
+
+	if _, err := w.donorAudioLengths(h.ctx, donor); err == nil {
+		t.Fatal("donorAudioLengths accepted a failed donor pass")
+	}
+
+	id := h.seedExtracting(donor)
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed through the metadata tiers", status, msg)
+	}
+	h.assertStagedTrack(h.stagedByLang(id, ".pl."), "pcm_s16le", 1, 3*time.Second)
+	h.assertStagedTrack(h.stagedByLang(id, ".en."), "pcm_s16le", 1, 10*time.Second)
+
+	degraded := false
+	for _, line := range logs {
+		if strings.Contains(line, "donor") && strings.Contains(line, "packets") {
+			degraded = true
+			break
+		}
+	}
+	if !degraded {
+		t.Error("the failed donor pass was not logged")
 	}
 }
 
@@ -972,6 +1300,81 @@ func TestValidateExtractionFallsBackToProbeDuration(t *testing.T) {
 	}
 	if err := w.validateProbedExtraction(h.ctx, info.Path, info, track, injectedProbeDuration+15*time.Second); err == nil {
 		t.Fatal("a 15s gap against the fallback duration was accepted")
+	}
+}
+
+// TestValidateExtractionNamesPacketSourceOnMismatch pins the diagnostic that
+// discriminates row C's two candidates: a failed comparison over a real file
+// says the output length came from the packet timeline, still names both
+// durations and the tolerance, and logs the numbers before the check — a line
+// emitted after a failing comparison would never be reached.
+func TestValidateExtractionNamesPacketSourceOnMismatch(t *testing.T) {
+	h := newHarness(t)
+	var logs []string
+	h.worker.debugf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	out := buildDonor(t, t.TempDir(), "probe.mka", "pol")
+	measured, ok, err := h.worker.measureAudioLength(h.ctx, out)
+	if err != nil || !ok {
+		t.Fatalf("measureAudioLength = (%v, %v, %v), want a packet timeline", measured, ok, err)
+	}
+
+	donor := probe.AudioTrack{Index: 0, Codec: "pcm_s16le", Channels: 1}
+	claim := measured + DurationTolerance + time.Second
+	err = h.worker.validateExtraction(h.ctx, out, donor, claim)
+	if err == nil {
+		t.Fatal("a duration far beyond the tolerance was accepted")
+	}
+	for _, want := range []string{"from packets", measured.String(), claim.String(), DurationTolerance.String()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err.Error(), want)
+		}
+	}
+
+	var diagnostic string
+	for _, line := range logs {
+		if strings.Contains(line, "donor reference") {
+			diagnostic = line
+		}
+	}
+	if diagnostic == "" {
+		t.Fatalf("logs = %v, want a pre-comparison diagnostic carrying the donor reference", logs)
+	}
+	for _, want := range []string{measured.String(), "from packets", claim.String()} {
+		if !strings.Contains(diagnostic, want) {
+			t.Errorf("diagnostic = %q, want it to carry %q", diagnostic, want)
+		}
+	}
+}
+
+// TestValidateExtractionNamesProbeSourceOnFallback pins the degraded branch: an
+// output exposing no packet timing is compared on the probe duration, and the
+// failure says so rather than leaving the source ambiguous.
+func TestValidateExtractionNamesProbeSourceOnFallback(t *testing.T) {
+	h := newHarness(t)
+	w, err := New(Dependencies{
+		Store:  h.db,
+		Prober: h.worker.prober,
+		Logf:   func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	// An ffprobe that prints nothing models a demuxer exposing no packet timing.
+	w.run = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+
+	out := buildDonor(t, t.TempDir(), "fallback.mka", "pol")
+	track := probe.AudioTrack{Index: 0, Codec: "aac", Channels: 2}
+	claim := injectedProbeDuration + DurationTolerance + time.Second
+	err = w.validateProbedExtraction(h.ctx, out, probedAs(out, injectedProbeDuration), track, claim)
+	if err == nil {
+		t.Fatal("a probe-duration gap beyond the tolerance was accepted")
+	}
+	for _, want := range []string{"from probe", injectedProbeDuration.String(), claim.String(), DurationTolerance.String()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err.Error(), want)
+		}
 	}
 }
 

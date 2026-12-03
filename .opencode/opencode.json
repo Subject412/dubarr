@@ -1,0 +1,119 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": [
+    ".opencode/TOOLBOX.md"
+  ],
+  "permissions": [
+    {
+      "action": "edit",
+      "resource": "~/lab/dubarr/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/lab/dubarr/.env",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/lab/dubarr/snapshots/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/lab/dubarr/state/dubarr/config/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/lab/dubarr/state/sonarr/config/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/lab/dubarr/state/radarr/config/*",
+      "effect": "deny"
+    }
+  ],
+  "policies": [
+    {
+      "action": "tool.use",
+      "resource": "shell:sudo *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:docker *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:podman *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:nerdctl *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git push --force*",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git push -f *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git push * --force*",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git push * main*",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git push * HEAD:main*",
+      "effect": "deny"
+    }
+  ],
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "default_agent": "orchestrator",
+  "compaction": {
+    "auto": true,
+    "keep": {
+      "tokens": 30000
+    },
+    "buffer": "15%"
+  },
+  "experimental": {
+    "subagent_depth": 2
+  },
+  "agents": {
+    "explore": {
+      "model": "opencode-go/hy4-flash",
+      "steps": 100
+    },
+    "planner": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 100
+    },
+    "coder": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 100
+    },
+    "review": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 100
+    },
+    "tester": {
+      "model": "opencode-go/hy4-flash",
+      "steps": 200
+    }
+  }
+}

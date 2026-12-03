@@ -938,7 +938,7 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	// because none were cut — but it is recorded only for a verdict that is
 	// actually published: an unreliable or drifting one copies nothing, and the
 	// row must not say it did.
-	if piecewise != nil && piecewise.accepted() && len(piecewise.Segments) == 1 && verdict == VerdictOK {
+	if piecewise.oneSegment() && verdict == VerdictOK {
 		report.Application = &Application{Mode: "copy", Note: "copied untouched"}
 	}
 	return report, nil
@@ -1094,22 +1094,29 @@ func searchWindowSec(cfg Config) float64 {
 // acceptance bound fails loudly. A checkpoint too weak to trust outranks drift
 // but not an out-of-range offset, giving the precedence
 //
-//	out_of_range > piecewise-ok > unreliable > drifting > ok
+//	out_of_range > piecewise-render-ok > unreliable > piecewise-copy-ok > drifting > ok
 //
-// The piecewise rule is slice 05's one addition and it sits *below*
-// out_of_range on purpose: an out-of-range checkpoint is out of range whatever
-// the segmentation says about the rest. When the plan was accepted *and found a
-// boundary*, the verdict is `ok` and the classification says why (`piecewise`),
-// and the drift reported is the residual left by the segmentation — each point
-// against its own segment's median — not the step it removed, so a successful
-// re-cut job reads as a few milliseconds rather than as 2.5 s.
+// The piecewise rules are slice 05's addition. The *render* rule sits below
+// out_of_range and above unreliable on purpose: an out-of-range checkpoint is
+// out of range whatever the segmentation says about the rest, and a plan that
+// was accepted *and found a boundary* tiles the film, so the residual the
+// segmentation leaves is what bounds the published error. When it fires the
+// verdict is `ok` and the classification says why (`piecewise`), and the drift
+// reported is that residual — each point against its own segment's median — not
+// the step it removed, so a successful re-cut job reads as a few milliseconds
+// rather than as 2.5 s.
 //
-// A plan accepted with a single segment (the dense grid found one plateau) does
-// not enter this rule at all: it is the ordinary constant-offset job and is
-// judged exactly as it would be with the feature off, so switching segmentation
-// on cannot change the verdict of a film that needed one offset. A *rejected*
-// plan (p.accepted() false) also falls through: its evidence is the same
-// timeline with a bad join in it, and the verdict must still say so.
+// The *copy* rule is for a plan accepted with a single segment: the dense grid
+// found one plateau, so the job is the ordinary constant-offset copy and the
+// offset it will apply is the median of every checkpoint. It is consulted only
+// when the raw spread would otherwise refuse the job, and after the unreliable
+// loop, because a copy has no measured boundary to justify ignoring a distrusted
+// sample. The distance it reports is each point from that same median — the
+// value `appliedOffset` in the sync worker muxes the copy at — so switching
+// segmentation on cannot refuse a film that needed one offset, while a real
+// ramp or cut still exceeds the band. A *rejected* plan (p.accepted() false)
+// falls through both rules: its evidence is the same timeline with a bad join in
+// it, and the verdict must still say so.
 //
 // Every limit comes from th (see [Thresholds]); no literal survives here, so
 // re-tuning is one edit to [DefaultThresholds].
@@ -1164,6 +1171,23 @@ func classify(offsets, qualities, matchZ []float64, piecewise *Piecewise, maxOff
 		}
 	}
 	if maxDrift >= th.StableSpreadMS {
+		// A still-accepted one-segment plan is the ordinary constant-offset
+		// copy: it applies one number, the median of these offsets — the same
+		// value `appliedOffset` in the sync worker muxes the copy at. Judge
+		// each checkpoint by its distance from that number, not by the sample
+		// extremes, so dense sampling cannot turn a clean film into a refusal.
+		// Strictly below the band: a point exactly on the bound is drift, the
+		// same strictness the raw spread applies above.
+		if piecewise.oneSegment() {
+			centre := medianOf(offsets)
+			distance := 0.0
+			for _, off := range offsets {
+				distance = math.Max(distance, math.Abs(off-centre))
+			}
+			if distance < th.StableSpreadMS {
+				return VerdictOK, ClassificationStable, distance
+			}
+		}
 		return VerdictDrifting, ClassificationDrifting, maxDrift
 	}
 	return VerdictOK, ClassificationStable, maxDrift

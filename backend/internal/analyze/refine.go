@@ -154,14 +154,17 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 			used++
 			spent++
 
-			leftOK, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
-				start, start-join.leftOffset/1000, fineJoinProbeSec, probeID, th)
+			leftSeek := start - join.leftOffset/1000
+			rightSeek := start - join.rightOffset/1000
+
+			leftOK, leftProbe, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
+				start, leftSeek, fineJoinProbeSec, probeID, th)
 			probeID++
 			if err != nil {
 				return err
 			}
-			rightOK, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
-				start, start-join.rightOffset/1000, fineJoinProbeSec, probeID, th)
+			rightOK, rightProbe, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
+				start, rightSeek, fineJoinProbeSec, probeID, th)
 			probeID++
 			if err != nil {
 				return err
@@ -169,7 +172,14 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 
 			slog.Default().Info("analyze: fine join probe",
 				"boundary_sec", coarse, "probe_sec", centre,
-				"left", leftOK, "right", rightOK, "lo_sec", lo, "hi_sec", hi)
+				"left", leftOK, "right", rightOK, "lo_sec", lo, "hi_sec", hi,
+				"left_cause", leftProbe.Cause, "right_cause", rightProbe.Cause,
+				"left_quality", leftProbe.Quality, "right_quality", rightProbe.Quality,
+				"left_offset_ms", leftProbe.OffsetMS, "right_offset_ms", rightProbe.OffsetMS,
+				"left_target_seek_sec", leftProbe.TargetSeekSec,
+				"left_donor_seek_sec", leftProbe.DonorSeekSec,
+				"right_target_seek_sec", rightProbe.TargetSeekSec,
+				"right_donor_seek_sec", rightProbe.DonorSeekSec)
 			switch {
 			case leftOK && rightOK:
 				// The edit is inside this window: the whole width is the bracket.
@@ -251,42 +261,105 @@ func fineJoinSideReason(at []float64, filmEnd, minSegmentSec float64) string {
 	return ""
 }
 
-// probeFlank cuts one flank's probe and reports whether it matched at zero lag.
-// Anything that keeps the probe from testifying — a seek before the head of a
-// file, a decode the frame gate refuses, a short echo, a weak or off-tolerance
-// peak — is an unusable probe: false, no error. Only a cancelled context is an
-// error, because that is the job ending rather than the material refusing.
-func probeFlank(ctx context.Context, engine Engine, cfg Config, prober Prober, slicer Slicer,
-	targetFilmSec, donorFilmSec, lenSec float64, id int, th Thresholds) (bool, error) {
+// probeCause names why one flank probe did or did not testify. The strings are
+// stable so a lab log can be grepped; they classify, they do not replace the
+// raw quality and lag logged beside them.
+type probeCause string
 
+const (
+	// probeCauseSeek: the slice could not be cut (a seek past a file edge, an
+	// invalid position), or the position was already unusable.
+	probeCauseSeek probeCause = "seek"
+	// probeCauseDecode: the cut was made but the engine refused it (a decode
+	// error, a short echo).
+	probeCauseDecode probeCause = "decode"
+	// probeCauseQuality: the correlation was too weak, or its lag was not a
+	// finite number. The two share [probeFlank]'s floor check; the raw quality
+	// in the log tells them apart.
+	probeCauseQuality probeCause = "quality"
+	// probeCauseLag: the peak was trustworthy but further than
+	// [fineJoinToleranceMS] from zero, so this flank does not own the window.
+	probeCauseLag probeCause = "lag"
+	// probeCauseOK: a trustworthy zero-lag match.
+	probeCauseOK probeCause = "ok"
+)
+
+// probeReport is one flank probe's diagnostic. Quality and OffsetMS are NaN
+// when the probe never produced a measurement (a seek or decode failure), so an
+// unmeasured field is never mistaken for a measured zero.
+type probeReport struct {
+	Cause         probeCause
+	Quality       float64
+	OffsetMS      float64
+	TargetSeekSec float64
+	DonorSeekSec  float64
+}
+
+// probeResultCause classifies a completed probe against the same quality floor
+// and lag tolerance [probeFlank] applies. It is pure: the caller still decides
+// the boolean, and the answer is exactly the branch it would have taken.
+func probeResultCause(result sync.Result, th Thresholds) probeCause {
+	offset := result.OffsetMS
+	switch {
+	case result.CorrelationQuality < th.LowQuality,
+		math.IsNaN(offset), math.IsInf(offset, 0):
+		return probeCauseQuality
+	case abs(offset) > fineJoinToleranceMS:
+		return probeCauseLag
+	default:
+		return probeCauseOK
+	}
+}
+
+// probeFlank cuts one flank's probe and reports whether it matched at zero lag,
+// with a diagnostic naming why it did or did not. Anything that keeps the probe
+// from testifying — a seek before the head of a file, a decode the frame gate
+// refuses, a short echo, a weak or off-tolerance peak — is an unusable probe:
+// false, no error. Only a cancelled context is an error, because that is the
+// job ending rather than the material refusing.
+func probeFlank(ctx context.Context, engine Engine, cfg Config, prober Prober, slicer Slicer,
+	targetFilmSec, donorFilmSec, lenSec float64, id int, th Thresholds) (bool, probeReport, error) {
+
+	report := probeReport{
+		Cause:         probeCauseSeek,
+		Quality:       math.NaN(),
+		OffsetMS:      math.NaN(),
+		TargetSeekSec: targetFilmSec,
+		DonorSeekSec:  donorFilmSec,
+	}
 	if targetFilmSec < 0 || donorFilmSec < 0 ||
 		math.IsNaN(targetFilmSec) || math.IsNaN(donorFilmSec) {
-		return false, nil
+		return false, report, nil
 	}
 	w, slice, err := prober.Probe(ctx, targetFilmSec, donorFilmSec, lenSec, id)
 	if err != nil {
-		return false, probeFailure(ctx, err)
+		return false, report, probeFailure(ctx, err, report)
 	}
 	defer releaseProbe(prober, slicer, w)
 
 	result, err := runProbeJob(ctx, engine, cfg, slice)
 	if err != nil {
-		return false, probeFailure(ctx, err)
+		report.Cause = probeCauseDecode
+		return false, report, probeFailure(ctx, err, report)
 	}
-	offset := result.OffsetMS
-	if result.CorrelationQuality < th.LowQuality ||
-		math.IsNaN(offset) || math.IsInf(offset, 0) {
-		return false, nil
-	}
-	return abs(offset) <= fineJoinToleranceMS, nil
+	report.Quality = result.CorrelationQuality
+	report.OffsetMS = result.OffsetMS
+	report.Cause = probeResultCause(result, th)
+	return report.Cause == probeCauseOK, report, nil
 }
 
-// probeFailure separates "the job is ending" from "this probe cannot testify".
-func probeFailure(ctx context.Context, err error) error {
+// probeFailure separates "the job is ending" from "this probe cannot testify",
+// and records on the unusable-probe line which cause and which seeks it was.
+func probeFailure(ctx context.Context, err error, report probeReport) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("analyze: fine join placement: %w", ctx.Err())
 	}
-	slog.Default().Debug("analyze: probe unusable", "error", err)
+	slog.Default().Debug("analyze: probe unusable",
+		"cause", report.Cause,
+		"target_seek_sec", report.TargetSeekSec,
+		"donor_seek_sec", report.DonorSeekSec,
+		"quality", report.Quality, "offset_ms", report.OffsetMS,
+		"error", err)
 	return nil
 }
 

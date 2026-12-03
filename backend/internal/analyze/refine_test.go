@@ -559,6 +559,60 @@ func TestRefineJoinsCancelIsAnError(t *testing.T) {
 	}
 }
 
+// TestProbeResultCause pins the diagnostics that make a failed fine join
+// explicable from the lab log. The old boolean collapsed four causes; the
+// classifier must return them as distinct strings, and must agree with the
+// boolean [probeFlank] derives from it at every boundary it uses.
+func TestProbeResultCause(t *testing.T) {
+	low := DefaultThresholds.LowQuality
+	strong := low + 0.2
+	cases := []struct {
+		name   string
+		result sync.Result
+		want   probeCause
+	}{
+		{"strong zero lag", sync.Result{CorrelationQuality: strong, OffsetMS: 0}, probeCauseOK},
+		{"lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS + 1}, probeCauseLag},
+		{"negative lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: -fineJoinToleranceMS - 1}, probeCauseLag},
+		{"lag at the tolerance edge", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS}, probeCauseOK},
+		{"quality below the floor", sync.Result{CorrelationQuality: math.Nextafter(low, 0), OffsetMS: 0}, probeCauseQuality},
+		{"quality at the floor", sync.Result{CorrelationQuality: low, OffsetMS: 0}, probeCauseOK},
+		{"non-finite lag", sync.Result{CorrelationQuality: strong, OffsetMS: math.NaN()}, probeCauseQuality},
+		{"infinite lag", sync.Result{CorrelationQuality: strong, OffsetMS: math.Inf(-1)}, probeCauseQuality},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := probeResultCause(c.result, DefaultThresholds)
+			if got != c.want {
+				t.Fatalf("cause = %q, want %q", got, c.want)
+			}
+			if ok := got == probeCauseOK; ok != (c.want == probeCauseOK) {
+				t.Fatalf("cause %q and probeFlank's boolean disagree", got)
+			}
+		})
+	}
+
+	// The strings the failure paths beside the classifier set, and the ones it
+	// returns, are the stable names a log search relies on.
+	want := map[probeCause]string{
+		probeCauseSeek:    "seek",
+		probeCauseDecode:  "decode",
+		probeCauseQuality: "quality",
+		probeCauseLag:     "lag",
+		probeCauseOK:      "ok",
+	}
+	seen := map[probeCause]bool{}
+	for c, text := range want {
+		if string(c) != text {
+			t.Fatalf("cause = %q, want the stable string %q", c, text)
+		}
+		if seen[c] {
+			t.Fatalf("cause %q is not distinct", c)
+		}
+		seen[c] = true
+	}
+}
+
 // joinPlanFixture builds a plan with n triggerable deletions, 150 s or more
 // apart, on a 1200 s film.
 func joinPlanFixture(n int) (Piecewise, []Window) {

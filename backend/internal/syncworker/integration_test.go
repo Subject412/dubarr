@@ -259,6 +259,11 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	var report struct {
 		Verdict   string    `json:"verdict"`
 		OffsetsMS []float64 `json:"offsets_ms"`
+		// #240: this dub is 1.2 s longer than the 30 s film at a +~1200 ms
+		// offset, so the copy trim removes about 1.2 s before the mux.
+		Application *struct {
+			TrimmedMS int64 `json:"trimmed_ms"`
+		} `json:"application"`
 	}
 	if err := json.Unmarshal([]byte(final.CheckpointsJSON), &report); err != nil {
 		t.Fatalf("decode report: %v", err)
@@ -268,6 +273,13 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 	if final.CalculatedOffsetMS < 1100 || final.CalculatedOffsetMS > 1300 {
 		t.Fatalf("offset = %d, want ~1200", final.CalculatedOffsetMS)
+	}
+	if report.Application == nil {
+		t.Fatalf("report has no application block: %s", final.CheckpointsJSON)
+	}
+	if report.Application.TrimmedMS < 1100 || report.Application.TrimmedMS > 1300 {
+		t.Fatalf("trimmed_ms = %d, want ~1200 (the dub overhang past the film)",
+			report.Application.TrimmedMS)
 	}
 
 	// The target now carries the target audio plus the appended pl track.

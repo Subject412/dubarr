@@ -107,6 +107,12 @@ type Executor interface {
 // Muxer is the M5-1 muxing seam. *mux.Muxer satisfies it.
 type Muxer interface {
 	Mux(ctx context.Context, job mux.Job) (mux.Result, error)
+	// FilmDurationMS reports the picture's length in path, in milliseconds,
+	// using ADR-0027's clock: the first video stream's own duration, then its
+	// packet span, then the container. 0 with a nil error means the file
+	// states no length, which disables the trim for that job rather than
+	// failing it.
+	FilmDurationMS(ctx context.Context, path string) (int64, error)
 }
 
 // Rescanner is the M5-4 rescan seam. *arrrescan.Rescanner satisfies it.
@@ -125,6 +131,10 @@ type Transcoder interface {
 	// Transcode performs one ffmpeg pass on the copy in the temp folder and
 	// verifies the result.
 	Transcode(ctx context.Context, req transcode.Request) (transcode.Result, error)
+	// TrimCopy cuts the staged dub copy losslessly before the mux (the
+	// no-rule path, ADR-0027). TrimResult.Trimmed false means the dub
+	// already fits and the input is returned untouched.
+	TrimCopy(ctx context.Context, req transcode.TrimRequest) (transcode.TrimResult, error)
 }
 
 // Dependencies configure a Worker.
@@ -751,17 +761,56 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 	if targetPath == "" {
 		targetPath = lib.TargetFilePath
 	}
+	offset := rec.CalculatedOffsetMS
+
+	// ADR-0027: cut a dub that runs past the film's end before the mux. A
+	// segmented render already tiles the film, so it skips the probe and the
+	// cut entirely. A probe that fails or states no length disables only the
+	// trim for this job with one log line: the mux's growth bound still
+	// protects the file, so a probe quirk must not fail an otherwise good job.
+	filmMS := int64(0)
+	if len(segments) == 0 {
+		filmMS = w.filmDurationMS(ctx, id, targetPath)
+	}
+	trimMS := int64(0)
+	if len(segments) == 0 && filmMS > 0 {
+		trimMS = transcode.TrimCutMS(filmMS, offset)
+	}
 
 	audio, err := w.stageForMux(ctx, rec)
 	if err != nil {
 		return atStage("staging", err)
 	}
+	var trimmedMS int64
 	if plan.Encode() {
-		if audio, err = w.transcodeStaged(ctx, id, audio, plan, segments, track); err != nil {
+		// The cut rides in the rule's existing single encode (no second pass).
+		if audio, trimmedMS, err = w.transcodeStaged(ctx, id, audio, plan, segments, track, trimMS); err != nil {
 			return atStage("transcode", err)
 		}
+	} else if trimMS > 0 {
+		// The no-rule path: a lossless stream copy of the staged dub, before
+		// mkvmerge sees it. The output is per-job and removed with the
+		// staging. A failed cut is a job failure at stage trim; the original
+		// is untouched and the existing cleanup handles the rest.
+		res, err := w.transcoder.TrimCopy(ctx, transcode.TrimRequest{
+			Input:    audio,
+			Output:   filepath.Join(w.workDir, "jobs", strconv.FormatInt(id, 10), "audio.trimmed.mka"),
+			CutMS:    trimMS,
+			LangISO2: track.LangISO2,
+		})
+		if err != nil {
+			return atStage("trim", err)
+		}
+		if res.Trimmed {
+			audio = res.Path
+			trimmedMS = res.BeforeMS - res.AfterMS
+		}
 	}
-	offset := rec.CalculatedOffsetMS
+	if trimmedMS > 0 {
+		w.logf("syncworker: job %d trimmed %d ms past the film (film %d ms, offset %d ms, cut %d ms)",
+			id, trimmedMS, filmMS, offset, trimMS)
+		applyTrim(&report, trimmedMS, plan.Encode())
+	}
 	rule, err := w.gateRule(ctx)
 	if err != nil {
 		return atStage("gate", err)
@@ -783,6 +832,7 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 		TargetLangISO2: rec.TargetLangISO2,
 		AudioPath:      audio,
 		SyncOffsetMS:   offset,
+		FilmDurationMS: filmMS,
 		OutputMode:     mode,
 		OutputDir:      outputDir,
 		Gate:           rule,
@@ -856,6 +906,45 @@ func recordedReport(rec store.SyncJobRecord) (analyze.Report, error) {
 		return analyze.Report{}, fmt.Errorf("syncworker: decode job %d report: %w", rec.ID, err)
 	}
 	return report, nil
+}
+
+// filmDurationMS probes the live target's picture clock (ADR-0027). An error or
+// a file that states no length disables the trim for this job with one log
+// line instead of failing it: the mux's growth bound is the independent
+// backstop, and failing every job on a probe quirk is worse than today's
+// behaviour.
+func (w *Worker) filmDurationMS(ctx context.Context, jobID int64, targetPath string) int64 {
+	filmMS, err := w.muxer.FilmDurationMS(ctx, targetPath)
+	if err != nil {
+		w.logf("syncworker: job %d film length unavailable (%v); skipping the trim", jobID, err)
+		return 0
+	}
+	if filmMS <= 0 {
+		w.logf("syncworker: job %d film length unknown; skipping the trim", jobID)
+		return 0
+	}
+	return filmMS
+}
+
+// applyTrim records the measured cut in the report and names it in the note.
+// Mode is kept from whatever produced the job (copy, a rule encode, a tempo
+// correction); a plain rule encode left the block nil, so it is materialised as
+// re-encoded. A fitting dub never reaches this, so its report is unchanged.
+func applyTrim(report *analyze.Report, trimmedMS int64, encoded bool) {
+	if report.Application == nil {
+		mode, note := "copy", "copied untouched"
+		if encoded {
+			mode, note = "re-encoded", "re-encoded"
+		}
+		report.Application = &analyze.Application{Mode: mode, Note: note}
+	}
+	report.Application.TrimmedMS = trimmedMS
+	cut := fmt.Sprintf("trimmed %.3f s past the film", float64(trimmedMS)/1000)
+	if note := strings.TrimSpace(report.Application.Note); note == "" {
+		report.Application.Note = cut
+	} else {
+		report.Application.Note = note + ", " + cut
+	}
 }
 
 // stageForMux copies the job's vault track into {WORK_DIR}/jobs/{id}/ again.
@@ -1363,7 +1452,11 @@ func (w *Worker) transcodePlan(ctx context.Context, rec store.SyncJobRecord) (tr
 // segs, when non-empty, is the #84 piecewise render: the same one pass cuts,
 // pads and concatenates the segments, which is why a piecewise job's log line
 // names the segments instead of a rule the operator may not have written.
-func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string, plan transcode.Plan, segs []transcode.Segment, track store.VaultTrackRecord) (string, error) {
+//
+// trimMS, when > 0, is ADR-0027's cut on the output timeline. It rides in this
+// one request so the rule's encode and the cut stay a single ffmpeg pass; the
+// measured amount removed comes back as the second return value.
+func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string, plan transcode.Plan, segs []transcode.Segment, track store.VaultTrackRecord, trimMS int64) (string, int64, error) {
 	out := filepath.Join(w.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.transcoded.mka")
 	label := encodeLabel(plan)
 	if len(segs) > 0 {
@@ -1377,12 +1470,13 @@ func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string,
 		SourceChannels:   track.ChannelCount,
 		SourceDurationMS: track.DurationMS,
 		LangISO2:         track.LangISO2,
+		TrimMS:           trimMS,
 	})
 	if err != nil {
-		return "", fmt.Errorf("syncworker: job %d transcode (%s): %w", jobID, label, err)
+		return "", 0, fmt.Errorf("syncworker: job %d transcode (%s): %w", jobID, label, err)
 	}
 	w.logf("syncworker: job %d transcoded %s to %s (%d ch, %d bps)", jobID, label, res.Codec, res.Channels, res.BitrateBPS)
-	return res.Path, nil
+	return res.Path, res.TrimmedMS, nil
 }
 
 // encodeLabel names the encode a plan asks for, in job logs and errors: "rule N"

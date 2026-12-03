@@ -45,6 +45,12 @@ type fakeMuxer struct {
 	result mux.Result
 	err    error
 	jobs   []mux.Job
+	// filmMS/filmErr is the answer FilmDurationMS gives; zero (the default)
+	// means "the file states no length", so every existing test keeps today's
+	// no-trim path.
+	filmMS    int64
+	filmErr   error
+	filmCalls []string
 	// check observes a job at the muxer, for assertions about what the worker
 	// staged or handed over.
 	check func(job mux.Job)
@@ -62,6 +68,11 @@ func (f *fakeMuxer) Mux(_ context.Context, job mux.Job) (mux.Result, error) {
 		f.after()
 	}
 	return f.result, f.err
+}
+
+func (f *fakeMuxer) FilmDurationMS(_ context.Context, path string) (int64, error) {
+	f.filmCalls = append(f.filmCalls, path)
+	return f.filmMS, f.filmErr
 }
 
 type fakeRescanner struct {
@@ -715,6 +726,15 @@ type fakeTranscoder struct {
 	// test reads "was this a segmented render?" without unpacking the request.
 	segments [][]transcode.Segment
 	err      error
+	// trimmedMS is what Transcode reports as Result.TrimmedMS (the cut its
+	// single pass folded in).
+	trimmedMS int64
+	// trimRequests records TrimCopy calls; trimResult (when set) is their
+	// answer, otherwise TrimCopy returns the input untouched — today's path for
+	// a dub that already fits.
+	trimRequests []transcode.TrimRequest
+	trimResult   *transcode.TrimResult
+	trimErr      error
 }
 
 func (f *fakeTranscoder) EncoderAvailable(_ context.Context, encoder string) (bool, string) {
@@ -738,7 +758,19 @@ func (f *fakeTranscoder) Transcode(_ context.Context, req transcode.Request) (tr
 	return transcode.Result{
 		Path: req.Output, Codec: req.Plan.Codec,
 		Channels: req.Plan.Channels, BitrateBPS: req.Plan.BitrateBPS,
+		TrimmedMS: f.trimmedMS,
 	}, nil
+}
+
+func (f *fakeTranscoder) TrimCopy(_ context.Context, req transcode.TrimRequest) (transcode.TrimResult, error) {
+	f.trimRequests = append(f.trimRequests, req)
+	if f.trimErr != nil {
+		return transcode.TrimResult{}, f.trimErr
+	}
+	if f.trimResult != nil {
+		return *f.trimResult, nil
+	}
+	return transcode.TrimResult{Path: req.Input, Trimmed: false}, nil
 }
 
 func setAudioRules(t *testing.T, r *rig, body string) {
@@ -1025,6 +1057,10 @@ func (f *scriptedMuxer) Mux(_ context.Context, job mux.Job) (mux.Result, error) 
 		return mux.Result{}, err
 	}
 	return mux.Result{OutputPath: job.TargetPath}, nil
+}
+
+func (f *scriptedMuxer) FilmDurationMS(context.Context, string) (int64, error) {
+	return 0, nil
 }
 
 func (f *scriptedMuxer) count(id int64) int {
@@ -1880,4 +1916,405 @@ func TestProcessOncePiecewiseSingleSegmentTakesTheOrdinaryPath(t *testing.T) {
 			t.Fatalf("mux jobs = %+v, want one at the median offset 1205", mx.jobs)
 		}
 	})
+}
+
+// offsetReport is stableReport with one constant offset (repeated so the median
+// is exact), which is the ordinary constant-offset job the trim is for.
+func offsetReport(offset float64) analyze.Report {
+	r := stableReport()
+	r.OffsetsMS = []float64{offset, offset, offset}
+	return r
+}
+
+// TestProcessOnceTrimsOverlongDubAndReportsIt is #240's ordinary path: the film
+// is 600 s, the dub runs 62.5 s past it at a +2500 ms offset, so the staged copy
+// is cut at 597.5 s before the mux, the trimmed file is what mkvmerge receives,
+// and the report says how much was removed (ADR-0027).
+func TestProcessOnceTrimsOverlongDubAndReportsIt(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	staged := r.stage(t, jobID)
+
+	trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
+		Path: trimmedPath, BeforeMS: 600000, AfterMS: 537500, Trimmed: true,
+	}}
+	report := offsetReport(2500)
+	report.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}
+
+	var logs []string
+	w := newWorkerLogging(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{},
+		func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(mx.filmCalls) != 1 || mx.filmCalls[0] != r.target {
+		t.Fatalf("film probes = %v, want one for the target %q", mx.filmCalls, r.target)
+	}
+	if len(tr.trimRequests) != 1 {
+		t.Fatalf("TrimCopy calls = %d, want exactly 1", len(tr.trimRequests))
+	}
+	req := tr.trimRequests[0]
+	if req.Input != staged {
+		t.Fatalf("TrimCopy input = %q, want the staged copy %q", req.Input, staged)
+	}
+	if req.Output != trimmedPath {
+		t.Fatalf("TrimCopy output = %q, want %q", req.Output, trimmedPath)
+	}
+	if req.CutMS != 597500 {
+		t.Fatalf("TrimCopy cut = %d ms, want film 600000 - offset 2500 = 597500", req.CutMS)
+	}
+	if req.LangISO2 != "pl" {
+		t.Fatalf("TrimCopy language = %q, want pl", req.LangISO2)
+	}
+	if len(tr.requests) != 0 {
+		t.Fatalf("Transcode ran for a no-rule job: %d requests", len(tr.requests))
+	}
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	job := mx.jobs[0]
+	if job.AudioPath != trimmedPath {
+		t.Fatalf("mux audio = %q, want the trimmed copy %q", job.AudioPath, trimmedPath)
+	}
+	if job.FilmDurationMS != 600000 {
+		t.Fatalf("mux film duration = %d, want 600000", job.FilmDurationMS)
+	}
+	if job.Report.Application == nil || job.Report.Application.TrimmedMS != 62500 {
+		t.Fatalf("mux report application = %+v, want trimmed_ms 62500", job.Report.Application)
+	}
+
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil {
+		t.Fatalf("stored report has no application block: %s", rec.CheckpointsJSON)
+	}
+	if stored.Application.TrimmedMS != 62500 {
+		t.Fatalf("stored trimmed_ms = %d, want 62500", stored.Application.TrimmedMS)
+	}
+	if stored.Application.Mode != "copy" {
+		t.Fatalf("application mode = %q, want copy kept", stored.Application.Mode)
+	}
+	if !strings.Contains(stored.Application.Note, "copied untouched, trimmed 62.500 s past the film") {
+		t.Fatalf("application note = %q, want the copy note plus the measured trim", stored.Application.Note)
+	}
+
+	trimLines := 0
+	for _, line := range logs {
+		if strings.Contains(line, fmt.Sprintf("job %d trimmed 62500 ms past the film", jobID)) {
+			trimLines++
+		}
+	}
+	if trimLines != 1 {
+		t.Fatalf("trim log lines = %d in %v, want exactly one", trimLines, logs)
+	}
+}
+
+// TestProcessOnceTrimSignFollowsTheOffset pins ADR-0027's sign at both
+// directions: a dub that is early (positive offset) is cut earlier than the
+// film's end, a late one (negative offset) later, by the same amount.
+func TestProcessOnceTrimSignFollowsTheOffset(t *testing.T) {
+	cases := []struct {
+		name    string
+		offset  float64
+		cut     int64
+		trimmed int64
+	}{
+		{"positive offset cuts before the film's end", 2500, 597500, 62500},
+		{"negative offset cuts after the film's end", -2500, 602500, 57500},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			jobID := r.newJob(t)
+			r.stage(t, jobID)
+
+			trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
+			mx := &fakeMuxer{filmMS: 600000}
+			tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
+				Path: trimmedPath, BeforeMS: 660000, AfterMS: tc.cut, Trimmed: true,
+			}}
+			w := newWorker(t, r, &fakeExecutor{report: offsetReport(tc.offset)}, mx, &fakeRescanner{})
+			w.transcoder = tr
+
+			processPass(t, w)
+
+			if len(tr.trimRequests) != 1 {
+				t.Fatalf("TrimCopy calls = %d, want 1", len(tr.trimRequests))
+			}
+			if got := tr.trimRequests[0].CutMS; got != tc.cut {
+				t.Fatalf("cut = %d ms, want %d", got, tc.cut)
+			}
+			if len(mx.jobs) != 1 {
+				t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+			}
+			if got := mx.jobs[0].SyncOffsetMS; got != int64(tc.offset) {
+				t.Fatalf("mux offset = %d ms, want %d", got, int64(tc.offset))
+			}
+			if got := mx.jobs[0].AudioPath; got != trimmedPath {
+				t.Fatalf("mux audio = %q, want the trimmed copy", got)
+			}
+
+			var stored analyze.Report
+			rec := jobRec(t, r, jobID)
+			if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+				t.Fatalf("unmarshal stored report: %v", err)
+			}
+			if stored.Application == nil || stored.Application.TrimmedMS != tc.trimmed {
+				t.Fatalf("stored trimmed_ms = %+v, want %d", stored.Application, tc.trimmed)
+			}
+		})
+	}
+}
+
+// TestProcessOnceLeavesAFittingDubAlone: TrimCopy reporting Trimmed false means
+// the dub already fits. The mux keeps the staged path, the report carries no
+// trimmed_ms and its note is unchanged (ADR-0027's floor/publish rule).
+func TestProcessOnceLeavesAFittingDubAlone(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	staged := r.stage(t, jobID)
+
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{} // default: nothing trimmed, input returned
+	report := offsetReport(0)
+	report.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(tr.trimRequests) != 1 {
+		t.Fatalf("TrimCopy calls = %d, want the cut offered to the copy path", len(tr.trimRequests))
+	}
+	if len(mx.jobs) != 1 || mx.jobs[0].AudioPath != staged {
+		t.Fatalf("mux audio = %+v, want the untouched staged copy", mx.jobs)
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.TrimmedMS != 0 {
+		t.Fatalf("application = %+v, want no trimmed_ms", stored.Application)
+	}
+	if stored.Application.Note != "copied untouched" {
+		t.Fatalf("application note = %q, want it unchanged", stored.Application.Note)
+	}
+	if strings.Contains(rec.CheckpointsJSON, "trimmed_ms") {
+		t.Fatalf("stored report carries trimmed_ms for a fitting dub: %s", rec.CheckpointsJSON)
+	}
+}
+
+// TestProcessOnceFoldsTrimIntoARuleEncode: a matched rule already re-encodes the
+// dub, so the cut rides in that same single pass (Request.TrimMS) instead of a
+// second TrimCopy, and the amount comes from Result.TrimmedMS (ADR-0027).
+func TestProcessOnceFoldsTrimIntoARuleEncode(t *testing.T) {
+	r := newRig(t)
+	setAudioRules(t, r, `{"rules":[{"enabled":true,"when":{"source_codecs":["pcm_s16le"],"lang_iso2":"pl"},
+		"then":{"codec":"opus","bitrate_bps":96000,"channels":2}}]}`)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{trimmedMS: 62500}
+	w := newWorker(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(tr.trimRequests) != 0 {
+		t.Fatalf("TrimCopy ran for a rule job: %+v", tr.trimRequests)
+	}
+	if len(tr.requests) != 1 {
+		t.Fatalf("Transcode calls = %d, want exactly one pass", len(tr.requests))
+	}
+	if got := tr.requests[0].TrimMS; got != 597500 {
+		t.Fatalf("Transcode TrimMS = %d, want 597500", got)
+	}
+	if len(mx.jobs) != 1 || mx.jobs[0].AudioPath != tr.requests[0].Output {
+		t.Fatalf("mux audio = %+v, want the single encoded output", mx.jobs)
+	}
+	if got := mx.jobs[0].FilmDurationMS; got != 600000 {
+		t.Fatalf("mux film duration = %d, want 600000", got)
+	}
+
+	rec := jobRec(t, r, jobID)
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.TrimmedMS != 62500 {
+		t.Fatalf("stored application = %+v, want trimmed_ms 62500 from the encode", stored.Application)
+	}
+	if stored.Application.Mode != "re-encoded" || !strings.Contains(stored.Application.Note, "trimmed 62.500 s past the film") {
+		t.Fatalf("stored application = %+v, want a re-encoded note naming the trim", stored.Application)
+	}
+}
+
+// TestProcessOnceSkipsTrimForPiecewise: a segmented render already tiles the
+// film (ADR-0020), so the worker neither probes the film nor offers a cut, and
+// the one encode carries no TrimMS.
+func TestProcessOnceSkipsTrimForPiecewise(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: piecewiseCutReport()}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(mx.filmCalls) != 0 {
+		t.Fatalf("film probe ran for a piecewise job: %v", mx.filmCalls)
+	}
+	if len(tr.trimRequests) != 0 {
+		t.Fatalf("TrimCopy ran for a piecewise job: %+v", tr.trimRequests)
+	}
+	if len(tr.requests) != 1 {
+		t.Fatalf("Transcode calls = %d, want the one segmented render", len(tr.requests))
+	}
+	if got := tr.requests[0].TrimMS; got != 0 {
+		t.Fatalf("segmented render TrimMS = %d, want 0", got)
+	}
+	if len(mx.jobs) != 1 || mx.jobs[0].FilmDurationMS != 0 {
+		t.Fatalf("mux job = %+v, want no film length", mx.jobs)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+}
+
+// TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown: a probe error or a file
+// that states no length disables the trim only — no failure, no cut, no report
+// field, and the job publishes exactly as today (ADR-0027).
+func TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown(t *testing.T) {
+	cases := []struct {
+		name    string
+		filmMS  int64
+		filmErr error
+	}{
+		{"no stated length", 0, nil},
+		{"probe error", 0, errors.New("ffprobe: packet read failed")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			jobID := r.newJob(t)
+			staged := r.stage(t, jobID)
+
+			mx := &fakeMuxer{filmMS: tc.filmMS, filmErr: tc.filmErr}
+			tr := &fakeTranscoder{}
+			var logs []string
+			w := newWorkerLogging(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, &fakeRescanner{},
+				func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+			w.transcoder = tr
+
+			processPass(t, w)
+
+			if len(mx.filmCalls) != 1 {
+				t.Fatalf("film probes = %d, want one attempt", len(mx.filmCalls))
+			}
+			if len(tr.trimRequests) != 0 || len(tr.requests) != 0 {
+				t.Fatalf("trim work happened without a film length: trims=%d encodes=%d",
+					len(tr.trimRequests), len(tr.requests))
+			}
+			if len(mx.jobs) != 1 || mx.jobs[0].AudioPath != staged || mx.jobs[0].FilmDurationMS != 0 {
+				t.Fatalf("mux job = %+v, want the staged copy and no film length", mx.jobs)
+			}
+			rec := jobRec(t, r, jobID)
+			if rec.Status != store.SyncJobCompleted {
+				t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+			}
+			if strings.Contains(rec.CheckpointsJSON, "trimmed_ms") {
+				t.Fatalf("stored report carries trimmed_ms: %s", rec.CheckpointsJSON)
+			}
+			skipped := 0
+			for _, line := range logs {
+				if strings.Contains(line, fmt.Sprintf("job %d", jobID)) && strings.Contains(line, "skipping the trim") {
+					skipped++
+				}
+			}
+			if skipped != 1 {
+				t.Fatalf("skip log lines = %d in %v, want exactly one", skipped, logs)
+			}
+		})
+	}
+}
+
+// TestProcessOnceSeparateModeMuxesTheTrimmedAudio: separate mode gets the same
+// trim as replace mode; the library target is only read (ADR-0011, ADR-0027).
+func TestProcessOnceSeparateModeMuxesTheTrimmedAudio(t *testing.T) {
+	r := newRig(t)
+	outDir := filepath.Join(t.TempDir(), "output")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir output: %v", err)
+	}
+	resolvedOut, err := filepath.EvalSymlinks(outDir)
+	if err != nil {
+		t.Fatalf("resolve output: %v", err)
+	}
+	vaultDir := filepath.Join(filepath.Dir(outDir), "vault")
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatalf("mkdir vault: %v", err)
+	}
+	setStoragePaths(t, r.settings, settings.StoragePaths{
+		WorkDir: r.workDir, VaultDir: vaultDir, OutputDir: outDir,
+	})
+	setMuxOptions(t, r.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+	trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
+	dest := filepath.Join(resolvedOut, "Movie (2020) [ArcA310].dubarr.mkv")
+	mx := &fakeMuxer{filmMS: 600000, result: mux.Result{OutputPath: dest}}
+	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
+		Path: trimmedPath, BeforeMS: 660000, AfterMS: 597500, Trimmed: true,
+	}}
+	rs := &fakeRescanner{}
+	w := newWorker(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, rs)
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	if got := mx.jobs[0].OutputMode; got != settings.MuxOutputSeparate {
+		t.Fatalf("mux output mode = %q, want separate", got)
+	}
+	if got := mx.jobs[0].AudioPath; got != trimmedPath {
+		t.Fatalf("mux audio = %q, want the trimmed copy", got)
+	}
+	if len(rs.rows) != 0 {
+		t.Fatalf("rescan ran in separate mode: %+v", rs.rows)
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted || rec.OutputPath != dest {
+		t.Fatalf("job = %q/%q, want completed at %q", rec.Status, rec.OutputPath, dest)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.TrimmedMS != 62500 {
+		t.Fatalf("stored application = %+v, want trimmed_ms 62500", stored.Application)
+	}
 }

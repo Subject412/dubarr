@@ -2358,15 +2358,18 @@ func TestProcessOnceSkipsTrimForPiecewise(t *testing.T) {
 
 // TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown: a probe error or a file
 // that states no length disables the trim only — no failure, no cut, no report
-// field, and the job publishes exactly as today (ADR-0027).
+// field, and the job publishes exactly as today (ADR-0027). A tool error is
+// distinct: it also costs the mux its drift guard, and says so in the log.
 func TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown(t *testing.T) {
 	cases := []struct {
-		name    string
-		filmMS  int64
-		filmErr error
+		name      string
+		filmMS    int64
+		filmErr   error
+		wantGuard bool
 	}{
-		{"no stated length", 0, nil},
-		{"probe error", 0, errors.New("ffprobe: packet read failed")},
+		{"no stated length", 0, nil, false},
+		{"probe error", 0, errors.New("ffprobe: packet read failed"), false},
+		{"tool probe error", 0, fmt.Errorf("%w: packet read failed", mux.ErrTool), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2408,6 +2411,28 @@ func TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown(t *testing.T) {
 			}
 			if skipped != 1 {
 				t.Fatalf("skip log lines = %d in %v, want exactly one", skipped, logs)
+			}
+			guard, generic := 0, 0
+			for _, line := range logs {
+				if !strings.Contains(line, fmt.Sprintf("job %d", jobID)) {
+					continue
+				}
+				if strings.Contains(line, "drift guard is lost") {
+					guard++
+				}
+				if strings.Contains(line, "film length unavailable") {
+					generic++
+				}
+			}
+			if tc.wantGuard {
+				if guard != 1 {
+					t.Fatalf("lost-guard log lines = %d in %v, want exactly one", guard, logs)
+				}
+				if generic != 0 {
+					t.Fatalf("generic unavailable lines = %d in %v, want the tool-error branch instead", generic, logs)
+				}
+			} else if guard != 0 {
+				t.Fatalf("lost-guard log lines = %d in %v, want none for a non-tool error", guard, logs)
 			}
 		})
 	}

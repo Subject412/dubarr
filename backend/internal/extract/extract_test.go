@@ -1303,6 +1303,61 @@ func TestValidateExtractionFallsBackToProbeDuration(t *testing.T) {
 	}
 }
 
+// TestValidateExtractionNamesPacketSourceOnMismatch pins the diagnostic that
+// discriminates row C's two candidates: a failed comparison over a real file
+// says the output length came from the packet timeline, and still names both
+// durations and the tolerance.
+func TestValidateExtractionNamesPacketSourceOnMismatch(t *testing.T) {
+	h := newHarness(t)
+	out := buildDonor(t, t.TempDir(), "probe.mka", "pol")
+	measured, ok, err := h.worker.measureAudioLength(h.ctx, out)
+	if err != nil || !ok {
+		t.Fatalf("measureAudioLength = (%v, %v, %v), want a packet timeline", measured, ok, err)
+	}
+
+	donor := probe.AudioTrack{Index: 0, Codec: "pcm_s16le", Channels: 1}
+	claim := measured + DurationTolerance + time.Second
+	err = h.worker.validateExtraction(h.ctx, out, donor, claim)
+	if err == nil {
+		t.Fatal("a duration far beyond the tolerance was accepted")
+	}
+	for _, want := range []string{"from packets", measured.String(), claim.String(), DurationTolerance.String()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err.Error(), want)
+		}
+	}
+}
+
+// TestValidateExtractionNamesProbeSourceOnFallback pins the degraded branch: an
+// output exposing no packet timing is compared on the probe duration, and the
+// failure says so rather than leaving the source ambiguous.
+func TestValidateExtractionNamesProbeSourceOnFallback(t *testing.T) {
+	h := newHarness(t)
+	w, err := New(Dependencies{
+		Store:  h.db,
+		Prober: h.worker.prober,
+		Logf:   func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	// An ffprobe that prints nothing models a demuxer exposing no packet timing.
+	w.run = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+
+	out := buildDonor(t, t.TempDir(), "fallback.mka", "pol")
+	track := probe.AudioTrack{Index: 0, Codec: "aac", Channels: 2}
+	claim := injectedProbeDuration + DurationTolerance + time.Second
+	err = w.validateProbedExtraction(h.ctx, out, probedAs(out, injectedProbeDuration), track, claim)
+	if err == nil {
+		t.Fatal("a probe-duration gap beyond the tolerance was accepted")
+	}
+	for _, want := range []string{"from probe", injectedProbeDuration.String(), claim.String(), DurationTolerance.String()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err.Error(), want)
+		}
+	}
+}
+
 // TestExtractionOfAACDonorValidates is the end-to-end acceptance test for the
 // happy path: an approved AAC track in a Matroska donor reaches completed, and
 // the staged file is the raw elementary stream mkvextract writes.

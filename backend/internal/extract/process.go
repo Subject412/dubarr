@@ -670,10 +670,14 @@ func (w *Worker) validateProbedExtraction(ctx context.Context, path string, extr
 	if got.Channels != donor.Channels {
 		return fmt.Errorf("extract: output %s has %d channels, donor %d", path, got.Channels, donor.Channels)
 	}
-	length, _ := w.extractionLength(ctx, path, extracted)
+	length, source := w.extractionLength(ctx, path, extracted)
+	// Log the inputs before the comparison: a mismatch fails the row and the
+	// staging directory is wiped, so a line emitted afterwards is never seen.
+	w.debugf("extract: output %s measured=%v from %s, extracted probe duration=%v, donor reference=%v",
+		path, length, source, extracted.Duration, donorDuration)
 	if delta := length - donorDuration; delta > DurationTolerance || delta < -DurationTolerance {
-		return fmt.Errorf("extract: output %s duration %v differs from donor %v by more than %v",
-			path, length, donorDuration, DurationTolerance)
+		return fmt.Errorf("extract: output %s duration %v differs from donor %v by more than %v (measured from %s)",
+			path, length, donorDuration, DurationTolerance, source)
 	}
 	return nil
 }

@@ -1938,7 +1938,7 @@ func TestProcessOnceTrimsOverlongDubAndReportsIt(t *testing.T) {
 	trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
 	mx := &fakeMuxer{filmMS: 600000}
 	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
-		Path: trimmedPath, BeforeMS: 600000, AfterMS: 537500, Trimmed: true,
+		Path: trimmedPath, BeforeMS: 660000, AfterMS: 597500, Trimmed: true,
 	}}
 	report := offsetReport(2500)
 	report.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}

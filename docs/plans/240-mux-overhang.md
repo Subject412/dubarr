@@ -1,13 +1,17 @@
 # #240 — a constant-offset mux must not publish past the film
 
-Status: plan, not implemented. Scope: `backend/internal/transcode` (the lossless
-cut + the single-pass fold), `backend/internal/mux` (the film's clock and a
-publish guard), `backend/internal/syncworker` (the orchestration and the report),
-one field in `backend/internal/analyze`, one line of SPA display, and a
-generated-media end-to-end test. Branch: `fix/240-mux-overhang` off `main`. No
-media committed, no migration, no new setting, no route. Governed by
-**ADR-0027** (`docs/adr/0027-trim-the-dub-copy-to-the-film-end.md`, accepted) and
-the new rule line in `AGENTS.md`.
+Status: partially implemented. Units 1–2 (the `transcode` cut + single-pass fold
+and the `mux` film clock + growth guard) and Phase 3a (backend wiring, the
+`analyze` field, the real-chain proof) are implemented; Phase 3b (the SPA
+`sync-trimmed` line and `integration_trim_test.go`) is not. Scope:
+`backend/internal/transcode` (the lossless cut + the single-pass fold),
+`backend/internal/mux` (the film's clock and a publish guard),
+`backend/internal/syncworker` (the orchestration and the report), one field in
+`backend/internal/analyze`, one line of SPA display, and a generated-media
+end-to-end test. Branch: `fix/240-mux-overhang` off `main`. No media committed,
+no migration, no new setting, no route. Governed by **ADR-0027**
+(`docs/adr/0027-trim-the-dub-copy-to-the-film-end.md`, accepted) and the new rule
+line in `AGENTS.md`.
 
 Issue: `gh issue view 240`. Owner decision (settled, not reopened): **trim the
 dub copy to the film's end before muxing, and report how many milliseconds were
@@ -396,12 +400,14 @@ Changes in `worker.go` (`muxJob`, `worker.go:685-844`):
 4. Encode path: pass `trimMS` through `transcodeStaged`
    (`worker.go:1366-1386`) as `Request.TrimMS`; `trimmedMS =
    transcode.Result.TrimmedMS`. Still exactly one `Transcode` call.
-5. Set `mux.Job.FilmDurationMS = filmMS`, and when `trimmedMS > 0`:
-   `report.Application.TrimmedMS = trimmedMS`, keep the existing `Mode`, and
-   append `", trimmed <x.xxx> s past the film"` to the note (create
-   `{Mode:"re-encoded", …}` when a rule encode left it nil). Log one line with
-   job id, film ms, offset ms, cut ms and trimmed ms. `finish` (`:936-953`)
-   persists it.
+5. Set `mux.Job.FilmDurationMS = filmMS`, and when `trimmedMS > 0` record it
+   through `applyTrim`: `report.Application.TrimmedMS = trimmedMS`; keep the
+   existing `Mode` **except** that an encoded job's inherited `"copy"` claim is
+   rewritten to `"re-encoded"` (a nil block is materialised as `copy` or
+   `re-encoded`), then append `", trimmed <x.xxx> s past the film"` to the note.
+   The value is the measured `before − after`, not the requested cut. Log one
+   line with job id, film ms, offset ms, cut ms and trimmed ms. `finish`
+   (`:936-953`) persists it.
 6. Interfaces: `Muxer` gains `FilmDurationMS`; `Transcoder` gains `TrimCopy`.
    The fakes return 0 / `Trimmed:false` by default so every existing worker test
    keeps today's path.
@@ -428,7 +434,11 @@ Tests:
   with `Request.TrimMS == 597500`, no `TrimCopy`, `trimmed_ms` from `Result`);
   `TestProcessOnceSkipsTrimForPiecewise` (segments → neither seam called);
   `TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown` (probe 0 → neither seam,
-  job completes as today); `TestProcessOnceSeparateModeMuxesTheTrimmedAudio`.
+  job completes as today); `TestProcessOnceSeparateModeMuxesTheTrimmedAudio`;
+  `TestProcessOnceReportsTheMeasuredTrimNotTheRequestedCut` (the persisted
+  `trimmed_ms` is the measured `before − after`, not the requested cut);
+  `TestProcessOnceRuleEncodeTrimReplacesTheCopiedMode` (an encoded job's
+  inherited `"copy"` application is rewritten to `"re-encoded"`).
 - Analyze: `TestApplicationTrimmedMSRoundTrip` (present → `trimmed_ms`; absent →
   no key).
 - End-to-end (`integration_trim_test.go`, package `syncworker`, generated media, no

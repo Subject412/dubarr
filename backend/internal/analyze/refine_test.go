@@ -51,7 +51,8 @@ func twoCutsConfig() Config {
 
 // --- the scripted probe seam ----------------------------------------------
 
-// probeCall is one position/flank the analyser asked the prober to cut.
+// probeCall is one position the analyser asked the prober to cut. A probe is a
+// single correlation: there is no second flank.
 type probeCall struct {
 	targetFilmSec float64
 	donorFilmSec  float64
@@ -122,24 +123,76 @@ func (p *countingProber) Probe(_ context.Context, targetFilmSec, donorFilmSec, l
 	return Window{}, Slice{}, fmt.Errorf("unexpected probe at %v s (donor %v s, id %d)", targetFilmSec, donorFilmSec, id)
 }
 
-// cutTruth is one join the fake engine knows: the true cut, the two flank
-// offsets, and the probe-centre range that belongs to it.
+// --- the fake engine, built around the live model -------------------------
+
+// modelOverlapSec is the amount of pre-cut audio a window must contain before
+// the left flank matches: between the live fail at 1.656 s and the live match
+// at 2.8125 s.
+const modelOverlapSec = 2.0
+
+// cutTruth is one join the fake engine knows: the true cut J, the deletion
+// step S, the left offset, and the probe-centre range that belongs to it.
+//
+// rightMS is retained only until Unit 2 migrates the report-level tests in
+// analyze_test.go to stepSec; it is derived from stepSec when both are present.
 type cutTruth struct {
-	from, to        float64
-	cutSec          float64
-	leftMS, rightMS float64
+	from, to float64
+	cutSec   float64
+	stepSec  float64 // S, for the right-flank documentation test
+	leftMS   float64 // oL
+	rightMS  float64 // legacy: Unit 2 removes it
 }
 
-// probeAnswerEngine answers the probe jobs the scripted prober returns, and
-// delegates every other job to base. A probe whose window lies wholly on one
-// side of the true cut matches that side's offset at zero lag; a window that
-// straddles the cut matches both (a mixed window). unusable makes every probe
-// a weak non-match, which is the "the material cannot place this join" case.
+// resumeSec is where donor content starts matching the right flank again.
+func (t cutTruth) resumeSec() float64 {
+	if t.stepSec > 0 {
+		return t.cutSec + t.stepSec
+	}
+	return t.cutSec + (t.rightMS-t.leftMS)/1000
+}
+
+// rightOffsetMS is the right flank's explicit donor offset.
+func (t cutTruth) rightOffsetMS() float64 {
+	if t.rightMS != 0 {
+		return t.rightMS
+	}
+	return t.leftMS + t.stepSec*1000
+}
+
+// probeAnswerEngine answers the probe jobs the scripted prober returns, with
+// the live model: a left probe matches while at least overlapSec of its window
+// lies before the cut, and a right probe only once its window starts at the
+// resume. The target passage [J, J+S] has no donor counterpart, so a window
+// wholly inside it matches neither. unusable makes every probe a weak non-match.
 type probeAnswerEngine struct {
 	base     Engine
 	truths   []cutTruth
+	overlap  float64 // modelOverlapSec when zero
 	unusable bool
 	calls    int
+}
+
+func (e *probeAnswerEngine) overlapSec() float64 {
+	if e.overlap > 0 {
+		return e.overlap
+	}
+	return modelOverlapSec
+}
+
+// answer returns the (offsetMS, quality) the live engine gives one window on
+// one flank. Left matches run at a few ms and q ≈0.15; left failures land at the
+// correlator's search edge with a low quality.
+func (e *probeAnswerEngine) answer(t cutTruth, targetFilmSec, lenSec float64, left bool) (float64, float64) {
+	if left {
+		if t.cutSec-targetFilmSec >= e.overlapSec() {
+			return 5.5, 0.16
+		}
+		return 7397.0, 0.147
+	}
+	if targetFilmSec >= t.resumeSec() {
+		return 6.0, 0.15
+	}
+	return -7400.0, 0.12
 }
 
 func (e *probeAnswerEngine) Run(ctx context.Context, job sync.Job) (sync.Result, error) {
@@ -168,20 +221,23 @@ func (e *probeAnswerEngine) Run(ctx context.Context, job sync.Job) (sync.Result,
 	}
 	diffMS := (targetFilmSec - donorFilmSec) * 1000
 	leftFlank := math.Abs(diffMS-truth.leftMS) < 1e-6
-	rightFlank := math.Abs(diffMS-truth.rightMS) < 1e-6
+	rightFlank := math.Abs(diffMS-truth.rightOffsetMS()) < 1e-6
 	if !leftFlank && !rightFlank {
 		return echoResult(job, 0, 0.01), nil
 	}
-	before := targetFilmSec+job.SliceLenSec <= truth.cutSec
-	after := targetFilmSec >= truth.cutSec
-	matches := (before && leftFlank) || (after && rightFlank) || (!before && !after)
-	if matches {
-		return echoResult(job, 0, 0.9), nil
-	}
-	return echoResult(job, 0, 0.01), nil
+	offset, quality := e.answer(truth, targetFilmSec, job.SliceLenSec, leftFlank)
+	return echoResult(job, offset, quality), nil
 }
 
-// centres lists the probe positions the analyser spent, in tens of seconds.
+// probeFuncEngine answers a probe job from a pure function. It is the seam the
+// schedule, classification and convergence tests script directly.
+type probeFuncEngine func(job sync.Job) (sync.Result, error)
+
+func (f probeFuncEngine) Run(_ context.Context, job sync.Job) (sync.Result, error) {
+	return f(job)
+}
+
+// centres lists the probe positions the analyser spent.
 func (p *scriptedProber) centres() []float64 {
 	out := make([]float64, 0, len(p.calls))
 	for _, call := range p.calls {
@@ -190,26 +246,173 @@ func (p *scriptedProber) centres() []float64 {
 	return out
 }
 
-// --- tests ----------------------------------------------------------------
+// singleJoinPlan builds a one-join plan whose bracket is [lo, hi] and whose
+// left offset is 0 (so the donor seek is the window start).
+func singleJoinPlan(lo, hi float64) Piecewise {
+	return Piecewise{
+		Boundaries: []Boundary{{AtSec: (lo + hi) / 2, UncertaintySec: (hi - lo) / 2, StepMS: 20000}},
+		Segments: []Segment{
+			{StartSec: 0, EndSec: (lo + hi) / 2},
+			{StartSec: (lo + hi) / 2, EndSec: 600},
+		},
+		joins: []joinEvidence{{
+			leftCenter: lo, rightCenter: hi,
+			leftOffset: 0, rightOffset: 20000,
+		}},
+	}
+}
 
-// TestRefineJoinsNarrowsTheSecondDeletion is the crux: the coarse 405 s join is
-// replaced by the probe bracket's midpoint, within the issue's ±5 s, and the
-// report states the bracket's half-width — at most 4 s — instead of the 22.5 s
-// anchor uncertainty.
-func TestRefineJoinsNarrowsTheSecondDeletion(t *testing.T) {
+// --- classification -------------------------------------------------------
+
+// TestProbeClassifiesTheLiveRowsByLagNotQuality is the live probe table: valid
+// left matches run as low as q 0.126, and a failed left probe as high as 0.365.
+// Lag separates them by three orders of magnitude, so quality is only a sanity
+// floor and never a separator.
+func TestProbeClassifiesTheLiveRowsByLagNotQuality(t *testing.T) {
+	cases := []struct {
+		name    string
+		quality float64
+		offset  float64
+		want    probeCause
+	}{
+		{"180 control", 0.271, -18.625, probeCauseOK},
+		{"180 after 182.3", 0.179, 7312.25, probeCauseLag},
+		{"180 after 184.6", 0.184, 7589.375, probeCauseLag},
+		{"180 after 186.9", 0.268, 7592.875, probeCauseLag},
+		{"180 after 193.9", 0.365, -7596.375, probeCauseLag},
+		{"180 after 196.2", 0.287, 7566.125, probeCauseLag},
+		{"420 control", 0.280, 7.625, probeCauseOK},
+		{"420 407.3", 0.245, 5.500, probeCauseOK},
+		{"420 409.6", 0.154, 6.000, probeCauseOK},
+		{"420 414.9", 0.160, 5.500, probeCauseOK},
+		{"420 415.9", 0.150, 5.875, probeCauseOK},
+		{"420 417.2", 0.126, 2.125, probeCauseOK},
+		{"420 418.3", 0.147, 7397.0, probeCauseLag},
+		{"420 418.9", 0.095, 7172.625, probeCauseLag},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := probeResultCause(sync.Result{CorrelationQuality: c.quality, OffsetMS: c.offset})
+			if got != c.want {
+				t.Fatalf("quality %v lag %v = %q, want %q", c.quality, c.offset, got, c.want)
+			}
+		})
+	}
+	if got := probeResultCause(sync.Result{CorrelationQuality: 0.3, OffsetMS: math.NaN()}); got != probeCauseQuality {
+		t.Fatalf("non-finite lag = %q, want no information", got)
+	}
+	if got := probeResultCause(sync.Result{CorrelationQuality: 0.049, OffsetMS: 5.5}); got != probeCauseQuality {
+		t.Fatalf("quality below the sanity floor = %q, want no information", got)
+	}
+	if got := probeResultCause(sync.Result{CorrelationQuality: 0.05, OffsetMS: 5.5}); got != probeCauseOK {
+		t.Fatalf("quality at the sanity floor = %q, want ok", got)
+	}
+}
+
+// TestProbeResultCause pins the diagnostics that make a failed fine join
+// explicable from the lab log.
+func TestProbeResultCause(t *testing.T) {
+	const low = 0.05
+	strong := low + 0.2
+	cases := []struct {
+		name   string
+		result sync.Result
+		want   probeCause
+	}{
+		{"strong zero lag", sync.Result{CorrelationQuality: strong, OffsetMS: 0}, probeCauseOK},
+		{"lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS + 1}, probeCauseLag},
+		{"negative lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: -fineJoinToleranceMS - 1}, probeCauseLag},
+		{"lag at the tolerance edge", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS}, probeCauseOK},
+		{"quality below the floor", sync.Result{CorrelationQuality: math.Nextafter(low, 0), OffsetMS: 0}, probeCauseQuality},
+		{"quality at the floor", sync.Result{CorrelationQuality: low, OffsetMS: 0}, probeCauseOK},
+		{"non-finite lag", sync.Result{CorrelationQuality: strong, OffsetMS: math.NaN()}, probeCauseQuality},
+		{"infinite lag", sync.Result{CorrelationQuality: strong, OffsetMS: math.Inf(-1)}, probeCauseQuality},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := probeResultCause(c.result)
+			if got != c.want {
+				t.Fatalf("cause = %q, want %q", got, c.want)
+			}
+		})
+	}
+	want := map[probeCause]string{
+		probeCauseSeek:    "seek",
+		probeCauseDecode:  "decode",
+		probeCauseQuality: "quality",
+		probeCauseLag:     "lag",
+		probeCauseOK:      "ok",
+	}
+	seen := map[probeCause]bool{}
+	for c, text := range want {
+		if string(c) != text {
+			t.Fatalf("cause = %q, want the stable string %q", c, text)
+		}
+		if seen[c] {
+			t.Fatalf("cause %q is not distinct", c)
+		}
+		seen[c] = true
+	}
+}
+
+// --- one-sided placement --------------------------------------------------
+
+// TestRefineJoinsPlacesTheFirstJoinAt180: the control at the bracket's lower
+// edge matches, and the bisection places the join in 179–182 in four positions.
+func TestRefineJoinsPlacesTheFirstJoinAt180(t *testing.T) {
 	windows, offsets, qualities := twoCuts20(t)
 	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
 	if pw.RejectedReason != "" {
 		t.Fatalf("coarse plan rejected: %q", pw.RejectedReason)
 	}
-	if pw.Boundaries[1].AtSec != 405 {
-		t.Fatalf("coarse second boundary = %v s, want 405 before refinement", pw.Boundaries[1].AtSec)
+	if pw.Boundaries[0].AtSec != 180 {
+		t.Fatalf("coarse first boundary = %v s, want 180", pw.Boundaries[0].AtSec)
 	}
 
 	prober := &scriptedProber{}
 	engine := &probeAnswerEngine{truths: []cutTruth{
-		{from: 0, to: 300, cutSec: 180, leftMS: -332.25, rightMS: 19642.125},
-		{from: 300, to: 1e9, cutSec: 420, leftMS: 19671.5, rightMS: 39672.25},
+		{from: 0, to: 300, cutSec: 180, stepSec: 19.974375, leftMS: -332.25},
+		{from: 300, to: 1e9, cutSec: 420, stepSec: 20.00075, leftMS: 19671.5},
+	}}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if pw.RejectedReason != "" {
+		t.Fatalf("refined plan rejected: %q", pw.RejectedReason)
+	}
+	first := pw.Boundaries[0]
+	if first.AtSec < 179 || first.AtSec > 182 {
+		t.Fatalf("first boundary = %v s, want 179–182", first.AtSec)
+	}
+	if first.UncertaintySec > fineJoinSafeSec {
+		t.Fatalf("first uncertainty = %v s, want ≤ %v", first.UncertaintySec, fineJoinSafeSec)
+	}
+	centres := prober.centres()
+	if len(centres) < 4 {
+		t.Fatalf("probes = %v, want the control and three bisections", centres)
+	}
+	want := []float64{157.5, 180, 189.5, 182.75}
+	for k, w := range want {
+		if math.Abs(centres[k]-w) > 1e-9 {
+			t.Fatalf("first join probe %d at %v s, want %v s", k, centres[k], w)
+		}
+	}
+}
+
+// TestRefineJoinsNarrowsTheSecondDeletion is the crux: the coarse 405 s join is
+// replaced by the probe bracket's midpoint, within 418–421, and the report
+// states the bracket's half-width — at most 4 s — instead of the 22.5 s anchor
+// uncertainty. Every probe uses the left flank.
+func TestRefineJoinsNarrowsTheSecondDeletion(t *testing.T) {
+	windows, offsets, qualities := twoCuts20(t)
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	prober := &scriptedProber{}
+	engine := &probeAnswerEngine{truths: []cutTruth{
+		{from: 0, to: 300, cutSec: 180, stepSec: 19.974375, leftMS: -332.25},
+		{from: 300, to: 1e9, cutSec: 420, stepSec: 20.00075, leftMS: 19671.5},
 	}}
 	cfg := twoCutsConfig()
 	cfg.Prober = prober
@@ -221,58 +424,179 @@ func TestRefineJoinsNarrowsTheSecondDeletion(t *testing.T) {
 		t.Fatalf("refined plan rejected: %q", pw.RejectedReason)
 	}
 	second := pw.Boundaries[1]
-	if math.Abs(second.AtSec-420) > 5 {
-		t.Fatalf("refined second boundary = %v s, want 420 ± 5", second.AtSec)
+	if second.AtSec < 418 || second.AtSec > 421 {
+		t.Fatalf("refined second boundary = %v s, want 418–421", second.AtSec)
 	}
 	if second.UncertaintySec > fineJoinSafeSec {
 		t.Fatalf("refined uncertainty = %v s, want ≤ %v", second.UncertaintySec, fineJoinSafeSec)
 	}
-	if bracket := 2 * second.UncertaintySec; bracket > 2*fineJoinSafeSec {
-		t.Fatalf("bracket width = %v s, want ≤ %v", bracket, 2*fineJoinSafeSec)
+
+	centres := prober.centres()
+	// The first join spends four positions; the second's control is next.
+	wantSecond := []float64{382.5, 405, 414.5, 419.25, 421.625, 422.8125}
+	if len(centres) != 4+len(wantSecond) {
+		t.Fatalf("probe positions = %v, want the two joins' %d positions", centres, 4+len(wantSecond))
 	}
-	// The first join's coarse midpoint is exactly the true 180 s cut, and both
-	// flank hypotheses match there: the window proves the edit is inside it, so
-	// one position pins the join to 180.
-	if first := pw.Boundaries[0]; math.Abs(first.AtSec-180) > 1e-9 {
-		t.Fatalf("first boundary = %v s, want the true 180", first.AtSec)
-	}
-	if len(prober.calls) == 0 {
-		t.Fatal("no probes spent: the 405 join must be placed by a probe")
+	for k, w := range wantSecond {
+		if math.Abs(centres[4+k]-w) > 1e-9 {
+			t.Fatalf("second join probe %d at %v s, want %v s", k, centres[4+k], w)
+		}
 	}
 	if len(prober.released) != len(prober.calls) {
 		t.Fatalf("released %d probe windows, cut %d", len(prober.released), len(prober.calls))
 	}
-	// The schedule: the 180 join spends one position (both flanks match on the
-	// window centred on the cut); the 405 join needs three — the midpoint 405,
-	// the left quarter 413.625 and the right three-quarter 425.03125 — and never
-	// takes the old mixed 418.875.
-	centres := prober.centres()
-	wantSecond := []float64{405, 413.625, 425.03125}
-	var gotSecond []float64
-	for k := 2; k < len(centres); k += 2 { // one entry per position, left flank first
-		gotSecond = append(gotSecond, centres[k])
-	}
-	if len(gotSecond) != len(wantSecond) {
-		t.Fatalf("second join probes at %v, want %v", gotSecond, wantSecond)
-	}
-	for k, want := range wantSecond {
-		if math.Abs(gotSecond[k]-want) > 1e-9 {
-			t.Fatalf("second join probe %d at %v s, want %v s", k, gotSecond[k], want)
+	for _, call := range prober.calls[4:] {
+		if diff := (call.targetFilmSec - call.donorFilmSec) * 1000; math.Abs(diff-19671.5) > 1 {
+			t.Fatalf("second join probe used offset %v ms, want the left flank 19671.5", diff)
 		}
-	}
-	if got := len(centres); got != 8 {
-		t.Fatalf("probe calls = %d, want 8 (four positions, two flanks)", got)
-	}
-	// The refined position is the bracket's midpoint, which is inside the
-	// measured bracket and within the 4 s resolution of the true 420 s edit.
-	if math.Abs(second.AtSec-420) > fineJoinSafeSec {
-		t.Fatalf("second join error = %v s, want ≤ %v", math.Abs(second.AtSec-420), fineJoinSafeSec)
 	}
 }
 
-// TestRefineJoinsRefusesAnUnnarrowableJoin is the guard: a positive, gap-free
-// deletion join the probes cannot place must refuse the plan, not render the
-// coarse repeat. Every probe is a weak non-match, so the bracket never moves.
+// TestRefineJoinsFiftyFiftyWindowIsLeftNotTheEdit: the live 50/50 window at
+// p=J matches the left flank at −18.6 ms. It moves lo to p−3.5, never to the
+// window edge or the centre, and the join is not pinned to p.
+func TestRefineJoinsFiftyFiftyWindowIsLeftNotTheEdit(t *testing.T) {
+	pw := singleJoinPlan(412.5, 427.5)
+	pw.joins[0].leftOffset = 19671.5
+	pw.joins[0].rightOffset = 39672.25
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
+		target, _, ok := parseProbePath(job.TargetPath)
+		if !ok {
+			return sync.Result{}, fmt.Errorf("unexpected non-probe job")
+		}
+		centre := target + job.SliceLenSec/2
+		switch {
+		case math.Abs(centre-412.5) < 1e-9:
+			return echoResult(job, 5.5, 0.2), nil
+		case math.Abs(centre-420) < 1e-9:
+			return echoResult(job, -18.625, 0.271), nil
+		default:
+			return echoResult(job, 7397.0, 0.147), nil
+		}
+	})
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if !pw.accepted() {
+		t.Fatalf("plan rejected: %q", pw.RejectedReason)
+	}
+	centres := prober.centres()
+	want := []float64{412.5, 420, 422}
+	if len(centres) != len(want) {
+		t.Fatalf("positions = %v, want %v", centres, want)
+	}
+	for k, w := range want {
+		if math.Abs(centres[k]-w) > 1e-9 {
+			t.Fatalf("position %d = %v s, want %v s", k, centres[k], w)
+		}
+	}
+	if got := pw.Boundaries[0].AtSec; math.Abs(got-419) > 1e-9 {
+		t.Fatalf("join = %v s, want 419 (the bracket midpoint after lo=p−3.5)", got)
+	}
+	if got := probeResultCause(sync.Result{CorrelationQuality: 0.271, OffsetMS: -18.625}); got != probeCauseOK {
+		t.Fatalf("the live 50/50 row = %q, want ok", got)
+	}
+}
+
+// TestRefineJoinsAbsentSpanMatchesNeitherFlank: a window wholly inside [J, J+S]
+// matches neither flank; the left classifier says fail and moves hi, and the
+// right model lands at the search edge too (the v1 mistake).
+func TestRefineJoinsAbsentSpanMatchesNeitherFlank(t *testing.T) {
+	const cut, step = 420.0, 20.0
+	pw := singleJoinPlan(420, 436)
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	engine := &probeAnswerEngine{truths: []cutTruth{
+		{from: 0, to: 1e9, cutSec: cut, stepSec: step, leftMS: 0},
+	}}
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if !pw.accepted() {
+		t.Fatalf("plan rejected: %q", pw.RejectedReason)
+	}
+	// The first bisection is at 428: its window [424, 432] is wholly in
+	// [420, 440], so it fails and hi moves to 427.5.
+	if got := pw.Boundaries[0].AtSec; math.Abs(got-423.75) > 1e-9 {
+		t.Fatalf("join = %v s, want the narrowed 423.75", got)
+	}
+	leftOffset, leftQuality := engine.answer(engine.truths[0], 424, 8, true)
+	if got := probeResultCause(sync.Result{CorrelationQuality: leftQuality, OffsetMS: leftOffset}); got != probeCauseLag {
+		t.Fatalf("left absent-span row = %q, want lag", got)
+	}
+	rightOffset, rightQuality := engine.answer(engine.truths[0], 424, 8, false)
+	if got := probeResultCause(sync.Result{CorrelationQuality: rightQuality, OffsetMS: rightOffset}); got != probeCauseLag {
+		t.Fatalf("right absent-span row = %q, want lag", got)
+	}
+}
+
+// TestFineJoinRightSideCannotMatchBelowJPlusS is why the right flank is
+// deleted: for J=420, S=20 the right hypothesis only sees windows starting at
+// or after 440, while the coarse bracket tops out at 427.5.
+func TestFineJoinRightSideCannotMatchBelowJPlusS(t *testing.T) {
+	const lo, hi, cut, step = 382.5, 427.5, 420.0, 20.0
+	engine := &probeAnswerEngine{truths: []cutTruth{{cutSec: cut, stepSec: step, leftMS: 19671.5}}}
+	truth := engine.truths[0]
+	for p := 405.0; p <= hi; p += 0.5 {
+		target := p - 4
+		offset, quality := engine.answer(truth, target, 8, false)
+		if got := probeResultCause(sync.Result{CorrelationQuality: quality, OffsetMS: offset}); got != probeCauseLag {
+			t.Fatalf("right probe at p=%v (window start %v) = %q, want the search edge", p, target, got)
+		}
+	}
+	offset, quality := engine.answer(truth, 440, 8, false)
+	if got := probeResultCause(sync.Result{CorrelationQuality: quality, OffsetMS: offset}); got != probeCauseOK {
+		t.Fatalf("right probe whose window starts at the resume = %q, want ok", got)
+	}
+	if hi >= 444 {
+		t.Fatalf("coarse bracket reaches %v, the first right-probe centre that can match", hi)
+	}
+}
+
+// TestRefineJoinsControlFailRefuses: the control at the bracket's lower edge
+// must match; a lag there means the left side or its offset is wrong, and the
+// plan is refused after that one correlation.
+func TestRefineJoinsControlFailRefuses(t *testing.T) {
+	pw, windows := joinPlanFixture(1)
+	before := append([]Segment(nil), pw.Segments...)
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	// The true cut sits below the bracket: the control's window has no pre-cut
+	// audio, so it returns the search edge.
+	engine := &probeAnswerEngine{truths: []cutTruth{
+		{from: 0, to: 1e9, cutSec: 136, stepSec: 20, leftMS: 0},
+	}}
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if pw.accepted() {
+		t.Fatal("plan accepted: a failed control must refuse")
+	}
+	if !strings.Contains(pw.RejectedReason, "fine join placement could not narrow") {
+		t.Fatalf("rejected_reason = %q, want the fine-join guard", pw.RejectedReason)
+	}
+	if got := len(prober.calls); got != 1 {
+		t.Fatalf("probes = %d, want only the control correlation", got)
+	}
+	pw.tileToFilm(1200)
+	for k := range before {
+		if pw.Segments[k] != before[k] {
+			t.Fatalf("segment %d changed by tileToFilm on a rejected plan: %+v → %+v",
+				k, before[k], pw.Segments[k])
+		}
+	}
+}
+
+// TestRefineJoinsRefusesAnUnnarrowableJoin: a no-info control is not retried;
+// the material cannot testify and the plan is refused.
 func TestRefineJoinsRefusesAnUnnarrowableJoin(t *testing.T) {
 	windows, offsets, qualities := twoCuts20(t)
 	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
@@ -285,7 +609,7 @@ func TestRefineJoinsRefusesAnUnnarrowableJoin(t *testing.T) {
 		t.Fatalf("refineJoins: %v", err)
 	}
 	if pw.accepted() {
-		t.Fatal("plan accepted: an unnarrowable triggering join must be refused")
+		t.Fatal("plan accepted: an unmeasurable triggering join must be refused")
 	}
 	for _, want := range []string{
 		"boundary at 180.0 s",
@@ -296,17 +620,14 @@ func TestRefineJoinsRefusesAnUnnarrowableJoin(t *testing.T) {
 			t.Fatalf("rejected_reason = %q, want it to contain %q", pw.RejectedReason, want)
 		}
 	}
-	// Six positions per join, two correlations each: the budget is spent, not
-	// exceeded.
+	if got := len(prober.calls); got != len(pw.joins) {
+		t.Fatalf("probes = %d, want one control per triggering join (%d)", got, len(pw.joins))
+	}
 	for _, call := range prober.calls {
 		if call.lenSec != fineJoinProbeSec {
 			t.Fatalf("probe length = %v s, want %v", call.lenSec, fineJoinProbeSec)
 		}
 	}
-	if got := len(prober.calls); got > fineJoinMaxProbes*2*len(pw.joins) {
-		t.Fatalf("probes = %d, want ≤ %d", got, fineJoinMaxProbes*2*len(pw.joins))
-	}
-	// A rejected plan is never tiled: the segments keep the coarse edges.
 	pw.tileToFilm(600)
 	for k := range before {
 		if pw.Segments[k] != before[k] {
@@ -316,39 +637,300 @@ func TestRefineJoinsRefusesAnUnnarrowableJoin(t *testing.T) {
 	}
 }
 
-// TestRefineJoinsRefusesWithoutAProber is the safety half of the guard: a
-// piecewise caller with no prober at all refuses a wide positive join rather
-// than publishing the coarse repeat.
-func TestRefineJoinsRefusesWithoutAProber(t *testing.T) {
-	_, offsets, qualities := twoCuts20(t)
+// TestRefineJoinsAllBisectionFailConverges: with J at the bracket's lower edge
+// the control matches (x=4) and every midpoint fails; the bracket still
+// narrows to ≤8 s and the join is accepted within 4 s.
+func TestRefineJoinsAllBisectionFailConverges(t *testing.T) {
+	pw := singleJoinPlan(382.5, 427.5)
+	prober := &scriptedProber{}
 	cfg := twoCutsConfig()
-	cfg.AnalysisSource = AnalysisSourceWindows
-	req := request(t.TempDir())
-	req.DurationSec = 600
-	// A slicer that is emphatically not a Prober: the checkpoints run, the
-	// probe has nowhere to go.
-	cfg.Slicer = wholeFileSlicer{TargetPath: req.TargetPath, DonorPath: req.DonorPath}
-	engine := &scriptedEngine{offsets: offsets, qualities: qualities}
+	cfg.Prober = prober
+	engine := &probeAnswerEngine{truths: []cutTruth{
+		{from: 0, to: 1e9, cutSec: 382.5, stepSec: 20, leftMS: 0},
+	}}
 
-	report, err := Analyze(context.Background(), engine, cfg, req)
-	if err != nil {
-		t.Fatalf("Analyze: %v", err)
+	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
 	}
-	if report.Piecewise == nil || report.Piecewise.accepted() {
-		t.Fatalf("piecewise = %+v, want a rejected plan", report.Piecewise)
+	if !pw.accepted() {
+		t.Fatalf("plan rejected: %q", pw.RejectedReason)
 	}
-	if !strings.Contains(report.Piecewise.RejectedReason, "fine join placement could not narrow") {
-		t.Fatalf("rejected_reason = %q, want the fine-join guard", report.Piecewise.RejectedReason)
+	got := pw.Boundaries[0].AtSec
+	if math.Abs(got-384.875) > 1e-9 {
+		t.Fatalf("join = %v s, want 384.875", got)
 	}
-	if !strings.Contains(report.ReviewReason, "cut not confident") {
-		t.Fatalf("review reason = %q, want the existing wrapper", report.ReviewReason)
+	if math.Abs(got-382.5) > fineJoinSafeSec {
+		t.Fatalf("join error = %v s, want ≤ %v", math.Abs(got-382.5), fineJoinSafeSec)
 	}
-	// No render: the plan was never tiled to the film's 600 s.
-	segments := report.Piecewise.Segments
-	if got := segments[len(segments)-1].EndSec; got == 600 {
-		t.Fatalf("last segment ends at the film's 600: a rejected plan must not be tiled")
+	if got := len(prober.calls); got > 7 {
+		t.Fatalf("positions = %d, want ≤ 7", got)
 	}
 }
+
+// TestRefineJoinsConvergesForEveryCut is the worst-case proof: every true cut
+// across the 45 s bracket, for three empirical match thresholds, must be placed
+// in at most seven positions, with an error no larger than 4 s.
+func TestRefineJoinsConvergesForEveryCut(t *testing.T) {
+	const lo, hi = 382.5, 427.5
+	for _, overlap := range []float64{1.0, 2.0, 2.8} {
+		for cut := lo; cut <= hi; cut += 0.5 {
+			overlap, cut := overlap, cut
+			t.Run(fmt.Sprintf("overlap_%.1f_cut_%.1f", overlap, cut), func(t *testing.T) {
+				pw := singleJoinPlan(lo, hi)
+				prober := &scriptedProber{}
+				cfg := twoCutsConfig()
+				cfg.Prober = prober
+				engine := &probeAnswerEngine{
+					overlap: overlap,
+					truths:  []cutTruth{{from: 0, to: 1e9, cutSec: cut, stepSec: 20, leftMS: 0}},
+				}
+				if err := refineJoins(context.Background(), engine, cfg, nil,
+					[]Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+					t.Fatalf("refineJoins: %v", err)
+				}
+				if !pw.accepted() {
+					t.Fatalf("cut %v refused: %q", cut, pw.RejectedReason)
+				}
+				if got := len(prober.calls); got > 7 {
+					t.Fatalf("positions = %d, want ≤ 7", got)
+				}
+				if got := pw.Boundaries[0].AtSec; math.Abs(got-cut) > fineJoinSafeSec {
+					t.Fatalf("join at %v s for cut %v s: error %v > %v", got, cut, math.Abs(got-cut), fineJoinSafeSec)
+				}
+				if got := pw.Boundaries[0].UncertaintySec; got > fineJoinSafeSec {
+					t.Fatalf("uncertainty = %v s, want ≤ %v", got, fineJoinSafeSec)
+				}
+			})
+		}
+	}
+}
+
+// TestRefineJoinsNoInfoMovesPosition: a no-info probe leaves the bracket alone
+// and the next position is the upper half's midpoint, never a repeat.
+func TestRefineJoinsNoInfoMovesPosition(t *testing.T) {
+	pw := singleJoinPlan(382.5, 427.5)
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
+		target, _, ok := parseProbePath(job.TargetPath)
+		if !ok {
+			return sync.Result{}, fmt.Errorf("unexpected non-probe job")
+		}
+		centre := target + job.SliceLenSec/2
+		if math.Abs(centre-405) < 1e-9 {
+			return echoResult(job, 0, 0.01), nil // no information
+		}
+		if 420-target >= modelOverlapSec {
+			return echoResult(job, 5.5, 0.16), nil
+		}
+		return echoResult(job, 7397.0, 0.147), nil
+	})
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if !pw.accepted() {
+		t.Fatalf("plan rejected: %q", pw.RejectedReason)
+	}
+	centres := prober.centres()
+	if len(centres) < 3 {
+		t.Fatalf("positions = %v, want the control, the no-info probe and the retry", centres)
+	}
+	if math.Abs(centres[1]-405) > 1e-9 {
+		t.Fatalf("first bisection = %v s, want 405", centres[1])
+	}
+	if math.Abs(centres[2]-416.25) > 1e-9 {
+		t.Fatalf("retry after no information = %v s, want 416.25", centres[2])
+	}
+	if got := pw.Boundaries[0].AtSec; math.Abs(got-420) > fineJoinSafeSec {
+		t.Fatalf("join = %v s, want within %v of 420", got, fineJoinSafeSec)
+	}
+}
+
+// TestRefineJoinsProbeBudget bounds the pathological cases: seven positions per
+// join (the control plus six bisections) and twenty-one per job. Both are
+// refused, not rendered coarse.
+func TestRefineJoinsProbeBudget(t *testing.T) {
+	t.Run("per join", func(t *testing.T) {
+		pw, windows := joinPlanFixture(1)
+		prober := &scriptedProber{}
+		cfg := twoCutsConfig()
+		cfg.Prober = prober
+		engine := controlMatchEngine(140)
+		if err := refineJoins(context.Background(), engine, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
+			t.Fatalf("refineJoins: %v", err)
+		}
+		if pw.accepted() {
+			t.Fatal("plan accepted: seven no-info positions must end in the guard")
+		}
+		if got := len(prober.calls); got != 7 {
+			t.Fatalf("positions = %d, want 7 (control + six bisections)", got)
+		}
+	})
+	t.Run("per job", func(t *testing.T) {
+		pw, windows := joinPlanFixture(5)
+		prober := &scriptedProber{}
+		cfg := twoCutsConfig()
+		cfg.Prober = prober
+		engine := controlMatchEngine(140, 340, 540, 740, 940)
+		if err := refineJoins(context.Background(), engine, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
+			t.Fatalf("refineJoins: %v", err)
+		}
+		if pw.accepted() {
+			t.Fatal("plan accepted: the per-job probe cap must end in the guard")
+		}
+		if got := len(prober.calls); got != 21 {
+			t.Fatalf("positions = %d, want the 21-position cap", got)
+		}
+		for _, call := range prober.calls {
+			if call.donorFilmSec != call.targetFilmSec {
+				t.Fatalf("probe at %v used donor %v: a one-flank probe has one correlation",
+					call.targetFilmSec, call.donorFilmSec)
+			}
+		}
+	})
+}
+
+// controlMatchEngine matches only at the given control centres and returns no
+// information elsewhere, so the bracket never narrows.
+func controlMatchEngine(controls ...float64) probeFuncEngine {
+	return func(job sync.Job) (sync.Result, error) {
+		target, _, ok := parseProbePath(job.TargetPath)
+		if !ok {
+			return sync.Result{}, fmt.Errorf("unexpected non-probe job")
+		}
+		centre := target + job.SliceLenSec/2
+		for _, c := range controls {
+			if math.Abs(centre-c) < 1e-9 {
+				return echoResult(job, 5.5, 0.2), nil
+			}
+		}
+		return echoResult(job, 0, 0.01), nil
+	}
+}
+
+// TestRefineJoinsRejectsARefinedShortSide: a join that was long enough at its
+// coarse midpoint may not be after the probe moves it; the plan is refused with
+// the side named.
+func TestRefineJoinsRejectsARefinedShortSide(t *testing.T) {
+	// The coarse midpoint leaves exactly the 120 s minimum after it; the true
+	// cut is 7 s later, so the refined join leaves less than 120 s and refuses.
+	pw := singleJoinPlan(470, 490)
+	pw.joins[0].leftOffset = 0
+	pw.joins[0].rightOffset = 20000
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	engine := &probeAnswerEngine{truths: []cutTruth{
+		{from: 0, to: 1e9, cutSec: 487, stepSec: 20, leftMS: 0},
+	}}
+	if reason := fineJoinSideReason([]float64{480}, 600, 120); reason != "" {
+		t.Fatalf("the coarse join is already short (%q); the refinement must be what rejects it", reason)
+	}
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	if pw.accepted() {
+		t.Fatalf("plan accepted at %v s, want the refined short tail refused", pw.Boundaries[0].AtSec)
+	}
+	if pw.Boundaries[0].AtSec <= 480 {
+		t.Fatalf("refined boundary = %v s, want it moved past the coarse 480", pw.Boundaries[0].AtSec)
+	}
+	for _, want := range []string{
+		"the side after the boundary",
+		"shorter than 120 s of film",
+	} {
+		if !strings.Contains(pw.RejectedReason, want) {
+			t.Fatalf("rejected_reason = %q, want it to contain %q", pw.RejectedReason, want)
+		}
+	}
+}
+
+// TestRefineJoinsCancelIsAnError: a cancelled context stops the job; it is not
+// a plan rejection and must not be recorded as one.
+func TestRefineJoinsCancelIsAnError(t *testing.T) {
+	windows, offsets, qualities := twoCuts20(t)
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	cfg := twoCutsConfig()
+	cfg.Prober = &scriptedProber{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := refineJoins(ctx, &probeAnswerEngine{}, cfg, nil, windows, &pw, DefaultThresholds)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("refineJoins error = %v, want context.Canceled", err)
+	}
+	if pw.RejectedReason != "" {
+		t.Fatalf("rejected_reason = %q, want a cancellation to stay an error", pw.RejectedReason)
+	}
+}
+
+// TestProbeEchoSlackAcceptsAFrameGateLegalSlice pins the 180 s decode failure:
+// the frame gate accepts a 10 s decode up to 1% short, so an 8 s probe whose
+// echo is 7.99 s must not become `decode`; a half-length slice still must.
+func TestProbeEchoSlackAcceptsAFrameGateLegalSlice(t *testing.T) {
+	cfg := twoCutsConfig()
+	slice := Slice{TargetPath: "t.wav", DonorPath: "d.wav", EngineStartSec: 2, LenSec: fineJoinProbeSec}
+	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
+		return sync.Result{Analyzed: sync.Analyzed{Start: job.SliceStartSec, Len: 7.99}}, nil
+	})
+	if _, err := runProbeJob(context.Background(), engine, cfg, slice); err != nil {
+		t.Fatalf("a frame-gate-legal 10 ms short echo was called decode: %v", err)
+	}
+
+	half := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
+		return sync.Result{Analyzed: sync.Analyzed{Start: job.SliceStartSec, Len: 4.0}}, nil
+	})
+	if _, err := runProbeJob(context.Background(), half, cfg, slice); !errors.Is(err, ErrShortWindow) {
+		t.Fatalf("half-length echo error = %v, want ErrShortWindow", err)
+	}
+}
+
+// TestProbeLogCarriesTheDecodeError makes the next lab run self-explanatory: a
+// probe that failed to decode logs the error and the echo fields, so an
+// engine failure and a short echo are distinguishable without a debug flag.
+func TestProbeLogCarriesTheDecodeError(t *testing.T) {
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	defer slog.SetDefault(previous)
+
+	windows, offsets, qualities := twoCuts20(t)
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	prober := &scriptedProber{}
+	cfg := twoCutsConfig()
+	cfg.Prober = prober
+	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
+		return sync.Result{}, errors.New("probe decode exploded")
+	})
+
+	if err := refineJoins(context.Background(), engine, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
+		t.Fatalf("refineJoins: %v", err)
+	}
+	logs := logged.String()
+	for _, want := range []string{
+		"analyze: fine join probe",
+		"probe decode exploded",
+		"error=",
+		"analyzed_len_sec=",
+		"engine_start_sec=",
+		"slice_len_sec=8",
+		"target=",
+		"donor=",
+		"match_z=",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("probe log is missing %q\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "right_") {
+		t.Fatalf("probe log still carries the deleted right flank\n%s", logs)
+	}
+}
+
+// --- ordinary jobs never probe -------------------------------------------
 
 // TestFineJoinNoProbeOnCleanTimeline: one dense plateau has no join to place.
 func TestFineJoinNoProbeOnCleanTimeline(t *testing.T) {
@@ -468,367 +1050,42 @@ func TestFineJoinNoProbeOnNarrowJoin(t *testing.T) {
 	}
 }
 
-// TestRefineJoinsProbeBudget bounds the pathological case: six positions per
-// join and twenty-four per job. Both are refused, not rendered coarse.
-func TestRefineJoinsProbeBudget(t *testing.T) {
-	t.Run("per join", func(t *testing.T) {
-		pw, windows := joinPlanFixture(1)
-		prober := &scriptedProber{}
-		cfg := twoCutsConfig()
-		cfg.Prober = prober
-		if err := refineJoins(context.Background(), &probeAnswerEngine{unusable: true}, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
-			t.Fatalf("refineJoins: %v", err)
-		}
-		if pw.accepted() {
-			t.Fatal("plan accepted: six unusable positions must end in the guard")
-		}
-		if got := len(prober.calls); got != fineJoinMaxProbes*2 {
-			t.Fatalf("probes = %d, want %d (six positions, two flanks)", got, fineJoinMaxProbes*2)
-		}
-	})
-	t.Run("per job", func(t *testing.T) {
-		pw, windows := joinPlanFixture(5)
-		prober := &scriptedProber{}
-		cfg := twoCutsConfig()
-		cfg.Prober = prober
-		if err := refineJoins(context.Background(), &probeAnswerEngine{unusable: true}, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
-			t.Fatalf("refineJoins: %v", err)
-		}
-		if pw.accepted() {
-			t.Fatal("plan accepted: the per-job probe cap must end in the guard")
-		}
-		if got, want := len(prober.calls), fineJoinJobProbeCap*2; got != want {
-			t.Fatalf("probes = %d, want the %d-position cap (%d correlations)", got, fineJoinJobProbeCap, want)
-		}
-	})
-}
-
-// TestRefineJoinsRejectsARefinedShortSide: a join that was long enough at its
-// coarse midpoint may not be after the probe moves it; the plan is refused with
-// the side named, exactly as the length rule says.
-func TestRefineJoinsRejectsARefinedShortSide(t *testing.T) {
-	// The coarse midpoint leaves exactly the 120 s minimum after it; the true
-	// cut is 7 s later, so the refined join leaves 115.5 s and must refuse.
-	pw := Piecewise{
-		Boundaries: []Boundary{{AtSec: 480, UncertaintySec: 10, StepMS: 20000}},
-		Segments: []Segment{
-			{StartSec: 0, EndSec: 480},
-			{StartSec: 480, EndSec: 600},
-		},
-		joins: []joinEvidence{{
-			leftCenter: 470, rightCenter: 490,
-			leftOffset: 0, rightOffset: 20000,
-		}},
-	}
-	prober := &scriptedProber{}
+// TestRefineJoinsRefusesWithoutAProber is the safety half of the guard: a
+// piecewise caller with no prober at all refuses a wide positive join rather
+// than publishing the coarse repeat.
+func TestRefineJoinsRefusesWithoutAProber(t *testing.T) {
+	_, offsets, qualities := twoCuts20(t)
 	cfg := twoCutsConfig()
-	cfg.Prober = prober
-	engine := &probeAnswerEngine{truths: []cutTruth{
-		{from: 0, to: 1e9, cutSec: 487, leftMS: 0, rightMS: 20000},
-	}}
-	if reason := fineJoinSideReason([]float64{480}, 600, 120); reason != "" {
-		t.Fatalf("the coarse join is already short (%q); the refinement must be what rejects it", reason)
-	}
+	cfg.AnalysisSource = AnalysisSourceWindows
+	req := request(t.TempDir())
+	req.DurationSec = 600
+	// A slicer that is emphatically not a Prober: the checkpoints run, the
+	// probe has nowhere to go.
+	cfg.Slicer = wholeFileSlicer{TargetPath: req.TargetPath, DonorPath: req.DonorPath}
+	engine := &scriptedEngine{offsets: offsets, qualities: qualities}
 
-	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
-		t.Fatalf("refineJoins: %v", err)
+	report, err := Analyze(context.Background(), engine, cfg, req)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
 	}
-	if pw.accepted() {
-		t.Fatalf("plan accepted at %v s, want the refined short tail refused", pw.Boundaries[0].AtSec)
+	if report.Piecewise == nil || report.Piecewise.accepted() {
+		t.Fatalf("piecewise = %+v, want a rejected plan", report.Piecewise)
 	}
-	if pw.Boundaries[0].AtSec <= 480 {
-		t.Fatalf("refined boundary = %v s, want it moved past the coarse 480", pw.Boundaries[0].AtSec)
+	if !strings.Contains(report.Piecewise.RejectedReason, "fine join placement could not narrow") {
+		t.Fatalf("rejected_reason = %q, want the fine-join guard", report.Piecewise.RejectedReason)
 	}
-	for _, want := range []string{
-		"the side after the boundary",
-		"shorter than 120 s of film",
-	} {
-		if !strings.Contains(pw.RejectedReason, want) {
-			t.Fatalf("rejected_reason = %q, want it to contain %q", pw.RejectedReason, want)
-		}
+	if !strings.Contains(report.ReviewReason, "cut not confident") {
+		t.Fatalf("review reason = %q, want the existing wrapper", report.ReviewReason)
+	}
+	// No render: the plan was never tiled to the film's 600 s.
+	segments := report.Piecewise.Segments
+	if got := segments[len(segments)-1].EndSec; got == 600 {
+		t.Fatalf("last segment ends at the film's 600: a rejected plan must not be tiled")
 	}
 }
 
-// TestRefineJoinsCancelIsAnError: a cancelled context stops the job; it is not
-// a plan rejection and must not be recorded as one.
-func TestRefineJoinsCancelIsAnError(t *testing.T) {
-	windows, offsets, qualities := twoCuts20(t)
-	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
-	cfg := twoCutsConfig()
-	cfg.Prober = &scriptedProber{}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	err := refineJoins(ctx, &probeAnswerEngine{}, cfg, nil, windows, &pw, DefaultThresholds)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("refineJoins error = %v, want context.Canceled", err)
-	}
-	if pw.RejectedReason != "" {
-		t.Fatalf("rejected_reason = %q, want a cancellation to stay an error", pw.RejectedReason)
-	}
-}
-
-// TestProbeResultCause pins the diagnostics that make a failed fine join
-// explicable from the lab log. The old boolean collapsed four causes; the
-// classifier must return them as distinct strings, and must agree with the
-// boolean [probeFlank] derives from it at every boundary it uses.
-func TestProbeResultCause(t *testing.T) {
-	low := fineJoinQualityFloor
-	strong := low + 0.2
-	cases := []struct {
-		name   string
-		result sync.Result
-		want   probeCause
-	}{
-		{"strong zero lag", sync.Result{CorrelationQuality: strong, OffsetMS: 0}, probeCauseOK},
-		{"lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS + 1}, probeCauseLag},
-		{"negative lag above tolerance", sync.Result{CorrelationQuality: strong, OffsetMS: -fineJoinToleranceMS - 1}, probeCauseLag},
-		{"lag at the tolerance edge", sync.Result{CorrelationQuality: strong, OffsetMS: fineJoinToleranceMS}, probeCauseOK},
-		{"quality below the floor", sync.Result{CorrelationQuality: math.Nextafter(low, 0), OffsetMS: 0}, probeCauseQuality},
-		{"quality at the floor", sync.Result{CorrelationQuality: low, OffsetMS: 0}, probeCauseOK},
-		{"non-finite lag", sync.Result{CorrelationQuality: strong, OffsetMS: math.NaN()}, probeCauseQuality},
-		{"infinite lag", sync.Result{CorrelationQuality: strong, OffsetMS: math.Inf(-1)}, probeCauseQuality},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := probeResultCause(c.result, DefaultThresholds)
-			if got != c.want {
-				t.Fatalf("cause = %q, want %q", got, c.want)
-			}
-			if ok := got == probeCauseOK; ok != (c.want == probeCauseOK) {
-				t.Fatalf("cause %q and probeFlank's boolean disagree", got)
-			}
-		})
-	}
-
-	// The strings the failure paths beside the classifier set, and the ones it
-	// returns, are the stable names a log search relies on.
-	want := map[probeCause]string{
-		probeCauseSeek:    "seek",
-		probeCauseDecode:  "decode",
-		probeCauseQuality: "quality",
-		probeCauseLag:     "lag",
-		probeCauseOK:      "ok",
-	}
-	seen := map[probeCause]bool{}
-	for c, text := range want {
-		if string(c) != text {
-			t.Fatalf("cause = %q, want the stable string %q", c, text)
-		}
-		if seen[c] {
-			t.Fatalf("cause %q is not distinct", c)
-		}
-		seen[c] = true
-	}
-}
-
-// probeFuncEngine answers a probe job from a pure function. It is the seam the
-// schedule, classification and convergence tests script directly.
-type probeFuncEngine func(job sync.Job) (sync.Result, error)
-
-func (f probeFuncEngine) Run(_ context.Context, job sync.Job) (sync.Result, error) {
-	return f(job)
-}
-
-// TestRefineJoinsMixedProbeIsNotASide pins the live failure the first design
-// mistook for a measurement: a window that straddles the edit returns the left
-// hypothesis at quality 0.160 (live) and the right at 0.095 — neither above the
-// 0.18 floor. That window is no information: the classifier must not move the
-// bracket and must take the next scheduled fraction, never `lo` to the 0.16
-// probe's edge. (A window where *both* flanks clear the floor is different: it
-// proves the edit is inside the window and narrows the bracket to it.)
-func TestRefineJoinsMixedProbeIsNotASide(t *testing.T) {
-	const lo, hi = 410.0, 422.0
-	pw := Piecewise{
-		Boundaries: []Boundary{{AtSec: (lo + hi) / 2, UncertaintySec: (hi - lo) / 2, StepMS: 20000}},
-		Segments: []Segment{
-			{StartSec: 0, EndSec: (lo + hi) / 2},
-			{StartSec: (lo + hi) / 2, EndSec: 600},
-		},
-		joins: []joinEvidence{{
-			leftCenter: lo, rightCenter: hi,
-			leftOffset: 0, rightOffset: 20000,
-		}},
-	}
-	prober := &scriptedProber{}
-	cfg := twoCutsConfig()
-	cfg.Prober = prober
-	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
-		target, donor, ok := parseProbePath(job.TargetPath)
-		if !ok {
-			return sync.Result{}, fmt.Errorf("unexpected non-probe job at %q", job.TargetPath)
-		}
-		centre := target + job.SliceLenSec/2
-		diff := (target - donor) * 1000
-		if math.Abs(centre-416) < 1e-9 {
-			if math.Abs(diff) < 1e-6 { // the left flank's donor seek
-				return echoResult(job, 5.5, 0.160), nil
-			}
-			return echoResult(job, 0, 0.095), nil
-		}
-		// Every other position is unusable: only the bracket movement is under
-		// test, so the join still ends in the guard with the coarse position.
-		return echoResult(job, 0, 0.01), nil
-	})
-
-	if err := refineJoins(context.Background(), engine, cfg, nil, []Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
-		t.Fatalf("refineJoins: %v", err)
-	}
-	centres := prober.centres()
-	if len(centres) < 3 {
-		t.Fatalf("probes = %v, want at least the midpoint and the next fraction", centres)
-	}
-	// The midpoint probe is a mixed 416. If its 0.160 had been taken as a left
-	// edge, lo would be 420 and the next fraction would be 420.5, not 413.
-	if math.Abs(centres[2]-413) > 1e-9 {
-		t.Fatalf("second position = %v s, want 413 s: the mixed 0.160 moved the bracket", centres[2])
-	}
-	if pw.accepted() {
-		t.Fatal("plan accepted: no homogeneous side ever placed the join")
-	}
-	if !strings.Contains(pw.RejectedReason, "fine join placement could not narrow") {
-		t.Fatalf("rejected_reason = %q, want the fine-join guard", pw.RejectedReason)
-	}
-	if got := pw.Boundaries[0].AtSec; math.Abs(got-416) > 1e-9 {
-		t.Fatalf("refused boundary = %v s, want the coarse 416 s (a no-info probe does not move it)", got)
-	}
-}
-
-// TestFineJoinMixedQualityIsNotASide pins the floor against the live mixed
-// qualities: 0.126 and 0.160 are below 0.18, while the homogeneous windows
-// (0.208–0.280) are above it.
-func TestFineJoinMixedQualityIsNotASide(t *testing.T) {
-	for _, quality := range []float64{0.126, 0.160} {
-		got := probeResultCause(sync.Result{CorrelationQuality: quality, OffsetMS: 5.5}, DefaultThresholds)
-		if got == probeCauseOK {
-			t.Fatalf("quality %v classified as a side, want no information", quality)
-		}
-	}
-	if got := probeResultCause(sync.Result{CorrelationQuality: 0.208, OffsetMS: 5.5}, DefaultThresholds); got != probeCauseOK {
-		t.Fatalf("homogeneous quality 0.208 = %q, want ok", got)
-	}
-}
-
-// TestRefineJoinsConvergesForEveryCut is the worst-case proof for the schedule:
-// every true cut across the 45 s bracket, in 0.5 s steps, must be placed in at
-// most six positions, with an error no larger than the probe's 4 s half-width.
-func TestRefineJoinsConvergesForEveryCut(t *testing.T) {
-	const lo, hi = 382.5, 427.5
-	for cut := lo; cut <= hi; cut += 0.5 {
-		cut := cut
-		t.Run(fmt.Sprintf("cut_%.1f", cut), func(t *testing.T) {
-			pw := Piecewise{
-				Boundaries: []Boundary{{AtSec: (lo + hi) / 2, UncertaintySec: (hi - lo) / 2, StepMS: 20000}},
-				Segments: []Segment{
-					{StartSec: 0, EndSec: (lo + hi) / 2},
-					{StartSec: (lo + hi) / 2, EndSec: 600},
-				},
-				joins: []joinEvidence{{
-					leftCenter: lo, rightCenter: hi,
-					leftOffset: 0, rightOffset: 20000,
-				}},
-			}
-			prober := &scriptedProber{}
-			cfg := twoCutsConfig()
-			cfg.Prober = prober
-			engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
-				target, donor, ok := parseProbePath(job.TargetPath)
-				if !ok {
-					return sync.Result{}, fmt.Errorf("unexpected non-probe job at %q", job.TargetPath)
-				}
-				left := math.Abs((target-donor)*1000) < 1e-6
-				before := target+job.SliceLenSec <= cut
-				after := target >= cut
-				switch {
-				case before && left, after && !left:
-					return echoResult(job, 0, 0.9), nil
-				case !before && !after:
-					// The window contains the edit: both hypotheses match, so
-					// the window is the bracket.
-					return echoResult(job, 0, 0.9), nil
-				}
-				return echoResult(job, 0, 0.01), nil
-			})
-
-			if err := refineJoins(context.Background(), engine, cfg, nil,
-				[]Window{{FilmStartSec: 0, LenSec: 600}}, &pw, DefaultThresholds); err != nil {
-				t.Fatalf("refineJoins: %v", err)
-			}
-			if !pw.accepted() {
-				t.Fatalf("cut %v refused: %q", cut, pw.RejectedReason)
-			}
-			if got := len(prober.calls); got > fineJoinMaxProbes*2 {
-				t.Fatalf("probes = %d, want ≤ %d (six positions, two flanks)", got, fineJoinMaxProbes*2)
-			}
-			if got := pw.Boundaries[0].AtSec; math.Abs(got-cut) > fineJoinSafeSec {
-				t.Fatalf("join at %v s for cut %v s: error %v > %v", got, cut, math.Abs(got-cut), fineJoinSafeSec)
-			}
-		})
-	}
-}
-
-// TestProbeEchoSlackAcceptsAFrameGateLegalSlice pins the 180 s decode failure:
-// the frame gate accepts a 10 s decode up to 1% short, so an 8 s probe whose
-// echo is 7.99 s must not become `decode`; a half-length slice still must.
-func TestProbeEchoSlackAcceptsAFrameGateLegalSlice(t *testing.T) {
-	cfg := twoCutsConfig()
-	slice := Slice{TargetPath: "t.wav", DonorPath: "d.wav", EngineStartSec: 2, LenSec: fineJoinProbeSec}
-	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
-		return sync.Result{Analyzed: sync.Analyzed{Start: job.SliceStartSec, Len: 7.99}}, nil
-	})
-	if _, err := runProbeJob(context.Background(), engine, cfg, slice); err != nil {
-		t.Fatalf("a frame-gate-legal 10 ms short echo was called decode: %v", err)
-	}
-
-	half := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
-		return sync.Result{Analyzed: sync.Analyzed{Start: job.SliceStartSec, Len: 4.0}}, nil
-	})
-	if _, err := runProbeJob(context.Background(), half, cfg, slice); !errors.Is(err, ErrShortWindow) {
-		t.Fatalf("half-length echo error = %v, want ErrShortWindow", err)
-	}
-}
-
-// TestProbeLogCarriesTheDecodeError makes the next lab run self-explanatory: a
-// probe that failed to decode logs the error and the echo fields, so an
-// engine failure and a short echo are distinguishable without a debug flag.
-func TestProbeLogCarriesTheDecodeError(t *testing.T) {
-	var logged bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
-	defer slog.SetDefault(previous)
-
-	windows, offsets, qualities := twoCuts20(t)
-	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
-	prober := &scriptedProber{}
-	cfg := twoCutsConfig()
-	cfg.Prober = prober
-	engine := probeFuncEngine(func(job sync.Job) (sync.Result, error) {
-		return sync.Result{}, errors.New("probe decode exploded")
-	})
-
-	if err := refineJoins(context.Background(), engine, cfg, nil, windows, &pw, DefaultThresholds); err != nil {
-		t.Fatalf("refineJoins: %v", err)
-	}
-	logs := logged.String()
-	for _, want := range []string{
-		"analyze: fine join probe",
-		"probe decode exploded",
-		"left_error=",
-		"left_analyzed_len_sec=",
-		"left_engine_start_sec=",
-		"left_slice_len_sec=8",
-		"left_target=",
-		"left_donor=",
-		"right_error=",
-	} {
-		if !strings.Contains(logs, want) {
-			t.Fatalf("probe log is missing %q\n%s", want, logs)
-		}
-	}
-}
-
-// joinPlanFixture builds a plan with n triggerable deletions, 150 s or more
-// apart, on a 1200 s film.
+// joinPlanFixture builds a plan with n triggerable deletions, 200 s apart, on a
+// 1200 s film, with a 20 s step and a [±10 s] bracket.
 func joinPlanFixture(n int) (Piecewise, []Window) {
 	const filmEnd = 1200.0
 	pw := Piecewise{

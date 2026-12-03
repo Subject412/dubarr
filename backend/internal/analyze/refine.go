@@ -35,19 +35,31 @@ const (
 	// final resolution.
 	fineJoinProbeSec = 8.0
 	// fineJoinToleranceMS is how far a probe's lag may sit from zero and still
-	// count as that flank's match. The donor slice already carries the flank's
+	// count as its flank's match. The donor slice already carries the flank's
 	// offset, so a correct side is a zero-lag match.
 	fineJoinToleranceMS = 500.0
-	// fineJoinQualityFloor is the probe's own confidence floor. A homogeneous
-	// 8 s window measured 0.208–0.280 on the live media, while the windows
-	// straddling the edit measured 0.126–0.160; the floor sits between them so
-	// an unusable window can never be read as a side.
-	fineJoinQualityFloor = 0.18
-	// fineJoinMaxProbes is the most bracket positions one join may spend.
-	fineJoinMaxProbes = 6
-	// fineJoinJobProbeCap bounds the whole job: four joins at six positions, or
-	// fewer each. Beyond it an unrefined triggering join is refused.
-	fineJoinJobProbeCap = 24
+	// fineJoinMatchOverlapSec and fineJoinFailOverlapSec are the calibrated
+	// pre-cut margins: a left match proves more than this much of the window
+	// lies before the edit, and a left fail proves less than that much. Live
+	// matches run down to 2.8125 s of pre-cut audio and the highest failing row
+	// is 1.656 s; the margins sit outside that transition on both sides.
+	fineJoinMatchOverlapSec = 0.5
+	fineJoinFailOverlapSec  = 3.5
+	// fineJoinMinQuality is a sanity floor for a measured offset (silence, a
+	// zeroed quality, NaN), not a separator: live matches run as low as 0.126
+	// and live failures as high as 0.365.
+	fineJoinMinQuality = 0.05
+	// fineJoinBisectionProbes is the most bisection positions one join may
+	// spend after its control; the control proves the left side exists and
+	// anchors every later fail.
+	fineJoinBisectionProbes = 6
+	// fineJoinMaxPositions is the control plus the bisections: one correlated
+	// position each. A join that cannot reach a ≤4 s bracket in this many is
+	// refused, not rendered coarse.
+	fineJoinMaxPositions = 7
+	// fineJoinJobProbeCap bounds the whole job: three joins at seven
+	// positions. Beyond it an unrefined triggering join is refused.
+	fineJoinJobProbeCap = 21
 
 	// fineJoinFirstProbeID keeps probe window ids clear of every checkpoint
 	// percentage (1..99): the production slicer names its files by that id.
@@ -57,13 +69,6 @@ const (
 	// boundaryUnconfident prefix (see [boundaryUnconfident]).
 	fineJoinGuard = "fine join placement could not narrow the join below 4 s"
 )
-
-// fineJoinFractions is the fixed position schedule, as fractions of the current
-// bracket: the midpoint first (the coarse join itself), then the quarters, then
-// the eighths. The midpoint and quarters are the positions the first live probe
-// run used; the eighths are the fallback when an earlier probe is mixed and
-// carries no information. The fractions never repeat for one bracket.
-var fineJoinFractions = [...]float64{0.5, 0.25, 0.75, 0.125, 0.875, 0.375, 0.625}
 
 // Prober cuts one short probe with an explicit donor seek. Analyze uses it only
 // for fine join placement; the production implementation is *windowSlicer.
@@ -93,24 +98,24 @@ func fineJoinTriggers(j joinEvidence, uncertaintySec float64) bool {
 // the side lengths against the moved positions. It is the only place a plan
 // accepted by [BuildSegments] can become rejected.
 //
-// The bracket starts as the two flank centres. Each probe cuts an
-// fineJoinProbeSec target slice centred on a scheduled fraction of the bracket
-// and two donor slices at that flank's offset. A side counts only when it is
-// *homogeneous* — quality at or above [fineJoinQualityFloor] and lag within
-// [fineJoinToleranceMS]. A window with both flanks matching contains the edit,
-// so the probe window itself narrows the bracket; a window with neither
-// matching (the live mixed windows) carries no information. A homogeneous left
-// moves the bracket's lower edge to the probe's right edge, a homogeneous right
-// moves its upper edge to the probe's left edge, and a no-information probe
-// leaves the bracket for the next fraction. Six positions or a bracket no wider
-// than 2 × [fineJoinSafeSec] end it.
+// A deletion at target J of length S has no donor copy of [J, J+S], so the
+// right hypothesis is untestable inside the join's bracket and is never probed.
+// The edit is placed from the pre-cut side only: an 8 s window centred at p
+// contains x = J − (p−4) seconds of audio that maps under the left offset. A
+// calibrated one-sided bisection reads that overlap — a match proves
+// x > [fineJoinMatchOverlapSec], a fail proves x < [fineJoinFailOverlapSec] —
+// and moves lo to p−3.5 or hi to p−0.5. A positive control at the bracket's
+// lower edge must match before the bisection is trusted; it anchors every fail
+// and proves the left offset is corroborated. A no-information probe moves the
+// position, never the bracket. Six bisections or a bracket no wider than
+// 2 × [fineJoinSafeSec] end it, and the join is the bracket's midpoint.
 //
 // A join that could not be narrowed — or any triggering join when no prober is
 // plumbed through — rejects the plan with the shared boundaryUnconfident prefix;
 // it never leaves the coarse repeat for the renderer. A cancelled context is
 // returned as an error, never recorded as a rejection.
 func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, plan []Window,
-	built *Piecewise, th Thresholds) error {
+	built *Piecewise, _ Thresholds) error {
 
 	if built == nil || !built.accepted() || len(built.joins) == 0 {
 		return nil
@@ -157,75 +162,79 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 			continue
 		}
 		coarse := at[k]
-		budget := fineJoinMaxProbes
-		if remaining := fineJoinJobProbeCap - spent; remaining < budget {
+		remaining := fineJoinJobProbeCap - spent
+		if remaining <= 0 {
+			if rejected == "" {
+				rejected = fmt.Sprintf(boundaryUnconfident, at[k], fineJoinGuard)
+			}
+			continue
+		}
+		budget := fineJoinMaxPositions
+		if remaining < budget {
 			budget = remaining
 		}
 		lo, hi := join.leftCenter, join.rightCenter
+		tried := map[float64]bool{lo: true}
 		used := 0
-		for used < budget && hi-lo > 2*fineJoinSafeSec {
+
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("analyze: fine join placement: %w", err)
+		}
+		// Control: the window centred on the left flank's own anchor. Because
+		// the segmenter states J ≥ lo, this window always has pre-cut audio;
+		// a fail or no-info here means the left side is not where the plan
+		// says, so the join is refused rather than narrowed on a guess.
+		position := lo
+		used++
+		spent++
+		report, err := probePosition(ctx, probeEngine, cfg, prober, slicer,
+			position, join.leftOffset, fineJoinProbeSec, probeID)
+		probeID++
+		if err != nil {
+			return err
+		}
+		logProbe(coarse, position, "control", lo, hi, report)
+		if report.Cause != probeCauseOK {
+			if rejected == "" {
+				rejected = fmt.Sprintf(boundaryUnconfident, at[k], fineJoinGuard)
+			}
+			continue
+		}
+
+		for hi-lo > 2*fineJoinSafeSec && used < budget && used-1 < fineJoinBisectionProbes {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("analyze: fine join placement: %w", err)
 			}
-			fraction := fineJoinFractions[used%len(fineJoinFractions)]
-			centre := lo + (hi-lo)*fraction
-			start := centre - fineJoinProbeSec/2
+			position, ok = nextProbePosition(lo, hi, position, tried)
+			if !ok {
+				break
+			}
+			tried[position] = true
 			used++
 			spent++
-
-			leftSeek := start - join.leftOffset/1000
-			rightSeek := start - join.rightOffset/1000
-
-			leftOK, leftProbe, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
-				start, leftSeek, fineJoinProbeSec, probeID, th)
+			report, err := probePosition(ctx, probeEngine, cfg, prober, slicer,
+				position, join.leftOffset, fineJoinProbeSec, probeID)
 			probeID++
 			if err != nil {
 				return err
 			}
-			rightOK, rightProbe, err := probeFlank(ctx, probeEngine, cfg, prober, slicer,
-				start, rightSeek, fineJoinProbeSec, probeID, th)
-			probeID++
-			if err != nil {
-				return err
+			logProbe(coarse, position, "bisection", lo, hi, report)
+			switch report.Cause {
+			case probeCauseOK:
+				// x(p) > 0.5, so J > p−3.5: raise lo.
+				lo = math.Max(lo, position-fineJoinFailOverlapSec)
+			case probeCauseLag:
+				// x(p) < 3.5, so J < p−0.5: lower hi.
+				hi = math.Min(hi, position-fineJoinMatchOverlapSec)
 			}
-
-			slog.Default().Info("analyze: fine join probe",
-				"boundary_sec", coarse, "probe_sec", centre, "fraction", fraction,
-				"left", leftOK, "right", rightOK, "lo_sec", lo, "hi_sec", hi,
-				"left_cause", leftProbe.Cause, "right_cause", rightProbe.Cause,
-				"left_quality", leftProbe.Quality, "right_quality", rightProbe.Quality,
-				"left_offset_ms", leftProbe.OffsetMS, "right_offset_ms", rightProbe.OffsetMS,
-				"left_target_seek_sec", leftProbe.TargetSeekSec,
-				"left_donor_seek_sec", leftProbe.DonorSeekSec,
-				"right_target_seek_sec", rightProbe.TargetSeekSec,
-				"right_donor_seek_sec", rightProbe.DonorSeekSec,
-				"left_error", leftProbe.Error,
-				"left_analyzed_len_sec", leftProbe.AnalyzedLenSec,
-				"left_engine_start_sec", leftProbe.EngineStartSec,
-				"left_slice_len_sec", leftProbe.SliceLenSec,
-				"left_target", leftProbe.TargetBase, "left_donor", leftProbe.DonorBase,
-				"right_error", rightProbe.Error,
-				"right_analyzed_len_sec", rightProbe.AnalyzedLenSec,
-				"right_engine_start_sec", rightProbe.EngineStartSec,
-				"right_slice_len_sec", rightProbe.SliceLenSec,
-				"right_target", rightProbe.TargetBase, "right_donor", rightProbe.DonorBase)
-			switch {
-			case leftOK && rightOK:
-				// Both flanks matching proves the edit is inside this 8 s
-				// window: the window itself is the bracket, and its half-width
-				// is the safe bound. This is the only use of a mixed window —
-				// it is never taken as either side's edge.
-				lo = math.Max(lo, centre-fineJoinProbeSec/2)
-				hi = math.Min(hi, centre+fineJoinProbeSec/2)
-			case leftOK:
-				lo = math.Max(lo, centre+fineJoinProbeSec/2)
-			case rightOK:
-				hi = math.Min(hi, centre-fineJoinProbeSec/2)
+			// probeCauseQuality (and seek/decode that reached the logger) is no
+			// information: the bracket does not move and the next position is
+			// taken.
+			if hi < lo {
+				break // the calibration was contradicted: refuse below
 			}
-			// Neither flank matching is an unusable probe: it carries no
-			// information and the next scheduled fraction is taken.
 		}
-		if hi-lo > 2*fineJoinSafeSec {
+		if hi < lo || hi-lo > 2*fineJoinSafeSec {
 			if rejected == "" {
 				rejected = fmt.Sprintf(boundaryUnconfident, at[k], fineJoinGuard)
 			}
@@ -264,6 +273,52 @@ func refineJoins(ctx context.Context, engine Engine, cfg Config, slicer Slicer, 
 		built.RejectedReason = rejected
 	}
 	return nil
+}
+
+// probePosition cuts one 8 s probe centred at centre, seeking the donor at that
+// position shifted by the left flank's offset. It is the only shape of probe
+// the one-sided design makes: one target window, one donor seek.
+func probePosition(ctx context.Context, engine Engine, cfg Config, prober Prober, slicer Slicer,
+	centre, leftOffsetMS, lenSec float64, id int) (probeReport, error) {
+
+	start := centre - lenSec/2
+	_, report, err := probeFlank(ctx, engine, cfg, prober, slicer,
+		start, start-leftOffsetMS/1000, lenSec, id)
+	return report, err
+}
+
+// nextProbePosition chooses the next bisection position without repeating one.
+// The bracket's midpoint is the first choice; after a no-information probe the
+// upper half's midpoint is next, then the lower half's, so a probe that cannot
+// testify still moves the schedule rather than stalling it.
+func nextProbePosition(lo, hi, last float64, tried map[float64]bool) (float64, bool) {
+	candidates := []float64{(lo + hi) / 2}
+	if last > lo && last < hi {
+		candidates = append(candidates, (last+hi)/2, (last+lo)/2)
+	}
+	for _, position := range candidates {
+		if position > lo && position < hi && !tried[position] {
+			return position, true
+		}
+	}
+	return 0, false
+}
+
+// logProbe is one probe position's diagnostic: the bracket it was read against,
+// the lag that classified it, and the echo fields that separate a decode
+// failure from a short slice. MatchZ is logged for the bench but never gates.
+func logProbe(coarse, position float64, role string, lo, hi float64, report probeReport) {
+	slog.Default().Info("analyze: fine join probe",
+		"boundary_sec", coarse, "probe_sec", position, "role", role,
+		"lo_sec", lo, "hi_sec", hi,
+		"cause", report.Cause,
+		"quality", report.Quality, "offset_ms", report.OffsetMS, "match_z", report.MatchZ,
+		"target_seek_sec", report.TargetSeekSec, "donor_seek_sec", report.DonorSeekSec,
+		"error", report.Error,
+		"analyzed_len_sec", report.AnalyzedLenSec,
+		"engine_start_sec", report.EngineStartSec,
+		"slice_len_sec", report.SliceLenSec,
+		"target", report.TargetBase, "donor", report.DonorBase)
 }
 
 // fineJoinSideReason re-applies the length rule to the refined positions: a
@@ -307,14 +362,15 @@ const (
 	// probeCauseDecode: the cut was made but the engine refused it (a decode
 	// error, a short echo).
 	probeCauseDecode probeCause = "decode"
-	// probeCauseQuality: the correlation was too weak, or its lag was not a
-	// finite number. The two share [probeFlank]'s floor check; the raw quality
-	// in the log tells them apart.
+	// probeCauseQuality: no information — the correlation was below the
+	// [fineJoinMinQuality] sanity floor, or its lag was not a finite number.
+	// The raw quality in the log separates the two.
 	probeCauseQuality probeCause = "quality"
-	// probeCauseLag: the peak was trustworthy but further than
-	// [fineJoinToleranceMS] from zero, so this flank does not own the window.
+	// probeCauseLag: the peak was usable but further than
+	// [fineJoinToleranceMS] from zero, so this window is not on the pre-cut
+	// side (a window wholly inside the deleted span lands at the search edge).
 	probeCauseLag probeCause = "lag"
-	// probeCauseOK: a trustworthy zero-lag match.
+	// probeCauseOK: a usable zero-lag match.
 	probeCauseOK probeCause = "ok"
 )
 
@@ -324,9 +380,12 @@ const (
 // are the evidence a log line needs to tell a seek failure from a decode
 // failure from a short echo.
 type probeReport struct {
-	Cause         probeCause
-	Quality       float64
-	OffsetMS      float64
+	Cause    probeCause
+	Quality  float64
+	OffsetMS float64
+	// MatchZ is the engine's correlation statistic: logged for the bench, never
+	// used to classify (it is not calibrated for an 8 s probe).
+	MatchZ        float64
 	TargetSeekSec float64
 	DonorSeekSec  float64
 	// Error is the failure that kept this probe from testifying, if any.
@@ -342,19 +401,16 @@ type probeReport struct {
 	DonorBase  string
 }
 
-// probeResultCause classifies a completed probe. Only a homogeneous side counts:
-// quality at or above [fineJoinQualityFloor] and a lag within
-// [fineJoinToleranceMS]. It is pure: the caller still decides the boolean, and
-// the answer is exactly the branch it would have taken.
-func probeResultCause(result sync.Result, th Thresholds) probeCause {
+// probeResultCause classifies a completed probe by its lag, not its quality.
+// A usable measurement (finite lag, quality at or above [fineJoinMinQuality])
+// either sits within [fineJoinToleranceMS] (a match) or at the correlator's
+// search edge (a fail). Anything unmeasured is no information: the live 0.126
+// and 0.365 rows prove quality cannot separate the two.
+func probeResultCause(result sync.Result) probeCause {
 	offset := result.OffsetMS
-	floor := fineJoinQualityFloor
-	if th.LowQuality > floor {
-		floor = th.LowQuality
-	}
 	switch {
-	case result.CorrelationQuality < floor,
-		math.IsNaN(offset), math.IsInf(offset, 0):
+	case math.IsNaN(offset), math.IsInf(offset, 0),
+		math.IsNaN(result.CorrelationQuality), result.CorrelationQuality < fineJoinMinQuality:
 		return probeCauseQuality
 	case abs(offset) > fineJoinToleranceMS:
 		return probeCauseLag
@@ -366,16 +422,17 @@ func probeResultCause(result sync.Result, th Thresholds) probeCause {
 // probeFlank cuts one flank's probe and reports whether it matched at zero lag,
 // with a diagnostic naming why it did or did not. Anything that keeps the probe
 // from testifying — a seek before the head of a file, a decode the frame gate
-// refuses, a short echo, a weak or off-tolerance peak — is an unusable probe:
-// false, no error. Only a cancelled context is an error, because that is the
-// job ending rather than the material refusing.
+// refuses, a short echo, an unmeasured or off-tolerance peak — is an unusable
+// probe: false, no error. Only a cancelled context is an error, because that is
+// the job ending rather than the material refusing.
 func probeFlank(ctx context.Context, engine Engine, cfg Config, prober Prober, slicer Slicer,
-	targetFilmSec, donorFilmSec, lenSec float64, id int, th Thresholds) (bool, probeReport, error) {
+	targetFilmSec, donorFilmSec, lenSec float64, id int) (bool, probeReport, error) {
 
 	report := probeReport{
 		Cause:          probeCauseSeek,
 		Quality:        math.NaN(),
 		OffsetMS:       math.NaN(),
+		MatchZ:         math.NaN(),
 		AnalyzedLenSec: math.NaN(),
 		TargetSeekSec:  targetFilmSec,
 		DonorSeekSec:   donorFilmSec,
@@ -404,7 +461,8 @@ func probeFlank(ctx context.Context, engine Engine, cfg Config, prober Prober, s
 	report.AnalyzedLenSec = result.Analyzed.Len
 	report.Quality = result.CorrelationQuality
 	report.OffsetMS = result.OffsetMS
-	report.Cause = probeResultCause(result, th)
+	report.MatchZ = result.MatchZ
+	report.Cause = probeResultCause(result)
 	return report.Cause == probeCauseOK, report, nil
 }
 

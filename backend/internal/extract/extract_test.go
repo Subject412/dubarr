@@ -988,6 +988,51 @@ func TestDonorAudioLengthsMeasuresEachSelectedStream(t *testing.T) {
 	}
 }
 
+// TestExtractBranchesUseDonorPacketSpan pins the wiring, not just the resolver:
+// both branches receive a donor packet map that contradicts the track's probe
+// duration and must return the packet span as the reference.
+func TestExtractBranchesUseDonorPacketSpan(t *testing.T) {
+	h := newHarness(t)
+	const packetSpan = 1500 * time.Millisecond
+
+	for _, tc := range []struct {
+		name    string
+		donor   string
+		extract func(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack, packets map[int]time.Duration) ([]string, []time.Duration, error)
+	}{
+		{
+			name:    "matroska",
+			donor:   buildAudioDonor(t, t.TempDir(), "Wired Donor.mkv", testDonorTrack{lang: "pol", seconds: 2, channels: 1}),
+			extract: h.worker.extractMatroska,
+		},
+		{
+			name:    "ffmpeg",
+			donor:   buildMP4Donor(t, t.TempDir(), "Wired Donor.mp4", "und", 2, 2),
+			extract: h.worker.extractWithFFmpeg,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			media, err := h.worker.prober.Probe(h.ctx, tc.donor)
+			if err != nil || len(media.Tracks) != 1 {
+				t.Fatalf("probe donor = (%+v, %v), want one audio track", media, err)
+			}
+			track := media.Tracks[0]
+			// A metadata duration the packet span must override.
+			track.Duration = 9 * time.Second
+			packets := map[int]time.Duration{track.Index: packetSpan}
+
+			_, durations, err := tc.extract(h.ctx, tc.donor, t.TempDir(), "Wired", media,
+				[]selectedTrack{{Track: track, Language: "pl"}}, packets)
+			if err != nil {
+				t.Fatalf("extract: %v", err)
+			}
+			if len(durations) != 1 || durations[0] != packetSpan {
+				t.Fatalf("durations = %v, want [%v] from the donor packet map", durations, packetSpan)
+			}
+		})
+	}
+}
+
 // TestDonorDurationPrecedence pins the reference tiers as one table, so a
 // change to the order is a test failure rather than a bench surprise.
 func TestDonorDurationPrecedence(t *testing.T) {
@@ -1062,8 +1107,8 @@ func TestDonorAudioLengthsFallsBackWhenProbeFails(t *testing.T) {
 		logs = append(logs, fmt.Sprintf(format, args...))
 	}
 	w.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		for _, arg := range args {
-			if arg == "a" {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "-select_streams" && args[i+1] == "a" {
 				return []byte("ffprobe: simulated donor pass failure"), fmt.Errorf("exit status 1")
 			}
 		}

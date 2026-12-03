@@ -49,9 +49,11 @@
 // file is re-probed: codec and channel count must match the donor track and the
 // length must stay within DurationTolerance of that track's length — the
 // selected stream's packet timeline measured in the donor (last packet end minus
-// first packet start, keyed by container stream index). The track's own probe
-// duration, mkvmerge's per-track value and finally the container duration are
-// fallbacks, used only when the donor exposes no packet timing for that stream.
+// first packet start, keyed by container stream index). Only when the donor
+// exposes no packet timing for that stream do the fallbacks apply, in this
+// order: the track's own probe duration, mkvmerge's per-track value, a direct
+// measure of the extracted track (Matroska only), and finally the container
+// duration.
 // The extracted file's own length is measured the same way, because ffprobe's
 // duration for a raw elementary stream such as ADTS is only a bitrate estimate;
 // the probe's number is used only when the file exposes no packet timing. The

@@ -588,18 +588,19 @@ func (w *Worker) measureAudioLength(ctx context.Context, path string) (time.Dura
 	if err != nil {
 		return 0, false, err
 	}
-	// a:0 selects one stream; its container index need not be 0 (a video stream
-	// shifts it), so pick the single entry rather than assuming the key.
-	index, found := -1, false
-	for got := range spans {
-		if !found || got < index {
-			index, found = got, true
-		}
-	}
-	if !found {
+	if len(spans) == 0 {
 		return 0, false, nil
 	}
-	return spans[index], true, nil
+	// a:0 must resolve to exactly one stream; choosing among several would hide
+	// a broken selector behind an arbitrary track.
+	if len(spans) != 1 {
+		return 0, false, fmt.Errorf("ffprobe %s: a:0 returned %d audio streams, want 1", path, len(spans))
+	}
+	var length time.Duration
+	for _, got := range spans {
+		length = got
+	}
+	return length, true, nil
 }
 
 // donorAudioLengths measures every audio stream of the donor in one packet

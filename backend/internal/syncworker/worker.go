@@ -645,9 +645,18 @@ func (w *Worker) applyReportPlan(ctx context.Context, rec store.SyncJobRecord, t
 				tailMS = 0
 			}
 		}
+		note := fmt.Sprintf("re-encoded (piecewise, %d segments)", len(segments))
+		// #239: a cut does not cancel a drift inside a run. The global Fit is
+		// not a residual on a cut timeline — fitLine medians pairwise slopes,
+		// so pairs straddling a join dominate it — the run's own checkpoints
+		// are. Record the worst one; do not fix it (ADR-0020: no stretch
+		// inside the segmented render).
+		if slope, seg, ok := analyze.ResidualDrift(report.Checkpoints, report.Piecewise, report.Thresholds); ok {
+			note += fmt.Sprintf("; residual drift %.2f ms/s in segment %d", math.Abs(slope), seg+1)
+		}
 		report.Application = &analyze.Application{
 			Mode:          "piecewise",
-			Note:          fmt.Sprintf("re-encoded (piecewise, %d segments)", len(segments)),
+			Note:          note,
 			SegmentCount:  len(segments),
 			Segments:      report.Piecewise.Segments,
 			TailSilenceMS: tailMS,

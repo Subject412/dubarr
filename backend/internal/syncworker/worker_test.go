@@ -1387,6 +1387,11 @@ func TestProcessOnceAppliesDriftTempoInOneEncode(t *testing.T) {
 	if stored.Application.Mode != "re-encoded" || !strings.Contains(stored.Application.Note, "0.95904") {
 		t.Fatalf("application = %+v, want a re-encoded note naming tempo 0.95904", stored.Application)
 	}
+	// #239 belongs to the cut arm only: a tempo report carries no residual
+	// drift sentence, even when its global fit names one.
+	if strings.Contains(stored.Application.Note, "residual drift") {
+		t.Fatalf("tempo note = %q, want no residual-drift sentence", stored.Application.Note)
+	}
 	if stored.Fit == nil || !stored.Fit.TempoApplied {
 		t.Fatalf("stored fit = %+v, want tempo_applied true", stored.Fit)
 	}
@@ -1599,6 +1604,109 @@ func TestProcessOncePiecewiseReencodesOnceWithZeroSync(t *testing.T) {
 	}
 	if stored.Application.Segments[1].OffsetMS != 2800 {
 		t.Fatalf("stored second segment = %+v, want the plan's 2800 ms offset", stored.Application.Segments[1])
+	}
+}
+
+// cutWithRunCheckpoints is piecewiseCutReport with evidence: five trusted
+// checkpoints in the second run whose offsets ramp at slope ms/s. The global
+// Fit is deliberately wrong — fitLine medians pairwise slopes over every
+// trusted checkpoint, so pairs straddling the 2 s join dominate it, and on a cut
+// timeline Fit.SlopeMSPerSec is not a residual. A zero slope is a flat run.
+func cutWithRunCheckpoints(slope float64) analyze.Report {
+	r := piecewiseCutReport()
+	r.Thresholds = analyze.DefaultThresholds
+	for i := 0; i < 5; i++ {
+		start := 1580.0 + float64(i)*100
+		centre := start + 20 // 1600..2000 s, all inside the second segment
+		r.Checkpoints = append(r.Checkpoints, analyze.Checkpoint{
+			SliceStartSec: start,
+			SliceLenSec:   40,
+			OffsetMS:      2800 + slope*(centre-1600),
+			Quality:       0.55,
+		})
+	}
+	r.Fit = &analyze.LineFit{SlopeMSPerSec: 900, Shape: analyze.ShapeMixed}
+	return r
+}
+
+// TestProcessOncePiecewiseNotesResidualDrift is #239: an accepted cut does not
+// cancel a real drift inside a run. The job still muxes at offset 0, but the
+// note names the residual the plan leaves — measured from the run's own
+// checkpoints, never from the contaminated global fit above.
+func TestProcessOncePiecewiseNotesResidualDrift(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: cutWithRunCheckpoints(4.0)}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1: a residual drift is reported, not a review", len(mx.jobs))
+	}
+	if mx.jobs[0].SyncOffsetMS != 0 {
+		t.Fatalf("mux offset = %d ms, want 0 for a tiled plan", mx.jobs[0].SyncOffsetMS)
+	}
+	rec, ok, err := r.store.SyncJobByID(context.Background(), jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil {
+		t.Fatalf("stored report has no application block: %s", rec.CheckpointsJSON)
+	}
+	if stored.Application.Mode != "piecewise" {
+		t.Fatalf("application mode = %q, want piecewise", stored.Application.Mode)
+	}
+	// The 900 ms/s global fit is the contaminant: quoting it would print
+	// "900.00", while the true within-run slope is 4.00.
+	if got, want := stored.Application.Note,
+		"re-encoded (piecewise, 2 segments); residual drift 4.00 ms/s in segment 2"; got != want {
+		t.Fatalf("application note = %q, want %q", got, want)
+	}
+}
+
+// TestProcessOncePiecewiseFlatRunsKeepTheBaseNote is the other half of #239: a
+// cut whose runs are flat leaves no residual, so the note keeps its old shape
+// byte for byte.
+func TestProcessOncePiecewiseFlatRunsKeepTheBaseNote(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, &fakeExecutor{report: cutWithRunCheckpoints(0)}, mx, &fakeRescanner{})
+	w.transcoder = &fakeTranscoder{}
+
+	processPass(t, w)
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	rec, ok, err := r.store.SyncJobByID(context.Background(), jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil {
+		t.Fatalf("stored report has no application block: %s", rec.CheckpointsJSON)
+	}
+	if got, want := stored.Application.Note, "re-encoded (piecewise, 2 segments)"; got != want {
+		t.Fatalf("application note = %q, want %q", got, want)
 	}
 }
 

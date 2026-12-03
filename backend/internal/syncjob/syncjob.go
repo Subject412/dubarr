@@ -1128,11 +1128,13 @@ func maxLagMS(windows []analyze.Window) float64 {
 }
 
 // runWhole decodes both whole tracks exactly as the job always has — same argv,
-// no slicer — and analyses them. The plan's duration base is what those two
-// decodes actually hold, capped by the base the mode decision carried in and
-// never grown: a servable probe base plans exactly as before, and one that
-// overstated the decodes shrinks to the audio the engine will really read, so
-// the tail checkpoint cannot ask for samples the WAVs do not have.
+// no slicer — and analyses them. When the mode carried a duration base, the
+// plan is made from the smaller of that base and the two decoded lengths (never
+// grown): a servable probe base plans exactly as before, and one that overstated
+// the decodes shrinks to the audio the engine will really read, so the tail
+// checkpoint cannot ask for samples the WAVs do not have. A full mode that
+// carried none leaves Analyze to derive each source's own length from the same
+// WAVs, which keeps the piecewise target length the film's.
 func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun) (analysisRun, error) {
 	decode := s.wholeDecode
 	if decode == nil {
@@ -1167,7 +1169,16 @@ func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun
 	cfg.AnalysisSource = analyze.AnalysisSourceFull
 	cfg.Engines = jr.engines
 	req := jr.req
-	req.DurationSec = base
+	if jr.req.DurationSec > 0 {
+		// A carried base is the mode's claim (the windowed plan's number) and
+		// an upper bound for this pass. A full mode that carried none leaves
+		// DurationSec at 0, so Analyze still derives each source's own length
+		// from the staged WAVs: its duration base is the same min, but the
+		// target length it hands tileToFilm stays the film's, not the shorter
+		// donor's. Overwriting it would shrink a piecewise plan's tail to the
+		// donor.
+		req.DurationSec = base
+	}
 	report, err := analyze.Analyze(ctx, engine, cfg, req)
 	if err != nil {
 		return analysisRun{}, err

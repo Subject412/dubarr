@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -194,6 +195,60 @@ func TestWholeAnalysisPlansFromDecodedWAVs(t *testing.T) {
 	}
 	if end := checkpoint.SliceStartSec + checkpoint.SliceLenSec; math.Abs(end-decodedTargetSec) > oneSample {
 		t.Errorf("85%% window ends at %.6f s, decoded target ends at %.6f s", end, decodedTargetSec)
+	}
+}
+
+// TestFullModeKeepsTheTargetDurationForPiecewise guards the base clamp's one
+// regression: a full mode that carried no duration (DurationSec == 0) must
+// leave Analyze to derive each source's own length from the staged WAVs. If the
+// clamp overwrites DurationSec with min(decoded), both lengths collapse to the
+// shorter donor, tileToFilm ends the last segment at the donor and the rendered
+// dub loses the film's tail while TailSilenceMS reads 0.
+func TestFullModeKeepsTheTargetDurationForPiecewise(t *testing.T) {
+	const donorFrames = 4_800_000 // 600.000 s: shorter than the decoded target
+	jr := wholeRunFixture(t, 0, issueDecodedTargetFrames, donorFrames)
+	jr.cfg.Piecewise = analyze.DefaultPiecewisePolicy()
+	jr.cfg.Piecewise.Enabled = true
+	engine := &wholeRunEngine{}
+
+	run, err := wholeRunService().runWhole(context.Background(), engine, jr)
+	if err != nil {
+		t.Fatalf("runWhole: %v", err)
+	}
+	if run.Report.Piecewise == nil {
+		t.Fatal("report.Piecewise is nil: the dense plan ran and must be reported")
+	}
+	if reason := run.Report.Piecewise.RejectedReason; reason != "" {
+		t.Fatalf("piecewise rejected: %s", reason)
+	}
+	segments := run.Report.Piecewise.Segments
+	if len(segments) == 0 {
+		t.Fatal("piecewise report has no segments")
+	}
+	decodedTargetSec := float64(issueDecodedTargetFrames) / windowSampleRate
+	decodedDonorSec := float64(donorFrames) / windowSampleRate
+	if got := segments[len(segments)-1].EndSec; math.Abs(got-decodedTargetSec) > 1e-9 {
+		t.Errorf("last segment ends at %v s, want the film/target length %v s (the donor holds %v s)",
+			got, decodedTargetSec, decodedDonorSec)
+	}
+}
+
+// TestWholeAnalysisFailsLoudlyOnAnUnreadableWAV is the edge case: a decode that
+// wrote no audio is a syncjob error naming the file, never a silent reuse of the
+// probe base, and it fails before the engine is asked for anything.
+func TestWholeAnalysisFailsLoudlyOnAnUnreadableWAV(t *testing.T) {
+	jr := wholeRunFixture(t, issueProbeBaseSec, issueDecodedTargetFrames, 0)
+	engine := &wholeRunEngine{}
+
+	_, err := wholeRunService().runWhole(context.Background(), engine, jr)
+	if err == nil {
+		t.Fatal("runWhole = nil error, want a loud whole-decode duration failure")
+	}
+	if !strings.Contains(err.Error(), "syncjob: whole decode duration") {
+		t.Errorf("runWhole error = %q, want it to name the whole decode duration", err)
+	}
+	if jobs := engine.jobs(); len(jobs) != 0 {
+		t.Errorf("engine ran %d job(s) after the WAV read failed, want none", len(jobs))
 	}
 }
 

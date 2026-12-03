@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1803,4 +1804,220 @@ func TestMuxStalenessControlPublishesWhenTargetUnchanged(t *testing.T) {
 		t.Errorf(".bak created by a replace-mode publish: %v", err)
 	}
 	noTempsLeft(t, h.target)
+}
+
+// probeContainerDurationMS reads ffprobe's format.duration for path in
+// milliseconds. The film-clock tests stub ffprobe; the mux tests use this to
+// observe the container they actually published.
+func probeContainerDurationMS(t *testing.T, path string) int64 {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error",
+		"-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe format duration of %s: %v", path, err)
+	}
+	sec, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil {
+		t.Fatalf("parse format duration of %s: %v (%q)", path, err, out)
+	}
+	return int64(sec * 1000)
+}
+
+// filmDurationProbe answers FilmDurationMS' metadata and packet probes by argv
+// and counts each, so a test can prove the packet pass was not invoked.
+type filmDurationProbe struct {
+	metadata, packets      string
+	metaCalls, packetCalls int
+}
+
+func (p *filmDurationProbe) run(ctx context.Context, bin string, args ...string) ([]byte, error) {
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "-select_streams") {
+		p.packetCalls++
+		return []byte(p.packets), nil
+	}
+	if strings.Contains(joined, "-show_entries") {
+		p.metaCalls++
+		return []byte(p.metadata), nil
+	}
+	return nil, fmt.Errorf("unexpected ffprobe argv: %v", args)
+}
+
+// TestFilmDurationMSPrefersTheVideoStream pins ADR-0027's first choice: the
+// first video stream's own duration wins, even when another stream or the
+// container states something longer. One metadata call, no packet pass.
+func TestFilmDurationMSPrefersTheVideoStream(t *testing.T) {
+	p := &filmDurationProbe{
+		metadata: `{"streams":[{"codec_type":"audio","duration":"7.000000"},{"codec_type":"video","duration":"6.000000"}],"format":{"duration":"7.000000"}}`,
+		packets:  "0.000000,0.100000\n0.100000,0.100000\n",
+	}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.FilmDurationMS(context.Background(), "film.mkv")
+	if err != nil {
+		t.Fatalf("FilmDurationMS: %v", err)
+	}
+	if got != 6000 {
+		t.Errorf("FilmDurationMS = %d, want 6000 (the video stream's duration)", got)
+	}
+	if p.metaCalls != 1 || p.packetCalls != 0 {
+		t.Errorf("probe calls = %d metadata / %d packet, want 1/0", p.metaCalls, p.packetCalls)
+	}
+}
+
+// TestFilmDurationMSUsesTheVideoPacketSpan is the Matroska case and the reason
+// the clock is not the container: `format.duration` is 100 s because of an
+// overlong audio track, but the video packets span 40 s, so the picture's
+// length is 40000 — not 100000 and not the 40040 packet end.
+func TestFilmDurationMSUsesTheVideoPacketSpan(t *testing.T) {
+	p := &filmDurationProbe{
+		metadata: `{"streams":[{"codec_type":"video","duration":"N/A"}],"format":{"duration":"100.000000"}}`,
+		packets:  "0.040000,0.040000\n20.040000,0.040000\n40.000000,0.040000\n",
+	}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.FilmDurationMS(context.Background(), "film.mkv")
+	if err != nil {
+		t.Fatalf("FilmDurationMS: %v", err)
+	}
+	if got != 40000 {
+		t.Errorf("FilmDurationMS = %d, want 40000 (max(pts+duration) - min(pts))", got)
+	}
+	if p.metaCalls != 1 || p.packetCalls != 1 {
+		t.Errorf("probe calls = %d metadata / %d packet, want 1/1", p.metaCalls, p.packetCalls)
+	}
+}
+
+// TestFilmDurationMSFallsBackToTheContainerLast pins the last resort: with no
+// video stream at all, the container duration is the only clock and no packet
+// pass is attempted.
+func TestFilmDurationMSFallsBackToTheContainerLast(t *testing.T) {
+	p := &filmDurationProbe{
+		metadata: `{"streams":[{"codec_type":"audio","duration":"7000.000000"}],"format":{"duration":"6.000000"}}`,
+		packets:  "0.000000,0.100000\n",
+	}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.FilmDurationMS(context.Background(), "audio-only.mka")
+	if err != nil {
+		t.Fatalf("FilmDurationMS: %v", err)
+	}
+	if got != 6000 {
+		t.Errorf("FilmDurationMS = %d, want 6000 (the container duration)", got)
+	}
+	if p.packetCalls != 0 {
+		t.Errorf("packet pass invoked %d times without a video stream, want 0", p.packetCalls)
+	}
+}
+
+// TestFilmDurationMSReportsNoDuration: a file that states no length at all is
+// 0 with no error, never a fabricated duration.
+func TestFilmDurationMSReportsNoDuration(t *testing.T) {
+	p := &filmDurationProbe{
+		metadata: `{"streams":[{"codec_type":"video"}],"format":{}}`,
+		packets:  "",
+	}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.FilmDurationMS(context.Background(), "mystery.mkv")
+	if err != nil {
+		t.Fatalf("FilmDurationMS: %v", err)
+	}
+	if got != 0 {
+		t.Errorf("FilmDurationMS = %d, want 0 for a file that states no duration", got)
+	}
+}
+
+// TestMuxRequeuesWhenTheFilmLengthMoved pins the stale-length guard: the worker
+// probed a 3 s film, the copy it actually works from is 6 s, so the trim would
+// be computed against the wrong release. ErrTargetChanged requeues; nothing is
+// published and the target keeps its bytes.
+func TestMuxRequeuesWhenTheFilmLengthMoved(t *testing.T) {
+	h := newHarness(t)
+	hash := sha256File(t, h.target)
+
+	job := h.job()
+	job.FilmDurationMS = 3000
+	_, err := New(Dependencies{}).Mux(context.Background(), job)
+	if !errors.Is(err, ErrTargetChanged) {
+		t.Fatalf("Mux error = %v, want ErrTargetChanged", err)
+	}
+	if !strings.Contains(err.Error(), h.target) {
+		t.Errorf("error %q should name the target %s", err, h.target)
+	}
+	if got := sha256File(t, h.target); got != hash {
+		t.Errorf("target hash = %s, want unchanged %s", got, hash)
+	}
+	noTempsLeft(t, h.target)
+	if _, err := os.Stat(h.target + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf(".bak created by a stale-length refusal: %v", err)
+	}
+	jobDir := filepath.Join(h.work, "jobs", "42")
+	if _, err := os.Stat(jobDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("job staging %s survived the refusal: %v", jobDir, err)
+	}
+}
+
+// TestMuxRefusesToGrowTheContainer pins the post-mux growth guard and proves it
+// is independent of the film clock: FilmDurationMS is 0 (unknown), yet a 6 s
+// dub delayed by +5000 ends at 11 s and grows the replaced 6 s container by
+// 5 s. ErrOverlong aborts before the rename; the target and its directory are
+// untouched.
+func TestMuxRefusesToGrowTheContainer(t *testing.T) {
+	h := newHarness(t)
+	hash := sha256File(t, h.target)
+
+	job := h.job()
+	job.FilmDurationMS = 0
+	job.SyncOffsetMS = 5000
+	_, err := New(Dependencies{}).Mux(context.Background(), job)
+	if !errors.Is(err, ErrOverlong) {
+		t.Fatalf("Mux error = %v, want ErrOverlong", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "6000 ms") || !strings.Contains(msg, "11000 ms") {
+		t.Errorf("error %q should name both container durations (6000 ms, 11000 ms)", msg)
+	}
+	if got := sha256File(t, h.target); got != hash {
+		t.Errorf("target hash = %s, want unchanged %s", got, hash)
+	}
+	noTempsLeft(t, h.target)
+	if _, err := os.Stat(h.target + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf(".bak created by a growth refusal: %v", err)
+	}
+	jobDir := filepath.Join(h.work, "jobs", "42")
+	if _, err := os.Stat(jobDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("job staging %s survived the refusal: %v", jobDir, err)
+	}
+}
+
+// TestMuxPublishesAFilmSizedTrack is the control half: a film length that
+// matches the copy (6000 ms) satisfies the stale-length guard, the appended
+// track ends inside the film, the container does not grow, and the publish
+// succeeds.
+func TestMuxPublishesAFilmSizedTrack(t *testing.T) {
+	h := newHarness(t)
+	beforeVideo := videoStreamHash(t, h.target)
+
+	job := h.job()
+	job.FilmDurationMS = 6000
+	res, err := New(Dependencies{}).Mux(context.Background(), job)
+	if err != nil {
+		t.Fatalf("Mux: %v", err)
+	}
+	if res.OutputPath != h.target {
+		t.Fatalf("OutputPath = %q, want %q", res.OutputPath, h.target)
+	}
+	if got, want := videoStreamHash(t, h.target), beforeVideo; got != want {
+		t.Errorf("video stream hash = %s, want %s (video was re-encoded)", got, want)
+	}
+	if _, ok := findAudio(probeFile(t, h.target), "pl", "Polish"); !ok {
+		t.Errorf("no pl/Polish track in %+v", audioStreams(probeFile(t, h.target)))
+	}
+	if got := probeContainerDurationMS(t, h.target); got > 6000+1000 {
+		t.Errorf("published container = %d ms, want <= 7000 (the film plus the growth tolerance)", got)
+	}
+	noTempsLeft(t, h.target)
+	if _, err := os.Stat(h.target + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf(".bak created by a film-sized publish: %v", err)
+	}
 }

@@ -52,4 +52,10 @@ var (
 	// built from the old one (ADR-0018). Nothing is published and the target
 	// is left untouched.
 	ErrTargetChanged = errors.New("mux: target changed while the mux was running")
+	// ErrOverlong reports a muxed output whose container is longer than the one
+	// it would replace by more than the growth tolerance (ADR-0027): an
+	// appended track ran past the film and would enlarge the library file.
+	// The publish is refused before the rename, so the original stays and
+	// nothing is written.
+	ErrOverlong = errors.New("mux: muxed output would grow the container it replaces")
 )

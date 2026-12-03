@@ -1230,6 +1230,12 @@ export type SyncApplication = {
    * unknown), so the UI says nothing.
    */
   tail_silence_ms?: number
+  /**
+   * The measured milliseconds cut from the dub copy past the film's end before
+   * a constant-offset mux (#240). Absent (or 0) means nothing was trimmed, so
+   * the UI says nothing; the value is measured, never the requested cut.
+   */
+  trimmed_ms?: number
 }
 
 export type SyncReport = {

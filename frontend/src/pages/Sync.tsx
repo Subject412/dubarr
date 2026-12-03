@@ -681,6 +681,9 @@ function JobRow({
 function ReportView({ report, calculatedOffsetMs }: { report: SyncReport; calculatedOffsetMs: number }) {
   const verdict = verdictBadge(report.verdict)
   const precision = reportPrecision(report)
+  // #240: the worker records a trim only when more than the 1 s floor was
+  // removed, so a listed value is a finding; absent means the dub fitted.
+  const trimmedMS = report.application?.trimmed_ms ?? 0
   // A recorded method is new in 0.5.0. A report that records neither a
   // technique nor a second attempt anywhere keeps the five-column table it was
   // stored with: a column of dashes would change a 0.4.0 report's shape for no
@@ -701,6 +704,11 @@ function ReportView({ report, calculatedOffsetMs }: { report: SyncReport; calcul
         {precision && (
           <span data-testid="sync-precision">
             <Badge tone="neutral">{precisionLabel(precision)}</Badge>
+          </span>
+        )}
+        {trimmedMS > 0 && (
+          <span data-testid="sync-trimmed">
+            <Badge tone="neutral">trimmed {formatSec(trimmedMS / 1000)} past the film</Badge>
           </span>
         )}
         {/*

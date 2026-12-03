@@ -1806,9 +1806,9 @@ func TestClassifyPiecewiseOutranksUnreliable(t *testing.T) {
 
 // TestClassifyOneSegmentPiecewiseMeasuresSpreadFromTheMedian is the unit-level
 // statement of #246's copy rule: for an accepted one-segment plan the drift is
-// the largest distance of a checkpoint from the median the copy applies, not the
-// raw sample spread. The fixture's two outliers straddle the consensus, so the
-// raw spread crosses the 40 ms band and the old rule refused the job.
+// the largest distance of a checkpoint from the rounded median the copy applies,
+// not the raw sample spread. The fixture's two outliers straddle the consensus,
+// so the raw spread crosses the 40 ms band and the old rule refused the job.
 func TestClassifyOneSegmentPiecewiseMeasuresSpreadFromTheMedian(t *testing.T) {
 	offsets := []float64{
 		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
@@ -1824,8 +1824,8 @@ func TestClassifyOneSegmentPiecewiseMeasuresSpreadFromTheMedian(t *testing.T) {
 	if verdict != VerdictOK || classification != ClassificationStable {
 		t.Fatalf("verdict = %q/%q, want %q/%q", verdict, classification, VerdictOK, ClassificationStable)
 	}
-	if got, want := drift, 25.625; math.Abs(got-want) > 1e-9 {
-		t.Fatalf("max_drift_ms = %v, want %v: the distance from the applied median", got, want)
+	if got, want := drift, 25.875; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("max_drift_ms = %v, want %v: the distance from the applied, rounded median", got, want)
 	}
 
 	low, high := offsets[0], offsets[0]
@@ -1871,6 +1871,8 @@ func TestClassifyOneSegmentPiecewiseKeepsItsGuards(t *testing.T) {
 	}
 	outlier := make([]float64, points) // one point 43.875 ms off the consensus
 	outlier[points-1] = 43.875
+	atBound := make([]float64, points) // the median distance is exactly the band
+	atBound[points-1] = DefaultThresholds.StableSpreadMS
 	jitter := []float64{400, 405, 395, 410, 390, 400, 402, 398, 401, 399, 396, 404}
 
 	plan := func() *Piecewise {
@@ -1902,6 +1904,7 @@ func TestClassifyOneSegmentPiecewiseKeepsItsGuards(t *testing.T) {
 		{name: "ramp is drift", offsets: ramp, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
 		{name: "cut left whole is drift", offsets: step, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
 		{name: "one-sided outlier is drift", offsets: outlier, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
+		{name: "a point on the bound is drift", offsets: atBound, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
 		{name: "already-stable keeps its raw spread", offsets: jitter, want: VerdictOK, class: ClassificationStable, consulted: false},
 	}
 	for _, tc := range cases {
@@ -1931,11 +1934,17 @@ func TestClassifyOneSegmentPiecewiseKeepsItsGuards(t *testing.T) {
 // *after* the unreliable loop: a copy applies one constant and has no measured
 // boundary, so a residual inside the band must never excuse a checkpoint whose
 // quality is below the floor and whose z dissents (or is absent, which is every
-// 0.4.0 row). Every offset is identical here, so the distance from the median
-// is zero.
+// 0.4.0 row).
+//
+// The offsets are ten 0s, −25 and +25: the raw spread is 50 ms (>= the band, so
+// the copy branch is reachable) while every point sits 25 ms from the rounded
+// median, well inside it. If the branch were hoisted above the loop it would
+// publish `ok` here; the loop must refuse first.
 func TestClassifyOneSegmentPiecewiseCannotLaunderUnreliable(t *testing.T) {
 	const points = 12
 	offsets := make([]float64, points)
+	offsets[points-2] = -25
+	offsets[points-1] = 25
 	qualities := fillQualities(points, 0.9)
 	qualities[4] = 0.05
 	one := &Piecewise{
@@ -2055,9 +2064,9 @@ func TestPiecewiseSingleSegmentIsAnOrdinaryConstantOffset(t *testing.T) {
 // one-segment plan is judged on the offset the copy actually applies — the
 // median — not on the raw sample extremes. The fixture is the issue's own:
 // twelve checkpoints whose raw spread is 43.875 ms because two samples straddle
-// the consensus, while every point sits within 25.625 ms of the median the
-// worker muxes at. With piecewise on the verdict must be the `ok`/`stable` the
-// same donor gets with the feature off.
+// the consensus, while every point sits within 25.875 ms of the rounded median
+// the worker muxes at. With piecewise on the verdict must be the `ok`/`stable`
+// the same donor gets with the feature off.
 func TestPiecewiseSingleSegmentOutliersStayOK(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ParallelCheckpoints = 1
@@ -2114,8 +2123,8 @@ func TestPiecewiseSingleSegmentOutliersStayOK(t *testing.T) {
 	if rep.ReviewReason != "" {
 		t.Fatalf("review_reason = %q, want empty: a clean constant-offset copy needs no human look", rep.ReviewReason)
 	}
-	if got, want := rep.MaxDriftMS, 25.625; math.Abs(got-want) > 1e-9 {
-		t.Fatalf("max_drift_ms = %v, want %v: the distance from the applied median, not the raw spread", got, want)
+	if got, want := rep.MaxDriftMS, 25.875; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("max_drift_ms = %v, want %v: the distance from the applied, rounded median, not the raw spread", got, want)
 	}
 	if got := rep.Piecewise.DominantOffsetMS; math.Abs(got-(-332.25)) > 1e-9 {
 		t.Fatalf("dominant offset = %v, want the median -332.25", got)

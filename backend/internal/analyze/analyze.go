@@ -1108,15 +1108,15 @@ func searchWindowSec(cfg Config) float64 {
 //
 // The *copy* rule is for a plan accepted with a single segment: the dense grid
 // found one plateau, so the job is the ordinary constant-offset copy and the
-// offset it will apply is the median of every checkpoint. It is consulted only
-// when the raw spread would otherwise refuse the job, and after the unreliable
-// loop, because a copy has no measured boundary to justify ignoring a distrusted
-// sample. The distance it reports is each point from that same median — the
-// value `appliedOffset` in the sync worker muxes the copy at — so switching
-// segmentation on cannot refuse a film that needed one offset, while a real
-// ramp or cut still exceeds the band. A *rejected* plan (p.accepted() false)
-// falls through both rules: its evidence is the same timeline with a bad join in
-// it, and the verdict must still say so.
+// offset it will apply is the median of every checkpoint, rounded to the
+// millisecond. It is consulted only when the raw spread would otherwise refuse
+// the job, and after the unreliable loop, because a copy has no measured
+// boundary to justify ignoring a distrusted sample. The distance it reports is
+// each point from that same rounded median — the value `appliedOffset` in the
+// sync worker muxes the copy at — so switching segmentation on cannot refuse a
+// film that needed one offset, while a real ramp or cut still exceeds the band.
+// A *rejected* plan (p.accepted() false) falls through both rules: its evidence
+// is the same timeline with a bad join in it, and the verdict must still say so.
 //
 // Every limit comes from th (see [Thresholds]); no literal survives here, so
 // re-tuning is one edit to [DefaultThresholds].
@@ -1172,14 +1172,16 @@ func classify(offsets, qualities, matchZ []float64, piecewise *Piecewise, maxOff
 	}
 	if maxDrift >= th.StableSpreadMS {
 		// A still-accepted one-segment plan is the ordinary constant-offset
-		// copy: it applies one number, the median of these offsets — the same
-		// value `appliedOffset` in the sync worker muxes the copy at. Judge
-		// each checkpoint by its distance from that number, not by the sample
-		// extremes, so dense sampling cannot turn a clean film into a refusal.
+		// copy: it applies one number, the median of these offsets rounded to
+		// the millisecond — exactly the value `appliedOffset` in the sync
+		// worker muxes. Judge each checkpoint by its distance from that number,
+		// not by the sample extremes, so dense sampling cannot turn a clean
+		// film into a refusal. Rounding first matters: an unrounded centre can
+		// sit half a millisecond away from what is applied and cross the band.
 		// Strictly below the band: a point exactly on the bound is drift, the
 		// same strictness the raw spread applies above.
 		if piecewise.oneSegment() {
-			centre := medianOf(offsets)
+			centre := math.Round(medianOf(offsets))
 			distance := 0.0
 			for _, off := range offsets {
 				distance = math.Max(distance, math.Abs(off-centre))

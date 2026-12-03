@@ -109,7 +109,7 @@ One run of the film during which the offset is constant, stated as a start, an e
 _Avoid_: chunk, part, piece
 
 **Boundary**:
-Where one segment ends and the next begins, in film time, carrying the offset step across it and an uncertainty of half the sampling step. A boundary is a claim about a render, so it is only reported where the evidence supports it; the render is what proves it.
+Where one segment ends and the next begins, in film time, carrying the offset step across it and an uncertainty of half the anchor gap — or half the probe bracket when fine join placement ran. A boundary is a claim about a render, so it is only reported where the evidence supports it; the render is what proves it.
 _Avoid_: join, split point
 
 **Birth**:

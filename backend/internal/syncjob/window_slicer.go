@@ -125,9 +125,35 @@ func (s *windowSlicer) Failure() (analyze.Window, error, bool) {
 	return found.window, found.err, true
 }
 
+// Probe cuts one short probe for fine join placement (#248). Both seeks are
+// explicit film positions — the donor one already carries that flank's offset —
+// and each input's timeline correction is applied here, exactly as [Slice]
+// applies it. No probe is a checkpoint: a failure must not reach the window
+// failure map the retry/fallback policy reads, and the decoded seconds still
+// count toward the job's structural speed gate.
+func (s *windowSlicer) Probe(ctx context.Context, targetFilmSec, donorFilmSec, lenSec float64, id int) (analyze.Window, analyze.Slice, error) {
+	w := analyze.Window{
+		PositionPct:   id,
+		FilmStartSec:  targetFilmSec,
+		LenSec:        lenSec,
+		TargetSeekSec: targetFilmSec + s.spec.targetCorrection,
+		DonorSeekSec:  donorFilmSec + s.spec.donorCorrection,
+		UnknownOrigin: analyze.UnknownOriginNone,
+	}
+	slice, err := s.sliceAt(ctx, w, w, WindowPrerollSec, false)
+	return w, slice, err
+}
+
 // slice is Slice and Retry with the pre-roll as an argument.
 func (s *windowSlicer) slice(ctx context.Context, w analyze.Window, preroll float64) (analyze.Slice, error) {
 	window := s.corrected(w)
+	return s.sliceAt(ctx, w, window, preroll, true)
+}
+
+// sliceAt decodes one window whose two container seeks are already resolved.
+// record is false for a probe: it shares the decode path, but a failed probe is
+// a plan guard rather than a job window, so it never becomes a retry target.
+func (s *windowSlicer) sliceAt(ctx context.Context, w, window analyze.Window, preroll float64, record bool) (analyze.Slice, error) {
 	// A single pre-roll both files can honour, so the one number the engine is
 	// given (Slice.EngineStartSec) is the truth for both sides: the two seeks
 	// differ only by a start-time correction, and near t=0 the available
@@ -147,13 +173,17 @@ func (s *windowSlicer) slice(ctx context.Context, w analyze.Window, preroll floa
 		if err := s.spec.decode(ctx, s.spec.ffmpeg, side.input, side.stream, s.spec.filter,
 			window, side.side, common, side.out); err != nil {
 			s.release(w)
-			s.recordFailure(ctx, w, err)
+			if record {
+				s.recordFailure(ctx, w, err)
+			}
 			return analyze.Slice{}, err
 		}
 		_, present := windowPreroll(side.side.seek(window), common)
 		s.addDecoded(present + window.LenSec)
 	}
-	s.clearFailure(w)
+	if record {
+		s.clearFailure(w)
+	}
 
 	// Both files were cut with the same pre-roll, so their analysed audio
 	// starts at the same offset inside them. The clamps are the head-of-file

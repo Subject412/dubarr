@@ -375,9 +375,15 @@ Files:
   `frontend/src/test/sync.test.tsx` (display only; CI is the only gate)
 
 Changes in `worker.go` (`muxJob`, `worker.go:685-844`):
-1. After the target path is resolved (`:750-753`), probe it:
-   `filmMS, err := w.muxer.FilmDurationMS(ctx, targetPath)`; an error or 0 logs
-   one line and disables the trim for this job (no failure).
+1. After the target path is resolved (`:750-753`), probe it through
+   `filmDurationMS` (`worker.go:911-935`):
+   `filmMS, err := w.muxer.FilmDurationMS(ctx, targetPath)`. A probe quirk — an
+   error, or 0 — keeps the job alive (no failure) but disables **both** the trim
+   and the mux's film-drift check: the worker passes `Job.FilmDurationMS = 0`,
+   so `Mux` skips its stale-length comparison as well. The log says the trim is
+   skipped, and the `mux.ErrTool` line additionally names the lost drift guard,
+   distinctly from the other quirk lines; the independent container-growth bound
+   still runs.
 2. `trimMS := 0`; when `len(segments) == 0` and `filmMS > 0`,
    `trimMS = transcode.TrimCutMS(filmMS, rec.CalculatedOffsetMS)`. Piecewise
    jobs skip (their render tiles the film, ADR-0020); a *rejected* piecewise

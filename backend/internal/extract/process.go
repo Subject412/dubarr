@@ -116,14 +116,22 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 // name: an MP4 named .mkv (or the reverse) is exactly the misclassification a
 // filename check would make.
 func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtractionJob, donor, jobDir string, media *probe.MediaInfo, tracks []selectedTrack) ([]StagedTrack, error) {
+	// Measure the selected streams' own packet timelines before any extraction
+	// argv so the reference is the track, not the container. A failed pass is a
+	// degraded measurement, never a row failure: the metadata tiers take over.
+	donorPackets, err := w.donorAudioLengths(ctx, donor)
+	if err != nil {
+		w.logf("extract: job %d: measure donor %s packets: %v; using the metadata durations", job.ID, donor, err)
+		donorPackets = map[int]time.Duration{}
+	}
+
 	base := strings.TrimSuffix(job.Filename, filepath.Ext(job.Filename))
 	var outputs []string
 	var durations []time.Duration
-	var err error
 	if isMatroskaFormat(media.Format) {
-		outputs, durations, err = w.extractMatroska(ctx, donor, jobDir, base, media, tracks)
+		outputs, durations, err = w.extractMatroska(ctx, donor, jobDir, base, media, tracks, donorPackets)
 	} else {
-		outputs, durations, err = w.extractWithFFmpeg(ctx, donor, jobDir, base, media, tracks)
+		outputs, durations, err = w.extractWithFFmpeg(ctx, donor, jobDir, base, media, tracks, donorPackets)
 	}
 	if err != nil {
 		return nil, err
@@ -189,7 +197,7 @@ func stagedTrackPath(jobDir, base string, track selectedTrack) string {
 // audio-count comparison catches a donor whose streams ffprobe and mkvtoolnix
 // disagree on. That identification is Matroska-only and must not run for other
 // containers.
-func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack) ([]string, []time.Duration, error) {
+func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack, donorPackets map[int]time.Duration) ([]string, []time.Duration, error) {
 	mkvTracks, err := w.audioTracks(ctx, donor)
 	if err != nil {
 		return nil, nil, err
@@ -217,25 +225,24 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 		out := stagedTrackPath(jobDir, base, track)
 		args = append(args, fmt.Sprintf("%d:%s", mkvTracks[pos].ID, out))
 		outputs = append(outputs, out)
-		// Validate against this track's own donor duration: donor audio tracks
+		// Validate against this track's own donor length: donor audio tracks
 		// may differ in length, so the container duration is only a fallback.
-		// Prefer ffprobe's per-stream duration; mkvmerge's per-track value (when
-		// its JSON reports one, mkvmerge >= 86) follows. Older mkvmerge omits
-		// per-track statistics entirely, so measure that track directly.
-		duration := track.Track.Duration
-		if duration <= 0 {
-			duration = mkvTracks[pos].Duration
-		}
+		// The selected stream's packet span is the reference; its probe
+		// duration and mkvmerge's per-track value follow, then a direct measure
+		// of the track for mkvmerge versions that omit per-track statistics.
+		duration, source := donorDuration(donorPackets, track.Track, mkvTracks[pos].Duration)
 		if duration <= 0 {
 			measured, merr := w.measureDonorTrack(ctx, donor, mkvTracks[pos].ID)
 			if merr != nil {
 				return nil, nil, fmt.Errorf("extract: donor %s track %d: %w", donor, mkvTracks[pos].ID, merr)
 			}
-			duration = measured
+			duration, source = measured, "track"
 		}
 		if duration <= 0 {
-			duration = media.Duration
+			duration, source = media.Duration, "container"
 		}
+		w.debugf("extract: donor %s stream %d: reference %v from %s",
+			donor, track.Track.Index, duration, source)
 		durations = append(durations, duration)
 	}
 	if outp, err := w.run(ctx, bin, args...); err != nil {
@@ -249,7 +256,7 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 // produces. The stream is remuxed, never re-encoded: -c copy keeps the donor
 // codec and channel count so validateExtraction checks the same facts on both
 // paths. ffprobe remains the source of the stream index, duration and language.
-func (w *Worker) extractWithFFmpeg(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack) ([]string, []time.Duration, error) {
+func (w *Worker) extractWithFFmpeg(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack, donorPackets map[int]time.Duration) ([]string, []time.Duration, error) {
 	bin, err := w.ffmpegBinary()
 	if err != nil {
 		return nil, nil, err
@@ -263,12 +270,15 @@ func (w *Worker) extractWithFFmpeg(ctx context.Context, donor, jobDir, base stri
 			return nil, nil, fmt.Errorf("extract: ffmpeg %s: %w: %s", donor, err, firstLine(outp))
 		}
 		outputs = append(outputs, out)
-		// Non-Matroska containers often omit per-stream duration; the container
-		// duration is the only fallback and the tolerance absorbs the padding.
-		duration := track.Track.Duration
+		// The selected stream's packet span is the reference; a non-Matroska
+		// container often omits per-stream duration, so the container duration
+		// is the only fallback and the tolerance absorbs the padding.
+		duration, source := donorDuration(donorPackets, track.Track, 0)
 		if duration <= 0 {
-			duration = media.Duration
+			duration, source = media.Duration, "container"
 		}
+		w.debugf("extract: donor %s stream %d: reference %v from %s",
+			donor, track.Track.Index, duration, source)
 		durations = append(durations, duration)
 	}
 	return outputs, durations, nil
@@ -508,6 +518,65 @@ func parseTagDuration(raw string) time.Duration {
 		time.Duration(math.Round(seconds*float64(time.Second)))
 }
 
+// measurePacketSpans measures one ffprobe packet pass and returns, per
+// container stream index, that stream's span: its last packet end minus its
+// first packet start. Rows without parseable timing (N/A or malformed) are
+// skipped, so a missing index means "no packet timing for this stream", not a
+// failed measurement. The selector is ffprobe's: "a" for every audio stream,
+// "a:0" for the first.
+func (w *Worker) measurePacketSpans(ctx context.Context, path, selector string) (map[int]time.Duration, error) {
+	bin, err := ffprobeBinary()
+	if err != nil {
+		return nil, err
+	}
+	outp, err := w.run(ctx, bin, "-v", "error", "-select_streams", selector,
+		"-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0", path)
+	if err != nil {
+		return nil, fmt.Errorf("ffprobe %s packets: %w: %s", path, err, firstLine(outp))
+	}
+
+	type span struct{ start, end float64 }
+	spans := make(map[int]span)
+	for _, line := range strings.Split(string(outp), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) < 2 {
+			continue
+		}
+		index, err := strconv.Atoi(strings.TrimSpace(fields[0]))
+		if err != nil {
+			continue
+		}
+		pts, err := strconv.ParseFloat(strings.TrimSpace(fields[1]), 64)
+		if err != nil {
+			// N/A or a malformed row: no timing on this packet.
+			continue
+		}
+		packetEnd := pts
+		if len(fields) > 2 {
+			if dur, err := strconv.ParseFloat(strings.TrimSpace(fields[2]), 64); err == nil {
+				packetEnd = pts + dur
+			}
+		}
+		got, ok := spans[index]
+		if !ok {
+			spans[index] = span{start: pts, end: packetEnd}
+			continue
+		}
+		got.start = math.Min(got.start, pts)
+		got.end = math.Max(got.end, packetEnd)
+		spans[index] = got
+	}
+
+	lengths := make(map[int]time.Duration, len(spans))
+	for index, got := range spans {
+		if got.end <= got.start {
+			continue
+		}
+		lengths[index] = time.Duration(math.Round((got.end - got.start) * float64(time.Second)))
+	}
+	return lengths, nil
+}
+
 // measureAudioLength measures a file's audio timeline from its packets: the
 // last packet end minus the first packet start. It is the honest length for
 // every shape the extractor writes, including a raw elementary stream (ADTS,
@@ -515,43 +584,48 @@ func parseTagDuration(raw string) time.Duration {
 // false when no packet timing parsed, so the caller can fall back; the error is
 // a failed ffprobe invocation, not a measurement.
 func (w *Worker) measureAudioLength(ctx context.Context, path string) (time.Duration, bool, error) {
-	bin, err := ffprobeBinary()
+	spans, err := w.measurePacketSpans(ctx, path, "a:0")
 	if err != nil {
 		return 0, false, err
 	}
-	outp, err := w.run(ctx, bin, "-v", "error", "-select_streams", "a:0",
-		"-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path)
-	if err != nil {
-		return 0, false, fmt.Errorf("ffprobe %s packets: %w: %s", path, err, firstLine(outp))
+	// a:0 selects one stream; its container index need not be 0 (a video stream
+	// shifts it), so pick the single entry rather than assuming the key.
+	index, found := -1, false
+	for got := range spans {
+		if !found || got < index {
+			index, found = got, true
+		}
 	}
-
-	var start, end float64
-	found := false
-	for _, line := range strings.Split(string(outp), "\n") {
-		fields := strings.Split(strings.TrimSpace(line), ",")
-		pts, err := strconv.ParseFloat(strings.TrimSpace(fields[0]), 64)
-		if err != nil {
-			// N/A or a malformed row: no timing on this packet.
-			continue
-		}
-		packetEnd := pts
-		if len(fields) > 1 {
-			if dur, err := strconv.ParseFloat(strings.TrimSpace(fields[1]), 64); err == nil {
-				packetEnd = pts + dur
-			}
-		}
-		if !found {
-			start, end = pts, packetEnd
-			found = true
-			continue
-		}
-		start = math.Min(start, pts)
-		end = math.Max(end, packetEnd)
-	}
-	if !found || end <= start {
+	if !found {
 		return 0, false, nil
 	}
-	return time.Duration(math.Round((end - start) * float64(time.Second))), true, nil
+	return spans[index], true, nil
+}
+
+// donorAudioLengths measures every audio stream of the donor in one packet
+// pass, keyed by the container stream index probe.AudioTrack.Index and the
+// approval selection carry. A selected track missing from the map has no packet
+// timing and falls back to the metadata tiers.
+func (w *Worker) donorAudioLengths(ctx context.Context, donor string) (map[int]time.Duration, error) {
+	return w.measurePacketSpans(ctx, donor, "a")
+}
+
+// donorDuration resolves the length to validate an extracted track against:
+// the selected stream's packet span, else its own probe duration, else
+// mkvmerge's per-track value (Matroska only). It returns 0 and "none" when none
+// is present, so each branch applies its own last resort (direct measure or
+// container) without this function guessing.
+func donorDuration(packets map[int]time.Duration, track probe.AudioTrack, mkvDuration time.Duration) (time.Duration, string) {
+	if length, ok := packets[track.Index]; ok && length > 0 {
+		return length, "packets"
+	}
+	if track.Duration > 0 {
+		return track.Duration, "stream"
+	}
+	if mkvDuration > 0 {
+		return mkvDuration, "mkvmerge"
+	}
+	return 0, "none"
 }
 
 // extractionLength returns the length to validate against and the source it came

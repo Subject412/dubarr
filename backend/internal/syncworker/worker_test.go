@@ -2023,7 +2023,7 @@ func TestProcessOnceTrimsOverlongDubAndReportsIt(t *testing.T) {
 // worker reports TrimCopy's own measured source-minus-output delta, not the
 // overhang implied by the film length, offset and requested cut. Here the cut
 // is 597500 ms (film 600000 - offset 2500), which would imply 62500 ms, while
-// the copy measurably went from 660000 ms to 600000 ms: 60000 ms.
+// the copy measurably went from 657500 ms to 597500 ms: 60000 ms.
 func TestProcessOnceReportsTheMeasuredTrimNotTheRequestedCut(t *testing.T) {
 	r := newRig(t)
 	jobID := r.newJob(t)
@@ -2032,7 +2032,7 @@ func TestProcessOnceReportsTheMeasuredTrimNotTheRequestedCut(t *testing.T) {
 	trimmedPath := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.trimmed.mka")
 	mx := &fakeMuxer{filmMS: 600000}
 	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{
-		Path: trimmedPath, BeforeMS: 660000, AfterMS: 600000, Trimmed: true,
+		Path: trimmedPath, BeforeMS: 657500, AfterMS: 597500, Trimmed: true,
 	}}
 	w := newWorker(t, r, &fakeExecutor{report: offsetReport(2500)}, mx, &fakeRescanner{})
 	w.transcoder = tr

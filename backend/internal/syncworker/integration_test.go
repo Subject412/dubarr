@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -293,6 +294,23 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 	if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
 		t.Fatalf("publish wrote a backup beside the target (stat err = %v)", err)
+	}
+
+	// Measure the published container itself: trimmed_ms alone cannot prove the
+	// track fits, since a cut 0.9 s too long would still clear the mux's 1 s
+	// growth guard. The fixture target is audio-only, so format=duration is the
+	// container's own length, which is exactly what must stay on the 30 s film.
+	durationOut, err := exec.Command("ffprobe", "-v", "error",
+		"-show_entries", "format=duration", "-of", "default=nw=1:nk=1", target).Output()
+	if err != nil {
+		t.Fatalf("ffprobe published target duration: %v", err)
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(durationOut)), 64)
+	if err != nil {
+		t.Fatalf("parse published duration %q: %v", strings.TrimSpace(string(durationOut)), err)
+	}
+	if ms := seconds * 1000; ms > 30250 {
+		t.Fatalf("published container duration = %.0f ms, want at most 30250 ms (30 s film + 250 ms tolerance)", ms)
 	}
 
 	bodies := capture.snapshot()

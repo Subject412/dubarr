@@ -916,6 +916,14 @@ func recordedReport(rec store.SyncJobRecord) (analyze.Report, error) {
 func (w *Worker) filmDurationMS(ctx context.Context, jobID int64, targetPath string) int64 {
 	filmMS, err := w.muxer.FilmDurationMS(ctx, targetPath)
 	if err != nil {
+		if errors.Is(err, mux.ErrTool) {
+			// The mux derives its stale-length check from the same film length,
+			// so a zero here costs more than the trim: the published container
+			// loses its drift guard too. Still not a job failure (a probe quirk
+			// must not kill an otherwise good job), but say both plainly.
+			w.logf("syncworker: job %d film length probe failed (%v); skipping the trim and the mux drift guard is lost", jobID, err)
+			return 0
+		}
 		w.logf("syncworker: job %d film length unavailable (%v); skipping the trim", jobID, err)
 		return 0
 	}

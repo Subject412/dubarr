@@ -221,10 +221,22 @@ func (p *Piecewise) accepted() bool {
 }
 
 // cut reports whether the accepted plan actually found a boundary. Only a cut
-// is classified `piecewise`: a single offset is judged exactly as it is with
-// the feature off (see [classify]), so turning segmentation on never changes
-// the verdict of a film that needed one offset.
+// is classified `piecewise`: a one-offset plan is the ordinary constant-offset
+// copy, and [classify] judges it on the distance of each point from the median
+// it applies rather than on the raw sample extremes.
 func (p *Piecewise) cut() bool { return p.accepted() && len(p.Segments) > 1 }
+
+// oneSegment reports whether the plan is an accepted segmentation with exactly
+// one run: the dense grid found one plateau, so there is no boundary to render
+// and the job stays the ordinary constant-offset copy. A rejected plan is not a
+// one-segment plan — its evidence is a timeline with a bad join in it, and it
+// must keep falling through to the dominant-offset fallback and review.
+//
+// [classify] uses this to judge the copy by the offset it actually applies (see
+// the copy rule there), and [Analyze] uses it to record the copy application.
+func (p *Piecewise) oneSegment() bool {
+	return p.accepted() && len(p.Segments) == 1
+}
 
 // tileToFilm finalises an accepted plan: the first segment starts at 0, the
 // interior stays contiguous and the last segment ends at the film's duration.

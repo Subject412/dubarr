@@ -323,6 +323,10 @@ func TestBuildSegmentsKeepsACleanTimelineAtOneSegment(t *testing.T) {
 	if pw.cut() {
 		t.Fatal("cut() is true for a single segment: nothing was split, so nothing may be classified piecewise")
 	}
+	if !pw.oneSegment() {
+		t.Fatalf("oneSegment() is false for the accepted one-segment plan (%+v): the verdict branch would not judge it by its applied offset",
+			pw.Segments)
+	}
 }
 
 // TestBuildSegmentsPenaltySuppressesNoiseSplits is the reason the penalty

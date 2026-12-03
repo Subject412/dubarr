@@ -1768,10 +1768,14 @@ func TestPiecewiseOutOfRangeStillWins(t *testing.T) {
 	}
 }
 
-// TestClassifyPiecewiseOutranksUnreliable pins the other side of the same
-// ordering, which the plan states explicitly:
+// TestClassifyPiecewiseOutranksUnreliable pins the *render* half of the
+// precedence, which the plan states explicitly:
 //
-//	out_of_range > piecewise-ok > unreliable > drifting > ok
+//	out_of_range > piecewise-render-ok > unreliable > piecewise-copy-ok > drifting > ok
+//
+// A multi-segment plan has a measured boundary and tiles the film, so its
+// accepted residual outranks a distrusted sample. The one-segment copy rule sits
+// below the loop instead (see TestClassifyOneSegmentPiecewiseCannotLaunderUnreliable).
 func TestClassifyPiecewiseOutranksUnreliable(t *testing.T) {
 	offsets := []float64{1200, 1210, 1195, 2500}
 	qualities := []float64{0.9, 0.9, 0.02, 0.9}
@@ -1800,11 +1804,175 @@ func TestClassifyPiecewiseOutranksUnreliable(t *testing.T) {
 	}
 }
 
+// TestClassifyOneSegmentPiecewiseMeasuresSpreadFromTheMedian is the unit-level
+// statement of #246's copy rule: for an accepted one-segment plan the drift is
+// the largest distance of a checkpoint from the rounded median the copy applies,
+// not the raw sample spread. The fixture's two outliers straddle the consensus,
+// so the raw spread crosses the 40 ms band and the old rule refused the job.
+func TestClassifyOneSegmentPiecewiseMeasuresSpreadFromTheMedian(t *testing.T) {
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+		-329.5, -327.875, -329.5, -327.875, -332.75, -335.375,
+	}
+	qualities := fillQualities(len(offsets), 0.4)
+	one := &Piecewise{
+		Segments:         []Segment{{StartSec: 0, EndSec: 560, OffsetMS: -332.25, Points: len(offsets)}},
+		DominantOffsetMS: -332.25,
+	}
+
+	verdict, classification, drift := classify(offsets, qualities, nil, one, testAcceptBoundMS, DefaultThresholds)
+	if verdict != VerdictOK || classification != ClassificationStable {
+		t.Fatalf("verdict = %q/%q, want %q/%q", verdict, classification, VerdictOK, ClassificationStable)
+	}
+	if got, want := drift, 25.875; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("max_drift_ms = %v, want %v: the distance from the applied, rounded median", got, want)
+	}
+
+	low, high := offsets[0], offsets[0]
+	for _, off := range offsets[1:] {
+		if off < low {
+			low = off
+		}
+		if off > high {
+			high = off
+		}
+	}
+	if spread := high - low; math.Abs(spread-43.875) > 1e-9 {
+		t.Fatalf("raw spread = %v, want 43.875: the fixture must cross the 40 ms band", spread)
+	}
+	// Without the plan the same evidence is refused, which is the bug this
+	// branch fixes.
+	if v, _, _ := classify(offsets, qualities, nil, nil, testAcceptBoundMS, DefaultThresholds); v != VerdictDrifting {
+		t.Fatalf("verdict without segmentation = %q, want %q: the fixture no longer reproduces the bug",
+			v, VerdictDrifting)
+	}
+}
+
+// TestClassifyOneSegmentPiecewiseKeepsItsGuards pins what the copy rule must
+// still refuse. The band is a bound on every point, not a vote: a genuine ramp,
+// a genuine cut left as one segment, and a single one-sided outlier beyond the
+// band all stay `drifting`. A timeline whose raw spread is already inside the
+// band keeps its verdict *and* its raw-spread `max_drift_ms`: the new branch is
+// consulted only where the old rule would have refused.
+func TestClassifyOneSegmentPiecewiseKeepsItsGuards(t *testing.T) {
+	const points = 12
+	grid := func(i int) float64 { return 22.5 + 45*float64(i) }
+
+	ramp := make([]float64, points) // 2 ms/s over the 495 s the grid spans
+	for i := range ramp {
+		ramp[i] = 400 + 2*grid(i)
+	}
+	step := make([]float64, points) // a 1.5 s cut the plan failed to segment
+	for i := range step {
+		step[i] = 400
+		if i >= points/2 {
+			step[i] = 1900
+		}
+	}
+	outlier := make([]float64, points) // one point 43.875 ms off the consensus
+	outlier[points-1] = 43.875
+	atBound := make([]float64, points) // the median distance is exactly the band
+	atBound[points-1] = DefaultThresholds.StableSpreadMS
+	jitter := []float64{400, 405, 395, 410, 390, 400, 402, 398, 401, 399, 396, 404}
+
+	plan := func() *Piecewise {
+		return &Piecewise{
+			Segments:         []Segment{{StartSec: 0, EndSec: 560, OffsetMS: 0, Points: points}},
+			DominantOffsetMS: 0,
+		}
+	}
+	spread := func(offsets []float64) float64 {
+		low, high := offsets[0], offsets[0]
+		for _, off := range offsets[1:] {
+			if off < low {
+				low = off
+			}
+			if off > high {
+				high = off
+			}
+		}
+		return high - low
+	}
+
+	cases := []struct {
+		name      string
+		offsets   []float64
+		want      string
+		class     string
+		consulted bool // the raw spread must cross the band, so the branch ran
+	}{
+		{name: "ramp is drift", offsets: ramp, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
+		{name: "cut left whole is drift", offsets: step, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
+		{name: "one-sided outlier is drift", offsets: outlier, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
+		{name: "a point on the bound is drift", offsets: atBound, want: VerdictDrifting, class: ClassificationDrifting, consulted: true},
+		{name: "already-stable keeps its raw spread", offsets: jitter, want: VerdictOK, class: ClassificationStable, consulted: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := spread(tc.offsets)
+			if tc.consulted && raw < DefaultThresholds.StableSpreadMS {
+				t.Fatalf("raw spread = %v, want >= %v: the copy branch must be the thing under test",
+					raw, DefaultThresholds.StableSpreadMS)
+			}
+			if !tc.consulted && raw >= DefaultThresholds.StableSpreadMS {
+				t.Fatalf("raw spread = %v, want < %v: this case pins that the branch is not consulted",
+					raw, DefaultThresholds.StableSpreadMS)
+			}
+			verdict, classification, drift := classify(tc.offsets, fillQualities(len(tc.offsets), 0.4), nil,
+				plan(), testAcceptBoundMS, DefaultThresholds)
+			if verdict != tc.want || classification != tc.class {
+				t.Fatalf("verdict = %q/%q, want %q/%q", verdict, classification, tc.want, tc.class)
+			}
+			if math.Abs(drift-raw) > 1e-9 {
+				t.Fatalf("max_drift_ms = %v, want the raw spread %v", drift, raw)
+			}
+		})
+	}
+}
+
+// TestClassifyOneSegmentPiecewiseCannotLaunderUnreliable pins the copy rule
+// *after* the unreliable loop: a copy applies one constant and has no measured
+// boundary, so a residual inside the band must never excuse a checkpoint whose
+// quality is below the floor and whose z dissents (or is absent, which is every
+// 0.4.0 row).
+//
+// The offsets are ten 0s, −25 and +25: the raw spread is 50 ms (>= the band, so
+// the copy branch is reachable) while every point sits 25 ms from the rounded
+// median, well inside it. If the branch were hoisted above the loop it would
+// publish `ok` here; the loop must refuse first.
+func TestClassifyOneSegmentPiecewiseCannotLaunderUnreliable(t *testing.T) {
+	const points = 12
+	offsets := make([]float64, points)
+	offsets[points-2] = -25
+	offsets[points-1] = 25
+	qualities := fillQualities(points, 0.9)
+	qualities[4] = 0.05
+	one := &Piecewise{
+		Segments:         []Segment{{StartSec: 0, EndSec: 560, Points: points}},
+		DominantOffsetMS: 0,
+	}
+
+	if v, c, _ := classify(offsets, qualities, nil, one, testAcceptBoundMS, DefaultThresholds); v != VerdictUnreliable || c != ClassificationUnreliable {
+		t.Fatalf("no z: verdict = %q/%q, want %q/%q: the copy rule must sit after the unreliable loop",
+			v, c, VerdictUnreliable, ClassificationUnreliable)
+	}
+
+	matchZ := make([]float64, points)
+	for i := range matchZ {
+		matchZ[i] = 20
+	}
+	matchZ[4] = 2 // below MatchZMaybe: the weak checkpoint's z dissents
+	if v, c, _ := classify(offsets, qualities, matchZ, one, testAcceptBoundMS, DefaultThresholds); v != VerdictUnreliable || c != ClassificationUnreliable {
+		t.Fatalf("dissenting z: verdict = %q/%q, want %q/%q: a residual inside the band cannot launder distrust",
+			v, c, VerdictUnreliable, ClassificationUnreliable)
+	}
+}
+
 // TestPiecewiseSingleSegmentIsAnOrdinaryConstantOffset: the dense plan found one
 // plateau, which is the answer on a clean film. That is not a rejection — the
-// job is the ordinary constant-offset job, judged exactly as it is with the
-// feature off and applied as a copy — so the fixture asserts acceptance rather
-// than the D5 fallback (that path is TestBuildSegmentsRejectsAnUnconfidentBoundary).
+// job is the ordinary constant-offset copy — so the fixture asserts acceptance
+// rather than the D5 fallback (that path is
+// TestBuildSegmentsRejectsAnUnconfidentBoundary).
 //
 // The engine is scripted from the plan the analysis actually requests, not from
 // a fixed list: a fixture that guesses the grid goes stale the moment the
@@ -1867,7 +2035,9 @@ func TestPiecewiseSingleSegmentIsAnOrdinaryConstantOffset(t *testing.T) {
 		t.Fatalf("dominant offset = %v, want the single offset 400", got)
 	}
 	// The verdict is the one the job would get without the feature: one offset
-	// is `ok`/`stable` and the drift is the raw spread, not a residual.
+	// is `ok`/`stable` and, because the raw spread is already inside the band,
+	// the one-segment copy branch is never consulted — the drift stays the raw
+	// spread (here 0).
 	if rep.Verdict != VerdictOK || rep.Classification != ClassificationStable {
 		t.Fatalf("verdict/classification = %q/%q, want %q/%q: a single-offset plan is judged as before",
 			rep.Verdict, rep.Classification, VerdictOK, ClassificationStable)
@@ -1887,6 +2057,88 @@ func TestPiecewiseSingleSegmentIsAnOrdinaryConstantOffset(t *testing.T) {
 	}
 	if want := len(plan); len(rep.Checkpoints) != want {
 		t.Fatalf("checkpoints = %d, want the dense plan's %d", len(rep.Checkpoints), want)
+	}
+}
+
+// TestPiecewiseSingleSegmentOutliersStayOK is #246. A dense, accepted
+// one-segment plan is judged on the offset the copy actually applies — the
+// median — not on the raw sample extremes. The fixture is the issue's own:
+// twelve checkpoints whose raw spread is 43.875 ms because two samples straddle
+// the consensus, while every point sits within 25.875 ms of the rounded median
+// the worker muxes at. With piecewise on the verdict must be the `ok`/`stable`
+// the same donor gets with the feature off.
+func TestPiecewiseSingleSegmentOutliersStayOK(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ParallelCheckpoints = 1
+	cfg.Piecewise.Enabled = true
+	cfg.Piecewise.StepSec = 45
+	cfg.Piecewise.WindowSec = 45
+
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+		-329.5, -327.875, -329.5, -327.875, -332.75, -335.375,
+	}
+	qualities := []float64{0.367, 0.423, 0.429, 0.343, 0.544, 0.434, 0.477, 0.148, 0.227, 0.187, 0.165, 0.239}
+	eng := &scriptedEngine{offsets: offsets, qualities: qualities}
+
+	req := request(t.TempDir())
+	req.DurationSec = 560 // exactly twelve 45 s windows: centres 22.5 .. 517.5
+	rep, err := Analyze(context.Background(), eng, cfg, req)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+
+	if len(rep.Checkpoints) != 12 {
+		t.Fatalf("checkpoints = %d, want the fixture's 12", len(rep.Checkpoints))
+	}
+	if rep.Piecewise == nil {
+		t.Fatal("report.Piecewise is nil: the dense plan ran and must be reported")
+	}
+	if rep.Piecewise.RejectedReason != "" {
+		t.Fatalf("rejected_reason = %q, want empty: the plan is one accepted segment", rep.Piecewise.RejectedReason)
+	}
+	if len(rep.Piecewise.Segments) != 1 || len(rep.Piecewise.Boundaries) != 0 {
+		t.Fatalf("segments/boundaries = %d/%d, want 1/0: %+v",
+			len(rep.Piecewise.Segments), len(rep.Piecewise.Boundaries), rep.Piecewise.Segments)
+	}
+
+	// Guard that the fixture still reproduces the bug: the raw spread crosses
+	// the 40 ms band, so the old rule refuses the job.
+	low, high := rep.OffsetsMS[0], rep.OffsetsMS[0]
+	for _, off := range rep.OffsetsMS[1:] {
+		if off < low {
+			low = off
+		}
+		if off > high {
+			high = off
+		}
+	}
+	if spread := high - low; math.Abs(spread-43.875) > 1e-9 {
+		t.Fatalf("raw spread = %v, want 43.875: the fixture must still cross the 40 ms band", spread)
+	}
+
+	if rep.Verdict != VerdictOK || rep.Classification != ClassificationStable {
+		t.Fatalf("verdict = %q/%q, want %q/%q", rep.Verdict, rep.Classification, VerdictOK, ClassificationStable)
+	}
+	if rep.ReviewReason != "" {
+		t.Fatalf("review_reason = %q, want empty: a clean constant-offset copy needs no human look", rep.ReviewReason)
+	}
+	if got, want := rep.MaxDriftMS, 25.875; math.Abs(got-want) > 1e-9 {
+		t.Fatalf("max_drift_ms = %v, want %v: the distance from the applied, rounded median, not the raw spread", got, want)
+	}
+	if got := rep.Piecewise.DominantOffsetMS; math.Abs(got-(-332.25)) > 1e-9 {
+		t.Fatalf("dominant offset = %v, want the median -332.25", got)
+	}
+	// The acceptance sentence: the copy muxes within 5 ms of the -334 ms the
+	// same donor gets with piecewise off.
+	if got := math.Abs(rep.Piecewise.DominantOffsetMS - (-334)); got > 5 {
+		t.Fatalf("median is %v ms from -334, want at most 5", got)
+	}
+	if rep.Application == nil {
+		t.Fatal("application is nil, want the one-segment copy application")
+	}
+	if rep.Application.Mode != "copy" || rep.Application.SegmentCount != 0 {
+		t.Fatalf("application = %+v, want a plain copy with no segments", *rep.Application)
 	}
 }
 

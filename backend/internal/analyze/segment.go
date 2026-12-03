@@ -652,6 +652,82 @@ func confidentRuns(runs []pointRun, x, y []float64, xRaw []float64, kept []int,
 // stated on the same timeline ([Window.FilmStartSec] plus half a window).
 func windowCentreSec(w Window) float64 { return w.FilmStartSec + w.LenSec/2 }
 
+// ResidualDrift measures the steepest drift a piecewise plan left uncorrected
+// inside one of its runs (#239).
+//
+// The global [LineFit] is not that measurement: [fitLine] medians pairwise
+// slopes over every trusted checkpoint, so on a cut timeline the pairs that
+// straddle a join dominate the median and a clean re-cut can read as a large
+// drift. The residual is therefore fitted run by run, from the checkpoints
+// whose window centre falls inside that run — the same centre
+// [BuildSegments] states each [Boundary.AtSec] on — and only from those that
+// could testify.
+//
+// ok is false unless p is an accepted cut (more than one segment) and at least
+// one run fits as [ShapeDrift]. slope then is the signed slope of the run with
+// the largest |slope| (ties keep the lower index) and segment is its zero-based
+// position in p.Segments. A plan that corrects every run leaves nothing to
+// report, which is the common clean-cut case.
+func ResidualDrift(checkpoints []Checkpoint, p *Piecewise, th Thresholds) (slopeMSPerSec float64, segment int, ok bool) {
+	if p == nil || !p.cut() {
+		return 0, 0, false
+	}
+	// A hand-built or pre-echo report may carry no table at all. With a literal
+	// zero table every non-zero R² and a zero slope clear the drift rule, so a
+	// flat plan would read as a drift; the shipped limits are the honest
+	// fallback.
+	if th.FitR2Min <= 0 || th.DriftSlopeFloorMSPerSec <= 0 {
+		th = DefaultThresholds
+	}
+
+	found := false
+	for k := range p.Segments {
+		seg := p.Segments[k]
+		last := k == len(p.Segments)-1
+		windows := make([]Window, 0, len(checkpoints))
+		offsets := make([]float64, 0, len(checkpoints))
+		qualities := make([]float64, 0, len(checkpoints))
+		for _, c := range checkpoints {
+			// The film position is the window centre, not its start: a start
+			// would put the last (and often the first) checkpoint of a run on
+			// the wrong side of a join by half a window.
+			centre := c.SliceStartSec + c.SliceLenSec/2
+			if math.IsNaN(centre) || math.IsInf(centre, 0) ||
+				math.IsNaN(c.OffsetMS) || math.IsInf(c.OffsetMS, 0) {
+				continue
+			}
+			// Segments are half-open; only the last one owns its end. A point
+			// outside every segment is a hand-built report and is ignored.
+			if centre < seg.StartSec || centre > seg.EndSec {
+				continue
+			}
+			if centre == seg.EndSec && !last {
+				continue
+			}
+			// The segmenter's own keep rule: a low-quality checkpoint is a
+			// non-match, and one that straddled a join is not part of the run's
+			// evidence.
+			if c.Quality < th.LowQuality {
+				continue
+			}
+			windows = append(windows, Window{FilmStartSec: centre})
+			offsets = append(offsets, c.OffsetMS)
+			qualities = append(qualities, c.Quality)
+		}
+		if len(windows) < 3 {
+			continue // nothing to fit
+		}
+		fit := FitTimeline(windows, offsets, qualities, nil, th)
+		if fit.Shape != ShapeDrift {
+			continue
+		}
+		if !found || abs(fit.SlopeMSPerSec) > abs(slopeMSPerSec) {
+			slopeMSPerSec, segment, found = fit.SlopeMSPerSec, k, true
+		}
+	}
+	return slopeMSPerSec, segment, found
+}
+
 // windowSpacingSec is the sampling step a plan was built at: the median
 // distance between consecutive window centres, or 0 for a plan too short to
 // have a spacing.

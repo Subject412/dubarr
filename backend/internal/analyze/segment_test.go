@@ -844,6 +844,182 @@ func TestPiecewisePolicyDefaults(t *testing.T) {
 	}
 }
 
+// driftCheckpoints is n checkpoints on a 60 s window grid: centres stepSec
+// apart from start+30, offsets following a line of slopeMSPerSec from base.
+// It is the dense-plan shape ResidualDrift is measured on.
+func driftCheckpoints(start, stepSec float64, n int, base, slopeMSPerSec, quality float64) []Checkpoint {
+	out := make([]Checkpoint, n)
+	for i := 0; i < n; i++ {
+		out[i] = Checkpoint{
+			PositionPct:   i,
+			SliceStartSec: start + float64(i)*stepSec,
+			SliceLenSec:   60,
+			OffsetMS:      base + slopeMSPerSec*float64(i)*stepSec,
+			Quality:       quality,
+		}
+	}
+	return out
+}
+
+// cutPlan is an accepted piecewise plan over the given zero-based runs.
+func cutPlan(segments ...Segment) *Piecewise {
+	return &Piecewise{Segments: segments}
+}
+
+// globalFit is the line FitTimeline draws over every checkpoint's window
+// centre — the contaminated measurement ResidualDrift must not use.
+func globalFit(cps []Checkpoint, th Thresholds) LineFit {
+	windows := make([]Window, len(cps))
+	offsets := make([]float64, len(cps))
+	qualities := make([]float64, len(cps))
+	for i, c := range cps {
+		windows[i] = Window{FilmStartSec: c.SliceStartSec + c.SliceLenSec/2}
+		offsets[i] = c.OffsetMS
+		qualities[i] = c.Quality
+	}
+	return FitTimeline(windows, offsets, qualities, nil, th)
+}
+
+// TestResidualDriftWorstSegment pins the reading: three runs, the middle one
+// drifting 2.5 ms/s and the last 4.0 ms/s, so the worst is the last run's and
+// the index is zero-based.
+func TestResidualDriftWorstSegment(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+		Segment{StartSec: 3000, EndSec: 4500},
+	)
+	cps := append(driftCheckpoints(0, 45, 5, 1000, 0, 0.9),
+		driftCheckpoints(1500, 45, 5, 2000, 2.5, 0.9)...)
+	cps = append(cps, driftCheckpoints(3000, 45, 5, 3000, 4.0, 0.9)...)
+
+	slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds)
+	if !ok {
+		t.Fatal("ResidualDrift() ok = false, want the steepest run reported")
+	}
+	if math.Abs(slope-4.0) > 1e-9 {
+		t.Fatalf("slope = %v ms/s, want 4.0", slope)
+	}
+	if segment != 2 {
+		t.Fatalf("segment = %d, want 2 (zero-based worst run)", segment)
+	}
+}
+
+// TestResidualDriftIgnoresCrossBoundaryPairs reproduces #239's false number: a
+// 2 s re-cut with flat runs gives the global line a large slope because the
+// pairs that straddle the join dominate its median, while no run drifts.
+func TestResidualDriftIgnoresCrossBoundaryPairs(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := append(driftCheckpoints(1320, 45, 4, 1000, 0, 0.9),
+		driftCheckpoints(1500, 45, 4, 3000, 0, 0.9)...)
+
+	global := globalFit(cps, DefaultThresholds)
+	if math.Abs(global.SlopeMSPerSec) <= 5 {
+		t.Fatalf("global slope = %v ms/s, want a contaminated value above 5", global.SlopeMSPerSec)
+	}
+
+	if slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds); ok {
+		t.Fatalf("ResidualDrift() = (%v, %d, true), want false: each run is flat", slope, segment)
+	}
+}
+
+// TestResidualDriftAssignsByWindowCentre pins the assignment rule: with 60 s
+// windows and a join at 1500 s, the checkpoint starting at 1485 s has its
+// centre at 1515 s and belongs to the right-hand run. A start-based assignment
+// would leave that run with two points and no fit at all.
+func TestResidualDriftAssignsByWindowCentre(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := []Checkpoint{
+		{SliceStartSec: 1440, SliceLenSec: 60, OffsetMS: 1000, Quality: 0.9},
+		{SliceStartSec: 1485, SliceLenSec: 60, OffsetMS: 1000, Quality: 0.9},
+		{SliceStartSec: 1500, SliceLenSec: 60, OffsetMS: 1060, Quality: 0.9},
+		{SliceStartSec: 1545, SliceLenSec: 60, OffsetMS: 1240, Quality: 0.9},
+	}
+
+	slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds)
+	if !ok {
+		t.Fatal("ResidualDrift() ok = false: the 1485 s checkpoint was assigned by slice start")
+	}
+	if math.Abs(slope-4.0) > 1e-9 {
+		t.Fatalf("slope = %v ms/s, want 4.0", slope)
+	}
+	if segment != 1 {
+		t.Fatalf("segment = %d, want 1", segment)
+	}
+}
+
+// TestResidualDriftNoCut covers every plan that is not an accepted multi-run
+// cut: there is no residual to name and nothing may be guessed at.
+func TestResidualDriftNoCut(t *testing.T) {
+	cps := driftCheckpoints(0, 45, 5, 1000, 4, 0.9)
+	cases := []struct {
+		name string
+		plan *Piecewise
+	}{
+		{"nil plan", nil},
+		{"one segment", cutPlan(Segment{StartSec: 0, EndSec: 3000})},
+		{"rejected plan", &Piecewise{
+			Segments:       []Segment{{StartSec: 0, EndSec: 1500}, {StartSec: 1500, EndSec: 3000}},
+			RejectedReason: reasonTooFewPoints,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if slope, segment, ok := ResidualDrift(cps, tc.plan, DefaultThresholds); ok {
+				t.Fatalf("ResidualDrift() = (%v, %d, true), want false", slope, segment)
+			}
+		})
+	}
+}
+
+// TestResidualDriftZeroThresholdsUsesDefaults: a hand-built report with no
+// table must not read as a drift. With a literal zero table every non-zero R²
+// and a zero slope clear the drift rule, so the helper falls back to the
+// shipped thresholds.
+func TestResidualDriftZeroThresholdsUsesDefaults(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := append(driftCheckpoints(0, 45, 5, 1000, 0, 0.9),
+		driftCheckpoints(1500, 45, 5, 2000, 0, 0.9)...)
+
+	if slope, segment, ok := ResidualDrift(cps, plan, Thresholds{}); ok {
+		t.Fatalf("ResidualDrift() = (%v, %d, true) with a zero table, want false", slope, segment)
+	}
+}
+
+// TestResidualDriftExcludesLowQuality: an unreadable checkpoint inside a run is
+// a non-match, not evidence; it must not move the run's slope.
+func TestResidualDriftExcludesLowQuality(t *testing.T) {
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	cps := append(driftCheckpoints(0, 45, 5, 1000, 0, 0.9),
+		driftCheckpoints(1500, 45, 5, 2000, 4, 0.9)...)
+	cps = append(cps, Checkpoint{
+		SliceStartSec: 1800, SliceLenSec: 60, OffsetMS: 99_000, Quality: 0.05,
+	})
+
+	slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds)
+	if !ok {
+		t.Fatal("ResidualDrift() ok = false, want the drift in segment 1")
+	}
+	if math.Abs(slope-4.0) > 1e-9 {
+		t.Fatalf("slope = %v ms/s, want 4.0: the low-quality point moved it", slope)
+	}
+	if segment != 1 {
+		t.Fatalf("segment = %d, want 1", segment)
+	}
+}
+
 // TestPiecewisePolicyValidation pins the sync.strategy ranges, message and
 // all: the settings layer prefixes them with the section key.
 func TestPiecewisePolicyValidation(t *testing.T) {

@@ -559,8 +559,9 @@ type joinAnchor struct {
 // a flat timeline with a weak window matches the excuse's step test not at all,
 // because the confident flanks must disagree by [Thresholds.MinStepMS]. The
 // straddler's offset chooses the side it belongs to and is used nowhere else —
-// it must attach to exactly one flank within SplitPenaltyMS, or the evidence is
-// ambiguous and the join is refused as before.
+// it must attach to exactly one flank within SplitPenaltyMS while the other is
+// outside that band; a tie, both sides within, or neither within is ambiguous
+// and the join is refused as before.
 func joinAnchorFor(a, b pointRun, y []float64, kept []int,
 	offsets []float64, p PiecewisePolicy, th Thresholds) joinAnchor {
 
@@ -581,14 +582,17 @@ func joinAnchorFor(a, b pointRun, y []float64, kept []int,
 		return out // no usable evidence; NaN compares false to everything
 	}
 	switch {
-	case dLeft == dRight || math.Min(dLeft, dRight) > p.SplitPenaltyMS:
-		return out // attached to neither side clearly: genuinely ambiguous
-	case dLeft < dRight:
-		// Mostly the lower passage: the join is after this window.
+	case dLeft <= p.SplitPenaltyMS && dLeft < dRight && dRight > p.SplitPenaltyMS:
+		// Mostly the lower passage: the join is after this window. The far
+		// flank must be *outside* the band (strict >): when the flanks are only
+		// a step or two apart both sides can be within it, and the nearer one
+		// would then pick the side on a millisecond's difference.
 		out.left, out.right, out.excused = straddler, right, true
-	default:
+	case dRight <= p.SplitPenaltyMS && dRight < dLeft && dLeft > p.SplitPenaltyMS:
 		// Mostly the upper passage: the join is before this window.
 		out.left, out.right, out.excused = left, straddler, true
+	default:
+		return out // tie, both within the band, or neither: genuinely ambiguous
 	}
 	return out
 }

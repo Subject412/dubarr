@@ -620,6 +620,39 @@ func TestJoinAnchor(t *testing.T) {
 			want:    joinAnchor{left: 0, right: 2, gap: 1},
 		},
 		{
+			// The flanks are 200 ms apart, so the step check passes, but the
+			// straddler sits inside the band of both: excusing it would pick the
+			// side on 20 ms of difference.
+			name:    "both flanks within the band is ambiguous",
+			kept:    []int{0, 2},
+			y:       []float64{lower, lower + 200},
+			offsets: []float64{lower, lower + 90, lower + 200},
+			want:    joinAnchor{left: 0, right: 2, gap: 1},
+		},
+		{
+			name:    "both flanks within the band, mirrored",
+			kept:    []int{0, 2},
+			y:       []float64{lower, lower + 200},
+			offsets: []float64{lower, lower + 110, lower + 200},
+			want:    joinAnchor{left: 0, right: 2, gap: 1},
+		},
+		{
+			// The near side is inclusive: exactly at the tolerance is attached.
+			name:    "the nearer flank exactly at the band is inside",
+			kept:    []int{0, 2},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, upper - 250, upper},
+			want:    joinAnchor{left: 0, right: 1, gap: 1, excused: true},
+		},
+		{
+			// The far side is strict: exactly at the tolerance is not outside.
+			name:    "the farther flank exactly at the band is not outside",
+			kept:    []int{0, 2},
+			y:       []float64{lower, lower + 300},
+			offsets: []float64{lower, lower + 50, lower + 300},
+			want:    joinAnchor{left: 0, right: 2, gap: 1},
+		},
+		{
 			name:    "flanks only 50 ms apart are not a step",
 			kept:    []int{0, 2},
 			y:       []float64{lower, lower + 50},

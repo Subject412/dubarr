@@ -25,6 +25,8 @@ target/
 *.sqlite
 *.sqlite-*
 .env
+.env.*
+!.env.example
 
 # Docker appliance runtime dirs (compose bind mounts)
 /docker/config/
@@ -34,5 +36,14 @@ target/
 .master.key
 *.keyfile
 
-# Hermes agent state
+# Local agent harness & tool state — never published
 .hermes/
+.opencode/
+.claude/
+.codex/
+.cursor/
+
+# Editor & OS noise
+.DS_Store
+*.swp
+*.log

@@ -104,6 +104,13 @@ type Request struct {
 	// how long the render should be but cannot catch a plan that truncates the
 	// film, because the truncation is baked into the plan.
 	TargetDurationMS int64
+	// TrimMS, when > 0, is the absolute amount of the dub to keep on the
+	// OUTPUT timeline: the cut that lands the track on the film's end, from
+	// [TrimCutMS]. It is folded into this same single encode as the last
+	// filter ([BuildArgs]); 0 means no cut and leaves the argv exactly as it
+	// was before trimming existed. A segmented render ignores it (its plan
+	// already tiles the target).
+	TrimMS int64
 }
 
 // Result describes a successful encode.
@@ -113,6 +120,10 @@ type Result struct {
 	Channels   int
 	BitrateBPS int
 	DurationMS int64
+	// TrimmedMS is the measured amount the encode removed when Request.TrimMS
+	// was folded into it; 0 means nothing was cut (a fitting dub, a stale cut,
+	// or a segmented render).
+	TrimmedMS int64
 	// Command is the exact ffmpeg argv (including argv[0]) for job logs.
 	Command []string
 }
@@ -192,11 +203,38 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 		outChannels = src.Channels
 	}
 
+	// The cut is stated on the output timeline, so express the input's length
+	// on that timeline before deciding whether anything overhangs: a
+	// tempo-corrected dub is shorter after the stretch. Use the length freshly
+	// probed from the file this pass reads, never the possibly stale
+	// audio_tracks SourceDurationMS: an unmeasured input cannot justify a cut,
+	// and TrimmedMS must be measured, not inherited.
+	encodedMS := src.DurationMS
+	if encodedMS > 0 && plan.TempoFactor > 0 && plan.TempoFactor != 1 {
+		encodedMS = int64(float64(encodedMS) / plan.TempoFactor)
+	}
+	trimMS := req.TrimMS
+	if len(req.Segments) > 0 {
+		// A segmented render already tiles the target; the cut is not for it.
+		trimMS = 0
+	}
+	overhang := int64(0)
+	if trimMS > 0 {
+		overhang = TrimOverhangMS(encodedMS, trimMS)
+	}
+	if overhang == 0 {
+		// The dub fits, the film length is unknown, or the cut is past the
+		// probed input: keep today's argv, with no atrim.
+		trimMS = 0
+	}
+	buildReq := req
+	buildReq.TrimMS = trimMS
+
 	build := BuildArgs
 	if len(req.Segments) > 0 {
 		build = BuildSegmentedArgs
 	}
-	args, err := build(req)
+	args, err := build(buildReq)
 	if err != nil {
 		return Result{}, err
 	}
@@ -223,6 +261,9 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 		// exactly or the job fails before any mux, which is what keeps a short
 		// render (a lost tail) from ever being published.
 		expectedDuration = expectedSegmentTotalMS(req)
+	case overhang > 0:
+		// The cut, like the request, is stated on the output timeline.
+		expectedDuration = trimMS
 	case plan.TempoFactor > 0 && plan.TempoFactor != 1:
 		expectedDuration = int64(float64(durationMS) / plan.TempoFactor)
 	}
@@ -233,12 +274,26 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 	}); err != nil {
 		return Result{}, err
 	}
+	trimmedMS := int64(0)
+	if overhang > 0 {
+		// Verify's 2 %/1 s band is too loose for "no longer than the film":
+		// a stream copy may overrun by one block, no more, and an output that
+		// states no duration cannot be shown to fit.
+		if err := checkTrimBound(got, trimMS); err != nil {
+			return Result{}, err
+		}
+		trimmedMS = encodedMS - got.DurationMS
+		if trimmedMS < 0 {
+			trimmedMS = 0
+		}
+	}
 	return Result{
 		Path:       req.Output,
 		Codec:      got.Codec,
 		Channels:   got.Channels,
 		BitrateBPS: got.BitrateBPS,
 		DurationMS: got.DurationMS,
+		TrimmedMS:  trimmedMS,
 		Command:    append([]string{ffmpeg}, args...),
 	}, nil
 }
@@ -250,6 +305,12 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 // conversion, then the codec/bitrate/sample-rate output options. Everything is
 // one encode; the mux path's timing offset is an mkvmerge `--sync` flag, not a
 // second audio encode.
+//
+// A positive Request.TrimMS appends `atrim=duration=<cut>` as the LAST filter,
+// after atempo and the layout conversion, so the cut happens on the timeline
+// mkvmerge will shift — the post-tempo output timeline, which is the one the
+// offset is expressed in. It is the same single pass: a rule-matched job still
+// costs one encode and one generation of loss.
 func BuildArgs(req Request) ([]string, error) {
 	p := req.Plan
 	if !p.Encode() {
@@ -274,6 +335,9 @@ func BuildArgs(req Request) ([]string, error) {
 	}
 	if p.ChannelLayout != "" {
 		filters = append(filters, "aformat=channel_layouts="+p.ChannelLayout)
+	}
+	if req.TrimMS > 0 {
+		filters = append(filters, "atrim=duration="+seconds(float64(req.TrimMS)/1000))
 	}
 	if len(filters) > 0 {
 		args = append(args, "-af", strings.Join(filters, ","))

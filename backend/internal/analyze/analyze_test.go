@@ -647,6 +647,43 @@ func TestApplicationJSONCarriesTailSilence(t *testing.T) {
 	}
 }
 
+// TestApplicationTrimmedMSRoundTrip is #240: the measured cut rides in the
+// report as application.trimmed_ms, and a fitting dub — whose measured cut is
+// zero — carries no key at all, so absence is what the SPA reads as "nothing was
+// trimmed" (ADR-0027).
+func TestApplicationTrimmedMSRoundTrip(t *testing.T) {
+	raw, err := json.Marshal(Application{
+		Mode:      "copy",
+		Note:      "copied untouched, trimmed 62.500 s past the film",
+		TrimmedMS: 62500,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := string(fields["trimmed_ms"]); got != "62500" {
+		t.Fatalf("trimmed_ms = %s, want 62500 in %s", got, raw)
+	}
+	var back Application
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	if back.TrimmedMS != 62500 {
+		t.Fatalf("round-tripped trimmed_ms = %d, want 62500", back.TrimmedMS)
+	}
+
+	fitted, err := json.Marshal(Application{Mode: "copy", Note: "copied untouched"})
+	if err != nil {
+		t.Fatalf("marshal fitted: %v", err)
+	}
+	if strings.Contains(string(fitted), "trimmed_ms") {
+		t.Fatalf("application JSON carries a trimmed_ms for a dub that fitted: %s", fitted)
+	}
+}
+
 // TestReportCarriesFit: the report publishes the trend next to the spread.
 //
 // The fixture is the drifting one above, and it is a *step*: the offsets jump

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,18 @@ import (
 // DefaultTimeout bounds one mkvmerge remux. Unlike probe/gate this is a bulk
 // operation, so the hang guard is generous rather than a performance budget.
 const DefaultTimeout = 30 * time.Minute
+
+// filmDriftToleranceMS bounds how far the picture's length may move between
+// the worker's probe of the live target and the muxer's probe of its
+// Copy-on-Work copy before the job requeues instead of publishing a trim
+// computed against an old release (ADR-0027).
+const filmDriftToleranceMS int64 = 1000
+
+// containerGrowthToleranceMS is the largest container growth a publish may
+// accept (ADR-0027): one audio block plus mkvmerge rounding. It is a backstop
+// against a real overhang, not the trim's precision, and a publish that exceeds
+// it fails with [ErrOverlong] before the rename.
+const containerGrowthToleranceMS int64 = 1000
 
 // Mux output destination modes (ADR-0011). The zero value means replace, so a
 // caller that does not know about modes keeps the historical behaviour.
@@ -73,6 +86,11 @@ type Job struct {
 	// delays the donor (mkvmerge --sync 0:+N), negative advances it
 	// (GLOSSARY "Sync Offset").
 	SyncOffsetMS int64
+	// FilmDurationMS is the film's length (the picture, not the container) as
+	// probed by the worker before the mux, in milliseconds. 0 means unknown and
+	// disables only the stale-length check: the post-mux growth guard runs
+	// regardless (ADR-0027).
+	FilmDurationMS int64
 	// TrackTitle is the Matroska track name. It is an explicit override for a
 	// caller that knows better (tests, the mux re-check path); empty selects
 	// [DefaultTrackTitle], which names the track after its language.
@@ -304,6 +322,27 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 			return Result{}, fmt.Errorf("%w: ffprobe not found on PATH: %v", ErrTool, err)
 		}
 	}
+	// ADR-0027: the worker probed the live target, then muxes minutes later.
+	// When it supplied a film length, re-probe the copy this call actually
+	// works from and requeue rather than publish a trim computed against an old
+	// release. A probe that states no duration (0) is not a mismatch — there is
+	// nothing to compare — so it warns and continues; the growth guard below
+	// still protects the file.
+	if job.FilmDurationMS > 0 {
+		got, probeErr := m.FilmDurationMS(ctx, workCopy)
+		if probeErr != nil {
+			// FilmDurationMS already wraps ErrTool; add the job context once.
+			return Result{}, fmt.Errorf("mux: film duration of %s: %w", filepath.Base(workCopy), probeErr)
+		}
+		switch {
+		case got == 0:
+			m.warnf("mux: %s states no film duration; skipping the stale-length check for job %d",
+				filepath.Base(workCopy), job.ID)
+		case got-job.FilmDurationMS > filmDriftToleranceMS, job.FilmDurationMS-got > filmDriftToleranceMS:
+			return Result{}, fmt.Errorf("%w: %s is %d ms long, the job expected %d ms",
+				ErrTargetChanged, target, got, job.FilmDurationMS)
+		}
+	}
 	// Baseline for the pre-rename validation: the Copy-on-Work bytes carry the
 	// target's own audio tracks.
 	beforeAudio, err := m.probeAudioCount(ctx, probeBin, workCopy)
@@ -353,6 +392,19 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 	// A probe failure or a missing track aborts with the original intact.
 	if err := m.validatePublished(ctx, probeBin, temp, beforeAudio); err != nil {
 		return Result{}, err
+	}
+	// ADR-0027: a publish never grows the container it replaces. Separate mode
+	// replaces nothing (ADR-0011), so this bound applies to replace mode only;
+	// there it runs even when Job.FilmDurationMS is 0, because the guard must
+	// not depend on the worker's arithmetic. Growth is a property of the
+	// container, so the comparison uses format.duration on both sides rather
+	// than the picture's clock. When either side states no duration the
+	// comparison has no operand and is skipped. A refusal is a hard failure:
+	// the temp and the staging go, the target is untouched.
+	if mode == OutputModeReplace {
+		if err := m.checkContainerGrowth(ctx, probeBin, workCopy, temp); err != nil {
+			return Result{}, err
+		}
 	}
 
 	// ADR-0018: publish only over the file this call actually copied. A mux
@@ -697,6 +749,225 @@ func (m *Muxer) validatePublished(ctx context.Context, bin, path string, beforeA
 			ErrPublish, filepath.Base(path), got, want)
 	}
 	return nil
+}
+
+// FilmDurationMS returns the length of the picture in path, in milliseconds,
+// in the order ADR-0027 settles:
+//
+//  1. the first video stream's own duration, when ffprobe states it;
+//  2. the video stream's packet timeline, demux only (no decode):
+//     max(pts + duration) - min(pts), with the previous packet's duration as
+//     the fallback for a packet that states none;
+//  3. the container duration, only when there is no video stream or no video
+//     packet at all.
+//
+// The picture is the clock, not the container: a target that already carries
+// an overlong audio track reports an inflated format.duration, while its video
+// stream duration and its video packets still describe the film. Audio packets
+// are excluded by -select_streams v:0, so legacy overhang cannot move the
+// result. 0 with a nil error means none of the three stated a length. A probe
+// invocation or decode failure wraps [ErrTool], so a caller probing a file
+// directly (the sync worker, before it muxes) can classify a tool quirk
+// without inspecting strings. The packet pass reads the file sequentially
+// without decoding, the same order of I/O as the Copy-on-Work copy the mux
+// already makes.
+func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) {
+	bin := m.ffprobePath
+	if bin == "" {
+		var err error
+		if bin, err = m.lookPath("ffprobe"); err != nil {
+			return 0, fmt.Errorf("%w: ffprobe not found on PATH: %v", ErrTool, err)
+		}
+	}
+
+	out, err := m.probe(ctx, bin, "-v", "error",
+		"-show_entries", "stream=codec_type,duration:format=duration", "-of", "json", path)
+	if err != nil {
+		return 0, fmt.Errorf("%w: film duration of %s: %v", ErrTool, path, err)
+	}
+	var meta struct {
+		Streams []struct {
+			CodecType string `json:"codec_type"`
+			Duration  string `json:"duration"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &meta); err != nil {
+		return 0, fmt.Errorf("%w: decode film duration of %s: %v", ErrTool, path, err)
+	}
+	containerMS, containerOK := parseSeconds(meta.Format.Duration)
+
+	hasVideo := false
+	for _, s := range meta.Streams {
+		if s.CodecType != "video" {
+			continue
+		}
+		hasVideo = true
+		if ms, ok := parseSeconds(s.Duration); ok {
+			return ms, nil
+		}
+		break
+	}
+	if !hasVideo {
+		if containerOK {
+			return containerMS, nil
+		}
+		return 0, nil
+	}
+
+	out, err = m.probe(ctx, bin, "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path)
+	if err != nil {
+		return 0, fmt.Errorf("%w: video packet timeline of %s: %v", ErrTool, path, err)
+	}
+	if ms, ok := packetSpanMS(out); ok {
+		return ms, nil
+	}
+	if containerOK {
+		return containerMS, nil
+	}
+	return 0, nil
+}
+
+// probe runs one ffprobe invocation under the mux hang guard. A non-zero exit
+// is an error with the output tail; unlike mkvmerge there is no warning exit
+// worth accepting.
+func (m *Muxer) probe(ctx context.Context, bin string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	out, err := m.run(ctx, bin, args...)
+	if err != nil {
+		if ctx.Err() != nil {
+			return out, fmt.Errorf("timed out after %s", m.timeout)
+		}
+		return out, fmt.Errorf("%v: %s", err, tail(out))
+	}
+	return out, nil
+}
+
+// containerDurationMS returns ffprobe's format.duration in milliseconds. 0
+// means the container states no duration, which is a first-class answer: the
+// growth comparison has no operand and is skipped.
+func (m *Muxer) containerDurationMS(ctx context.Context, bin, path string) (int64, error) {
+	out, err := m.probe(ctx, bin, "-v", "error",
+		"-show_entries", "format=duration", "-of", "json", path)
+	if err != nil {
+		return 0, err
+	}
+	var doc struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return 0, fmt.Errorf("decode ffprobe output: %v", err)
+	}
+	ms, _ := parseSeconds(doc.Format.Duration)
+	return ms, nil
+}
+
+// checkContainerGrowth enforces the invariant that a publish never grows the
+// container it replaces (ADR-0027). It is called for replace mode only:
+// separate mode publishes beside the target and replaces nothing, so there is
+// no invariant to enforce (ADR-0011). It compares container durations, because
+// growth is a property of the container rather than of the picture, and fails
+// with [ErrOverlong] when after is more than containerGrowthToleranceMS longer
+// than before. A container that states no duration on either side leaves the
+// comparison without an operand and skips it.
+func (m *Muxer) checkContainerGrowth(ctx context.Context, bin, workCopy, temp string) error {
+	before, err := m.containerDurationMS(ctx, bin, workCopy)
+	if err != nil {
+		return fmt.Errorf("%w: duration probe of %s: %v", ErrPublish, filepath.Base(workCopy), err)
+	}
+	after, err := m.containerDurationMS(ctx, bin, temp)
+	if err != nil {
+		return fmt.Errorf("%w: duration probe of %s: %v", ErrPublish, filepath.Base(temp), err)
+	}
+	if before == 0 || after == 0 {
+		return nil
+	}
+	if growth := after - before; growth > containerGrowthToleranceMS {
+		return fmt.Errorf("%w: %s is %d ms long, the replaced container %d ms (+%d ms, tolerance %d ms)",
+			ErrOverlong, filepath.Base(temp), after, before, growth, containerGrowthToleranceMS)
+	}
+	return nil
+}
+
+// parseSeconds converts an ffprobe seconds field to milliseconds. "N/A",
+// absent and unparseable values are unknown (false), never 0: a malformed
+// value must not pass for a stated duration.
+func parseSeconds(raw string) (int64, bool) {
+	v, ok := parseFFprobeFloat(raw)
+	if !ok || v <= 0 {
+		return 0, false
+	}
+	return int64(math.Round(v * 1000)), true
+}
+
+// parseFFprobeFloat reads one ffprobe numeric field. "N/A", empty and
+// unparseable values are unknown; NaN and infinities are rejected so they never
+// become a duration.
+func parseFFprobeFloat(raw string) (float64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "N/A") {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+// packetSpanMS returns the video packet timeline's span in milliseconds:
+// max(pts + duration) - min(pts). Each csv line is "pts_time,duration_time"; a
+// packet that states no duration borrows the previous packet's, and an
+// unparseable or N/A line is skipped rather than counted as zero. No frame is
+// decoded. false means there was no usable packet.
+func packetSpanMS(out []byte) (int64, bool) {
+	var (
+		have           bool
+		minPts, maxEnd float64
+		prevDuration   float64
+	)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) == 0 {
+			continue
+		}
+		pts, ok := parseFFprobeFloat(fields[0])
+		if !ok {
+			continue
+		}
+		duration := prevDuration
+		if len(fields) > 1 {
+			if stated, ok := parseFFprobeFloat(fields[1]); ok && stated >= 0 {
+				duration = stated
+			}
+		}
+		end := pts + duration
+		if !have {
+			minPts, maxEnd, have = pts, end, true
+		} else {
+			if pts < minPts {
+				minPts = pts
+			}
+			if end > maxEnd {
+				maxEnd = end
+			}
+		}
+		prevDuration = duration
+	}
+	if !have {
+		return 0, false
+	}
+	span := maxEnd - minPts
+	if span <= 0 {
+		return 0, false
+	}
+	return int64(math.Round(span * 1000)), true
 }
 
 // muxLanguage is the track language handed to mkvmerge as

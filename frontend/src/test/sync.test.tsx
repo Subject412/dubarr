@@ -1415,3 +1415,42 @@ describe('unknown job status', () => {
     expect(within(row).queryByText('Ready to mux')).toBeNull()
   })
 })
+
+describe('trimmed dub past the film (#240)', () => {
+  it('reports how much of the dub was trimmed past the film (#240)', async () => {
+    // A constant-offset job whose donor ran 62.5 s past the film: the worker
+    // measured the cut and recorded it, so the report states the finding.
+    const job = makeJob({
+      id: 90,
+      report: makeReport({
+        application: {
+          mode: 'copy',
+          note: 'copied untouched, trimmed 62.500 s past the film',
+          trimmed_ms: 62500,
+        },
+      }),
+    })
+    stubJob(job)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const trimmed = await screen.findByTestId('sync-trimmed')
+    expect(trimmed).toHaveTextContent('trimmed 62.5 s past the film')
+  })
+
+  it('says nothing about trimming when the dub fitted', async () => {
+    // Nothing was cut, so the report carries no field at all: a fitting dub
+    // keeps exactly the badge row it had before #240.
+    const job = makeJob({
+      id: 91,
+      report: makeReport({
+        application: { mode: 'copy', note: 'copied untouched' },
+      }),
+    })
+    stubJob(job)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByTestId('verdict-badge')).toBeInTheDocument()
+    expect(screen.queryByTestId('sync-trimmed')).toBeNull()
+    expect(screen.queryByText(/trimmed/)).toBeNull()
+  })
+})

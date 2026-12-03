@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 	syncengine "github.com/Subject412/dubarr/backend/internal/sync"
 	"github.com/Subject412/dubarr/backend/internal/syncjob"
+	"github.com/Subject412/dubarr/backend/internal/transcode"
 )
 
 // fakeDecrypter stands in for the AES secret store; arrrescan only needs a
@@ -259,6 +261,11 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	var report struct {
 		Verdict   string    `json:"verdict"`
 		OffsetsMS []float64 `json:"offsets_ms"`
+		// #240: this dub is 1.2 s longer than the 30 s film at a +~1200 ms
+		// offset, so the copy trim removes about 1.2 s before the mux.
+		Application *struct {
+			TrimmedMS int64 `json:"trimmed_ms"`
+		} `json:"application"`
 	}
 	if err := json.Unmarshal([]byte(final.CheckpointsJSON), &report); err != nil {
 		t.Fatalf("decode report: %v", err)
@@ -268,6 +275,17 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 	if final.CalculatedOffsetMS < 1100 || final.CalculatedOffsetMS > 1300 {
 		t.Fatalf("offset = %d, want ~1200", final.CalculatedOffsetMS)
+	}
+	if report.Application == nil {
+		t.Fatalf("report has no application block: %s", final.CheckpointsJSON)
+	}
+	// A stream copy re-times whole packets, so the cut can land up to
+	// TrimToleranceMS short of the ideal 1200 ms overhang on a coarser ffmpeg.
+	// The upper side stays at 1300: landing later would grow the container.
+	trimFloor := 1200 - transcode.TrimToleranceMS
+	if got := report.Application.TrimmedMS; got < trimFloor || got > 1300 {
+		t.Fatalf("trimmed_ms = %d, want %d..1300 (a copy cannot land exactly on the cut; packet granularity is TrimToleranceMS %d)",
+			got, trimFloor, transcode.TrimToleranceMS)
 	}
 
 	// The target now carries the target audio plus the appended pl track.
@@ -281,6 +299,23 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 	if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
 		t.Fatalf("publish wrote a backup beside the target (stat err = %v)", err)
+	}
+
+	// Measure the published container itself: trimmed_ms alone cannot prove the
+	// track fits, since a cut 0.9 s too long would still clear the mux's 1 s
+	// growth guard. The fixture target is audio-only, so format=duration is the
+	// container's own length, which is exactly what must stay on the 30 s film.
+	durationOut, err := exec.Command("ffprobe", "-v", "error",
+		"-show_entries", "format=duration", "-of", "default=nw=1:nk=1", target).Output()
+	if err != nil {
+		t.Fatalf("ffprobe published target duration: %v", err)
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(durationOut)), 64)
+	if err != nil {
+		t.Fatalf("parse published duration %q: %v", strings.TrimSpace(string(durationOut)), err)
+	}
+	if ms := seconds * 1000; ms > 30250 {
+		t.Fatalf("published container duration = %.0f ms, want at most 30250 ms (30 s film + 250 ms tolerance)", ms)
 	}
 
 	bodies := capture.snapshot()

@@ -653,6 +653,11 @@ type Application struct {
 	// a clean success with a segment count. Zero (and absent) when the dub
 	// covers the film or the length is unknown (#129).
 	TailSilenceMS int64 `json:"tail_silence_ms,omitempty"`
+	// TrimmedMS is how many milliseconds the staged dub copy lost because it
+	// ran past the film's end: the measured cut a constant-offset mux applies
+	// before publishing (ADR-0027). Zero (and absent) when the dub fitted, so
+	// a near-fit job says nothing.
+	TrimmedMS int64 `json:"trimmed_ms,omitempty"`
 }
 
 // Segment, and the rest of the piecewise shape, live in segment.go with the

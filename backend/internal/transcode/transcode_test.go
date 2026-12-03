@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -152,6 +153,172 @@ func TestTranscodeOpusStereoFromPCM(t *testing.T) {
 	}
 	if got.BitrateBPS == 0 {
 		t.Fatalf("probed output has no bitrate: %+v", got)
+	}
+}
+
+func TestBuildArgsFoldsTrimIntoOnePass(t *testing.T) {
+	plan := Plan{
+		Codec: CodecOpus, BitrateBPS: 160000, Channels: 2, ChannelLayout: "stereo",
+		SampleRate: 48000, TempoFactor: 1.001,
+	}
+	args, err := BuildArgs(Request{
+		Input: "/work/in.mka", Output: "/work/out.mka", Plan: plan,
+		LangISO2: "pl", Title: "Polish", TrimMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs: %v", err)
+	}
+	af := argValue(t, args, "-af")
+	filters := strings.Split(af, ",")
+	if got, want := filters[len(filters)-1], "atrim=duration=4.000000"; got != want {
+		t.Fatalf("last filter = %q, want %q (filters %v)", got, want, filters)
+	}
+	if !strings.Contains(af, "atempo=1.001000") {
+		t.Fatalf("argv lost the tempo filter: %q", af)
+	}
+	if strings.Index(af, "atempo=") > strings.Index(af, "atrim=") {
+		t.Fatalf("atrim must run after atempo: %q", af)
+	}
+	if strings.Index(af, "aformat=") > strings.Index(af, "atrim=") {
+		t.Fatalf("atrim must be the last filter, after aformat: %q", af)
+	}
+	joined := strings.Join(args, " ")
+	if strings.Count(joined, "-i ") != 1 || strings.Count(joined, "-c:a") != 1 {
+		t.Fatalf("trim must not add a second pass: %v", args)
+	}
+	if !strings.Contains(joined, "-c:a libopus") {
+		t.Fatalf("argv missing the rule encoder: %v", args)
+	}
+}
+
+func TestBuildArgsUnchangedWithoutTrim(t *testing.T) {
+	plan := Plan{
+		Codec: CodecOpus, BitrateBPS: 160000, Channels: 2, ChannelLayout: "stereo",
+		SampleRate: 48000, TempoFactor: 1.001,
+	}
+	want := []string{
+		"-hide_banner", "-nostdin", "-y",
+		"-i", "/work/in.mka",
+		"-map", "0:a:0", "-vn", "-sn", "-dn",
+		"-map_metadata", "0",
+		"-af", "atempo=1.001000,aformat=channel_layouts=stereo",
+		"-c:a", "libopus", "-b:a", "160000", "-ar", "48000",
+		"-metadata:s:a:0", "language=pl",
+		"-metadata:s:a:0", "title=Polish",
+		"-f", "matroska", "/work/out.mka",
+	}
+	got, err := BuildArgs(Request{
+		Input: "/work/in.mka", Output: "/work/out.mka", Plan: plan,
+		LangISO2: "pl", Title: "Polish",
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs: %v", err)
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("argv changed without a trim:\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestTranscodeTrimsInOnePass(t *testing.T) {
+	requireTools(t)
+	dir := t.TempDir()
+	src := buildTrimFixture(t, dir, "src.mka", "flac", 10)
+	out := filepath.Join(dir, "out.mka")
+	before := hashFile(t, src)
+
+	var ffmpegCalls int
+	tr := New(Dependencies{Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if filepath.Base(name) == "ffmpeg" {
+			ffmpegCalls++
+		}
+		return execRun(ctx, name, args...)
+	}})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res, err := tr.Transcode(ctx, Request{
+		Input: src, Output: out, Plan: Plan{Codec: CodecFLAC}, TrimMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("Transcode: %v", err)
+	}
+	if ffmpegCalls != 1 {
+		t.Fatalf("ffmpeg invoked %d times, want exactly 1 (one pass, no second encode)", ffmpegCalls)
+	}
+	if res.Codec != "flac" {
+		t.Fatalf("codec = %q, want flac", res.Codec)
+	}
+	if res.DurationMS > 4100 {
+		t.Fatalf("trimmed duration = %d ms, want at most 4100 (cut 4000 + %d tolerance)",
+			res.DurationMS, TrimToleranceMS)
+	}
+	if res.TrimmedMS < 5800 || res.TrimmedMS > 6000 {
+		t.Fatalf("TrimmedMS = %d, want ~6000", res.TrimmedMS)
+	}
+	if !strings.Contains(strings.Join(res.Command, " "), "atrim=duration=4.000000") {
+		t.Fatalf("argv does not carry the trim: %v", res.Command)
+	}
+	if hashFile(t, src) != before {
+		t.Fatal("Transcode modified its input")
+	}
+}
+
+func TestTranscodeIgnoresACutPastTheEnd(t *testing.T) {
+	requireTools(t)
+	dir := t.TempDir()
+	src := buildTrimFixture(t, dir, "src.mka", "flac", 5)
+	out := filepath.Join(dir, "out.mka")
+
+	// A stale audio_tracks.duration_ms can produce a cut past the probed input;
+	// the whole track must survive rather than be zeroed or refused.
+	res, err := New(Dependencies{}).Transcode(context.Background(), Request{
+		Input: src, Output: out, Plan: Plan{Codec: CodecFLAC}, TrimMS: 9000,
+	})
+	if err != nil {
+		t.Fatalf("Transcode: %v", err)
+	}
+	if res.TrimmedMS != 0 {
+		t.Fatalf("TrimmedMS = %d, want 0 for a cut past the end", res.TrimmedMS)
+	}
+	if res.DurationMS < 4900 || res.DurationMS > 5100 {
+		t.Fatalf("duration = %d ms, want the whole ~5000 ms track", res.DurationMS)
+	}
+	if strings.Contains(strings.Join(res.Command, " "), "atrim=") {
+		t.Fatalf("argv must carry no atrim for a cut past the end: %v", res.Command)
+	}
+}
+
+func TestTranscodeDoesNotTrimAgainstAStaleSourceDuration(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.mka")
+	out := filepath.Join(dir, "out.mka")
+
+	// The input probe states no duration; audio_tracks.SourceDurationMS is the
+	// stale value. It must not justify a cut: trim arithmetic is measured.
+	stub := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if hasArg(args, "-show_entries") {
+			dur := 0
+			if args[len(args)-1] == out {
+				dur = 10000
+			}
+			return []byte(fmt.Sprintf(
+				`{"streams":[{"codec_name":"flac","codec_type":"audio","channels":2,"duration":"%.6f"}],"format":{"duration":"%.6f"}}`,
+				float64(dur)/1000, float64(dur)/1000)), nil
+		}
+		return nil, os.WriteFile(out, []byte("x"), 0o644)
+	}
+	tr := New(Dependencies{FFmpegPath: "ffmpeg", FFprobePath: "ffprobe", Run: stub})
+	res, err := tr.Transcode(context.Background(), Request{
+		Input: in, Output: out, Plan: Plan{Codec: CodecFLAC},
+		SourceDurationMS: 10000, TrimMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("Transcode: %v", err)
+	}
+	if res.TrimmedMS != 0 {
+		t.Fatalf("TrimmedMS = %d, want 0: a stale SourceDurationMS must not be trimmed against", res.TrimmedMS)
+	}
+	if strings.Contains(strings.Join(res.Command, " "), "atrim=") {
+		t.Fatalf("argv must carry no atrim without a measured input duration: %v", res.Command)
 	}
 }
 

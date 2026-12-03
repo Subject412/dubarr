@@ -308,8 +308,12 @@ type pointRun struct {
 //  3. more than MaxSegments candidates are merged cheapest-split-first;
 //  4. a boundary survives only if both sides carry at least three points and
 //     MinSegmentSec of film, the medians differ by at least th.MinStepMS(), and
-//     the checkpoint nearest the join on each side is confident. Anything else
-//     merges the two runs and records why;
+//     the join is measured: a single unreadable checkpoint straddling it is
+//     excused when the confident flanks themselves disagree by that step and the
+//     straddler attaches to one side within SplitPenaltyMS — which also places
+//     the join on the straddler's side. A gap of two or more points still
+//     merges, as does an ambiguous straddler. Anything else merges the two runs
+//     and records why;
 //  5. a plan left with a single run is not a rejection: it is the ordinary
 //     constant-offset job, reported as one segment and no boundaries.
 //
@@ -356,22 +360,29 @@ func BuildSegments(windows []Window, offsets, qualities []float64, p PiecewisePo
 
 	x := make([]float64, len(kept)) // film position of the point, in target seconds
 	y := make([]float64, len(kept)) // its offset, in milliseconds
+	// The raw centres: a join's position is stated on the same grid the
+	// straddler (which is not kept) and the kept edges share.
+	xRaw := make([]float64, n)
+	for i := 0; i < n; i++ {
+		xRaw[i] = windowCentreSec(windows[i])
+	}
 	for k, i := range kept {
 		x[k] = windowCentreSec(windows[i])
 		y[k] = offsets[i]
 	}
 
 	runs := capRuns(cheapestRuns(segmentCosts(y), p.SplitPenaltyMS*p.SplitPenaltyMS), y, p.MaxSegments)
-	runs, rejected := confidentRuns(runs, x, y, kept, qualities, p, th)
+	runs, rejected := confidentRuns(runs, x, y, xRaw, kept, offsets, p, th)
 	if rejected != "" {
 		out.RejectedReason = rejected
 	}
 
 	out.Boundaries = make([]Boundary, 0, len(runs))
 	for k := 0; k+1 < len(runs); k++ {
+		anchor := joinAnchorFor(runs[k], runs[k+1], y, kept, offsets, p, th)
 		out.Boundaries = append(out.Boundaries, Boundary{
-			AtSec:          (x[runs[k].last] + x[runs[k+1].first]) / 2,
-			UncertaintySec: (x[runs[k+1].first] - x[runs[k].last]) / 2,
+			AtSec:          (xRaw[anchor.left] + xRaw[anchor.right]) / 2,
+			UncertaintySec: (xRaw[anchor.right] - xRaw[anchor.left]) / 2,
 			StepMS:         runs[k+1].median - runs[k].median,
 		})
 	}
@@ -526,13 +537,75 @@ func runCost(y []float64, first, last int) float64 {
 	return cost
 }
 
+// joinAnchor states the two raw checkpoints a candidate join sits between.
+// gap is the number of raw checkpoints between the runs that were dropped as
+// unreadable; excused says the gap's single dropped checkpoint corroborates one
+// side, so it neither vetoes the join nor leaves the join at the kept-edge
+// midpoint.
+type joinAnchor struct {
+	left, right int // raw window indices, left < right
+	gap         int
+	excused     bool
+}
+
+// joinAnchorFor reads the evidence around one candidate join. a and b are the
+// DP's adjacent runs, y is the kept offsets (indexed by kept position) and
+// offsets is the raw array; the callers map left/right through the raw window
+// list to get seconds. It deliberately takes no x: the position uses centres,
+// never the straddler's measured value.
+//
+// Exactly one dropped point in the gap is the only shape it excuses. Two
+// unreadable points cannot localise the join to one step, so they still veto;
+// a flat timeline with a weak window matches the excuse's step test not at all,
+// because the confident flanks must disagree by [Thresholds.MinStepMS]. The
+// straddler's offset chooses the side it belongs to and is used nowhere else —
+// it must attach to exactly one flank within SplitPenaltyMS, or the evidence is
+// ambiguous and the join is refused as before.
+func joinAnchorFor(a, b pointRun, y []float64, kept []int,
+	offsets []float64, p PiecewisePolicy, th Thresholds) joinAnchor {
+
+	left, right := kept[a.last], kept[b.first]
+	out := joinAnchor{left: left, right: right, gap: right - left - 1}
+	if out.gap != 1 {
+		return out // no straddler, or more than one: nothing to excuse
+	}
+	straddler := left + 1
+	// The confident checkpoints nearest the join must disagree by a real step;
+	// a dropped point on a flat timeline is not a straddle.
+	if abs(y[b.first]-y[a.last]) < th.MinStepMS() {
+		return out
+	}
+	dLeft := abs(offsets[straddler] - y[a.last])
+	dRight := abs(offsets[straddler] - y[b.first])
+	if math.IsNaN(dLeft) || math.IsNaN(dRight) {
+		return out // no usable evidence; NaN compares false to everything
+	}
+	switch {
+	case dLeft == dRight || math.Min(dLeft, dRight) > p.SplitPenaltyMS:
+		return out // attached to neither side clearly: genuinely ambiguous
+	case dLeft < dRight:
+		// Mostly the lower passage: the join is after this window.
+		out.left, out.right, out.excused = straddler, right, true
+	default:
+		// Mostly the upper passage: the join is before this window.
+		out.left, out.right, out.excused = left, straddler, true
+	}
+	return out
+}
+
 // confidentRuns applies the boundary rules and merges every boundary they
 // refuse, returning the surviving runs and the first rejection it had to state.
+//
+// The confidence rule is [joinAnchorFor]'s: a join whose gap holds exactly one
+// unreadable checkpoint is judged by the confident flanks and that straddler,
+// not vetoed by the dropped point alone. A wider gap is still "the join was
+// never measured" and merges the runs.
 //
 // The merge is not a guess in the other direction: it says "these two runs are
 // one offset", which is exactly what the 0.4.0 fallback applies, and the job is
 // surfaced for review with the reason.
-func confidentRuns(runs []pointRun, x, y []float64, kept []int, qualities []float64, p PiecewisePolicy, th Thresholds) ([]pointRun, string) {
+func confidentRuns(runs []pointRun, x, y []float64, xRaw []float64, kept []int,
+	offsets []float64, p PiecewisePolicy, th Thresholds) ([]pointRun, string) {
 	for k := range runs {
 		runs[k].median = medianOf(y[runs[k].first : runs[k].last+1])
 	}
@@ -540,7 +613,8 @@ func confidentRuns(runs []pointRun, x, y []float64, kept []int, qualities []floa
 	rejected := ""
 	for k := 0; k+1 < len(runs); {
 		a, b := runs[k], runs[k+1]
-		at := (x[a.last] + x[b.first]) / 2
+		anchor := joinAnchorFor(a, b, y, kept, offsets, p, th)
+		at := (xRaw[anchor.left] + xRaw[anchor.right]) / 2
 		var reason string
 		switch {
 		case a.last-a.first+1 < piecewiseMinPointsPerSide || b.last-b.first+1 < piecewiseMinPointsPerSide:
@@ -549,10 +623,9 @@ func confidentRuns(runs []pointRun, x, y []float64, kept []int, qualities []floa
 			reason = fmt.Sprintf("one side is shorter than %g s of film", p.MinSegmentSec)
 		case abs(b.median-a.median) < minStep:
 			reason = fmt.Sprintf("the offset changes by less than %g ms", minStep)
-		case qualityOf(qualities, kept[b.first]-1) < th.LowQuality || qualityOf(qualities, kept[b.first]) < th.LowQuality:
-			// The checkpoints either side of the join in the *original* plan: a
-			// point dropped as unreadable next to the join means the join
-			// itself was never measured.
+		case anchor.gap > 0 && !anchor.excused:
+			// A gap the straddler did not corroborate: the join itself was
+			// never measured to the segmenter's one-step resolution.
 			reason = "the checkpoint next to the join is not confident"
 		}
 		if reason == "" {

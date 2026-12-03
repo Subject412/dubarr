@@ -280,6 +280,8 @@ func TestBuildSegmentsRejectedPlanIsNotTiled(t *testing.T) {
 	for i := points / 2; i < points; i++ {
 		offsets[i] = 2500
 	}
+	// Two dropped points at the join, not one: #247 excuses a single straddler
+	// only, so the confidence veto still refuses this plan.
 	qualities[points/2-1] = 0.05
 	qualities[points/2] = 0.05
 
@@ -376,7 +378,9 @@ func TestBuildSegmentsRejectsAnUnconfidentBoundary(t *testing.T) {
 	for i := points / 2; i < points; i++ {
 		offsets[i] = 2500
 	}
-	// The join lies between these two points, and both of them are noise.
+	// The join lies between these two points, and both of them are noise. The
+	// gap is two points wide, which #247 does not excuse: a single straddler is
+	// evidence, two still mean the join was never measured.
 	qualities[points/2-1] = 0.05
 	qualities[points/2] = 0.05
 
@@ -403,6 +407,269 @@ func TestBuildSegmentsRejectsAnUnconfidentBoundary(t *testing.T) {
 	}
 	if got := math.Abs(pw.DominantOffsetMS - 1250); got > 1e-9 {
 		t.Fatalf("dominant offset = %v, want the median of the surviving points (1250)", pw.DominantOffsetMS)
+	}
+}
+
+// TestBuildSegmentsExcusesAStraddlingCheckpoint is #247: the 20 s deletion at
+// 270 s drops exactly one checkpoint — the window that straddles the cut — and
+// its offset is still the correct upper-side offset. The lone gap must not veto
+// the join: the confident flanks disagree by a real step and the straddler
+// attaches clearly to the upper one, so the join moves from the kept-edge
+// midpoint (292.5 s) to the straddler's edge (270 s).
+//
+// The grid is the lab's planner output, not [denseGrid]: index 0 is clamped to
+// the start, so its centre is 30 s and the twelfth is 517.5 s.
+func TestBuildSegmentsExcusesAStraddlingCheckpoint(t *testing.T) {
+	windows, err := PlanWindowsEvery(filmTiming(600), 45, 60)
+	if err != nil {
+		t.Fatalf("PlanWindowsEvery: %v", err)
+	}
+	if len(windows) != 12 {
+		t.Fatalf("windows = %d, want the lab's 12", len(windows))
+	}
+	if got := windowCentreSec(windows[6]); got != 292.5 {
+		t.Fatalf("window 6 centre = %v s, want 292.5: the fixture must straddle the 270 s cut", got)
+	}
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+		19671.5, 19672.125, 19671.5, 19672, 19664.625, 19667.375,
+	}
+	qualities := []float64{
+		0.367, 0.423, 0.429, 0.343, 0.544, 0.437,
+		0.069, 0.179, 0.228, 0.202, 0.204, 0.222,
+	}
+	if qualities[6] >= DefaultThresholds.LowQuality {
+		t.Fatalf("quality 6 = %v, want below the floor %v: the fixture must drop the straddler",
+			qualities[6], DefaultThresholds.LowQuality)
+	}
+	// The old boundary is the midpoint of the *kept* neighbours, raw 5 and 7.
+	if got := (windowCentreSec(windows[5]) + windowCentreSec(windows[7])) / 2; got != 292.5 {
+		t.Fatalf("kept-neighbour midpoint = %v s, want the old boundary 292.5", got)
+	}
+
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	if pw.RejectedReason != "" {
+		t.Fatalf("rejected: %q (segments %+v)", pw.RejectedReason, pw.Segments)
+	}
+	if len(pw.Segments) != 2 || len(pw.Boundaries) != 1 {
+		t.Fatalf("segments/boundaries = %d/%d, want 2/1: %+v",
+			len(pw.Segments), len(pw.Boundaries), pw.Segments)
+	}
+	b := pw.Boundaries[0]
+	if got := math.Abs(b.AtSec - 270); got > 5 {
+		t.Fatalf("boundary at %v s, want 270 ± 5: the straddler sits on the upper side", b.AtSec)
+	}
+	if b.UncertaintySec != 22.5 {
+		t.Fatalf("boundary uncertainty = %v s, want 22.5 (half the one-step anchor)", b.UncertaintySec)
+	}
+	if got := math.Abs(b.StepMS - 20000); got > 10 {
+		t.Fatalf("boundary step = %v ms, want 20000 ± 10", b.StepMS)
+	}
+	if pw.Segments[0].Points != 6 || pw.Segments[1].Points != 5 {
+		t.Fatalf("points = %d/%d, want 6/5: the straddler must not be counted",
+			pw.Segments[0].Points, pw.Segments[1].Points)
+	}
+	if pw.DominantOffsetMS != -314 {
+		t.Fatalf("dominant offset = %v, want -314 (the whole-kept median, unchanged)", pw.DominantOffsetMS)
+	}
+	if got := math.Abs(pw.Segments[0].OffsetMS - (-332.3125)); got > 1e-9 {
+		t.Fatalf("first segment offset = %v, want -332.3125", pw.Segments[0].OffsetMS)
+	}
+	if got := math.Abs(pw.Segments[1].OffsetMS - 19671.5); got > 1e-9 {
+		t.Fatalf("second segment offset = %v, want 19671.5", pw.Segments[1].OffsetMS)
+	}
+	if !pw.cut() {
+		t.Fatal("cut() is false: a two-segment plan is a render")
+	}
+	if got := math.Abs(pw.maxResidualMS - 25.5625); got > 1e-9 {
+		t.Fatalf("max residual = %v ms, want 25.5625 (< the 40 ms band)", pw.maxResidualMS)
+	}
+}
+
+// TestBuildSegmentsInsertionJoinIsUnchanged is the comparator: the same grid
+// with the insert20 value at the join (0.538, above the floor) has no gap at
+// all, so the anchor is the ordinary kept-edge pair and the boundary — which an
+// insertion puts at 270 s by construction — does not move.
+func TestBuildSegmentsInsertionJoinIsUnchanged(t *testing.T) {
+	windows, err := PlanWindowsEvery(filmTiming(600), 45, 60)
+	if err != nil {
+		t.Fatalf("PlanWindowsEvery: %v", err)
+	}
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+		19671.5, 19672.125, 19671.5, 19672, 19664.625, 19667.375,
+	}
+	qualities := []float64{
+		0.367, 0.423, 0.429, 0.343, 0.544, 0.437,
+		0.069, 0.179, 0.228, 0.202, 0.204, 0.222,
+	}
+	qualities[6] = 0.538 // the insert20 reading: confident, so no gap
+
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	if pw.RejectedReason != "" {
+		t.Fatalf("rejected: %q (segments %+v)", pw.RejectedReason, pw.Segments)
+	}
+	if len(pw.Segments) != 2 || len(pw.Boundaries) != 1 {
+		t.Fatalf("segments/boundaries = %d/%d, want 2/1: %+v",
+			len(pw.Segments), len(pw.Boundaries), pw.Segments)
+	}
+	if got := math.Abs(pw.Boundaries[0].AtSec - 270); got > 5 {
+		t.Fatalf("boundary at %v s, want 270 ± 5: an insertion's join was already there", pw.Boundaries[0].AtSec)
+	}
+	if pw.Segments[1].Points != 6 {
+		t.Fatalf("second segment points = %d, want 6: no point was dropped", pw.Segments[1].Points)
+	}
+}
+
+// TestBuildSegmentsRejectsAnAmbiguousStraddler keeps the conservative half:
+// the same lone low-quality point, but its offset sits exactly between the two
+// confident flanks, so it attaches to neither side. The join is refused with
+// the same reason and the runs merge, as before.
+func TestBuildSegmentsRejectsAnAmbiguousStraddler(t *testing.T) {
+	windows, err := PlanWindowsEvery(filmTiming(600), 45, 60)
+	if err != nil {
+		t.Fatalf("PlanWindowsEvery: %v", err)
+	}
+	offsets := []float64{
+		-314, -332.375, -332.25, -332.25, -357.875, -357.875,
+		19671.5, 19672.125, 19671.5, 19672, 19664.625, 19667.375,
+	}
+	qualities := []float64{
+		0.367, 0.423, 0.429, 0.343, 0.544, 0.437,
+		0.069, 0.179, 0.228, 0.202, 0.204, 0.222,
+	}
+	// Exactly equidistant from the confident neighbours at raw 5 and 7.
+	offsets[6] = (-357.875 + 19672.125) / 2
+
+	pw := BuildSegments(windows, offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	if len(pw.Segments) != 1 {
+		t.Fatalf("segments = %d, want 1: an ambiguous straddler must not be guessed (%+v)",
+			len(pw.Segments), pw.Segments)
+	}
+	if !strings.Contains(pw.RejectedReason, "not confident") {
+		t.Fatalf("rejected_reason = %q, want the unchanged confidence veto", pw.RejectedReason)
+	}
+	var at float64
+	if _, err := fmt.Sscanf(pw.RejectedReason, "boundary at %f s", &at); err != nil {
+		t.Fatalf("rejected_reason = %q, want it to open with the boundary's time: %v", pw.RejectedReason, err)
+	}
+	if got := math.Abs(at - 292.5); got > 1e-9 {
+		t.Fatalf("rejected_reason names %v s, want the ordinary kept-edge midpoint 292.5", at)
+	}
+	if pw.DominantOffsetMS != -314 {
+		t.Fatalf("dominant offset = %v, want -314 (the silent point cannot testify)", pw.DominantOffsetMS)
+	}
+}
+
+// TestJoinAnchor pins the predicate itself on hand-built arrays: the DP fixture
+// cannot reach the 249/250 ms edge, a tie, or a gap of two.
+func TestJoinAnchor(t *testing.T) {
+	const (
+		lower = 0.0
+		upper = 2000.0
+	)
+	policy := DefaultPiecewisePolicy()
+	th := DefaultThresholds
+	cases := []struct {
+		name    string
+		kept    []int
+		y       []float64 // kept offsets, by kept position
+		offsets []float64 // raw offsets, by raw window
+		want    joinAnchor
+	}{
+		{
+			name:    "no gap is the ordinary pair",
+			kept:    []int{0, 1},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, upper},
+			want:    joinAnchor{left: 0, right: 1, gap: 0},
+		},
+		{
+			name:    "one gap point nearer the upper flank",
+			kept:    []int{0, 2},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, upper - 100, upper},
+			want:    joinAnchor{left: 0, right: 1, gap: 1, excused: true},
+		},
+		{
+			name:    "one gap point nearer the lower flank",
+			kept:    []int{0, 2},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, lower + 100, upper},
+			want:    joinAnchor{left: 1, right: 2, gap: 1, excused: true},
+		},
+		{
+			name:    "249 ms from the nearer flank is attached",
+			kept:    []int{0, 2},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, upper - 249, upper},
+			want:    joinAnchor{left: 0, right: 1, gap: 1, excused: true},
+		},
+		{
+			name:    "260 ms from the nearer flank is not attached",
+			kept:    []int{0, 2},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, upper - 260, upper},
+			want:    joinAnchor{left: 0, right: 2, gap: 1},
+		},
+		{
+			name:    "an exact tie is ambiguous",
+			kept:    []int{0, 2},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, (lower + upper) / 2, upper},
+			want:    joinAnchor{left: 0, right: 2, gap: 1},
+		},
+		{
+			name:    "flanks only 50 ms apart are not a step",
+			kept:    []int{0, 2},
+			y:       []float64{lower, lower + 50},
+			offsets: []float64{lower, lower + 40, lower + 50},
+			want:    joinAnchor{left: 0, right: 2, gap: 1},
+		},
+		{
+			name:    "two gap points are not excused",
+			kept:    []int{0, 3},
+			y:       []float64{lower, upper},
+			offsets: []float64{lower, upper - 100, upper - 200, upper},
+			want:    joinAnchor{left: 0, right: 3, gap: 2},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := joinAnchorFor(
+				pointRun{first: 0, last: 0}, pointRun{first: 1, last: 1},
+				tc.y, tc.kept, tc.offsets, policy, th)
+			if got != tc.want {
+				t.Fatalf("joinAnchorFor = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildSegmentsDroppedPointOffAJoinStaysDropped is invariant 4: the fix
+// excuses a straddler at a join, never re-admits a low-quality point to the DP.
+// The outlier here is away from any boundary, so the plan stays one segment; if
+// the point ever entered the DP its 5 s offset would split the flat timeline.
+func TestBuildSegmentsDroppedPointOffAJoinStaysDropped(t *testing.T) {
+	const points = 12
+	offsets := make([]float64, points)
+	for i := range offsets {
+		offsets[i] = 400
+	}
+	qualities := flatQualities(points, 0.9)
+	qualities[3] = 0.05
+	offsets[3] = 5000
+
+	pw := BuildSegments(denseGrid(points, 45, 60), offsets, qualities, DefaultPiecewisePolicy(), DefaultThresholds)
+	if len(pw.Segments) != 1 || len(pw.Boundaries) != 0 {
+		t.Fatalf("segments/boundaries = %d/%d, want 1/0: an off-join point must stay dropped (%+v)",
+			len(pw.Segments), len(pw.Boundaries), pw.Segments)
+	}
+	if pw.RejectedReason != "" {
+		t.Fatalf("rejected_reason = %q, want empty: one plateau is the ordinary job", pw.RejectedReason)
+	}
+	if !pw.oneSegment() {
+		t.Fatal("oneSegment() is false for the accepted one-segment plan")
 	}
 }
 

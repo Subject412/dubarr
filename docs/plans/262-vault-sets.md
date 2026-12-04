@@ -229,18 +229,26 @@ The migration is deterministic and never moves or rewrites audio bytes:
    "pre-0017 group spans more than one donor job, release, title or episode;
    review and re-extract". Queue/release-only mixing stays `active`; a crossing
    of `vault_media_id`, season or episode also moves the set to
-   `needs_attention`, so it can never supply a reference. The member-less
-   `superseded` rule (3a) runs first, and the crossing check is guarded on the
-   set still having a member: a group that lost every row to newer duplicates
-   stays `superseded` even if it crosses titles. No row and no file is moved.
-   The report in P7 shows all of it.
+   `needs_attention`, so it can never supply a reference. The predicate is
+   group-wide — measured over every row sharing the `group_uuid`, including
+   rows detached in step 2 — so it is conservative: it can quarantine a set
+   whose surviving members share a title when detached legacy rows sit
+   elsewhere. A later tightening must scope to attached members and compare
+   against the set's own media/season/episode. The member-less `superseded`
+   rule (3a) runs first, and the crossing check is guarded on the set still
+   having a member: a group that lost every row to newer duplicates stays
+   `superseded` even if it crosses titles. No row and no file is moved. The
+   report in P7 shows all of it.
 5. Then create the unique member index. It covers only `set_id IS NOT NULL`, so
    step 2's losers cannot make the migration fail.
 
-Reference SQL (must match the shipped migration; `vault_sets.group_uuid` is
+Reference SQL — an excerpt of the insert/attach steps only. The `legacy_set` /
+`superseded` update (3a), the `mixed_group` insert and the `needs_attention`
+guard (3b/3b-bis) are described in the prose above and must match the shipped
+migration; this block does not restate them. `vault_sets.group_uuid` is
 UNIQUE, so one set per `group_uuid` is built from the group's earliest row
 rather than from a `GROUP BY` over media/season/episode — a corrupt multi-media
-group would violate the reference form):
+group would violate the reference form:
 
 ```sql
 INSERT INTO vault_sets
@@ -310,20 +318,21 @@ for an ordinary archive or `installing` for an upgrade):
 | `active` | `retiring`, `superseded` |
 | `installing` | `active`, `superseded`, `needs_attention` |
 | `retiring` | `active`, `superseded`, `needs_attention` |
-| `needs_attention` | `active` (evidence only), `superseded` |
+| `needs_attention` | `active` (via `ActivateVaultSet` only), `superseded` |
 | `superseded` | — terminal |
 
 `active -> retiring -> active` is the compensation path when an upgrade fails
 before any member is moved. `installing -> superseded` is an abandoned new set.
 `retiring -> superseded` is the completed old set. `needs_attention` is
 terminal until an operator action supplies evidence for one of its two exits.
-`needs_attention -> active` is not a bare state write: a set is there because
-its members cross a title/episode (or an upgrade failure is unproven), and
-re-admitting it would let `SiblingVaultTracks(state='active')` stage the
-cross-title sibling again. The caller/server must check, before
-`TransitionVaultSet`, that every member now shares the set's `vault_media_id`,
-season and episode, or that reconciliation proved the upgrade. The transition
-table itself stays pure; the guard is the caller's.
+`needs_attention -> active` is not a bare state write and is reached only
+through `ActivateVaultSet(ctx, id, evidence)`: the set's group spans more than
+one title/episode (or an upgrade failure is unproven), and re-admitting it
+would let `SiblingVaultTracks(state='active')` stage the cross-title sibling
+again. `ActivateVaultSet` verifies every member now shares the set's
+`vault_media_id`, season and episode, or that reconciliation proved the
+upgrade, then calls `TransitionVaultSet`. The transition table stays pure;
+`TransitionVaultSet` is not exported as a way to reach this edge.
 
 `CanTransitionVaultSet(from, to)` is a table test: every legal move and a
 sample of illegal ones (self, unknown, `superseded -> *`, `installing ->
@@ -383,8 +392,9 @@ Files: `backend/internal/store/vault_sets.go` (new),
 Adds the typed states, transition table, `CanTransitionVaultSet`,
 `vaultSetMoveClause`, `CreateVaultSet` (only `active`/`installing`),
 `VaultSetByID`, `VaultSetByGroupUUID`, `VaultSetMembers`,
-`TransitionVaultSet` (guarded SQL), and set listing. New writes still omit
-`set_id` in this phase; the nullable column keeps the tree green.
+`TransitionVaultSet` (guarded SQL), `ActivateVaultSet(ctx, id, evidence)` —
+the only path to `needs_attention -> active` — and set listing. New writes still
+omit `set_id` in this phase; the nullable column keeps the tree green.
 
 The partial unique index forces two contracts here:
 

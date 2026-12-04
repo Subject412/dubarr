@@ -10,8 +10,8 @@ import (
 // TestMigration0017BackfillsVaultSets pins the 0017 backfill on a database
 // seeded at the 0001-0016 baseline: one set per group_uuid, the highest id wins
 // each member key, a set that loses every member becomes a retired legacy set,
-// a group spanning two donor jobs is reported as mixed, and no row's file_path
-// or sha256 is touched (#262, ADR-0028).
+// a group spanning two donor jobs or two titles is reported as mixed, and no
+// row's file_path or sha256 is touched (#262, ADR-0028).
 func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	db := openPreMigrationsDB(t, 17) // every revision below 0017
 
@@ -54,8 +54,8 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	if err := db.QueryRow(`SELECT count(*) FROM vault_sets`).Scan(&setCount); err != nil {
 		t.Fatalf("count vault sets: %v", err)
 	}
-	if setCount != 4 {
-		t.Fatalf("vault_sets rows = %d, want 4 (one per group_uuid)", setCount)
+	if setCount != 5 {
+		t.Fatalf("vault_sets rows = %d, want 5 (one per group_uuid: grp-a..grp-e)", setCount)
 	}
 
 	// grp-a lost both of its member keys to newer rows: it is terminal, with a
@@ -89,10 +89,16 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	if grpD.state != "active" {
 		t.Errorf("grp-d state = %q, want active", grpD.state)
 	}
+	// grp-e spans two titles: it keeps its earliest row's media, stays active
+	// and keeps both members. It is reported, never rewritten.
+	grpE := vaultSetForGroup(t, db, "grp-e")
+	if grpE.state != "active" {
+		t.Errorf("grp-e state = %q, want active", grpE.state)
+	}
 
 	// Highest id wins each member key. grp-a's rows lost pl/dubbing and
 	// en/standard, so they keep set_id NULL; grp-b's two rows share its set;
-	// grp-c and grp-d each own theirs.
+	// grp-c, grp-d and grp-e each own theirs.
 	placements := []struct {
 		index     int
 		want      sql.NullInt64
@@ -105,6 +111,8 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		{3, sql.NullInt64{Int64: grpC.id, Valid: true}, "grp-c", "grp-c en/standard is the newest for its key"},
 		{4, sql.NullInt64{Int64: grpD.id, Valid: true}, "grp-d", "grp-d pl/lektor is the only row for its key"},
 		{5, sql.NullInt64{Int64: grpB.id, Valid: true}, "grp-b", "grp-b ko/standard belongs to grp-b"},
+		{6, sql.NullInt64{Int64: grpE.id, Valid: true}, "grp-e", "grp-e de/standard is on the first title"},
+		{7, sql.NullInt64{Int64: grpE.id, Valid: true}, "grp-e", "grp-e fr/standard is on the second title"},
 	}
 	for _, p := range placements {
 		tr := tracks[p.index]
@@ -179,15 +187,36 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		t.Errorf("legacy_set vault_media_id = %d, want %d", legacy[0].mediaID, mediaID)
 	}
 
+	// Group-level anomalies, identified by group rather than row order: grp-b
+	// spans two donor jobs, grp-e spans two titles. Both stay active.
 	mixed := conflictsOfKind(conflicts, "mixed_group")
-	if len(mixed) != 1 {
-		t.Fatalf("mixed_group conflicts = %d, want 1", len(mixed))
+	if len(mixed) != 2 {
+		t.Fatalf("mixed_group conflicts = %d, want 2 (grp-b and grp-e)", len(mixed))
 	}
-	if mixed[0].groupUUID.String != "grp-b" {
-		t.Errorf("mixed_group group_uuid = %q, want grp-b", mixed[0].groupUUID.String)
+	mixedByGroup := make(map[string]vaultSetConflictRow, len(mixed))
+	for _, c := range mixed {
+		mixedByGroup[c.groupUUID.String] = c
 	}
-	if mixed[0].mediaID != mediaID {
-		t.Errorf("mixed_group vault_media_id = %d, want %d", mixed[0].mediaID, mediaID)
+	grpBMixed, ok := mixedByGroup["grp-b"]
+	if !ok {
+		t.Fatalf("mixed_group does not name grp-b, got %v", mixed)
+	}
+	if grpBMixed.mediaID != mediaID {
+		t.Errorf("mixed_group grp-b vault_media_id = %d, want %d", grpBMixed.mediaID, mediaID)
+	}
+	grpEMixed, ok := mixedByGroup["grp-e"]
+	if !ok {
+		t.Fatalf("mixed_group does not name grp-e, got %v", mixed)
+	}
+	// The seed itself must be a real crossover: one member on the original
+	// title, one on the second, and the reported media is the earliest row's.
+	if tracks[6].mediaID != mediaID || tracks[7].mediaID == mediaID {
+		t.Fatalf("grp-e seed does not span two titles: members on media %d and %d, want %d and a different one",
+			tracks[6].mediaID, tracks[7].mediaID, mediaID)
+	}
+	if grpEMixed.mediaID != mediaID {
+		t.Errorf("mixed_group grp-e vault_media_id = %d, want %d (its earliest row's title)",
+			grpEMixed.mediaID, mediaID)
 	}
 
 	// No file path or digest changed: the migration is metadata only.
@@ -296,6 +325,7 @@ func TestMigration0017VaultSetMemberIndex(t *testing.T) {
 // placements and identities can be checked after the migration.
 type seededVaultTrack struct {
 	id       int64
+	mediaID  int64
 	group    string
 	lang     string
 	variant  string
@@ -303,10 +333,12 @@ type seededVaultTrack struct {
 	sha256   string
 }
 
-// seedVaultSetFixture writes the movie, the two completed import_queue rows and
-// the six legacy tracks the backfill has to classify. Insertion order is the
-// point: grp-b's pl/dubbing (id 3) and grp-c's en/standard (id 4) must be newer
-// than grp-a's rows for "highest id wins" to be observable.
+// seedVaultSetFixture writes the two movies, the two completed import_queue
+// rows and the eight legacy tracks the backfill has to classify. Insertion
+// order is the point: grp-b's pl/dubbing (id 3) and grp-c's en/standard (id 4)
+// must be newer than grp-a's rows for "highest id wins" to be observable.
+// grp-e deliberately spans the two titles with the same queue and release, so
+// only the title differs.
 func seedVaultSetFixture(t *testing.T, db *sql.DB) (mediaID, q1, q2 int64, tracks []seededVaultTrack) {
 	t.Helper()
 
@@ -320,6 +352,7 @@ func seedVaultSetFixture(t *testing.T, db *sql.DB) (mediaID, q1, q2 int64, track
 	if err != nil {
 		t.Fatalf("vault media id: %v", err)
 	}
+	secondMediaID := newVaultMedia(t, db, "Second Donor", "/vault/Second")
 
 	q1 = newVaultSetQueueRow(t, db, "/watch/q1.mkv", "q1.mkv")
 	q2 = newVaultSetQueueRow(t, db, "/watch/q2.mkv", "q2.mkv")
@@ -331,6 +364,8 @@ func seedVaultSetFixture(t *testing.T, db *sql.DB) (mediaID, q1, q2 int64, track
 		newVaultTrackRow(t, db, mediaID, q1, "grp-c", "Donor A", "en", "standard"),
 		newVaultTrackRow(t, db, mediaID, q1, "grp-d", "Donor A", "pl", "lektor"),
 		newVaultTrackRow(t, db, mediaID, q1, "grp-b", "Donor A", "ko", "standard"),
+		newVaultTrackRow(t, db, mediaID, q1, "grp-e", "Donor E", "de", "standard"),
+		newVaultTrackRow(t, db, secondMediaID, q1, "grp-e", "Donor E", "fr", "standard"),
 	}
 	return mediaID, q1, q2, tracks
 }
@@ -370,7 +405,7 @@ func newVaultTrackRow(t *testing.T, db *sql.DB, mediaID, queueID int64, group, r
 		t.Fatalf("track id for %s/%s/%s: %v", group, lang, variant, err)
 	}
 	return seededVaultTrack{
-		id: id, group: group, lang: lang, variant: variant,
+		id: id, mediaID: mediaID, group: group, lang: lang, variant: variant,
 		filePath: filePath, sha256: digest,
 	}
 }

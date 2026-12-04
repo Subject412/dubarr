@@ -73,6 +73,27 @@ func newReplacementDetail(t *testing.T, importQueueID int64) string {
 	return string(raw)
 }
 
+// newSetReplacementDetail records the move a whole-set replacement prepared:
+// the old set member's digest update plus the target set/group.
+func newSetReplacementDetail(t *testing.T, oldSetID int64, target store.VaultSetRecord) string {
+	t.Helper()
+	raw, err := json.Marshal(store.VaultReplacementDetail{
+		Codec:        "eac3",
+		Channels:     "2.0",
+		ChannelCount: 2,
+		BitrateBPS:   1536000,
+		SampleRate:   48000,
+		DurationMS:   11620,
+		OldSetID:     oldSetID,
+		NewSetID:     target.ID,
+		NewGroupUUID: target.GroupUUID,
+	})
+	if err != nil {
+		t.Fatalf("marshal replacement detail: %v", err)
+	}
+	return string(raw)
+}
+
 func digestOf(content []byte) string {
 	sum := sha256.Sum256(content)
 	return hex.EncodeToString(sum[:])
@@ -118,6 +139,93 @@ func TestReconcileReplacementsCompletedWhenFinalHoldsNewBytes(t *testing.T) {
 	}
 	if second, _ := replacementStatus(t, h, id); second.Status != store.VaultReplacementCompleted {
 		t.Errorf("second reconcile moved the terminal row to %q", second.Status)
+	}
+}
+
+// TestReconcileReplacementsMovesTheRowToTheRecordedSet is the crash after the
+// rename of a whole-set replacement: the prepared detail carries the new
+// set/group, so boot reconciliation finishes both halves of the move.
+func TestReconcileReplacementsMovesTheRowToTheRecordedSet(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes"))
+	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	target := h.newEmptySet(t)
+
+	newContent := []byte("new bytes in place")
+	if err := os.Chmod(old.Path, 0o600); err != nil {
+		t.Fatalf("unlock final for the simulation: %v", err)
+	}
+	if err := os.WriteFile(old.Path, newContent, 0o600); err != nil {
+		t.Fatalf("write new final: %v", err)
+	}
+	id := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+		digestOf(newContent), newSetReplacementDetail(t, before.SetID, target))
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("ReconcileReplacements: %v", err)
+	}
+
+	rec, _ := replacementStatus(t, h, id)
+	if rec.Status != store.VaultReplacementCompleted || rec.FinishedAt.IsZero() {
+		t.Fatalf("replacement after reconcile = %+v, want completed", rec)
+	}
+	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID after reconcile: %v", err)
+	}
+	if track.SHA256 != digestOf(newContent) || track.SetID != target.ID || track.GroupUUID != target.GroupUUID {
+		t.Errorf("track after reconcile = %+v, want new digest in set %d/%q", track, target.ID, target.GroupUUID)
+	}
+	members, err := h.db.VaultSetMembers(h.ctx, target.ID)
+	if err != nil {
+		t.Fatalf("VaultSetMembers(target): %v", err)
+	}
+	if len(members) != 1 || members[0].ID != old.ID {
+		t.Errorf("target set members = %+v, want only track %d", members, old.ID)
+	}
+}
+
+// TestReconcileReplacementRefusedByItsTargetSetNeedsAttention keeps a prepared
+// row from being silently retried forever when the target set has since become
+// terminal or in-flight: reconciliation records the typed refusal for the
+// operator and leaves the member in its old set.
+func TestReconcileReplacementRefusedByItsTargetSetNeedsAttention(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes"))
+	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	target := h.newEmptySet(t)
+	if _, err := h.db.TransitionVaultSet(h.ctx, target.ID, store.VaultSetSuperseded); err != nil {
+		t.Fatalf("supersede target set: %v", err)
+	}
+
+	newContent := []byte("new bytes in place")
+	if err := os.Chmod(old.Path, 0o600); err != nil {
+		t.Fatalf("unlock final for the simulation: %v", err)
+	}
+	if err := os.WriteFile(old.Path, newContent, 0o600); err != nil {
+		t.Fatalf("write new final: %v", err)
+	}
+	id := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+		digestOf(newContent), newSetReplacementDetail(t, before.SetID, target))
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("ReconcileReplacements: %v", err)
+	}
+
+	rec, _ := replacementStatus(t, h, id)
+	if rec.Status != store.VaultReplacementNeedsAttention || rec.Detail == "" {
+		t.Fatalf("replacement after reconcile = %+v, want needs_attention with detail", rec)
+	}
+	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID after reconcile: %v", err)
+	}
+	if track.SetID != before.SetID || track.GroupUUID != before.GroupUUID {
+		t.Errorf("track was stranded in the refusing set: %+v", track)
 	}
 }
 

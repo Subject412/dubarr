@@ -124,8 +124,8 @@ type Request struct {
 	// The extraction hook creates one active set per donor and passes its id
 	// to every Write, so every member shares it. A new archive with SetID 0 is
 	// refused by writeNew: it would bypass the member check and set
-	// membership. It is ignored for a replacement until whole-set replacement
-	// lands.
+	// membership. On a replacement it is the target set the row moves into;
+	// 0 preserves the row's current set/group.
 	SetID int64
 	// Variant is dubbing, lektor, original, standard or commentary; empty
 	// means standard.
@@ -148,6 +148,11 @@ type Request struct {
 	// stored path, links the old file into the Vault Trash, and records one
 	// vault_replacements row.
 	ReplaceTrackID int64
+	// ReplaceSetID is the old Vault Set the replaced row must belong to
+	// (migration 0017, ADR-0028). It is verified before anything is touched; 0
+	// skips the check for the per-track replacement shape. SetID is the target
+	// the row moves into.
+	ReplaceSetID int64
 	// Actor and Reason are recorded on the replacement audit row. They are
 	// ignored for a plain archive.
 	Actor  string
@@ -455,6 +460,10 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	if !found || !replacementIdentityMatches(req, old, iso2) {
 		return nil, fmt.Errorf("%w: track %d", ErrIdentityMismatch, req.ReplaceTrackID)
 	}
+	if req.ReplaceSetID > 0 && old.SetID != req.ReplaceSetID {
+		return nil, fmt.Errorf("%w: track %d belongs to set %d, not set %d",
+			ErrIdentityMismatch, req.ReplaceTrackID, old.SetID, req.ReplaceSetID)
+	}
 	// A read-only lookup: a refused replacement must not insert a vault_media
 	// row as a side effect of proving the identity.
 	mediaID, mediaFound, err := w.store.VaultMediaIDByRecord(ctx, req.Media)
@@ -534,6 +543,30 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		return nil, fmt.Errorf("%w: stored path %q: %v", ErrIdentityMismatch, old.FilePath, err)
 	}
 	now := w.nowUTC()
+	oldSetID := req.ReplaceSetID
+	newSetID := req.SetID
+	newGroupUUID := strings.TrimSpace(req.GroupUUID)
+	if newSetID > 0 {
+		if oldSetID == 0 {
+			// A same-set move (or a caller that did not name the old set)
+			// still guards the row's current membership.
+			oldSetID = old.SetID
+		}
+		set, found, err := w.store.VaultSetByID(ctx, newSetID)
+		if err != nil {
+			return nil, fmt.Errorf("vault: read replacement target set %d: %w", newSetID, err)
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: target set %d does not exist", ErrIdentityMismatch, newSetID)
+		}
+		if newGroupUUID != "" && newGroupUUID != set.GroupUUID {
+			return nil, fmt.Errorf("%w: target set %d carries group %q, not %q",
+				ErrInvalidRequest, newSetID, set.GroupUUID, newGroupUUID)
+		}
+		// The set owns its group: a member must carry the same group_uuid or it
+		// would claim a sibling relationship the set does not have.
+		newGroupUUID = set.GroupUUID
+	}
 	detailRaw, err := json.Marshal(store.VaultReplacementDetail{
 		Codec:             req.Codec,
 		Channels:          req.Channels,
@@ -545,6 +578,9 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		SourceReleaseName: req.SourceReleaseName,
 		Notes:             req.Notes,
 		ImportQueueID:     req.ImportQueueID,
+		OldSetID:          oldSetID,
+		NewSetID:          newSetID,
+		NewGroupUUID:      newGroupUUID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: encode replacement detail: %w", err)
@@ -636,6 +672,9 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		SourceReleaseName: req.SourceReleaseName,
 		Notes:             req.Notes,
 		ImportQueueID:     req.ImportQueueID,
+		OldSetID:          oldSetID,
+		NewSetID:          newSetID,
+		NewGroupUUID:      newGroupUUID,
 	}, w.nowUTC()); err != nil {
 		return nil, fmt.Errorf("vault: complete replacement %s (new bytes durable, sha256 %s; reconciliation will finish it): %w",
 			finalPath, digest, err)

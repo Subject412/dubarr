@@ -116,6 +116,13 @@ var ErrVaultReplacementNotPrepared = errors.New("store: vault replacement is not
 // against. The transaction rolls back.
 var ErrVaultTrackChanged = errors.New("store: vault track changed since the replacement was prepared")
 
+// ErrVaultReplacementTargetSet reports that a replacement cannot move its
+// audio_tracks row into the named set because the set is missing or is not
+// active/installing. A stranded member would sit under a terminal set and lock
+// its member key forever, since the unique index cannot read set state
+// (ADR-0028). The transaction rolls back and the row stays prepared.
+var ErrVaultReplacementTargetSet = errors.New("store: vault replacement target set is not writable")
+
 // VaultReplacementRecord is one audited vault audio replacement (migration
 // 0016). FinalPath and TrashPath are vault-relative, like
 // audio_tracks.file_path, so moving VAULT_DIR does not invalidate the audit.
@@ -155,11 +162,22 @@ type VaultReplacementDetail struct {
 	SourceReleaseName string  `json:"source_release_name,omitempty"`
 	Notes             string  `json:"notes,omitempty"`
 	ImportQueueID     int64   `json:"import_queue_id,omitempty"`
+	// OldSetID is the set the member belonged to when the replacement was
+	// prepared. It is the old-set guard completion re-proves.
+	OldSetID int64 `json:"old_set_id,omitempty"`
+	// NewSetID/NewGroupUUID are the target a whole-set replacement moves the row
+	// into. Zero preserves the row's current set/group, which is the pre-0017
+	// prepared-row shape.
+	NewSetID     int64  `json:"new_set_id,omitempty"`
+	NewGroupUUID string `json:"new_group_uuid,omitempty"`
 }
 
 // VaultTrackUpdate is the metadata written to audio_tracks when a replacement
 // completes. OldSHA256 is the guard: the update applies only while the row
-// still carries the digest the replacement was planned against.
+// still carries the digest the replacement was planned against. OldSetID
+// guards the same way for the set membership; zero skips that guard for legacy
+// rows. NewSetID/NewGroupUUID move the row into a whole-set replacement's
+// target; zero preserves the current membership.
 type VaultTrackUpdate struct {
 	TrackID           int64
 	OldSHA256         string
@@ -174,6 +192,9 @@ type VaultTrackUpdate struct {
 	SourceReleaseName string
 	Notes             string
 	ImportQueueID     int64
+	OldSetID          int64
+	NewSetID          int64
+	NewGroupUUID      string
 }
 
 // CreateVaultReplacement inserts a prepared audit row and returns its id. The
@@ -367,16 +388,57 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
+	// A whole-set replacement moves the row into the new set/group in the same
+	// statement as the digest. NewSetID 0 preserves the membership, which is
+	// the pre-0017 prepared-row shape.
+	setClause := ""
+	var setArgs []any
+	if update.NewSetID > 0 {
+		group := update.NewGroupUUID
+		if strings.TrimSpace(group) == "" {
+			err := tx.QueryRowContext(ctx,
+				`SELECT group_uuid FROM vault_sets WHERE id = ?`, update.NewSetID).Scan(&group)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: set %d does not exist", ErrVaultReplacementTargetSet, update.NewSetID)
+			}
+			if err != nil {
+				return fmt.Errorf("store: read target vault set %d: %w", update.NewSetID, err)
+			}
+		}
+		setClause = ", set_id = ?, group_uuid = ?"
+		setArgs = append(setArgs, update.NewSetID, group)
+	}
+
+	// The old-set guard proves the row is still the one the replacement was
+	// planned against. The target-set guard is part of the same UPDATE: a set
+	// that is missing, terminal (superseded) or in flight (retiring,
+	// needs_attention) matches zero rows, so no member is stranded under a set
+	// whose state the unique member index cannot read.
+	where := "id = ? AND sha256 = ?"
+	whereArgs := []any{update.TrackID, update.OldSHA256}
+	if update.OldSetID > 0 {
+		where += " AND set_id = ?"
+		whereArgs = append(whereArgs, update.OldSetID)
+	}
+	if update.NewSetID > 0 {
+		where += " AND EXISTS (SELECT 1 FROM vault_sets WHERE id = ? AND state IN (?, ?))"
+		whereArgs = append(whereArgs, update.NewSetID,
+			string(VaultSetActive), string(VaultSetInstalling))
+	}
+
+	args := append([]any{
+		update.SHA256, update.Codec, update.Channels, update.ChannelCount,
+		nullableInt(update.BitrateBPS), nullableInt(update.SampleRate), update.SourceFPS,
+		update.DurationMS, nullableText(update.SourceReleaseName), nullableText(update.Notes),
+		nullableID(update.ImportQueueID),
+	}, setArgs...)
+	args = append(args, whereArgs...)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE audio_tracks SET
 		    sha256 = ?, codec = ?, channels = ?, channel_count = ?, bitrate_bps = ?,
 		    sample_rate = ?, source_fps = ?, duration_ms = ?, source_release_name = ?,
-		    notes = ?, import_queue_id = ?
-		 WHERE id = ? AND sha256 = ?`,
-		update.SHA256, update.Codec, update.Channels, update.ChannelCount,
-		nullableInt(update.BitrateBPS), nullableInt(update.SampleRate), update.SourceFPS,
-		update.DurationMS, nullableText(update.SourceReleaseName), nullableText(update.Notes),
-		nullableID(update.ImportQueueID), update.TrackID, update.OldSHA256)
+		    notes = ?, import_queue_id = ?`+setClause+`
+		 WHERE `+where, args...)
 	if err != nil {
 		return fmt.Errorf("store: update vault track %d: %w", update.TrackID, err)
 	}
@@ -385,6 +447,20 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 		return fmt.Errorf("store: update vault track %d: %w", update.TrackID, err)
 	}
 	if affected != 1 {
+		if update.NewSetID > 0 {
+			var state string
+			err := tx.QueryRowContext(ctx,
+				`SELECT state FROM vault_sets WHERE id = ?`, update.NewSetID).Scan(&state)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: set %d does not exist", ErrVaultReplacementTargetSet, update.NewSetID)
+			}
+			if err != nil {
+				return fmt.Errorf("store: read target vault set %d: %w", update.NewSetID, err)
+			}
+			if state != string(VaultSetActive) && state != string(VaultSetInstalling) {
+				return fmt.Errorf("%w: set %d is %s", ErrVaultReplacementTargetSet, update.NewSetID, state)
+			}
+		}
 		return fmt.Errorf("%w: track %d", ErrVaultTrackChanged, update.TrackID)
 	}
 

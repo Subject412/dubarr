@@ -103,3 +103,11 @@ is refused before any I/O whether or not an operator matched it.
 
 Status: accepted, as amended below. Amends nothing; ADR-0015 governs the
 replacement action this gate refuses to perform. Issue #130.
+
+## Amendment — the replacement unit is a Vault Set (issue #262)
+
+ADR-0028 defines the Vault Set and makes replacement a whole-set operation.
+This does not widen the gate: auto-accept still never replaces vault audio, and
+every replacement — one track or a whole set — stays operator-initiated,
+previewed, confirmed and audited (ADR-0015). The gates above are unchanged, and
+a partial donor waits for the operator's decision.

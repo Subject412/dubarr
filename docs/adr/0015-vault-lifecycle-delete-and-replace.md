@@ -99,3 +99,12 @@ description of the schema:
   is `ON DELETE CASCADE` (`schema.sql:179`), so deleting a track erases the job
   history that ADR-0017 requires in order to explain why a mux ran. The foreign
   key must stop cascading, or removal must tombstone the row instead.
+
+## Amendment (2026-12-04, issue #262)
+
+ADR-0028 makes replacement a **Vault Set** operation. A supplied member's row
+and identity survive, but the row moves to the new set and group, and every
+member the new donor does not supply is retired to the Vault Trash with an audit
+row. The operator chooses whether to replace the whole set or keep the current
+one; nothing is replaced automatically. This section supersedes the per-track
+wording above where the two disagree.

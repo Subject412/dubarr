@@ -1230,6 +1230,84 @@ func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 	}
 }
 
+// TestStagedTrackDurationIsTheMeasuredLength is #242 part 1: the vault must
+// record the extraction's measured packet span, not ffprobe's bitrate estimate.
+// Whether the estimate happens to be wrong is ffprobe's business; the
+// deterministic choice is proven by TestStagedTrackDurationPrefersTheMeasuredLength
+// and this test always insists the recorded value is the packet span.
+func TestStagedTrackDurationIsTheMeasuredLength(t *testing.T) {
+	h := newHarness(t)
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with vault hook: %v", err)
+	}
+	donor := buildAACMatroskaDonor(t, t.TempDir(), "AAC PL.mkv", "pol", aacFixtureSeconds, 2)
+	id := h.seedExtracting(donor)
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("vault hook got %d tracks, want 1", len(captured))
+	}
+
+	// The hook keeps the staged file, so it is re-measured after the fact with
+	// the same primitive the guard uses.
+	measured, ok, err := w.measureAudioLength(h.ctx, captured[0].Path)
+	if err != nil {
+		t.Fatalf("measure staged output: %v", err)
+	}
+	if !ok {
+		t.Fatal("no packet timing in the staged output")
+	}
+	info, err := w.prober.Probe(h.ctx, captured[0].Path)
+	if err != nil {
+		t.Fatalf("probe staged output: %v", err)
+	}
+	if delta := info.Duration - measured; delta <= 100*time.Millisecond && delta >= -100*time.Millisecond {
+		t.Logf("fixture note: ffprobe's estimate %v is within 100ms of the measured %v; the deterministic unit test carries the distinction",
+			info.Duration, measured)
+	}
+	if delta := measured - aacFixtureLength; delta > 100*time.Millisecond || delta < -100*time.Millisecond {
+		t.Errorf("measured length = %v, want the generated %v ±100ms", measured, aacFixtureLength)
+	}
+	if delta := captured[0].Duration - measured; delta > time.Millisecond || delta < -time.Millisecond {
+		t.Errorf("StagedTrack.Duration = %v, want the measured %v (ffprobe estimated %v)",
+			captured[0].Duration, measured, info.Duration)
+	}
+}
+
+// TestStagedTrackDurationPrefersTheMeasuredLength is the deterministic proof
+// that the probe's estimate cannot leak into StagedTrack.Duration: the measured
+// span and the estimate are a full second apart by construction, so no ffprobe
+// inaccuracy is needed to tell them apart.
+func TestStagedTrackDurationPrefersTheMeasuredLength(t *testing.T) {
+	const measured = 5*time.Second + 34*time.Millisecond
+	info := probedAs("staged.mka", measured+time.Second)
+
+	if got := stagedTrackDuration(measured, "packets", info); got != measured {
+		t.Errorf("StagedTrack.Duration = %v, want the measured %v (probe estimate %v)", got, measured, info.Duration)
+	}
+	// A degraded measurement keeps the pre-existing behaviour: the probe
+	// estimate, exactly as extractionLength reports it.
+	if got := stagedTrackDuration(info.Duration, "probe", info); got != info.Duration {
+		t.Errorf("degraded StagedTrack.Duration = %v, want the probe estimate %v", got, info.Duration)
+	}
+}
+
 // TestValidateExtractionAcceptsRawADTSLength is the acceptance live job 549
 // failed: a complete raw ADTS extraction validates against its donor length even
 // when the probe result it is handed reports a wildly wrong duration. The wrong

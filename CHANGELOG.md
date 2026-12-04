@@ -9,7 +9,11 @@ change.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Extraction
+
+- **New extractions record the measured packet-span length** in
+  `audio_tracks.duration_ms`; existing rows keep the old bitrate estimate until
+  the track is replaced or re-extracted, with no backfill.
 
 ## [0.10.0] - 2026-12-01
 
@@ -59,8 +63,7 @@ covered episodes, and the new state is a projection rather than a stored status.
 - A full dub that shares no language with the target still cannot be proven by
   the sync engine and stays refused (`out_of_range`) rather than muxed; that is
   the evidence rule, not a media-type limit.
-- The vault row still records the bitrate-estimated duration and stores raw ADTS
-  under a `.mka` extension (#242).
+- Raw ADTS tracks are stored under a `.mka` extension (#242).
 
 ## [0.9.0] - 2026-11-30
 

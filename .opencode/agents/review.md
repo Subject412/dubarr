@@ -26,7 +26,7 @@ You judge the full change set on every pass, against the plan and `AGENTS.md`. F
 
 ## Researching with explore
 
-`explore` answers one narrow question at a time, about the codebase or an external source. Brief it with the question, the files or URLs, and the evidence you want back.
+`explore` answers one narrow question at a time, about the codebase or an external source. Brief it with the question, the files or URLs, and the evidence you want back. State the depth — a full call chain, every caller, exact lines — because its short report is a default, not a cap.
 
 A child report is unverified until you check it: re-read the cited `file:line` or re-run the cited command. What you cannot check, you mark unverified rather than assert.
 

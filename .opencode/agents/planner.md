@@ -27,7 +27,7 @@ permissions:
 
 You plan; `coder` implements.
 
-Read `AGENTS.md`, `VISION.md`, `GLOSSARY.md`, the code the change touches and the ADRs that govern it. Send `explore` after the facts that are slow to find. Write `docs/plans/<slug>.md` with:
+Read `AGENTS.md`, `VISION.md`, `GLOSSARY.md`, the code the change touches and the ADRs that govern it. Send `explore` after the facts that are slow to find, and say how deep you need them — a file map, a call chain, exact lines; its short report is a default, not a cap. Write `docs/plans/<slug>.md` with:
 
 - goal and non-goals
 - files to touch and the contracts involved (routes, types, DB)

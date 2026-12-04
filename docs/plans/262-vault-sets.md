@@ -18,9 +18,9 @@ rows that happen to share `group_uuid`. An upgrade replaces the set as a unit:
 
 - one donor per set; a supplied member is moved to the new set, an unsupplied
   member is retired to the Vault Trash with an audit row;
-- at most one **active** member for
-  `(vault_media_id, season_number, episode_number, lang_iso2, variant)` exists,
-  enforced by the database;
+- at most one member per
+  `(vault_media_id, season_number, episode_number, lang_iso2, variant)` across
+  all set states exists, enforced by the database;
 - a partial donor is refused by default with the missing member named; the
   operator can explicitly replace the set and retire the gap, or keep the
   current set;
@@ -35,7 +35,8 @@ rows that happen to share `group_uuid`. An upgrade replaces the set as a unit:
 - #261 (compress reference-only vault tracks), #254/#255 (cross-language
   fallback), #248/#249.
 - Re-muxing targets already muxed from the previous set; ADR-0017 owns that.
-- Dedupe policy beyond one active member per language+variant.
+- Dedupe policy beyond one member per media+language+variant across all set
+  states.
 - Purge of the Vault Trash; `vault_retirements` only records the move.
 - Any change to an applied migration or to `backend/schema.sql`.
 - A full repair/apply UI for legacy mixed sets. The issue asks for a report.
@@ -48,12 +49,14 @@ Operator decisions from the issue are taken as settled. The plan makes three
 implementation choices explicit because the issue leaves them at the schema
 edge:
 
-1. **Uniqueness is member-key uniqueness.** The unique key is
+1. **Uniqueness is member-key uniqueness (settled: no per-title cap).** The
+   unique key is
    `(vault_media_id, COALESCE(season_number,-1), COALESCE(episode_number,-1),
-   lang_iso2, variant)` over rows that belong to a set. A title may therefore
-   hold two active sets only when their member keys are disjoint (for example a
-   dubbing set and a lektor set). A new donor that supplies a key already owned
-   by another set must replace/retire that set; it is never kept beside it.
+   lang_iso2, variant)` over rows that belong to a set, across all set states. A
+   title may therefore hold two active sets only when their member keys are
+   disjoint (for example a dubbing set and a lektor set); there is no "one active
+   set per title" rule. A new donor that supplies a key already owned by another
+   set must replace/retire that set; it is never kept beside it.
 2. **Set replacement is by set id, not by `group_uuid`.** `group_uuid` stays as
    the immutable ingest provenance / filename-era identifier. `audio_tracks.set_id`
    is the relational lifecycle key. The writer moves the row's `set_id` and
@@ -69,9 +72,6 @@ edge:
 These are named rather than guessed. The phases below assume the answer shown;
 if the owner answers differently, phases 1 and 4 change, not the rest.
 
-- Is member-key uniqueness (above) the intended reading of “one set per
-  media+language+variant”, or is it one active set per title? The plan uses
-  member-key uniqueness so a dubbing and a lektor set can coexist.
 - Is `vault.options.replace_partial_set` (boolean, default `false`) the right
   name and default for the opt-in zero-touch policy?
 - When a proposed donor member collides with a member owned by a **different**
@@ -85,18 +85,33 @@ if the owner answers differently, phases 1 and 4 change, not the rest.
 
 ## Document prerequisite (protected; orchestrator)
 
-`GLOSSARY.md` currently says a Vault Replacement is “Auto-accept never performs
-one” and ADR-0026 defines the auto-accept gate. Operator decision 2 adds an
-opt-in automatic whole-set replacement. Before P5, the orchestrator must amend:
+`AGENTS.md` outranks the ADRs, and its "Vault write-once against the pipeline"
+and "Donor auto-approval is gated" bullets still say auto-accept never replaces
+vault audio. Both must name the opt-in whole-set path and the two gates it
+reshapes: the vault-missing gate becomes "the donor's own active set holds every
+wanted track", and the exactly-one-wanted-track gate becomes "they all belong to
+that one set".
 
+Before P0a, `GLOSSARY.md` said a Vault Replacement is “Auto-accept never
+performs one” and ADR-0026 defined the auto-accept gate with no automatic
+replacement. P0a has amended both for operator decision 2's opt-in automatic
+whole-set replacement; the amended wording must cover:
+
+- `AGENTS.md`: the "Vault write-once against the pipeline" and "Donor
+  auto-approval is gated" bullets both name the opt-in whole-set path and the
+  two gates it reshapes, rather than only "auto-accept never replaces a single
+  vault track".
 - `docs/adr/0015-vault-lifecycle-delete-and-replace.md`: the replacement unit
   is a Vault Set; retirement of an unsupplied member is part of replacement;
   the per-member audit and set states are defined.
 - `GLOSSARY.md`: add **Vault Set**; mark **Donor Group** as the historical
   `group_uuid` term; state the opt-in auto-replacement exception.
 - `docs/adr/0026-donor-auto-accept.md` (or a new ADR): the gate may take a
-  whole-set replacement only when `vault.options.replace_partial_set` is true;
-  a partial set stays pending otherwise.
+  whole-set replacement only when `vault.options.replace_partial_set` is true.
+  The amendment must name the two gates it replaces — vault-missing becomes "the
+  donor's own active set holds every wanted track", exactly-one-wanted-track
+  becomes "they all belong to that one set" — rather than claiming the gate is
+  unchanged. A partial set stays pending otherwise.
 
 No coder may make this edit. Without it, P5 contradicts protected documents.
 
@@ -135,8 +150,10 @@ ALTER TABLE audio_tracks ADD COLUMN set_id INTEGER
     REFERENCES vault_sets(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_audio_tracks_set ON audio_tracks(set_id);
 
--- The one active member per language+variant. Rows with set_id NULL are
--- pre-0017 legacy duplicates; they are reported, never used.
+-- One member per media+language+variant across all set states: the partial
+-- index cannot read vault_sets.state, so a set must be member-less before it
+-- becomes superseded. Rows with set_id NULL are pre-0017 legacy duplicates;
+-- they are reported, never used.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audio_tracks_one_active_member
     ON audio_tracks(vault_media_id, COALESCE(season_number, -1),
                     COALESCE(episode_number, -1), lang_iso2, variant)
@@ -192,9 +209,10 @@ ALTER TABLE import_queue ADD COLUMN retire_unsupplied BOOLEAN NOT NULL DEFAULT 0
 
 The migration is deterministic and never moves or rewrites audio bytes:
 
-1. Create one `vault_sets` row per distinct `audio_tracks.group_uuid`, state
-   `active`, `donor_label` and `import_queue_id` from the group's first
-   non-null provenance.
+1. Create one `vault_sets` row per distinct `audio_tracks.group_uuid` — not per
+   media/season/episode group — state `active`. The group's **earliest row**
+   (`MIN(id)`) supplies `vault_media_id`, `season_number`, `episode_number`,
+   `import_queue_id`, `donor_label` (`source_release_name`) and `created_at`.
 2. Attach the **highest `audio_tracks.id`** row for each member key to its set.
    Every other row for that key keeps `set_id NULL` and gets a
    `duplicate_member` row in `vault_set_conflicts`. It stays on disk and in the
@@ -208,20 +226,22 @@ The migration is deterministic and never moves or rewrites audio bytes:
 5. Then create the unique member index. It covers only `set_id IS NOT NULL`, so
    step 2's losers cannot make the migration fail.
 
-Reference SQL (the migration may spell it with CTEs; semantics must match):
+Reference SQL (must match the shipped migration; `vault_sets.group_uuid` is
+UNIQUE, so one set per `group_uuid` is built from the group's earliest row
+rather than from a `GROUP BY` over media/season/episode — a corrupt multi-media
+group would violate the reference form):
 
 ```sql
 INSERT INTO vault_sets
     (group_uuid, vault_media_id, season_number, episode_number, state,
      import_queue_id, donor_label, created_at)
-SELECT group_uuid, vault_media_id, season_number, episode_number, 'active',
-       import_queue_id, donor_label, created_at
-  FROM (SELECT group_uuid, vault_media_id, season_number, episode_number,
-               MIN(import_queue_id) AS import_queue_id,
-               MIN(source_release_name) AS donor_label,
-               MIN(created_at) AS created_at
+SELECT t.group_uuid, t.vault_media_id, t.season_number, t.episode_number,
+       'active', t.import_queue_id, t.source_release_name, t.created_at
+  FROM audio_tracks t
+  JOIN (SELECT group_uuid, MIN(id) AS id
           FROM audio_tracks
-         GROUP BY group_uuid, vault_media_id, season_number, episode_number);
+         GROUP BY group_uuid) first
+    ON first.id = t.id;
 
 UPDATE audio_tracks
    SET set_id = (SELECT s.id FROM vault_sets s
@@ -318,9 +338,10 @@ first; coders do not edit them.
 
 ### P0a — protected vocabulary and ADR amendment (orchestrator)
 
-Branch: orchestrator-managed. Files: `GLOSSARY.md`, ADR-0015, ADR-0026 or a new
-ADR. Adds **Vault Set**, defines retirement as replacement, records the
-opt-in exception. No code. Exit: owner review; the words match P0b/P5.
+Branch: orchestrator-managed. Files: `AGENTS.md`, `GLOSSARY.md`, ADR-0015,
+ADR-0026 or a new ADR. Adds **Vault Set**, defines retirement as replacement,
+records the opt-in exception and the two gates it reshapes. No code. Exit:
+owner review; the words match P0b/P5.
 
 ### P0b — migration 0017 (orchestrator)
 
@@ -343,6 +364,17 @@ Adds the typed states, transition table, `CanTransitionVaultSet`,
 `VaultSetByID`, `VaultSetByGroupUUID`, `VaultSetMembers`,
 `TransitionVaultSet` (guarded SQL), and set listing. New writes still omit
 `set_id` in this phase; the nullable column keeps the tree green.
+
+The partial unique index forces two contracts here:
+
+- `TransitionVaultSet` refuses `superseded` while the set still holds a member:
+  the index cannot read the set's state, so a member left behind under a
+  terminal set would lock that `(media, season, episode, language, variant)` key
+  forever.
+- `RecordVaultTrack`'s duplicate check (`ErrVaultSetMemberExists`) looks across
+  **all** set states, not just `active`, so a raw UNIQUE error never leaks to the
+  caller.
+
 Exit: `cd backend && go test ./internal/store -run 'VaultSet|Migration' && go test ./internal/store`.
 
 ### P2 — every archive writes one set
@@ -355,9 +387,9 @@ Files: `backend/internal/store/vault_tracks.go`,
 
 - `newVaultHook` creates exactly one set per extraction job (ordinary archive:
   `active`) and passes its id and one group UUID to every `writer.Write`.
-- `RecordVaultTrack` requires a set id and a member key; a second active member
-  for the same key is refused with a typed `ErrVaultSetMemberExists` naming the
-  language and variant, before the file is copied.
+- `RecordVaultTrack` requires a set id and a member key; a second member for the
+  same key in any set state is refused with a typed `ErrVaultSetMemberExists`
+  naming the language and variant, before the file is copied.
 - `ListVaultTracks` joins the set state and donor label; legacy `set_id NULL`
   rows are marked `legacy`.
 - `VaultTracksForTarget` keeps only active-set members; legacy duplicates never
@@ -560,7 +592,7 @@ Exit: `cd backend && go test ./internal/acceptance -run 'VaultSet'`.
 | Retired reference in Vault Trash with audit row keeping the path | P3, P9 |
 | Sync never stages a cross-set sibling; table test proves legal/illegal moves | P1, P6 |
 | Existing mixed sets reported by explicit previewed action, nothing rewritten | P7, P9 |
-| One active member per language+variant enforced by DB | P0b, P2 |
+| One member per media+language+variant across all set states enforced by DB | P0b, P2 |
 | Vault list groups by set, upgrade preview shows the whole set | P8 |
 
 ## Test plan (exact commands)
@@ -622,14 +654,16 @@ decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
 - Vault Trash purge.
 - Donor variant inference, edition/orphan columns (ADR-0015’s unbuilt half).
 - Any Windows path or script.
-- Any edit to `backend/schema.sql`, 0001–0016, `AGENTS.md`, `VISION.md`,
-  `GLOSSARY.md`, `docs/adr/**`, `LICENSE`.
+- Any coder edit to `backend/schema.sql`, 0001–0016, `VISION.md`,
+  `GLOSSARY.md`, `docs/adr/**`, `LICENSE`. `AGENTS.md` and the other protected
+  documents change only through P0a, under the orchestrator.
 
 ## Risks
 
-1. **Protected-document conflict.** Operator decision 2 contradicts the current
-   “auto-accept never performs a replacement” rule. P0a must land first; P5 is
-   blocked otherwise.
+1. **Protected-document conflict (resolved by P0a).** The pre-P0a rule was
+   “auto-accept never performs a replacement”; the amended auto-accept rule
+   (default off, opt-in whole-set) is what P5 must implement. The remaining risk
+   is P5 drifting from the amended wording.
 2. **Migration duplicate policy.** The winner-by-highest-id rule means a
    pre-existing duplicate row becomes legacy and unusable. That is deliberate
    (no silent file move), but the owner should see the count before release.
@@ -640,6 +674,7 @@ decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
 4. **Frontend cannot be verified here.** P8 is source-only on this host; the
    committed `backend/web` bundle is produced elsewhere. CI is the only
    authority.
-5. **Multiple active sets with disjoint keys.** The plan permits them. If the
-   owner meant one active set per title, the unique index and P6/P8 grouping
-   change; P4’s collision refusal becomes a title-level refusal instead.
+5. **Multiple active sets with disjoint keys (settled).** Strictly one member
+   per key, no per-title cap: the plan permits a dubbing and a lektor set side by
+   side. A title-level cap would change the unique index and P6/P8 grouping; it
+   is not what the issue was resolved to mean.

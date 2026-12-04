@@ -19,12 +19,14 @@ half-sets.
 A donor's extracted tracks are one **Vault Set**: the unit of extraction,
 replacement and reference selection.
 
-- **One active set per media + language + variant.** The member key is
+- **One set per media + language + variant.** The member key is
   `(vault_media_id, season_number, episode_number, lang_iso2, variant)`, with
-  NULL season/episode treated as equal. The database enforces at most one active
-  member per key; a new donor that supplies an existing key must replace or
-  retire the owning set, never sit beside it. A dubbing set and a lektor set of
-  the same language are different keys and may coexist.
+  NULL season/episode treated as equal. The database enforces at most one
+  member per key across every set, in any state; a new donor that supplies an
+  existing key must replace or retire the owning set, never sit beside it. A
+  dubbing set and a lektor set of the same language are different keys and may
+  coexist. Because a partial index cannot read the set's state, a set must be
+  member-less before it becomes `superseded`, and that is a guarded transition.
 - **A set is one donor.** Every member of a set carries the set's `group_uuid`
   and `set_id`; a replacement moves the member to the new set rather than
   rewriting it under the old group.
@@ -48,7 +50,8 @@ replacement and reference selection.
 
 The set states are `active`, `installing`, `retiring`, `superseded` and
 `needs_attention`, with one transition table and one guarded transition
-function. `superseded` is terminal. The legal moves and the illegal samples are
+function. `superseded` is terminal and member-less: the transition refuses it
+while the set still holds a member. The legal moves and the illegal samples are
 covered by a table test.
 
 ## Consequences

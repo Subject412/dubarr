@@ -23,7 +23,7 @@ The historical `group_uuid` term for the tracks extracted from one donor file. T
 _Avoid_: using it as the replacement unit
 
 **Vault Set**:
-All tracks extracted from one donor file, as one lifecycle unit: one donor, one group, one state. A set is replaced as a whole — supplied members move to the new set, unsupplied members are retired to the Vault Trash — and at most one active member exists per media, language and variant. The database key is `set_id`; `group_uuid` remains the ingest provenance (ADR-0028).
+All tracks extracted from one donor file, as one lifecycle unit: one donor, one group, one state. A set is replaced as a whole — supplied members move to the new set, unsupplied members are retired to the Vault Trash — and at most one member exists per media, language and variant across every set. The database key is `set_id`; `group_uuid` remains the ingest provenance (ADR-0028).
 _Avoid_: donor group (that is the historical `group_uuid` term), batch
 
 **Watch Folder**:
@@ -223,7 +223,7 @@ The persisted `matched_by` on an exact automatic match: `tmdb`, `imdb`, `tvdb` o
 _Avoid_: confidence, score
 
 **Auto-accept**:
-The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces a single vault track. With `vault.options.replace_partial_set` true it may replace a whole Vault Set, including retiring unsupplied members to the Vault Trash; with it false (the default) a partial set waits for the operator (ADR-0026, ADR-0028).
+The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces a single vault track. With `vault.options.replace_partial_set` true it may replace a whole Vault Set instead — the vault-missing gate becomes "the donor's own active set holds every wanted track" and the one-wanted-track gate becomes "they all belong to that one set" — including retiring unsupplied members to the Vault Trash; with it false (the default) a partial set waits for the operator (ADR-0026, ADR-0028).
 _Avoid_: auto-import, auto-approve (when meaning the whole pipeline)
 
 **Filename ID Token**:
@@ -283,7 +283,7 @@ A Vault track whose title has disappeared from the Mirror Library. It is marked,
 _Avoid_: missing, stale, deleted
 
 **Vault Trash**:
-The holding area a removed track, or audio replaced by a better source, is moved to. A whole-set replacement also moves every member the new donor does not supply. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
+The holding area a removed track, or audio replaced by a better source, is moved to. A whole-set replacement also moves every member the new donor does not supply. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action or the opt-in whole-set replacement. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
 _Avoid_: recycle bin, deleted
 
 **Vault Replacement**:

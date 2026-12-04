@@ -712,6 +712,58 @@ func TestMarkVaultSetNeedsAttention(t *testing.T) {
 	}
 }
 
+// TestTransitionVaultSetNeedsAttentionReason pins the writer itself: entering
+// needs_attention with a blank reason returns ErrVaultSetReasonRequired and
+// writes nothing, so a stale detail cannot survive under the new state. A
+// non-blank reason always records itself, overwriting the stale detail.
+func TestTransitionVaultSetNeedsAttentionReason(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	mediaID := newVaultMedia(t, st.DB, "Mark Writer", "/vault/MarkWriter")
+	rec := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "mark-writer", VaultMediaID: mediaID, State: VaultSetInstalling,
+	})
+	if _, err := st.DB.Exec(`UPDATE vault_sets SET detail = 'stale' WHERE id = ?`, rec.ID); err != nil {
+		t.Fatalf("seed detail: %v", err)
+	}
+	clause, guardArgs := vaultSetStateClause(vaultSetMarkAttentionSources())
+
+	for _, reason := range []string{"", "   ", "\t\n"} {
+		moved, err := st.transitionVaultSet(ctx, st.DB, rec.ID, VaultSetNeedsAttention,
+			reason, clause, guardArgs)
+		if moved || !errors.Is(err, ErrVaultSetReasonRequired) {
+			t.Errorf("transitionVaultSet(reason=%q) = %v/%v, want false/ErrVaultSetReasonRequired",
+				reason, moved, err)
+		}
+		after, ok, err := st.VaultSetByID(ctx, rec.ID)
+		if err != nil || !ok {
+			t.Fatalf("VaultSetByID(%d) = %v/%v", rec.ID, ok, err)
+		}
+		if after.State != VaultSetInstalling || after.Detail != "stale" {
+			t.Errorf("set after blank reason = state %q detail %q, want installing/stale",
+				after.State, after.Detail)
+		}
+	}
+
+	moved, err := st.transitionVaultSet(ctx, st.DB, rec.ID, VaultSetNeedsAttention,
+		"proven by rerun", clause, guardArgs)
+	if err != nil || !moved {
+		t.Fatalf("transitionVaultSet(valid reason) = %v/%v, want true/nil", moved, err)
+	}
+	after, _, err := st.VaultSetByID(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("VaultSetByID: %v", err)
+	}
+	if after.State != VaultSetNeedsAttention || after.Detail != "proven by rerun" {
+		t.Errorf("set after valid reason = state %q detail %q, want needs_attention/proven by rerun",
+			after.State, after.Detail)
+	}
+}
+
 // TestVaultSetMemberOwner pins the all-state lookup P2 will call: a member key
 // is found in a superseded set, a legacy set_id NULL row is not an owner, and
 // the typed error names the language, variant and owning set.

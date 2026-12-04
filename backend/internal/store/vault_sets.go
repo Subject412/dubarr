@@ -619,23 +619,34 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 // a state with no such edge (active, superseded) is refused with
 // ErrVaultSetState and left untouched. ErrVaultSetNotFound means the row is
 // unknown. A blank reason is refused with ErrVaultSetReasonRequired: a
-// needs_attention set must always carry the evidence that put it there.
+// needs_attention set must always carry the evidence that put it there. The
+// existence check and the guarded UPDATE run in one transaction, so a set
+// deleted between them is reported as not found rather than a state refusal.
 func (s *Store) MarkVaultSetNeedsAttention(ctx context.Context, id int64, reason string) error {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return fmt.Errorf("%w: vault set %d", ErrVaultSetReasonRequired, id)
 	}
-	if err := vaultSetMustExist(ctx, s.DB, id); err != nil {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin vault set %d mark needs_attention: %w", id, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	if err := vaultSetMustExist(ctx, tx, id); err != nil {
 		return err
 	}
 	clause, guardArgs := vaultSetStateClause(vaultSetMarkAttentionSources())
-	moved, err := s.transitionVaultSet(ctx, s.DB, id, VaultSetNeedsAttention, reason, clause, guardArgs)
+	moved, err := s.transitionVaultSet(ctx, tx, id, VaultSetNeedsAttention, reason, clause, guardArgs)
 	if err != nil {
 		return err
 	}
 	if !moved {
 		return fmt.Errorf("%w: vault set %d has no declared move to needs_attention",
 			ErrVaultSetState, id)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit vault set %d mark needs_attention: %w", id, err)
 	}
 	return nil
 }
@@ -687,10 +698,14 @@ func vaultSetMustExist(ctx context.Context, q vaultSetQuerier, id int64) error {
 // predicate (from vaultSetMoveClause or a narrowed source list), so each event
 // admits only its own source states. Entering active clears detail: it
 // describes why the set left active and is stale once the set is re-admitted.
-// Entering needs_attention records the supplied reason in the same UPDATE, so
-// the state and its explanation can never disagree. A blank reason leaves any
-// existing detail alone. It reports moved=false for a zero-row write.
+// Entering needs_attention requires a non-blank reason and always records it in
+// the same UPDATE, so the state and its explanation can never disagree; a blank
+// reason returns ErrVaultSetReasonRequired and writes nothing. It reports
+// moved=false for a zero-row write.
 func (s *Store) transitionVaultSet(ctx context.Context, ex sqlExecer, id int64, to VaultSetState, reason string, clause string, guardArgs []any) (bool, error) {
+	if to == VaultSetNeedsAttention && strings.TrimSpace(reason) == "" {
+		return false, fmt.Errorf("%w: vault set %d", ErrVaultSetReasonRequired, id)
+	}
 	assignments := "state = ?"
 	args := []any{string(to)}
 	if to == VaultSetSuperseded {
@@ -699,7 +714,7 @@ func (s *Store) transitionVaultSet(ctx context.Context, ex sqlExecer, id int64, 
 	if to == VaultSetActive {
 		assignments += ", detail = NULL"
 	}
-	if to == VaultSetNeedsAttention && reason != "" {
+	if to == VaultSetNeedsAttention {
 		assignments += ", detail = ?"
 		args = append(args, reason)
 	}

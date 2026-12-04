@@ -19,8 +19,12 @@ The write-once archive of extracted audio tracks, kept separate from the video l
 _Avoid_: archive, repository; "library" as a synonym for the vault
 
 **Donor Group**:
-All tracks extracted from one donor file, linked so a sibling track can serve as the timing reference for another.
-_Avoid_: group_uuid
+The historical `group_uuid` term for the tracks extracted from one donor file. The lifecycle unit is now the **Vault Set** (ADR-0028); `group_uuid` stays as immutable ingest provenance and is not a reference key.
+_Avoid_: using it as the replacement unit
+
+**Vault Set**:
+All tracks extracted from one donor file, as one lifecycle unit: one donor, one group, one state. A set is replaced as a whole — supplied members move to the new set, unsupplied members are retired to the Vault Trash — and at most one active member exists per media, language and variant. The database key is `set_id`; `group_uuid` remains the ingest provenance (ADR-0028).
+_Avoid_: donor group (that is the historical `group_uuid` term), batch
 
 **Watch Folder**:
 The dropzone scanned for new donors; a file is only picked up once its size is stable across two checks.
@@ -219,7 +223,7 @@ The persisted `matched_by` on an exact automatic match: `tmdb`, `imdb`, `tvdb` o
 _Avoid_: confidence, score
 
 **Auto-accept**:
-The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces vault audio; every other row waits for the operator (ADR-0026).
+The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces a single vault track. With `vault.options.replace_partial_set` true it may replace a whole Vault Set, including retiring unsupplied members to the Vault Trash; with it false (the default) a partial set waits for the operator (ADR-0026, ADR-0028).
 _Avoid_: auto-import, auto-approve (when meaning the whole pipeline)
 
 **Filename ID Token**:
@@ -241,7 +245,7 @@ The final path of a published mux result, recorded on the sync job so the UI can
 _Avoid_: output file (when meaning the recorded path)
 
 **Reference Language Token**:
-A reserved entry in Extra reference languages: `org` expands to the arr-reported Original Language, `all` expands to every usable shared language between the Donor Group and the Target.
+A reserved entry in Extra reference languages: `org` expands to the arr-reported Original Language, `all` expands to every usable shared language between the Vault Set and the Target.
 _Avoid_: magic language code
 
 **Prefer Original Language**:
@@ -279,11 +283,11 @@ A Vault track whose title has disappeared from the Mirror Library. It is marked,
 _Avoid_: missing, stale, deleted
 
 **Vault Trash**:
-The holding area a removed track, or audio replaced by a better source, is moved to. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
+The holding area a removed track, or audio replaced by a better source, is moved to. A whole-set replacement also moves every member the new donor does not supply. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
 _Avoid_: recycle bin, deleted
 
 **Vault Replacement**:
-Replacing a Vault track's audio with a better source while keeping the same track row and identity. Operator-initiated only, previewed before it runs, the previous file moved to the Vault Trash, both digests recorded (ADR-0015). Auto-accept never performs one.
+Replacing a Vault Set's audio with a better donor while keeping each member's identity: the new donor supplies the set, supplied members move to a new set, unsupplied members move to the Vault Trash with an audit row, both digests recorded (ADR-0015, ADR-0028). Operator-initiated and previewed; the opt-in `vault.options.replace_partial_set` lets auto-accept perform the same whole-set replacement, never a single track.
 _Avoid_: upgrade (ambiguous — say what is upgraded), overwrite
 
 **Vault Reorganisation**:

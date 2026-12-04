@@ -1,0 +1,645 @@
+# Vault sets: one donor, one replacement unit (#262)
+
+Status: plan only. No code written.
+Date: 2026-12-04
+Authority: `AGENTS.md` (state modelling, TDD, protected files), `VISION.md`
+(data-safety invariants), `GLOSSARY.md` (Donor Group, Vault Trash, Vault
+Replacement), ADR-0015 (vault replacement/removal), ADR-0016 (Linux only),
+ADR-0026 (auto-accept posture), issue #262.
+
+Protected files (`AGENTS.md`, `VISION.md`, `GLOSSARY.md`, `docs/adr/**`,
+`LICENSE`, applied migrations, `backend/schema.sql`) are not edited by a coder.
+The plan names the orchestrator-owned document and migration steps separately.
+
+## Goal
+
+A donor's extracted tracks are one lifecycle unit, a **Vault Set**, not a bag of
+rows that happen to share `group_uuid`. An upgrade replaces the set as a unit:
+
+- one donor per set; a supplied member is moved to the new set, an unsupplied
+  member is retired to the Vault Trash with an audit row;
+- at most one **active** member for
+  `(vault_media_id, season_number, episode_number, lang_iso2, variant)` exists,
+  enforced by the database;
+- a partial donor is refused by default with the missing member named; the
+  operator can explicitly replace the set and retire the gap, or keep the
+  current set;
+- an opt-in setting permits the same whole-set replacement in the automatic
+  path, with the default off;
+- sync stages references only from the target track's own active set;
+- pre-existing mixed sets are reported by a read-only, previewed operator
+  action, never rewritten automatically.
+
+## Non-goals
+
+- #261 (compress reference-only vault tracks), #254/#255 (cross-language
+  fallback), #248/#249.
+- Re-muxing targets already muxed from the previous set; ADR-0017 owns that.
+- Dedupe policy beyond one active member per language+variant.
+- Purge of the Vault Trash; `vault_retirements` only records the move.
+- Any change to an applied migration or to `backend/schema.sql`.
+- A full repair/apply UI for legacy mixed sets. The issue asks for a report.
+- Variant inference from donors. A donor track maps to a set member only when
+  `(language, variant)` matches; a variant-only member is reported missing.
+
+## Interpretation and settled decisions
+
+Operator decisions from the issue are taken as settled. The plan makes three
+implementation choices explicit because the issue leaves them at the schema
+edge:
+
+1. **Uniqueness is member-key uniqueness.** The unique key is
+   `(vault_media_id, COALESCE(season_number,-1), COALESCE(episode_number,-1),
+   lang_iso2, variant)` over rows that belong to a set. A title may therefore
+   hold two active sets only when their member keys are disjoint (for example a
+   dubbing set and a lektor set). A new donor that supplies a key already owned
+   by another set must replace/retire that set; it is never kept beside it.
+2. **Set replacement is by set id, not by `group_uuid`.** `group_uuid` stays as
+   the immutable ingest provenance / filename-era identifier. `audio_tracks.set_id`
+   is the relational lifecycle key. The writer moves the row's `set_id` and
+   `group_uuid` together, so a replaced row never claims the old donor's group.
+3. **A whole-set upgrade writes a new set.** The new set is created in
+   `installing`; the old set moves `active -> retiring`; supplied members move
+   into the new set; unsupplied members are retired; then the old set becomes
+   `superseded` and the new one `active`. A failure leaves both sets
+   `needs_attention`, never silently mixed.
+
+### Open questions for the owner
+
+These are named rather than guessed. The phases below assume the answer shown;
+if the owner answers differently, phases 1 and 4 change, not the rest.
+
+- Is member-key uniqueness (above) the intended reading of “one set per
+  media+language+variant”, or is it one active set per title? The plan uses
+  member-key uniqueness so a dubbing and a lektor set can coexist.
+- Is `vault.options.replace_partial_set` (boolean, default `false`) the right
+  name and default for the opt-in zero-touch policy?
+- When a proposed donor member collides with a member owned by a **different**
+  active set, the plan refuses with a 409 naming the other set rather than
+  merging two sets. Confirm that no automatic merge is wanted.
+- Should an interrupted upgrade be auto-finished by boot reconciliation when
+  the per-track replacement audits prove every write, or always require the
+  operator? The plan auto-finishes provable forward replacements (existing
+  `vault_replacements` machinery) and marks the set-level operation
+  `needs_attention` only when it cannot prove the state.
+
+## Document prerequisite (protected; orchestrator)
+
+`GLOSSARY.md` currently says a Vault Replacement is “Auto-accept never performs
+one” and ADR-0026 defines the auto-accept gate. Operator decision 2 adds an
+opt-in automatic whole-set replacement. Before P5, the orchestrator must amend:
+
+- `docs/adr/0015-vault-lifecycle-delete-and-replace.md`: the replacement unit
+  is a Vault Set; retirement of an unsupplied member is part of replacement;
+  the per-member audit and set states are defined.
+- `GLOSSARY.md`: add **Vault Set**; mark **Donor Group** as the historical
+  `group_uuid` term; state the opt-in auto-replacement exception.
+- `docs/adr/0026-donor-auto-accept.md` (or a new ADR): the gate may take a
+  whole-set replacement only when `vault.options.replace_partial_set` is true;
+  a partial set stays pending otherwise.
+
+No coder may make this edit. Without it, P5 contradicts protected documents.
+
+## Database contract (migration 0017, orchestrator-owned)
+
+New forward migration only: `backend/internal/store/migrations/0017_vault_sets.sql`.
+Do not edit 0001–0016 or `backend/schema.sql` (`TestSchemaSQLMirrorsMigration`).
+
+### Exact schema
+
+```sql
+-- 0017: promote group_uuid to a Vault Set lifecycle unit (#262).
+-- Additive forward migration. schema.sql is not edited.
+
+CREATE TABLE IF NOT EXISTS vault_sets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_uuid TEXT NOT NULL UNIQUE,
+    vault_media_id INTEGER NOT NULL REFERENCES vault_media(id) ON DELETE CASCADE,
+    season_number INTEGER,
+    episode_number INTEGER,
+    state TEXT NOT NULL CHECK (state IN
+        ('active', 'installing', 'retiring', 'superseded', 'needs_attention')),
+    import_queue_id INTEGER REFERENCES import_queue(id) ON DELETE SET NULL,
+    donor_label TEXT,                    -- source_release_name of the donor job
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    retired_at DATETIME,
+    detail TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_sets_media
+    ON vault_sets(vault_media_id, COALESCE(season_number, -1),
+                  COALESCE(episode_number, -1));
+CREATE INDEX IF NOT EXISTS idx_vault_sets_state ON vault_sets(state);
+
+ALTER TABLE audio_tracks ADD COLUMN set_id INTEGER
+    REFERENCES vault_sets(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_audio_tracks_set ON audio_tracks(set_id);
+
+-- The one active member per language+variant. Rows with set_id NULL are
+-- pre-0017 legacy duplicates; they are reported, never used.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audio_tracks_one_active_member
+    ON audio_tracks(vault_media_id, COALESCE(season_number, -1),
+                    COALESCE(episode_number, -1), lang_iso2, variant)
+    WHERE set_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS vault_set_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN
+        ('duplicate_member', 'mixed_group', 'legacy_set')),
+    vault_media_id INTEGER NOT NULL,
+    season_number INTEGER,
+    episode_number INTEGER,
+    lang_iso2 TEXT,
+    variant TEXT,
+    group_uuid TEXT,
+    track_id INTEGER REFERENCES audio_tracks(id) ON DELETE SET NULL,
+    detail TEXT,
+    detected_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    resolved_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_vault_set_conflicts_kind
+    ON vault_set_conflicts(kind, detected_at);
+
+CREATE TABLE IF NOT EXISTS vault_retirements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    set_id INTEGER REFERENCES vault_sets(id) ON DELETE SET NULL,
+    track_id INTEGER REFERENCES audio_tracks(id) ON DELETE SET NULL,
+    vault_media_id INTEGER NOT NULL,
+    season_number INTEGER,
+    episode_number INTEGER,
+    lang_iso2 TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    file_path TEXT NOT NULL,              -- vault-relative, old destination
+    trash_path TEXT NOT NULL,             -- vault-relative, .trash/...
+    sha256 TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    actor TEXT,
+    retired_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vault_retirements_set
+    ON vault_retirements(set_id);
+CREATE INDEX IF NOT EXISTS idx_vault_retirements_track
+    ON vault_retirements(track_id);
+
+-- Durable approval intent for a whole-set upgrade. Without these columns the
+-- extraction worker would have to infer the set from JSON.
+ALTER TABLE import_queue ADD COLUMN replace_set_id INTEGER
+    REFERENCES vault_sets(id) ON DELETE SET NULL;
+ALTER TABLE import_queue ADD COLUMN retire_unsupplied BOOLEAN NOT NULL DEFAULT 0;
+```
+
+### Backfill and duplicate policy
+
+The migration is deterministic and never moves or rewrites audio bytes:
+
+1. Create one `vault_sets` row per distinct `audio_tracks.group_uuid`, state
+   `active`, `donor_label` and `import_queue_id` from the group's first
+   non-null provenance.
+2. Attach the **highest `audio_tracks.id`** row for each member key to its set.
+   Every other row for that key keeps `set_id NULL` and gets a
+   `duplicate_member` row in `vault_set_conflicts`. It stays on disk and in the
+   vault listing, but is never a reference, reuse target, or upgrade target.
+3. If a set lost every member to step 2, set its state `superseded` with a
+   `legacy_set` conflict row.
+4. Detect pre-existing mixed sets: one `group_uuid` with more than one distinct
+   `COALESCE(import_queue_id, -1)` or more than one distinct
+   `COALESCE(source_release_name, '')` gets a `mixed_group` conflict row. The set
+   stays `active`; no row and no file is touched. The report in P7 shows it.
+5. Then create the unique member index. It covers only `set_id IS NOT NULL`, so
+   step 2's losers cannot make the migration fail.
+
+Reference SQL (the migration may spell it with CTEs; semantics must match):
+
+```sql
+INSERT INTO vault_sets
+    (group_uuid, vault_media_id, season_number, episode_number, state,
+     import_queue_id, donor_label, created_at)
+SELECT group_uuid, vault_media_id, season_number, episode_number, 'active',
+       import_queue_id, donor_label, created_at
+  FROM (SELECT group_uuid, vault_media_id, season_number, episode_number,
+               MIN(import_queue_id) AS import_queue_id,
+               MIN(source_release_name) AS donor_label,
+               MIN(created_at) AS created_at
+          FROM audio_tracks
+         GROUP BY group_uuid, vault_media_id, season_number, episode_number);
+
+UPDATE audio_tracks
+   SET set_id = (SELECT s.id FROM vault_sets s
+                  WHERE s.group_uuid = audio_tracks.group_uuid)
+ WHERE EXISTS (SELECT 1 FROM vault_sets s
+                WHERE s.group_uuid = audio_tracks.group_uuid)
+   AND NOT EXISTS (
+       SELECT 1 FROM audio_tracks newer
+         JOIN vault_sets ns ON ns.group_uuid = newer.group_uuid
+        WHERE newer.vault_media_id = audio_tracks.vault_media_id
+          AND COALESCE(newer.season_number, -1) =
+              COALESCE(audio_tracks.season_number, -1)
+          AND COALESCE(newer.episode_number, -1) =
+              COALESCE(audio_tracks.episode_number, -1)
+          AND newer.lang_iso2 = audio_tracks.lang_iso2
+          AND newer.variant = audio_tracks.variant
+          AND newer.id > audio_tracks.id);
+
+INSERT INTO vault_set_conflicts
+    (kind, vault_media_id, season_number, episode_number, lang_iso2, variant,
+     group_uuid, track_id, detail)
+SELECT 'duplicate_member', vault_media_id, season_number, episode_number,
+       lang_iso2, variant, group_uuid, id,
+       'pre-0017 duplicate member; kept as legacy and excluded from set reuse'
+  FROM audio_tracks WHERE set_id IS NULL;
+```
+
+The migration test must seed a legacy DB with (a) two groups for one title and
+the same language, (b) one mixed group with two queue ids, and (c) a clean
+group. It asserts the winner, the conflict rows, the unique index, and that no
+file path or digest changed.
+
+## State model (AGENTS.md)
+
+One owner: `backend/internal/store/vault_sets.go`.
+
+```go
+type VaultSetState string
+
+const (
+    VaultSetActive         VaultSetState = "active"
+    VaultSetInstalling     VaultSetState = "installing"
+    VaultSetRetiring       VaultSetState = "retiring"
+    VaultSetSuperseded     VaultSetState = "superseded"
+    VaultSetNeedsAttention VaultSetState = "needs_attention"
+)
+```
+
+Transition table (creation is not a transition: a new set is created `active`
+for an ordinary archive or `installing` for an upgrade):
+
+| From | Legal to |
+|---|---|
+| `active` | `retiring`, `superseded` |
+| `installing` | `active`, `superseded`, `needs_attention` |
+| `retiring` | `active`, `superseded`, `needs_attention` |
+| `needs_attention` | `active`, `superseded` |
+| `superseded` | — terminal |
+
+`active -> retiring -> active` is the compensation path when an upgrade fails
+before any member is moved. `installing -> superseded` is an abandoned new set.
+`retiring -> superseded` is the completed old set. `needs_attention` is
+terminal until an operator action supplies evidence for one of its two exits.
+
+`CanTransitionVaultSet(from, to)` is a table test: every legal move and a
+sample of illegal ones (self, unknown, `superseded -> *`, `installing ->
+retiring`, `active -> installing`). `vaultSetMoveClause(to)` derives the SQL
+`WHERE state IN (...)` from the same table; every status write goes through
+`Store.TransitionVaultSet`.
+
+## Contracts touched
+
+| Contract | Change |
+|---|---|
+| DB | `vault_sets`, `audio_tracks.set_id`, unique active-member index, `vault_set_conflicts`, `vault_retirements`, `import_queue.replace_set_id`, `import_queue.retire_unsupplied`. New migration 0017 only. |
+| `store.VaultTrackRecord` / `VaultTrackListing` | add `SetID`, and listing exposes `SetGroupUUID`, `SetState`, `SetDonorLabel`. |
+| `store.SiblingVaultTracks` | becomes set-scoped: `SiblingVaultTracks(ctx, setID, excludeTrackID)`, joining `vault_sets` and requiring `state='active'`; never accepts a `group_uuid` from a caller. |
+| `store.ImportApproval` | add `ReplaceSetID int64`, `RetireUnsupplied bool`; multiple `ReplaceVaultTrackID` entries are legal only when all belong to that set. |
+| `store.ImportExtractionJob` | add `ReplaceSetID`, `RetireUnsupplied`. |
+| `store.VaultTrackUpdate` / `VaultReplacementDetail` | add `NewSetID`, `NewGroupUUID`; completion updates `set_id` and `group_uuid` under the old-set guard. |
+| `vault.Request` | add `ReplaceSetID`; `SetID` is required for a new track and is written to `audio_tracks.set_id`. |
+| `GET /api/vault` | `items[]` add `set_id` (number or null), `set_group_uuid`, `set_state`, `set_donor`. No removal of existing fields. |
+| `GET /api/vault/sets` | read-only list of sets with members, state, donor label, mixed flag. |
+| `GET /api/vault/sets/anomalies` | read-only report of `mixed_group` and legacy/duplicate conflicts. No apply route; no writes. |
+| `GET /api/queue/{id}/upgrade` | add `set`: `{set_id, state, members[], proposed[], missing[], complete, policy}`. Existing `old`/`new` keep the clicked member for compatibility. |
+| `POST /api/queue/{id}/upgrade` | body adds `retire_missing` (bool). A partial preview answers 409 naming the missing member unless `retire_missing` is true or `vault.options.replace_partial_set` is true. Canvas hash binds every member and the flag. |
+| `PUT /api/settings` with `vault.options` | new section `{replace_partial_set: bool}`; default `false`; strict decode; no secrets. |
+
+## Phases
+
+Each phase is one coder unit: branch from `main`, TDD, one conventional commit
+(or a small commit series) and a PR. P0a/P0b are orchestrator-owned and land
+first; coders do not edit them.
+
+### P0a — protected vocabulary and ADR amendment (orchestrator)
+
+Branch: orchestrator-managed. Files: `GLOSSARY.md`, ADR-0015, ADR-0026 or a new
+ADR. Adds **Vault Set**, defines retirement as replacement, records the
+opt-in exception. No code. Exit: owner review; the words match P0b/P5.
+
+### P0b — migration 0017 (orchestrator)
+
+Branch: orchestrator-managed. File:
+`backend/internal/store/migrations/0017_vault_sets.sql` plus a migration test
+under `backend/internal/store/` (test is not protected). Implements the exact
+schema and backfill above. Exit:
+`cd backend && go test ./internal/store -run 'Migration|VaultSet' && go test ./internal/store`.
+Also assert `backend/schema.sql` is byte-identical to 0001.
+
+### P1 — store set domain and transition table
+
+Branch: `feat/262-vault-set-model`.
+Files: `backend/internal/store/vault_sets.go` (new),
+`backend/internal/store/vault_sets_test.go` (new),
+`backend/internal/store/vault_tracks.go` (read `set_id`).
+
+Adds the typed states, transition table, `CanTransitionVaultSet`,
+`vaultSetMoveClause`, `CreateVaultSet` (only `active`/`installing`),
+`VaultSetByID`, `VaultSetByGroupUUID`, `VaultSetMembers`,
+`TransitionVaultSet` (guarded SQL), and set listing. New writes still omit
+`set_id` in this phase; the nullable column keeps the tree green.
+Exit: `cd backend && go test ./internal/store -run 'VaultSet|Migration' && go test ./internal/store`.
+
+### P2 — every archive writes one set
+
+Branch: `feat/262-vault-set-ingest`.
+Files: `backend/internal/store/vault_tracks.go`,
+`backend/internal/store/vault_sets.go`, `backend/internal/vault/pipeline.go`,
+`backend/internal/vault/pipeline_test.go`, `backend/cmd/dubarr/main.go`,
+`backend/cmd/dubarr/wiring_test.go`, test fakes in `vault/reconcile_test.go`.
+
+- `newVaultHook` creates exactly one set per extraction job (ordinary archive:
+  `active`) and passes its id and one group UUID to every `writer.Write`.
+- `RecordVaultTrack` requires a set id and a member key; a second active member
+  for the same key is refused with a typed `ErrVaultSetMemberExists` naming the
+  language and variant, before the file is copied.
+- `ListVaultTracks` joins the set state and donor label; legacy `set_id NULL`
+  rows are marked `legacy`.
+- `VaultTracksForTarget` keeps only active-set members; legacy duplicates never
+  become reuse/upgrade candidates.
+Exit: `cd backend && go test ./internal/vault ./internal/store ./cmd/dubarr`.
+
+### P3 — retire a member to the Vault Trash with an audit row
+
+Branch: `feat/262-vault-retire-to-trash`.
+Files: `backend/internal/store/vault_retirements.go` (new),
+`backend/internal/store/vault_retirements_test.go` (new),
+`backend/internal/vault/pipeline.go` (`RetireTrack`), `backend/internal/vault/pipeline_test.go`.
+
+`RetireTrack` verifies the stored identity/digest, hard-links or moves the file
+to `.trash/` using `naming.TrashPath`, inserts the `vault_retirements` row and
+deletes the `audio_tracks` row in one DB transaction, then removes the original
+destination. On a DB failure the trash link is removed and the original stays.
+If the retired row was the set's last member, `TransitionVaultSet` moves the set
+to `superseded`. Nothing is purged.
+Exit: `cd backend && go test ./internal/vault ./internal/store -run 'Retire|VaultSet'`.
+
+### P4a — writer and reconciliation move a row between sets
+
+Branch: `feat/262-set-replacement-primitives`.
+Files: `backend/internal/vault/pipeline.go`, `backend/internal/vault/reconcile.go`,
+`backend/internal/store/vault_replacements.go`,
+`backend/internal/vault/pipeline_test.go`, `backend/internal/vault/reconcile_test.go`.
+
+- `Request.ReplaceSetID` verifies the old row belongs to that set.
+- `CompleteVaultReplacement` gains `NewSetID`/`NewGroupUUID`, guarded by
+  `WHERE id = ? AND sha256 = ? AND set_id = ?`; the row's `group_uuid` and
+  `set_id` move in the same transaction as the digest metadata.
+- `VaultReplacementDetail` carries the new set/group so boot reconciliation can
+  finish a swap that crashed after the rename. A zero value preserves the old
+  set/group for pre-0017 prepared rows.
+- Multiple replacement rows are allowed, each still one track and one audit.
+Exit: `cd backend && go test ./internal/vault ./internal/store -run 'Replacement|VaultSet'`.
+
+### P4b — whole-set upgrade preview and apply
+
+Branch: `feat/262-whole-set-upgrade`.
+Files: `backend/internal/store/import_queue.go`,
+`backend/internal/store/import_queue_extraction_test.go`,
+`backend/internal/queue/queue.go`, `backend/internal/queue/upgrade_test.go`,
+`backend/cmd/dubarr/main.go`, `backend/cmd/dubarr/wiring_test.go`.
+
+- `upgradePreviewFor` loads the clicked member's set, all its members, and the
+  donor's decisions. It returns `members`, `proposed`, `missing`, `complete`,
+  `policy`. A proposed member whose key is active in a *different* set is a 409
+  naming that set; no merge.
+- The preview hash covers the set id, every member id/digest, every proposed
+  stream index/language/variant, the missing list and donor stamp.
+- `ApproveImportCandidate` records one selection per proposed track (multiple
+  `ReplaceVaultTrackID` values allowed when all belong to `ReplaceSetID`), plus
+  `ReplaceSetID` and `RetireUnsupplied`.
+- The hook creates a new `installing` set with the new group UUID, writes every
+  proposed track into it (replacement for old members; new archive for a new
+  language), retires every old member the donor does not supply when allowed,
+  then `retiring -> superseded` and `installing -> active`. A compensated
+  early failure returns the old set to `active`; an unprovable partial failure
+  leaves both sets `needs_attention`.
+- Archive-only upgrades (target already has the language) still complete the set
+  transitions before the hook returns.
+Exit: `cd backend && go test ./internal/queue ./internal/vault ./internal/store ./cmd/dubarr`.
+
+### P5 — partial-donor policy and opt-in setting
+
+Branch: `feat/262-partial-donor-policy`.
+Files: `backend/internal/settings/settings.go`,
+`backend/internal/settings/settings_test.go`,
+`backend/internal/settings/seed_test.go`, `backend/internal/queue/queue.go`,
+`backend/internal/queue/automatch.go`, `backend/internal/queue/upgrade_test.go`,
+`backend/internal/queue/automatch_test.go`.
+
+Adds `vault.options` (`replace_partial_set`, default `false`, strict decode,
+seeded false for both fresh and upgraded installs). Manual apply:
+`retire_missing=false` and a non-empty `missing` list is a 409 that names every
+missing member; `retire_missing=true` records `RetireUnsupplied`. Automatic
+gate: a complete set approves as today; a partial set stays `pending_approval`
+unless the setting is true, in which case it approves with
+`RetireUnsupplied=true` and `AutoAccepted=true`. The `AutoAccepted` badge still
+marks the row. Exit: `cd backend && go test ./internal/queue ./internal/settings`.
+
+### P6 — sync never stages a cross-set reference
+
+Branch: `fix/262-sync-cross-set-reference`.
+Files: `backend/internal/store/sync_jobs.go`,
+`backend/internal/store/sync_jobs_test.go`,
+`backend/internal/syncjob/syncjob.go`, `backend/internal/syncjob/syncjob_test.go`,
+`backend/internal/acceptance/measure_sync_test.go` (signature only).
+
+`SiblingVaultTracks` takes the target's `set_id` (not a caller-supplied
+`group_uuid`), joins `vault_sets`, and returns only `state='active'` members of
+that same set. `runAnalysis` reads the target's set state first: a target in
+`retiring`, `installing`, `needs_attention` or `superseded` refuses analysis
+with a clear job error rather than staging a stale anchor. Table tests cover:
+same-set sibling staged; cross-set row never staged; legacy `set_id NULL` never
+staged; inactive target set refused.
+
+Exit: `cd backend && go test ./internal/store ./internal/syncjob -run 'Sibling|Reference|VaultSet'`
+and, if the acceptance fixture is available,
+`cd backend && go test ./internal/acceptance -run 'MeasureSync'`.
+
+### P7 — explicit mixed-set and legacy report
+
+Branch: `feat/262-vault-set-report`.
+Files: `backend/internal/store/vault_sets.go`,
+`backend/internal/store/vault_sets_test.go`, `backend/internal/vaultapi/vault.go`,
+`backend/internal/vaultapi/vault_test.go`.
+
+Adds read-only routes:
+
+- `GET /api/vault/sets`: sets with members, state, donor label, and a computed
+  `mixed` flag (distinct `import_queue_id` or `source_release_name` > 1).
+- `GET /api/vault/sets/anomalies`: `vault_set_conflicts` plus computed mixed
+  sets, with the file path each row still holds.
+
+No UPDATE, no apply route, no automatic rewrite. A test seeds a mixed set and a
+duplicate loser, calls both routes, and asserts the DB rows are unchanged.
+Exit: `cd backend && go test ./internal/vaultapi ./internal/store`.
+
+### P8 — vault UI: group by set, whole-set preview, setting
+
+Branch: `feat/262-vault-set-ui`.
+Files: `frontend/src/lib/api.ts`, `frontend/src/lib/vault.ts`,
+`frontend/src/lib/settings-sections.ts`, `frontend/src/lib/settings-help.ts`,
+`frontend/src/lib/defaults.ts`,
+`frontend/src/components/vault/TrackGroups.tsx`,
+`frontend/src/components/VaultOptionsSettings.tsx` (new) or inline in
+`frontend/src/pages/Settings.tsx`, `frontend/src/pages/Donors.tsx`,
+`frontend/src/pages/Vault.tsx`, `frontend/src/test/donors.test.tsx`,
+`frontend/src/test/vault-*.test.tsx`, `backend/web/**`.
+
+- Vault list groups rows by set within a folder, with the donor label, set
+  state, member count, and a separate `Legacy / unset` group for `set_id NULL`.
+- Upgrade preview lists all set members, the proposed donor track for each, and
+  a named missing list. A partial donor gets two explicit choices: “Replace the
+  whole set and retire the missing member” (sends `retire_missing: true`) or
+  cancel/keep the current set. No mixed-set option.
+- Settings gains the `vault.options.replace_partial_set` toggle with the
+  default-off explanation.
+- `backend/web/**` is regenerated by `npm run build` and committed.
+
+**Verification limitation:** this host has no `node`/`npm`/`pnpm`
+(`.opencode/TOOLBOX.md`, probed 2026-12-01). The coder cannot run `npm run lint`,
+`npm test`, `npm run build`, or emit `backend/web`. Do not claim a local green
+frontend. The exit criterion is the CI frontend job (`npm ci`, lint, test,
+build, committed-bundle check) plus the regenerated bundle produced on a
+node-capable machine. If no such machine is available, land P1–P7 and P9 first
+and make P8 a follow-up PR; do not hand-edit `backend/web`.
+
+### P9 — acceptance and regression pins
+
+Branch: `test/262-vault-set-acceptance`.
+Files: `backend/internal/acceptance/vault_set_test.go` (new), plus the table
+tests from P1/P6 if any assertion is still missing.
+
+One store/vault-level acceptance test with temporary vault and work directories
+(no media fixture required; the writer hashes bytes):
+
+1. approve donor A with English+Polish; assert one active set, one group, two
+   members;
+2. preview and apply donor B with both languages; assert one new set, one new
+   group, both rows moved, both old files in `.trash`, one
+   `vault_replacements` audit per member, old set `superseded`;
+3. seed donor C with Polish only; assert default 409 naming `English`, then
+   apply with `retire_missing=true` and assert English in
+   `vault_retirements` and `.trash`, Polish moved, no mixed set;
+4. seed a mixed group and a duplicate member directly in SQL; assert the P7
+   report lists both and no row changed;
+5. run `SiblingVaultTracks` for a cross-set member and assert zero references.
+
+Exit: `cd backend && go test ./internal/acceptance -run 'VaultSet'`.
+
+## Edge cases
+
+| Case | Behaviour |
+|---|---|
+| Donor supplies every current member | New set, old set `superseded`; every old row moves; one audit per member. |
+| Donor supplies a subset | 409 naming each missing member by language/variant; explicit `retire_missing` moves them to Trash with `vault_retirements`; no silent gap. |
+| Donor supplies a language absent from the set | It is a new member of the new set; it does not trigger a missing-member refusal. |
+| Proposed language is active in another set | 409 naming the other set; no merge, no automatic retirement of a set the operator did not preview. |
+| Two members differ only by variant | Distinct member keys; a donor that supplies one variant does not replace the other; the other is reported missing unless the donor supplies it. |
+| Archive-only upgrade (target already has the language) | Still completes set replacement/retirement before the hook returns. |
+| New donor for an existing language outside the upgrade route | Refused by `ErrVaultSetMemberExists` before any file copy. |
+| Upgrade fails before the first write | Old set returns `retiring -> active`; new `installing` set is abandoned/superseded. |
+| Upgrade fails after some writes | Both sets `needs_attention`; sync refuses both; the report names them. Reconciliation may finish only provable forward swaps. |
+| Target row belongs to a `retiring`/`needs_attention` set | Analysis refuses; no stale reference. |
+| Legacy duplicate row (`set_id NULL`) | Listing shows it in the Legacy group; never reused, upgraded, or staged. |
+| Media row deleted | `vault_sets` cascades; audit rows keep text paths and `track_id` becomes NULL. |
+| Movie `season_number`/`episode_number` NULL | `COALESCE(...,-1)` in the index makes NULLs equal, as intended. |
+| Empty/unknown set id in API | 404/400, never a write. |
+
+## Acceptance criteria mapping
+
+| Issue acceptance | Phase |
+|---|---|
+| Whole-set upgrade replaces every member: one group, one donor, preview lists all, audit rows for all | P4a, P4b, P5, P9 |
+| Partial donor does what policy says, names missing member, no mixed set | P5, P9 |
+| Retired reference in Vault Trash with audit row keeping the path | P3, P9 |
+| Sync never stages a cross-set sibling; table test proves legal/illegal moves | P1, P6 |
+| Existing mixed sets reported by explicit previewed action, nothing rewritten | P7, P9 |
+| One active member per language+variant enforced by DB | P0b, P2 |
+| Vault list groups by set, upgrade preview shows the whole set | P8 |
+
+## Test plan (exact commands)
+
+Backend, per phase:
+
+```sh
+cd backend
+go test ./internal/store -run 'VaultSet|Migration'
+go test ./internal/store
+go test ./internal/vault -run 'Retire|Replacement|VaultSet'
+go test ./internal/vault
+go test ./internal/queue -run 'Upgrade|AutoAccept|Partial'
+go test ./internal/queue
+go test ./internal/settings
+go test ./internal/syncjob -run 'Sibling|Reference'
+go test ./internal/syncjob
+go test ./internal/vaultapi
+go test ./internal/acceptance -run 'VaultSet'
+```
+
+Full backend gate before any PR:
+
+```sh
+cd backend
+go build ./cmd/dubarr
+go test ./...
+go vet ./...
+```
+
+Frontend (CI or a node-capable host only; not this machine):
+
+```sh
+cd frontend
+npm ci --no-audit --no-fund
+npm run lint
+npm test
+npm run build          # must regenerate backend/web
+```
+
+Migration-specific check (P0b, repeat after any schema-adjacent change):
+
+```sh
+cd backend
+go test ./internal/store -run 'TestSchemaSQLMirrorsMigration|Migration'
+```
+
+No `DUBARR_PARITY=1` run is needed: nothing in this change touches windowed
+decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
+
+## Out of scope (explicit)
+
+- #261 (compress reference-only tracks), #254/#255 (fallback references),
+  #248/#249 (piecewise work).
+- Re-muxing targets that carry audio from the superseded set; ADR-0017 owns the
+  re-apply, and the preview only lists affected targets.
+- A repair/apply workflow for legacy mixed sets or duplicate losers; P7 reports
+  only.
+- Vault Trash purge.
+- Donor variant inference, edition/orphan columns (ADR-0015’s unbuilt half).
+- Any Windows path or script.
+- Any edit to `backend/schema.sql`, 0001–0016, `AGENTS.md`, `VISION.md`,
+  `GLOSSARY.md`, `docs/adr/**`, `LICENSE`.
+
+## Risks
+
+1. **Protected-document conflict.** Operator decision 2 contradicts the current
+   “auto-accept never performs a replacement” rule. P0a must land first; P5 is
+   blocked otherwise.
+2. **Migration duplicate policy.** The winner-by-highest-id rule means a
+   pre-existing duplicate row becomes legacy and unusable. That is deliberate
+   (no silent file move), but the owner should see the count before release.
+   P0b’s test must prove the unique index can be created on a dirty DB.
+3. **Set-level crash recovery.** Per-track `vault_replacements` reconciliation
+   already proves a single swap; a set can still end in `needs_attention`. The
+   plan does not invent automatic repair beyond the provable forward case.
+4. **Frontend cannot be verified here.** P8 is source-only on this host; the
+   committed `backend/web` bundle is produced elsewhere. CI is the only
+   authority.
+5. **Multiple active sets with disjoint keys.** The plan permits them. If the
+   owner meant one active set per title, the unique index and P6/P8 grouping
+   change; P4’s collision refusal becomes a title-level refusal instead.

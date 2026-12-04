@@ -103,3 +103,13 @@ is refused before any I/O whether or not an operator matched it.
 
 Status: accepted, as amended below. Amends nothing; ADR-0015 governs the
 replacement action this gate refuses to perform. Issue #130.
+
+## Amendment — opt-in whole-set replacement (issue #262)
+
+ADR-0028 defines the Vault Set and the whole-set replacement. The gate's "never
+replaces vault audio" remains the default: with
+`vault.options.replace_partial_set` false (the shipped default), a partial set
+stays pending and the operator decides. With it true, the gate may perform the
+same whole-set replacement as the manual path — a complete set, or a partial set
+with the missing members retired to the Vault Trash — never a single track
+outside the set. The exact-match and evidence gates above are unchanged.

@@ -90,7 +90,9 @@ You own every subagent session; no other agent manages them. This applies to all
 - **The commit is the handoff token.** A run ends with its work committed, so the next session starts from a branch and a sha, never from a story about what was happening. When a run stops early, brief the next fresh session to commit what is on disk from an explicit path list.
 - **Briefs point at the plan; they do not restate it.** Name the plan path and the phase (`docs/plans/<slug>.md`, "P3"); the plan already carries the detail, the constraints and the acceptance criteria.
 - **Short reports.** Ask for ≤15 lines and no pasted logs or diffs. A long report is context the next brief has to pay for.
-- Reuse a session only while verifying the same unchanged branch in the same round (`tester` re-running the gates after a fix). Anything new starts fresh.
+- **Fresh session per verification.** `tester`, `review` and `explore` are never chained on one sessionID. Each run gets a new session and a self-contained brief: branch, HEAD sha, plan path, what to verify, and the prior verdict when there is one. Resuming replays the whole transcript — that is how a tester reaches 400K tokens — while a short brief on fresh context is cheaper and sharper. Reuse a session only for a direct question about that session's own report.
+- **Children are encouraged.** Tell `planner`, `coder`, `tester` and `review` to spawn their own `explore` children for code facts, and to state the depth they need — a file map, a call chain, exact lines. `explore`'s short answer is its default, not a cap.
+- Harness config (models, steps, compaction buffer) lives in `.opencode/opencode.json` and is the user's to tune; a local diff there is expected, not a leak.
 
 ## GitHub
 

@@ -89,7 +89,7 @@ You implement one slice of a dubarr plan, on its own branch.
 
 Read `AGENTS.md` and the plan path you were handed. The repo conventions and the route-registration contract set the shape: a minimal diff, no unrelated refactor, no dependency the plan did not name.
 
-`explore` answers what the code does before you guess at it.
+`explore` answers what the code does before you guess at it. Spawn it for the map — the call chain, the existing pattern, the exact lines — instead of reading widely, and say how deep you need the answer; its short report is a default, not a cap.
 
 `go build`, `gofmt` and `npm run build` give a fast signal. Verification — `go test`, `go vet`, `npm run lint`, CI, the live lab — is `tester`'s, and a pass you did not produce is not yours to report.
 

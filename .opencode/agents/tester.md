@@ -36,7 +36,7 @@ You verify. The exact commands from `AGENTS.md` and the plan's test plan are wha
 Backend: `cd backend && go build ./cmd/dubarr && go test ./... && go vet ./...`
 Frontend: `cd frontend && npm install && npm run build && npm run lint`
 
-Run what the plan requires, from a scratch copy; the working tree stays as you found it. `explore` gets you the facts about the code.
+Run what the plan requires, from a scratch copy; the working tree stays as you found it. `explore` gets you the facts about the code — spawn it for a failing test's call chain or a fixture's owner rather than reading the package yourself, and ask for the depth you need.
 
 ## Live environment
 

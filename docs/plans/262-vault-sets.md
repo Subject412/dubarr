@@ -227,8 +227,11 @@ The migration is deterministic and never moves or rewrites audio bytes:
    `vault_media_id`, `COALESCE(season_number, -1)` or
    `COALESCE(episode_number, -1)` gets a `mixed_group` conflict row with detail
    "pre-0017 group spans more than one donor job, release, title or episode;
-   review and re-extract". The set stays `active`; no row and no file is
-   touched. The report in P7 shows it.
+   review and re-extract". Queue/release-only mixing stays `active`; a crossing
+   of `vault_media_id`, season or episode also moves the set to
+   `needs_attention`, so it can never supply a reference. The member-less
+   `superseded` rule (3a) runs first and is unaffected; no row and no file is
+   moved. The report in P7 shows all of it.
 5. Then create the unique member index. It covers only `set_id IS NOT NULL`, so
    step 2's losers cannot make the migration fail.
 
@@ -276,9 +279,10 @@ SELECT 'duplicate_member', vault_media_id, season_number, episode_number,
 ```
 
 The migration test must seed a legacy DB with (a) two groups for one title and
-the same language, (b) one mixed group with two queue ids, and (c) a clean
-group. It asserts the winner, the conflict rows, the unique index, and that no
-file path or digest changed.
+the same language, (b) one mixed group with two queue ids, (c) a clean group,
+and (d) one group crossing a title or episode (asserted `needs_attention` while
+its `mixed_group` row is still written). It asserts the winner, the conflict
+rows, the unique index, and that no file path or digest changed.
 
 ## State model (AGENTS.md)
 
@@ -512,7 +516,9 @@ Files: `backend/internal/store/vault_sets.go`,
 Adds read-only routes:
 
 - `GET /api/vault/sets`: sets with members, state, donor label, and a computed
-  `mixed` flag (distinct `import_queue_id` or `source_release_name` > 1).
+  `mixed` flag over all five dimensions (`import_queue_id`,
+  `source_release_name`, `vault_media_id`, season, episode). `state` is exposed
+  so a `needs_attention` title/episode crossing is visible.
 - `GET /api/vault/sets/anomalies`: `vault_set_conflicts` plus computed mixed
   sets, with the file path each row still holds.
 

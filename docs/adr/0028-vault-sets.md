@@ -11,15 +11,15 @@ group. The vault then claims a sibling relationship that no longer exists, and
 sync can correlate against a broken bridge.
 
 The same gap appears in the other direction: nothing prevents a second row for
-the same media, language and variant, so two donors can drift into two
-half-sets.
+the same media, season, episode, language and variant, so two donors can drift
+into two half-sets.
 
 ## Decision
 
 A donor's extracted tracks are one **Vault Set**: the unit of extraction,
 replacement and reference selection.
 
-- **One member per media + language + variant.** The member key is
+- **One member per media, season, episode, language and variant.** The member key is
   `(vault_media_id, season_number, episode_number, lang_iso2, variant)`, with
   NULL season/episode treated as equal. The database enforces at most one
   member per key across every set, in any state; a new donor that supplies an
@@ -43,7 +43,8 @@ replacement and reference selection.
   set is not active refuses analysis rather than using a stale anchor.
 - **Existing mixed sets are reported, never rewritten.** A read-only report
   lists duplicate members, mixed groups and legacy rows; resolving one is an
-  explicit operator action.
+  explicit operator action. A group that crosses a title or an episode is also
+  marked `needs_attention`, so it can never supply a timing reference.
 
 The set states are `active`, `installing`, `retiring`, `superseded` and
 `needs_attention`, with one transition table and one guarded transition

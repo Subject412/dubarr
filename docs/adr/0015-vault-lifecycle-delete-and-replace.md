@@ -102,9 +102,9 @@ description of the schema:
 
 ## Amendment (2026-12-04, issue #262)
 
-ADR-0028 makes replacement a **Vault Set** operation. The track row and its
-identity still survive, but the row moves to the new set and group, and every
+ADR-0028 makes replacement a **Vault Set** operation. A supplied member's row
+and identity survive, but the row moves to the new set and group, and every
 member the new donor does not supply is retired to the Vault Trash with an audit
-row. A partial donor is refused by default; the opt-in
-`vault.options.replace_partial_set` permits the automatic whole-set replacement.
-This section supersedes the per-track wording above where the two disagree.
+row. The operator chooses whether to replace the whole set or keep the current
+one; nothing is replaced automatically. This section supersedes the per-track
+wording above where the two disagree.

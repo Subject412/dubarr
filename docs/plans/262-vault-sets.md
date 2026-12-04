@@ -1,11 +1,13 @@
 # Vault sets: one donor, one replacement unit (#262)
 
-Status: plan only. No code written.
+Status: P0a/P0b landed on `feat/262-vault-sets-p0` (protected documents, migration
+0017, backfill, schema/backfill tests). P1–P9 are plan only; no code written.
 Date: 2026-12-04
-Authority: `AGENTS.md` (state modelling, TDD, protected files), `VISION.md`
-(data-safety invariants), `GLOSSARY.md` (Donor Group, Vault Trash, Vault
+Authority: `VISION.md` (data-safety invariants: nothing overwritten without an
+explicit, previewed operator decision), `AGENTS.md` (state modelling, TDD,
+protected files), `GLOSSARY.md` (Vault Set, Donor Group, Vault Trash, Vault
 Replacement), ADR-0015 (vault replacement/removal), ADR-0016 (Linux only),
-ADR-0026 (auto-accept posture), issue #262.
+ADR-0026 (auto-accept posture, unchanged), ADR-0028 (vault sets), issue #262.
 
 Protected files (`AGENTS.md`, `VISION.md`, `GLOSSARY.md`, `docs/adr/**`,
 `LICENSE`, applied migrations, `backend/schema.sql`) are not edited by a coder.
@@ -24,8 +26,9 @@ rows that happen to share `group_uuid`. An upgrade replaces the set as a unit:
 - a partial donor is refused by default with the missing member named; the
   operator can explicitly replace the set and retire the gap, or keep the
   current set;
-- an opt-in setting permits the same whole-set replacement in the automatic
-  path, with the default off;
+- replacement is operator-initiated and previewed; there is no automatic or
+  setting-driven whole-set path, and a partial donor always waits for the
+  operator;
 - sync stages references only from the target track's own active set;
 - pre-existing mixed sets are reported by a read-only, previewed operator
   action, never rewritten automatically.
@@ -42,10 +45,12 @@ rows that happen to share `group_uuid`. An upgrade replaces the set as a unit:
 - A full repair/apply UI for legacy mixed sets. The issue asks for a report.
 - Variant inference from donors. A donor track maps to a set member only when
   `(language, variant)` matches; a variant-only member is reported missing.
+- Any `vault.options` setting, any auto-accept change, or any automatic
+  whole-set replacement. `VISION.md` keeps replacement operator-initiated.
 
 ## Interpretation and settled decisions
 
-Operator decisions from the issue are taken as settled. The plan makes three
+Operator decisions from the issue are taken as settled. The plan makes four
 implementation choices explicit because the issue leaves them at the schema
 edge:
 
@@ -66,14 +71,17 @@ edge:
    into the new set; unsupplied members are retired; then the old set becomes
    `superseded` and the new one `active`. A failure leaves both sets
    `needs_attention`, never silently mixed.
+4. **Replacement is operator-only.** The automatic gate is unchanged: it never
+   replaces vault audio, with or without a setting. A partial donor waits for
+   the operator, who either replaces the whole set with `retire_missing` or
+   keeps the current set. `VISION.md`'s data-safety invariants outrank any
+   convenience exception.
 
 ### Open questions for the owner
 
 These are named rather than guessed. The phases below assume the answer shown;
 if the owner answers differently, phases 1 and 4 change, not the rest.
 
-- Is `vault.options.replace_partial_set` (boolean, default `false`) the right
-  name and default for the opt-in zero-touch policy?
 - When a proposed donor member collides with a member owned by a **different**
   active set, the plan refuses with a 409 naming the other set rather than
   merging two sets. Confirm that no automatic merge is wanted.
@@ -83,37 +91,29 @@ if the owner answers differently, phases 1 and 4 change, not the rest.
   `vault_replacements` machinery) and marks the set-level operation
   `needs_attention` only when it cannot prove the state.
 
-## Document prerequisite (protected; orchestrator)
+## Document prerequisite (protected; P0a landed)
 
-`AGENTS.md` outranks the ADRs, and its "Vault write-once against the pipeline"
-and "Donor auto-approval is gated" bullets still say auto-accept never replaces
-vault audio. Both must name the opt-in whole-set path and the two gates it
-reshapes: the vault-missing gate becomes "the donor's own active set holds every
-wanted track", and the exactly-one-wanted-track gate becomes "they all belong to
-that one set".
+P0a landed on `feat/262-vault-sets-p0`: it records the set model with **no**
+auto-accept exception. `AGENTS.md` needs no exception — its "Vault write-once
+against the pipeline" and "Donor auto-approval is gated" bullets keep
+auto-accept away from vault audio and call replacement operator-initiated. The
+landed wording covers:
 
-Before P0a, `GLOSSARY.md` said a Vault Replacement is “Auto-accept never
-performs one” and ADR-0026 defined the auto-accept gate with no automatic
-replacement. P0a has amended both for operator decision 2's opt-in automatic
-whole-set replacement; the amended wording must cover:
-
-- `AGENTS.md`: the "Vault write-once against the pipeline" and "Donor
-  auto-approval is gated" bullets both name the opt-in whole-set path and the
-  two gates it reshapes, rather than only "auto-accept never replaces a single
-  vault track".
+- `AGENTS.md`: the two bullets are consistent with replacement being
+  operator-initiated and previewed; no opt-in path is named because there is
+  none.
 - `docs/adr/0015-vault-lifecycle-delete-and-replace.md`: the replacement unit
   is a Vault Set; retirement of an unsupplied member is part of replacement;
   the per-member audit and set states are defined.
-- `GLOSSARY.md`: add **Vault Set**; mark **Donor Group** as the historical
-  `group_uuid` term; state the opt-in auto-replacement exception.
-- `docs/adr/0026-donor-auto-accept.md` (or a new ADR): the gate may take a
-  whole-set replacement only when `vault.options.replace_partial_set` is true.
-  The amendment must name the two gates it replaces — vault-missing becomes "the
-  donor's own active set holds every wanted track", exactly-one-wanted-track
-  becomes "they all belong to that one set" — rather than claiming the gate is
-  unchanged. A partial set stays pending otherwise.
+- `GLOSSARY.md`: **Vault Set** is added; **Donor Group** is marked as the
+  historical `group_uuid` term; a Vault Replacement stays operator-initiated.
+- `docs/adr/0028-vault-sets.md`: records the set model and the operator-only
+  replacement.
+- `docs/adr/0026-donor-auto-accept.md`: unchanged. The gate still refuses any
+  replacement; a partial set stays pending.
 
-No coder may make this edit. Without it, P5 contradicts protected documents.
+No coder may make these edits. `VISION.md` is untouched, and P5 records that the
+gate is unchanged rather than amending it.
 
 ## Database contract (migration 0017, orchestrator-owned)
 
@@ -198,8 +198,8 @@ CREATE INDEX IF NOT EXISTS idx_vault_retirements_set
 CREATE INDEX IF NOT EXISTS idx_vault_retirements_track
     ON vault_retirements(track_id);
 
--- Durable approval intent for a whole-set upgrade. Without these columns the
--- extraction worker would have to infer the set from JSON.
+-- Durable operator approval intent for a whole-set upgrade. Without these
+-- columns the extraction worker would have to infer the set from JSON.
 ALTER TABLE import_queue ADD COLUMN replace_set_id INTEGER
     REFERENCES vault_sets(id) ON DELETE SET NULL;
 ALTER TABLE import_queue ADD COLUMN retire_unsupplied BOOLEAN NOT NULL DEFAULT 0;
@@ -316,7 +316,7 @@ retiring`, `active -> installing`). `vaultSetMoveClause(to)` derives the SQL
 
 | Contract | Change |
 |---|---|
-| DB | `vault_sets`, `audio_tracks.set_id`, unique active-member index, `vault_set_conflicts`, `vault_retirements`, `import_queue.replace_set_id`, `import_queue.retire_unsupplied`. New migration 0017 only. |
+| DB | `vault_sets`, `audio_tracks.set_id`, unique member-per-key index across all set states, `vault_set_conflicts`, `vault_retirements`, `import_queue.replace_set_id`, `import_queue.retire_unsupplied`. New migration 0017 only. |
 | `store.VaultTrackRecord` / `VaultTrackListing` | add `SetID`, and listing exposes `SetGroupUUID`, `SetState`, `SetDonorLabel`. |
 | `store.SiblingVaultTracks` | becomes set-scoped: `SiblingVaultTracks(ctx, setID, excludeTrackID)`, joining `vault_sets` and requiring `state='active'`; never accepts a `group_uuid` from a caller. |
 | `store.ImportApproval` | add `ReplaceSetID int64`, `RetireUnsupplied bool`; multiple `ReplaceVaultTrackID` entries are legal only when all belong to that set. |
@@ -326,31 +326,31 @@ retiring`, `active -> installing`). `vaultSetMoveClause(to)` derives the SQL
 | `GET /api/vault` | `items[]` add `set_id` (number or null), `set_group_uuid`, `set_state`, `set_donor`. No removal of existing fields. |
 | `GET /api/vault/sets` | read-only list of sets with members, state, donor label, mixed flag. |
 | `GET /api/vault/sets/anomalies` | read-only report of `mixed_group` and legacy/duplicate conflicts. No apply route; no writes. |
-| `GET /api/queue/{id}/upgrade` | add `set`: `{set_id, state, members[], proposed[], missing[], complete, policy}`. Existing `old`/`new` keep the clicked member for compatibility. |
-| `POST /api/queue/{id}/upgrade` | body adds `retire_missing` (bool). A partial preview answers 409 naming the missing member unless `retire_missing` is true or `vault.options.replace_partial_set` is true. Canvas hash binds every member and the flag. |
-| `PUT /api/settings` with `vault.options` | new section `{replace_partial_set: bool}`; default `false`; strict decode; no secrets. |
+| `GET /api/queue/{id}/upgrade` | add `set`: `{set_id, state, members[], proposed[], missing[], complete}`. Existing `old`/`new` keep the clicked member for compatibility. |
+| `POST /api/queue/{id}/upgrade` | body adds `retire_missing` (bool), the operator's explicit choice. A partial request answers 409 naming the missing member unless `retire_missing` is true; no setting fallback. Canvas hash binds every member and the flag. |
 
 ## Phases
 
-Each phase is one coder unit: branch from `main`, TDD, one conventional commit
-(or a small commit series) and a PR. P0a/P0b are orchestrator-owned and land
-first; coders do not edit them.
+Each remaining phase is one coder unit: branch from `main`, TDD, one
+conventional commit (or a small commit series) and a PR. P0a/P0b are
+orchestrator-owned and have already landed on `feat/262-vault-sets-p0`; coders
+do not edit them.
 
-### P0a — protected vocabulary and ADR amendment (orchestrator)
+### P0a — protected vocabulary and ADR amendment (orchestrator, landed)
 
-Branch: orchestrator-managed. Files: `AGENTS.md`, `GLOSSARY.md`, ADR-0015,
-ADR-0026 or a new ADR. Adds **Vault Set**, defines retirement as replacement,
-records the opt-in exception and the two gates it reshapes. No code. Exit:
-owner review; the words match P0b/P5.
+Branch: `feat/262-vault-sets-p0`. Files: `AGENTS.md`, `GLOSSARY.md`, ADR-0015,
+ADR-0028. Adds **Vault Set**, defines retirement as replacement, and records
+replacement as operator-initiated with no auto-accept exception. ADR-0026 is
+unchanged. No code. Exit: owner review; the words match P0b/P5. **Landed.**
 
-### P0b — migration 0017 (orchestrator)
+### P0b — migration 0017 (orchestrator, landed)
 
-Branch: orchestrator-managed. File:
-`backend/internal/store/migrations/0017_vault_sets.sql` plus a migration test
-under `backend/internal/store/` (test is not protected). Implements the exact
-schema and backfill above. Exit:
+Branch: `feat/262-vault-sets-p0`. Files:
+`backend/internal/store/migrations/0017_vault_sets.sql` plus
+`backend/internal/store/vault_sets_migration_test.go` (test is not protected).
+Implements the exact schema and backfill above. Exit (passed):
 `cd backend && go test ./internal/store -run 'Migration|VaultSet' && go test ./internal/store`.
-Also assert `backend/schema.sql` is byte-identical to 0001.
+Also asserted `backend/schema.sql` is byte-identical to 0001.
 
 ### P1 — store set domain and transition table
 
@@ -437,9 +437,9 @@ Files: `backend/internal/store/import_queue.go`,
 `backend/cmd/dubarr/main.go`, `backend/cmd/dubarr/wiring_test.go`.
 
 - `upgradePreviewFor` loads the clicked member's set, all its members, and the
-  donor's decisions. It returns `members`, `proposed`, `missing`, `complete`,
-  `policy`. A proposed member whose key is active in a *different* set is a 409
-  naming that set; no merge.
+  donor's decisions. It returns `members`, `proposed`, `missing`, `complete`.
+  A proposed member whose key is active in a *different* set is a 409 naming
+  that set; no merge.
 - The preview hash covers the set id, every member id/digest, every proposed
   stream index/language/variant, the missing list and donor stamp.
 - `ApproveImportCandidate` records one selection per proposed track (multiple
@@ -447,31 +447,32 @@ Files: `backend/internal/store/import_queue.go`,
   `ReplaceSetID` and `RetireUnsupplied`.
 - The hook creates a new `installing` set with the new group UUID, writes every
   proposed track into it (replacement for old members; new archive for a new
-  language), retires every old member the donor does not supply when allowed,
-  then `retiring -> superseded` and `installing -> active`. A compensated
-  early failure returns the old set to `active`; an unprovable partial failure
-  leaves both sets `needs_attention`.
+  language), retires every old member the donor does not supply only when the
+  operator approved `retire_missing`, then `retiring -> superseded` and
+  `installing -> active`. A compensated early failure returns the old set to
+  `active`; an unprovable partial failure leaves both sets `needs_attention`.
 - Archive-only upgrades (target already has the language) still complete the set
   transitions before the hook returns.
 Exit: `cd backend && go test ./internal/queue ./internal/vault ./internal/store ./cmd/dubarr`.
 
-### P5 — partial-donor policy and opt-in setting
+### P5 — no automatic replacement (decision recorded)
 
-Branch: `feat/262-partial-donor-policy`.
-Files: `backend/internal/settings/settings.go`,
-`backend/internal/settings/settings_test.go`,
-`backend/internal/settings/seed_test.go`, `backend/internal/queue/queue.go`,
-`backend/internal/queue/automatch.go`, `backend/internal/queue/upgrade_test.go`,
-`backend/internal/queue/automatch_test.go`.
+No coder unit; the phase id stays so later references remain valid.
 
-Adds `vault.options` (`replace_partial_set`, default `false`, strict decode,
-seeded false for both fresh and upgraded installs). Manual apply:
-`retire_missing=false` and a non-empty `missing` list is a 409 that names every
-missing member; `retire_missing=true` records `RetireUnsupplied`. Automatic
-gate: a complete set approves as today; a partial set stays `pending_approval`
-unless the setting is true, in which case it approves with
-`RetireUnsupplied=true` and `AutoAccepted=true`. The `AutoAccepted` badge still
-marks the row. Exit: `cd backend && go test ./internal/queue ./internal/settings`.
+Operator decision: the automatic whole-set replacement is dropped.
+`VISION.md`'s data-safety invariants — nothing overwritten without an explicit,
+previewed operator decision — outrank the convenience path, so:
+
+- the auto-accept gate is unchanged: it never replaces vault audio, whole set
+  or single track;
+- no `vault.options` section and no `replace_partial_set` setting are added;
+- a partial donor always waits in `pending_approval` for the operator, who
+  either previews and replaces the whole set with `retire_missing=true` or
+  keeps the current set;
+- a complete donor set is approved exactly as today.
+
+No settings files, no automatch change, no new badge. `VISION.md` is not
+touched. Exit: no test transition; P4b/P9 already cover the operator path.
 
 ### P6 — sync never stages a cross-set reference
 
@@ -511,26 +512,22 @@ No UPDATE, no apply route, no automatic rewrite. A test seeds a mixed set and a
 duplicate loser, calls both routes, and asserts the DB rows are unchanged.
 Exit: `cd backend && go test ./internal/vaultapi ./internal/store`.
 
-### P8 — vault UI: group by set, whole-set preview, setting
+### P8 — vault UI: group by set and whole-set operator preview
 
 Branch: `feat/262-vault-set-ui`.
 Files: `frontend/src/lib/api.ts`, `frontend/src/lib/vault.ts`,
-`frontend/src/lib/settings-sections.ts`, `frontend/src/lib/settings-help.ts`,
-`frontend/src/lib/defaults.ts`,
 `frontend/src/components/vault/TrackGroups.tsx`,
-`frontend/src/components/VaultOptionsSettings.tsx` (new) or inline in
-`frontend/src/pages/Settings.tsx`, `frontend/src/pages/Donors.tsx`,
-`frontend/src/pages/Vault.tsx`, `frontend/src/test/donors.test.tsx`,
-`frontend/src/test/vault-*.test.tsx`, `backend/web/**`.
+`frontend/src/pages/Donors.tsx`, `frontend/src/pages/Vault.tsx`,
+`frontend/src/test/donors.test.tsx`, `frontend/src/test/vault-*.test.tsx`,
+`backend/web/**`.
 
 - Vault list groups rows by set within a folder, with the donor label, set
   state, member count, and a separate `Legacy / unset` group for `set_id NULL`.
 - Upgrade preview lists all set members, the proposed donor track for each, and
   a named missing list. A partial donor gets two explicit choices: “Replace the
   whole set and retire the missing member” (sends `retire_missing: true`) or
-  cancel/keep the current set. No mixed-set option.
-- Settings gains the `vault.options.replace_partial_set` toggle with the
-  default-off explanation.
+  keep the current set. No mixed-set option and no settings toggle; replacement
+  is only ever the operator's previewed choice.
 - `backend/web/**` is regenerated by `npm run build` and committed.
 
 **Verification limitation:** this host has no `node`/`npm`/`pnpm`
@@ -570,6 +567,8 @@ Exit: `cd backend && go test ./internal/acceptance -run 'VaultSet'`.
 |---|---|
 | Donor supplies every current member | New set, old set `superseded`; every old row moves; one audit per member. |
 | Donor supplies a subset | 409 naming each missing member by language/variant; explicit `retire_missing` moves them to Trash with `vault_retirements`; no silent gap. |
+| Partial donor in the automatic path | Stays `pending_approval`; the gate never replaces, and there is no setting to opt in. |
+| Operator keeps the current set | No set transition, no file write, no audit row; the import row is unchanged. |
 | Donor supplies a language absent from the set | It is a new member of the new set; it does not trigger a missing-member refusal. |
 | Proposed language is active in another set | 409 naming the other set; no merge, no automatic retirement of a set the operator did not preview. |
 | Two members differ only by variant | Distinct member keys; a donor that supplies one variant does not replace the other; the other is reported missing unless the donor supplies it. |
@@ -587,8 +586,8 @@ Exit: `cd backend && go test ./internal/acceptance -run 'VaultSet'`.
 
 | Issue acceptance | Phase |
 |---|---|
-| Whole-set upgrade replaces every member: one group, one donor, preview lists all, audit rows for all | P4a, P4b, P5, P9 |
-| Partial donor does what policy says, names missing member, no mixed set | P5, P9 |
+| Whole-set upgrade replaces every member: one group, one donor, preview lists all, audit rows for all | P4a, P4b, P9 |
+| Partial donor waits for the operator, names the missing member, no mixed set | P4b, P5, P9 |
 | Retired reference in Vault Trash with audit row keeping the path | P3, P9 |
 | Sync never stages a cross-set sibling; table test proves legal/illegal moves | P1, P6 |
 | Existing mixed sets reported by explicit previewed action, nothing rewritten | P7, P9 |
@@ -605,9 +604,8 @@ go test ./internal/store -run 'VaultSet|Migration'
 go test ./internal/store
 go test ./internal/vault -run 'Retire|Replacement|VaultSet'
 go test ./internal/vault
-go test ./internal/queue -run 'Upgrade|AutoAccept|Partial'
+go test ./internal/queue -run 'Upgrade|Partial'
 go test ./internal/queue
-go test ./internal/settings
 go test ./internal/syncjob -run 'Sibling|Reference'
 go test ./internal/syncjob
 go test ./internal/vaultapi
@@ -652,6 +650,8 @@ decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
 - A repair/apply workflow for legacy mixed sets or duplicate losers; P7 reports
   only.
 - Vault Trash purge.
+- Any `vault.options` setting, auto-accept change, or automatic whole-set
+  replacement; P5 only records that the gate is unchanged.
 - Donor variant inference, edition/orphan columns (ADR-0015’s unbuilt half).
 - Any Windows path or script.
 - Any coder edit to `backend/schema.sql`, 0001–0016, `VISION.md`,
@@ -660,10 +660,11 @@ decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
 
 ## Risks
 
-1. **Protected-document conflict (resolved by P0a).** The pre-P0a rule was
-   “auto-accept never performs a replacement”; the amended auto-accept rule
-   (default off, opt-in whole-set) is what P5 must implement. The remaining risk
-   is P5 drifting from the amended wording.
+1. **Scope creep back to automation (decision recorded).** An earlier draft
+   allowed an opt-in automatic whole-set replacement. The operator dropped it:
+   `VISION.md`'s data-safety invariants outrank convenience, replacement is
+   operator-only, and ADR-0026 is unchanged. A later `vault.options` toggle
+   would contradict this plan and needs a new decision.
 2. **Migration duplicate policy.** The winner-by-highest-id rule means a
    pre-existing duplicate row becomes legacy and unusable. That is deliberate
    (no silent file move), but the owner should see the count before release.

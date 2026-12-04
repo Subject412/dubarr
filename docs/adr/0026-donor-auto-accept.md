@@ -65,10 +65,9 @@ identical can be told apart. A legacy exact row without evidence renders `—`.
 
 ## What this deliberately does not do
 
-- By default it never replaces vault audio, and it never upgrades. Replacing a
-  track with better audio is ADR-0015's operator-initiated action: previewed,
-  confirmed, audited, and always manual. The opt-in whole-set exception is the
-  amendment below (ADR-0028).
+- It never replaces vault audio, and it never upgrades. Replacing a track with
+  better audio is ADR-0015's operator-initiated action: previewed, confirmed,
+  audited, and always manual.
 - It never adds a `movie/lookup` or `series/lookup` call. The arr parse and the
   local filename token are the identity sources; the mirror is the authority.
 - It never approves a second target-needed track from one donor; one approval
@@ -103,25 +102,12 @@ A multi-episode donor remains parked: it cannot be muxed into one target, so it
 is refused before any I/O whether or not an operator matched it.
 
 Status: accepted, as amended below. Amends nothing; ADR-0015 governs the
-replacement action this gate refuses to perform by default. Issue #130.
+replacement action this gate refuses to perform. Issue #130.
 
-## Amendment — opt-in whole-set replacement (issue #262)
+## Amendment — the replacement unit is a Vault Set (issue #262)
 
-ADR-0028 defines the Vault Set and the whole-set replacement. The gate's "never
-replaces vault audio" remains the default: with
-`vault.options.replace_partial_set` false (the shipped default), a partial set
-stays pending and the operator decides. With it true, the gate may perform the
-same whole-set replacement as the manual path — a complete set, or a partial set
-with the missing members retired to the Vault Trash — never a single track
-outside the set.
-
-Two of the gates above are replaced on that path, and only on it:
-
-- "the vault holds no track for that title and language" becomes "every wanted
-  track belongs to the donor's own active set";
-- "the donor has exactly one wanted track" becomes "every wanted track belongs
-  to that one set".
-
-The other gates — `automatic` mode, an exact match with recorded evidence, a
-regular target file, known target languages that lack the donated one — are
-unchanged. With the setting off, all gates above stand as written.
+ADR-0028 defines the Vault Set and makes replacement a whole-set operation.
+This does not widen the gate: auto-accept still never replaces vault audio, and
+every replacement — one track or a whole set — stays operator-initiated,
+previewed, confirmed and audited (ADR-0015). The gates above are unchanged, and
+a partial donor waits for the operator's decision.

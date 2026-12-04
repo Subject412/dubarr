@@ -223,7 +223,7 @@ The persisted `matched_by` on an exact automatic match: `tmdb`, `imdb`, `tvdb` o
 _Avoid_: confidence, score
 
 **Auto-accept**:
-The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces a single vault track. With `vault.options.replace_partial_set` true it may replace a whole Vault Set instead — the vault-missing gate becomes "the donor's own active set holds every wanted track" and the one-wanted-track gate becomes "they all belong to that one set" — including retiring unsupplied members to the Vault Trash; with it false (the default) a partial set waits for the operator (ADR-0026, ADR-0028).
+The gated automatic approval of a donor when `watch.options.process_mode` is `automatic` and the match is exact, the target file exists and lacks the language, the vault lacks it, and the donor has exactly one wanted track. It never replaces vault audio; every other row waits for the operator (ADR-0026).
 _Avoid_: auto-import, auto-approve (when meaning the whole pipeline)
 
 **Filename ID Token**:
@@ -283,11 +283,11 @@ A Vault track whose title has disappeared from the Mirror Library. It is marked,
 _Avoid_: missing, stale, deleted
 
 **Vault Trash**:
-The holding area a removed track, or audio replaced by a better source, is moved to. A whole-set replacement also moves every member the new donor does not supply. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action or the opt-in whole-set replacement. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
+The holding area a removed track, or audio replaced by a better source, is moved to. A whole-set replacement also moves every member the new donor does not supply. Emptying it is a separate, explicit purge, and nothing reaches it except an operator action. A replacement moves the previous file to `VAULT_DIR/.trash/`, and the audit row keeps the path.
 _Avoid_: recycle bin, deleted
 
 **Vault Replacement**:
-Replacing a Vault Set's audio with a better donor while keeping each member's identity: the new donor supplies the set, supplied members move to a new set, unsupplied members move to the Vault Trash with an audit row, both digests recorded (ADR-0015, ADR-0028). Operator-initiated and previewed; the opt-in `vault.options.replace_partial_set` lets auto-accept perform the same whole-set replacement, never a single track.
+Replacing a Vault Set's audio with a better donor while keeping each supplied member's identity: the new donor supplies the set, supplied members move to a new set, unsupplied members move to the Vault Trash with an audit row, both digests recorded (ADR-0015, ADR-0028). Operator-initiated, previewed and confirmed; a partial donor waits for the operator's choice, and a mixed set is never produced.
 _Avoid_: upgrade (ambiguous — say what is upgraded), overwrite
 
 **Vault Reorganisation**:

@@ -19,7 +19,7 @@ half-sets.
 A donor's extracted tracks are one **Vault Set**: the unit of extraction,
 replacement and reference selection.
 
-- **One set per media + language + variant.** The member key is
+- **One member per media + language + variant.** The member key is
   `(vault_media_id, season_number, episode_number, lang_iso2, variant)`, with
   NULL season/episode treated as equal. The database enforces at most one
   member per key across every set, in any state; a new donor that supplies an
@@ -35,12 +35,9 @@ replacement and reference selection.
   every unsupplied member to the Vault Trash with an audit row, then moves the
   old set to `superseded` and the new one to `active`. A failure leaves the
   affected sets `needs_attention`, never a mixed set.
-- **A partial donor is refused by default.** The preview names every missing
+- **A partial donor waits for the operator.** The preview names every missing
   member; the operator either replaces the whole set and retires the gap, or
-  keeps the current set. An opt-in setting,
-  `vault.options.replace_partial_set` (default `false`), lets the automatic path
-  perform the same whole-set replacement. With it off, a partial set stays
-  pending for the operator.
+  keeps the current set. No set is ever replaced automatically.
 - **Sync stages only the target's own active set.** A cross-set member is never
   staged as a sibling; a legacy row with no set is never staged. A target whose
   set is not active refuses analysis rather than using a stale anchor.
@@ -56,13 +53,13 @@ covered by a table test.
 
 ## Consequences
 
-- ADR-0015's replacement is a set operation: the same row and identity survive,
-  but the row moves to the new set and group. The per-member digest and path
-  audit remains.
-- ADR-0026's "auto-accept never replaces vault audio" is amended only for the
-  whole-set path: with `replace_partial_set` true, the gate may replace a
-  complete or partial set as one unit. It still never replaces a single track
-  outside that path, and the default is off.
+- ADR-0015's replacement is a set operation: a supplied member's row and
+  identity survive, but the row moves to the new set and group. The per-member
+  digest and path audit remains; an unsupplied member's row is retired to the
+  Vault Trash with its own audit row.
+- ADR-0026 is unchanged: auto-accept still never replaces vault audio. A
+  whole-set replacement is operator-initiated, previewed, confirmed and
+  audited, exactly like the per-track replacement it replaces.
 - The vault list groups rows by set; the upgrade preview lists every member and
   every missing member.
 - A pre-0017 duplicate row is kept on disk but is not a set member: it is
@@ -77,4 +74,5 @@ covered by a table test.
 - Inferring a variant from a donor; a donor member maps only when language and
   variant match.
 
-Status: accepted. Amends ADR-0015 and ADR-0026. Issue #262.
+Status: accepted. Amends ADR-0015; ADR-0026 records that its gate is unchanged.
+Issue #262.

@@ -985,7 +985,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 			// The failed request's ctx may already be cancelled; cleanup still
 			// has to read and transition the set, so it gets its own short
 			// budget that keeps the request's values.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vaultSetCleanupTimeout)
+			cleanupCtx, cancel := vaultSetCleanupContext(ctx)
 			defer cancel()
 			if cleanupErr := discardEmptyArchiveSet(cleanupCtx, st, setID); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
@@ -1110,6 +1110,14 @@ func archiveSetFor(ctx context.Context, st *store.Store, job store.ImportExtract
 		return 0, fmt.Errorf("queue row %d: create the vault set: %w", job.ID, err)
 	}
 	return set.ID, nil
+}
+
+// vaultSetCleanupContext derives the post-failure cleanup budget from ctx while
+// keeping its values. context.WithoutCancel drops the request's cancellation and
+// deadline, so a request that failed because its ctx was cancelled can still
+// read and transition the set it leaves behind.
+func vaultSetCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), vaultSetCleanupTimeout)
 }
 
 // discardEmptyArchiveSet supersedes a set this hook created when its writes

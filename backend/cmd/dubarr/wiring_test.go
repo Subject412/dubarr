@@ -1903,6 +1903,58 @@ func TestVaultHookSupersedesTheSetWhenTheFirstWriteFails(t *testing.T) {
 	}
 }
 
+// TestCleanupSupersedesAnEmptySetFromACancelledRequest pins the
+// context.WithoutCancel seam in vaultSetCleanupContext: the request that
+// created the set may fail because its own ctx was cancelled, and the cleanup
+// must still read and supersede the empty set instead of returning the
+// cancellation.
+func TestCleanupSupersedesAnEmptySetFromACancelledRequest(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	mediaID, err := st.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "movie", Title: "Shrek", Year: 2001, TMDBID: 809,
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	set, err := st.CreateVaultSet(ctx, store.VaultSetCreate{
+		GroupUUID:    "cancelled-request-group",
+		VaultMediaID: mediaID,
+		State:        store.VaultSetActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
+
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	cancelRequest()
+	cleanupCtx, cancelCleanup := vaultSetCleanupContext(requestCtx)
+	defer cancelCleanup()
+	err = discardEmptyArchiveSet(cleanupCtx, st, set.ID)
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("cleanup from a cancelled request returned the cancellation: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("supersede empty set %d from a cancelled request: %v", set.ID, err)
+	}
+
+	got, found, err := st.VaultSetByID(ctx, set.ID)
+	if err != nil {
+		t.Fatalf("VaultSetByID(%d): %v", set.ID, err)
+	}
+	if !found {
+		t.Fatalf("set %d disappeared instead of being superseded", set.ID)
+	}
+	if got.State != store.VaultSetSuperseded {
+		t.Errorf("set %d state = %q, want superseded", set.ID, got.State)
+	}
+}
+
 // TestVaultHookNamesTheArchiveFromTheQueueRowsOwnEpisodeTitle is #192.2 at the
 // consumer: two Sonarr instances disagree about S01E02's title, the queue row
 // is matched to the second instance's cache row, and the archived stem carries

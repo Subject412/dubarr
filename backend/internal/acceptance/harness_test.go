@@ -111,11 +111,40 @@ type harness struct {
 	ss     *settings.Store
 	logs   *capture
 	writer *vault.Writer
-	// sets caches the Vault Set created for each donor group. A job's tracks
-	// share one group and vault_sets.group_uuid is UNIQUE, so the set is created
-	// once per group rather than once per Write.
+	// sets caches the Vault Set created for each donor group and media
+	// episode. A job's tracks share one group and vault_sets.group_uuid is
+	// UNIQUE, so the set is created once per group rather than once per Write.
 	setsMu sync.Mutex
-	sets   map[string]int64
+	sets   map[vaultSetKey]int64
+}
+
+// vaultSetKey is the identity a cached set is reused for: one donor group for
+// one media episode. Group UUIDs are unique per job already, but keying on the
+// media identity too means an accidental group reuse across episodes cannot
+// hand back the wrong set.
+type vaultSetKey struct {
+	groupUUID     string
+	mediaType     string
+	tmdbID        int64
+	tvdbID        int64
+	seasonNumber  int
+	episodeNumber int
+}
+
+func vaultSetKeyOf(req vault.Request) vaultSetKey {
+	key := vaultSetKey{
+		groupUUID: req.GroupUUID,
+		mediaType: req.Media.MediaType,
+		tmdbID:    req.Media.TMDBID,
+		tvdbID:    req.Media.TVDBID,
+	}
+	if req.SeasonNumber != nil {
+		key.seasonNumber = *req.SeasonNumber
+	}
+	if req.EpisodeNumber != nil {
+		key.episodeNumber = *req.EpisodeNumber
+	}
+	return key
 }
 
 func newHarness(t *testing.T) *harness {
@@ -304,9 +333,9 @@ func (h *harness) insertLibraryRow(t *testing.T, instanceID int64, title string,
 }
 
 // setForGroup returns the active Vault Set a new archive joins, creating it on
-// first use of the request's group. A job's tracks share one group and
-// vault_sets.group_uuid is UNIQUE, so the set is created once per group rather
-// than once per Write.
+// first use of the request's group and media episode. A job's tracks share one
+// group and vault_sets.group_uuid is UNIQUE, so the set is created once per
+// group rather than once per Write.
 func (h *harness) setForGroup(ctx context.Context, req vault.Request) (int64, error) {
 	if req.GroupUUID == "" {
 		return 0, errors.New("archive request has no group uuid")
@@ -314,9 +343,10 @@ func (h *harness) setForGroup(ctx context.Context, req vault.Request) (int64, er
 	h.setsMu.Lock()
 	defer h.setsMu.Unlock()
 	if h.sets == nil {
-		h.sets = make(map[string]int64)
+		h.sets = make(map[vaultSetKey]int64)
 	}
-	if id, ok := h.sets[req.GroupUUID]; ok {
+	key := vaultSetKeyOf(req)
+	if id, ok := h.sets[key]; ok {
 		return id, nil
 	}
 	mediaID, err := h.st.EnsureVaultMedia(ctx, req.Media)
@@ -335,7 +365,7 @@ func (h *harness) setForGroup(ctx context.Context, req vault.Request) (int64, er
 	if err != nil {
 		return 0, fmt.Errorf("create vault set: %w", err)
 	}
-	h.sets[req.GroupUUID] = set.ID
+	h.sets[key] = set.ID
 	return set.ID, nil
 }
 
@@ -371,6 +401,7 @@ func (h *harness) vaultHook(t *testing.T) extract.VaultHook {
 				BaseName:          baseName,
 				Language:          track.Language,
 				Media:             store.VaultMediaRecord{MediaType: "movie", Title: job.Title, Year: job.Year, OriginalLanguageISO2: job.OriginalLanguage},
+				ImportQueueID:     job.ID,
 				GroupUUID:         groupUUID,
 				Variant:           track.Variant,
 				Codec:             track.Codec,

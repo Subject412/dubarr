@@ -134,6 +134,11 @@ func (s *Store) VaultMediaIDByRecord(ctx context.Context, m VaultMediaRecord) (i
 	return id, true, nil
 }
 
+// beforeMemberInsert is a test seam between the member pre-check and the
+// insert. Production leaves it nil; the store tests use it to simulate a
+// competing writer that claims the key after the check.
+var beforeMemberInsert func()
+
 // RecordVaultTrack inserts an audio_tracks row and returns its id. file_path is
 // UNIQUE: a second insert for the same path fails rather than replacing the
 // archived track (write-once).
@@ -145,11 +150,6 @@ func (s *Store) VaultMediaIDByRecord(ctx context.Context, m VaultMediaRecord) (i
 // index's raw error. SetID 0 is the detached, pre-0017/legacy form; it sits
 // outside the index and skips the check, so old rows and tests stay insertable.
 // The archive writer always passes the set it created for the donor.
-
-// beforeMemberInsert is a test seam between the member pre-check and the
-// insert. Production leaves it nil; the store tests use it to simulate a
-// competing writer that claims the key after the check.
-var beforeMemberInsert func()
 
 func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64, error) {
 	if t.SetID > 0 {

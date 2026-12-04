@@ -46,10 +46,14 @@ func vaultSetMoveIsLegal(from, to VaultSetState) bool {
 	return false
 }
 
-// vaultSetTransitionAdmits is legalVaultSetMoves minus the one edge only
-// ActivateVaultSet may write: needs_attention -> active.
+// vaultSetTransitionAdmits is legalVaultSetMoves minus the edges only a named
+// event may write: needs_attention -> active (ActivateVaultSet) and
+// installing/retiring -> needs_attention (MarkVaultSetNeedsAttention).
 func vaultSetTransitionAdmits(from, to VaultSetState) bool {
 	if from == VaultSetNeedsAttention && to == VaultSetActive {
+		return false
+	}
+	if to == VaultSetNeedsAttention && (from == VaultSetInstalling || from == VaultSetRetiring) {
 		return false
 	}
 	return vaultSetMoveIsLegal(from, to)
@@ -124,11 +128,16 @@ func TestVaultSetGuardsDeriveFromTable(t *testing.T) {
 				t.Fatalf("vaultSetSources(%q) = %v, want %v", to, got, want)
 			}
 
-			// The exported transition drops needs_attention -> active; every
-			// other target keeps the table's full source list.
+			// The exported transition drops the edges a named event owns:
+			// needs_attention -> active (ActivateVaultSet) and
+			// installing/retiring -> needs_attention (MarkVaultSetNeedsAttention).
+			// Every other target keeps the table's full source list.
 			wantClauseSources := want
-			if to == VaultSetActive {
+			switch to {
+			case VaultSetActive:
 				wantClauseSources = []VaultSetState{VaultSetInstalling, VaultSetRetiring}
+			case VaultSetNeedsAttention:
+				wantClauseSources = nil
 			}
 			clause, args := vaultSetMoveClause(to)
 			if len(wantClauseSources) == 0 {
@@ -191,6 +200,28 @@ func TestVaultSetActivationSourcesDeriveFromTable(t *testing.T) {
 	clause, args := vaultSetStateClause(vaultSetActivationSources())
 	if clause != "state IN (?)" || len(args) != 1 || args[0] != any(string(VaultSetNeedsAttention)) {
 		t.Fatalf("activation clause = %q/%v, want state IN (?)/[needs_attention]", clause, args)
+	}
+}
+
+// TestVaultSetMarkAttentionSourcesDeriveFromTable asserts the reason-carrying
+// guard is the table's sources for needs_attention minus the exported
+// transition's sources, so only MarkVaultSetNeedsAttention can enter that state.
+func TestVaultSetMarkAttentionSourcesDeriveFromTable(t *testing.T) {
+	if got := vaultSetTransitionSources(VaultSetNeedsAttention); len(got) != 0 {
+		t.Fatalf("exported transition still admits a path into needs_attention: %v", got)
+	}
+	clause, args := vaultSetMoveClause(VaultSetNeedsAttention)
+	if clause != "1 = 0" || len(args) != 0 {
+		t.Fatalf("exported needs_attention clause = %q/%v, want \"1 = 0\"/none", clause, args)
+	}
+	if got := vaultSetMarkAttentionSources(); !reflect.DeepEqual(got,
+		[]VaultSetState{VaultSetInstalling, VaultSetRetiring}) {
+		t.Fatalf("mark-only sources = %v, want installing then retiring", got)
+	}
+	clause, args = vaultSetStateClause(vaultSetMarkAttentionSources())
+	if clause != "state IN (?, ?)" || len(args) != 2 ||
+		args[0] != any(string(VaultSetInstalling)) || args[1] != any(string(VaultSetRetiring)) {
+		t.Fatalf("mark clause = %q/%v, want state IN (?, ?)/[installing retiring]", clause, args)
 	}
 }
 
@@ -364,6 +395,21 @@ func TestVaultSetTransitionMatrix(t *testing.T) {
 				})
 				forceVaultSetState(t, st, rec.ID, from)
 
+				if to == VaultSetNeedsAttention {
+					// Only MarkVaultSetNeedsAttention enters needs_attention; the
+					// exported transition has no admitted source for it.
+					moved, err := st.TransitionVaultSet(ctx, rec.ID, to)
+					if moved || !errors.Is(err, ErrVaultSetState) {
+						t.Fatalf("TransitionVaultSet(%q -> %q) = %v/%v, want false/ErrVaultSetState",
+							from, to, moved, err)
+					}
+					if after, _, _ := st.VaultSetByID(ctx, rec.ID); after.State != from {
+						t.Fatalf("state after refused %q -> %q = %q, want %q",
+							from, to, after.State, from)
+					}
+					return
+				}
+
 				want := vaultSetTransitionAdmits(from, to)
 				moved, err := st.TransitionVaultSet(ctx, rec.ID, to)
 				if err != nil {
@@ -390,9 +436,11 @@ func TestVaultSetTransitionMatrix(t *testing.T) {
 		}
 	}
 
-	// Unknown rows and undeclared targets are not treated as moves.
-	if moved, err := st.TransitionVaultSet(ctx, 424242, VaultSetRetiring); err != nil || moved {
-		t.Fatalf("TransitionVaultSet(unknown id) = %v/%v, want false/nil", moved, err)
+	// An unknown id is a not-found, distinct from a known row whose state
+	// refuses the move; undeclared targets are a state error.
+	if moved, err := st.TransitionVaultSet(ctx, 424242, VaultSetRetiring); moved ||
+		!errors.Is(err, ErrVaultSetNotFound) {
+		t.Fatalf("TransitionVaultSet(unknown id) = %v/%v, want false/ErrVaultSetNotFound", moved, err)
 	}
 	rec := mustCreateVaultSet(t, st, VaultSetCreate{
 		GroupUUID: "matrix-bogus-target", VaultMediaID: mediaID,
@@ -564,8 +612,9 @@ func TestActivateVaultSet(t *testing.T) {
 }
 
 // TestMarkVaultSetNeedsAttention pins the reason-carrying path into
-// needs_attention: a blank reason is refused, a legal source records state and
-// detail in one write, and a state the table does not admit is left untouched.
+// needs_attention: a blank reason is refused with ErrVaultSetReasonRequired, both
+// declared sources record state and detail in one write, and a state the table
+// does not admit or an unknown id is refused without a write.
 func TestMarkVaultSetNeedsAttention(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
@@ -576,13 +625,14 @@ func TestMarkVaultSetNeedsAttention(t *testing.T) {
 	mediaID := newVaultMedia(t, st.DB, "Mark Attention", "/vault/MarkAttention")
 
 	// A blank or whitespace-only reason proves nothing, so the row is untouched.
-	for _, reason := range []string{"", "   ", "\t\n"} {
+	for i, reason := range []string{"", "   ", "\t\n"} {
 		rec := mustCreateVaultSet(t, st, VaultSetCreate{
-			GroupUUID:    "mark-blank-" + fmt.Sprintf("%d", len(reason)),
+			GroupUUID:    fmt.Sprintf("mark-blank-%d", i),
 			VaultMediaID: mediaID, State: VaultSetInstalling,
 		})
-		if err := st.MarkVaultSetNeedsAttention(ctx, rec.ID, reason); err == nil {
-			t.Errorf("MarkVaultSetNeedsAttention(reason=%q) succeeded, want an error", reason)
+		if err := st.MarkVaultSetNeedsAttention(ctx, rec.ID, reason); !errors.Is(err, ErrVaultSetReasonRequired) {
+			t.Errorf("MarkVaultSetNeedsAttention(reason=%q) error = %v, want ErrVaultSetReasonRequired",
+				reason, err)
 		}
 		after, _, err := st.VaultSetByID(ctx, rec.ID)
 		if err != nil {
@@ -613,6 +663,20 @@ func TestMarkVaultSetNeedsAttention(t *testing.T) {
 		t.Errorf("detail after marking = %q, want %q", after.Detail, reason)
 	}
 
+	// The other declared source (retiring -> needs_attention) is admitted too.
+	retiring := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "mark-retiring", VaultMediaID: mediaID,
+	})
+	forceVaultSetState(t, st, retiring.ID, VaultSetRetiring)
+	if err := st.MarkVaultSetNeedsAttention(ctx, retiring.ID, "upgrade failed unprovably"); err != nil {
+		t.Fatalf("MarkVaultSetNeedsAttention(retiring): %v", err)
+	}
+	if after, _, _ := st.VaultSetByID(ctx, retiring.ID); after.State != VaultSetNeedsAttention ||
+		after.Detail != "upgrade failed unprovably" {
+		t.Errorf("retiring mark = state %q detail %q, want needs_attention/detail",
+			after.State, after.Detail)
+	}
+
 	// The move is still table-guarded: active has no edge to needs_attention.
 	active := mustCreateVaultSet(t, st, VaultSetCreate{
 		GroupUUID: "mark-active", VaultMediaID: mediaID,
@@ -629,8 +693,8 @@ func TestMarkVaultSetNeedsAttention(t *testing.T) {
 			after.State, after.Detail)
 	}
 
-	// Terminal superseded is refused too, and unknown rows report the same
-	// guarded refusal rather than a write.
+	// Terminal superseded is refused too, and an unknown row is a not-found
+	// distinct from a known row the table refuses.
 	superseded := mustCreateVaultSet(t, st, VaultSetCreate{
 		GroupUUID: "mark-superseded", VaultMediaID: mediaID,
 	})
@@ -643,8 +707,8 @@ func TestMarkVaultSetNeedsAttention(t *testing.T) {
 	} else if after.State != VaultSetSuperseded {
 		t.Errorf("superseded set after a refused mark = %q, want superseded", after.State)
 	}
-	if err := st.MarkVaultSetNeedsAttention(ctx, 424242, "unknown"); !errors.Is(err, ErrVaultSetState) {
-		t.Errorf("MarkVaultSetNeedsAttention(unknown) error = %v, want ErrVaultSetState", err)
+	if err := st.MarkVaultSetNeedsAttention(ctx, 424242, "unknown"); !errors.Is(err, ErrVaultSetNotFound) {
+		t.Errorf("MarkVaultSetNeedsAttention(unknown) error = %v, want ErrVaultSetNotFound", err)
 	}
 }
 

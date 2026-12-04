@@ -56,7 +56,9 @@ var vaultSetStateOrder = []VaultSetState{
 // needs_attention -> active is declared here because it is a real move, but
 // TransitionVaultSet never admits it: ActivateVaultSet is the only writer of
 // that edge, because re-admitting a set without checking its members would let
-// sync stage a cross-title sibling again.
+// sync stage a cross-title sibling again. Likewise installing/retiring ->
+// needs_attention is declared here but only MarkVaultSetNeedsAttention may
+// write it, because entering that state must carry the reason that put it there.
 var vaultSetTransitions = map[VaultSetState][]VaultSetState{
 	// Begin a replacement, or retire a set whose members are all gone.
 	VaultSetActive: {VaultSetRetiring, VaultSetSuperseded},
@@ -101,21 +103,40 @@ func vaultSetSources(to VaultSetState) []VaultSetState {
 	return sources
 }
 
-// vaultSetTransitionSources narrows the table's sources to the exported
-// TransitionVaultSet event. Every target takes the table as-is except active,
-// which drops needs_attention: that edge belongs to ActivateVaultSet alone.
-func vaultSetTransitionSources(to VaultSetState) []VaultSetState {
-	sources := vaultSetSources(to)
-	if to != VaultSetActive {
+// vaultSetOwnedEdges names the moves a dedicated event owns instead of the
+// exported TransitionVaultSet: needs_attention -> active belongs to
+// ActivateVaultSet, and installing/retiring -> needs_attention belongs to
+// MarkVaultSetNeedsAttention. The table still declares them; the exported guard
+// subtracts them, and each named event's guard is the table's sources for its
+// target minus the exported guard, so an operator-only edge cannot drift.
+var vaultSetOwnedEdges = map[VaultSetState][]VaultSetState{
+	VaultSetActive:         {VaultSetNeedsAttention},
+	VaultSetNeedsAttention: {VaultSetInstalling, VaultSetRetiring},
+}
+
+// vaultSetSourcesMinus returns sources without the excluded states, preserving
+// declaration order. A nil excluded list returns sources unchanged.
+func vaultSetSourcesMinus(sources, excluded []VaultSetState) []VaultSetState {
+	if len(excluded) == 0 {
 		return sources
 	}
-	narrowed := make([]VaultSetState, 0, len(sources))
-	for _, from := range sources {
-		if from != VaultSetNeedsAttention {
-			narrowed = append(narrowed, from)
+	drop := make(map[VaultSetState]bool, len(excluded))
+	for _, state := range excluded {
+		drop[state] = true
+	}
+	out := make([]VaultSetState, 0, len(sources))
+	for _, source := range sources {
+		if !drop[source] {
+			out = append(out, source)
 		}
 	}
-	return narrowed
+	return out
+}
+
+// vaultSetTransitionSources narrows the table's sources to the exported
+// TransitionVaultSet event by dropping every edge a named event owns.
+func vaultSetTransitionSources(to VaultSetState) []VaultSetState {
+	return vaultSetSourcesMinus(vaultSetSources(to), vaultSetOwnedEdges[to])
 }
 
 // vaultSetActivationSources returns the states ActivateVaultSet alone may move
@@ -124,17 +145,18 @@ func vaultSetTransitionSources(to VaultSetState) []VaultSetState {
 // vaultSetTransitions, not a second exception list, so the operator-only edge
 // (needs_attention) cannot drift from the table that declares it.
 func vaultSetActivationSources() []VaultSetState {
-	admitted := make(map[VaultSetState]bool)
-	for _, from := range vaultSetTransitionSources(VaultSetActive) {
-		admitted[from] = true
-	}
-	var sources []VaultSetState
-	for _, from := range vaultSetSources(VaultSetActive) {
-		if !admitted[from] {
-			sources = append(sources, from)
-		}
-	}
-	return sources
+	return vaultSetSourcesMinus(vaultSetSources(VaultSetActive),
+		vaultSetTransitionSources(VaultSetActive))
+}
+
+// vaultSetMarkAttentionSources returns the states MarkVaultSetNeedsAttention
+// alone may move from: the table's sources for needs_attention minus the sources
+// the exported TransitionVaultSet already admits. Marking a set is the same kind
+// of set difference as activation, so the reason-carrying edge cannot drift from
+// the table that declares it.
+func vaultSetMarkAttentionSources() []VaultSetState {
+	return vaultSetSourcesMinus(vaultSetSources(VaultSetNeedsAttention),
+		vaultSetTransitionSources(VaultSetNeedsAttention))
 }
 
 // vaultSetMoveClause builds the SQL predicate guarding the move into to through
@@ -179,6 +201,14 @@ var (
 	ErrVaultSetEmpty = errors.New("store: vault set has no members")
 	// ErrVaultSetState reports an undeclared target state for a set move.
 	ErrVaultSetState = errors.New("store: vault set cannot make this move")
+	// ErrVaultSetReasonRequired reports a move into needs_attention without the
+	// evidence that put the set there. It is distinct from a blank detail so a
+	// caller can map it without matching the message.
+	ErrVaultSetReasonRequired = errors.New("store: marking a vault set needs_attention requires a reason")
+	// ErrVaultSetNotFound reports a set lifecycle write naming an unknown row.
+	// It is distinct from a known row whose state refuses the move, so P2 can
+	// map 404 and 409 separately.
+	ErrVaultSetNotFound = errors.New("store: vault set not found")
 )
 
 // VaultSetMemberExistsError wraps ErrVaultSetMemberExists with the member key
@@ -435,9 +465,10 @@ func (s *Store) VaultSetMemberOwner(ctx context.Context, key VaultSetMemberKey) 
 }
 
 // TransitionVaultSet performs one table-guarded move into to. It is the only
-// writer of vault_sets.state apart from CreateVaultSet and ActivateVaultSet.
-// found=false means the row is unknown or not in a source the table declares
-// for this event; the row is left untouched.
+// writer of vault_sets.state apart from CreateVaultSet, ActivateVaultSet and
+// MarkVaultSetNeedsAttention. ErrVaultSetNotFound means the row is unknown;
+// found=false means the row exists but is not in a source the table declares
+// for this event, and it is left untouched.
 //
 // A move to superseded is refused while the set still holds a member
 // (ErrVaultSetNotEmpty, naming the count): the partial unique member index
@@ -452,6 +483,10 @@ func (s *Store) TransitionVaultSet(ctx context.Context, id int64, to VaultSetSta
 		return false, fmt.Errorf("store: begin vault set %d transition: %w", id, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	if err := vaultSetMustExist(ctx, tx, id); err != nil {
+		return false, err
+	}
 
 	if to == VaultSetSuperseded {
 		var members int
@@ -578,17 +613,22 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 	return true, nil
 }
 
-// MarkVaultSetNeedsAttention moves a set into needs_attention and records why
-// in the same guarded UPDATE. The move is guarded by the transition table's
-// sources for needs_attention, so a state with no declared edge (active,
-// superseded) is refused and left untouched. A blank reason is refused: a
+// MarkVaultSetNeedsAttention is the only writer of the needs_attention state:
+// it moves a set and records why in the same guarded UPDATE. The move is guarded
+// by the states MarkVaultSetNeedsAttention alone owns (installing, retiring), so
+// a state with no such edge (active, superseded) is refused with
+// ErrVaultSetState and left untouched. ErrVaultSetNotFound means the row is
+// unknown. A blank reason is refused with ErrVaultSetReasonRequired: a
 // needs_attention set must always carry the evidence that put it there.
 func (s *Store) MarkVaultSetNeedsAttention(ctx context.Context, id int64, reason string) error {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
-		return errors.New("store: marking a vault set needs_attention requires a reason")
+		return fmt.Errorf("%w: vault set %d", ErrVaultSetReasonRequired, id)
 	}
-	clause, guardArgs := vaultSetMoveClause(VaultSetNeedsAttention)
+	if err := vaultSetMustExist(ctx, s.DB, id); err != nil {
+		return err
+	}
+	clause, guardArgs := vaultSetStateClause(vaultSetMarkAttentionSources())
 	moved, err := s.transitionVaultSet(ctx, s.DB, id, VaultSetNeedsAttention, reason, clause, guardArgs)
 	if err != nil {
 		return err
@@ -619,6 +659,27 @@ func vaultSetMemberCounts(ctx context.Context, tx *sql.Tx, set VaultSetRecord) (
 		return 0, 0, fmt.Errorf("store: count members of vault set %d: %w", set.ID, err)
 	}
 	return total, crossing, nil
+}
+
+// vaultSetQuerier is the subset of *sql.DB and *sql.Tx the not-found check
+// needs, so it can read inside the transaction that also writes the move.
+type vaultSetQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// vaultSetMustExist reports ErrVaultSetNotFound, naming the id, when the row is
+// absent. It runs before the guarded UPDATE so an unknown id is a 404 for P2,
+// distinct from a known row whose state refuses the move (409).
+func vaultSetMustExist(ctx context.Context, q vaultSetQuerier, id int64) error {
+	var one int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM vault_sets WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: vault set %d", ErrVaultSetNotFound, id)
+	}
+	if err != nil {
+		return fmt.Errorf("store: check vault set %d exists: %w", id, err)
+	}
+	return nil
 }
 
 // transitionVaultSet is the one guarded write behind TransitionVaultSet,

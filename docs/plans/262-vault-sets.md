@@ -399,10 +399,11 @@ Files: `backend/internal/store/vault_sets.go` (new),
 Adds the typed states, transition table, `CanTransitionVaultSet`,
 `vaultSetMoveClause`, `CreateVaultSet` (only `active`/`installing`),
 `VaultSetByID`, `VaultSetByGroupUUID`, `VaultSetMembers`,
-`TransitionVaultSet` (guarded SQL), `ActivateVaultSet(ctx, id, evidence)` —
-the only path to `needs_attention -> active` — `MarkVaultSetNeedsAttention(ctx,
-id, reason)`, and set listing. New writes still
-omit `set_id` in this phase; the nullable column keeps the tree green.
+`TransitionVaultSet` (guarded SQL), and set listing. `ActivateVaultSet(ctx, id,
+evidence)` is the only path to `needs_attention -> active`;
+`MarkVaultSetNeedsAttention(ctx, id, reason)` is the only path into
+`needs_attention`. New writes still omit `set_id` in this phase; the nullable
+column keeps the tree green.
 
 The partial unique index forces two contracts here:
 

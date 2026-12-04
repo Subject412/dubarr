@@ -7,7 +7,8 @@ Authority: `VISION.md` (data-safety invariants: nothing overwritten without an
 explicit, previewed operator decision), `AGENTS.md` (state modelling, TDD,
 protected files), `GLOSSARY.md` (Vault Set, Donor Group, Vault Trash, Vault
 Replacement), ADR-0015 (vault replacement/removal), ADR-0016 (Linux only),
-ADR-0026 (auto-accept posture, unchanged), ADR-0028 (vault sets), issue #262.
+ADR-0026 (auto-accept posture; the branch adds a set-unit note, not a wider
+gate), ADR-0028 (vault sets), issue #262.
 
 Protected files (`AGENTS.md`, `VISION.md`, `GLOSSARY.md`, `docs/adr/**`,
 `LICENSE`, applied migrations, `backend/schema.sql`) are not edited by a coder.
@@ -38,8 +39,8 @@ rows that happen to share `group_uuid`. An upgrade replaces the set as a unit:
 - #261 (compress reference-only vault tracks), #254/#255 (cross-language
   fallback), #248/#249.
 - Re-muxing targets already muxed from the previous set; ADR-0017 owns that.
-- Dedupe policy beyond one member per media+language+variant across all set
-  states.
+- Dedupe policy beyond one member per media+season+episode+language+variant
+  across all set states.
 - Purge of the Vault Trash; `vault_retirements` only records the move.
 - Any change to an applied migration or to `backend/schema.sql`.
 - A full repair/apply UI for legacy mixed sets. The issue asks for a report.
@@ -109,11 +110,12 @@ landed wording covers:
   historical `group_uuid` term; a Vault Replacement stays operator-initiated.
 - `docs/adr/0028-vault-sets.md`: records the set model and the operator-only
   replacement.
-- `docs/adr/0026-donor-auto-accept.md`: unchanged. The gate still refuses any
-  replacement; a partial set stays pending.
+- `docs/adr/0026-donor-auto-accept.md`: the gate is unchanged — it still
+  refuses any replacement and a partial set stays pending — while the branch
+  appends a #262 note recording the set unit, not a new permission.
 
 No coder may make these edits. `VISION.md` is untouched, and P5 records that the
-gate is unchanged rather than amending it.
+gate is unchanged rather than widening it.
 
 ## Database contract (migration 0017, orchestrator-owned)
 
@@ -149,15 +151,6 @@ CREATE INDEX IF NOT EXISTS idx_vault_sets_state ON vault_sets(state);
 ALTER TABLE audio_tracks ADD COLUMN set_id INTEGER
     REFERENCES vault_sets(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_audio_tracks_set ON audio_tracks(set_id);
-
--- One member per media+language+variant across all set states: the partial
--- index cannot read vault_sets.state, so a set must be member-less before it
--- becomes superseded. Rows with set_id NULL are pre-0017 legacy duplicates;
--- they are reported, never used.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_audio_tracks_one_active_member
-    ON audio_tracks(vault_media_id, COALESCE(season_number, -1),
-                    COALESCE(episode_number, -1), lang_iso2, variant)
-    WHERE set_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS vault_set_conflicts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -203,6 +196,16 @@ CREATE INDEX IF NOT EXISTS idx_vault_retirements_track
 ALTER TABLE import_queue ADD COLUMN replace_set_id INTEGER
     REFERENCES vault_sets(id) ON DELETE SET NULL;
 ALTER TABLE import_queue ADD COLUMN retire_unsupplied BOOLEAN NOT NULL DEFAULT 0;
+
+-- Created last, after the backfill. One member per
+-- media+season+episode+language+variant across all set states: the partial
+-- index cannot read vault_sets.state, so a set must be member-less before it
+-- becomes superseded. Rows with set_id NULL are pre-0017 legacy duplicates;
+-- they are reported, never used.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audio_tracks_one_active_member
+    ON audio_tracks(vault_media_id, COALESCE(season_number, -1),
+                    COALESCE(episode_number, -1), lang_iso2, variant)
+    WHERE set_id IS NOT NULL;
 ```
 
 ### Backfill and duplicate policy
@@ -220,9 +223,12 @@ The migration is deterministic and never moves or rewrites audio bytes:
 3. If a set lost every member to step 2, set its state `superseded` with a
    `legacy_set` conflict row.
 4. Detect pre-existing mixed sets: one `group_uuid` with more than one distinct
-   `COALESCE(import_queue_id, -1)` or more than one distinct
-   `COALESCE(source_release_name, '')` gets a `mixed_group` conflict row. The set
-   stays `active`; no row and no file is touched. The report in P7 shows it.
+   `COALESCE(import_queue_id, -1)`, `COALESCE(source_release_name, '')`, raw
+   `vault_media_id`, `COALESCE(season_number, -1)` or
+   `COALESCE(episode_number, -1)` gets a `mixed_group` conflict row with detail
+   "pre-0017 group spans more than one donor job, release, title or episode;
+   review and re-extract". The set stays `active`; no row and no file is
+   touched. The report in P7 shows it.
 5. Then create the unique member index. It covers only `set_id IS NOT NULL`, so
    step 2's losers cannot make the migration fail.
 
@@ -327,7 +333,7 @@ retiring`, `active -> installing`). `vaultSetMoveClause(to)` derives the SQL
 | `GET /api/vault/sets` | read-only list of sets with members, state, donor label, mixed flag. |
 | `GET /api/vault/sets/anomalies` | read-only report of `mixed_group` and legacy/duplicate conflicts. No apply route; no writes. |
 | `GET /api/queue/{id}/upgrade` | add `set`: `{set_id, state, members[], proposed[], missing[], complete}`. Existing `old`/`new` keep the clicked member for compatibility. |
-| `POST /api/queue/{id}/upgrade` | body adds `retire_missing` (bool), the operator's explicit choice. A partial request answers 409 naming the missing member unless `retire_missing` is true; no setting fallback. Canvas hash binds every member and the flag. |
+| `POST /api/queue/{id}/upgrade` | body adds `retire_missing` (bool), the operator's explicit choice; persisted as `import_queue.retire_unsupplied`. A partial request answers 409 naming the missing member unless `retire_missing` is true; no setting fallback. Canvas hash binds every member and the flag. |
 
 ## Phases
 
@@ -339,9 +345,11 @@ do not edit them.
 ### P0a — protected vocabulary and ADR amendment (orchestrator, landed)
 
 Branch: `feat/262-vault-sets-p0`. Files: `AGENTS.md`, `GLOSSARY.md`, ADR-0015,
-ADR-0028. Adds **Vault Set**, defines retirement as replacement, and records
-replacement as operator-initiated with no auto-accept exception. ADR-0026 is
-unchanged. No code. Exit: owner review; the words match P0b/P5. **Landed.**
+ADR-0028, `docs/adr/0026-donor-auto-accept.md` (a set-unit note, not a widened
+gate). Adds **Vault Set**, defines retirement as replacement, and records
+replacement as operator-initiated with no auto-accept exception. ADR-0026's
+`Status:` line sits between its two amendments and is left as is. No code.
+Exit: owner review; the words match P0b/P5. **Landed.**
 
 ### P0b — migration 0017 (orchestrator, landed)
 
@@ -591,7 +599,7 @@ Exit: `cd backend && go test ./internal/acceptance -run 'VaultSet'`.
 | Retired reference in Vault Trash with audit row keeping the path | P3, P9 |
 | Sync never stages a cross-set sibling; table test proves legal/illegal moves | P1, P6 |
 | Existing mixed sets reported by explicit previewed action, nothing rewritten | P7, P9 |
-| One member per media+language+variant across all set states enforced by DB | P0b, P2 |
+| One member per media+season+episode+language+variant across all set states enforced by DB | P0b, P2 |
 | Vault list groups by set, upgrade preview shows the whole set | P8 |
 
 ## Test plan (exact commands)
@@ -663,8 +671,9 @@ decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
 1. **Scope creep back to automation (decision recorded).** An earlier draft
    allowed an opt-in automatic whole-set replacement. The operator dropped it:
    `VISION.md`'s data-safety invariants outrank convenience, replacement is
-   operator-only, and ADR-0026 is unchanged. A later `vault.options` toggle
-   would contradict this plan and needs a new decision.
+   operator-only, and ADR-0026's gate is unchanged (it gains only a set-unit
+   note). A later `vault.options` toggle would contradict this plan and needs a
+   new decision.
 2. **Migration duplicate policy.** The winner-by-highest-id rule means a
    pre-existing duplicate row becomes legacy and unusable. That is deliberate
    (no silent file move), but the owner should see the count before release.

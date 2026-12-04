@@ -163,7 +163,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 			ChannelCount: got.Channels,
 			BitrateBPS:   got.BitrateBPS,
 			SampleRate:   got.SampleRate,
-			Duration:     length,
+			Duration:     stagedTrackDuration(length, source, info),
 		})
 	}
 	return staged, nil
@@ -657,6 +657,17 @@ func (w *Worker) extractionLength(ctx context.Context, path string, info *probe.
 		return measured, "packets"
 	}
 	return info.Duration, "probe"
+}
+
+// stagedTrackDuration is the length recorded for a staged track: the measured
+// packet span when extractionLength measured one, else the probe's estimate. It
+// is pure so the choice can be proven without an ffprobe estimate that happens
+// to be materially wrong.
+func stagedTrackDuration(length time.Duration, source string, info *probe.MediaInfo) time.Duration {
+	if source == "packets" {
+		return length
+	}
+	return info.Duration
 }
 
 // validateExtraction re-probes an extracted file and checks it against the

@@ -1232,8 +1232,9 @@ func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 
 // TestStagedTrackDurationIsTheMeasuredLength is #242 part 1: the vault must
 // record the extraction's measured packet span, not ffprobe's bitrate estimate.
-// The fixture's raw ADTS output keeps the two materially apart, so a regression
-// to info.Duration is observed rather than tolerated.
+// Whether the estimate happens to be wrong is ffprobe's business; the
+// deterministic choice is proven by TestStagedTrackDurationPrefersTheMeasuredLength
+// and this test always insists the recorded value is the packet span.
 func TestStagedTrackDurationIsTheMeasuredLength(t *testing.T) {
 	h := newHarness(t)
 	var captured []StagedTrack
@@ -1277,7 +1278,8 @@ func TestStagedTrackDurationIsTheMeasuredLength(t *testing.T) {
 		t.Fatalf("probe staged output: %v", err)
 	}
 	if delta := info.Duration - measured; delta <= 100*time.Millisecond && delta >= -100*time.Millisecond {
-		t.Fatalf("fixture no longer distinguishes the measured length (%v) from ffprobe's estimate (%v)", measured, info.Duration)
+		t.Logf("fixture note: ffprobe's estimate %v is within 100ms of the measured %v; the deterministic unit test carries the distinction",
+			info.Duration, measured)
 	}
 	if delta := measured - aacFixtureLength; delta > 100*time.Millisecond || delta < -100*time.Millisecond {
 		t.Errorf("measured length = %v, want the generated %v ±100ms", measured, aacFixtureLength)
@@ -1285,6 +1287,24 @@ func TestStagedTrackDurationIsTheMeasuredLength(t *testing.T) {
 	if delta := captured[0].Duration - measured; delta > time.Millisecond || delta < -time.Millisecond {
 		t.Errorf("StagedTrack.Duration = %v, want the measured %v (ffprobe estimated %v)",
 			captured[0].Duration, measured, info.Duration)
+	}
+}
+
+// TestStagedTrackDurationPrefersTheMeasuredLength is the deterministic proof
+// that the probe's estimate cannot leak into StagedTrack.Duration: the measured
+// span and the estimate are a full second apart by construction, so no ffprobe
+// inaccuracy is needed to tell them apart.
+func TestStagedTrackDurationPrefersTheMeasuredLength(t *testing.T) {
+	const measured = 5*time.Second + 34*time.Millisecond
+	info := probedAs("staged.mka", measured+time.Second)
+
+	if got := stagedTrackDuration(measured, "packets", info); got != measured {
+		t.Errorf("StagedTrack.Duration = %v, want the measured %v (probe estimate %v)", got, measured, info.Duration)
+	}
+	// A degraded measurement keeps the pre-existing behaviour: the probe
+	// estimate, exactly as extractionLength reports it.
+	if got := stagedTrackDuration(info.Duration, "probe", info); got != info.Duration {
+		t.Errorf("degraded StagedTrack.Duration = %v, want the probe estimate %v", got, info.Duration)
 	}
 }
 

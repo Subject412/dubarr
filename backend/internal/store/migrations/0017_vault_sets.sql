@@ -141,8 +141,8 @@ UPDATE vault_sets
  WHERE NOT EXISTS (SELECT 1 FROM audio_tracks t WHERE t.set_id = vault_sets.id);
 
 -- 3b. A group spanning more than one donor job or release, or more than one
---     title or episode, is a pre-existing mixed set. It stays active and
---     untouched; the report names it.
+--     title or episode, is a pre-existing mixed set. Nothing is rewritten; the
+--     report names it, and a title/episode crossing is also marked unusable.
 INSERT INTO vault_set_conflicts
     (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
 SELECT 'mixed_group', s.vault_media_id, s.season_number, s.episode_number,
@@ -160,6 +160,20 @@ SELECT 'mixed_group', s.vault_media_id, s.season_number, s.episode_number,
     OR (SELECT COUNT(DISTINCT COALESCE(t.episode_number, -1))
           FROM audio_tracks t WHERE t.group_uuid = s.group_uuid) > 1;
 
+-- 3b-bis. A group that crosses a title or an episode cannot supply a valid
+--        timing reference for either side: mark its set unusable until an
+--        operator resolves it. The conflict row above still names it; no file
+--        and no member moves.
+UPDATE vault_sets
+   SET state = 'needs_attention',
+       detail = 'group spans more than one title or episode; no member is usable as a reference'
+ WHERE (SELECT COUNT(DISTINCT t.vault_media_id)
+          FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1
+    OR (SELECT COUNT(DISTINCT COALESCE(t.season_number, -1))
+          FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1
+    OR (SELECT COUNT(DISTINCT COALESCE(t.episode_number, -1))
+          FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1;
+
 -- 3c. Every row step 2 detached is a duplicate member.
 INSERT INTO vault_set_conflicts
     (kind, vault_media_id, season_number, episode_number, lang_iso2, variant,
@@ -170,9 +184,9 @@ SELECT 'duplicate_member', vault_media_id, season_number, episode_number,
   FROM audio_tracks
  WHERE set_id IS NULL;
 
--- 4. One member per media+language+variant, for every row that belongs to a
---    set. NULL set_id rows are the legacy duplicates reported above and are
---    deliberately outside the index.
+-- 4. One member per media, season, episode, language and variant, for every
+--    row that belongs to a set. NULL set_id rows are the legacy duplicates
+--    reported above and are deliberately outside the index.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audio_tracks_one_active_member
     ON audio_tracks(vault_media_id, COALESCE(season_number, -1),
                     COALESCE(episode_number, -1), lang_iso2, variant)

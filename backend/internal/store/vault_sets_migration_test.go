@@ -10,8 +10,8 @@ import (
 // TestMigration0017BackfillsVaultSets pins the 0017 backfill on a database
 // seeded at the 0001-0016 baseline: one set per group_uuid, the highest id wins
 // each member key, a set that loses every member becomes a retired legacy set,
-// a group spanning two donor jobs or two titles is reported as mixed, and no
-// row's file_path or sha256 is touched (#262, ADR-0028).
+// every mixed group is reported while a title-crossing one is also marked
+// needs_attention, and no row's file_path or sha256 is touched (#262, ADR-0028).
 func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	db := openPreMigrationsDB(t, 17) // every revision below 0017
 
@@ -22,7 +22,7 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		t.Fatal("baseline already has audio_tracks.set_id; it was not built pre-0017")
 	}
 
-	mediaID, _, q2, tracks := seedVaultSetFixture(t, db)
+	mediaID, q1, q2, tracks := seedVaultSetFixture(t, db)
 
 	// Capture identity before the migration so the "no bytes moved" promise is
 	// checked against the actual values, not a claim.
@@ -68,8 +68,9 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		t.Error("grp-a retired_at is NULL, want a timestamp for a superseded set")
 	}
 
-	// grp-b spans q1/q2, so it reports mixed but stays active. Its earliest row
-	// (q2) supplies the queue provenance.
+	// grp-b spans q1/q2 — queue-only mixing — so it reports mixed but stays
+	// active; only a title or episode crossing makes a set unusable. Its
+	// earliest row (q2) supplies the queue provenance.
 	grpB := vaultSetForGroup(t, db, "grp-b")
 	if grpB.state != "active" {
 		t.Errorf("grp-b state = %q, want active", grpB.state)
@@ -89,11 +90,15 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	if grpD.state != "active" {
 		t.Errorf("grp-d state = %q, want active", grpD.state)
 	}
-	// grp-e spans two titles: it keeps its earliest row's media, stays active
-	// and keeps both members. It is reported, never rewritten.
+	// grp-e spans two titles: it keeps its earliest row's media, keeps both
+	// members, and is marked unusable because neither side can supply a valid
+	// timing reference. It is reported, never rewritten.
 	grpE := vaultSetForGroup(t, db, "grp-e")
-	if grpE.state != "active" {
-		t.Errorf("grp-e state = %q, want active", grpE.state)
+	if grpE.state != "needs_attention" {
+		t.Errorf("grp-e state = %q, want needs_attention (it crosses two titles)", grpE.state)
+	}
+	if !grpE.detail.Valid || !strings.Contains(grpE.detail.String, "no member is usable as a reference") {
+		t.Errorf("grp-e detail = %v, want it to say no member is usable as a reference", grpE.detail)
 	}
 
 	// Highest id wins each member key. grp-a's rows lost pl/dubbing and
@@ -187,8 +192,31 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		t.Errorf("legacy_set vault_media_id = %d, want %d", legacy[0].mediaID, mediaID)
 	}
 
+	// The two grp-e rows differ only by title: same queue, same release, same
+	// (NULL) season and episode. Without that, the mixed_group below could be
+	// attributed to a queue difference rather than the title crossing this
+	// test pins.
+	grpEFirst := readVaultMember(t, db, tracks[6].id)
+	grpESecond := readVaultMember(t, db, tracks[7].id)
+	if grpEFirst.mediaID == grpESecond.mediaID {
+		t.Fatalf("grp-e members share vault_media_id %d, want two titles", grpEFirst.mediaID)
+	}
+	for i, member := range []vaultMemberRow{grpEFirst, grpESecond} {
+		if !member.importQueueID.Valid || member.importQueueID.Int64 != q1 {
+			t.Errorf("grp-e member %d import_queue_id = %v, want %d", i, member.importQueueID, q1)
+		}
+		if !member.releaseName.Valid || member.releaseName.String != "Donor E" {
+			t.Errorf("grp-e member %d source_release_name = %v, want Donor E", i, member.releaseName)
+		}
+		if member.seasonNumber.Valid || member.episodeNumber.Valid {
+			t.Errorf("grp-e member %d season/episode = %v/%v, want both NULL",
+				i, member.seasonNumber, member.episodeNumber)
+		}
+	}
+
 	// Group-level anomalies, identified by group rather than row order: grp-b
-	// spans two donor jobs, grp-e spans two titles. Both stay active.
+	// spans two queues, grp-e spans two titles. Both are reported; only grp-e
+	// is unusable, and both keep their members.
 	mixed := conflictsOfKind(conflicts, "mixed_group")
 	if len(mixed) != 2 {
 		t.Fatalf("mixed_group conflicts = %d, want 2 (grp-b and grp-e)", len(mixed))
@@ -439,16 +467,42 @@ type vaultSetRow struct {
 	state         string
 	retiredAt     sql.NullString
 	importQueueID sql.NullInt64
+	detail        sql.NullString
 }
 
 func vaultSetForGroup(t *testing.T, db *sql.DB, group string) vaultSetRow {
 	t.Helper()
 	var row vaultSetRow
 	if err := db.QueryRow(
-		`SELECT id, state, retired_at, import_queue_id
+		`SELECT id, state, retired_at, import_queue_id, detail
 		   FROM vault_sets WHERE group_uuid = ?`, group,
-	).Scan(&row.id, &row.state, &row.retiredAt, &row.importQueueID); err != nil {
+	).Scan(&row.id, &row.state, &row.retiredAt, &row.importQueueID, &row.detail); err != nil {
 		t.Fatalf("read vault set %q: %v", group, err)
+	}
+	return row
+}
+
+// vaultMemberRow is one audio_tracks row as the migration left it. The
+// mixed-group assertions compare whole rows so a queue or release difference
+// cannot masquerade as a title crossing.
+type vaultMemberRow struct {
+	mediaID       int64
+	importQueueID sql.NullInt64
+	releaseName   sql.NullString
+	seasonNumber  sql.NullInt64
+	episodeNumber sql.NullInt64
+}
+
+func readVaultMember(t *testing.T, db *sql.DB, trackID int64) vaultMemberRow {
+	t.Helper()
+	var row vaultMemberRow
+	if err := db.QueryRow(
+		`SELECT vault_media_id, import_queue_id, source_release_name,
+		        season_number, episode_number
+		   FROM audio_tracks WHERE id = ?`, trackID,
+	).Scan(&row.mediaID, &row.importQueueID, &row.releaseName,
+		&row.seasonNumber, &row.episodeNumber); err != nil {
+		t.Fatalf("read audio_tracks member %d: %v", trackID, err)
 	}
 	return row
 }

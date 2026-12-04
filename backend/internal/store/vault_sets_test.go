@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 // legalVaultSetMoves is the plan's set transition table, hand-written: the test
@@ -523,6 +522,8 @@ func TestActivateVaultSet(t *testing.T) {
 	forceVaultSetState(t, st, empty.ID, VaultSetNeedsAttention)
 	if moved, err := st.ActivateVaultSet(ctx, empty.ID, VaultSetActivationEvidence{Kind: VaultSetActivationMembersReconciled}); err == nil || moved {
 		t.Errorf("ActivateVaultSet(no members) = %v/%v, want false/error", moved, err)
+	} else if !errors.Is(err, ErrVaultSetEmpty) {
+		t.Errorf("ActivateVaultSet(no members) error = %v, want ErrVaultSetEmpty", err)
 	}
 	if after, _, _ := st.VaultSetByID(ctx, empty.ID); after.State != VaultSetNeedsAttention {
 		t.Errorf("state after empty activation = %q, want needs_attention", after.State)
@@ -559,6 +560,91 @@ func TestActivateVaultSet(t *testing.T) {
 	}
 	if moved, err := st.ActivateVaultSet(ctx, 424242, VaultSetActivationEvidence{Kind: VaultSetActivationMembersReconciled}); err != nil || moved {
 		t.Errorf("ActivateVaultSet(unknown) = %v/%v, want false/nil", moved, err)
+	}
+}
+
+// TestMarkVaultSetNeedsAttention pins the reason-carrying path into
+// needs_attention: a blank reason is refused, a legal source records state and
+// detail in one write, and a state the table does not admit is left untouched.
+func TestMarkVaultSetNeedsAttention(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	mediaID := newVaultMedia(t, st.DB, "Mark Attention", "/vault/MarkAttention")
+
+	// A blank or whitespace-only reason proves nothing, so the row is untouched.
+	for _, reason := range []string{"", "   ", "\t\n"} {
+		rec := mustCreateVaultSet(t, st, VaultSetCreate{
+			GroupUUID:    "mark-blank-" + fmt.Sprintf("%d", len(reason)),
+			VaultMediaID: mediaID, State: VaultSetInstalling,
+		})
+		if err := st.MarkVaultSetNeedsAttention(ctx, rec.ID, reason); err == nil {
+			t.Errorf("MarkVaultSetNeedsAttention(reason=%q) succeeded, want an error", reason)
+		}
+		after, _, err := st.VaultSetByID(ctx, rec.ID)
+		if err != nil {
+			t.Fatalf("VaultSetByID: %v", err)
+		}
+		if after.State != VaultSetInstalling || after.Detail != "" {
+			t.Errorf("set after a blank reason = state %q detail %q, want installing/empty",
+				after.State, after.Detail)
+		}
+	}
+
+	// A declared source (installing -> needs_attention) records both fields.
+	rec := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "mark-reason", VaultMediaID: mediaID, State: VaultSetInstalling,
+	})
+	const reason = "reconciliation could not prove the interrupted upgrade"
+	if err := st.MarkVaultSetNeedsAttention(ctx, rec.ID, reason); err != nil {
+		t.Fatalf("MarkVaultSetNeedsAttention: %v", err)
+	}
+	after, ok, err := st.VaultSetByID(ctx, rec.ID)
+	if err != nil || !ok {
+		t.Fatalf("VaultSetByID(%d) = %v/%v", rec.ID, ok, err)
+	}
+	if after.State != VaultSetNeedsAttention {
+		t.Errorf("state after marking = %q, want needs_attention", after.State)
+	}
+	if after.Detail != reason {
+		t.Errorf("detail after marking = %q, want %q", after.Detail, reason)
+	}
+
+	// The move is still table-guarded: active has no edge to needs_attention.
+	active := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "mark-active", VaultMediaID: mediaID,
+	})
+	if err := st.MarkVaultSetNeedsAttention(ctx, active.ID, "should be refused"); !errors.Is(err, ErrVaultSetState) {
+		t.Errorf("MarkVaultSetNeedsAttention(active) error = %v, want ErrVaultSetState", err)
+	}
+	after, _, err = st.VaultSetByID(ctx, active.ID)
+	if err != nil {
+		t.Fatalf("VaultSetByID: %v", err)
+	}
+	if after.State != VaultSetActive || after.Detail != "" {
+		t.Errorf("set after a refused mark = state %q detail %q, want active/empty",
+			after.State, after.Detail)
+	}
+
+	// Terminal superseded is refused too, and unknown rows report the same
+	// guarded refusal rather than a write.
+	superseded := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "mark-superseded", VaultMediaID: mediaID,
+	})
+	forceVaultSetState(t, st, superseded.ID, VaultSetSuperseded)
+	if err := st.MarkVaultSetNeedsAttention(ctx, superseded.ID, "should be refused"); !errors.Is(err, ErrVaultSetState) {
+		t.Errorf("MarkVaultSetNeedsAttention(superseded) error = %v, want ErrVaultSetState", err)
+	}
+	if after, _, err := st.VaultSetByID(ctx, superseded.ID); err != nil {
+		t.Fatalf("VaultSetByID: %v", err)
+	} else if after.State != VaultSetSuperseded {
+		t.Errorf("superseded set after a refused mark = %q, want superseded", after.State)
+	}
+	if err := st.MarkVaultSetNeedsAttention(ctx, 424242, "unknown"); !errors.Is(err, ErrVaultSetState) {
+		t.Errorf("MarkVaultSetNeedsAttention(unknown) error = %v, want ErrVaultSetState", err)
 	}
 }
 
@@ -732,12 +818,18 @@ func TestVaultSetMembersAndTrackSetID(t *testing.T) {
 }
 
 // TestActivateVaultSetTransactionRefusesCrossingAttach proves the evidence
-// count and the state write share one transaction. A second connection holds an
-// uncommitted crossing member while ActivateVaultSet counts. Two separate
-// autocommit statements (the old shape) would let that member commit between
-// them and still move the set to active; the transaction instead fails its
-// stale-snapshot write. Either outcome is accepted as long as the set never
-// becomes active while the crossing member is attached.
+// count and the state write share one transaction, deterministically. A
+// package-level hook commits a crossing member between the count and the
+// guarded write, on a second connection. Two separate autocommit statements
+// (the old shape) would then write active over a set that now holds a crossing
+// member, so `moved` would be true and the test fails. The transaction instead
+// fails its stale-snapshot write: the committed member is invisible to its read
+// snapshot, and SQLite refuses to upgrade it. Either an error or a
+// needs_attention row is safe; active with the crossing member is not.
+//
+// The interleaving is reachable because the crossing member commits through a
+// separate Open handle, so st's SetMaxOpenConns(1) only serializes st's own
+// connection, not the concurrent writer.
 func TestActivateVaultSetTransactionRefusesCrossingAttach(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(dir)
@@ -783,22 +875,26 @@ func TestActivateVaultSetTransactionRefusesCrossingAttach(t *testing.T) {
 		t.Fatalf("uncommitted crossing member: %v", err)
 	}
 
-	// Release the write lock while ActivateVaultSet is blocked on its guarded
-	// UPDATE, so the attach commits after the evidence count.
-	committed := make(chan error, 1)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		_, err := conn.ExecContext(context.Background(), "COMMIT")
-		committed <- err
-	}()
+	// Commit the crossing attach exactly between the evidence count and the
+	// guarded write, with no sleep or goroutine: the hook runs synchronously
+	// inside ActivateVaultSet.
+	var commitErr error
+	vaultSetActivationBeforeWrite = func() {
+		_, commitErr = conn.ExecContext(context.Background(), "COMMIT")
+	}
+	t.Cleanup(func() { vaultSetActivationBeforeWrite = nil })
 
 	moved, activateErr := st.ActivateVaultSet(ctx, set.ID,
 		VaultSetActivationEvidence{Kind: VaultSetActivationMembersReconciled})
-	if err := <-committed; err != nil {
-		t.Fatalf("commit crossing attach: %v", err)
+	if commitErr != nil {
+		t.Fatalf("commit crossing attach: %v", commitErr)
 	}
 	if moved {
 		t.Fatalf("ActivateVaultSet moved to active with a crossing member attached (err=%v)", activateErr)
+	}
+	if activateErr == nil {
+		t.Fatalf("ActivateVaultSet accepted stale evidence without an error; " +
+			"the snapshot write should have failed")
 	}
 	after, ok, err := st.VaultSetByID(ctx, set.ID)
 	if err != nil || !ok {

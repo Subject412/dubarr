@@ -173,6 +173,10 @@ var (
 	// ErrVaultSetCrossesScope reports ActivateVaultSet evidence that does not
 	// hold: at least one member still sits on another title or episode.
 	ErrVaultSetCrossesScope = errors.New("store: vault set members still cross a title or episode")
+	// ErrVaultSetEmpty reports ActivateVaultSet evidence that cannot prove
+	// anything because the set has no members. It is distinct from a crossing
+	// member, so P2 can map it to a 4xx without matching the message.
+	ErrVaultSetEmpty = errors.New("store: vault set has no members")
 	// ErrVaultSetState reports an undeclared target state for a set move.
 	ErrVaultSetState = errors.New("store: vault set cannot make this move")
 )
@@ -462,7 +466,7 @@ func (s *Store) TransitionVaultSet(ctx context.Context, id int64, to VaultSetSta
 	}
 
 	clause, guardArgs := vaultSetMoveClause(to)
-	moved, err := s.transitionVaultSet(ctx, tx, id, to, clause, guardArgs)
+	moved, err := s.transitionVaultSet(ctx, tx, id, to, "", clause, guardArgs)
 	if err != nil {
 		return false, err
 	}
@@ -497,6 +501,12 @@ const (
 type VaultSetActivationEvidence struct {
 	Kind VaultSetActivationKind
 }
+
+// vaultSetActivationBeforeWrite, when non-nil, runs between the evidence check
+// and the guarded state write in ActivateVaultSet. It exists so the concurrency
+// test can commit a crossing member at exactly that point instead of sleeping;
+// production leaves it nil.
+var vaultSetActivationBeforeWrite func()
 
 // ActivateVaultSet is the only path from needs_attention to active. It reads
 // the set, checks the supplied evidence and writes the guarded move in one
@@ -534,7 +544,7 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 		}
 		if total == 0 {
 			return false, fmt.Errorf(
-				"store: vault set %d has no members; reconciliation evidence proves nothing", id)
+				"%w: vault set %d; reconciliation evidence proves nothing", ErrVaultSetEmpty, id)
 		}
 		if crossing > 0 {
 			return false, fmt.Errorf("%w: %d member(s) still sit on another title or episode",
@@ -548,10 +558,14 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 			id, evidence.Kind)
 	}
 
+	if hook := vaultSetActivationBeforeWrite; hook != nil {
+		hook()
+	}
+
 	// The guard is the table's sources for active minus the exported
 	// transition's sources, i.e. exactly the operator-only edge.
 	clause, guardArgs := vaultSetStateClause(vaultSetActivationSources())
-	moved, err := s.transitionVaultSet(ctx, tx, id, VaultSetActive, clause, guardArgs)
+	moved, err := s.transitionVaultSet(ctx, tx, id, VaultSetActive, "", clause, guardArgs)
 	if err != nil {
 		return false, err
 	}
@@ -562,6 +576,28 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 		return false, fmt.Errorf("store: commit vault set %d activation: %w", id, err)
 	}
 	return true, nil
+}
+
+// MarkVaultSetNeedsAttention moves a set into needs_attention and records why
+// in the same guarded UPDATE. The move is guarded by the transition table's
+// sources for needs_attention, so a state with no declared edge (active,
+// superseded) is refused and left untouched. A blank reason is refused: a
+// needs_attention set must always carry the evidence that put it there.
+func (s *Store) MarkVaultSetNeedsAttention(ctx context.Context, id int64, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return errors.New("store: marking a vault set needs_attention requires a reason")
+	}
+	clause, guardArgs := vaultSetMoveClause(VaultSetNeedsAttention)
+	moved, err := s.transitionVaultSet(ctx, s.DB, id, VaultSetNeedsAttention, reason, clause, guardArgs)
+	if err != nil {
+		return err
+	}
+	if !moved {
+		return fmt.Errorf("%w: vault set %d has no declared move to needs_attention",
+			ErrVaultSetState, id)
+	}
+	return nil
 }
 
 // vaultSetMemberCounts counts the set's attached members and how many do not
@@ -585,13 +621,15 @@ func vaultSetMemberCounts(ctx context.Context, tx *sql.Tx, set VaultSetRecord) (
 	return total, crossing, nil
 }
 
-// transitionVaultSet is the one guarded write behind TransitionVaultSet and
-// ActivateVaultSet. The caller supplies the exact predicate (from
-// vaultSetMoveClause or a narrowed source list), so each event admits only its
-// own source states. Entering active clears detail: it describes why the set
-// left active and is stale once the set is re-admitted. It reports moved=false
-// for a zero-row write.
-func (s *Store) transitionVaultSet(ctx context.Context, ex sqlExecer, id int64, to VaultSetState, clause string, guardArgs []any) (bool, error) {
+// transitionVaultSet is the one guarded write behind TransitionVaultSet,
+// ActivateVaultSet and MarkVaultSetNeedsAttention. The caller supplies the exact
+// predicate (from vaultSetMoveClause or a narrowed source list), so each event
+// admits only its own source states. Entering active clears detail: it
+// describes why the set left active and is stale once the set is re-admitted.
+// Entering needs_attention records the supplied reason in the same UPDATE, so
+// the state and its explanation can never disagree. A blank reason leaves any
+// existing detail alone. It reports moved=false for a zero-row write.
+func (s *Store) transitionVaultSet(ctx context.Context, ex sqlExecer, id int64, to VaultSetState, reason string, clause string, guardArgs []any) (bool, error) {
 	assignments := "state = ?"
 	args := []any{string(to)}
 	if to == VaultSetSuperseded {
@@ -599,6 +637,10 @@ func (s *Store) transitionVaultSet(ctx context.Context, ex sqlExecer, id int64, 
 	}
 	if to == VaultSetActive {
 		assignments += ", detail = NULL"
+	}
+	if to == VaultSetNeedsAttention && reason != "" {
+		assignments += ", detail = ?"
+		args = append(args, reason)
 	}
 	args = append(args, id)
 	args = append(args, guardArgs...)

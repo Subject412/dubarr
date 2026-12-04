@@ -22,7 +22,7 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		t.Fatal("baseline already has audio_tracks.set_id; it was not built pre-0017")
 	}
 
-	_, _, q2, tracks := seedVaultSetFixture(t, db)
+	mediaID, _, q2, tracks := seedVaultSetFixture(t, db)
 
 	// Capture identity before the migration so the "no bytes moved" promise is
 	// checked against the actual values, not a claim.
@@ -94,32 +94,100 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	// en/standard, so they keep set_id NULL; grp-b's two rows share its set;
 	// grp-c and grp-d each own theirs.
 	placements := []struct {
-		index int
-		want  sql.NullInt64
-		why   string
+		index     int
+		want      sql.NullInt64
+		wantGroup string
+		why       string
 	}{
-		{0, sql.NullInt64{}, "grp-a pl/dubbing lost to grp-b's newer row"},
-		{1, sql.NullInt64{}, "grp-a en/standard lost to grp-c's newer row"},
-		{2, sql.NullInt64{Int64: grpB.id, Valid: true}, "grp-b pl/dubbing is the newest for its key"},
-		{3, sql.NullInt64{Int64: grpC.id, Valid: true}, "grp-c en/standard is the newest for its key"},
-		{4, sql.NullInt64{Int64: grpD.id, Valid: true}, "grp-d pl/lektor is the only row for its key"},
-		{5, sql.NullInt64{Int64: grpB.id, Valid: true}, "grp-b ko/standard belongs to grp-b"},
+		{0, sql.NullInt64{}, "", "grp-a pl/dubbing lost to grp-b's newer row"},
+		{1, sql.NullInt64{}, "", "grp-a en/standard lost to grp-c's newer row"},
+		{2, sql.NullInt64{Int64: grpB.id, Valid: true}, "grp-b", "grp-b pl/dubbing is the newest for its key"},
+		{3, sql.NullInt64{Int64: grpC.id, Valid: true}, "grp-c", "grp-c en/standard is the newest for its key"},
+		{4, sql.NullInt64{Int64: grpD.id, Valid: true}, "grp-d", "grp-d pl/lektor is the only row for its key"},
+		{5, sql.NullInt64{Int64: grpB.id, Valid: true}, "grp-b", "grp-b ko/standard belongs to grp-b"},
 	}
 	for _, p := range placements {
-		if got := trackSetID(t, db, tracks[p.index].id); got != p.want {
+		tr := tracks[p.index]
+		if got := trackSetID(t, db, tr.id); got != p.want {
 			t.Errorf("track %s/%s set_id = %v, want %v (%s)",
-				tracks[p.index].group, tracks[p.index].lang, got, p.want, p.why)
+				tr.group, tr.lang, got, p.want, p.why)
+		}
+		// The winner is attached to the set of its own group, proven by a join:
+		// a set_id pointing at any other set (or a mere non-NULL value) fails.
+		gotGroup := trackSetGroup(t, db, tr.id)
+		if p.wantGroup == "" {
+			if gotGroup.Valid {
+				t.Errorf("track %s/%s attached to set group %q, want unattached",
+					tr.group, tr.lang, gotGroup.String)
+			}
+			continue
+		}
+		if !gotGroup.Valid || gotGroup.String != p.wantGroup {
+			t.Errorf("track %s/%s attached to set group %v, want %s",
+				tr.group, tr.lang, gotGroup, p.wantGroup)
 		}
 	}
 
-	for kind, want := range map[string]int{
-		"duplicate_member": 2,
-		"legacy_set":       1,
-		"mixed_group":      1,
-	} {
-		if got := vaultSetConflictCount(t, db, kind); got != want {
-			t.Errorf("vault_set_conflicts %s = %d, want %d", kind, got, want)
+	// Conflict identity, not just counts: the two detached duplicates are
+	// exactly grp-a's losers, and each group-level anomaly names its group.
+	conflicts := readVaultSetConflicts(t, db)
+	duplicates := conflictsOfKind(conflicts, "duplicate_member")
+	if len(duplicates) != 2 {
+		t.Fatalf("duplicate_member conflicts = %d, want 2", len(duplicates))
+	}
+	losers := map[int64]seededVaultTrack{
+		tracks[0].id: tracks[0], // grp-a pl/dubbing
+		tracks[1].id: tracks[1], // grp-a en/standard
+	}
+	for _, c := range duplicates {
+		if !c.trackID.Valid {
+			t.Errorf("duplicate_member has NULL track_id, want a grp-a loser")
+			continue
 		}
+		lost, ok := losers[c.trackID.Int64]
+		if !ok {
+			t.Errorf("duplicate_member names track %d, want one of the grp-a losers %v",
+				c.trackID.Int64, loserIDs(losers))
+			continue
+		}
+		if c.groupUUID.String != "grp-a" {
+			t.Errorf("duplicate_member track %d group_uuid = %q, want grp-a",
+				c.trackID.Int64, c.groupUUID.String)
+		}
+		if c.lang.String != lost.lang || c.variant.String != lost.variant {
+			t.Errorf("duplicate_member track %d key = %q/%q, want %q/%q",
+				c.trackID.Int64, c.lang.String, c.variant.String, lost.lang, lost.variant)
+		}
+		if c.mediaID != mediaID {
+			t.Errorf("duplicate_member track %d vault_media_id = %d, want %d",
+				c.trackID.Int64, c.mediaID, mediaID)
+		}
+		delete(losers, c.trackID.Int64)
+	}
+	if len(losers) != 0 {
+		t.Errorf("duplicate_member conflicts missing grp-a losers: %v", loserIDs(losers))
+	}
+
+	legacy := conflictsOfKind(conflicts, "legacy_set")
+	if len(legacy) != 1 {
+		t.Fatalf("legacy_set conflicts = %d, want 1", len(legacy))
+	}
+	if legacy[0].groupUUID.String != "grp-a" {
+		t.Errorf("legacy_set group_uuid = %q, want grp-a", legacy[0].groupUUID.String)
+	}
+	if legacy[0].mediaID != mediaID {
+		t.Errorf("legacy_set vault_media_id = %d, want %d", legacy[0].mediaID, mediaID)
+	}
+
+	mixed := conflictsOfKind(conflicts, "mixed_group")
+	if len(mixed) != 1 {
+		t.Fatalf("mixed_group conflicts = %d, want 1", len(mixed))
+	}
+	if mixed[0].groupUUID.String != "grp-b" {
+		t.Errorf("mixed_group group_uuid = %q, want grp-b", mixed[0].groupUUID.String)
+	}
+	if mixed[0].mediaID != mediaID {
+		t.Errorf("mixed_group vault_media_id = %d, want %d", mixed[0].mediaID, mediaID)
 	}
 
 	// No file path or digest changed: the migration is metadata only.
@@ -172,15 +240,16 @@ func TestMigration0017VaultSetMemberIndex(t *testing.T) {
 
 	grpB := vaultSetForGroup(t, db, "grp-b")
 	grpC := vaultSetForGroup(t, db, "grp-c")
+	grpD := vaultSetForGroup(t, db, "grp-d")
 
-	insertMember := func(name, lang, variant string, setID any) error {
+	insertMember := func(media int64, group, name, lang, variant string, setID any) error {
 		t.Helper()
 		_, err := db.Exec(
 			`INSERT INTO audio_tracks
 			 (vault_media_id, group_uuid, lang_iso2, variant, file_path, sha256,
 			  codec, channels, channel_count, set_id)
-			 VALUES (?, 'grp-b', ?, ?, ?, ?, 'eac3', '2.0', 2, ?)`,
-			mediaID, lang, variant, "/vault/Donor/"+name+".mka", "sha-"+name, setID)
+			 VALUES (?, ?, ?, ?, ?, ?, 'eac3', '2.0', 2, ?)`,
+			media, group, lang, variant, "/vault/Donor/"+name+".mka", "sha-"+name, setID)
 		return err
 	}
 	wantUnique := func(t *testing.T, err error, what string) {
@@ -195,19 +264,32 @@ func TestMigration0017VaultSetMemberIndex(t *testing.T) {
 
 	// A second pl/dubbing member conflicts with grp-b's existing one, whether it
 	// is attached to the same set or to a different one: the index is global.
-	wantUnique(t, insertMember("conflict-same-set", "pl", "dubbing", grpB.id),
+	wantUnique(t, insertMember(mediaID, "grp-b", "conflict-same-set", "pl", "dubbing", grpB.id),
 		"duplicate key in the same set")
-	wantUnique(t, insertMember("conflict-other-set", "pl", "dubbing", grpC.id),
+	wantUnique(t, insertMember(mediaID, "grp-b", "conflict-other-set", "pl", "dubbing", grpC.id),
 		"duplicate key in another set")
 
 	// A new key is fine, and a legacy set_id NULL row is deliberately outside
 	// the index even when it repeats an existing key.
-	if err := insertMember("distinct-ja", "ja", "standard", grpB.id); err != nil {
+	if err := insertMember(mediaID, "grp-b", "distinct-ja", "ja", "standard", grpB.id); err != nil {
 		t.Fatalf("distinct member key ja/standard into grp-b's set: %v", err)
 	}
-	if err := insertMember("legacy-null-row", "pl", "dubbing", nil); err != nil {
+	if err := insertMember(mediaID, "grp-b", "legacy-null-row", "pl", "dubbing", nil); err != nil {
 		t.Fatalf("legacy set_id NULL row repeating an active key: %v", err)
 	}
+
+	// variant is part of the key, not decoration. On a media with no pl member
+	// pl/lektor and pl/dubbing must both be accepted; a variant-dropping index
+	// rejects the second. A repeated pl/lektor is still a conflict.
+	otherMedia := newVaultMedia(t, db, "Other", "/vault/Other")
+	if err := insertMember(otherMedia, "grp-d", "new-media-lektor", "pl", "lektor", grpD.id); err != nil {
+		t.Fatalf("first member pl/lektor of a new media: %v", err)
+	}
+	if err := insertMember(otherMedia, "grp-d", "new-media-dubbing", "pl", "dubbing", grpD.id); err != nil {
+		t.Fatalf("pl/dubbing alongside pl/lektor on a new media (variant must be in the index): %v", err)
+	}
+	wantUnique(t, insertMember(otherMedia, "grp-d", "new-media-lektor-dup", "pl", "lektor", grpD.id),
+		"duplicate pl/lektor on a new media")
 }
 
 // seededVaultTrack is one pre-0017 audio_tracks row, remembered by the test so
@@ -347,13 +429,87 @@ func trackSetID(t *testing.T, db *sql.DB, trackID int64) sql.NullInt64 {
 	return setID
 }
 
-func vaultSetConflictCount(t *testing.T, db *sql.DB, kind string) int {
+func newVaultMedia(t *testing.T, db *sql.DB, title, folder string) int64 {
 	t.Helper()
-	var n int
-	if err := db.QueryRow(
-		`SELECT count(*) FROM vault_set_conflicts WHERE kind = ?`, kind,
-	).Scan(&n); err != nil {
-		t.Fatalf("count %s conflicts: %v", kind, err)
+	res, err := db.Exec(
+		`INSERT INTO vault_media (media_type, title, vault_folder_path)
+		 VALUES ('movie', ?, ?)`, title, folder)
+	if err != nil {
+		t.Fatalf("insert vault media %q: %v", title, err)
 	}
-	return n
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault media id for %q: %v", title, err)
+	}
+	return id
+}
+
+// trackSetGroup resolves the group_uuid of the set a track is attached to,
+// returning NULL when the track has no set. It is the join that proves a
+// winner landed in its own group's set rather than any non-NULL set.
+func trackSetGroup(t *testing.T, db *sql.DB, trackID int64) sql.NullString {
+	t.Helper()
+	var group sql.NullString
+	err := db.QueryRow(
+		`SELECT s.group_uuid
+		   FROM audio_tracks t
+		   JOIN vault_sets s ON s.id = t.set_id
+		  WHERE t.id = ?`, trackID).Scan(&group)
+	if err == sql.ErrNoRows {
+		return sql.NullString{}
+	}
+	if err != nil {
+		t.Fatalf("read set group of track %d: %v", trackID, err)
+	}
+	return group
+}
+
+type vaultSetConflictRow struct {
+	kind      string
+	groupUUID sql.NullString
+	trackID   sql.NullInt64
+	mediaID   int64
+	lang      sql.NullString
+	variant   sql.NullString
+}
+
+func readVaultSetConflicts(t *testing.T, db *sql.DB) []vaultSetConflictRow {
+	t.Helper()
+	rows, err := db.Query(
+		`SELECT kind, group_uuid, track_id, vault_media_id, lang_iso2, variant
+		   FROM vault_set_conflicts ORDER BY id`)
+	if err != nil {
+		t.Fatalf("read vault_set_conflicts: %v", err)
+	}
+	defer rows.Close()
+	var out []vaultSetConflictRow
+	for rows.Next() {
+		var c vaultSetConflictRow
+		if err := rows.Scan(&c.kind, &c.groupUUID, &c.trackID, &c.mediaID, &c.lang, &c.variant); err != nil {
+			t.Fatalf("scan vault_set_conflicts: %v", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate vault_set_conflicts: %v", err)
+	}
+	return out
+}
+
+func conflictsOfKind(all []vaultSetConflictRow, kind string) []vaultSetConflictRow {
+	var out []vaultSetConflictRow
+	for _, c := range all {
+		if c.kind == kind {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func loserIDs(losers map[int64]seededVaultTrack) []int64 {
+	out := make([]int64, 0, len(losers))
+	for id := range losers {
+		out = append(out, id)
+	}
+	return out
 }

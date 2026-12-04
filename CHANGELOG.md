@@ -9,7 +9,11 @@ change.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Extraction
+
+- **New extractions record the measured packet-span length** in
+  `audio_tracks.duration_ms`; existing rows keep the old bitrate estimate until
+  the track is replaced or re-extracted, with no backfill.
 
 ## [0.10.0] - 2026-12-01
 

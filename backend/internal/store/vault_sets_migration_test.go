@@ -12,6 +12,8 @@ import (
 // each member key, a set that loses every member becomes a retired legacy set,
 // every mixed group is reported while a title-crossing one is also marked
 // needs_attention, and no row's file_path or sha256 is touched (#262, ADR-0028).
+// A group that lost every row to newer duplicates stays superseded even when it
+// crosses titles: the needs_attention rule only fires for a set with a member.
 func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	db := openPreMigrationsDB(t, 17) // every revision below 0017
 
@@ -54,8 +56,8 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	if err := db.QueryRow(`SELECT count(*) FROM vault_sets`).Scan(&setCount); err != nil {
 		t.Fatalf("count vault sets: %v", err)
 	}
-	if setCount != 5 {
-		t.Fatalf("vault_sets rows = %d, want 5 (one per group_uuid: grp-a..grp-e)", setCount)
+	if setCount != 7 {
+		t.Fatalf("vault_sets rows = %d, want 7 (one per group_uuid: grp-a..grp-g)", setCount)
 	}
 
 	// grp-a lost both of its member keys to newer rows: it is terminal, with a
@@ -101,6 +103,35 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		t.Errorf("grp-e detail = %v, want it to say no member is usable as a reference", grpE.detail)
 	}
 
+	// grp-f also crosses two titles, but grp-g owns a newer row for each of its
+	// member keys, so grp-f keeps no member at all. A member-less set is
+	// terminal: it must stay superseded and never be promoted to
+	// needs_attention by the title-crossing rule (which requires a member).
+	grpF := vaultSetForGroup(t, db, "grp-f")
+	if grpF.state != "superseded" {
+		t.Errorf("grp-f state = %q, want superseded (it has no member left)", grpF.state)
+	}
+	if grpF.state == "needs_attention" {
+		t.Error("grp-f state = needs_attention, want superseded: the title-crossing rule must not fire on a member-less set")
+	}
+	if !grpF.retiredAt.Valid {
+		t.Error("grp-f retired_at is NULL, want a timestamp for a superseded set")
+	}
+	if members := setMemberCount(t, db, grpF.id); members != 0 {
+		t.Errorf("grp-f members = %d, want 0 (every row lost to a newer duplicate)", members)
+	}
+
+	// grp-g owns the newer duplicate on each key and, because those two keys sit
+	// on different titles, it crosses titles and is unusable with both members
+	// still attached.
+	grpG := vaultSetForGroup(t, db, "grp-g")
+	if grpG.state != "needs_attention" {
+		t.Errorf("grp-g state = %q, want needs_attention (it crosses two titles)", grpG.state)
+	}
+	if members := setMemberCount(t, db, grpG.id); members != 2 {
+		t.Errorf("grp-g members = %d, want 2", members)
+	}
+
 	// Highest id wins each member key. grp-a's rows lost pl/dubbing and
 	// en/standard, so they keep set_id NULL; grp-b's two rows share its set;
 	// grp-c, grp-d and grp-e each own theirs.
@@ -118,6 +149,10 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		{5, sql.NullInt64{Int64: grpB.id, Valid: true}, "grp-b", "grp-b ko/standard belongs to grp-b"},
 		{6, sql.NullInt64{Int64: grpE.id, Valid: true}, "grp-e", "grp-e de/standard is on the first title"},
 		{7, sql.NullInt64{Int64: grpE.id, Valid: true}, "grp-e", "grp-e fr/standard is on the second title"},
+		{8, sql.NullInt64{}, "", "grp-f es/standard lost to grp-g's newer row"},
+		{9, sql.NullInt64{}, "", "grp-f it/standard lost to grp-g's newer row"},
+		{10, sql.NullInt64{Int64: grpG.id, Valid: true}, "grp-g", "grp-g es/standard is the newest for its key"},
+		{11, sql.NullInt64{Int64: grpG.id, Valid: true}, "grp-g", "grp-g it/standard is the newest for its key"},
 	}
 	for _, p := range placements {
 		tr := tracks[p.index]
@@ -141,55 +176,71 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 		}
 	}
 
-	// Conflict identity, not just counts: the two detached duplicates are
-	// exactly grp-a's losers, and each group-level anomaly names its group.
+	// Conflict identity, not just counts: the four detached duplicates are
+	// exactly grp-a's and grp-f's losers, and each group-level anomaly names its
+	// group.
 	conflicts := readVaultSetConflicts(t, db)
 	duplicates := conflictsOfKind(conflicts, "duplicate_member")
-	if len(duplicates) != 2 {
-		t.Fatalf("duplicate_member conflicts = %d, want 2", len(duplicates))
+	if len(duplicates) != 4 {
+		t.Fatalf("duplicate_member conflicts = %d, want 4 (grp-a and grp-f losers)", len(duplicates))
 	}
 	losers := map[int64]seededVaultTrack{
 		tracks[0].id: tracks[0], // grp-a pl/dubbing
 		tracks[1].id: tracks[1], // grp-a en/standard
+		tracks[8].id: tracks[8], // grp-f es/standard
+		tracks[9].id: tracks[9], // grp-f it/standard
 	}
 	for _, c := range duplicates {
 		if !c.trackID.Valid {
-			t.Errorf("duplicate_member has NULL track_id, want a grp-a loser")
+			t.Errorf("duplicate_member has NULL track_id, want a detached loser")
 			continue
 		}
 		lost, ok := losers[c.trackID.Int64]
 		if !ok {
-			t.Errorf("duplicate_member names track %d, want one of the grp-a losers %v",
+			t.Errorf("duplicate_member names track %d, want one of the detached losers %v",
 				c.trackID.Int64, loserIDs(losers))
 			continue
 		}
-		if c.groupUUID.String != "grp-a" {
-			t.Errorf("duplicate_member track %d group_uuid = %q, want grp-a",
-				c.trackID.Int64, c.groupUUID.String)
+		if c.groupUUID.String != lost.group {
+			t.Errorf("duplicate_member track %d group_uuid = %q, want %q",
+				c.trackID.Int64, c.groupUUID.String, lost.group)
 		}
 		if c.lang.String != lost.lang || c.variant.String != lost.variant {
 			t.Errorf("duplicate_member track %d key = %q/%q, want %q/%q",
 				c.trackID.Int64, c.lang.String, c.variant.String, lost.lang, lost.variant)
 		}
-		if c.mediaID != mediaID {
+		if c.mediaID != lost.mediaID {
 			t.Errorf("duplicate_member track %d vault_media_id = %d, want %d",
-				c.trackID.Int64, c.mediaID, mediaID)
+				c.trackID.Int64, c.mediaID, lost.mediaID)
 		}
 		delete(losers, c.trackID.Int64)
 	}
 	if len(losers) != 0 {
-		t.Errorf("duplicate_member conflicts missing grp-a losers: %v", loserIDs(losers))
+		t.Errorf("duplicate_member conflicts missing detached losers: %v", loserIDs(losers))
 	}
 
 	legacy := conflictsOfKind(conflicts, "legacy_set")
-	if len(legacy) != 1 {
-		t.Fatalf("legacy_set conflicts = %d, want 1", len(legacy))
+	if len(legacy) != 2 {
+		t.Fatalf("legacy_set conflicts = %d, want 2 (grp-a and grp-f)", len(legacy))
 	}
-	if legacy[0].groupUUID.String != "grp-a" {
-		t.Errorf("legacy_set group_uuid = %q, want grp-a", legacy[0].groupUUID.String)
+	legacyByGroup := make(map[string]vaultSetConflictRow, len(legacy))
+	for _, c := range legacy {
+		legacyByGroup[c.groupUUID.String] = c
 	}
-	if legacy[0].mediaID != mediaID {
-		t.Errorf("legacy_set vault_media_id = %d, want %d", legacy[0].mediaID, mediaID)
+	grpALegacy, ok := legacyByGroup["grp-a"]
+	if !ok {
+		t.Fatalf("legacy_set does not name grp-a, got %v", legacy)
+	}
+	if grpALegacy.mediaID != mediaID {
+		t.Errorf("legacy_set grp-a vault_media_id = %d, want %d", grpALegacy.mediaID, mediaID)
+	}
+	grpFLegacy, ok := legacyByGroup["grp-f"]
+	if !ok {
+		t.Fatalf("legacy_set does not name grp-f, got %v", legacy)
+	}
+	if grpFLegacy.mediaID != mediaID {
+		t.Errorf("legacy_set grp-f vault_media_id = %d, want %d (its earliest row's title)",
+			grpFLegacy.mediaID, mediaID)
 	}
 
 	// The two grp-e rows differ only by title: same queue, same release, same
@@ -215,11 +266,12 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	}
 
 	// Group-level anomalies, identified by group rather than row order: grp-b
-	// spans two queues, grp-e spans two titles. Both are reported; only grp-e
-	// is unusable, and both keep their members.
+	// spans two queues, grp-e, grp-f and grp-g each span two titles. All are
+	// reported; grp-e and grp-g are unusable and keep their members, while
+	// grp-f has already lost every member to grp-g.
 	mixed := conflictsOfKind(conflicts, "mixed_group")
-	if len(mixed) != 2 {
-		t.Fatalf("mixed_group conflicts = %d, want 2 (grp-b and grp-e)", len(mixed))
+	if len(mixed) != 4 {
+		t.Fatalf("mixed_group conflicts = %d, want 4 (grp-b, grp-e, grp-f and grp-g)", len(mixed))
 	}
 	mixedByGroup := make(map[string]vaultSetConflictRow, len(mixed))
 	for _, c := range mixed {
@@ -245,6 +297,22 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	if grpEMixed.mediaID != mediaID {
 		t.Errorf("mixed_group grp-e vault_media_id = %d, want %d (its earliest row's title)",
 			grpEMixed.mediaID, mediaID)
+	}
+	grpFMixed, ok := mixedByGroup["grp-f"]
+	if !ok {
+		t.Fatalf("mixed_group does not name grp-f, got %v", mixed)
+	}
+	if grpFMixed.mediaID != mediaID {
+		t.Errorf("mixed_group grp-f vault_media_id = %d, want %d (its earliest row's title)",
+			grpFMixed.mediaID, mediaID)
+	}
+	grpGMixed, ok := mixedByGroup["grp-g"]
+	if !ok {
+		t.Fatalf("mixed_group does not name grp-g, got %v", mixed)
+	}
+	if grpGMixed.mediaID != mediaID {
+		t.Errorf("mixed_group grp-g vault_media_id = %d, want %d (its earliest row's title)",
+			grpGMixed.mediaID, mediaID)
 	}
 
 	// No file path or digest changed: the migration is metadata only.
@@ -362,9 +430,10 @@ type seededVaultTrack struct {
 }
 
 // seedVaultSetFixture writes the two movies, the two completed import_queue
-// rows and the eight legacy tracks the backfill has to classify. Insertion
+// rows and the twelve legacy tracks the backfill has to classify. Insertion
 // order is the point: grp-b's pl/dubbing (id 3) and grp-c's en/standard (id 4)
-// must be newer than grp-a's rows for "highest id wins" to be observable.
+// must be newer than grp-a's rows for "highest id wins" to be observable;
+// grp-g's rows must be newer than grp-f's for the member-less superseded case.
 // grp-e deliberately spans the two titles with the same queue and release, so
 // only the title differs.
 func seedVaultSetFixture(t *testing.T, db *sql.DB) (mediaID, q1, q2 int64, tracks []seededVaultTrack) {
@@ -394,6 +463,10 @@ func seedVaultSetFixture(t *testing.T, db *sql.DB) (mediaID, q1, q2 int64, track
 		newVaultTrackRow(t, db, mediaID, q1, "grp-b", "Donor A", "ko", "standard"),
 		newVaultTrackRow(t, db, mediaID, q1, "grp-e", "Donor E", "de", "standard"),
 		newVaultTrackRow(t, db, secondMediaID, q1, "grp-e", "Donor E", "fr", "standard"),
+		newVaultTrackRow(t, db, mediaID, q1, "grp-f", "Donor F", "es", "standard"),
+		newVaultTrackRow(t, db, secondMediaID, q1, "grp-f", "Donor F", "it", "standard"),
+		newVaultTrackRow(t, db, mediaID, q1, "grp-g", "Donor G", "es", "standard"),
+		newVaultTrackRow(t, db, secondMediaID, q1, "grp-g", "Donor G", "it", "standard"),
 	}
 	return mediaID, q1, q2, tracks
 }
@@ -480,6 +553,19 @@ func vaultSetForGroup(t *testing.T, db *sql.DB, group string) vaultSetRow {
 		t.Fatalf("read vault set %q: %v", group, err)
 	}
 	return row
+}
+
+// setMemberCount counts the audio_tracks rows currently attached to a set. A
+// set that lost every member to newer duplicates keeps zero.
+func setMemberCount(t *testing.T, db *sql.DB, setID int64) int {
+	t.Helper()
+	var count int
+	if err := db.QueryRow(
+		`SELECT count(*) FROM audio_tracks WHERE set_id = ?`, setID,
+	).Scan(&count); err != nil {
+		t.Fatalf("count members of set %d: %v", setID, err)
+	}
+	return count
 }
 
 // vaultMemberRow is one audio_tracks row as the migration left it. The

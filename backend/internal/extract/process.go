@@ -163,7 +163,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 			ChannelCount: got.Channels,
 			BitrateBPS:   got.BitrateBPS,
 			SampleRate:   got.SampleRate,
-			Duration:     info.Duration,
+			Duration:     length,
 		})
 	}
 	return staged, nil

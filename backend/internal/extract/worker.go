@@ -63,7 +63,9 @@ type StagedTrack struct {
 	ChannelCount int
 	BitrateBPS   int
 	SampleRate   int
-	Duration     time.Duration
+	// Duration is the measured packet span when available, else the probe
+	// estimate.
+	Duration time.Duration
 }
 
 // VaultHook archives a successful extraction. It is called after every staged

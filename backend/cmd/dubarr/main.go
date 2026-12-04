@@ -57,6 +57,9 @@ const (
 	sessionTTL = 7 * 24 * time.Hour
 	// shutdownTimeout bounds graceful shutdown on SIGINT/SIGTERM.
 	shutdownTimeout = 10 * time.Second
+	// vaultSetCleanupTimeout bounds the post-failure set cleanup, which must
+	// still run after the request context that triggered the failure is gone.
+	vaultSetCleanupTimeout = 5 * time.Second
 )
 
 // version is the build version reported by /api/health; overridable with
@@ -979,7 +982,12 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 			if err == nil {
 				return
 			}
-			if cleanupErr := discardEmptyArchiveSet(ctx, st, setID); cleanupErr != nil {
+			// The failed request's ctx may already be cancelled; cleanup still
+			// has to read and transition the set, so it gets its own short
+			// budget that keeps the request's values.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vaultSetCleanupTimeout)
+			defer cancel()
+			if cleanupErr := discardEmptyArchiveSet(cleanupCtx, st, setID); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
 			}
 		}()
@@ -1108,8 +1116,10 @@ func archiveSetFor(ctx context.Context, st *store.Store, job store.ImportExtract
 // left it with no member. A set that already holds a member is left alone:
 // superseded is refused while the set is not member-less, and the rows already
 // written must stay accounted for. A set id of 0 (a pure replacement pass) has
-// nothing to clean up. The returned error names the cleanup failure so the hook
-// can join it rather than masking the failure that triggered it.
+// nothing to clean up. A set already superseded by another cleanup is the
+// desired end state, not a failure. The returned error names the cleanup
+// failure so the hook can join it rather than masking the failure that
+// triggered it.
 func discardEmptyArchiveSet(ctx context.Context, st *store.Store, setID int64) error {
 	if setID == 0 {
 		return nil
@@ -1122,11 +1132,17 @@ func discardEmptyArchiveSet(ctx context.Context, st *store.Store, setID int64) e
 		return nil
 	}
 	moved, err := st.TransitionVaultSet(ctx, setID, store.VaultSetSuperseded)
+	if errors.Is(err, store.ErrVaultSetNotFound) {
+		// The set is already gone: there is nothing left to supersede.
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("supersede empty vault set %d: %w", setID, err)
 	}
 	if !moved {
-		return fmt.Errorf("supersede empty vault set %d: transition refused", setID)
+		// A concurrent cleanup already superseded the set: the end state is
+		// the one this cleanup wanted.
+		return nil
 	}
 	return nil
 }

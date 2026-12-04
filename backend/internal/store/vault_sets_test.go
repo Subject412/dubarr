@@ -895,7 +895,7 @@ func TestVaultSetMembersAndTrackSetID(t *testing.T) {
 		t.Fatalf("VaultTrackByID = %v/%v", found, err)
 	}
 	if rec.SetID != 0 {
-		t.Errorf("SetID after RecordVaultTrack = %d, want 0 (no write path yet)", rec.SetID)
+		t.Errorf("SetID after RecordVaultTrack = %d, want 0 for a record inserted without a set", rec.SetID)
 	}
 
 	set := mustCreateVaultSet(t, st, VaultSetCreate{

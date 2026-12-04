@@ -211,10 +211,17 @@ func (h *harness) stageManualPick(t *testing.T, donor, name string) stagedPick {
 	return stagedPick{StagedPath: out, DurationMS: info.DurationMS, Track: info.Tracks[0]}
 }
 
-// archive runs the real vault writer and returns the archived row.
+// archive runs the real vault writer and returns the archived row. Every new
+// archive joins the active set for its donor group, as the extraction hook does.
 func (h *harness) archive(t *testing.T, req vault.Request) vaultTrack {
 	t.Helper()
-	entry, err := h.writer.Write(context.Background(), req)
+	ctx := context.Background()
+	setID, err := h.setForGroup(ctx, req)
+	if err != nil {
+		t.Fatalf("vault set for %s: %v", req.BaseName, err)
+	}
+	req.SetID = setID
+	entry, err := h.writer.Write(ctx, req)
 	if err != nil {
 		t.Fatalf("vault.Write(%s): %v", req.BaseName, err)
 	}

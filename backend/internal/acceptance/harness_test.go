@@ -3,6 +3,7 @@ package acceptance
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -110,6 +111,11 @@ type harness struct {
 	ss     *settings.Store
 	logs   *capture
 	writer *vault.Writer
+	// sets caches the Vault Set created for each donor group. A job's tracks
+	// share one group and vault_sets.group_uuid is UNIQUE, so the set is created
+	// once per group rather than once per Write.
+	setsMu sync.Mutex
+	sets   map[string]int64
 }
 
 func newHarness(t *testing.T) *harness {
@@ -297,9 +303,56 @@ func (h *harness) insertLibraryRow(t *testing.T, instanceID int64, title string,
 	return id
 }
 
-// vaultHook mirrors cmd/dubarr's composition-root adapter: one vault Write per
-// staged track sharing a donor group UUID. The writer computes the archive
-// SHA-256 itself, so the recorded checksum always matches the bytes on disk.
+// setForGroup returns the active Vault Set a new archive joins, creating it on
+// first use of the request's group. A job's tracks share one group and
+// vault_sets.group_uuid is UNIQUE, so the set is created once per group rather
+// than once per Write.
+func (h *harness) setForGroup(ctx context.Context, req vault.Request) (int64, error) {
+	if req.GroupUUID == "" {
+		return 0, errors.New("archive request has no group uuid")
+	}
+	h.setsMu.Lock()
+	defer h.setsMu.Unlock()
+	if h.sets == nil {
+		h.sets = make(map[string]int64)
+	}
+	if id, ok := h.sets[req.GroupUUID]; ok {
+		return id, nil
+	}
+	mediaID, err := h.st.EnsureVaultMedia(ctx, req.Media)
+	if err != nil {
+		return 0, fmt.Errorf("record vault media: %w", err)
+	}
+	set, err := h.st.CreateVaultSet(ctx, store.VaultSetCreate{
+		GroupUUID:     req.GroupUUID,
+		VaultMediaID:  mediaID,
+		SeasonNumber:  req.SeasonNumber,
+		EpisodeNumber: req.EpisodeNumber,
+		State:         store.VaultSetActive,
+		ImportQueueID: req.ImportQueueID,
+		DonorLabel:    req.SourceReleaseName,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("create vault set: %w", err)
+	}
+	h.sets[req.GroupUUID] = set.ID
+	return set.ID, nil
+}
+
+// newAcceptanceGroupUUID gives each extraction job its own donor group, as the
+// composition root's newDonorGroupUUID does.
+func newAcceptanceGroupUUID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// vaultHook mirrors cmd/dubarr's composition-root adapter: one active Vault Set
+// per job, and one vault Write per staged track joining it under the job's donor
+// group UUID. The writer computes the archive SHA-256 itself, so the recorded
+// checksum always matches the bytes on disk.
 func (h *harness) vaultHook(t *testing.T) extract.VaultHook {
 	t.Helper()
 	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
@@ -307,20 +360,33 @@ func (h *harness) vaultHook(t *testing.T) extract.VaultHook {
 		if job.Year > 0 {
 			baseName = fmt.Sprintf("%s (%d)", job.Title, job.Year)
 		}
+		groupUUID, err := newAcceptanceGroupUUID()
+		if err != nil {
+			return fmt.Errorf("generate donor group: %w", err)
+		}
+		var setID int64
 		for _, track := range tracks {
-			if _, err := h.writer.Write(ctx, vault.Request{
+			req := vault.Request{
 				StagedPath:        track.Path,
 				BaseName:          baseName,
 				Language:          track.Language,
 				Media:             store.VaultMediaRecord{MediaType: "movie", Title: job.Title, Year: job.Year, OriginalLanguageISO2: job.OriginalLanguage},
-				GroupUUID:         "acceptance-group",
+				GroupUUID:         groupUUID,
 				Variant:           track.Variant,
 				Codec:             track.Codec,
 				Channels:          track.Channels,
 				ChannelCount:      track.ChannelCount,
 				DurationMS:        track.Duration.Milliseconds(),
 				SourceReleaseName: job.Filename,
-			}); err != nil {
+			}
+			if setID == 0 {
+				setID, err = h.setForGroup(ctx, req)
+				if err != nil {
+					return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
+				}
+			}
+			req.SetID = setID
+			if _, err := h.writer.Write(ctx, req); err != nil {
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
 			}
 		}

@@ -427,9 +427,11 @@ Files: `backend/internal/store/vault_tracks.go`,
 
 - `newVaultHook` creates exactly one set per extraction job (ordinary archive:
   `active`) and passes its id and one group UUID to every `writer.Write`.
-- `RecordVaultTrack` requires a set id and a member key; a second member for the
-  same key in any set state is refused with a typed `ErrVaultSetMemberExists`
-  naming the language and variant, before the file is copied.
+- `RecordVaultTrack` requires a member key and is lenient about `set_id 0`
+  (fixtures and legacy rows); the production pipeline's `writeNew` refuses a new
+  archive without a set id. A duplicate member — refused with a typed
+  `ErrVaultSetMemberExists` naming the language and variant, before the file is
+  copied — is detected across all set states, not just `active`.
 - `ListVaultTracks` joins the set state and donor label; legacy `set_id NULL`
   rows are marked `legacy`.
 - `VaultTracksForTarget` keeps only active-set members; legacy duplicates never

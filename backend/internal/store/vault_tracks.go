@@ -134,24 +134,72 @@ func (s *Store) VaultMediaIDByRecord(ctx context.Context, m VaultMediaRecord) (i
 	return id, true, nil
 }
 
+// beforeMemberInsert is a test seam between the member pre-check and the
+// insert. Production leaves it nil; the store tests use it to simulate a
+// competing writer that claims the key after the check.
+var beforeMemberInsert func()
+
 // RecordVaultTrack inserts an audio_tracks row and returns its id. file_path is
 // UNIQUE: a second insert for the same path fails rather than replacing the
 // archived track (write-once).
+//
+// A SetID > 0 makes the row a Vault Set member (ADR-0028). The member key
+// (media, season, episode, language, variant) is checked across every set state
+// before the insert, so a duplicate is reported as ErrVaultSetMemberExists
+// naming the language and variant instead of leaking the partial unique
+// index's raw error. SetID 0 is the detached, pre-0017/legacy form; it sits
+// outside the index and skips the check, so old rows and tests stay insertable.
+// The archive writer always passes the set it created for the donor.
 func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64, error) {
+	if t.SetID > 0 {
+		key := VaultSetMemberKey{
+			VaultMediaID:  t.VaultMediaID,
+			SeasonNumber:  t.SeasonNumber,
+			EpisodeNumber: t.EpisodeNumber,
+			LangISO2:      t.LangISO2,
+			Variant:       t.Variant,
+		}
+		owner, found, err := s.VaultSetMemberOwner(ctx, key)
+		if err != nil {
+			return 0, err
+		}
+		if found {
+			return 0, VaultSetMemberExistsError(key, owner.ID)
+		}
+	}
+	if beforeMemberInsert != nil {
+		beforeMemberInsert()
+	}
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO audio_tracks
 		   (vault_media_id, season_number, episode_number, group_uuid, lang_iso2, lang_iso3,
 		    variant, is_original_lang, file_path, sha256, codec, channels, channel_count,
 		    bitrate_bps, sample_rate, source_fps, duration_ms, source_release_name, notes,
-		    import_queue_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    import_queue_id, set_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.VaultMediaID, t.SeasonNumber, t.EpisodeNumber, t.GroupUUID, t.LangISO2,
 		nullableText(t.LangISO3), t.Variant, t.IsOriginalLang, t.FilePath, t.SHA256,
 		t.Codec, t.Channels, t.ChannelCount, nullableInt(t.BitrateBPS),
 		nullableInt(t.SampleRate), t.SourceFPS, t.DurationMS,
 		nullableText(t.SourceReleaseName), nullableText(t.Notes),
-		nullableID(t.ImportQueueID))
+		nullableID(t.ImportQueueID), nullableID(t.SetID))
 	if err != nil {
+		// The pre-check above lost a race: another writer claimed the key
+		// between the read and the insert. Re-read the owner so the caller
+		// gets the same typed collision as the checked path instead of the
+		// partial unique index's raw error.
+		if t.SetID > 0 {
+			key := VaultSetMemberKey{
+				VaultMediaID:  t.VaultMediaID,
+				SeasonNumber:  t.SeasonNumber,
+				EpisodeNumber: t.EpisodeNumber,
+				LangISO2:      t.LangISO2,
+				Variant:       t.Variant,
+			}
+			if owner, found, lookupErr := s.VaultSetMemberOwner(ctx, key); lookupErr == nil && found {
+				return 0, VaultSetMemberExistsError(key, owner.ID)
+			}
+		}
 		return 0, fmt.Errorf("store: record vault track %s: %w", t.FilePath, err)
 	}
 	id, err := res.LastInsertId()
@@ -192,6 +240,15 @@ type VaultTrackListing struct {
 	// SetID is the vault_sets row this track is a member of (migration 0017).
 	// 0 means no set: the legacy/unset group the vault list shows separately.
 	SetID int64
+	// SetGroupUUID, SetState and SetDonorLabel describe the member's set in the
+	// same listing read (migration 0017, ADR-0028). They are empty for a
+	// legacy row (SetID 0).
+	SetGroupUUID  string
+	SetState      VaultSetState
+	SetDonorLabel string
+	// Legacy marks a pre-0017 row with no set. The vault list shows it in a
+	// separate group; it is never a reference, reuse or upgrade target.
+	Legacy bool
 }
 
 // ListVaultTracks returns every archived audio track, newest first, with the
@@ -221,9 +278,12 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 		            ORDER BY CASE WHEN m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id THEN 0 ELSE 1 END,
 		                     c.id DESC
 		            LIMIT 1), '') AS imdb_id,
-		       COALESCE(t.set_id, 0)
+		       COALESCE(t.set_id, 0),
+		       COALESCE(vs.group_uuid, ''), COALESCE(vs.state, ''),
+		       COALESCE(vs.donor_label, '')
 		  FROM audio_tracks t
 		  JOIN vault_media m ON m.id = t.vault_media_id
+		  LEFT JOIN vault_sets vs ON vs.id = t.set_id
 		  LEFT JOIN arr_library_cache alc ON alc.id = (
 		      SELECT c.id
 		        FROM arr_library_cache c
@@ -252,9 +312,11 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 			&l.Variant, &l.Codec, &l.Channels, &l.ChannelCount,
 			&l.SourceReleaseName, &l.CreatedAt,
 			&l.ArrTargetPath, &l.ArrMediaFolderPath, &l.EpisodeTitle,
-			&l.TMDBID, &l.TVDBID, &l.IMDBID, &l.SetID); err != nil {
+			&l.TMDBID, &l.TVDBID, &l.IMDBID, &l.SetID,
+			&l.SetGroupUUID, &l.SetState, &l.SetDonorLabel); err != nil {
 			return nil, fmt.Errorf("store: scan vault track: %w", err)
 		}
+		l.Legacy = l.SetID == 0
 		if season.Valid {
 			v := int(season.Int64)
 			l.SeasonNumber = &v
@@ -336,6 +398,8 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 // VaultTracksForLibraryIDs returns, for each arr_library_cache id, the vault's
 // languages for that title as a lang -> newest audio_tracks.id map. It is one
 // batched read for a whole page (never N+1); an unknown id is simply absent.
+// Only an active-set member is a candidate; a legacy or non-active row never
+// becomes a reuse/upgrade target (ADR-0028).
 //
 // Movie rows match vault_media by tmdb_id, then tvdb_id when tmdb is absent,
 // then title+year, and only tracks with no season/episode. Episode rows match
@@ -364,6 +428,15 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 
 // readVaultTracksForLibraryIDs runs the batched read for one chunk of ids and
 // merges the rows into out.
+//
+// Only members of an active set are reuse/upgrade candidates (ADR-0028): a
+// legacy row and a member of a retiring, installing, superseded or
+// needs_attention set are excluded. The one exception keeps a pre-0017 database
+// readable: a detached row whose group has no set at all is a pre-migration
+// archive, not a duplicate, so it still answers. Once the group owns any set,
+// every detached row from it is legacy and excluded — keyed on provenance, not
+// on the set row's title/episode, because migration 0017 may place the one set
+// of a title-crossing group at another title or episode.
 func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64, out map[int64]map[string]int64) error {
 	args := make([]any, 0, len(cacheIDs))
 	for _, id := range cacheIDs {
@@ -393,7 +466,12 @@ func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int
 		       OR (alc.media_type = 'episode'
 		           AND at.season_number = alc.season_number
 		           AND at.episode_number = alc.episode_number))
+		LEFT JOIN vault_sets vs ON vs.id = at.set_id
 		WHERE alc.id IN (` + placeholders(len(cacheIDs)) + `)
+		  AND (vs.state = 'active'
+		       OR (at.set_id IS NULL AND NOT EXISTS (
+		             SELECT 1 FROM vault_sets s2
+		              WHERE s2.group_uuid = at.group_uuid)))
 		ORDER BY at.id`
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {

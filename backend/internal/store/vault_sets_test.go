@@ -245,8 +245,8 @@ func forceVaultSetState(t *testing.T, st *Store, id int64, state VaultSetState) 
 	}
 }
 
-// insertVaultSetMember attaches one audio_tracks row to setID. RecordVaultTrack
-// does not write set_id in this phase, so the tests seed membership directly.
+// insertVaultSetMember attaches one audio_tracks row to setID. The tests seed
+// membership directly with a raw insert.
 func insertVaultSetMember(t *testing.T, st *Store, setID, mediaID int64, season, episode *int, lang, variant string) int64 {
 	t.Helper()
 	tag := fmt.Sprintf("%d-%s-%s", setID, lang, variant)
@@ -895,7 +895,7 @@ func TestVaultSetMembersAndTrackSetID(t *testing.T) {
 		t.Fatalf("VaultTrackByID = %v/%v", found, err)
 	}
 	if rec.SetID != 0 {
-		t.Errorf("SetID after RecordVaultTrack = %d, want 0 (no write path yet)", rec.SetID)
+		t.Errorf("SetID after RecordVaultTrack = %d, want 0 for a record inserted without a set", rec.SetID)
 	}
 
 	set := mustCreateVaultSet(t, st, VaultSetCreate{

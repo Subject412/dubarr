@@ -57,6 +57,9 @@ const (
 	sessionTTL = 7 * 24 * time.Hour
 	// shutdownTimeout bounds graceful shutdown on SIGINT/SIGTERM.
 	shutdownTimeout = 10 * time.Second
+	// vaultSetCleanupTimeout bounds the post-failure set cleanup, which must
+	// still run after the request context that triggered the failure is gone.
+	vaultSetCleanupTimeout = 5 * time.Second
 )
 
 // version is the build version reported by /api/health; overridable with
@@ -947,7 +950,7 @@ func loadArrPollInterval(ctx context.Context, st *settings.Store, key string) (t
 // ineligible one born held with a reason and promoted later by the release
 // projection.
 func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings.Store) extract.VaultHook {
-	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
+	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) (err error) {
 		// The title comes from the cache row the approval named, never from a
 		// survivor join or a neighbouring instance's row (#192.2). A movie has
 		// no cache row id to read and needs no title.
@@ -963,6 +966,31 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		if err != nil {
 			return err
 		}
+		// One Vault Set per extraction job (ADR-0028): every track archived from
+		// this donor joins the same set and the same group UUID, so a later
+		// replacement treats the donor's tracks as one unit. A pure replacement
+		// pass writes no new member and leaves the existing set untouched, so a
+		// set is created only when at least one track is a new archive.
+		setID, err := archiveSetFor(ctx, st, job, media, groupUUID, tracks)
+		if err != nil {
+			return err
+		}
+		// One cleanup path for every failure after the set exists: a set whose
+		// writes left it member-less is superseded, and a cleanup failure is
+		// joined into the error instead of masking the original cause.
+		defer func() {
+			if err == nil {
+				return
+			}
+			// The failed request's ctx may already be cancelled; cleanup still
+			// has to read and transition the set, so it gets its own short
+			// budget that keeps the request's values.
+			cleanupCtx, cancel := vaultSetCleanupContext(ctx)
+			defer cancel()
+			if cleanupErr := discardEmptyArchiveSet(cleanupCtx, st, setID); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}()
 		staged := make(map[int]*vault.Entry, len(tracks))
 		for i, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
@@ -974,6 +1002,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				SeasonNumber:      job.SeasonNumber,
 				EpisodeNumber:     job.EpisodeNumber,
 				GroupUUID:         groupUUID,
+				SetID:             setID,
 				Variant:           track.Variant,
 				Codec:             track.Codec,
 				Channels:          track.Channels,
@@ -1046,6 +1075,84 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		}
 		return nil
 	}
+}
+
+// archiveSetFor creates the one active Vault Set an extraction job writes into
+// (ADR-0028). It returns 0 for a pass that only replaces existing rows: a
+// replacement keeps its row's set until whole-set replacement lands, so no
+// empty set is created. The set is created before the first write so every
+// track from the donor shares its id and one group UUID.
+func archiveSetFor(ctx context.Context, st *store.Store, job store.ImportExtractionJob, media store.VaultMediaRecord, groupUUID string, tracks []extract.StagedTrack) (int64, error) {
+	needsSet := false
+	for _, track := range tracks {
+		if replaceTrackIDFor(job.SelectedTracks, track.StreamIndex) == 0 {
+			needsSet = true
+			break
+		}
+	}
+	if !needsSet {
+		return 0, nil
+	}
+	mediaID, err := st.EnsureVaultMedia(ctx, media)
+	if err != nil {
+		return 0, fmt.Errorf("queue row %d: record the vault media before the set: %w", job.ID, err)
+	}
+	set, err := st.CreateVaultSet(ctx, store.VaultSetCreate{
+		GroupUUID:     groupUUID,
+		VaultMediaID:  mediaID,
+		SeasonNumber:  job.SeasonNumber,
+		EpisodeNumber: job.EpisodeNumber,
+		State:         store.VaultSetActive,
+		ImportQueueID: job.ID,
+		DonorLabel:    job.Filename,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("queue row %d: create the vault set: %w", job.ID, err)
+	}
+	return set.ID, nil
+}
+
+// vaultSetCleanupContext derives the post-failure cleanup budget from ctx while
+// keeping its values. context.WithoutCancel drops the request's cancellation and
+// deadline, so a request that failed because its ctx was cancelled can still
+// read and transition the set it leaves behind.
+func vaultSetCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), vaultSetCleanupTimeout)
+}
+
+// discardEmptyArchiveSet supersedes a set this hook created when its writes
+// left it with no member. A set that already holds a member is left alone:
+// superseded is refused while the set is not member-less, and the rows already
+// written must stay accounted for. A set id of 0 (a pure replacement pass) has
+// nothing to clean up. A set already superseded by another cleanup is the
+// desired end state, not a failure. The returned error names the cleanup
+// failure so the hook can join it rather than masking the failure that
+// triggered it.
+func discardEmptyArchiveSet(ctx context.Context, st *store.Store, setID int64) error {
+	if setID == 0 {
+		return nil
+	}
+	members, err := st.VaultSetMembers(ctx, setID)
+	if err != nil {
+		return fmt.Errorf("read members of vault set %d: %w", setID, err)
+	}
+	if len(members) > 0 {
+		return nil
+	}
+	moved, err := st.TransitionVaultSet(ctx, setID, store.VaultSetSuperseded)
+	if errors.Is(err, store.ErrVaultSetNotFound) {
+		// The set is already gone: there is nothing left to supersede.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("supersede empty vault set %d: %w", setID, err)
+	}
+	if !moved {
+		// A concurrent cleanup already superseded the set: the end state is
+		// the one this cleanup wanted.
+		return nil
+	}
+	return nil
 }
 
 // replaceTrackIDFor returns the vault track the operator chose to replace for

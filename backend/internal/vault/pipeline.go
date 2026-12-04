@@ -51,6 +51,10 @@ type Recorder interface {
 	VaultMediaIDByRecord(ctx context.Context, media store.VaultMediaRecord) (int64, bool, error)
 	RecordVaultTrack(ctx context.Context, track store.VaultTrackRecord) (int64, error)
 	VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error)
+	// VaultSetMemberOwner reports the set that already owns a member key in any
+	// state, so a new archive is refused before its file is copied instead of
+	// colliding with the unique member index afterwards (ADR-0028).
+	VaultSetMemberOwner(ctx context.Context, key store.VaultSetMemberKey) (store.VaultSetRecord, bool, error)
 	CreateVaultReplacement(ctx context.Context, rec store.VaultReplacementRecord) (int64, error)
 	ListPreparedVaultReplacements(ctx context.Context) ([]store.VaultReplacementRecord, error)
 	FinishVaultReplacement(ctx context.Context, id int64, status store.VaultReplacementStatus, detail string, finishedAt time.Time) error
@@ -103,6 +107,13 @@ type Request struct {
 	// GroupUUID links tracks extracted from the same donor; generated when
 	// empty.
 	GroupUUID string
+	// SetID is the Vault Set this new track joins (migration 0017, ADR-0028).
+	// The extraction hook creates one active set per donor and passes its id
+	// to every Write, so every member shares it. A new archive with SetID 0 is
+	// refused by writeNew: it would bypass the member check and set
+	// membership. It is ignored for a replacement until whole-set replacement
+	// lands.
+	SetID int64
 	// Variant is dubbing, lektor, original, standard or commentary; empty
 	// means standard.
 	Variant        string
@@ -227,6 +238,12 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 // writeNew is the write-once archive path: a new track beside the template's
 // destination, refused when anything already lives there.
 func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged string, size int64, iso2, iso3 string) (*Entry, error) {
+	// A new archive is always a Vault Set member (ADR-0028). SetID 0 would
+	// skip the member check and write a track no set owns, so the pipeline
+	// refuses it; the store stays lenient for pre-0017 rows and fixtures.
+	if req.SetID <= 0 {
+		return nil, fmt.Errorf("%w: SetID is required for a new archive", ErrInvalidRequest)
+	}
 	finalPath := naming.VaultPath(
 		filepath.Join(vaultDir, filepath.FromSlash(strings.TrimSpace(req.Folder))),
 		naming.Track{LangISO2: iso2},
@@ -236,6 +253,14 @@ func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged str
 	storedPath, err := filepath.Rel(vaultDir, finalPath)
 	if err != nil || !within(vaultDir, finalPath) {
 		return nil, fmt.Errorf("%w: archive folder %q is outside %s", ErrInvalidRequest, req.Folder, vaultDir)
+	}
+
+	// A set member must not duplicate a member key another set already owns.
+	// The check runs before the destination check and the copy, so a refused
+	// archive touches no file and names the language and variant instead of
+	// surfacing a late unique-index error (ADR-0028).
+	if err := w.checkMemberFree(ctx, req, iso2); err != nil {
+		return nil, err
 	}
 
 	// Write-once: refuse an existing destination before copying anything, so a
@@ -347,6 +372,7 @@ func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged str
 		SourceReleaseName: req.SourceReleaseName,
 		Notes:             req.Notes,
 		ImportQueueID:     req.ImportQueueID,
+		SetID:             req.SetID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: record track %s (file durable, sha256 %s): %w",
@@ -371,6 +397,36 @@ func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged str
 	}
 	_ = os.Remove(filepath.Dir(staged))
 	return entry, nil
+}
+
+// checkMemberFree refuses a new member whose key another set already owns, in
+// any state (ADR-0028). It reads the existing media row without inserting one,
+// so a refusal leaves no catalogue row behind; a media with no row cannot own a
+// member key. The set named by req.SetID is expected to be empty or to own only
+// other keys, so a hit is always another set's member.
+func (w *Writer) checkMemberFree(ctx context.Context, req Request, iso2 string) error {
+	mediaID, found, err := w.store.VaultMediaIDByRecord(ctx, req.Media)
+	if err != nil {
+		return fmt.Errorf("vault: read member key media: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	key := store.VaultSetMemberKey{
+		VaultMediaID:  mediaID,
+		SeasonNumber:  req.SeasonNumber,
+		EpisodeNumber: req.EpisodeNumber,
+		LangISO2:      iso2,
+		Variant:       variantOrDefault(req.Variant),
+	}
+	owner, exists, err := w.store.VaultSetMemberOwner(ctx, key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return store.VaultSetMemberExistsError(key, owner.ID)
+	}
+	return nil
 }
 
 // writeReplacement swaps a better source into an existing audio_tracks row

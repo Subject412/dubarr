@@ -75,6 +75,28 @@ func (h *harness) setPaths(vaultDir, workDir string) {
 	}
 }
 
+// newArchiveSet creates the active Vault Set a new-archive request must name:
+// writeNew refuses SetID 0. It uses the request's own media, so the set and the
+// member key agree the way the extraction hook arranges them.
+func (h *harness) newArchiveSet(media store.VaultMediaRecord) int64 {
+	h.t.Helper()
+	mediaID, err := h.db.EnsureVaultMedia(h.ctx, media)
+	if err != nil {
+		h.t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	group, err := newGroupUUID()
+	if err != nil {
+		h.t.Fatalf("newGroupUUID: %v", err)
+	}
+	set, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: group, VaultMediaID: mediaID,
+	})
+	if err != nil {
+		h.t.Fatalf("CreateVaultSet: %v", err)
+	}
+	return set.ID
+}
+
 // stage writes content to WORK_DIR/extract/<id>/<name> and returns the path.
 func (h *harness) stage(id int64, name string, content []byte) string {
 	h.t.Helper()
@@ -134,7 +156,9 @@ func TestWriteArchivesAtomicallyAndRecords(t *testing.T) {
 	content := bytes.Repeat([]byte("dubarr-vault-payload\x00"), 256)
 	staged := h.stage(1, "Donor 2021 PL.DUB.pl.2.mka", content)
 
-	entry, err := h.writer.Write(h.ctx, baseRequest(staged))
+	req := baseRequest(staged)
+	req.SetID = h.newArchiveSet(req.Media)
+	entry, err := h.writer.Write(h.ctx, req)
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
@@ -215,9 +239,12 @@ func TestWriteArchivesAtomicallyAndRecords(t *testing.T) {
 func TestWriteRefusesOverwrite(t *testing.T) {
 	h := newHarness(t)
 	original := []byte("original vault payload")
-	staged1 := h.stage(1, "donor.pl.1.mka", original)
-	if _, err := h.writer.Write(h.ctx, baseRequest(staged1)); err != nil {
-		t.Fatalf("first Write: %v", err)
+	wantPath := filepath.Join(h.vault, "Spirited Away (2001).pl.mka")
+	if err := os.MkdirAll(h.vault, 0o755); err != nil {
+		t.Fatalf("create vault dir: %v", err)
+	}
+	if err := os.WriteFile(wantPath, original, 0o444); err != nil {
+		t.Fatalf("seed the archived file: %v", err)
 	}
 
 	replacement := []byte("this must never replace the archive")
@@ -228,7 +255,9 @@ func TestWriteRefusesOverwrite(t *testing.T) {
 	if err := os.Chmod(staged2, 0o000); err != nil {
 		t.Fatalf("make replacement unreadable: %v", err)
 	}
-	entry, err := h.writer.Write(h.ctx, baseRequest(staged2))
+	req := baseRequest(staged2)
+	req.SetID = h.newArchiveSet(req.Media)
+	entry, err := h.writer.Write(h.ctx, req)
 	if entry != nil {
 		t.Errorf("second Write entry = %+v, want nil", entry)
 	}
@@ -239,7 +268,6 @@ func TestWriteRefusesOverwrite(t *testing.T) {
 		t.Errorf("collision error does not match fs.ErrExist: %v", err)
 	}
 
-	wantPath := filepath.Join(h.vault, "Spirited Away (2001).pl.mka")
 	got, err := os.ReadFile(wantPath)
 	if err != nil {
 		t.Fatalf("read vault file: %v", err)
@@ -254,8 +282,8 @@ func TestWriteRefusesOverwrite(t *testing.T) {
 	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
 		t.Fatalf("count audio_tracks: %v", err)
 	}
-	if tracks != 1 {
-		t.Errorf("audio_tracks rows = %d, want 1", tracks)
+	if tracks != 0 {
+		t.Errorf("audio_tracks rows = %d, want 0: the refusal records nothing", tracks)
 	}
 	assertNoTemps(t, h.vault)
 }
@@ -267,7 +295,13 @@ func TestWriteRenameFailureLeavesVaultClean(t *testing.T) {
 		return errors.New("injected rename failure")
 	}
 
-	entry, err := h.writer.Write(h.ctx, baseRequest(staged))
+	req := baseRequest(staged)
+	// The fixture set lives on its own media row, so the failed write must
+	// still leave the request's media uncatalogued.
+	req.SetID = h.newArchiveSet(store.VaultMediaRecord{
+		MediaType: "movie", Title: "Set Holder", Year: 1999, TMDBID: 9999,
+	})
+	entry, err := h.writer.Write(h.ctx, req)
 	if entry != nil {
 		t.Errorf("entry = %+v, want nil", entry)
 	}
@@ -281,15 +315,15 @@ func TestWriteRenameFailureLeavesVaultClean(t *testing.T) {
 	if _, statErr := os.Stat(staged); statErr != nil {
 		t.Errorf("staged file removed on pre-rename failure: %v", statErr)
 	}
-	var tracks, media int
+	var tracks, requestMedia int
 	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
 		t.Fatalf("count audio_tracks: %v", err)
 	}
-	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_media`).Scan(&media); err != nil {
-		t.Fatalf("count vault_media: %v", err)
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_media WHERE tmdb_id = 129`).Scan(&requestMedia); err != nil {
+		t.Fatalf("count request vault_media: %v", err)
 	}
-	if tracks != 0 || media != 0 {
-		t.Errorf("database rows after failure = (%d tracks, %d media), want zero", tracks, media)
+	if tracks != 0 || requestMedia != 0 {
+		t.Errorf("database rows after failure = (%d tracks, %d request media), want zero", tracks, requestMedia)
 	}
 	assertNoTemps(t, h.vault)
 }
@@ -315,7 +349,9 @@ func TestWriteDatabaseFailureReportsDurableFile(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	entry, err := writer.Write(h.ctx, baseRequest(staged))
+	req := baseRequest(staged)
+	req.SetID = h.newArchiveSet(req.Media)
+	entry, err := writer.Write(h.ctx, req)
 	if entry != nil {
 		t.Errorf("entry = %+v, want nil", entry)
 	}
@@ -389,6 +425,8 @@ func TestWriteSharedMediaAndStagingDirectoryLifecycle(t *testing.T) {
 
 	plReq := baseRequest(plPath)
 	plReq.GroupUUID = "group-1"
+	setID := h.newArchiveSet(plReq.Media)
+	plReq.SetID = setID
 	if _, err := h.writer.Write(h.ctx, plReq); err != nil {
 		t.Fatalf("write pl: %v", err)
 	}
@@ -401,6 +439,7 @@ func TestWriteSharedMediaAndStagingDirectoryLifecycle(t *testing.T) {
 	enReq.Language = "eng"
 	enReq.GroupUUID = "group-1"
 	enReq.Variant = "original"
+	enReq.SetID = setID
 	if _, err := h.writer.Write(h.ctx, enReq); err != nil {
 		t.Fatalf("write en: %v", err)
 	}
@@ -475,6 +514,7 @@ func TestWriteRealMatroskaIntegration(t *testing.T) {
 	req.Codec = "pcm_s16le"
 	req.Channels = "1.0"
 	req.ChannelCount = 1
+	req.SetID = h.newArchiveSet(req.Media)
 	entry, err := h.writer.Write(h.ctx, req)
 	if err != nil {
 		t.Fatalf("Write: %v", err)
@@ -502,6 +542,7 @@ func TestWriteArchivesIntoTheProjectedFolder(t *testing.T) {
 	req.Folder = "movies/Spirited Away (2001)"
 	req.BaseName = "Spirited Away (2001) [Dubbing EAC3 5.1]"
 	req.Media.FolderPath = "movies/Spirited Away (2001)"
+	req.SetID = h.newArchiveSet(req.Media)
 
 	entry, err := h.writer.Write(h.ctx, req)
 	if err != nil {
@@ -541,6 +582,7 @@ func TestWriteFallsBackToTheVaultRoot(t *testing.T) {
 	req := baseRequest(staged)
 	req.Folder = ""
 	req.Media.FolderPath = ""
+	req.SetID = h.newArchiveSet(req.Media)
 
 	entry, err := h.writer.Write(h.ctx, req)
 	if err != nil {
@@ -596,6 +638,7 @@ func TestWriteRefusesAFolderOutsideTheVault(t *testing.T) {
 	}
 	req := baseRequest(staged)
 	req.Folder = "escape/Shrek (2001)"
+	req.SetID = h.newArchiveSet(req.Media)
 	if _, err := h.writer.Write(h.ctx, req); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("Write(symlinked folder) error = %v, want ErrInvalidRequest", err)
 	}
@@ -616,19 +659,21 @@ func TestWriteRefusesAFolderOutsideTheVault(t *testing.T) {
 func TestWriteRefusesACollisionInsideTheProjectedFolder(t *testing.T) {
 	h := newHarness(t)
 	folder := "movies/Spirited Away (2001)"
-	first := h.stage(1, "first.pl.1.mka", []byte("first payload"))
-	req := baseRequest(first)
+	wantPath := filepath.Join(h.vault, folder, "Spirited Away (2001).pl.mka")
+	if err := os.MkdirAll(filepath.Dir(wantPath), 0o755); err != nil {
+		t.Fatalf("create projected folder: %v", err)
+	}
+	if err := os.WriteFile(wantPath, []byte("first payload"), 0o444); err != nil {
+		t.Fatalf("seed the archived file: %v", err)
+	}
+	staged := h.stage(2, "second.pl.1.mka", []byte("second payload"))
+	req := baseRequest(staged)
 	req.Folder = folder
-	if _, err := h.writer.Write(h.ctx, req); err != nil {
-		t.Fatalf("first Write: %v", err)
+	req.SetID = h.newArchiveSet(req.Media)
+	if _, err := h.writer.Write(h.ctx, req); !errors.Is(err, ErrCollision) {
+		t.Fatalf("Write error = %v, want ErrCollision", err)
 	}
-	second := h.stage(2, "second.pl.1.mka", []byte("second payload"))
-	req2 := baseRequest(second)
-	req2.Folder = folder
-	if _, err := h.writer.Write(h.ctx, req2); !errors.Is(err, ErrCollision) {
-		t.Fatalf("second Write error = %v, want ErrCollision", err)
-	}
-	got, err := os.ReadFile(filepath.Join(h.vault, folder, "Spirited Away (2001).pl.mka"))
+	got, err := os.ReadFile(wantPath)
 	if err != nil || string(got) != "first payload" {
 		t.Fatalf("the archived file was replaced: %q %v", got, err)
 	}
@@ -636,10 +681,10 @@ func TestWriteRefusesACollisionInsideTheProjectedFolder(t *testing.T) {
 	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
 		t.Fatalf("count tracks: %v", err)
 	}
-	if tracks != 1 {
-		t.Fatalf("audio_tracks rows = %d, want 1", tracks)
+	if tracks != 0 {
+		t.Fatalf("audio_tracks rows = %d, want 0: the refusal records nothing", tracks)
 	}
-	assertNoTemps(t, filepath.Join(h.vault, folder))
+	assertNoTemps(t, filepath.Dir(wantPath))
 }
 
 // TestWriteTempsBesideTheDestinationAndCleansThem pins the same-directory
@@ -650,6 +695,7 @@ func TestWriteTempsBesideTheDestinationAndCleansThem(t *testing.T) {
 	staged := h.stage(1, "donor.pl.1.mka", []byte("temp payload"))
 	req := baseRequest(staged)
 	req.Folder = "movies/Spirited Away (2001)"
+	req.SetID = h.newArchiveSet(req.Media)
 	folder := filepath.Join(h.vault, req.Folder)
 
 	var tempPath string
@@ -697,7 +743,9 @@ func assertNoTemps(t *testing.T, dir string) {
 func (h *harness) archiveOldTrack(t *testing.T, content []byte) *Entry {
 	t.Helper()
 	staged := h.stage(1, "old-donor.pl.1.mka", content)
-	entry, err := h.writer.Write(h.ctx, baseRequest(staged))
+	req := baseRequest(staged)
+	req.SetID = h.newArchiveSet(req.Media)
+	entry, err := h.writer.Write(h.ctx, req)
 	if err != nil {
 		t.Fatalf("archive old track: %v", err)
 	}
@@ -1294,5 +1342,305 @@ func TestWriteReplacementRefusesWhenTheStoredFileChangesBeforeTheSwap(t *testing
 	}
 	if _, err := os.Stat(staged); err != nil {
 		t.Errorf("staged file removed by the refusal: %v", err)
+	}
+}
+
+// TestWriteNewRefusesADetachedRequest pins ADR-0028's write contract: a new
+// archive with SetID 0 is refused before the copy, because it would skip the
+// member check and leave a track no set owns. The store stays lenient for
+// pre-0017 rows and fixtures.
+func TestWriteNewRefusesADetachedRequest(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "detached.pl.1.mka", []byte("detached payload"))
+	req := baseRequest(staged)
+	entry, err := h.writer.Write(h.ctx, req)
+	if entry != nil {
+		t.Errorf("Write entry = %+v, want nil", entry)
+	}
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Write error = %v, want ErrInvalidRequest", err)
+	}
+	if !strings.Contains(err.Error(), "SetID") {
+		t.Errorf("error %q does not name SetID", err)
+	}
+	if _, statErr := os.Stat(staged); statErr != nil {
+		t.Errorf("staged file removed by the refusal: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(h.vault, "Spirited Away (2001).pl.mka")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("the refused write published a file: %v", statErr)
+	}
+	var tracks, media int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
+		t.Fatalf("count audio_tracks: %v", err)
+	}
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_media`).Scan(&media); err != nil {
+		t.Fatalf("count vault_media: %v", err)
+	}
+	if tracks != 0 || media != 0 {
+		t.Errorf("rows after the refusal = (%d tracks, %d media), want zero", tracks, media)
+	}
+}
+
+// TestWriteNewRefusesADuplicateMemberKeyBeforeCopy pins ADR-0028 at the write
+// path: a new archive whose member key is already owned by a set is refused
+// before the destination is touched, with the language and variant named.
+func TestWriteNewRefusesADuplicateMemberKeyBeforeCopy(t *testing.T) {
+	h := newHarness(t)
+	mediaID, err := h.db.EnsureVaultMedia(h.ctx, movieMedia())
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	ownerSet, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: "group-owner", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet(owner): %v", err)
+	}
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-owner", LangISO2: "pl",
+		Variant: "standard", FilePath: "Spirited Away (2001).pl.mka", SHA256: "sha-owner",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6, SetID: ownerSet.ID,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(owner): %v", err)
+	}
+
+	newSet, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: "group-new", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet(new): %v", err)
+	}
+	staged := h.stage(2, "duplicate.pl.1.mka", []byte("duplicate payload"))
+	req := baseRequest(staged)
+	req.SetID = newSet.ID
+	// A distinct stem proves the refusal is the member key, not a collision.
+	req.BaseName = "Spirited Away (2001) [Duplicate]"
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if entry != nil {
+		t.Errorf("Write entry = %+v, want nil", entry)
+	}
+	if !errors.Is(err, store.ErrVaultSetMemberExists) {
+		t.Fatalf("Write error = %v, want ErrVaultSetMemberExists", err)
+	}
+	if !strings.Contains(err.Error(), "pl") || !strings.Contains(err.Error(), "standard") {
+		t.Errorf("error %q does not name the language and variant", err)
+	}
+	if _, statErr := os.Stat(staged); statErr != nil {
+		t.Errorf("staged file removed by the refusal: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(h.vault, req.BaseName+".pl.mka")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("the refused write published a file: %v", statErr)
+	}
+	var tracks int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&tracks); err != nil {
+		t.Fatalf("count audio_tracks: %v", err)
+	}
+	if tracks != 1 {
+		t.Errorf("audio_tracks rows = %d, want the one owner member", tracks)
+	}
+	if members, err := h.db.VaultSetMembers(h.ctx, newSet.ID); err != nil || len(members) != 0 {
+		t.Errorf("the refused set's members = %v/%v, want empty", members, err)
+	}
+
+	// The store guard is the second line of defence: a direct record still
+	// reports the typed error across set states rather than a raw UNIQUE error.
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-new", LangISO2: "pl",
+		Variant: "standard", FilePath: "Spirited Away (2001) [Duplicate].pl.mka",
+		SHA256: "sha-duplicate", Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+		SetID: newSet.ID,
+	}); !errors.Is(err, store.ErrVaultSetMemberExists) {
+		t.Errorf("RecordVaultTrack duplicate error = %v, want ErrVaultSetMemberExists", err)
+	}
+}
+
+// TestListVaultTracksMarksLegacyRows pins the listing projection: a member
+// carries its set's group, state and donor label, while a pre-0017 row with no
+// set is marked legacy and keeps the set fields empty.
+func TestListVaultTracksMarksLegacyRows(t *testing.T) {
+	h := newHarness(t)
+	mediaID, err := h.db.EnsureVaultMedia(h.ctx, movieMedia())
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	legacyID, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-legacy", LangISO2: "pl",
+		Variant: "standard", FilePath: "Legacy.pl.mka", SHA256: "sha-legacy",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack(legacy): %v", err)
+	}
+	set, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: "group-member", VaultMediaID: mediaID, DonorLabel: "Donor B",
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
+	memberID, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-member", LangISO2: "en",
+		Variant: "original", FilePath: "Member.en.mka", SHA256: "sha-member",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6, SetID: set.ID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack(member): %v", err)
+	}
+
+	listing, err := h.db.ListVaultTracks(h.ctx)
+	if err != nil {
+		t.Fatalf("ListVaultTracks: %v", err)
+	}
+	byID := make(map[int64]store.VaultTrackListing, len(listing))
+	for _, row := range listing {
+		byID[row.ID] = row
+	}
+	legacy, ok := byID[legacyID]
+	if !ok {
+		t.Fatalf("legacy row %d missing from the listing", legacyID)
+	}
+	if !legacy.Legacy || legacy.SetID != 0 || legacy.SetState != "" ||
+		legacy.SetGroupUUID != "" || legacy.SetDonorLabel != "" {
+		t.Errorf("legacy listing = %+v, want legacy with no set fields", legacy)
+	}
+	member, ok := byID[memberID]
+	if !ok {
+		t.Fatalf("member row %d missing from the listing", memberID)
+	}
+	if member.Legacy || member.SetID != set.ID || member.SetState != store.VaultSetActive ||
+		member.SetGroupUUID != "group-member" || member.SetDonorLabel != "Donor B" {
+		t.Errorf("member listing = %+v, want the active set's fields", member)
+	}
+}
+
+// TestVaultTracksForTargetKeepsOnlyActiveSetMembers pins the reuse/upgrade
+// candidate query: a legacy duplicate and a member of a non-active set never
+// answer for the target, while the active set's member does (ADR-0028).
+func TestVaultTracksForTargetKeepsOnlyActiveSetMembers(t *testing.T) {
+	h := newHarness(t)
+	mediaID, err := h.db.EnsureVaultMedia(h.ctx, movieMedia())
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	res, err := h.db.DB.ExecContext(h.ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		 VALUES ('main', 'radarr', 'http://radarr.invalid', x'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("arr instance id: %v", err)
+	}
+	res, err = h.db.DB.ExecContext(h.ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, year, tmdb_id,
+		  target_file_path, audio_languages_json, eligibility_status)
+		 VALUES (?, 'movie', 1, 'Spirited Away', 2001, 129, '', '[]', 'eligible')`,
+		instanceID)
+	if err != nil {
+		t.Fatalf("insert cache row: %v", err)
+	}
+	cacheID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("cache id: %v", err)
+	}
+
+	set, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: "group-active", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
+	memberID, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-active", LangISO2: "pl",
+		Variant: "dubbing", FilePath: "Member.pl.mka", SHA256: "sha-member",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6, SetID: set.ID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack(member): %v", err)
+	}
+	// A higher-id legacy duplicate of the same key must not shadow the member.
+	// Its group owns a (now empty) set, which is what migration 0017 leaves
+	// behind for a duplicate loser, so the provenance fallback excludes it.
+	if _, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: "group-legacy", VaultMediaID: mediaID,
+	}); err != nil {
+		t.Fatalf("CreateVaultSet(legacy): %v", err)
+	}
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-legacy", LangISO2: "pl",
+		Variant: "dubbing", FilePath: "Legacy.pl.mka", SHA256: "sha-legacy",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(legacy): %v", err)
+	}
+
+	got, err := h.db.VaultTracksForTarget(h.ctx, cacheID)
+	if err != nil {
+		t.Fatalf("VaultTracksForTarget: %v", err)
+	}
+	if len(got) != 1 || got["pl"] != memberID {
+		t.Fatalf("candidates = %+v, want only the active member %d", got, memberID)
+	}
+
+	if moved, err := h.db.TransitionVaultSet(h.ctx, set.ID, store.VaultSetRetiring); err != nil || !moved {
+		t.Fatalf("TransitionVaultSet(retiring) = %v/%v", moved, err)
+	}
+	if got, err := h.db.VaultTracksForTarget(h.ctx, cacheID); err != nil || len(got) != 0 {
+		t.Fatalf("candidates of a retiring set = %+v/%v, want none", got, err)
+	}
+	if moved, err := h.db.TransitionVaultSet(h.ctx, set.ID, store.VaultSetActive); err != nil || !moved {
+		t.Fatalf("TransitionVaultSet(active) = %v/%v", moved, err)
+	}
+	if got, err := h.db.VaultTracksForTarget(h.ctx, cacheID); err != nil || got["pl"] != memberID {
+		t.Fatalf("candidates after reactivation = %+v/%v, want %d", got, err, memberID)
+	}
+
+	// A title-crossing group from migration 0017: the one set for the group is
+	// filed at the first title, while a detached duplicate from the same group
+	// sits at a second title. The set exists for that provenance, so the
+	// fallback must not admit the detached row at its own title/episode.
+	otherMediaID, err := h.db.EnsureVaultMedia(h.ctx, store.VaultMediaRecord{
+		MediaType: "movie", Title: "Howl's Moving Castle", Year: 2004, TMDBID: 4935,
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia(other): %v", err)
+	}
+	res, err = h.db.DB.ExecContext(h.ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, year, tmdb_id,
+		  target_file_path, audio_languages_json, eligibility_status)
+		 VALUES (?, 'movie', 2, 'Howl''s Moving Castle', 2004, 4935, '', '[]', 'eligible')`,
+		instanceID)
+	if err != nil {
+		t.Fatalf("insert other cache row: %v", err)
+	}
+	otherCacheID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("other cache id: %v", err)
+	}
+	mixedSet, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+		GroupUUID: "group-mixed", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet(mixed): %v", err)
+	}
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-mixed", LangISO2: "en",
+		Variant: "original", FilePath: "Mixed.en.mka", SHA256: "sha-mixed",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6, SetID: mixedSet.ID,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(mixed member): %v", err)
+	}
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID: otherMediaID, GroupUUID: "group-mixed", LangISO2: "pl",
+		Variant: "dubbing", FilePath: "Detached.pl.mka", SHA256: "sha-detached",
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(detached): %v", err)
+	}
+	if got, err := h.db.VaultTracksForTarget(h.ctx, otherCacheID); err != nil || len(got) != 0 {
+		t.Fatalf("candidates of a mixed-group detached row = %+v/%v, want none", got, err)
 	}
 }

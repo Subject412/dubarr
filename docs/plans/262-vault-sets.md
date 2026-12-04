@@ -230,8 +230,10 @@ The migration is deterministic and never moves or rewrites audio bytes:
    review and re-extract". Queue/release-only mixing stays `active`; a crossing
    of `vault_media_id`, season or episode also moves the set to
    `needs_attention`, so it can never supply a reference. The member-less
-   `superseded` rule (3a) runs first and is unaffected; no row and no file is
-   moved. The report in P7 shows all of it.
+   `superseded` rule (3a) runs first, and the crossing check is guarded on the
+   set still having a member: a group that lost every row to newer duplicates
+   stays `superseded` even if it crosses titles. No row and no file is moved.
+   The report in P7 shows all of it.
 5. Then create the unique member index. It covers only `set_id IS NOT NULL`, so
    step 2's losers cannot make the migration fail.
 
@@ -308,13 +310,20 @@ for an ordinary archive or `installing` for an upgrade):
 | `active` | `retiring`, `superseded` |
 | `installing` | `active`, `superseded`, `needs_attention` |
 | `retiring` | `active`, `superseded`, `needs_attention` |
-| `needs_attention` | `active`, `superseded` |
+| `needs_attention` | `active` (evidence only), `superseded` |
 | `superseded` | — terminal |
 
 `active -> retiring -> active` is the compensation path when an upgrade fails
 before any member is moved. `installing -> superseded` is an abandoned new set.
 `retiring -> superseded` is the completed old set. `needs_attention` is
 terminal until an operator action supplies evidence for one of its two exits.
+`needs_attention -> active` is not a bare state write: a set is there because
+its members cross a title/episode (or an upgrade failure is unproven), and
+re-admitting it would let `SiblingVaultTracks(state='active')` stage the
+cross-title sibling again. The caller/server must check, before
+`TransitionVaultSet`, that every member now shares the set's `vault_media_id`,
+season and episode, or that reconciliation proved the upgrade. The transition
+table itself stays pure; the guard is the caller's.
 
 `CanTransitionVaultSet(from, to)` is a table test: every legal move and a
 sample of illegal ones (self, unknown, `superseded -> *`, `installing ->

@@ -1,6 +1,6 @@
 # #243 + #242 (part 1) — a newer mkvmerge, a retried identification, and a measured vault duration
 
-Status: proposed (planner output; not implemented)
+Status: Phase 1 (#243) implemented on this branch; Phase 2 (#242 part 1) pending.
 Branches: `fix/243-mkvmerge-identification`, then `fix/242-vault-measured-duration`
 (from `main`; the second after the first merges)
 Authority: `AGENTS.md` (TDD, conventional commits, branch + PR, protected files),
@@ -113,14 +113,18 @@ check, never silently unpin.
 
 ### 1B. Retry boundary and versioned error
 
-Change `audioTracks` (no new package, no `health` refactor):
+Change `audioTracks` to call the shared `backend/internal/mkvident` helper, used
+by both extraction and the processing gate (`backend/internal/gate/tags.go`); no
+`health` refactor. The helper owns the retry boundary and the versioned label;
+each caller supplies only its own decoder.
 
-1. Extract the identification document into a package-private
-   `mkvIdentification` struct (same tags as today) and `json.Unmarshal` into it.
-2. Add `func (w *Worker) mkvmergeVersion(ctx context.Context, bin string) string`:
-   run `bin --version` through `w.run`, take the first line, return its second
-   whitespace field when it starts with `v` (e.g. `v103.0`), else the trimmed
-   line; on any failure return `""`. Format the label as
+1. `mkvident.Exec` runs the tool and returns stdout and stderr separately
+   (`mkvident.Command` is production), so mkvmerge's warning lines never
+   contaminate the JSON. Extraction stores it on `Worker.identify`; the gate
+   keeps its exit-1-with-JSON tolerance.
+2. `mkvident.Identify(ctx, run, bin, path, "extract", decode)` runs `-J <path>`,
+   decodes stdout with the caller's decoder, and returns the identified
+   document. `mkvident.Label` runs `--version` lazily on failure and renders
    `mkvmerge v103.0` or `mkvmerge (version unavailable)`.
 3. **Retry exactly once** on a JSON decode failure, with the same `argv` and the
    same context. Retryable = `json.Unmarshal` returned an error from a run whose
@@ -137,15 +141,22 @@ Change `audioTracks` (no new package, no `health` refactor):
    `extract: mkvmerge v74.0.0 identify <donor>: <exit error>: <first line>`.
    The version is fetched lazily, only while building a failure, so a healthy
    job stays at one `mkvmerge` exec.
-6. `mkvmerge --version` is bounded by the job context like every other `w.run`
+6. `mkvmerge --version` is bounded by the job context like every other tool
    call; no new timeout constant.
 
 ### Files — Phase 1
 
 - `docker/Dockerfile` — runtime stage only.
-- `backend/internal/extract/process.go` — `mkvIdentification`, `mkvmergeVersion`,
-  retry in `audioTracks`, error text.
-- `backend/internal/extract/mkvmerge_test.go` — new unit tests (fake `w.run`, no
+- `backend/internal/mkvident/mkvident.go` — new shared helper: `Exec`/`Command`,
+  `Identify` (stdout-only decode, one retry), lazy `Label`.
+- `backend/internal/extract/process.go` — `mkvIdentification` decoded through
+  `mkvident.Identify`; error text.
+- `backend/internal/extract/worker.go` — the `identify mkvident.Exec` seam on
+  `Worker` (`mkvident.Command` in production).
+- `backend/internal/gate/tags.go` — the processing gate identifies its target
+  through the same helper (keeping its exit-1-with-JSON tolerance).
+- `backend/internal/gate/tags_test.go` — retry/version assertions for the gate.
+- `backend/internal/extract/mkvmerge_test.go` — new unit tests (fake `Exec`, no
   media fixtures).
 - `CHANGELOG.md` — drop the `#243` clause from the Known limits bullet (see
   "Docs" below).
@@ -154,25 +165,27 @@ No route, DB, state, settings, or `main.go` production change.
 
 ### Tests (red first)
 
-The unit tests construct `&Worker{mkvmerge: "/fake/mkvmerge", run: fake, debugf: func(string, ...any) {}}`
-directly (no store, no media fixture) and key the fake on `args[0]` (`-J` vs
+The unit tests construct
+`&Worker{mkvmerge: "/fake/mkvmerge", identify: fake, debugf: func(string, ...any) {}}`
+directly (no store, no media fixture). The fake is a `mkvident.Exec` returning
+`(stdout, stderr []byte, err error)` and is keyed on `args[0]` (`-J` vs
 `--version`).
 
 `TestAudioTracksRetriesOnceOnInvalidJSON`
-- Fake `w.run`: `--version` → `mkvmerge v74.0.0 ('Nice Try') 64-bit`;
+- Fake `w.identify`: `--version` → `mkvmerge v74.0.0 ('Nice Try') 64-bit`;
   `-J` call 1 → `{"tracks":[`; call 2 → a valid document with one audio track
   (id 3, duration 5 s).
 - Assert the result is the parsed track, `-J` ran exactly twice, and
   `--version` was **not** called (a successful retry is not an error).
 
 `TestAudioTracksNamesToolAndVersionWhenRetryAlsoFails`
-- Fake `w.run`: `--version` → v74.0.0; both `-J` calls return invalid JSON.
+- Fake `w.identify`: `--version` → v74.0.0; both `-J` calls return invalid JSON.
 - Assert exactly two `-J` calls and the error contains `mkvmerge`, `v74.0.0`,
   the donor path, `not valid JSON`, and the byte count. This is the issue's
   required test: invalid JSON, proven retry, tool + version in the text.
 
 `TestAudioTracksDoesNotRetryAToolFailure`
-- Fake `w.run`: `-J` returns `exit status 1` with stderr text; `--version` →
+- Fake `w.identify`: `-J` returns `exit status 1` with stderr text; `--version` →
   v74.0.0. Assert one `-J` call only and the error contains `mkvmerge v74.0.0`
   and the first output line.
 
@@ -374,8 +387,8 @@ vault hook, writer, schema, or store SQL; `cmd/dubarr/main.go`; frontend; ADRs;
 
 | Phase | Branch | Commit(s) | Acceptance |
 |---|---|---|---|
-| 1 | `fix/243-mkvmerge-identification` | `build(docker): install mkvmerge 103 from the upstream apt repo (#243)`; `fix(extract): retry mkvmerge identification and name its version (#243)` | image reports 103.0; invalid JSON retries once; error names tool + version |
+| 1 | `fix/243-mkvmerge-identification` | `build(docker): install mkvmerge 103 from the upstream apt repo (#243)`; `fix(extract): retry mkvmerge identification and name its version (#243)`; `fix(extract): separate mkvmerge identification stdout from stderr (#243)`; `fix(gate): retry truncated mkvmerge identification with a versioned error (#243)` | image reports 103.0; invalid JSON retries once; error names tool + version; extract and gate share `mkvident` |
 | 2 | `fix/242-vault-measured-duration` | `test(extract): require the vault to record the measured raw-ADTS length (#242)` (red); `fix(extract): record the measured track length in the vault row (#242)` (green) | vault `duration_ms` equals the packet span, not the ffprobe estimate |
 
-One PR per phase; squash the two commits into one if the owner prefers a single
+One PR per phase; squash a phase's commits into one if the owner prefers a single
 history entry.

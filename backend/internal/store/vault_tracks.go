@@ -53,6 +53,10 @@ type VaultTrackRecord struct {
 	// It is the direct link the organisers resolve an episode title through,
 	// so a track archived before a sync job was born still names its own row.
 	ImportQueueID int64
+	// SetID is the vault_sets row this track is a member of (migration 0017).
+	// 0 means the track has no set: a pre-0017 legacy row or a detached
+	// duplicate, which is never a reference, reuse or upgrade target.
+	SetID int64
 }
 
 // EnsureVaultMedia returns the id of the vault_media row for the record,
@@ -185,6 +189,9 @@ type VaultTrackListing struct {
 	TMDBID             int
 	TVDBID             int
 	IMDBID             string
+	// SetID is the vault_sets row this track is a member of (migration 0017).
+	// 0 means no set: the legacy/unset group the vault list shows separately.
+	SetID int64
 }
 
 // ListVaultTracks returns every archived audio track, newest first, with the
@@ -213,7 +220,8 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 		                OR (m.tvdb_id IS NOT NULL AND c.tvdb_id = m.tvdb_id))
 		            ORDER BY CASE WHEN m.tmdb_id IS NOT NULL AND c.tmdb_id = m.tmdb_id THEN 0 ELSE 1 END,
 		                     c.id DESC
-		            LIMIT 1), '') AS imdb_id
+		            LIMIT 1), '') AS imdb_id,
+		       COALESCE(t.set_id, 0)
 		  FROM audio_tracks t
 		  JOIN vault_media m ON m.id = t.vault_media_id
 		  LEFT JOIN arr_library_cache alc ON alc.id = (
@@ -244,7 +252,7 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 			&l.Variant, &l.Codec, &l.Channels, &l.ChannelCount,
 			&l.SourceReleaseName, &l.CreatedAt,
 			&l.ArrTargetPath, &l.ArrMediaFolderPath, &l.EpisodeTitle,
-			&l.TMDBID, &l.TVDBID, &l.IMDBID); err != nil {
+			&l.TMDBID, &l.TVDBID, &l.IMDBID, &l.SetID); err != nil {
 			return nil, fmt.Errorf("store: scan vault track: %w", err)
 		}
 		if season.Valid {
@@ -301,13 +309,13 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 		       COALESCE(bitrate_bps, 0), COALESCE(sample_rate, 0),
 		       COALESCE(source_fps, 0), COALESCE(duration_ms, 0),
 		       COALESCE(source_release_name, ''), COALESCE(notes, ''),
-		       COALESCE(import_queue_id, 0)
+		       COALESCE(import_queue_id, 0), COALESCE(set_id, 0)
 		FROM audio_tracks WHERE id = ?`, id).
 		Scan(&rec.ID, &rec.VaultMediaID, &season, &episode, &rec.GroupUUID,
 			&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
 			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
 			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
-			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID)
+			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return VaultTrackRecord{}, false, nil
 	}

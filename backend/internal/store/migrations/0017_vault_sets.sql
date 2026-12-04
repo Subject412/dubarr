@@ -13,7 +13,8 @@
 -- Order matters:
 --   1. tables and columns,
 --   2. backfill (one set per group_uuid, highest id wins each member key),
---   3. conflicts for what the backfill had to leave behind,
+--   3. conflicts for what the backfill had to leave behind, plus the
+--      needs_attention state for a group that crosses a title or an episode,
 --   4. the unique member index, last, so the backfill cannot trip it.
 
 CREATE TABLE IF NOT EXISTS vault_sets (
@@ -167,12 +168,13 @@ SELECT 'mixed_group', s.vault_media_id, s.season_number, s.episode_number,
 UPDATE vault_sets
    SET state = 'needs_attention',
        detail = 'group spans more than one title or episode; no member is usable as a reference'
- WHERE (SELECT COUNT(DISTINCT t.vault_media_id)
+ WHERE EXISTS (SELECT 1 FROM audio_tracks t WHERE t.set_id = vault_sets.id)
+   AND ((SELECT COUNT(DISTINCT t.vault_media_id)
           FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1
     OR (SELECT COUNT(DISTINCT COALESCE(t.season_number, -1))
           FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1
     OR (SELECT COUNT(DISTINCT COALESCE(t.episode_number, -1))
-          FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1;
+          FROM audio_tracks t WHERE t.group_uuid = vault_sets.group_uuid) > 1);
 
 -- 3c. Every row step 2 detached is a duplicate member.
 INSERT INTO vault_set_conflicts

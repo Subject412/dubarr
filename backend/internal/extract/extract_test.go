@@ -1230,6 +1230,64 @@ func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 	}
 }
 
+// TestStagedTrackDurationIsTheMeasuredLength is #242 part 1: the vault must
+// record the extraction's measured packet span, not ffprobe's bitrate estimate.
+// The fixture's raw ADTS output keeps the two materially apart, so a regression
+// to info.Duration is observed rather than tolerated.
+func TestStagedTrackDurationIsTheMeasuredLength(t *testing.T) {
+	h := newHarness(t)
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with vault hook: %v", err)
+	}
+	donor := buildAACMatroskaDonor(t, t.TempDir(), "AAC PL.mkv", "pol", aacFixtureSeconds, 2)
+	id := h.seedExtracting(donor)
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("vault hook got %d tracks, want 1", len(captured))
+	}
+
+	// The hook keeps the staged file, so it is re-measured after the fact with
+	// the same primitive the guard uses.
+	measured, ok, err := w.measureAudioLength(h.ctx, captured[0].Path)
+	if err != nil {
+		t.Fatalf("measure staged output: %v", err)
+	}
+	if !ok {
+		t.Fatal("no packet timing in the staged output")
+	}
+	info, err := w.prober.Probe(h.ctx, captured[0].Path)
+	if err != nil {
+		t.Fatalf("probe staged output: %v", err)
+	}
+	if delta := info.Duration - measured; delta <= 100*time.Millisecond && delta >= -100*time.Millisecond {
+		t.Fatalf("fixture no longer distinguishes the measured length (%v) from ffprobe's estimate (%v)", measured, info.Duration)
+	}
+	if delta := measured - aacFixtureLength; delta > 100*time.Millisecond || delta < -100*time.Millisecond {
+		t.Errorf("measured length = %v, want the generated %v ±100ms", measured, aacFixtureLength)
+	}
+	if delta := captured[0].Duration - measured; delta > time.Millisecond || delta < -time.Millisecond {
+		t.Errorf("StagedTrack.Duration = %v, want the measured %v (ffprobe estimated %v)",
+			captured[0].Duration, measured, info.Duration)
+	}
+}
+
 // TestValidateExtractionAcceptsRawADTSLength is the acceptance live job 549
 // failed: a complete raw ADTS extraction validates against its donor length even
 // when the probe result it is handed reports a wildly wrong duration. The wrong

@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -510,6 +512,61 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 	// Zero staging leftovers: the import directory is gone and the extraction
 	// root holds no job directories.
 	rig.assertStagingEmpty(t)
+}
+
+// TestWireExtractRecordsTheMeasuredVaultDuration is #242 part 1's end-to-end
+// acceptance: a raw-ADTS extraction stores its measured packet span in
+// audio_tracks.duration_ms, not ffprobe's bitrate estimate. The vault file is
+// still raw ADTS under a .mka name; that limit is #242 part 2 and unchanged.
+func TestWireExtractRecordsTheMeasuredVaultDuration(t *testing.T) {
+	rig := newExtractRig(t)
+	donorPath := rig.buildWiringAACDonor(t, "Shrek (2001) PL.DUB.mkv")
+	id := rig.seedApprovedDonor(t, donorPath, "Shrek", 2001)
+
+	rig.startWorker(t)
+
+	status, msg := rig.waitStatus(t, id, "completed")
+	if status != "completed" {
+		t.Fatalf("status = %q (%s), want completed", status, msg)
+	}
+	if msg != "" {
+		t.Fatalf("completed row carries error %q", msg)
+	}
+
+	var count int
+	if err := rig.store.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&count); err != nil {
+		t.Fatalf("count archived tracks: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("audio_tracks rows = %d, want 1", count)
+	}
+	var (
+		durationMS int64
+		filePath   string
+	)
+	if err := rig.store.DB.QueryRow(
+		`SELECT duration_ms, file_path FROM audio_tracks`).Scan(&durationMS, &filePath); err != nil {
+		t.Fatalf("read the archived track: %v", err)
+	}
+
+	path := filepath.Join(rig.vaultDir, filePath)
+	format := ffprobeFormatName(t, path)
+	if !strings.Contains(format, "aac") || strings.Contains(format, "matroska") {
+		t.Fatalf("vault file format = %q, want a raw ADTS stream (the .mka container limit is #242 part 2)", format)
+	}
+	span := packetSpanMS(t, path)
+	estimate := formatDurationMS(t, path)
+	if absDiffMS(span, estimate) <= 100 {
+		t.Fatalf("fixture no longer distinguishes the measured length (%d ms) from ffprobe's estimate (%d ms)", span, estimate)
+	}
+	if absDiffMS(durationMS, span) > 2 {
+		t.Errorf("audio_tracks.duration_ms = %d, want the measured span %d (ffprobe estimated %d)",
+			durationMS, span, estimate)
+	}
+	if absDiffMS(durationMS, estimate) <= 100 {
+		t.Errorf("audio_tracks.duration_ms = %d, want it more than 100 ms from ffprobe's estimate %d",
+			durationMS, estimate)
+	}
 }
 
 // TestVaultWriteUsesTheConfirmedLanguage is #197's end-to-end proof: an untagged
@@ -1012,6 +1069,124 @@ func (r *extractRig) buildWiringDonor(t *testing.T, name string, langs ...string
 		t.Fatalf("mkvmerge donor: %v: %s", err, outp)
 	}
 	return out
+}
+
+// buildWiringAACDonor renders a 5 s AAC track and muxes it into a Matroska
+// donor under the media root, tagged Polish. The extractor stages it as a raw
+// ADTS elementary stream, the shape #242 part 1 fixes.
+func (r *extractRig) buildWiringAACDonor(t *testing.T, name string) string {
+	t.Helper()
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skipf("ffmpeg not on PATH: %v", err)
+	}
+	mkvmerge, err := exec.LookPath("mkvmerge")
+	if err != nil {
+		t.Skipf("mkvmerge not on PATH: %v", err)
+	}
+	src := filepath.Join(t.TempDir(), "aac-source.mp4")
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+		"-ac", "2", "-c:a", "aac", "-b:a", "128k", src,
+	}
+	if outp, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg aac donor: %v: %s", err, outp)
+	}
+	out := filepath.Join(r.mediaDir, name)
+	if outp, err := exec.Command(mkvmerge, "-o", out, "--quiet",
+		"--language", "0:pol", src).CombinedOutput(); err != nil {
+		t.Fatalf("mkvmerge aac donor: %v: %s", err, outp)
+	}
+	return out
+}
+
+// ffprobeBinary resolves ffprobe, skipping the test when the host lacks it.
+func ffprobeBinary(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skipf("ffprobe not on PATH: %v", err)
+	}
+	return path
+}
+
+// ffprobeFormatName returns ffprobe's format_name for path.
+func ffprobeFormatName(t *testing.T, path string) string {
+	t.Helper()
+	outp, err := exec.Command(ffprobeBinary(t), "-v", "error",
+		"-show_entries", "format=format_name",
+		"-of", "default=noprint_wrappers=1:nokey=1", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe format_name %s: %v", path, err)
+	}
+	return strings.TrimSpace(string(outp))
+}
+
+// formatDurationMS returns ffprobe's format-level duration estimate in ms.
+func formatDurationMS(t *testing.T, path string) int64 {
+	t.Helper()
+	outp, err := exec.Command(ffprobeBinary(t), "-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe format duration %s: %v", path, err)
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(outp)), 64)
+	if err != nil {
+		t.Fatalf("parse format duration %q: %v", strings.TrimSpace(string(outp)), err)
+	}
+	return int64(math.Round(seconds * 1000))
+}
+
+// packetSpanMS returns max(pts+duration) − min(pts) over the first audio
+// stream's packets, rounded to ms. It is test-local on purpose: the production
+// primitive is unexported in internal/extract.
+func packetSpanMS(t *testing.T, path string) int64 {
+	t.Helper()
+	outp, err := exec.Command(ffprobeBinary(t), "-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "packet=pts_time,duration_time",
+		"-of", "csv=p=0", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe packets %s: %v", path, err)
+	}
+	var minPts, maxEnd float64
+	seen := false
+	for _, line := range strings.Split(strings.TrimSpace(string(outp)), "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ",")
+		if len(fields) < 2 {
+			continue
+		}
+		pts, err := strconv.ParseFloat(strings.TrimSpace(fields[0]), 64)
+		if err != nil {
+			continue
+		}
+		dur, err := strconv.ParseFloat(strings.TrimSpace(fields[1]), 64)
+		if err != nil {
+			dur = 0
+		}
+		end := pts + dur
+		if !seen || pts < minPts {
+			minPts = pts
+		}
+		if !seen || end > maxEnd {
+			maxEnd = end
+		}
+		seen = true
+	}
+	if !seen {
+		t.Fatalf("ffprobe reported no packet timing for %s", path)
+	}
+	return int64(math.Round((maxEnd - minPts) * 1000))
+}
+
+// absDiffMS returns |a - b| in milliseconds.
+func absDiffMS(a, b int64) int64 {
+	if a > b {
+		return a - b
+	}
+	return b - a
 }
 
 // seedApprovedDonor links a pending candidate to an eligible arr target and

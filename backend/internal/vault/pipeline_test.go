@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -2226,6 +2227,109 @@ func TestRetireTrackDropsTheLosersLinkWhenAConcurrentRetirementWon(t *testing.T)
 	}
 	if _, statErr := os.Stat(old.Path); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Errorf("original still exists after the concurrent retirement: %v", statErr)
+	}
+	if h.trackCount(t) != 0 {
+		t.Errorf("audio_tracks rows = %d, want 0 after the winner deleted the member", h.trackCount(t))
+	}
+	audit := h.onlyRetirementAudit(t)
+	if audit.TrashPath != winnerRel {
+		t.Errorf("audit trash_path = %q, want the winner's %q", audit.TrashPath, winnerRel)
+	}
+}
+
+// trackChangedWinnerRecorder commits a real retirement of the same track under
+// another trash path — a concurrent attempt that won the race — and then
+// reports the pre-commit ErrVaultRetirementTrackChanged this losing attempt's
+// guarded delete would return. The winning retirement leaves the original for
+// this attempt to find; the audit and member re-reads below fail so the test
+// proves the short-circuit never consults them.
+type trackChangedWinnerRecorder struct {
+	Recorder
+	original    string
+	vaultDir    string
+	winnerRel   string
+	retired     bool
+	auditReads  int
+	memberReads int
+}
+
+func (c *trackChangedWinnerRecorder) RetireVaultTrack(ctx context.Context, rec store.VaultRetirementRecord) error {
+	winner := rec
+	winner.TrashPath = c.winnerRel
+	winnerPath := filepath.Join(c.vaultDir, filepath.FromSlash(winner.TrashPath))
+	if err := os.Link(c.original, winnerPath); err != nil {
+		return err
+	}
+	if err := c.Recorder.RetireVaultTrack(ctx, winner); err != nil {
+		return err
+	}
+	c.retired = true
+	return fmt.Errorf("%w: track %d", store.ErrVaultRetirementTrackChanged, rec.TrackID)
+}
+
+func (c *trackChangedWinnerRecorder) VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error) {
+	if c.retired {
+		c.memberReads++
+	}
+	return c.Recorder.VaultTrackByID(ctx, id)
+}
+
+func (c *trackChangedWinnerRecorder) RetirementExistsByTrashPath(ctx context.Context, trashRel string) (bool, error) {
+	if c.retired {
+		c.auditReads++
+		return false, errAuditReadDown
+	}
+	return c.Recorder.RetirementExistsByTrashPath(ctx, trashRel)
+}
+
+// TestRetireTrackDropsTheLosersLinkWhenTheTrackChangedBeforeCommit proves a
+// sentinel the store returns before Commit settles the outcome on its own: even
+// with the audit read down and the member row already deleted by the concurrent
+// winner, the loser's link is removed, the winner's link stays and the original
+// remains.
+func TestRetireTrackDropsTheLosersLinkWhenTheTrackChangedBeforeCommit(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	content := []byte("the bytes the winner retired")
+	old := h.archiveInSet(t, setID, "pol", 1, content)
+	const winnerRel = ".trash/20200101T000000Z-1-00000000-the-winner.pl.mka"
+
+	recorder := &trackChangedWinnerRecorder{
+		Recorder:  h.db,
+		original:  old.Path,
+		vaultDir:  h.vault,
+		winnerRel: winnerRel,
+	}
+	writer, err := New(Dependencies{
+		Store:    recorder,
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = writer.RetireTrack(h.ctx, old.ID, "operator removed it", "alice")
+	if !errors.Is(err, store.ErrVaultRetirementTrackChanged) {
+		t.Fatalf("RetireTrack(pre-commit rollback) = %v, want ErrVaultRetirementTrackChanged", err)
+	}
+	if errors.Is(err, errAuditReadDown) || strings.Contains(err.Error(), "outcome unknown") {
+		t.Errorf("RetireTrack(pre-commit rollback) treated a proven rollback as ambiguous: %v", err)
+	}
+	if recorder.auditReads != 0 || recorder.memberReads != 0 {
+		t.Errorf("pre-commit rollback consulted the audit/member rows: audit=%d member=%d",
+			recorder.auditReads, recorder.memberReads)
+	}
+
+	files := trashFiles(t, h.vault)
+	if want := strings.TrimPrefix(winnerRel, ".trash/"); len(files) != 1 || files[0] != want {
+		t.Fatalf("trash files = %v, want only the winner's %s", files, want)
+	}
+	got, readErr := os.ReadFile(filepath.Join(h.vault, filepath.FromSlash(winnerRel)))
+	if readErr != nil || !bytes.Equal(got, content) {
+		t.Fatalf("winner trash file = %q (err %v), want the retired bytes", got, readErr)
+	}
+	if _, statErr := os.Stat(old.Path); statErr != nil {
+		t.Errorf("original removed despite the loser's proven rollback: %v", statErr)
 	}
 	if h.trackCount(t) != 0 {
 		t.Errorf("audio_tracks rows = %d, want 0 after the winner deleted the member", h.trackCount(t))

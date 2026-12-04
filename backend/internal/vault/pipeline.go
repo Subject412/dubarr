@@ -789,17 +789,6 @@ func (w *Writer) RetireTrack(ctx context.Context, trackID int64, reason, actor s
 		RetiredAt:     w.nowUTC(),
 	}
 	if retireErr := w.store.RetireVaultTrack(ctx, rec); retireErr != nil {
-		// A commit error is ambiguous: the transaction may still have landed.
-		// Our audit row decides, because the audit insert and the member delete
-		// commit together: a present audit proves the retirement is durable and
-		// an absent audit proves this attempt rolled back. The lookup is keyed
-		// by the trash path this attempt created with checkDestinationFree and
-		// os.Link under w.mu, not by a name that is unique by construction (a
-		// trash name is only second-granular). The member row is consulted only
-		// when the audit read itself failed, and then a surviving row is the
-		// only proof of a rollback: an absent row could be this attempt's own
-		// commit.
-		auditExists, auditErr := w.retirementAuditExists(ctx, trashRel)
 		removeLink := func() {
 			if rmErr := os.Remove(trashPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 				slog.Warn("vault: could not remove the trash link after a refused retirement",
@@ -808,6 +797,27 @@ func (w *Writer) RetireTrack(ctx context.Context, trackID int64, reason, actor s
 				_ = syncDir(resolvedTrashDir)
 			}
 		}
+		// A sentinel the store returns before tx.Commit proves the transaction
+		// rolled back. That rollback holds even when a concurrent retirement has
+		// since deleted the member row: the audit insert and the member delete
+		// share this attempt's transaction, so neither wrote. The link this
+		// attempt created is therefore unrecorded and must go, without asking
+		// the audit or member row to settle an outcome that is already known.
+		if storeRetirementRolledBack(retireErr) {
+			removeLink()
+			return fmt.Errorf("vault: record retirement of track %d (this attempt rolled back; a concurrent retirement may have won): %w", trackID, retireErr)
+		}
+		// Otherwise the failure is a commit-style error, which is ambiguous: the
+		// transaction may still have landed. Our audit row decides, because the
+		// audit insert and the member delete commit together: a present audit
+		// proves the retirement is durable and an absent audit proves this
+		// attempt rolled back. The lookup is keyed by the trash path this attempt
+		// created with checkDestinationFree and os.Link under w.mu, not by a name
+		// that is unique by construction (a trash name is only second-granular).
+		// The member row is consulted only when the audit read itself failed, and
+		// then a surviving row is the only proof of a rollback: an absent row
+		// could be this attempt's own commit.
+		auditExists, auditErr := w.retirementAuditExists(ctx, trashRel)
 		switch {
 		case auditErr == nil && auditExists:
 			// Our audit row committed, so the retirement is durable. Keep the
@@ -902,6 +912,16 @@ func (w *Writer) retirementMemberExists(ctx context.Context, trackID int64) (boo
 		return false, fmt.Errorf("vault: re-read retirement target %d: %w", trackID, err)
 	}
 	return found, nil
+}
+
+// storeRetirementRolledBack reports whether err is a sentinel RetireVaultTrack
+// returns before tx.Commit, which proves the audit insert and the member delete
+// both rolled back. It deliberately excludes the commit error: that one is
+// returned after the transaction may already have landed, so only the audit row
+// can settle it.
+func storeRetirementRolledBack(err error) bool {
+	return errors.Is(err, store.ErrVaultRetirementTrackChanged) ||
+		errors.Is(err, store.ErrVaultRetirementReasonRequired)
 }
 
 // retirementAuditExists reports whether this attempt's audit row committed. The

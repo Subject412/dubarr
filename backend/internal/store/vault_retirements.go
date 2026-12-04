@@ -124,11 +124,14 @@ func (s *Store) RetireVaultTrack(ctx context.Context, rec VaultRetirementRecord)
 }
 
 // RetirementExistsByTrashPath reports whether an audit row already records a
-// move to trashRel. A retirement's trash path is unique to that attempt, so this
-// read settles an ambiguous commit by the audit the transaction itself wrote,
-// rather than by the member row it deleted: a concurrent retirement of the same
-// track deletes the member without writing this caller's audit, so an absent
-// member row alone cannot prove which retirement won.
+// move to trashRel. The writer owns trashRel because checkDestinationFree and
+// os.Link created it under the writer lock: a trash name is only
+// second-granular, so its uniqueness is that check-and-link, not the name. This
+// read therefore settles an ambiguous commit by the audit the transaction
+// itself wrote, rather than by the member row it deleted: a concurrent
+// retirement of the same track deletes the member without writing this
+// caller's audit, so an absent member row alone cannot prove which retirement
+// won.
 func (s *Store) RetirementExistsByTrashPath(ctx context.Context, trashRel string) (bool, error) {
 	if strings.TrimSpace(trashRel) == "" {
 		return false, errors.New("store: a retirement lookup needs a trash path")

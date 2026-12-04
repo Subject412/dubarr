@@ -192,7 +192,9 @@ func TestRetireVaultTrackRefusesAMemberMovedToAnotherSet(t *testing.T) {
 }
 
 // TestRetirementExistsByTrashPath proves the lookup that settles an ambiguous
-// commit is keyed by the audit's trash path, which is unique to one attempt.
+// commit is keyed by the trash path the writer created under its lock for one
+// attempt. The name itself is only second-granular, so uniqueness is that
+// check-and-link, not the timestamp.
 func TestRetirementExistsByTrashPath(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {

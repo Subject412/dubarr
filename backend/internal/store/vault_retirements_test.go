@@ -150,6 +150,47 @@ func TestRetireVaultTrackGuardsTheDigest(t *testing.T) {
 	assertRetirementRefused(t, st, trackID)
 }
 
+// TestRetireVaultTrackRefusesAMemberMovedToAnotherSet proves the delete is
+// guarded by the set the audit was prepared against: moving set_id without
+// changing the digest must not let a stale retirement delete the member from
+// its new set while recording the old one.
+func TestRetireVaultTrackRefusesAMemberMovedToAnotherSet(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID, setID, trackID, sha := seedRetirementMember(t, st, "pl", "standard")
+	moved := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID:    "moved-pl-standard",
+		VaultMediaID: mediaID,
+	})
+	if _, err := st.DB.Exec(
+		`UPDATE audio_tracks SET set_id = ? WHERE id = ?`, moved.ID, trackID); err != nil {
+		t.Fatalf("move member to another set: %v", err)
+	}
+
+	err = st.RetireVaultTrack(ctx, VaultRetirementRecord{
+		SetID: setID, TrackID: trackID, VaultMediaID: mediaID,
+		LangISO2: "pl", Variant: "standard",
+		FilePath: "Retire.pl.mka", TrashPath: ".trash/20261204T120000Z-1-deadbeef-Retire.pl.mka",
+		SHA256: sha, Reason: "operator removed the set",
+	})
+	if !errors.Is(err, ErrVaultRetirementTrackChanged) {
+		t.Fatalf("RetireVaultTrack(moved set) = %v, want ErrVaultRetirementTrackChanged", err)
+	}
+	assertRetirementRefused(t, st, trackID)
+	var gotSet sql.NullInt64
+	if err := st.DB.QueryRow(`SELECT set_id FROM audio_tracks WHERE id = ?`, trackID).Scan(&gotSet); err != nil {
+		t.Fatalf("read moved member set: %v", err)
+	}
+	if !gotSet.Valid || gotSet.Int64 != moved.ID {
+		t.Errorf("member set_id = %+v, want the new set %d", gotSet, moved.ID)
+	}
+}
+
 func assertRetirementRefused(t *testing.T, st *Store, trackID int64) {
 	t.Helper()
 	var audits, tracks int

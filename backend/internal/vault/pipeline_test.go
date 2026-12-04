@@ -1919,3 +1919,97 @@ func TestRetireTrackRemovesTheTrashLinkWhenTheDBFails(t *testing.T) {
 		t.Errorf("set state = %q, want active", state)
 	}
 }
+
+// appliedCommitErrorRecorder applies the retirement and then reports a
+// commit-style error, the way a commit that landed can still return one.
+type appliedCommitErrorRecorder struct {
+	Recorder
+}
+
+func (a appliedCommitErrorRecorder) RetireVaultTrack(ctx context.Context, rec store.VaultRetirementRecord) error {
+	if err := a.Recorder.RetireVaultTrack(ctx, rec); err != nil {
+		return err
+	}
+	return errors.New("store: commit vault retirement of track: database is locked")
+}
+
+// TestRetireTrackReconcilesACommitErrorThatLanded proves an ambiguous commit is
+// settled by the member row, not assumed to be a rollback: the audit points at
+// the trash link, so that link must survive and the original must go.
+func TestRetireTrackReconcilesACommitErrorThatLanded(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	content := []byte("the member retired by a landed commit")
+	old := h.archiveInSet(t, setID, "pol", 1, content)
+
+	writer, err := New(Dependencies{
+		Store:    appliedCommitErrorRecorder{Recorder: h.db},
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := writer.RetireTrack(h.ctx, old.ID, "operator removed it", "alice"); err != nil {
+		t.Fatalf("RetireTrack(ambiguous commit) = %v, want the landed retirement", err)
+	}
+
+	if _, err := os.Stat(old.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("original destination still exists after a landed commit: %v", err)
+	}
+	audit := h.onlyRetirementAudit(t)
+	trashPath := filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))
+	got, err := os.ReadFile(trashPath)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("trash file = %q (err %v), want the retired bytes kept", got, err)
+	}
+	if h.trackCount(t) != 0 {
+		t.Errorf("audio_tracks rows = %d, want 0 after a landed commit", h.trackCount(t))
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetSuperseded) {
+		t.Errorf("set state = %q, want superseded after its last member retired", state)
+	}
+}
+
+// cancellingRetirementRecorder applies the retirement and then cancels the
+// request, standing in for a client that disconnects right after commit.
+type cancellingRetirementRecorder struct {
+	Recorder
+	cancel context.CancelFunc
+}
+
+func (c cancellingRetirementRecorder) RetireVaultTrack(ctx context.Context, rec store.VaultRetirementRecord) error {
+	err := c.Recorder.RetireVaultTrack(ctx, rec)
+	c.cancel()
+	return err
+}
+
+// TestRetireTrackSupersedesTheSetWhenTheRequestIsCancelledAfterCommit proves
+// the drained-set move runs on a context that survives request cancellation; a
+// cancelled request must not leave a member-less set active.
+func TestRetireTrackSupersedesTheSetWhenTheRequestIsCancelledAfterCommit(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	old := h.archiveInSet(t, setID, "pol", 1, []byte("the last member"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writer, err := New(Dependencies{
+		Store:    cancellingRetirementRecorder{Recorder: h.db, cancel: cancel},
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := writer.RetireTrack(ctx, old.ID, "operator removed it", "alice"); err != nil {
+		t.Fatalf("RetireTrack(cancelled after commit) = %v", err)
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetSuperseded) {
+		t.Errorf("set state = %q, want superseded despite the cancelled request", state)
+	}
+	if h.trackCount(t) != 0 || h.retirementCount(t) != 1 {
+		t.Errorf("rows = (%d tracks, %d retirements), want (0, 1)",
+			h.trackCount(t), h.retirementCount(t))
+	}
+}

@@ -660,8 +660,10 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 // when the stored file no longer carries the recorded digest, when the reason is
 // blank, or when the track or its set no longer exists. The old bytes are
 // hard-linked into .trash first; the audit row and the member delete commit
-// together; only then is the original destination unlinked. A DB failure
-// removes the trash link and leaves the original in place.
+// together; only then is the original destination unlinked. A DB failure is
+// reconciled against the member row: a rollback removes the trash link and
+// leaves the original in place, while a commit that landed despite its error
+// keeps the link and completes the retirement.
 //
 // The set is moved to superseded after the member delete when the retirement
 // drained it. TransitionVaultSet derives that guard from the set transition
@@ -784,17 +786,36 @@ func (w *Writer) RetireTrack(ctx context.Context, trackID int64, reason, actor s
 		RetiredAt:     w.nowUTC(),
 	}
 	if err := w.store.RetireVaultTrack(ctx, rec); err != nil {
-		// The DB transaction rolled back: the member row is still there, so the
-		// original must stay and the link we created must go. The link is ours
-		// (the free check and the link were under one lock), so removing it is
-		// safe.
-		if rmErr := os.Remove(trashPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-			slog.Warn("vault: could not remove the trash link after a refused retirement",
-				"track", trackID, "trash", trashPath, "error", rmErr)
-		} else {
-			_ = syncDir(resolvedTrashDir)
+		// A commit error is ambiguous: the transaction may still have landed.
+		// The member row decides, as it does for a failed replacement, rather
+		// than assuming a rollback that would orphan the audit.
+		memberExists, checkErr := w.retirementMemberExists(ctx, trackID)
+		switch {
+		case checkErr != nil:
+			// Unprovable: keep both copies. Removing the link could orphan an
+			// audit that committed; removing the original could lose the only
+			// copy if it did not.
+			return fmt.Errorf("vault: record retirement of track %d (outcome unknown, both copies kept): %w",
+				trackID, errors.Join(err, checkErr))
+		case memberExists:
+			// The DB transaction rolled back: the member row is still there, so
+			// the original must stay and the link we created must go. The link
+			// is ours (the free check and the link were under one lock), so
+			// removing it is safe.
+			if rmErr := os.Remove(trashPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+				slog.Warn("vault: could not remove the trash link after a refused retirement",
+					"track", trackID, "trash", trashPath, "error", rmErr)
+			} else {
+				_ = syncDir(resolvedTrashDir)
+			}
+			return fmt.Errorf("vault: record retirement of track %d (nothing was deleted): %w", trackID, err)
+		default:
+			// The delete committed even though Commit returned an error. The
+			// audit points at the trash link, so keep it and remove the original
+			// below exactly as a clean commit would.
+			slog.Warn("vault: retirement committed despite an error; continuing",
+				"track", trackID, "error", err)
 		}
-		return fmt.Errorf("vault: record retirement of track %d (nothing was deleted): %w", trackID, err)
 	}
 
 	// The audit and the member delete are durable, so only now may the original
@@ -810,16 +831,50 @@ func (w *Writer) RetireTrack(ctx context.Context, trackID int64, reason, actor s
 	}
 
 	if track.SetID > 0 {
-		// Only a drained set may become superseded (the transition table guards
-		// it), so a non-last retirement is a normal ErrVaultSetNotEmpty, not a
-		// failure. Any other error is logged: the retirement is already durable.
-		if _, err := w.store.TransitionVaultSet(ctx, track.SetID, store.VaultSetSuperseded); err != nil &&
-			!errors.Is(err, store.ErrVaultSetNotEmpty) {
+		// The retirement is durable, so the drained-set move must not depend on
+		// the request that triggered it: a cancelled request would otherwise
+		// leave a member-less set active. Only a drained set may become
+		// superseded (the transition table guards it), so a non-last retirement
+		// is a normal ErrVaultSetNotEmpty, and a nil/false result means another
+		// cleanup already superseded the set. Both are success.
+		cleanupCtx, cancel := retirementReconcileContext(ctx)
+		_, err := w.store.TransitionVaultSet(cleanupCtx, track.SetID, store.VaultSetSuperseded)
+		cancel()
+		switch {
+		case err == nil:
+		case errors.Is(err, store.ErrVaultSetNotEmpty):
+		case errors.Is(err, store.ErrVaultSetNotFound):
+			// The set is already gone: nothing remains to supersede.
+		default:
 			slog.Warn("vault: retired a member but could not move a drained set to superseded",
 				"track", trackID, "set", track.SetID, "error", err)
 		}
 	}
 	return nil
+}
+
+// vaultRetirementCleanupTimeout bounds the retirement reconciliation and the
+// post-commit set move, mirroring vaultSetCleanupTimeout in cmd/dubarr.
+const vaultRetirementCleanupTimeout = 5 * time.Second
+
+// retirementReconcileContext keeps the request's values but not its
+// cancellation, so a request that failed because it was cancelled can still
+// settle the retirement it started.
+func retirementReconcileContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), vaultRetirementCleanupTimeout)
+}
+
+// retirementMemberExists reports whether the member row still exists. It
+// resolves an ambiguous retirement transaction: a surviving row means the
+// rollback happened, an absent row means the delete committed.
+func (w *Writer) retirementMemberExists(ctx context.Context, trackID int64) (bool, error) {
+	readCtx, cancel := retirementReconcileContext(ctx)
+	defer cancel()
+	_, found, err := w.store.VaultTrackByID(readCtx, trackID)
+	if err != nil {
+		return false, fmt.Errorf("vault: re-read retirement target %d: %w", trackID, err)
+	}
+	return found, nil
 }
 
 // abortReplacement compensates a failure after the audit row exists. It never

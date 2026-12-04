@@ -15,8 +15,9 @@ import (
 var ErrVaultRetirementReasonRequired = errors.New("store: retiring a vault track requires a reason")
 
 // ErrVaultRetirementTrackChanged reports that the audio_tracks row no longer
-// carries the digest the retirement was prepared against. The transaction rolls
-// back, so the audit row is not written and the member stays.
+// matches the retirement it was prepared for: its digest changed, or it moved
+// to another set without the digest changing. The transaction rolls back, so
+// the audit row is not written and the member stays where it now belongs.
 var ErrVaultRetirementTrackChanged = errors.New("store: vault track changed since the retirement was prepared")
 
 // VaultRetirementRecord is one audited move of a set member to the Vault Trash
@@ -45,10 +46,11 @@ type VaultRetirementRecord struct {
 }
 
 // RetireVaultTrack inserts the audit row and deletes the audio_tracks member in
-// one transaction. The delete is guarded by the retired digest, so a file that
-// changed since the caller hashed it is not recorded with a false audit. Both
-// statements commit together: a refused delete removes the inserted audit row
-// and leaves the member in place.
+// one transaction. The delete is guarded by the retired digest and the set the
+// audit names, so a file that changed since the caller hashed it — or a member
+// moved to another set without a digest change — is not recorded with a false
+// audit. Both statements commit together: a refused delete removes the inserted
+// audit row and leaves the member in place.
 //
 // The caller must have moved the file to TrashPath before calling. A DB failure
 // is the caller's signal to remove that link; this function never touches the
@@ -100,8 +102,11 @@ func (s *Store) RetireVaultTrack(ctx context.Context, rec VaultRetirementRecord)
 		return fmt.Errorf("store: insert retirement audit for track %d: %w", rec.TrackID, err)
 	}
 
+	// set_id IS ? is NULL-safe: a legacy member with no set matches a record
+	// with SetID 0, while a member that moved sets does not match its old one.
 	res, err := tx.ExecContext(ctx,
-		`DELETE FROM audio_tracks WHERE id = ? AND sha256 = ?`, rec.TrackID, rec.SHA256)
+		`DELETE FROM audio_tracks WHERE id = ? AND sha256 = ? AND set_id IS ?`,
+		rec.TrackID, rec.SHA256, nullableID(rec.SetID))
 	if err != nil {
 		return fmt.Errorf("store: delete retired vault track %d: %w", rec.TrackID, err)
 	}

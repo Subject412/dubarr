@@ -947,7 +947,7 @@ func loadArrPollInterval(ctx context.Context, st *settings.Store, key string) (t
 // ineligible one born held with a reason and promoted later by the release
 // projection.
 func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings.Store) extract.VaultHook {
-	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) error {
+	return func(ctx context.Context, job store.ImportExtractionJob, tracks []extract.StagedTrack) (err error) {
 		// The title comes from the cache row the approval named, never from a
 		// survivor join or a neighbouring instance's row (#192.2). A movie has
 		// no cache row id to read and needs no title.
@@ -972,6 +972,17 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		if err != nil {
 			return err
 		}
+		// One cleanup path for every failure after the set exists: a set whose
+		// writes left it member-less is superseded, and a cleanup failure is
+		// joined into the error instead of masking the original cause.
+		defer func() {
+			if err == nil {
+				return
+			}
+			if cleanupErr := discardEmptyArchiveSet(ctx, st, setID); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}()
 		staged := make(map[int]*vault.Entry, len(tracks))
 		for i, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
@@ -1000,7 +1011,6 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				// Actor and Reason stay empty: the approved queue row is the actor.
 			})
 			if err != nil {
-				discardEmptyArchiveSet(ctx, st, setID)
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
 			}
 			staged[track.StreamIndex] = entry
@@ -1094,19 +1104,31 @@ func archiveSetFor(ctx context.Context, st *store.Store, job store.ImportExtract
 	return set.ID, nil
 }
 
-// discardEmptyArchiveSet supersedes a set this hook created when its first
-// archive write failed before any member landed. A set that already holds a
-// member is left alone: superseded is refused while the set is not member-less,
-// and the rows already written must stay accounted for.
-func discardEmptyArchiveSet(ctx context.Context, st *store.Store, setID int64) {
+// discardEmptyArchiveSet supersedes a set this hook created when its writes
+// left it with no member. A set that already holds a member is left alone:
+// superseded is refused while the set is not member-less, and the rows already
+// written must stay accounted for. A set id of 0 (a pure replacement pass) has
+// nothing to clean up. The returned error names the cleanup failure so the hook
+// can join it rather than masking the failure that triggered it.
+func discardEmptyArchiveSet(ctx context.Context, st *store.Store, setID int64) error {
 	if setID == 0 {
-		return
+		return nil
 	}
 	members, err := st.VaultSetMembers(ctx, setID)
-	if err != nil || len(members) > 0 {
-		return
+	if err != nil {
+		return fmt.Errorf("read members of vault set %d: %w", setID, err)
 	}
-	_, _ = st.TransitionVaultSet(ctx, setID, store.VaultSetSuperseded)
+	if len(members) > 0 {
+		return nil
+	}
+	moved, err := st.TransitionVaultSet(ctx, setID, store.VaultSetSuperseded)
+	if err != nil {
+		return fmt.Errorf("supersede empty vault set %d: %w", setID, err)
+	}
+	if !moved {
+		return fmt.Errorf("supersede empty vault set %d: transition refused", setID)
+	}
+	return nil
 }
 
 // replaceTrackIDFor returns the vault track the operator chose to replace for

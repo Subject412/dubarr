@@ -109,9 +109,10 @@ type Request struct {
 	GroupUUID string
 	// SetID is the Vault Set this new track joins (migration 0017, ADR-0028).
 	// The extraction hook creates one active set per donor and passes its id
-	// to every Write, so every member shares it. 0 is the detached/legacy form
-	// (direct callers and pre-0017 rows); the production archive always sets
-	// it. It is ignored for a replacement until whole-set replacement lands.
+	// to every Write, so every member shares it. A new archive with SetID 0 is
+	// refused by writeNew: it would bypass the member check and set
+	// membership. It is ignored for a replacement until whole-set replacement
+	// lands.
 	SetID int64
 	// Variant is dubbing, lektor, original, standard or commentary; empty
 	// means standard.
@@ -237,6 +238,12 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 // writeNew is the write-once archive path: a new track beside the template's
 // destination, refused when anything already lives there.
 func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged string, size int64, iso2, iso3 string) (*Entry, error) {
+	// A new archive is always a Vault Set member (ADR-0028). SetID 0 would
+	// skip the member check and write a track no set owns, so the pipeline
+	// refuses it; the store stays lenient for pre-0017 rows and fixtures.
+	if req.SetID <= 0 {
+		return nil, fmt.Errorf("%w: SetID is required for a new archive", ErrInvalidRequest)
+	}
 	finalPath := naming.VaultPath(
 		filepath.Join(vaultDir, filepath.FromSlash(strings.TrimSpace(req.Folder))),
 		naming.Track{LangISO2: iso2},
@@ -252,10 +259,8 @@ func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged str
 	// The check runs before the destination check and the copy, so a refused
 	// archive touches no file and names the language and variant instead of
 	// surfacing a late unique-index error (ADR-0028).
-	if req.SetID > 0 {
-		if err := w.checkMemberFree(ctx, req, iso2); err != nil {
-			return nil, err
-		}
+	if err := w.checkMemberFree(ctx, req, iso2); err != nil {
+		return nil, err
 	}
 
 	// Write-once: refuse an existing destination before copying anything, so a

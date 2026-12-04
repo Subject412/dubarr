@@ -176,6 +176,22 @@ func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64
 		nullableText(t.SourceReleaseName), nullableText(t.Notes),
 		nullableID(t.ImportQueueID), nullableID(t.SetID))
 	if err != nil {
+		// The pre-check above lost a race: another writer claimed the key
+		// between the read and the insert. Re-read the owner so the caller
+		// gets the same typed collision as the checked path instead of the
+		// partial unique index's raw error.
+		if t.SetID > 0 {
+			key := VaultSetMemberKey{
+				VaultMediaID:  t.VaultMediaID,
+				SeasonNumber:  t.SeasonNumber,
+				EpisodeNumber: t.EpisodeNumber,
+				LangISO2:      t.LangISO2,
+				Variant:       t.Variant,
+			}
+			if owner, found, lookupErr := s.VaultSetMemberOwner(ctx, key); lookupErr == nil && found {
+				return 0, VaultSetMemberExistsError(key, owner.ID)
+			}
+		}
 		return 0, fmt.Errorf("store: record vault track %s: %w", t.FilePath, err)
 	}
 	id, err := res.LastInsertId()
@@ -408,9 +424,11 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 // Only members of an active set are reuse/upgrade candidates (ADR-0028): a
 // legacy row and a member of a retiring, installing, superseded or
 // needs_attention set are excluded. The one exception keeps a pre-0017 database
-// readable: a detached row whose title/episode has no set at all is a
-// pre-migration archive, not a duplicate, so it still answers. Once any set
-// exists for that title/episode, every detached row is legacy and excluded.
+// readable: a detached row whose group has no set at all is a pre-migration
+// archive, not a duplicate, so it still answers. Once the group owns any set,
+// every detached row from it is legacy and excluded — keyed on provenance, not
+// on the set row's title/episode, because migration 0017 may place the one set
+// of a title-crossing group at another title or episode.
 func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64, out map[int64]map[string]int64) error {
 	args := make([]any, 0, len(cacheIDs))
 	for _, id := range cacheIDs {
@@ -445,9 +463,7 @@ func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int
 		  AND (vs.state = 'active'
 		       OR (at.set_id IS NULL AND NOT EXISTS (
 		             SELECT 1 FROM vault_sets s2
-		              WHERE s2.vault_media_id = at.vault_media_id
-		                AND COALESCE(s2.season_number, -1) = COALESCE(at.season_number, -1)
-		                AND COALESCE(s2.episode_number, -1) = COALESCE(at.episode_number, -1))))
+		              WHERE s2.group_uuid = at.group_uuid)))
 		ORDER BY at.id`
 	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {

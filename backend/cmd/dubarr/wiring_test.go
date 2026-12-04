@@ -828,6 +828,16 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("archivePlanFor: %v", err)
 	}
+	mediaID, err := st.EnsureVaultMedia(ctx, media)
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	set, err := st.CreateVaultSet(ctx, store.VaultSetCreate{
+		GroupUUID: "group-imdb", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
 
 	stagedDir := filepath.Join(workDir, "extract", "1")
 	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
@@ -847,6 +857,7 @@ func TestArchivePlanForRendersTheImdbIDAtTheProjectedPath(t *testing.T) {
 		Folder:       folder,
 		Language:     "pol",
 		Media:        media,
+		SetID:        set.ID,
 		Variant:      "dubbing",
 		Codec:        "eac3",
 		Channels:     "5.1",
@@ -1817,6 +1828,78 @@ func TestVaultHookArchivesOneVaultSetPerExtraction(t *testing.T) {
 	}
 	if members != len(tracks) {
 		t.Errorf("archived members = %d, want %d", members, len(tracks))
+	}
+}
+
+// TestVaultHookSupersedesTheSetWhenTheFirstWriteFails pins the cleanup path:
+// a set created for an extraction whose first archive write fails is
+// superseded instead of being left empty and active.
+func TestVaultHookSupersedesTheSetWhenTheFirstWriteFails(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(ctx, dir); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	vaultDir := filepath.Join(dir, "vault")
+	workDir := filepath.Join(dir, "work")
+	for _, p := range []string{vaultDir, workDir} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	storageRaw, err := json.Marshal(settings.StoragePaths{VaultDir: vaultDir, WorkDir: workDir})
+	if err != nil {
+		t.Fatalf("marshal storage.paths: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyStoragePaths, storageRaw); err != nil {
+		t.Fatalf("set storage.paths: %v", err)
+	}
+
+	writer, err := vault.New(vault.Dependencies{Store: st, Settings: ss, DataDir: dir})
+	if err != nil {
+		t.Fatalf("vault.New: %v", err)
+	}
+	hook := newVaultHook(writer, st, ss)
+	job := store.ImportExtractionJob{
+		Filename: "Shrek (2001) PL.mkv", MediaType: "movie", Title: "Shrek",
+		Year: 2001, TMDBID: 809,
+		SelectedTracks: []store.ImportTrackSelection{{StreamIndex: 0, LangISO2: "pl"}},
+	}
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 0, Language: "pol", Variant: "dubbing",
+		// The missing staged file makes the first Write fail before a member
+		// lands.
+		Path:  filepath.Join(workDir, "extract", "1", "missing.mka"),
+		Codec: "ac3", Channels: "2.0", ChannelCount: 2, Duration: time.Second,
+	}}
+	if err := hook(ctx, job, tracks); err == nil {
+		t.Fatal("the hook succeeded with a missing staged file")
+	}
+
+	var (
+		setID    int64
+		setState string
+	)
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT id, state FROM vault_sets`).Scan(&setID, &setState); err != nil {
+		t.Fatalf("read the vault set: %v", err)
+	}
+	if setState != string(store.VaultSetSuperseded) {
+		t.Errorf("set %d state = %q, want superseded after a failed first write", setID, setState)
+	}
+	var members int
+	if err := st.DB.QueryRowContext(ctx,
+		`SELECT count(*) FROM audio_tracks WHERE set_id = ?`, setID).Scan(&members); err != nil {
+		t.Fatalf("count members: %v", err)
+	}
+	if members != 0 {
+		t.Errorf("set %d members = %d, want 0", setID, members)
 	}
 }
 

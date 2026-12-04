@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -133,6 +134,47 @@ func TestTaggerRejectsNonMatroska(t *testing.T) {
 	tagger := New(Dependencies{MKVMergePath: mkvTool(t, "mkvmerge"), MKVExtractPath: mkvTool(t, "mkvextract")})
 	if _, err := tagger.Read(context.Background(), path); err == nil {
 		t.Fatal("Read of a corrupt file returned no error")
+	}
+}
+
+func TestTaggerRetriesIdentificationOnceOnInvalidJSON(t *testing.T) {
+	path := "/media/Truncated.mkv"
+	invalid := []byte(`{"container":`)
+	runs := 0
+	tagger := New(Dependencies{
+		MKVMergePath:   "/fake/mkvmerge",
+		MKVExtractPath: "/fake/mkvextract",
+	})
+	tagger.identify = func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+		if len(args) > 0 && args[0] == "--version" {
+			return []byte("mkvmerge v74.0.0 ('Nice Try') 64-bit\n"), nil, nil
+		}
+		runs++
+		// stderr noise must not count towards the document or its decode.
+		return invalid, []byte("Warning: stderr noise\n"), nil
+	}
+
+	_, err := tagger.Read(context.Background(), path)
+	if err == nil {
+		t.Fatal("Read accepted an invalid identification document")
+	}
+	if runs != 2 {
+		t.Errorf("mkvmerge -J ran %d times, want exactly 2 (one retry)", runs)
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"gate",
+		"mkvmerge v74.0.0",
+		path,
+		"not valid JSON",
+		fmt.Sprintf("(%d bytes)", len(invalid)),
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q does not contain %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "stderr noise") {
+		t.Errorf("error %q leaked stderr into the decode evidence", msg)
 	}
 }
 

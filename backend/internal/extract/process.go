@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/mkvident"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -396,33 +397,50 @@ type mkvAudioTrack struct {
 	Duration time.Duration
 }
 
+// mkvIdentification is the subset of mkvmerge -J this package reads.
+type mkvIdentification struct {
+	Tracks []struct {
+		ID         int    `json:"id"`
+		Type       string `json:"type"`
+		Properties struct {
+			// Duration is nanoseconds across formats that store it.
+			Duration json.RawMessage `json:"duration"`
+			// TagDuration is mkvmerge's DURATION statistic
+			// ("HH:MM:SS.nnnnnnnnn"), present for most Matroska files.
+			TagDuration string `json:"tag_duration"`
+		} `json:"properties"`
+	} `json:"tracks"`
+}
+
+// decodeMkvIdentification decodes one identification document into a fresh
+// struct, so a failed attempt cannot leave partial fields behind for a retry.
+func decodeMkvIdentification(outp []byte) (mkvIdentification, error) {
+	var doc mkvIdentification
+	err := json.Unmarshal(outp, &doc)
+	return doc, err
+}
+
 // audioTracks returns mkvmerge's audio track entries for the donor, in
 // container order (which matches probe's audio-stream order). mkvextract ids
 // are not ffprobe stream indices, so they must come from mkvmerge -J.
+//
+// The identification, its one-retry decode boundary and the versioned failure
+// live in mkvident so extraction and the processing gate cannot drift apart. A
+// non-zero exit is not retried (a second run cannot change a missing or corrupt
+// input), and the version is read only while building a failure.
 func (w *Worker) audioTracks(ctx context.Context, donor string) ([]mkvAudioTrack, error) {
 	bin, err := w.mkvmergeBinary()
 	if err != nil {
 		return nil, err
 	}
-	outp, err := w.run(ctx, bin, "-J", donor)
+	var doc mkvIdentification
+	_, err = mkvident.Identify(ctx, w.identify, bin, donor, "extract", func(raw []byte) error {
+		var decodeErr error
+		doc, decodeErr = decodeMkvIdentification(raw)
+		return decodeErr
+	})
 	if err != nil {
-		return nil, fmt.Errorf("extract: mkvmerge identify %s: %w: %s", donor, err, firstLine(outp))
-	}
-	var doc struct {
-		Tracks []struct {
-			ID         int    `json:"id"`
-			Type       string `json:"type"`
-			Properties struct {
-				// Duration is nanoseconds across formats that store it.
-				Duration json.RawMessage `json:"duration"`
-				// TagDuration is mkvmerge's DURATION statistic
-				// ("HH:MM:SS.nnnnnnnnn"), present for most Matroska files.
-				TagDuration string `json:"tag_duration"`
-			} `json:"properties"`
-		} `json:"tracks"`
-	}
-	if err := json.Unmarshal(outp, &doc); err != nil {
-		return nil, fmt.Errorf("extract: decode mkvmerge identification of %s: %w", donor, err)
+		return nil, err
 	}
 	tracks := make([]mkvAudioTrack, 0, len(doc.Tracks))
 	for _, track := range doc.Tracks {

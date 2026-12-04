@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Subject412/dubarr/backend/internal/mkvident"
 )
 
 const (
@@ -47,6 +49,7 @@ type Tags struct {
 type Tagger struct {
 	lookPath       func(string) (string, error)
 	run            func(ctx context.Context, name string, args ...string) ([]byte, error)
+	identify       mkvident.Exec
 	timeout        time.Duration
 	mkvmergePath   string
 	mkvExtractPath string
@@ -64,6 +67,7 @@ func New(deps Dependencies) *Tagger {
 	t := &Tagger{
 		lookPath:       deps.LookPath,
 		run:            deps.Run,
+		identify:       identifyCommand,
 		timeout:        deps.Timeout,
 		mkvmergePath:   deps.MKVMergePath,
 		mkvExtractPath: deps.MKVExtractPath,
@@ -92,9 +96,9 @@ func (t *Tagger) Read(ctx context.Context, path string) (*Tags, error) {
 		return nil, err
 	}
 
-	raw, err := t.invoke(ctx, mkvmerge, "-J", path)
+	raw, err := t.identifyDocument(ctx, mkvmerge, path)
 	if err != nil {
-		return nil, fmt.Errorf("gate: identify %s: %w", path, err)
+		return nil, err
 	}
 	doc, err := parseIdentify(path, raw)
 	if err != nil {
@@ -168,6 +172,32 @@ func (t *Tagger) invoke(ctx context.Context, bin string, args ...string) ([]byte
 		return nil, err
 	}
 	return out, nil
+}
+
+// identifyDocument runs `mkvmerge -J` under the hang-guard timeout through the
+// shared identification boundary: stdout only, one retry when the document
+// does not decode, and a failure naming the tool and its version. The decoded
+// shape is gate-specific, so only json.Unmarshal feeds the retry decision;
+// parseIdentify still applies the semantic checks afterwards.
+func (t *Tagger) identifyDocument(ctx context.Context, bin, path string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	return mkvident.Identify(ctx, t.identify, bin, path, "gate", func(raw []byte) error {
+		var doc identifyDoc
+		return json.Unmarshal(raw, &doc)
+	})
+}
+
+// identifyCommand is the tagger's mkvident.Exec. mkvmerge exits 1 for non-fatal
+// warnings while still printing usable JSON, so that case stays accepted
+// exactly as execRun accepts it for mkvextract; every other failure is returned.
+func identifyCommand(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error) {
+	stdout, stderr, err = mkvident.Command(ctx, name, args...)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(bytes.TrimSpace(stdout)) > 0 {
+		return stdout, stderr, nil
+	}
+	return stdout, stderr, err
 }
 
 // execRun executes a tool, returning stdout. mkvmerge exits 1 for non-fatal

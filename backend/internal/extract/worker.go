@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/mkvident"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -122,6 +123,9 @@ type Worker struct {
 
 	// run executes mkvtoolnix commands; overridable for unit tests.
 	run func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// identify runs mkvmerge -J with stdout and stderr separated; overridable
+	// for unit tests. It shares its retry boundary through internal/mkvident.
+	identify mkvident.Exec
 
 	mu      sync.Mutex
 	started bool
@@ -169,6 +173,7 @@ func New(deps Dependencies) (*Worker, error) {
 		logf:       logf,
 		debugf:     debugf,
 		run:        execRun,
+		identify:   mkvident.Command,
 	}, nil
 }
 

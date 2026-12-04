@@ -304,8 +304,9 @@ cd backend && go test ./cmd/dubarr -run 'TestWireExtractRecordsTheMeasuredVaultD
   falls back to `info.Duration`; `duration_ms` keeps today's value, no row
   failure.
 - Both measurement and estimate absent: `duration_ms` is 0, as today.
-- Non-Matroska donor path (`extractWithFFmpeg`) and reused vault tracks: same
-  `StagedTrack` construction, so the measured value applies uniformly.
+- Non-Matroska donors (`extractWithFFmpeg`) use the same `StagedTrack`
+  construction, so the measured value applies; reused vault tracks are not
+  re-extracted, so their rows keep the old value and there is no backfill.
 - Existing vault rows are untouched; no migration, no rewrite.
 
 ## Acceptance criteria

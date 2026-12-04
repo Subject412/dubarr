@@ -117,10 +117,11 @@ var ErrVaultReplacementNotPrepared = errors.New("store: vault replacement is not
 var ErrVaultTrackChanged = errors.New("store: vault track changed since the replacement was prepared")
 
 // ErrVaultReplacementTargetSet reports that a replacement cannot move its
-// audio_tracks row into the named set because the set is missing or is not
-// active/installing. A stranded member would sit under a terminal set and lock
-// its member key forever, since the unique index cannot read set state
-// (ADR-0028). The transaction rolls back and the row stays prepared.
+// audio_tracks row into the named set because the set is missing, is not
+// active/installing, or already owns the row's member key. A stranded member
+// would sit under a terminal set and lock its member key forever, since the
+// unique index cannot read set state (ADR-0028). The transaction rolls back and
+// the row stays prepared.
 var ErrVaultReplacementTargetSet = errors.New("store: vault replacement target set is not writable")
 
 // VaultReplacementRecord is one audited vault audio replacement (migration
@@ -391,11 +392,15 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 	// A whole-set replacement moves the row into the new set/group in the same
 	// statement as the digest. NewSetID 0 preserves the membership, which is
 	// the pre-0017 prepared-row shape.
+	//
+	// NewGroupUUID is an assertion, not the source of truth: the set owns its
+	// group, so the SET derives group_uuid from vault_sets. A stale caller
+	// cannot split a set's group from its members.
 	setClause := ""
 	var setArgs []any
 	if update.NewSetID > 0 {
-		group := update.NewGroupUUID
-		if strings.TrimSpace(group) == "" {
+		if asserted := strings.TrimSpace(update.NewGroupUUID); asserted != "" {
+			var group string
 			err := tx.QueryRowContext(ctx,
 				`SELECT group_uuid FROM vault_sets WHERE id = ?`, update.NewSetID).Scan(&group)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -404,16 +409,30 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 			if err != nil {
 				return fmt.Errorf("store: read target vault set %d: %w", update.NewSetID, err)
 			}
+			if group != asserted {
+				return fmt.Errorf("%w: set %d carries group %q, not %q",
+					ErrVaultReplacementTargetSet, update.NewSetID, group, asserted)
+			}
 		}
-		setClause = ", set_id = ?, group_uuid = ?"
-		setArgs = append(setArgs, update.NewSetID, group)
+		setClause = ", set_id = ?, group_uuid = (SELECT group_uuid FROM vault_sets WHERE id = ?)"
+		setArgs = append(setArgs, update.NewSetID, update.NewSetID)
+	}
+
+	writableStates := vaultSetWritableStates()
+	writablePlaceholders := make([]string, len(writableStates))
+	writableArgs := make([]any, len(writableStates))
+	for i, state := range writableStates {
+		writablePlaceholders[i] = "?"
+		writableArgs[i] = string(state)
 	}
 
 	// The old-set guard proves the row is still the one the replacement was
-	// planned against. The target-set guard is part of the same UPDATE: a set
-	// that is missing, terminal (superseded) or in flight (retiring,
-	// needs_attention) matches zero rows, so no member is stranded under a set
-	// whose state the unique member index cannot read.
+	// planned against. The target guard is part of the same UPDATE: the set
+	// must be writable and share the row's media/season/episode scope. A set
+	// that is missing, terminal (superseded), in flight (retiring,
+	// needs_attention) or scoped to another episode matches zero rows, so no
+	// member is stranded under a set whose state the unique member index cannot
+	// read.
 	where := "id = ? AND sha256 = ?"
 	whereArgs := []any{update.TrackID, update.OldSHA256}
 	if update.OldSetID > 0 {
@@ -421,9 +440,14 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 		whereArgs = append(whereArgs, update.OldSetID)
 	}
 	if update.NewSetID > 0 {
-		where += " AND EXISTS (SELECT 1 FROM vault_sets WHERE id = ? AND state IN (?, ?))"
-		whereArgs = append(whereArgs, update.NewSetID,
-			string(VaultSetActive), string(VaultSetInstalling))
+		where += ` AND EXISTS (
+			SELECT 1 FROM vault_sets s
+			 WHERE s.id = ? AND s.state IN (` + strings.Join(writablePlaceholders, ", ") + `)
+			   AND s.vault_media_id = audio_tracks.vault_media_id
+			   AND COALESCE(s.season_number, -1) = COALESCE(audio_tracks.season_number, -1)
+			   AND COALESCE(s.episode_number, -1) = COALESCE(audio_tracks.episode_number, -1))`
+		whereArgs = append(whereArgs, update.NewSetID)
+		whereArgs = append(whereArgs, writableArgs...)
 	}
 
 	args := append([]any{
@@ -440,6 +464,15 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 		    notes = ?, import_queue_id = ?`+setClause+`
 		 WHERE `+where, args...)
 	if err != nil {
+		// A concurrent RecordVaultTrack can claim the member key between the
+		// caller's pre-check and this UPDATE. Re-read the owner so the caller
+		// gets ErrVaultSetMemberExists instead of the partial unique index's
+		// raw error, which reconciliation cannot classify.
+		if update.NewSetID > 0 {
+			if collision := vaultMemberCollisionInTx(ctx, tx, update.TrackID); collision != nil {
+				return collision
+			}
+		}
 		return fmt.Errorf("store: update vault track %d: %w", update.TrackID, err)
 	}
 	affected, err := res.RowsAffected()
@@ -457,7 +490,7 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 			if err != nil {
 				return fmt.Errorf("store: read target vault set %d: %w", update.NewSetID, err)
 			}
-			if state != string(VaultSetActive) && state != string(VaultSetInstalling) {
+			if !VaultSetAcceptsMembers(VaultSetState(state)) {
 				return fmt.Errorf("%w: set %d is %s", ErrVaultReplacementTargetSet, update.NewSetID, state)
 			}
 		}
@@ -487,4 +520,60 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 		return fmt.Errorf("store: commit vault replacement %d: %w", id, err)
 	}
 	return nil
+}
+
+// vaultMemberCollisionInTx reports the typed duplicate-member error when
+// another row already owns trackID's member key, and nil otherwise. It runs
+// only after a failed UPDATE so an unrelated failure keeps its original error.
+// The error also carries ErrVaultReplacementTargetSet, because the target set is
+// what cannot accept the row: boot reconciliation already classifies that error
+// as needs_attention instead of retrying the row forever.
+func vaultMemberCollisionInTx(ctx context.Context, tx *sql.Tx, trackID int64) error {
+	var (
+		mediaID  int64
+		season   sql.NullInt64
+		episode  sql.NullInt64
+		langISO2 string
+		variant  string
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT vault_media_id, season_number, episode_number, lang_iso2, variant
+		  FROM audio_tracks WHERE id = ?`, trackID).
+		Scan(&mediaID, &season, &episode, &langISO2, &variant)
+	if err != nil {
+		return nil
+	}
+	var ownerSetID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT t.set_id
+		  FROM audio_tracks t
+		  JOIN vault_sets s ON s.id = t.set_id
+		 WHERE t.vault_media_id = ?
+		   AND COALESCE(t.season_number, -1) = COALESCE(?, -1)
+		   AND COALESCE(t.episode_number, -1) = COALESCE(?, -1)
+		   AND t.lang_iso2 = ? AND t.variant = ?
+		   AND t.id <> ?
+		 ORDER BY s.id LIMIT 1`,
+		mediaID, season, episode, langISO2, variant, trackID).Scan(&ownerSetID)
+	if err != nil {
+		return nil
+	}
+	return fmt.Errorf("%w (the target set cannot accept it: %w)",
+		VaultSetMemberExistsError(VaultSetMemberKey{
+			VaultMediaID:  mediaID,
+			SeasonNumber:  optionalInt(season),
+			EpisodeNumber: optionalInt(episode),
+			LangISO2:      langISO2,
+			Variant:       variant,
+		}, ownerSetID), ErrVaultReplacementTargetSet)
+}
+
+// optionalInt converts a scanned nullable integer to the *int used by
+// VaultSetMemberKey, where NULL (a movie) is nil.
+func optionalInt(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	n := int(v.Int64)
+	return &n
 }

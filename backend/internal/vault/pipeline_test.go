@@ -1070,12 +1070,14 @@ func TestWriteReplacementRefusesAReplaceSetTheRowDoesNotBelongTo(t *testing.T) {
 	}
 }
 
-// TestWriteReplacementRefusesATerminalTargetSet pins the no-strand rule: a
-// target set that is not active/installing is refused by the completion guard,
-// so the row is never left as a member of a set that is superseded.
+// TestWriteReplacementRefusesATerminalTargetSet pins the no-strand and
+// no-overwrite rule: a target set that is not active/installing is refused
+// before the link and rename, so the destination keeps its old bytes, no trash
+// link appears, and the prepared audit remains for reconciliation.
 func TestWriteReplacementRefusesATerminalTargetSet(t *testing.T) {
 	h := newHarness(t)
-	old := h.archiveOldTrack(t, []byte("old bytes"))
+	oldContent := []byte("old bytes stay at the destination")
+	old := h.archiveOldTrack(t, oldContent)
 	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
 	if err != nil {
 		t.Fatalf("VaultTrackByID: %v", err)
@@ -1085,7 +1087,7 @@ func TestWriteReplacementRefusesATerminalTargetSet(t *testing.T) {
 		t.Fatalf("move target set to retiring: %v", err)
 	}
 
-	staged := h.stage(2, "new.pl.1.mka", []byte("new bytes"))
+	staged := h.stage(2, "new.pl.1.mka", []byte("new bytes must not land"))
 	req := h.replacementRequest(staged, old.ID)
 	req.ReplaceSetID = before.SetID
 	req.SetID = target.ID
@@ -1095,12 +1097,78 @@ func TestWriteReplacementRefusesATerminalTargetSet(t *testing.T) {
 	if entry != nil || !errors.Is(err, store.ErrVaultReplacementTargetSet) {
 		t.Fatalf("Write = (%+v, %v), want (nil, ErrVaultReplacementTargetSet)", entry, err)
 	}
+	if got, readErr := os.ReadFile(old.Path); readErr != nil || !bytes.Equal(got, oldContent) {
+		t.Fatalf("destination bytes after the refusal = %q (err %v), want the old bytes", got, readErr)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "prepared" {
+		t.Errorf("audit status = %q, want prepared for reconciliation", audit.Status)
+	}
+	if _, err := os.Lstat(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused replacement created a trash link: %v", err)
+	}
+	assertNoTemps(t, filepath.Dir(old.Path))
 	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
 	if err != nil {
 		t.Fatalf("VaultTrackByID after refusal: %v", err)
 	}
 	if track.SetID != before.SetID || track.GroupUUID != before.GroupUUID {
 		t.Errorf("track was stranded in a non-writable set: %+v", track)
+	}
+}
+
+// TestWriteReplacementRefusesAKeyTheTargetSetAlreadyOwns covers the legacy
+// row outside the unique index: moving it into a set that already has its key
+// would fail with a raw UNIQUE error after the swap. The writer refuses before
+// any durable step with the typed member-exists error.
+func TestWriteReplacementRefusesAKeyTheTargetSetAlreadyOwns(t *testing.T) {
+	h := newHarness(t)
+	oldContent := []byte("legacy row outside the index")
+	old := h.archiveOldTrack(t, oldContent)
+	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	// A pre-0017 row has set_id NULL and is not covered by the member index.
+	if _, err := h.db.DB.Exec(`UPDATE audio_tracks SET set_id = NULL WHERE id = ?`, old.ID); err != nil {
+		t.Fatalf("detach old row: %v", err)
+	}
+	target := h.newEmptySet(t)
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID:  before.VaultMediaID,
+		SeasonNumber:  before.SeasonNumber,
+		EpisodeNumber: before.EpisodeNumber,
+		GroupUUID:     target.GroupUUID,
+		LangISO2:      before.LangISO2,
+		Variant:       before.Variant,
+		FilePath:      "Target.pl.mka",
+		SHA256:        "sha-target",
+		Codec:         "eac3",
+		Channels:      "5.1",
+		ChannelCount:  6,
+		SetID:         target.ID,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(target member): %v", err)
+	}
+
+	staged := h.stage(2, "collision.pl.1.mka", []byte("must not land"))
+	req := h.replacementRequest(staged, old.ID)
+	req.SetID = target.ID
+	req.GroupUUID = target.GroupUUID
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if entry != nil || !errors.Is(err, store.ErrVaultSetMemberExists) {
+		t.Fatalf("Write = (%+v, %v), want (nil, ErrVaultSetMemberExists)", entry, err)
+	}
+	if got, readErr := os.ReadFile(old.Path); readErr != nil || !bytes.Equal(got, oldContent) {
+		t.Fatalf("destination bytes after the refusal = %q (err %v), want the old bytes", got, readErr)
+	}
+	var audits int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements`).Scan(&audits); err != nil {
+		t.Fatalf("count replacements: %v", err)
+	}
+	if audits != 0 {
+		t.Errorf("vault_replacements rows = %d, want 0 before the file swap", audits)
 	}
 }
 
@@ -1214,12 +1282,34 @@ func TestWriteReplacementMovesEveryMemberWithOneAuditEach(t *testing.T) {
 	replace(pl, 20, "pol")
 	replace(en, 21, "eng")
 
-	var audits int
-	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements`).Scan(&audits); err != nil {
-		t.Fatalf("count replacements: %v", err)
+	rows, err := h.db.DB.Query(`SELECT COALESCE(track_id, 0), new_sha256 FROM vault_replacements`)
+	if err != nil {
+		t.Fatalf("read replacements: %v", err)
 	}
-	if audits != 2 {
-		t.Errorf("vault_replacements rows = %d, want one per member (2)", audits)
+	defer rows.Close()
+	got := map[int64]string{}
+	for rows.Next() {
+		var trackID int64
+		var sha string
+		if err := rows.Scan(&trackID, &sha); err != nil {
+			t.Fatalf("scan replacement: %v", err)
+		}
+		got[trackID] = sha
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate replacements: %v", err)
+	}
+	want := map[int64]string{
+		pl.ID: digestOf([]byte("better pol")),
+		en.ID: digestOf([]byte("better eng")),
+	}
+	if len(got) != len(want) {
+		t.Errorf("vault_replacements rows = %d, want one per member (%d)", len(got), len(want))
+	}
+	for trackID, sha := range want {
+		if got[trackID] != sha {
+			t.Errorf("replacement for track %d has new_sha256 %q, want %q", trackID, got[trackID], sha)
+		}
 	}
 	members, err := h.db.VaultSetMembers(h.ctx, target.ID)
 	if err != nil {
@@ -1234,6 +1324,173 @@ func TestWriteReplacementMovesEveryMemberWithOneAuditEach(t *testing.T) {
 	}
 	if len(oldMembers) != 0 {
 		t.Errorf("old set still holds %d members, want 0", len(oldMembers))
+	}
+}
+
+// TestCompleteVaultReplacementRefusesAStaleOldSet proves the old-set guard:
+// a completion planned against another set must not move the row even when the
+// target itself is writable.
+func TestCompleteVaultReplacementRefusesAStaleOldSet(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes"))
+	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	target := h.newEmptySet(t)
+
+	newSum := digestOf([]byte("new bytes"))
+	auditID := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+		newSum, newReplacementDetail(t, 0))
+	err = h.db.CompleteVaultReplacement(h.ctx, auditID, store.VaultTrackUpdate{
+		TrackID:      old.ID,
+		OldSHA256:    old.SHA256,
+		SHA256:       newSum,
+		Codec:        "eac3",
+		Channels:     "5.1",
+		ChannelCount: 6,
+		OldSetID:     target.ID, // the row belongs to before.SetID
+		NewSetID:     target.ID,
+		NewGroupUUID: target.GroupUUID,
+	}, time.Now().UTC())
+	if !errors.Is(err, store.ErrVaultTrackChanged) {
+		t.Fatalf("CompleteVaultReplacement = %v, want ErrVaultTrackChanged", err)
+	}
+	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID after refusal: %v", err)
+	}
+	if track.SetID != before.SetID || track.GroupUUID != before.GroupUUID || track.SHA256 != old.SHA256 {
+		t.Errorf("track changed by a stale-old-set completion: %+v", track)
+	}
+	rec, found := replacementStatus(t, h, auditID)
+	if !found || rec.Status != store.VaultReplacementPrepared {
+		t.Errorf("audit row = %+v (found %v), want prepared", rec, found)
+	}
+}
+
+// TestCompleteVaultReplacementChecksTheTargetSetContract covers the two
+// remaining target guards: NewGroupUUID is an assertion, and the set must share
+// the row's media/season/episode scope.
+func TestCompleteVaultReplacementChecksTheTargetSetContract(t *testing.T) {
+	t.Run("group assertion", func(t *testing.T) {
+		h := newHarness(t)
+		old := h.archiveOldTrack(t, []byte("old bytes"))
+		before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+		if err != nil {
+			t.Fatalf("VaultTrackByID: %v", err)
+		}
+		target := h.newEmptySet(t)
+		newSum := digestOf([]byte("new bytes"))
+		auditID := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+			newSum, newReplacementDetail(t, 0))
+		err = h.db.CompleteVaultReplacement(h.ctx, auditID, store.VaultTrackUpdate{
+			TrackID: old.ID, OldSHA256: old.SHA256, SHA256: newSum,
+			Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+			OldSetID: before.SetID, NewSetID: target.ID, NewGroupUUID: "not-the-set-group",
+		}, time.Now().UTC())
+		if !errors.Is(err, store.ErrVaultReplacementTargetSet) {
+			t.Fatalf("CompleteVaultReplacement = %v, want ErrVaultReplacementTargetSet", err)
+		}
+	})
+	t.Run("cross scope", func(t *testing.T) {
+		h := newHarness(t)
+		old := h.archiveOldTrack(t, []byte("old bytes"))
+		before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+		if err != nil {
+			t.Fatalf("VaultTrackByID: %v", err)
+		}
+		other := movieMedia()
+		other.TMDBID = 999
+		other.Title = "Another Film"
+		mediaID, err := h.db.EnsureVaultMedia(h.ctx, other)
+		if err != nil {
+			t.Fatalf("EnsureVaultMedia: %v", err)
+		}
+		group, err := newGroupUUID()
+		if err != nil {
+			t.Fatalf("newGroupUUID: %v", err)
+		}
+		target, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+			GroupUUID: group, VaultMediaID: mediaID,
+		})
+		if err != nil {
+			t.Fatalf("CreateVaultSet: %v", err)
+		}
+		newSum := digestOf([]byte("new bytes"))
+		auditID := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+			newSum, newReplacementDetail(t, 0))
+		err = h.db.CompleteVaultReplacement(h.ctx, auditID, store.VaultTrackUpdate{
+			TrackID: old.ID, OldSHA256: old.SHA256, SHA256: newSum,
+			Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+			OldSetID: before.SetID, NewSetID: target.ID, NewGroupUUID: target.GroupUUID,
+		}, time.Now().UTC())
+		if !errors.Is(err, store.ErrVaultTrackChanged) {
+			t.Fatalf("CompleteVaultReplacement = %v, want ErrVaultTrackChanged for a cross-scope set", err)
+		}
+	})
+}
+
+// TestCompleteVaultReplacementRefusesADuplicateMemberKey covers the race the
+// writer's pre-check cannot close: another row claims the key after the audit
+// was prepared. The completion must report the typed collision, not the raw
+// partial-index error, so the caller does not retry it forever.
+func TestCompleteVaultReplacementRefusesADuplicateMemberKey(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes"))
+	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	// A pre-0017 row is outside the member index, so the target set may claim
+	// its key while the prepared audit waits to complete.
+	if _, err := h.db.DB.Exec(`UPDATE audio_tracks SET set_id = NULL WHERE id = ?`, old.ID); err != nil {
+		t.Fatalf("detach old row: %v", err)
+	}
+	target := h.newEmptySet(t)
+	newSum := digestOf([]byte("new bytes"))
+	auditID := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+		newSum, newReplacementDetail(t, 0))
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID:  before.VaultMediaID,
+		SeasonNumber:  before.SeasonNumber,
+		EpisodeNumber: before.EpisodeNumber,
+		GroupUUID:     target.GroupUUID,
+		LangISO2:      before.LangISO2,
+		Variant:       before.Variant,
+		FilePath:      "Target.pl.mka",
+		SHA256:        "sha-target",
+		Codec:         "eac3",
+		Channels:      "5.1",
+		ChannelCount:  6,
+		SetID:         target.ID,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(target member): %v", err)
+	}
+
+	err = h.db.CompleteVaultReplacement(h.ctx, auditID, store.VaultTrackUpdate{
+		TrackID: old.ID, OldSHA256: old.SHA256, SHA256: newSum,
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+		NewSetID: target.ID, NewGroupUUID: target.GroupUUID,
+	}, time.Now().UTC())
+	if !errors.Is(err, store.ErrVaultSetMemberExists) {
+		t.Fatalf("CompleteVaultReplacement = %v, want ErrVaultSetMemberExists", err)
+	}
+	// Reconciliation classifies only the target-set error as needs_attention,
+	// so the collision must carry it or the row is retried every boot.
+	if !errors.Is(err, store.ErrVaultReplacementTargetSet) {
+		t.Fatalf("CompleteVaultReplacement = %v, want it to also carry ErrVaultReplacementTargetSet", err)
+	}
+	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID after refusal: %v", err)
+	}
+	if track.SetID != 0 || track.GroupUUID != before.GroupUUID || track.SHA256 != old.SHA256 {
+		t.Errorf("track changed by a duplicate-key completion: %+v", track)
+	}
+	rec, found := replacementStatus(t, h, auditID)
+	if !found || rec.Status != store.VaultReplacementPrepared {
+		t.Errorf("audit row = %+v (found %v), want prepared", rec, found)
 	}
 }
 

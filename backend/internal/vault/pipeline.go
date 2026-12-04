@@ -464,6 +464,27 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		return nil, fmt.Errorf("%w: track %d belongs to set %d, not set %d",
 			ErrIdentityMismatch, req.ReplaceTrackID, old.SetID, req.ReplaceSetID)
 	}
+	// Moving a legacy row into a set that already owns its member key would
+	// violate the unique index only after the file swap, and reconciliation
+	// would retry the raw UNIQUE error forever. Refuse it here, before any
+	// durable step, with the language and variant named.
+	if req.SetID > 0 {
+		key := store.VaultSetMemberKey{
+			VaultMediaID:  old.VaultMediaID,
+			SeasonNumber:  old.SeasonNumber,
+			EpisodeNumber: old.EpisodeNumber,
+			LangISO2:      iso2,
+			Variant:       old.Variant,
+		}
+		owner, exists, err := w.store.VaultSetMemberOwner(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("vault: read owner of replacement member %s/%s: %w",
+				key.LangISO2, key.Variant, err)
+		}
+		if exists && owner.ID != old.SetID {
+			return nil, store.VaultSetMemberExistsError(key, owner.ID)
+		}
+	}
 	// A read-only lookup: a refused replacement must not insert a vault_media
 	// row as a side effect of proving the identity.
 	mediaID, mediaFound, err := w.store.VaultMediaIDByRecord(ctx, req.Media)
@@ -546,6 +567,8 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	oldSetID := req.ReplaceSetID
 	newSetID := req.SetID
 	newGroupUUID := strings.TrimSpace(req.GroupUUID)
+	var targetSet store.VaultSetRecord
+	targetSetFound := false
 	if newSetID > 0 {
 		if oldSetID == 0 {
 			// A same-set move (or a caller that did not name the old set)
@@ -566,6 +589,8 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		// The set owns its group: a member must carry the same group_uuid or it
 		// would claim a sibling relationship the set does not have.
 		newGroupUUID = set.GroupUUID
+		targetSet = set
+		targetSetFound = true
 	}
 	detailRaw, err := json.Marshal(store.VaultReplacementDetail{
 		Codec:             req.Codec,
@@ -602,6 +627,16 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: record replacement audit for %s: %w", finalPath, err)
+	}
+
+	// Refuse a terminal/in-flight target before the link and rename. Doing this
+	// after the prepared audit exists leaves reconciliation with the record it
+	// needs, while the destination bytes, the trash and the track row are still
+	// untouched. The SQL guard in CompleteVaultReplacement repeats this check as
+	// race defence.
+	if targetSetFound && !store.VaultSetAcceptsMembers(targetSet.State) {
+		return nil, fmt.Errorf("%w: set %d is %s",
+			store.ErrVaultReplacementTargetSet, targetSet.ID, targetSet.State)
 	}
 
 	if w.beforeSwap != nil {

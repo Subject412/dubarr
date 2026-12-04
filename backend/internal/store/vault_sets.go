@@ -183,6 +183,25 @@ func vaultSetStateClause(sources []VaultSetState) (string, []any) {
 	return "state IN (" + strings.Join(placeholders, ", ") + ")", args
 }
 
+// vaultSetWritableStates lists the states a set accepts members in. It is the
+// single owner of that vocabulary: the replacement UPDATE renders its guard from
+// this list and the refusal classification asks the same function.
+func vaultSetWritableStates() []VaultSetState {
+	return []VaultSetState{VaultSetActive, VaultSetInstalling}
+}
+
+// VaultSetAcceptsMembers reports whether state may gain a member. A terminal or
+// in-flight set must not: the unique member index cannot read set state, so a
+// member stranded under such a set would lock its key forever (ADR-0028).
+func VaultSetAcceptsMembers(state VaultSetState) bool {
+	for _, writable := range vaultSetWritableStates() {
+		if state == writable {
+			return true
+		}
+	}
+	return false
+}
+
 // Errors reported by set lifecycle writes.
 var (
 	// ErrVaultSetNotEmpty reports a superseded move refused because the set

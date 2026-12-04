@@ -104,6 +104,10 @@ func digestOf(content []byte) string {
 func TestReconcileReplacementsCompletedWhenFinalHoldsNewBytes(t *testing.T) {
 	h := newHarness(t)
 	old := h.archiveOldTrack(t, []byte("old bytes"))
+	before, found, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil || !found {
+		t.Fatalf("VaultTrackByID before reconcile = (%+v, %v, %v)", before, found, err)
+	}
 	newContent := []byte("new bytes in place")
 	if err := os.Chmod(old.Path, 0o600); err != nil {
 		t.Fatalf("unlock final for the simulation: %v", err)
@@ -129,6 +133,12 @@ func TestReconcileReplacementsCompletedWhenFinalHoldsNewBytes(t *testing.T) {
 		track.ChannelCount != 2 || track.BitrateBPS != 1536000 || track.DurationMS != 11620 ||
 		track.ImportQueueID != 0 {
 		t.Errorf("track after reconcile = %+v, want the recorded metadata", track)
+	}
+	// A zero-value detail is the pre-0017 prepared row: it must preserve the
+	// set and group rather than detaching the member.
+	if track.SetID != before.SetID || track.GroupUUID != before.GroupUUID {
+		t.Errorf("membership after a pre-0017 reconcile = (set %d, group %q), want (set %d, group %q)",
+			track.SetID, track.GroupUUID, before.SetID, before.GroupUUID)
 	}
 	if info, err := os.Stat(old.Path); err != nil || info.Mode().Perm() != 0o444 {
 		t.Errorf("final mode after reconcile = %v (err %v), want 0444", info, err)

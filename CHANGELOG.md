@@ -60,8 +60,7 @@ covered episodes, and the new state is a projection rather than a stored status.
   the sync engine and stays refused (`out_of_range`) rather than muxed; that is
   the evidence rule, not a media-type limit.
 - The vault row still records the bitrate-estimated duration and stores raw ADTS
-  under a `.mka` extension (#242), and the image's `mkvmerge` 74 fails to parse
-  identification JSON for one donor that v103 handles (#243).
+  under a `.mka` extension (#242).
 
 ## [0.9.0] - 2026-11-30
 

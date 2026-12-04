@@ -396,33 +396,62 @@ type mkvAudioTrack struct {
 	Duration time.Duration
 }
 
+// mkvIdentification is the subset of mkvmerge -J this package reads.
+type mkvIdentification struct {
+	Tracks []struct {
+		ID         int    `json:"id"`
+		Type       string `json:"type"`
+		Properties struct {
+			// Duration is nanoseconds across formats that store it.
+			Duration json.RawMessage `json:"duration"`
+			// TagDuration is mkvmerge's DURATION statistic
+			// ("HH:MM:SS.nnnnnnnnn"), present for most Matroska files.
+			TagDuration string `json:"tag_duration"`
+		} `json:"properties"`
+	} `json:"tracks"`
+}
+
+// decodeMkvIdentification decodes one identification document into a fresh
+// struct, so a failed attempt cannot leave partial fields behind for a retry.
+func decodeMkvIdentification(outp []byte) (mkvIdentification, error) {
+	var doc mkvIdentification
+	err := json.Unmarshal(outp, &doc)
+	return doc, err
+}
+
 // audioTracks returns mkvmerge's audio track entries for the donor, in
 // container order (which matches probe's audio-stream order). mkvextract ids
 // are not ffprobe stream indices, so they must come from mkvmerge -J.
+//
+// A version that truncates the identification document is retried exactly once
+// with the same argv: the observed failure (#243) is non-deterministic output,
+// not a bad donor, and v103 parses the same file. A non-zero exit is not
+// retried (a second run cannot change a missing or corrupt input), and the
+// version is read only while building a failure so a healthy job stays at one
+// mkvmerge exec.
 func (w *Worker) audioTracks(ctx context.Context, donor string) ([]mkvAudioTrack, error) {
 	bin, err := w.mkvmergeBinary()
 	if err != nil {
 		return nil, err
 	}
-	outp, err := w.run(ctx, bin, "-J", donor)
+	args := []string{"-J", donor}
+	outp, err := w.run(ctx, bin, args...)
 	if err != nil {
-		return nil, fmt.Errorf("extract: mkvmerge identify %s: %w: %s", donor, err, firstLine(outp))
+		return nil, w.mkvmergeIdentifyError(ctx, bin, donor, err, outp)
 	}
-	var doc struct {
-		Tracks []struct {
-			ID         int    `json:"id"`
-			Type       string `json:"type"`
-			Properties struct {
-				// Duration is nanoseconds across formats that store it.
-				Duration json.RawMessage `json:"duration"`
-				// TagDuration is mkvmerge's DURATION statistic
-				// ("HH:MM:SS.nnnnnnnnn"), present for most Matroska files.
-				TagDuration string `json:"tag_duration"`
-			} `json:"properties"`
-		} `json:"tracks"`
-	}
-	if err := json.Unmarshal(outp, &doc); err != nil {
-		return nil, fmt.Errorf("extract: decode mkvmerge identification of %s: %w", donor, err)
+	doc, decodeErr := decodeMkvIdentification(outp)
+	if decodeErr != nil {
+		// A cancelled context must not start a second run.
+		if ctx.Err() != nil {
+			return nil, w.mkvmergeDecodeError(ctx, bin, donor, outp, decodeErr, 1)
+		}
+		outp, err = w.run(ctx, bin, args...)
+		if err != nil {
+			return nil, w.mkvmergeIdentifyError(ctx, bin, donor, err, outp)
+		}
+		if doc, decodeErr = decodeMkvIdentification(outp); decodeErr != nil {
+			return nil, w.mkvmergeDecodeError(ctx, bin, donor, outp, decodeErr, 2)
+		}
 	}
 	tracks := make([]mkvAudioTrack, 0, len(doc.Tracks))
 	for _, track := range doc.Tracks {
@@ -436,6 +465,52 @@ func (w *Worker) audioTracks(ctx context.Context, donor string) ([]mkvAudioTrack
 		tracks = append(tracks, mkvAudioTrack{ID: track.ID, Duration: duration})
 	}
 	return tracks, nil
+}
+
+// mkvmergeVersion returns the version token from the tool's banner first line
+// (`mkvmerge v103.0 ('...')` → `v103.0`). It is best-effort diagnostic detail:
+// a failed banner returns "" so the caller still names the tool.
+func (w *Worker) mkvmergeVersion(ctx context.Context, bin string) string {
+	outp, err := w.run(ctx, bin, "--version")
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(outp))
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if fields := strings.Fields(line); len(fields) >= 2 && strings.HasPrefix(fields[1], "v") {
+		return fields[1]
+	}
+	return line
+}
+
+// mkvmergeLabel names the tool and its running version for a failure message.
+// It runs the banner lazily, so a healthy identification never pays for it.
+func (w *Worker) mkvmergeLabel(ctx context.Context, bin string) string {
+	if version := w.mkvmergeVersion(ctx, bin); version != "" {
+		return "mkvmerge " + version
+	}
+	return "mkvmerge (version unavailable)"
+}
+
+// mkvmergeIdentifyError reports a non-zero mkvmerge run, naming the tool, its
+// version, the donor and the first output line for the row's stored reason.
+func (w *Worker) mkvmergeIdentifyError(ctx context.Context, bin, donor string, err error, outp []byte) error {
+	return fmt.Errorf("extract: %s identify %s: %w: %s",
+		w.mkvmergeLabel(ctx, bin), donor, err, firstLine(outp))
+}
+
+// mkvmergeDecodeError reports an identification output that did not decode,
+// with the attempt count and output size instead of the payload (the row stores
+// a bounded reason). The decoder's own error follows.
+func (w *Worker) mkvmergeDecodeError(ctx context.Context, bin, donor string, outp []byte, decodeErr error, attempts int) error {
+	noun := "attempts"
+	if attempts == 1 {
+		noun = "attempt"
+	}
+	return fmt.Errorf("extract: %s: identification of %s is not valid JSON after %d %s (%d bytes): %w",
+		w.mkvmergeLabel(ctx, bin), donor, attempts, noun, len(outp), decodeErr)
 }
 
 // measureDonorTrack extracts one donor track to a scratch file, giving its own

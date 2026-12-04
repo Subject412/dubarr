@@ -331,14 +331,17 @@ one title/episode (or an upgrade failure is unproven), and re-admitting it
 would let `SiblingVaultTracks(state='active')` stage the cross-title sibling
 again. `ActivateVaultSet` verifies every member now shares the set's
 `vault_media_id`, season and episode, or that reconciliation proved the
-upgrade, then calls `TransitionVaultSet`. The transition table stays pure;
-`TransitionVaultSet` is not exported as a way to reach this edge.
+upgrade, then calls the unexported `transitionVaultSet` inside the same
+transaction. The exported `TransitionVaultSet` refuses the
+`needs_attention -> active` edge outright, so this edge is reachable only
+through `ActivateVaultSet`; the transition table stays pure.
 
 `CanTransitionVaultSet(from, to)` is a table test: every legal move and a
 sample of illegal ones (self, unknown, `superseded -> *`, `installing ->
 retiring`, `active -> installing`). `vaultSetMoveClause(to)` derives the SQL
-`WHERE state IN (...)` from the same table; every status write goes through
-`Store.TransitionVaultSet`.
+`WHERE state IN (...)` from the same table; every transition write goes through
+the unexported `transitionVaultSet` (exposed as `TransitionVaultSet`), with
+`ActivateVaultSet` the sole caller for `needs_attention -> active`.
 
 ## Contracts touched
 
@@ -349,7 +352,7 @@ retiring`, `active -> installing`). `vaultSetMoveClause(to)` derives the SQL
 | `store.SiblingVaultTracks` | becomes set-scoped: `SiblingVaultTracks(ctx, setID, excludeTrackID)`, joining `vault_sets` and requiring `state='active'`; never accepts a `group_uuid` from a caller. |
 | `store.ImportApproval` | add `ReplaceSetID int64`, `RetireUnsupplied bool`; multiple `ReplaceVaultTrackID` entries are legal only when all belong to that set. |
 | `store.ImportExtractionJob` | add `ReplaceSetID`, `RetireUnsupplied`. |
-| `store.VaultTrackUpdate` / `VaultReplacementDetail` | add `NewSetID`, `NewGroupUUID`; completion updates `set_id` and `group_uuid` under the old-set guard. |
+| `store.VaultTrackUpdate` / `VaultReplacementDetail` | add `NewSetID`, `NewGroupUUID`; completion updates `set_id` and `group_uuid` under the old-set guard and only into an `active`/`installing` target set. |
 | `vault.Request` | add `ReplaceSetID`; `SetID` is required for a new track and is written to `audio_tracks.set_id`. |
 | `GET /api/vault` | `items[]` add `set_id` (number or null), `set_group_uuid`, `set_state`, `set_donor`. No removal of existing fields. |
 | `GET /api/vault/sets` | read-only list of sets with members, state, donor label, mixed flag. |
@@ -453,6 +456,12 @@ Files: `backend/internal/vault/pipeline.go`, `backend/internal/vault/reconcile.g
 - `CompleteVaultReplacement` gains `NewSetID`/`NewGroupUUID`, guarded by
   `WHERE id = ? AND sha256 = ? AND set_id = ?`; the row's `group_uuid` and
   `set_id` move in the same transaction as the digest metadata.
+- The target set's state is part of that same UPDATE: a member may move only
+  into a set in `active` or `installing`. A terminal or in-flight target
+  (`superseded`, `retiring`, `needs_attention`) is refused with a typed error
+  before the move, not attempted: `superseded` is terminal and a stranded
+  member would lock the key forever, since the unique index cannot read set
+  state.
 - `VaultReplacementDetail` carries the new set/group so boot reconciliation can
   finish a swap that crashed after the rename. A zero value preserves the old
   set/group for pre-0017 prepared rows.

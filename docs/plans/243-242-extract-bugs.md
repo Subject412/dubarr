@@ -186,7 +186,7 @@ Image (local only; shell `docker` is refused — `dubarr-lab` is the wrapper):
 ```bash
 dubarr-lab build
 dubarr-lab up
-dubarr-lab api /api/health | jq -r '.tools.mkvmerge.version'   # expect 103.0
+dubarr-lab api GET /api/health | jq -r '.tools.mkvmerge.version'   # expect 103.0
 ```
 
 This is the only local proof the image carries v103; PR CI does not build the
@@ -328,7 +328,7 @@ cd backend && go build ./cmd/dubarr && go test ./... && go vet ./...
 # Phase 1 — image (local only; not run by PR CI)
 dubarr-lab build
 dubarr-lab up
-dubarr-lab api /api/health | jq -r '.tools.mkvmerge.version'
+dubarr-lab api GET /api/health | jq -r '.tools.mkvmerge.version'
 ```
 
 No `DUBARR_PARITY`, no frontend build (no `node` on this host), no `docker` shell

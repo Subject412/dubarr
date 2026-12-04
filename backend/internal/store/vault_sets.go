@@ -118,6 +118,25 @@ func vaultSetTransitionSources(to VaultSetState) []VaultSetState {
 	return narrowed
 }
 
+// vaultSetActivationSources returns the states ActivateVaultSet alone may move
+// from: the table's sources for active minus the sources the exported
+// TransitionVaultSet already admits. It is a set difference over
+// vaultSetTransitions, not a second exception list, so the operator-only edge
+// (needs_attention) cannot drift from the table that declares it.
+func vaultSetActivationSources() []VaultSetState {
+	admitted := make(map[VaultSetState]bool)
+	for _, from := range vaultSetTransitionSources(VaultSetActive) {
+		admitted[from] = true
+	}
+	var sources []VaultSetState
+	for _, from := range vaultSetSources(VaultSetActive) {
+		if !admitted[from] {
+			sources = append(sources, from)
+		}
+	}
+	return sources
+}
+
 // vaultSetMoveClause builds the SQL predicate guarding the move into to through
 // TransitionVaultSet: "state IN (?, …)" plus one arg per declared source. A
 // target with no admitted source cannot be moved into, and an empty IN list is
@@ -479,20 +498,29 @@ type VaultSetActivationEvidence struct {
 	Kind VaultSetActivationKind
 }
 
-// ActivateVaultSet is the only path from needs_attention to active. It checks
-// the supplied evidence before the guarded move: with
-// VaultSetActivationMembersReconciled every member must now share the set's
-// title, season and episode, so re-admitting the set cannot let sync stage a
-// cross-title sibling again.
+// ActivateVaultSet is the only path from needs_attention to active. It reads
+// the set, checks the supplied evidence and writes the guarded move in one
+// transaction, so a member attached concurrently cannot appear between the
+// evidence count and the state write. With VaultSetActivationMembersReconciled
+// the set must hold at least one member and every member must now share the
+// set's title, season and episode, so re-admitting the set cannot let sync
+// stage a cross-title sibling again.
 //
 // found=false means the set is unknown or was not needs_attention.
 func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSetActivationEvidence) (bool, error) {
-	set, ok, err := s.VaultSetByID(ctx, id)
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("store: begin vault set %d activation: %w", id, err)
 	}
-	if !ok {
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	set, err := scanVaultSet(tx.QueryRowContext(ctx,
+		`SELECT `+vaultSetColumns+` FROM vault_sets s WHERE s.id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: read vault set %d for activation: %w", id, err)
 	}
 	if set.State != VaultSetNeedsAttention {
 		return false, nil
@@ -500,9 +528,13 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 
 	switch evidence.Kind {
 	case VaultSetActivationMembersReconciled:
-		crossing, err := s.vaultSetCrossingMemberCount(ctx, set)
+		total, crossing, err := vaultSetMemberCounts(ctx, tx, set)
 		if err != nil {
 			return false, err
+		}
+		if total == 0 {
+			return false, fmt.Errorf(
+				"store: vault set %d has no members; reconciliation evidence proves nothing", id)
 		}
 		if crossing > 0 {
 			return false, fmt.Errorf("%w: %d member(s) still sit on another title or episode",
@@ -516,40 +548,57 @@ func (s *Store) ActivateVaultSet(ctx context.Context, id int64, evidence VaultSe
 			id, evidence.Kind)
 	}
 
-	// The table declares needs_attention -> active, but only this constructor
-	// admits it; the exported transition narrows its sources to exclude it.
-	clause, guardArgs := vaultSetStateClause([]VaultSetState{VaultSetNeedsAttention})
-	return s.transitionVaultSet(ctx, s.DB, id, VaultSetActive, clause, guardArgs)
+	// The guard is the table's sources for active minus the exported
+	// transition's sources, i.e. exactly the operator-only edge.
+	clause, guardArgs := vaultSetStateClause(vaultSetActivationSources())
+	moved, err := s.transitionVaultSet(ctx, tx, id, VaultSetActive, clause, guardArgs)
+	if err != nil {
+		return false, err
+	}
+	if !moved {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("store: commit vault set %d activation: %w", id, err)
+	}
+	return true, nil
 }
 
-// vaultSetCrossingMemberCount counts the set's attached members that do not
+// vaultSetMemberCounts counts the set's attached members and how many do not
 // share its title, season and episode. Detached legacy rows have no set_id and
-// cannot be staged as a member, so they are outside this check.
-func (s *Store) vaultSetCrossingMemberCount(ctx context.Context, set VaultSetRecord) (int, error) {
-	var crossing int
-	err := s.DB.QueryRowContext(ctx, `
-		SELECT count(*) FROM audio_tracks
-		 WHERE set_id = ?
-		   AND (vault_media_id <> ?
-		        OR COALESCE(season_number, -1) <> COALESCE(?, -1)
-		        OR COALESCE(episode_number, -1) <> COALESCE(?, -1))`,
-		set.ID, set.VaultMediaID, nullableOptionalInt(set.SeasonNumber),
-		nullableOptionalInt(set.EpisodeNumber)).Scan(&crossing)
+// cannot be staged as a member, so they are outside both counts.
+func vaultSetMemberCounts(ctx context.Context, tx *sql.Tx, set VaultSetRecord) (total, crossing int, err error) {
+	err = tx.QueryRowContext(ctx, `
+		SELECT count(*),
+		       COALESCE(SUM(CASE
+		           WHEN vault_media_id <> ?
+		                OR COALESCE(season_number, -1) <> COALESCE(?, -1)
+		                OR COALESCE(episode_number, -1) <> COALESCE(?, -1)
+		           THEN 1 ELSE 0 END), 0)
+		  FROM audio_tracks
+		 WHERE set_id = ?`,
+		set.VaultMediaID, nullableOptionalInt(set.SeasonNumber),
+		nullableOptionalInt(set.EpisodeNumber), set.ID).Scan(&total, &crossing)
 	if err != nil {
-		return 0, fmt.Errorf("store: count crossing members of vault set %d: %w", set.ID, err)
+		return 0, 0, fmt.Errorf("store: count members of vault set %d: %w", set.ID, err)
 	}
-	return crossing, nil
+	return total, crossing, nil
 }
 
 // transitionVaultSet is the one guarded write behind TransitionVaultSet and
 // ActivateVaultSet. The caller supplies the exact predicate (from
 // vaultSetMoveClause or a narrowed source list), so each event admits only its
-// own source states. It reports moved=false for a zero-row write.
+// own source states. Entering active clears detail: it describes why the set
+// left active and is stale once the set is re-admitted. It reports moved=false
+// for a zero-row write.
 func (s *Store) transitionVaultSet(ctx context.Context, ex sqlExecer, id int64, to VaultSetState, clause string, guardArgs []any) (bool, error) {
 	assignments := "state = ?"
 	args := []any{string(to)}
 	if to == VaultSetSuperseded {
 		assignments += ", retired_at = CURRENT_TIMESTAMP"
+	}
+	if to == VaultSetActive {
+		assignments += ", detail = NULL"
 	}
 	args = append(args, id)
 	args = append(args, guardArgs...)

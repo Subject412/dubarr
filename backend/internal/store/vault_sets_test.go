@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // legalVaultSetMoves is the plan's set transition table, hand-written: the test
@@ -163,6 +164,34 @@ func TestVaultSetGuardsDeriveFromTable(t *testing.T) {
 	clause, args := vaultSetMoveClause(VaultSetState("bogus"))
 	if clause != "1 = 0" || len(args) != 0 {
 		t.Fatalf("clause for an unknown target = %q/%v, want \"1 = 0\"/none", clause, args)
+	}
+}
+
+// TestVaultSetActivationSourcesDeriveFromTable asserts the operator-only guard
+// is the table's sources for active minus the exported transition's sources,
+// rather than a second hard-coded list. It also pins the one edge that
+// difference leaves today: needs_attention.
+func TestVaultSetActivationSourcesDeriveFromTable(t *testing.T) {
+	admitted := make(map[VaultSetState]bool)
+	for _, from := range vaultSetTransitionSources(VaultSetActive) {
+		admitted[from] = true
+	}
+	var want []VaultSetState
+	for _, from := range vaultSetSources(VaultSetActive) {
+		if !admitted[from] {
+			want = append(want, from)
+		}
+	}
+	if got := vaultSetActivationSources(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("vaultSetActivationSources() = %v, want %v (table minus transition)", got, want)
+	}
+	if !reflect.DeepEqual(want, []VaultSetState{VaultSetNeedsAttention}) {
+		t.Fatalf("operator-only sources = %v, want exactly needs_attention", want)
+	}
+
+	clause, args := vaultSetStateClause(vaultSetActivationSources())
+	if clause != "state IN (?)" || len(args) != 1 || args[0] != any(string(VaultSetNeedsAttention)) {
+		t.Fatalf("activation clause = %q/%v, want state IN (?)/[needs_attention]", clause, args)
 	}
 }
 
@@ -469,12 +498,34 @@ func TestActivateVaultSet(t *testing.T) {
 		t.Error("ActivateVaultSet(upgrade-proven) succeeded, want a P4a refusal")
 	}
 
+	// Detail records why the set left active; re-admission clears it in the
+	// same guarded UPDATE.
+	if _, err := st.DB.Exec(`UPDATE vault_sets SET detail = 'mixed group' WHERE id = ?`, ok.ID); err != nil {
+		t.Fatalf("seed detail: %v", err)
+	}
+
 	moved, err := st.ActivateVaultSet(ctx, ok.ID, VaultSetActivationEvidence{Kind: VaultSetActivationMembersReconciled})
 	if err != nil || !moved {
 		t.Fatalf("ActivateVaultSet(satisfied) = %v/%v, want true/nil", moved, err)
 	}
 	if after, _, _ := st.VaultSetByID(ctx, ok.ID); after.State != VaultSetActive {
 		t.Errorf("state after activation = %q, want active", after.State)
+	}
+	if after, _, _ := st.VaultSetByID(ctx, ok.ID); after.Detail != "" {
+		t.Errorf("detail after activation = %q, want cleared", after.Detail)
+	}
+
+	// A needs_attention set with no members has nothing to reconcile: the
+	// evidence check would be vacuous, so activation is refused.
+	empty := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "activate-empty", VaultMediaID: mediaID,
+	})
+	forceVaultSetState(t, st, empty.ID, VaultSetNeedsAttention)
+	if moved, err := st.ActivateVaultSet(ctx, empty.ID, VaultSetActivationEvidence{Kind: VaultSetActivationMembersReconciled}); err == nil || moved {
+		t.Errorf("ActivateVaultSet(no members) = %v/%v, want false/error", moved, err)
+	}
+	if after, _, _ := st.VaultSetByID(ctx, empty.ID); after.State != VaultSetNeedsAttention {
+		t.Errorf("state after empty activation = %q, want needs_attention", after.State)
 	}
 
 	// A crossing set: one member is on another title, so evidence is refused.
@@ -578,6 +629,28 @@ func TestVaultSetMemberOwner(t *testing.T) {
 		t.Errorf("VaultSetMemberOwner(free key) = %v/%v, want false/nil", found, err)
 	}
 
+	// The common movie key is NULL/NULL: a movie member is found by a NULL key
+	// and a season key must not fall through to it.
+	movieMediaID := newVaultMedia(t, st.DB, "Owner Movie", "/vault/OwnerMovie")
+	movie := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "owner-movie", VaultMediaID: movieMediaID,
+	})
+	insertVaultSetMember(t, st, movie.ID, movieMediaID, nil, nil, "pl", "dubbing")
+
+	movieKey := VaultSetMemberKey{VaultMediaID: movieMediaID, LangISO2: "pl", Variant: "dubbing"}
+	owner, found, err = st.VaultSetMemberOwner(ctx, movieKey)
+	if err != nil || !found {
+		t.Fatalf("VaultSetMemberOwner(NULL/NULL movie key) = %v/%v, want found", found, err)
+	}
+	if owner.ID != movie.ID {
+		t.Errorf("movie owner id = %d, want %d", owner.ID, movie.ID)
+	}
+	seasonOne := 1
+	movieKey.SeasonNumber = &seasonOne
+	if _, found, err := st.VaultSetMemberOwner(ctx, movieKey); err != nil || found {
+		t.Errorf("VaultSetMemberOwner(season=1 over a NULL member) = %v/%v, want false/nil", found, err)
+	}
+
 	err = VaultSetMemberExistsError(
 		VaultSetMemberKey{LangISO2: "pl", Variant: "dubbing"}, active.ID)
 	if !errors.Is(err, ErrVaultSetMemberExists) {
@@ -655,5 +728,83 @@ func TestVaultSetMembersAndTrackSetID(t *testing.T) {
 	}
 	if len(listing) != 1 || listing[0].SetID != set.ID {
 		t.Errorf("ListVaultTracks SetID = %+v, want %d", listing, set.ID)
+	}
+}
+
+// TestActivateVaultSetTransactionRefusesCrossingAttach proves the evidence
+// count and the state write share one transaction. A second connection holds an
+// uncommitted crossing member while ActivateVaultSet counts. Two separate
+// autocommit statements (the old shape) would let that member commit between
+// them and still move the set to active; the transaction instead fails its
+// stale-snapshot write. Either outcome is accepted as long as the set never
+// becomes active while the crossing member is attached.
+func TestActivateVaultSetTransactionRefusesCrossingAttach(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	// A second handle owns a separate connection pool, so its write is a real
+	// concurrent connection rather than a serialized one from st's pool.
+	other, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open second handle: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Activation TX", "/vault/ActivationTX")
+	crossMediaID := newVaultMedia(t, st.DB, "Activation TX Other", "/vault/ActivationTXOther")
+	season, episode := 1, 3
+	set := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "activate-tx", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode,
+	})
+	forceVaultSetState(t, st, set.ID, VaultSetNeedsAttention)
+	insertVaultSetMember(t, st, set.ID, mediaID, &season, &episode, "pl", "dubbing")
+
+	conn, err := other.DB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("second connection: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("begin immediate on second connection: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO audio_tracks
+		    (vault_media_id, season_number, episode_number, group_uuid, lang_iso2,
+		     variant, file_path, sha256, codec, channels, channel_count, set_id)
+		VALUES (?, ?, ?, 'activate-tx-other', 'en', 'standard',
+		        '/vault/activate-tx-other.mka', 'sha-activate-tx-other',
+		        'eac3', '2.0', 2, ?)`,
+		crossMediaID, season, episode, set.ID); err != nil {
+		t.Fatalf("uncommitted crossing member: %v", err)
+	}
+
+	// Release the write lock while ActivateVaultSet is blocked on its guarded
+	// UPDATE, so the attach commits after the evidence count.
+	committed := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_, err := conn.ExecContext(context.Background(), "COMMIT")
+		committed <- err
+	}()
+
+	moved, activateErr := st.ActivateVaultSet(ctx, set.ID,
+		VaultSetActivationEvidence{Kind: VaultSetActivationMembersReconciled})
+	if err := <-committed; err != nil {
+		t.Fatalf("commit crossing attach: %v", err)
+	}
+	if moved {
+		t.Fatalf("ActivateVaultSet moved to active with a crossing member attached (err=%v)", activateErr)
+	}
+	after, ok, err := st.VaultSetByID(ctx, set.ID)
+	if err != nil || !ok {
+		t.Fatalf("VaultSetByID(%d) = %v/%v", set.ID, ok, err)
+	}
+	if after.State != VaultSetNeedsAttention {
+		t.Errorf("state after a concurrent crossing attach = %q, want needs_attention", after.State)
 	}
 }

@@ -254,9 +254,16 @@ re-extract/replacement is the only way an old row gets the measured number.
   `w.measureAudioLength(h.ctx, captured[0].Path)` and assert
   `abs(captured[0].Duration - measured) <= time.Millisecond` and `measured` is
   within 100 ms of `aacFixtureLength`.
-- Probe the staged file and assert its `info.Duration` differs from `measured`
-  by >100 ms (the fixture guard; locally 5.97 s vs 5.01 s). Today
-  `captured[0].Duration == info.Duration`, so the first assertion is red.
+- Probe the staged file and log the estimate gap (locally 5.97 s vs 5.01 s);
+  the distinction is not required here. Today `captured[0].Duration ==
+  info.Duration`, so the measured assertion is red.
+
+`TestStagedTrackDurationPrefersTheMeasuredLength` (in `extract_test.go`, the
+portable proof)
+- Pure unit test on `stagedTrackDuration`: the measured span and the probe
+  estimate are a full second apart by construction; source `packets` returns the
+  measured value, source `probe` keeps the estimate (degraded measurement). No
+  ffprobe behaviour is relied on.
 
 `TestWireExtractRecordsTheMeasuredVaultDuration` (in `wiring_test.go`, the
 acceptance test for "the vault row")
@@ -272,13 +279,11 @@ acceptance test for "the vault row")
 - Test-local ffprobe helpers: `formatDurationMS` (`-show_entries format=duration`)
   and `packetSpanMS` (`-select_streams a:0 -show_entries packet=pts_time,duration_time`,
   `max(pts+dur) − min(pts)`). Assert:
-  - `abs(packetSpanMS - formatDurationMS) > 100` or `t.Fatalf("fixture no longer
-    distinguishes the measured length from ffprobe's estimate")`;
   - `abs(duration_ms - packetSpanMS) <= 2` (production rounds to ms);
-  - `abs(duration_ms - formatDurationMS) > 100`.
+  - `abs(packetSpanMS - formatDurationMS) <= 100` is **logged**, not failed;
+    `TestStagedTrackDurationPrefersTheMeasuredLength` carries the distinction.
 - Today `duration_ms` is the estimate (~5.97 s), so the measured comparison is
-  red; after the fix it is ~5.01 s. The fixture guard keeps the test honest if a
-  future ffmpeg makes ADTS estimates exact.
+  red; after the fix it is ~5.01 s. The estimate gap is logged, not required.
 
 ### Verification — Phase 2
 
@@ -319,8 +324,9 @@ cd backend && go test ./cmd/dubarr -run 'TestWireExtractRecordsTheMeasuredVaultD
   error text contains the tool, the version, and the donor.
 - No host package install; the apt source lives only in the image.
 - `StagedTrack.Duration` is the measured packet span when one exists; a raw-ADTS
-  extraction's `audio_tracks.duration_ms` equals that span (within 2 ms) and is
-  more than 100 ms away from ffprobe's format estimate.
+  extraction's `audio_tracks.duration_ms` equals that span (within 2 ms), and a
+  unit test injects a wrong probe estimate to prove the choice. The estimate gap
+  is logged, not required.
 - Existing extraction, vault, and wiring tests stay green; no schema, route,
   lifecycle, or ADR change.
 - `cd backend && go build ./cmd/dubarr && go test ./... && go vet ./...` green
@@ -378,9 +384,10 @@ vault hook, writer, schema, or store SQL; `cmd/dubarr/main.go`; frontend; ADRs;
   confirmation available.
 - PR CI never builds the image, so the Dockerfile change is verified by
   `dubarr-lab build` locally and by `docker-release.yml` on a tag.
-- The Phase 2 fixture relies on ffprobe's ADTS estimate staying materially
-  different from the packet span (locally 5.97 s vs 5.01 s). The test fails
-  loudly if that stops being true, rather than passing vacuously.
+- The Phase 2 end-to-end fixture's ffprobe ADTS estimate gap (locally 5.97 s vs
+  5.01 s) is logged, not required, because CI's ffmpeg may estimate differently.
+  The deterministic `TestStagedTrackDurationPrefersTheMeasuredLength` is the
+  portable proof that the probe estimate cannot leak through.
 - Existing vault rows keep the bitrate estimate; the issue's part 2 owns any
   backfill/re-extraction story.
 

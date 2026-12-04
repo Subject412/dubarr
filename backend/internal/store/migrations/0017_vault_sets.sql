@@ -140,17 +140,24 @@ UPDATE vault_sets
        detail = 'every member lost to a newer duplicate key row; kept as legacy'
  WHERE NOT EXISTS (SELECT 1 FROM audio_tracks t WHERE t.set_id = vault_sets.id);
 
--- 3b. A group spanning more than one donor job or release is a pre-existing
---     mixed set. It stays active and untouched; the report names it.
+-- 3b. A group spanning more than one donor job or release, or more than one
+--     title or episode, is a pre-existing mixed set. It stays active and
+--     untouched; the report names it.
 INSERT INTO vault_set_conflicts
     (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
 SELECT 'mixed_group', s.vault_media_id, s.season_number, s.episode_number,
        s.group_uuid,
-       'pre-0017 group spans more than one donor job or release; review and re-extract'
+       'pre-0017 group spans more than one donor job, release, title or episode; review and re-extract'
   FROM vault_sets s
  WHERE (SELECT COUNT(DISTINCT COALESCE(t.import_queue_id, -1))
           FROM audio_tracks t WHERE t.group_uuid = s.group_uuid) > 1
     OR (SELECT COUNT(DISTINCT COALESCE(t.source_release_name, ''))
+          FROM audio_tracks t WHERE t.group_uuid = s.group_uuid) > 1
+    OR (SELECT COUNT(DISTINCT t.vault_media_id)
+          FROM audio_tracks t WHERE t.group_uuid = s.group_uuid) > 1
+    OR (SELECT COUNT(DISTINCT COALESCE(t.season_number, -1))
+          FROM audio_tracks t WHERE t.group_uuid = s.group_uuid) > 1
+    OR (SELECT COUNT(DISTINCT COALESCE(t.episode_number, -1))
           FROM audio_tracks t WHERE t.group_uuid = s.group_uuid) > 1;
 
 -- 3c. Every row step 2 detached is a duplicate member.

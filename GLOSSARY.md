@@ -23,7 +23,7 @@ The historical `group_uuid` term for the tracks extracted from one donor file. T
 _Avoid_: using it as the replacement unit
 
 **Vault Set**:
-All tracks extracted from one donor file, as one lifecycle unit: one donor, one group, one state. A set is replaced as a whole — supplied members move to the new set, unsupplied members are retired to the Vault Trash — and at most one member exists per media, language and variant across every set. The database key is `set_id`; `group_uuid` remains the ingest provenance (ADR-0028).
+All tracks extracted from one donor file, as one lifecycle unit: one donor, one group, one state. A set is replaced as a whole — supplied members move to the new set, unsupplied members are retired to the Vault Trash — and at most one member exists per media, season, episode, language and variant across every set. The database key is `set_id`; `group_uuid` remains the ingest provenance (ADR-0028).
 _Avoid_: donor group (that is the historical `group_uuid` term), batch
 
 **Watch Folder**:

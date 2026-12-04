@@ -191,6 +191,46 @@ func TestRetireVaultTrackRefusesAMemberMovedToAnotherSet(t *testing.T) {
 	}
 }
 
+// TestRetirementExistsByTrashPath proves the lookup that settles an ambiguous
+// commit is keyed by the audit's trash path, which is unique to one attempt.
+func TestRetirementExistsByTrashPath(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID, setID, trackID, sha := seedRetirementMember(t, st, "pl", "standard")
+	const trash = ".trash/20261204T120000Z-1-deadbeef-Retire.pl.mka"
+
+	exists, err := st.RetirementExistsByTrashPath(ctx, trash)
+	if err != nil {
+		t.Fatalf("RetirementExistsByTrashPath(before): %v", err)
+	}
+	if exists {
+		t.Fatal("RetirementExistsByTrashPath(before) = true, want false")
+	}
+
+	if err := st.RetireVaultTrack(ctx, VaultRetirementRecord{
+		SetID: setID, TrackID: trackID, VaultMediaID: mediaID,
+		LangISO2: "pl", Variant: "standard",
+		FilePath: "Retire.pl.mka", TrashPath: trash,
+		SHA256: sha, Reason: "operator removed the set",
+	}); err != nil {
+		t.Fatalf("RetireVaultTrack: %v", err)
+	}
+
+	exists, err = st.RetirementExistsByTrashPath(ctx, trash)
+	if err != nil || !exists {
+		t.Fatalf("RetirementExistsByTrashPath(after) = (%v, %v), want (true, nil)", exists, err)
+	}
+	exists, err = st.RetirementExistsByTrashPath(ctx, ".trash/another-attempt.mka")
+	if err != nil || exists {
+		t.Fatalf("RetirementExistsByTrashPath(other) = (%v, %v), want (false, nil)", exists, err)
+	}
+}
+
 func assertRetirementRefused(t *testing.T, st *Store, trackID int64) {
 	t.Helper()
 	var audits, tracks int

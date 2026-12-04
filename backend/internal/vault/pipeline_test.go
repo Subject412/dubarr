@@ -1971,6 +1971,130 @@ func TestRetireTrackReconcilesACommitErrorThatLanded(t *testing.T) {
 	}
 }
 
+var (
+	errRetirementDBDown = errors.New("retirement transaction is down")
+	errMemberReadDown   = errors.New("member re-read is down")
+)
+
+// unprovableRetirementRecorder fails the transaction and then fails the member
+// re-read, leaving the outcome beyond proof. The audit lookup still succeeds but
+// reports no row, which by itself cannot compensate for the unreadable member.
+type unprovableRetirementRecorder struct {
+	Recorder
+	retired bool
+}
+
+func (u *unprovableRetirementRecorder) RetireVaultTrack(context.Context, store.VaultRetirementRecord) error {
+	u.retired = true
+	return errRetirementDBDown
+}
+
+func (u *unprovableRetirementRecorder) VaultTrackByID(ctx context.Context, id int64) (store.VaultTrackRecord, bool, error) {
+	if u.retired {
+		return store.VaultTrackRecord{}, false, errMemberReadDown
+	}
+	return u.Recorder.VaultTrackByID(ctx, id)
+}
+
+// TestRetireTrackKeepsBothCopiesWhenTheOutcomeIsUnprovable proves that a failed
+// transaction whose member row cannot be read keeps the original and the trash
+// link, so the operator has both paths, and that the error names both causes.
+func TestRetireTrackKeepsBothCopiesWhenTheOutcomeIsUnprovable(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	content := []byte("the member whose fate is unknown")
+	old := h.archiveInSet(t, setID, "pol", 1, content)
+
+	writer, err := New(Dependencies{
+		Store:    &unprovableRetirementRecorder{Recorder: h.db},
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = writer.RetireTrack(h.ctx, old.ID, "operator removed it", "alice")
+	if !errors.Is(err, errRetirementDBDown) || !errors.Is(err, errMemberReadDown) {
+		t.Fatalf("RetireTrack(unprovable) = %v, want both causes", err)
+	}
+	if _, statErr := os.Stat(old.Path); statErr != nil {
+		t.Errorf("original removed despite an unprovable outcome: %v", statErr)
+	}
+	files := trashFiles(t, h.vault)
+	if len(files) != 1 {
+		t.Fatalf("trash files = %v, want the kept link", files)
+	}
+	got, readErr := os.ReadFile(filepath.Join(h.vault, ".trash", files[0]))
+	if readErr != nil || !bytes.Equal(got, content) {
+		t.Fatalf("trash file = %q (err %v), want the kept bytes", got, readErr)
+	}
+	if h.retirementCount(t) != 0 || h.trackCount(t) != 1 {
+		t.Errorf("rows = (%d retirements, %d tracks), want (0, 1)",
+			h.retirementCount(t), h.trackCount(t))
+	}
+}
+
+// concurrentRetireRecorder applies the retirement, then finishes the original
+// unlink the way a concurrent retirement of the same track would, and reports a
+// commit-style error as if its own commit had failed.
+type concurrentRetireRecorder struct {
+	Recorder
+	original string
+}
+
+func (c concurrentRetireRecorder) RetireVaultTrack(ctx context.Context, rec store.VaultRetirementRecord) error {
+	if err := c.Recorder.RetireVaultTrack(ctx, rec); err != nil {
+		return err
+	}
+	if err := os.Remove(c.original); err != nil {
+		return err
+	}
+	return errors.New("store: commit vault retirement of track: database is locked")
+}
+
+// TestRetireTrackSettlesAConcurrentRetirementByItsAudit proves the audit row,
+// not the missing member, decides an ambiguous commit: the original is already
+// gone, but the committed audit keeps the trash link and the retirement must not
+// surface as ErrRetirementCleanup.
+func TestRetireTrackSettlesAConcurrentRetirementByItsAudit(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	content := []byte("the bytes already safe in the trash")
+	old := h.archiveInSet(t, setID, "pol", 1, content)
+
+	writer, err := New(Dependencies{
+		Store:    concurrentRetireRecorder{Recorder: h.db, original: old.Path},
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = writer.RetireTrack(h.ctx, old.ID, "operator removed it", "alice")
+	if errors.Is(err, ErrRetirementCleanup) {
+		t.Fatalf("RetireTrack returned ErrRetirementCleanup for an audit-proven retirement: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("RetireTrack(concurrent retirement) = %v, want the audit to prove success", err)
+	}
+
+	audit := h.onlyRetirementAudit(t)
+	trashPath := filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))
+	got, readErr := os.ReadFile(trashPath)
+	if readErr != nil || !bytes.Equal(got, content) {
+		t.Fatalf("trash file = %q (err %v), want the retired bytes kept", got, readErr)
+	}
+	if _, statErr := os.Stat(old.Path); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("original still exists after the concurrent unlink: %v", statErr)
+	}
+	if h.trackCount(t) != 0 {
+		t.Errorf("audio_tracks rows = %d, want 0", h.trackCount(t))
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetSuperseded) {
+		t.Errorf("set state = %q, want superseded", state)
+	}
+}
+
 // cancellingRetirementRecorder applies the retirement and then cancels the
 // request, standing in for a client that disconnects right after commit.
 type cancellingRetirementRecorder struct {

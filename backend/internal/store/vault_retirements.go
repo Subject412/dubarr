@@ -123,6 +123,25 @@ func (s *Store) RetireVaultTrack(ctx context.Context, rec VaultRetirementRecord)
 	return nil
 }
 
+// RetirementExistsByTrashPath reports whether an audit row already records a
+// move to trashRel. A retirement's trash path is unique to that attempt, so this
+// read settles an ambiguous commit by the audit the transaction itself wrote,
+// rather than by the member row it deleted: a concurrent retirement of the same
+// track deletes the member without writing this caller's audit, so an absent
+// member row alone cannot prove which retirement won.
+func (s *Store) RetirementExistsByTrashPath(ctx context.Context, trashRel string) (bool, error) {
+	if strings.TrimSpace(trashRel) == "" {
+		return false, errors.New("store: a retirement lookup needs a trash path")
+	}
+	var exists bool
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM vault_retirements WHERE trash_path = ?)`, trashRel).
+		Scan(&exists); err != nil {
+		return false, fmt.Errorf("store: look up retirement by trash path %q: %w", trashRel, err)
+	}
+	return exists, nil
+}
+
 // validateRetirementPath requires a vault-relative path that does not escape
 // the vault. It mirrors validateReplacementPath rather than sharing it, so the
 // two audit shapes can name their own field in the error.

@@ -448,10 +448,22 @@ Files: `backend/internal/store/vault_retirements.go` (new),
 `RetireTrack` verifies the stored identity/digest, hard-links or moves the file
 to `.trash/` using `naming.TrashPath`, inserts the `vault_retirements` row and
 deletes the `audio_tracks` row in one DB transaction, then removes the original
-destination. On a DB failure the trash link is removed and the original stays.
-If the retired row was the set's last member, `TransitionVaultSet` moves the set
-to `superseded`. Nothing is purged.
+destination. A rolled-back DB failure removes the trash link and keeps the
+original; a landed-but-unproven commit keeps the link and finishes the unlink if
+the original still exists. If the retired row was the set's last member,
+`TransitionVaultSet` moves the set to `superseded`. Nothing is purged.
 Exit: `cd backend && go test ./internal/vault ./internal/store -run 'Retire|VaultSet'`.
+
+**Known gap (P3), follow-up work.** The order is commit → unlink → power loss:
+the audit insert + row delete commit under WAL `synchronous=NORMAL`, then the
+original is unlinked and its directory fsynced. A power loss after the unlink,
+while the WAL commit frame is not durable, rolls the commit back. The
+`audio_tracks` row returns, the file is gone from its path, and the bytes remain
+only in `.trash` with no audit row. The window is narrow and the bytes are never
+lost. Intended fix, not silently dropped: a boot reconciliation that matches a
+missing original against a `.trash` file by the stored digest (restore it or
+re-record the audit), or the prepared→committed pattern `vault_replacements`
+already uses if a new migration is acceptable.
 
 ### P4a — writer and reconciliation move a row between sets
 

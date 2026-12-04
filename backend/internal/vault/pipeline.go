@@ -42,6 +42,10 @@ var (
 	// request's media, language, variant or season/episode — or that the track
 	// no longer exists. Nothing is changed.
 	ErrIdentityMismatch = errors.New("vault: replacement identity does not match")
+	// ErrRetirementCleanup reports that a retirement was recorded and its bytes
+	// are safe in the Vault Trash, but the original destination could not be
+	// unlinked. The retirement itself stands.
+	ErrRetirementCleanup = errors.New("vault: retirement committed but the original could not be removed")
 )
 
 // Recorder persists vault entries and replacement audits. *store.Store
@@ -55,6 +59,12 @@ type Recorder interface {
 	// state, so a new archive is refused before its file is copied instead of
 	// colliding with the unique member index afterwards (ADR-0028).
 	VaultSetMemberOwner(ctx context.Context, key store.VaultSetMemberKey) (store.VaultSetRecord, bool, error)
+	VaultSetByID(ctx context.Context, id int64) (store.VaultSetRecord, bool, error)
+	TransitionVaultSet(ctx context.Context, id int64, to store.VaultSetState) (bool, error)
+	// RetireVaultTrack writes the retirement audit and deletes the member row in
+	// one transaction (ADR-0028). The caller has already linked the file into
+	// the Vault Trash and removes it again if this returns an error.
+	RetireVaultTrack(ctx context.Context, rec store.VaultRetirementRecord) error
 	CreateVaultReplacement(ctx context.Context, rec store.VaultReplacementRecord) (int64, error)
 	ListPreparedVaultReplacements(ctx context.Context) ([]store.VaultReplacementRecord, error)
 	FinishVaultReplacement(ctx context.Context, id int64, status store.VaultReplacementStatus, detail string, finishedAt time.Time) error
@@ -643,6 +653,173 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	}
 	_ = os.Remove(filepath.Dir(staged))
 	return entry, nil
+}
+
+// RetireTrack moves one Vault Set member to the Vault Trash and deletes its
+// audio_tracks row (ADR-0015, ADR-0028). It refuses before touching anything
+// when the stored file no longer carries the recorded digest, when the reason is
+// blank, or when the track or its set no longer exists. The old bytes are
+// hard-linked into .trash first; the audit row and the member delete commit
+// together; only then is the original destination unlinked. A DB failure
+// removes the trash link and leaves the original in place.
+//
+// The set is moved to superseded after the member delete when the retirement
+// drained it. TransitionVaultSet derives that guard from the set transition
+// table and refuses while another member remains (ErrVaultSetNotEmpty), so a
+// non-last retirement leaves the set active. A set-transition failure is logged
+// and does not undo the retirement: the audit row already proves it.
+func (w *Writer) RetireTrack(ctx context.Context, trackID int64, reason, actor string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return fmt.Errorf("%w: track %d", store.ErrVaultRetirementReasonRequired, trackID)
+	}
+	vaultDir, _, err := w.storagePaths(ctx)
+	if err != nil {
+		return err
+	}
+
+	track, found, err := w.store.VaultTrackByID(ctx, trackID)
+	if err != nil {
+		return fmt.Errorf("vault: read retirement target %d: %w", trackID, err)
+	}
+	if !found {
+		return fmt.Errorf("%w: track %d does not exist", ErrIdentityMismatch, trackID)
+	}
+	if track.SetID > 0 {
+		if _, found, err := w.store.VaultSetByID(ctx, track.SetID); err != nil {
+			return fmt.Errorf("vault: read retirement set %d: %w", track.SetID, err)
+		} else if !found {
+			return fmt.Errorf("%w: track %d names unknown set %d",
+				ErrIdentityMismatch, trackID, track.SetID)
+		}
+	}
+
+	finalPath, err := resolveStoredTrackPath(vaultDir, track.FilePath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(finalPath)
+	if err != nil {
+		return fmt.Errorf("%w: stored file %s: %v", ErrIdentityMismatch, finalPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: stored path %s is not a regular file", ErrIdentityMismatch, finalPath)
+	}
+	digest, err := fileSHA256(finalPath)
+	if err != nil {
+		return fmt.Errorf("vault: hash retirement target %s: %w", finalPath, err)
+	}
+	if digest != track.SHA256 {
+		return fmt.Errorf("%w: stored file %s is sha256 %s, not the recorded %s",
+			ErrIdentityMismatch, finalPath, digest, track.SHA256)
+	}
+	fileRel, err := filepath.Rel(vaultDir, finalPath)
+	if err != nil {
+		return fmt.Errorf("%w: stored path %q: %v", ErrIdentityMismatch, track.FilePath, err)
+	}
+
+	trashRel, err := naming.TrashPath(track.ID, track.SHA256, filepath.Base(finalPath), w.nowUTC())
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	trashDir := filepath.Join(vaultDir, filepath.Dir(filepath.FromSlash(trashRel)))
+	if err := os.MkdirAll(trashDir, 0o700); err != nil {
+		return fmt.Errorf("vault: create trash folder %s: %w", trashDir, err)
+	}
+	if err := os.Chmod(trashDir, 0o700); err != nil {
+		return fmt.Errorf("vault: secure trash folder %s: %w", trashDir, err)
+	}
+	resolvedTrashDir, err := filepath.EvalSymlinks(trashDir)
+	if err != nil {
+		return fmt.Errorf("vault: resolve trash folder %s: %w", trashDir, err)
+	}
+	if !within(vaultDir, resolvedTrashDir) {
+		return fmt.Errorf("%w: trash folder %q resolves to %s, outside %s",
+			ErrInvalidRequest, trashRel, resolvedTrashDir, vaultDir)
+	}
+	trashPath := filepath.Join(resolvedTrashDir, filepath.Base(filepath.FromSlash(trashRel)))
+
+	// One lock spans the free check, the link and the identity re-check, so a
+	// concurrent replacement cannot swap the destination between the digest
+	// proof and the link this retirement captures.
+	w.mu.Lock()
+	current, statErr := os.Stat(finalPath)
+	if statErr != nil || !os.SameFile(info, current) ||
+		current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
+		w.mu.Unlock()
+		if statErr != nil {
+			return fmt.Errorf("%w: stored file %s changed before retirement: %v",
+				ErrIdentityMismatch, finalPath, statErr)
+		}
+		return fmt.Errorf("%w: stored file %s changed before retirement", ErrIdentityMismatch, finalPath)
+	}
+	if err := checkDestinationFree(trashPath); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	if err := w.linkFile(finalPath, trashPath); err != nil {
+		w.mu.Unlock()
+		return fmt.Errorf("vault: link retirement target %s into %s: %w", finalPath, trashPath, err)
+	}
+	if err := syncDir(resolvedTrashDir); err != nil {
+		w.mu.Unlock()
+		_ = os.Remove(trashPath)
+		return fmt.Errorf("vault: fsync trash folder %s: %w", resolvedTrashDir, err)
+	}
+	w.mu.Unlock()
+
+	rec := store.VaultRetirementRecord{
+		SetID:         track.SetID,
+		TrackID:       track.ID,
+		VaultMediaID:  track.VaultMediaID,
+		SeasonNumber:  track.SeasonNumber,
+		EpisodeNumber: track.EpisodeNumber,
+		LangISO2:      track.LangISO2,
+		Variant:       track.Variant,
+		FilePath:      fileRel,
+		TrashPath:     trashRel,
+		SHA256:        track.SHA256,
+		Reason:        reason,
+		Actor:         strings.TrimSpace(actor),
+		RetiredAt:     w.nowUTC(),
+	}
+	if err := w.store.RetireVaultTrack(ctx, rec); err != nil {
+		// The DB transaction rolled back: the member row is still there, so the
+		// original must stay and the link we created must go. The link is ours
+		// (the free check and the link were under one lock), so removing it is
+		// safe.
+		if rmErr := os.Remove(trashPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			slog.Warn("vault: could not remove the trash link after a refused retirement",
+				"track", trackID, "trash", trashPath, "error", rmErr)
+		} else {
+			_ = syncDir(resolvedTrashDir)
+		}
+		return fmt.Errorf("vault: record retirement of track %d (nothing was deleted): %w", trackID, err)
+	}
+
+	// The audit and the member delete are durable, so only now may the original
+	// name go. The bytes survive through the trash link either way.
+	w.mu.Lock()
+	removeErr := os.Remove(finalPath)
+	if removeErr == nil {
+		removeErr = syncDir(filepath.Dir(finalPath))
+	}
+	w.mu.Unlock()
+	if removeErr != nil {
+		return fmt.Errorf("%w: track %d: %v", ErrRetirementCleanup, trackID, removeErr)
+	}
+
+	if track.SetID > 0 {
+		// Only a drained set may become superseded (the transition table guards
+		// it), so a non-last retirement is a normal ErrVaultSetNotEmpty, not a
+		// failure. Any other error is logged: the retirement is already durable.
+		if _, err := w.store.TransitionVaultSet(ctx, track.SetID, store.VaultSetSuperseded); err != nil &&
+			!errors.Is(err, store.ErrVaultSetNotEmpty) {
+			slog.Warn("vault: retired a member but could not move a drained set to superseded",
+				"track", trackID, "set", track.SetID, "error", err)
+		}
+	}
+	return nil
 }
 
 // abortReplacement compensates a failure after the audit row exists. It never

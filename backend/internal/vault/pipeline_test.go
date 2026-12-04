@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1642,5 +1643,279 @@ func TestVaultTracksForTargetKeepsOnlyActiveSetMembers(t *testing.T) {
 	}
 	if got, err := h.db.VaultTracksForTarget(h.ctx, otherCacheID); err != nil || len(got) != 0 {
 		t.Fatalf("candidates of a mixed-group detached row = %+v/%v, want none", got, err)
+	}
+}
+
+// archiveInSet writes one track into an existing set with the given language.
+func (h *harness) archiveInSet(t *testing.T, setID int64, lang string, stageID int64, content []byte) *Entry {
+	t.Helper()
+	staged := h.stage(stageID, "retire-"+lang+".1.mka", content)
+	req := baseRequest(staged)
+	req.SetID = setID
+	req.Language = lang
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("archive %s member into set %d: %v", lang, setID, err)
+	}
+	return entry
+}
+
+type retirementAuditRow struct {
+	SetID        int64
+	TrackID      sql.NullInt64
+	VaultMediaID int64
+	LangISO2     string
+	Variant      string
+	FilePath     string
+	TrashPath    string
+	SHA256       string
+	Reason       string
+	Actor        string
+	RetiredAt    string
+}
+
+func (h *harness) onlyRetirementAudit(t *testing.T) retirementAuditRow {
+	t.Helper()
+	var row retirementAuditRow
+	var count int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_retirements`).Scan(&count); err != nil {
+		t.Fatalf("count vault_retirements: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("vault_retirements rows = %d, want 1", count)
+	}
+	if err := h.db.DB.QueryRow(`
+		SELECT COALESCE(set_id, 0), track_id, vault_media_id, lang_iso2, variant,
+		       file_path, trash_path, sha256, reason, COALESCE(actor, ''),
+		       CAST(retired_at AS TEXT)
+		  FROM vault_retirements`).
+		Scan(&row.SetID, &row.TrackID, &row.VaultMediaID, &row.LangISO2, &row.Variant,
+			&row.FilePath, &row.TrashPath, &row.SHA256, &row.Reason, &row.Actor,
+			&row.RetiredAt); err != nil {
+		t.Fatalf("read vault_retirements: %v", err)
+	}
+	return row
+}
+
+func (h *harness) setState(t *testing.T, id int64) string {
+	t.Helper()
+	var state string
+	if err := h.db.DB.QueryRow(`SELECT state FROM vault_sets WHERE id = ?`, id).Scan(&state); err != nil {
+		t.Fatalf("read set %d state: %v", id, err)
+	}
+	return state
+}
+
+func (h *harness) trackCount(t *testing.T) int {
+	t.Helper()
+	var count int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM audio_tracks`).Scan(&count); err != nil {
+		t.Fatalf("count audio_tracks: %v", err)
+	}
+	return count
+}
+
+func (h *harness) retirementCount(t *testing.T) int {
+	t.Helper()
+	var count int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_retirements`).Scan(&count); err != nil {
+		t.Fatalf("count vault_retirements: %v", err)
+	}
+	return count
+}
+
+// trashFiles lists every regular file under VAULT_DIR/.trash, relative to it.
+func trashFiles(t *testing.T, vaultDir string) []string {
+	t.Helper()
+	root := filepath.Join(vaultDir, ".trash")
+	var out []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		out = append(out, rel)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk trash: %v", err)
+	}
+	return out
+}
+
+// TestRetireTrackMovesMemberToTrashAndWritesAudit covers the last-member path:
+// the file is in .trash, the original is gone, the audit row is complete, the
+// member row is gone and the drained set is superseded.
+func TestRetireTrackMovesMemberToTrashAndWritesAudit(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	content := []byte("the polish dub being retired")
+	old := h.archiveInSet(t, setID, "pol", 1, content)
+
+	if err := h.writer.RetireTrack(h.ctx, old.ID, "the replacement set does not supply Polish", "alice"); err != nil {
+		t.Fatalf("RetireTrack: %v", err)
+	}
+	if _, err := os.Stat(old.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("original destination still exists after retirement: %v", err)
+	}
+
+	audit := h.onlyRetirementAudit(t)
+	if audit.SetID != setID || audit.TrackID.Valid || audit.LangISO2 != "pl" ||
+		audit.Variant != "standard" || audit.SHA256 != old.SHA256 ||
+		audit.Reason != "the replacement set does not supply Polish" || audit.Actor != "alice" ||
+		audit.RetiredAt == "" {
+		t.Errorf("retirement audit = %+v", audit)
+	}
+	if audit.FilePath != "Spirited Away (2001).pl.mka" || filepath.IsAbs(audit.FilePath) {
+		t.Errorf("audit file_path = %q, want the vault-relative old destination", audit.FilePath)
+	}
+	if filepath.IsAbs(audit.TrashPath) || !strings.HasPrefix(audit.TrashPath, ".trash/") {
+		t.Errorf("audit trash_path = %q, want vault-relative under .trash", audit.TrashPath)
+	}
+	trashPath := filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))
+	got, err := os.ReadFile(trashPath)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("trash file = %q (err %v), want the retired bytes", got, err)
+	}
+	if info, err := os.Stat(trashPath); err != nil || info.Mode().Perm() != 0o444 {
+		t.Errorf("trash mode = %v (err %v), want 0444", info, err)
+	}
+
+	if h.trackCount(t) != 0 {
+		t.Errorf("audio_tracks rows = %d, want 0", h.trackCount(t))
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetSuperseded) {
+		t.Errorf("set state = %q, want superseded after retiring its last member", state)
+	}
+}
+
+// TestRetireTrackKeepsTheSetActiveWhenAnotherMemberRemains proves the
+// superseded transition is refused while a member survives.
+func TestRetireTrackKeepsTheSetActiveWhenAnotherMemberRemains(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	pl := h.archiveInSet(t, setID, "pol", 1, []byte("polish member"))
+	en := h.archiveInSet(t, setID, "eng", 2, []byte("english member"))
+
+	if err := h.writer.RetireTrack(h.ctx, pl.ID, "drop the Polish member", "alice"); err != nil {
+		t.Fatalf("RetireTrack: %v", err)
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetActive) {
+		t.Errorf("set state = %q, want active while the English member remains", state)
+	}
+	if _, err := os.Stat(en.Path); err != nil {
+		t.Errorf("surviving member file missing: %v", err)
+	}
+	if h.trackCount(t) != 1 || h.retirementCount(t) != 1 {
+		t.Errorf("rows = (%d tracks, %d retirements), want (1, 1)", h.trackCount(t), h.retirementCount(t))
+	}
+}
+
+// TestRetireTrackRefusesDigestMismatch proves a changed file is never retired:
+// nothing moves and no audit row is written.
+func TestRetireTrackRefusesDigestMismatch(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	old := h.archiveInSet(t, setID, "pol", 1, []byte("the recorded bytes"))
+	if err := os.Chmod(old.Path, 0o644); err != nil {
+		t.Fatalf("chmod vault file: %v", err)
+	}
+	if err := os.WriteFile(old.Path, []byte("different bytes on disk"), 0o644); err != nil {
+		t.Fatalf("tamper vault file: %v", err)
+	}
+
+	err := h.writer.RetireTrack(h.ctx, old.ID, "operator removed it", "alice")
+	if !errors.Is(err, ErrIdentityMismatch) {
+		t.Fatalf("RetireTrack(changed digest) = %v, want ErrIdentityMismatch", err)
+	}
+	if _, err := os.Stat(old.Path); err != nil {
+		t.Errorf("original removed despite a digest mismatch: %v", err)
+	}
+	if files := trashFiles(t, h.vault); len(files) != 0 {
+		t.Errorf("trash files after a refused retirement = %v, want none", files)
+	}
+	if h.retirementCount(t) != 0 || h.trackCount(t) != 1 {
+		t.Errorf("rows = (%d retirements, %d tracks), want (0, 1)",
+			h.retirementCount(t), h.trackCount(t))
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetActive) {
+		t.Errorf("set state = %q, want active", state)
+	}
+}
+
+// TestRetireTrackRefusesBlankReason proves the reason is required before the
+// file moves.
+func TestRetireTrackRefusesBlankReason(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	old := h.archiveInSet(t, setID, "pol", 1, []byte("still a member"))
+
+	err := h.writer.RetireTrack(h.ctx, old.ID, "   ", "alice")
+	if !errors.Is(err, store.ErrVaultRetirementReasonRequired) {
+		t.Fatalf("RetireTrack(blank reason) = %v, want ErrVaultRetirementReasonRequired", err)
+	}
+	if _, err := os.Stat(old.Path); err != nil {
+		t.Errorf("original removed despite a blank reason: %v", err)
+	}
+	if files := trashFiles(t, h.vault); len(files) != 0 {
+		t.Errorf("trash files after a blank reason = %v, want none", files)
+	}
+	if h.retirementCount(t) != 0 || h.trackCount(t) != 1 {
+		t.Errorf("rows = (%d retirements, %d tracks), want (0, 1)",
+			h.retirementCount(t), h.trackCount(t))
+	}
+}
+
+// failingRetirementRecorder refuses the DB transaction so the pipeline's
+// filesystem compensation can be observed.
+type failingRetirementRecorder struct {
+	Recorder
+	err error
+}
+
+func (f failingRetirementRecorder) RetireVaultTrack(context.Context, store.VaultRetirementRecord) error {
+	return f.err
+}
+
+// TestRetireTrackRemovesTheTrashLinkWhenTheDBFails proves the original stays
+// and no trash link is left behind when the audit/member transaction fails.
+func TestRetireTrackRemovesTheTrashLinkWhenTheDBFails(t *testing.T) {
+	h := newHarness(t)
+	setID := h.newArchiveSet(movieMedia())
+	old := h.archiveInSet(t, setID, "pol", 1, []byte("the member that stays"))
+
+	writer, err := New(Dependencies{
+		Store:    failingRetirementRecorder{Recorder: h.db, err: errors.New("db is down")},
+		Settings: h.settings,
+		DataDir:  h.data,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	err = writer.RetireTrack(h.ctx, old.ID, "operator removed it", "alice")
+	if err == nil || !strings.Contains(err.Error(), "db is down") {
+		t.Fatalf("RetireTrack(DB failure) = %v, want the DB error", err)
+	}
+	if _, err := os.Stat(old.Path); err != nil {
+		t.Errorf("original removed despite the DB failure: %v", err)
+	}
+	if files := trashFiles(t, h.vault); len(files) != 0 {
+		t.Errorf("trash files after a DB failure = %v, want none", files)
+	}
+	if h.retirementCount(t) != 0 || h.trackCount(t) != 1 {
+		t.Errorf("rows = (%d retirements, %d tracks), want (0, 1)",
+			h.retirementCount(t), h.trackCount(t))
+	}
+	if state := h.setState(t, setID); state != string(store.VaultSetActive) {
+		t.Errorf("set state = %q, want active", state)
 	}
 }

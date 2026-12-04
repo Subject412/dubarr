@@ -453,6 +453,15 @@ If the retired row was the set's last member, `TransitionVaultSet` moves the set
 to `superseded`. Nothing is purged.
 Exit: `cd backend && go test ./internal/vault ./internal/store -run 'Retire|VaultSet'`.
 
+**Known gap (P3), follow-up work.** The audit insert + row delete commit under
+WAL `synchronous=NORMAL`; a power loss before the original is unlinked can roll
+that commit back, leaving the `audio_tracks` row pointing at a removed file
+whose bytes survive only as an unrecorded `.trash` link. The window is narrow
+and the bytes are never lost. Intended fix, not silently dropped: a boot
+reconciliation that matches a missing original against a `.trash` file by the
+stored digest (restore it or re-record the audit), or the prepared→committed
+pattern `vault_replacements` already uses if a new migration is acceptable.
+
 ### P4a — writer and reconciliation move a row between sets
 
 Branch: `feat/262-set-replacement-primitives`.

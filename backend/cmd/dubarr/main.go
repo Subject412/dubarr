@@ -963,6 +963,15 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		if err != nil {
 			return err
 		}
+		// One Vault Set per extraction job (ADR-0028): every track archived from
+		// this donor joins the same set and the same group UUID, so a later
+		// replacement treats the donor's tracks as one unit. A pure replacement
+		// pass writes no new member and leaves the existing set untouched, so a
+		// set is created only when at least one track is a new archive.
+		setID, err := archiveSetFor(ctx, st, job, media, groupUUID, tracks)
+		if err != nil {
+			return err
+		}
 		staged := make(map[int]*vault.Entry, len(tracks))
 		for i, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
@@ -974,6 +983,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				SeasonNumber:      job.SeasonNumber,
 				EpisodeNumber:     job.EpisodeNumber,
 				GroupUUID:         groupUUID,
+				SetID:             setID,
 				Variant:           track.Variant,
 				Codec:             track.Codec,
 				Channels:          track.Channels,
@@ -990,6 +1000,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				// Actor and Reason stay empty: the approved queue row is the actor.
 			})
 			if err != nil {
+				discardEmptyArchiveSet(ctx, st, setID)
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
 			}
 			staged[track.StreamIndex] = entry
@@ -1046,6 +1057,56 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		}
 		return nil
 	}
+}
+
+// archiveSetFor creates the one active Vault Set an extraction job writes into
+// (ADR-0028). It returns 0 for a pass that only replaces existing rows: a
+// replacement keeps its row's set until whole-set replacement lands, so no
+// empty set is created. The set is created before the first write so every
+// track from the donor shares its id and one group UUID.
+func archiveSetFor(ctx context.Context, st *store.Store, job store.ImportExtractionJob, media store.VaultMediaRecord, groupUUID string, tracks []extract.StagedTrack) (int64, error) {
+	needsSet := false
+	for _, track := range tracks {
+		if replaceTrackIDFor(job.SelectedTracks, track.StreamIndex) == 0 {
+			needsSet = true
+			break
+		}
+	}
+	if !needsSet {
+		return 0, nil
+	}
+	mediaID, err := st.EnsureVaultMedia(ctx, media)
+	if err != nil {
+		return 0, fmt.Errorf("queue row %d: record the vault media before the set: %w", job.ID, err)
+	}
+	set, err := st.CreateVaultSet(ctx, store.VaultSetCreate{
+		GroupUUID:     groupUUID,
+		VaultMediaID:  mediaID,
+		SeasonNumber:  job.SeasonNumber,
+		EpisodeNumber: job.EpisodeNumber,
+		State:         store.VaultSetActive,
+		ImportQueueID: job.ID,
+		DonorLabel:    job.Filename,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("queue row %d: create the vault set: %w", job.ID, err)
+	}
+	return set.ID, nil
+}
+
+// discardEmptyArchiveSet supersedes a set this hook created when its first
+// archive write failed before any member landed. A set that already holds a
+// member is left alone: superseded is refused while the set is not member-less,
+// and the rows already written must stay accounted for.
+func discardEmptyArchiveSet(ctx context.Context, st *store.Store, setID int64) {
+	if setID == 0 {
+		return
+	}
+	members, err := st.VaultSetMembers(ctx, setID)
+	if err != nil || len(members) > 0 {
+		return
+	}
+	_, _ = st.TransitionVaultSet(ctx, setID, store.VaultSetSuperseded)
 }
 
 // replaceTrackIDFor returns the vault track the operator chose to replace for

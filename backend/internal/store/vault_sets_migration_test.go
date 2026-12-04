@@ -120,6 +120,14 @@ func TestMigration0017BackfillsVaultSets(t *testing.T) {
 	if members := setMemberCount(t, db, grpF.id); members != 0 {
 		t.Errorf("grp-f members = %d, want 0 (every row lost to a newer duplicate)", members)
 	}
+	// The detail must be the legacy wording, not the title-crossing one: a
+	// reorder that ran the crossing rule over this set would overwrite detail
+	// while leaving state superseded, and only an exact check catches that.
+	const grpFLegacyDetail = "every member lost to a newer duplicate key row; kept as legacy"
+	if !grpF.detail.Valid || grpF.detail.String != grpFLegacyDetail {
+		t.Errorf("grp-f detail = %v, want %q (the legacy wording, not the title-crossing one)",
+			grpF.detail, grpFLegacyDetail)
+	}
 
 	// grp-g owns the newer duplicate on each key and, because those two keys sit
 	// on different titles, it crosses titles and is unusable with both members

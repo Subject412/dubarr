@@ -332,9 +332,13 @@ would let `SiblingVaultTracks(state='active')` stage the cross-title sibling
 again. `ActivateVaultSet` verifies every member now shares the set's
 `vault_media_id`, season and episode, or that reconciliation proved the
 upgrade, then calls the unexported `transitionVaultSet` inside the same
-transaction. The exported `TransitionVaultSet` refuses the
-`needs_attention -> active` edge outright, so this edge is reachable only
-through `ActivateVaultSet`; the transition table stays pure.
+transaction. Activation requires at least one member (an empty `needs_attention`
+set is refused with a typed error) and clears `detail`. Entering
+`needs_attention` carries a required reason, written in the same UPDATE by
+`MarkVaultSetNeedsAttention(ctx, id, reason)`; the `installing`/`retiring ->
+active` compensation also clears `detail`. The exported `TransitionVaultSet`
+refuses the `needs_attention -> active` edge outright, so this edge is
+reachable only through `ActivateVaultSet`; the transition table stays pure.
 
 `CanTransitionVaultSet(from, to)` is a table test: every legal move and a
 sample of illegal ones (self, unknown, `superseded -> *`, `installing ->
@@ -396,7 +400,8 @@ Adds the typed states, transition table, `CanTransitionVaultSet`,
 `vaultSetMoveClause`, `CreateVaultSet` (only `active`/`installing`),
 `VaultSetByID`, `VaultSetByGroupUUID`, `VaultSetMembers`,
 `TransitionVaultSet` (guarded SQL), `ActivateVaultSet(ctx, id, evidence)` —
-the only path to `needs_attention -> active` — and set listing. New writes still
+the only path to `needs_attention -> active` — `MarkVaultSetNeedsAttention(ctx,
+id, reason)`, and set listing. New writes still
 omit `set_id` in this phase; the nullable column keeps the tree green.
 
 The partial unique index forces two contracts here:
@@ -456,12 +461,12 @@ Files: `backend/internal/vault/pipeline.go`, `backend/internal/vault/reconcile.g
 - `CompleteVaultReplacement` gains `NewSetID`/`NewGroupUUID`, guarded by
   `WHERE id = ? AND sha256 = ? AND set_id = ?`; the row's `group_uuid` and
   `set_id` move in the same transaction as the digest metadata.
-- The target set's state is part of that same UPDATE: a member may move only
-  into a set in `active` or `installing`. A terminal or in-flight target
-  (`superseded`, `retiring`, `needs_attention`) is refused with a typed error
-  before the move, not attempted: `superseded` is terminal and a stranded
-  member would lock the key forever, since the unique index cannot read set
-  state.
+- The target set's state is enforced in the same UPDATE's `WHERE`, which includes
+  `set_id = (SELECT id FROM vault_sets WHERE id = ? AND state IN ('active','installing'))`.
+  A terminal or in-flight target (`superseded`, `retiring`, `needs_attention`)
+  matches zero rows, and the writer returns a typed refusal rather than a
+  strand: `superseded` is terminal and a stranded member would lock the key
+  forever, since the unique index cannot read set state.
 - `VaultReplacementDetail` carries the new set/group so boot reconciliation can
   finish a swap that crashed after the rename. A zero value preserves the old
   set/group for pre-0017 prepared rows.

@@ -17,6 +17,7 @@ import {
   type WatchFileTrack,
 } from '../lib/api'
 import { cn } from '../lib/cn'
+import { setStateLabel } from '../lib/vault'
 import {
   queryKeys,
   useApproveQueueItem,
@@ -945,7 +946,7 @@ function DonorRow({
       })
   }
 
-  const confirmUpgrade = async () => {
+  const confirmUpgrade = async (retireMissing = false) => {
     if (!candidate || !upgradeTrack || !upgradePreview) return
     const language = upgradeLanguage(upgradeTrack)
     const streamIndex = upgradeTrack.stream_index
@@ -958,6 +959,9 @@ function DonorRow({
         stream_index: streamIndex,
         ...(language ? { language } : {}),
         preview_hash: upgradePreview.preview_hash,
+        // The operator's only whole-set choice. Omitted when false so a
+        // complete donor never asks the server to retire anything.
+        ...(retireMissing ? { retire_missing: true } : {}),
       })
       closeUpgrade()
       onUpgraded()
@@ -1003,6 +1007,14 @@ function DonorRow({
       })
       .finally(() => setRequeueing(false))
   }
+
+  // The whole-set half of the preview. Absent on an older payload, in which
+  // case the panel keeps the clicked member's own old/new rendering.
+  const upgradeSet = upgradePreview?.set ?? null
+  const upgradePartial = upgradeSet !== null && !upgradeSet.complete
+  // Donor tracks for a language the current set lacks become new members.
+  const addedProposals =
+    upgradeSet?.proposed.filter((proposal) => proposal.replace_track_id === 0) ?? []
 
   return (
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
@@ -1125,27 +1137,127 @@ function DonorRow({
             </div>
             {upgradePreview ? (
               <>
-                <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
-                  <div>
-                    <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
-                      Vault audio (replaced)
-                    </dt>
-                    <dd data-testid="upgrade-old" className="mt-1 text-zinc-300">
-                      {audioSummary(upgradePreview.old)} · {formatBytes(upgradePreview.old.size)}
-                    </dd>
-                    <dd className="mt-1 break-all font-mono text-[11px] text-zinc-500">
-                      {upgradePreview.old.file_path}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
-                      Donor audio (new)
-                    </dt>
-                    <dd data-testid="upgrade-new" className="mt-1 text-zinc-300">
-                      {audioSummary(upgradePreview.new)}
-                    </dd>
-                  </div>
-                </dl>
+                {upgradeSet ? (
+                  <>
+                    <p className="mt-3 text-xs text-zinc-400" data-testid="upgrade-set-summary">
+                      This donor replaces the whole Vault Set ({upgradeSet.members.length}{' '}
+                      {upgradeSet.members.length === 1 ? 'member' : 'members'}, state{' '}
+                      {setStateLabel(upgradeSet.state) || upgradeSet.state}). Every supplied member
+                      moves into one new set; the current set is retired once the replacement is
+                      recorded.
+                    </p>
+                    <div className="mt-2 overflow-x-auto rounded-lg border border-ink-800">
+                      <table
+                        aria-label="Vault set replacement"
+                        className="w-full min-w-[38rem] border-collapse text-left text-xs"
+                      >
+                        <thead>
+                          <tr className="border-b border-ink-800 bg-ink-900/60 text-[11px] uppercase tracking-wider text-zinc-500">
+                            <th scope="col" className="px-3 py-2 font-medium">Archived member</th>
+                            <th scope="col" className="px-3 py-2 font-medium">Vault audio</th>
+                            <th scope="col" className="px-3 py-2 font-medium">Donor audio</th>
+                            <th scope="col" className="px-3 py-2 font-medium">Outcome</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {upgradeSet.members.map((member) => {
+                            const proposal = upgradeSet.proposed.find(
+                              (entry) => entry.replace_track_id === member.track_id,
+                            )
+                            return (
+                              <tr
+                                key={member.track_id}
+                                data-testid={`upgrade-member-${member.track_id}`}
+                                className="border-b border-ink-800/70 last:border-0"
+                              >
+                                <td className="px-3 py-2 align-top text-zinc-200">
+                                  {member.language}/{member.variant}
+                                </td>
+                                <td className="px-3 py-2 align-top text-zinc-400">
+                                  {audioSummary(member)} · {formatBytes(member.size)}
+                                </td>
+                                <td className="px-3 py-2 align-top text-zinc-400">
+                                  {proposal
+                                    ? `${audioSummary(proposal)} (stream ${proposal.stream_index})`
+                                    : 'Not supplied by this donor'}
+                                </td>
+                                <td className="px-3 py-2 align-top">
+                                  {proposal ? (
+                                    <Badge tone="accent">Replace</Badge>
+                                  ) : (
+                                    <Badge tone="warning">
+                                      Retire to Trash — only if you replace
+                                    </Badge>
+                                  )}
+                                </td>
+                              </tr>
+                            )
+                          })}
+                          {addedProposals.map((proposal) => (
+                            <tr
+                              key={`new-${proposal.stream_index}`}
+                              data-testid={`upgrade-new-member-${proposal.stream_index}`}
+                              className="border-b border-ink-800/70 last:border-0"
+                            >
+                              <td className="px-3 py-2 align-top text-zinc-200">
+                                {proposal.language}/{proposal.variant}{' '}
+                                <span className="text-zinc-500">(new)</span>
+                              </td>
+                              <td className="px-3 py-2 align-top text-zinc-500">—</td>
+                              <td className="px-3 py-2 align-top text-zinc-400">
+                                {audioSummary(proposal)} (stream {proposal.stream_index})
+                              </td>
+                              <td className="px-3 py-2 align-top">
+                                <Badge tone="success">New member</Badge>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {upgradeSet.missing.length > 0 && (
+                      <div
+                        data-testid="upgrade-missing"
+                        className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2"
+                      >
+                        <p className="text-xs text-amber-300/90">
+                          This is a partial donor. It does not supply{' '}
+                          {upgradeSet.missing
+                            .map((missing) => `${missing.language}/${missing.variant}`)
+                            .join(', ')}
+                          .
+                        </p>
+                        <p className="mt-1 text-xs text-zinc-400">
+                          Replacing the whole set retires{' '}
+                          {upgradeSet.missing.length === 1 ? 'that member' : 'those members'} to the
+                          Vault Trash with an audit row. Keeping the current set writes nothing.
+                        </p>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
+                    <div>
+                      <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                        Vault audio (replaced)
+                      </dt>
+                      <dd data-testid="upgrade-old" className="mt-1 text-zinc-300">
+                        {audioSummary(upgradePreview.old)} · {formatBytes(upgradePreview.old.size)}
+                      </dd>
+                      <dd className="mt-1 break-all font-mono text-[11px] text-zinc-500">
+                        {upgradePreview.old.file_path}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                        Donor audio (new)
+                      </dt>
+                      <dd data-testid="upgrade-new" className="mt-1 text-zinc-300">
+                        {audioSummary(upgradePreview.new)}
+                      </dd>
+                    </div>
+                  </dl>
+                )}
                 <p className="mt-3 text-xs text-zinc-400" data-testid="upgrade-mux">
                   {upgradePreview.mux
                     ? 'The target still lacks this language, so the replaced track is muxed into it.'
@@ -1159,16 +1271,34 @@ function DonorRow({
                         .join(', ')}.`}
                 </p>
                 <p className="mt-1 text-xs text-zinc-500">
-                  The old file moves to the Vault Trash and the replacement is audited.
+                  {upgradeSet
+                    ? 'The old files move to the Vault Trash and every replacement is audited.'
+                    : 'The old file moves to the Vault Trash and the replacement is audited.'}
                 </p>
-                <div className="mt-3 flex justify-end">
+                <div className="mt-3 flex flex-wrap justify-end gap-2">
+                  {upgradeSet && upgradePartial && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={upgradeBusy !== null}
+                      onClick={closeUpgrade}
+                    >
+                      Keep the current set
+                    </Button>
+                  )}
                   <Button
                     variant="primary"
                     size="sm"
                     disabled={upgradeBusy !== null}
-                    onClick={confirmUpgrade}
+                    onClick={() => void confirmUpgrade(upgradePartial)}
                   >
-                    {upgradeBusy === 'apply' ? 'Replacing…' : 'Confirm replacement'}
+                    {upgradeBusy === 'apply'
+                      ? 'Replacing…'
+                      : upgradePartial
+                        ? `Replace the whole set and retire the missing ${
+                            (upgradeSet?.missing.length ?? 0) === 1 ? 'member' : 'members'
+                          }`
+                        : 'Confirm replacement'}
                   </Button>
                 </div>
               </>

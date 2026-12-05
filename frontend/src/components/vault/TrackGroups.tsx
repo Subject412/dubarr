@@ -1,6 +1,13 @@
 import { useId, useState } from 'react'
-import type { VaultItem } from '../../lib/api'
-import { attentionLabel, createdLabel, groupVaultTracks, type VaultGroup } from '../../lib/vault'
+import type { VaultItem, VaultSetItem } from '../../lib/api'
+import {
+  attentionLabel,
+  createdLabel,
+  groupVaultTracks,
+  setStateTone,
+  type VaultGroup,
+  type VaultSetGroup,
+} from '../../lib/vault'
 import { Badge } from '../ui'
 
 /** Human bytes; an unknown size (null on the wire) is an em dash, not "0 B". */
@@ -105,6 +112,70 @@ function TrackRow({ item, attentionColumn }: { item: VaultItem; attentionColumn:
   )
 }
 
+/** "1 member" / "3 members" — the set header's own count, never mixed with tracks. */
+function memberCount(count: number): string {
+  return `${count} ${count === 1 ? 'member' : 'members'}`
+}
+
+/**
+ * One set's header row inside a folder's table: the donor release, the set
+ * state and how many tracks it holds. The legacy bucket says plainly that its
+ * rows belong to no set and are never reused.
+ */
+function SetHeaderRow({
+  group,
+  folder,
+  columns,
+}: {
+  group: VaultSetGroup
+  folder: string
+  columns: number
+}) {
+  return (
+    <tr
+      data-testid={`vault-set-${folder === '' ? 'root' : folder}::${group.key}`}
+      className="border-b border-ink-800 bg-ink-950/60"
+    >
+      <th scope="rowgroup" colSpan={columns} className="px-4 py-2 text-left font-normal">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={
+              group.legacy
+                ? 'text-xs font-semibold text-zinc-400'
+                : 'text-xs font-semibold text-zinc-200'
+            }
+          >
+            {group.label}
+          </span>
+          {group.legacy ? (
+            <Badge tone="neutral">No set</Badge>
+          ) : (
+            <Badge tone={setStateTone(group.state)}>{group.stateLabel || group.state}</Badge>
+          )}
+          <span className="text-[11px] text-zinc-500">{memberCount(group.items.length)}</span>
+          {group.mixed && (
+            <span title={group.mixedDimensions.join(', ')}>
+              <Badge tone="warning">Mixed set</Badge>
+            </span>
+          )}
+        </div>
+        {group.legacy && (
+          <p className="mt-0.5 text-[11px] text-zinc-500">
+            Pre-set rows from before Vault Sets; they are shown but never reused or upgraded.
+          </p>
+        )}
+        {group.mixed && !group.legacy && (
+          <p className="mt-0.5 text-[11px] text-amber-300/80">
+            {group.mixedDimensions.length > 0
+              ? `The members disagree on ${group.mixedDimensions.join(', ')}. Re-extract the donor to clean it up.`
+              : 'A recorded conflict names this set even though its members agree. Re-extract the donor to clean it up.'}
+          </p>
+        )}
+      </th>
+    </tr>
+  )
+}
+
 function TrackGroup({ group }: { group: VaultGroup }) {
   const [open, setOpen] = useState(false)
   const bodyID = useId()
@@ -114,6 +185,7 @@ function TrackGroup({ group }: { group: VaultGroup }) {
     (item) => attentionLabel(item.location_state) !== null,
   )
   const count = group.items.length
+  const columns = attentionColumn ? 7 : 6
   return (
     <section
       data-testid={`vault-group-${group.folder === '' ? 'root' : group.folder}`}
@@ -151,6 +223,22 @@ function TrackGroup({ group }: { group: VaultGroup }) {
           )}
         </button>
       </h2>
+      {/* Collapsed, the set summary is the only way to see the donor and state. */}
+      {!open && group.sets.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 border-t border-ink-800 px-4 py-2">
+          {group.sets.map((set) => (
+            <span
+              key={set.key}
+              data-testid={`vault-set-chip-${group.folder === '' ? 'root' : group.folder}::${set.key}`}
+              className="flex items-center gap-1.5 rounded-md border border-ink-800 px-2 py-0.5 text-[11px] text-zinc-400"
+            >
+              <span className={set.legacy ? 'text-zinc-500' : 'text-zinc-300'}>{set.label}</span>
+              {!set.legacy && <span className="text-zinc-500">{set.stateLabel || set.state}</span>}
+              <span className="text-zinc-500">{memberCount(set.items.length)}</span>
+            </span>
+          ))}
+        </div>
+      )}
       {open && (
         <div id={bodyID} className="overflow-x-auto border-t border-ink-800">
           <table
@@ -171,8 +259,14 @@ function TrackGroup({ group }: { group: VaultGroup }) {
               </tr>
             </thead>
             <tbody>
-              {group.items.map((item) => (
-                <TrackRow key={item.id} item={item} attentionColumn={attentionColumn} />
+              {group.sets.map((set) => (
+                <SetTableRows
+                  key={set.key}
+                  set={set}
+                  folder={group.folder}
+                  columns={columns}
+                  attentionColumn={attentionColumn}
+                />
               ))}
             </tbody>
           </table>
@@ -182,13 +276,37 @@ function TrackGroup({ group }: { group: VaultGroup }) {
   )
 }
 
+/** One set's header row followed by its tracks, so the table reads set by set. */
+function SetTableRows({
+  set,
+  folder,
+  columns,
+  attentionColumn,
+}: {
+  set: VaultSetGroup
+  folder: string
+  columns: number
+  attentionColumn: boolean
+}) {
+  return (
+    <>
+      <SetHeaderRow group={set} folder={folder} columns={columns} />
+      {set.items.map((item) => (
+        <TrackRow key={item.id} item={item} attentionColumn={attentionColumn} />
+      ))}
+    </>
+  )
+}
+
 /**
- * The audio Library's archive, grouped by the vault folder each file is in.
- * Groups start collapsed so a large vault opens as a list of titles; the group
- * header carries the folder path, the track count and any attention roll-up.
+ * The audio Library's archive, grouped by the vault folder each file is in and
+ * by Vault Set within that folder. Groups start collapsed so a large vault
+ * opens as a list of titles; the header carries the folder path, the track
+ * count, any attention roll-up and (collapsed) each set with its donor and
+ * state. `sets` is the `GET /api/vault/sets` answer when the page has loaded it.
  */
-export function TrackGroups({ items }: { items: VaultItem[] }) {
-  const groups = groupVaultTracks(items)
+export function TrackGroups({ items, sets }: { items: VaultItem[]; sets?: VaultSetItem[] }) {
+  const groups = groupVaultTracks(items, sets)
   return (
     <div className="space-y-3">
       {groups.map((group) => (

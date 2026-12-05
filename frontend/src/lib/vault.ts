@@ -1,4 +1,4 @@
-import type { VaultItem } from './api'
+import type { VaultItem, VaultSetItem } from './api'
 
 /**
  * The attention states that put a badge on a row. `in_place` is the quiet case
@@ -46,8 +46,72 @@ export type VaultGroup = {
   name: string
   /** The group's tracks, sorted by file name. */
   items: VaultItem[]
+  /** The same tracks grouped by Vault Set, with the legacy rows last. */
+  sets: VaultSetGroup[]
   /** Distinct attention reasons, in vocabulary order — the header's roll-up. */
   attention: VaultGroupAttention[]
+}
+
+/** The name the legacy bucket carries: rows that belong to no set at all. */
+export const LEGACY_SET_LABEL = 'Legacy / unset'
+
+/**
+ * One Vault Set's rows inside a folder, or the folder's legacy bucket. The set
+ * label comes from the set listing when it is loaded (`donor_label`, `state`,
+ * `mixed`) and falls back to the member rows' own `set_donor`/`set_state`, so
+ * the table is useful even before the set listing arrives.
+ */
+export type VaultSetGroup = {
+  /** Stable within the folder: the set id, or "legacy". */
+  key: string
+  setID: number | null
+  legacy: boolean
+  /** The donor release, or [LEGACY_SET_LABEL] for rows outside every set. */
+  label: string
+  /** The set lifecycle state; "" for the legacy bucket. */
+  state: string
+  /** The badge word for `state`; "" for the legacy bucket. */
+  stateLabel: string
+  /** True when the server reports the set's members disagree (or a mixed conflict). */
+  mixed: boolean
+  mixedDimensions: string[]
+  mixedGroupConflict: boolean
+  /** This set's tracks, sorted by file name. */
+  items: VaultItem[]
+}
+
+/** Every lifecycle state the server can send, in the operator's words. */
+export const SET_STATE_LABEL: Record<string, string> = {
+  active: 'Active',
+  installing: 'Installing',
+  retiring: 'Retiring',
+  superseded: 'Superseded',
+  needs_attention: 'Needs attention',
+}
+
+/** The badge word for a set state; an unknown state is shown as itself. */
+export function setStateLabel(state: string | undefined): string {
+  const key = state ?? ''
+  if (key === '') return ''
+  return SET_STATE_LABEL[key] ?? key
+}
+
+/** Badge tone for a set state: only a genuine problem is red. */
+export function setStateTone(
+  state: string | undefined,
+): 'success' | 'accent' | 'warning' | 'danger' | 'neutral' {
+  switch (state) {
+    case 'active':
+      return 'success'
+    case 'installing':
+      return 'accent'
+    case 'retiring':
+      return 'warning'
+    case 'needs_attention':
+      return 'danger'
+    default:
+      return 'neutral'
+  }
 }
 
 /** The name a group is titled with: the folder's last segment, or "Vault root". */
@@ -58,11 +122,17 @@ export function groupName(folder: string): string {
 }
 
 /**
- * Group the vault's tracks by the folder they are actually in. Groups are
- * sorted by folder path (the vault root first, because `""` sorts first) and
- * each group's tracks by file name, so the table is stable between refreshes.
+ * Group the vault's tracks by the folder they are actually in, and within each
+ * folder by the Vault Set they belong to (#262). Groups are sorted by folder
+ * path (the vault root first, because `""` sorts first) and each group's tracks
+ * by file name, so the table is stable between refreshes.
+ *
+ * `sets` is the `GET /api/vault/sets` answer when the page has it: it supplies
+ * the authoritative donor label, state and mixed flag. It is optional because
+ * the member rows already carry `set_donor`/`set_state`, and the table must
+ * still render while the set listing is loading or unavailable.
  */
-export function groupVaultTracks(items: VaultItem[]): VaultGroup[] {
+export function groupVaultTracks(items: VaultItem[], sets: VaultSetItem[] = []): VaultGroup[] {
   const byFolder = new Map<string, VaultItem[]>()
   for (const item of items) {
     const folder = item.folder ?? ''
@@ -70,6 +140,8 @@ export function groupVaultTracks(items: VaultItem[]): VaultGroup[] {
     if (tracks) tracks.push(item)
     else byFolder.set(folder, [item])
   }
+
+  const setsByID = new Map(sets.map((set) => [set.id, set]))
 
   return [...byFolder.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
@@ -79,9 +151,65 @@ export function groupVaultTracks(items: VaultItem[]): VaultGroup[] {
         folder,
         name: groupName(folder),
         items: sorted,
+        sets: groupBySet(sorted, setsByID),
         attention: rollUp(sorted),
       }
     })
+}
+
+/**
+ * Split one folder's rows by set. A row with no set id lands in the legacy
+ * bucket, which always sorts last: it is never reused, upgraded or staged, and
+ * the table must say so rather than pass it off as a normal set.
+ */
+function groupBySet(items: VaultItem[], setsByID: Map<number, VaultSetItem>): VaultSetGroup[] {
+  const buckets = new Map<string, { setID: number | null; items: VaultItem[] }>()
+  for (const item of items) {
+    const setID = item.set_id ?? null
+    const key = setID === null ? 'legacy' : String(setID)
+    const bucket = buckets.get(key)
+    if (bucket) bucket.items.push(item)
+    else buckets.set(key, { setID, items: [item] })
+  }
+
+  const groups = [...buckets.entries()].map(([key, bucket]) => {
+    if (bucket.setID === null) {
+      return {
+        key,
+        setID: null,
+        legacy: true,
+        label: LEGACY_SET_LABEL,
+        state: '',
+        stateLabel: '',
+        mixed: false,
+        mixedDimensions: [],
+        mixedGroupConflict: false,
+        items: bucket.items,
+      }
+    }
+    const meta = setsByID.get(bucket.setID)
+    const first = bucket.items[0]
+    const state = meta?.state ?? first?.set_state ?? ''
+    return {
+      key,
+      setID: bucket.setID,
+      legacy: false,
+      label: meta?.donor_label || first?.set_donor || `Set #${bucket.setID}`,
+      state,
+      stateLabel: setStateLabel(state),
+      mixed: meta?.mixed ?? false,
+      mixedDimensions: meta?.mixed_dimensions ?? [],
+      mixedGroupConflict: meta?.mixed_group_conflict ?? false,
+      items: bucket.items,
+    }
+  })
+
+  return groups.sort((left, right) => {
+    if (left.legacy !== right.legacy) return left.legacy ? 1 : -1
+    const byLabel = left.label.localeCompare(right.label)
+    if (byLabel !== 0) return byLabel
+    return (left.setID ?? 0) - (right.setID ?? 0)
+  })
 }
 
 /** Fold a group's rows into one entry per attention reason, in vocabulary order. */

@@ -421,6 +421,83 @@ const upgradePreviewTrack2 = {
   preview_hash: 'preview-hash-2',
 }
 
+/**
+ * The whole Vault Set a complete donor replaces: two members, both supplied,
+ * so no retirement is needed (#262).
+ */
+const completeSetPreview = {
+  ...upgradePreview,
+  set: {
+    set_id: 9,
+    state: 'active',
+    members: [
+      {
+        track_id: 41,
+        language: 'pl',
+        variant: 'standard',
+        file_path: '/vault/Movies/Minions and Monsters (2026)/Minions.pl.mka',
+        sha256: 'old-pl-sha',
+        codec: 'ac3',
+        channels: '5.1',
+        channel_count: 6,
+        bitrate_bps: 640000,
+        size: 104857600,
+      },
+      {
+        track_id: 42,
+        language: 'en',
+        variant: 'standard',
+        file_path: '/vault/Movies/Minions and Monsters (2026)/Minions.en.mka',
+        sha256: 'old-en-sha',
+        codec: 'ac3',
+        channels: 'stereo',
+        channel_count: 2,
+        bitrate_bps: 192000,
+        size: 52428800,
+      },
+    ],
+    proposed: [
+      {
+        stream_index: 1,
+        language: 'pl',
+        probed_language: 'pl',
+        variant: 'standard',
+        replace_track_id: 41,
+        mux: true,
+        codec: 'eac3',
+        channels: '5.1',
+        channel_count: 6,
+        bitrate_bps: 768000,
+      },
+      {
+        stream_index: 2,
+        language: 'en',
+        probed_language: 'en',
+        variant: 'standard',
+        replace_track_id: 42,
+        mux: false,
+        codec: 'eac3',
+        channels: '5.1',
+        channel_count: 6,
+        bitrate_bps: 768000,
+      },
+    ],
+    missing: [],
+    complete: true,
+  },
+}
+
+/** A partial donor: it supplies Polish only, so English must be retired on purpose. */
+const partialSetPreview = {
+  ...completeSetPreview,
+  set: {
+    ...completeSetPreview.set,
+    proposed: [completeSetPreview.set.proposed[0]],
+    missing: [{ track_id: 42, language: 'en', variant: 'standard' }],
+    complete: false,
+  },
+}
+
 const libraryResults = [
   { id: 21, title: 'Kraina Lodu', year: 2013, media_type: 'movie', original_language_iso2: 'en' },
 ]
@@ -1624,6 +1701,113 @@ describe('vault audio upgrade', () => {
       expect(screen.queryByTestId('upgrade-preview')).not.toBeInTheDocument(),
     )
     expect(screen.queryByRole('button', { name: /Confirm replacement/ })).not.toBeInTheDocument()
+  })
+})
+
+describe('whole-set upgrade preview (#262)', () => {
+  async function openSetUpgrade(preview: unknown) {
+    const fetchMock = donorsFetch({ files: [readyFile], upgrade: { body: preview } })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(
+      within(within(row).getByTestId('donor-track-1')).getByRole('button', {
+        name: /Replace vault audio/,
+      }),
+    )
+    const panel = await within(row).findByTestId('upgrade-preview')
+    return { fetchMock, user, row, panel }
+  }
+
+  it('lists every set member and the proposed donor track for each', async () => {
+    const { panel } = await openSetUpgrade(completeSetPreview)
+
+    expect(within(panel).getByTestId('upgrade-set-summary')).toHaveTextContent('2 members')
+    const table = within(panel).getByRole('table', { name: 'Vault set replacement' })
+    const polish = within(table).getByTestId('upgrade-member-41')
+    expect(within(polish).getByText('pl/standard')).toBeInTheDocument()
+    expect(within(polish).getByText(/ac3 · 5.1 · 640 kbps/)).toBeInTheDocument()
+    expect(within(polish).getByText(/eac3 · 5.1 · 768 kbps/)).toBeInTheDocument()
+    expect(within(polish).getByText('Replace')).toBeInTheDocument()
+
+    const english = within(table).getByTestId('upgrade-member-42')
+    expect(within(english).getByText('en/standard')).toBeInTheDocument()
+    expect(within(english).getByText(/192 kbps/)).toBeInTheDocument()
+
+    // A complete donor has nothing to retire, so no partial-donor choices and
+    // no retire badge: it only ever qualifies a member this donor cannot replace.
+    expect(within(panel).queryByTestId('upgrade-missing')).toBeNull()
+    expect(within(panel).queryByText(/Retire to Trash/)).toBeNull()
+    expect(within(panel).queryByRole('button', { name: /Keep the current set/ })).toBeNull()
+  })
+
+  it('never sends retire_missing for a complete donor', async () => {
+    const { fetchMock, user, row } = await openSetUpgrade(completeSetPreview)
+
+    await user.click(within(row).getByRole('button', { name: /Confirm replacement/ }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/upgrade', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        stream_index: 1,
+        language: 'pl',
+        preview_hash: 'preview-hash-1',
+      })
+    })
+  })
+
+  it('names the missing member and offers exactly two choices for a partial donor', async () => {
+    const { fetchMock, user, row, panel } = await openSetUpgrade(partialSetPreview)
+
+    const missing = within(panel).getByTestId('upgrade-missing')
+    expect(within(missing).getByText(/does not supply en\/standard/)).toBeInTheDocument()
+    expect(within(missing).getByText(/partial donor/)).toBeInTheDocument()
+    expect(within(panel).getByTestId('upgrade-member-42')).toHaveTextContent(
+      'Retire to Trash — only if you replace',
+    )
+
+    const keep = within(panel).getByRole('button', { name: 'Keep the current set' })
+    expect(
+      within(panel).getByRole('button', {
+        name: 'Replace the whole set and retire the missing member',
+      }),
+    ).toBeInTheDocument()
+    // No third, mixed-set option and no plain confirm on a partial donor.
+    expect(within(panel).queryByRole('button', { name: /Confirm replacement/ })).toBeNull()
+    expect(
+      within(panel).queryByRole('button', { name: /new set|keep the supplied/i }),
+    ).toBeNull()
+
+    await user.click(keep)
+    await waitFor(() =>
+      expect(screen.queryByTestId('upgrade-preview')).not.toBeInTheDocument(),
+    )
+    expect(calls(fetchMock, '/api/queue/7/upgrade', 'POST')).toHaveLength(0)
+    expect(within(row).queryByTestId('upgrade-preview')).toBeNull()
+  })
+
+  it('sends retire_missing when the operator chooses to replace a partial set', async () => {
+    const { fetchMock, user, row } = await openSetUpgrade(partialSetPreview)
+
+    await user.click(
+      within(row).getByRole('button', {
+        name: 'Replace the whole set and retire the missing member',
+      }),
+    )
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/upgrade', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        stream_index: 1,
+        language: 'pl',
+        preview_hash: 'preview-hash-1',
+        retire_missing: true,
+      })
+    })
   })
 })
 

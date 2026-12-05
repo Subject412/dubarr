@@ -49,6 +49,8 @@ import {
   type VaultOrganiseScope,
   type VaultPlanResponse,
   type VaultResponse,
+  type VaultSetAnomaliesResponse,
+  type VaultSetsResponse,
   type WatchFileAssignment,
   type WatchFilesResponse,
 } from './api'
@@ -70,6 +72,9 @@ export const queryKeys = {
   health: ['health'] as const,
   watchFiles: ['watch', 'files'] as const,
   vault: ['vault'] as const,
+  /** The set listing and its conflict report annotate the vault table. */
+  vaultSets: ['vault', 'sets'] as const,
+  vaultSetAnomalies: ['vault', 'sets', 'anomalies'] as const,
   organiseRuns: ['vault', 'organise', 'runs'] as const,
   syncJobs: ['sync', 'jobs'] as const,
   /**
@@ -283,6 +288,27 @@ export function useVault(): UseQueryResult<VaultResponse> {
   return useQuery({
     queryKey: queryKeys.vault,
     queryFn: api.vault,
+    staleTime: 10_000,
+  })
+}
+
+/**
+ * The set listing behind the vault table's set headers. It is a read-only
+ * annotation: a failure drops the set detail rather than the vault rows.
+ */
+export function useVaultSets(): UseQueryResult<VaultSetsResponse> {
+  return useQuery({
+    queryKey: queryKeys.vaultSets,
+    queryFn: api.vaultSets,
+    staleTime: 10_000,
+  })
+}
+
+/** The read-only mixed-set and duplicate-member report; same failure posture. */
+export function useVaultSetAnomalies(): UseQueryResult<VaultSetAnomaliesResponse> {
+  return useQuery({
+    queryKey: queryKeys.vaultSetAnomalies,
+    queryFn: api.vaultSetAnomalies,
     staleTime: 10_000,
   })
 }

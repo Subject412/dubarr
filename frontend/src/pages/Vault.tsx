@@ -4,8 +4,16 @@ import {
   type VaultOrganiseRunFile,
   type VaultPlanFile,
   type VaultPlanResponse,
+  type VaultSetConflictItem,
 } from '../lib/api'
-import { useOrganiseApply, useOrganisePreview, useOrganiseRuns, useVault } from '../lib/hooks'
+import {
+  useOrganiseApply,
+  useOrganisePreview,
+  useOrganiseRuns,
+  useVault,
+  useVaultSetAnomalies,
+  useVaultSets,
+} from '../lib/hooks'
 import { createdLabel } from '../lib/vault'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 import { TrackGroups } from '../components/vault/TrackGroups'
@@ -330,11 +338,44 @@ function RunFileList({ runID, files }: { runID: number; files: VaultOrganiseRunF
   )
 }
 
+/** The recorded conflict kinds, in the operator's words (#262). */
+const SET_CONFLICT_KIND: Record<string, string> = {
+  mixed_group: 'Mixed group',
+  duplicate_member: 'Duplicate member',
+  legacy_set: 'Legacy set',
+}
+
+/** One conflict row: what it is, which track, and the server's explanation. */
+function SetConflictRow({ conflict }: { conflict: VaultSetConflictItem }) {
+  const name = `${conflict.language || '—'}/${conflict.variant || '—'}`
+  return (
+    <li className="border-b border-ink-800/70 py-2 last:border-0">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-medium text-zinc-200">
+          {SET_CONFLICT_KIND[conflict.kind] ?? conflict.kind}
+        </span>
+        <span className="font-mono text-[11px] text-zinc-500">{name}</span>
+        {conflict.path !== '' && (
+          <span className="break-all font-mono text-[11px] text-zinc-400">{conflict.path}</span>
+        )}
+      </div>
+      {conflict.detail !== '' && (
+        <p className="mt-0.5 text-[11px] text-zinc-500">{conflict.detail}</p>
+      )}
+    </li>
+  )
+}
+
 export function VaultPage() {
   const vault = useVault()
   const runs = useOrganiseRuns()
   const preview = useOrganisePreview()
   const apply = useOrganiseApply()
+  // The set listing and its conflict report are read-only annotations: the
+  // archive table renders from `/api/vault` either way, so a failed read only
+  // drops the set detail instead of taking the page down with it.
+  const vaultSets = useVaultSets()
+  const anomalies = useVaultSetAnomalies()
 
   const [plan, setPlan] = useState<VaultPlanResponse | null>(null)
   const [previewFailure, setPreviewFailure] = useState<Failure | null>(null)
@@ -343,6 +384,11 @@ export function VaultPage() {
   const [done, setDone] = useState('')
 
   const items = vault.data?.items ?? []
+  // A failed background refetch keeps react-query's cached answer, so each read
+  // has only lost its detail when the failure left no data behind.
+  const setsDetailLost = vaultSets.isError && !vaultSets.data
+  const conflictsLost = anomalies.isError && !anomalies.data
+  const detailReadLost = setsDetailLost || conflictsLost
   const runRows = runs.data?.items ?? []
   const needsOrganise = vault.data?.needs_organise ?? 0
   const noArrTarget = vault.data?.no_arr_target ?? 0
@@ -705,11 +751,71 @@ export function VaultPage() {
         </div>
       )}
 
-      {items.length > 0 && (
+      {(detailReadLost || items.length > 0) && (
         <div className="mt-5">
-          <TrackGroups items={items} />
+          {detailReadLost && (
+            <p
+              data-testid="vault-sets-error"
+              role="status"
+              className="mb-2 text-xs text-zinc-500"
+            >
+              Set details unavailable (set headers or the conflict report); the archive below is
+              still current.
+            </p>
+          )}
+          {items.length > 0 && <TrackGroups items={items} sets={vaultSets.data?.sets} />}
         </div>
       )}
+
+      {anomalies.data &&
+        (anomalies.data.conflicts.length > 0 || anomalies.data.mixed_sets.length > 0) && (
+          <div className="mt-5" data-testid="vault-set-anomalies">
+            <Card
+              title="Vault set conflicts"
+              description="Pre-existing groups that mix donors, titles or episodes, and duplicate members from before Vault Sets. This is a report only: nothing here is rewritten. Re-extract the donor to replace a set cleanly."
+            >
+              <div className="space-y-3 text-sm text-zinc-300">
+                {anomalies.data.mixed_sets.length > 0 && (
+                  <div>
+                    <p className="text-xs uppercase tracking-wider text-zinc-500">
+                      Mixed sets ({anomalies.data.mixed_sets.length})
+                    </p>
+                    <ul className="mt-1">
+                      {anomalies.data.mixed_sets.map((set) => (
+                        <li key={set.id} className="py-1 text-xs">
+                          <span className="text-zinc-200">
+                            {set.donor_label || `Set #${set.id}`}
+                          </span>
+                          <span className="ml-2 text-zinc-500">
+                            {set.members.length}{' '}
+                            {set.members.length === 1 ? 'member' : 'members'}
+                            {set.mixed_dimensions.length > 0
+                              ? ` · ${set.mixed_dimensions.join(', ')}`
+                              : set.mixed_group_conflict
+                                ? ' · recorded conflict'
+                                : ''}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {anomalies.data.conflicts.length > 0 && (
+                  <div>
+                    <p className="text-xs uppercase tracking-wider text-zinc-500">
+                      Recorded conflicts ({anomalies.data.conflicts.length})
+                    </p>
+                    <ul className="mt-1">
+                      {anomalies.data.conflicts.map((conflict) => (
+                        <SetConflictRow key={conflict.id} conflict={conflict} />
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </Card>
+          </div>
+        )}
 
       <div className="mt-5">
         <Card

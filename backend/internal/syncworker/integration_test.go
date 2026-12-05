@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/arrrescan"
 	"github.com/Subject412/dubarr/backend/internal/mux"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	syncengine "github.com/Subject412/dubarr/backend/internal/sync"
@@ -388,4 +390,400 @@ func shifted(samples []int16, lead int) []int16 {
 	out := make([]int16, len(samples))
 	copy(out, samples[lead:])
 	return out
+}
+
+// loopEngine is the analyze.Engine fake for the hint loop. It records every
+// checkpoint job so a test can assert the seed each run was given, and answers
+// from fields the test sets between passes: one offset shape per pass.
+type loopEngine struct {
+	mu      sync.Mutex
+	jobs    []syncengine.Job
+	calls   int
+	offset  float64
+	step    float64
+	quality float64
+	matchZ  float64
+}
+
+func (e *loopEngine) set(offset, step, quality, matchZ float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.offset, e.step, e.quality, e.matchZ = offset, step, quality, matchZ
+}
+
+func (e *loopEngine) Run(_ context.Context, job syncengine.Job) (syncengine.Result, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	offset := e.offset + e.step*float64(e.calls)
+	e.calls++
+	e.jobs = append(e.jobs, job)
+	return syncengine.Result{
+		OffsetMS:           offset,
+		CorrelationQuality: e.quality,
+		SampleRate:         8000,
+		Analyzed:           syncengine.Analyzed{Start: job.SliceStartSec, Len: job.SliceLenSec},
+		MatchZ:             e.matchZ,
+		PrecisionMS:        1,
+		Seeded:             job.Seed != nil,
+	}, nil
+}
+
+func (e *loopEngine) snapshot() []syncengine.Job {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]syncengine.Job(nil), e.jobs...)
+}
+
+// loopProbeJSON is the fake ffprobe answer: one original-language audio stream
+// per file and no duration or origin, so every run takes the full-file path
+// and no window plan is involved.
+const loopProbeJSON = `{
+  "streams": [
+    {"index": 0, "codec_type": "audio", "codec_name": "pcm_s16le",
+     "channels": 1, "channel_layout": "mono", "sample_rate": "8000",
+     "tags": {"language": "eng"}}
+  ],
+  "format": {"format_name": "wav"}
+}`
+
+// hintLoopRig is the smallest real job fixture the loop needs: a vault track
+// and an original-language sibling in one active set, an eligible arr target,
+// and the settings a Manual-mode worker reads.
+type hintLoopRig struct {
+	store    *store.Store
+	settings *settings.Store
+	workDir  string
+	mediaDir string
+	target   string
+	libID    int64
+	trackID  int64
+}
+
+func newHintLoopRig(t *testing.T) *hintLoopRig {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ss := settings.New(st.DB)
+	if err := ss.Seed(context.Background(), filepath.Join(dir, "data")); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	setMuxOptions(t, ss, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessManual,
+	})
+
+	work := filepath.Join(dir, "work")
+	media := filepath.Join(dir, "library")
+	vault := filepath.Join(dir, "vault")
+	for _, path := range []string{work, media, vault} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+	}
+	storageRaw, _ := json.Marshal(settings.StoragePaths{WorkDir: work, VaultDir: vault})
+	if err := ss.Set(context.Background(), settings.KeyStoragePaths, storageRaw); err != nil {
+		t.Fatalf("set storage: %v", err)
+	}
+	seedLibraryRoot(t, st, "movie", media)
+
+	const sampleRate = 8000
+	base := noise16(30*sampleRate, 51)
+	donor := shifted(base, 1200*sampleRate/1000)
+	baseWAV := filepath.Join(dir, "base.wav")
+	donorWAV := filepath.Join(dir, "donor.wav")
+	writePCM16WAV(t, baseWAV, base, sampleRate)
+	writePCM16WAV(t, donorWAV, donor, sampleRate)
+
+	// Full-file analysis decodes this with ffmpeg; the fake engine never reads
+	// the samples, so a plain WAV is enough and no muxer sees it.
+	target := filepath.Join(media, "Movie (2020) [ArcA310].wav")
+	writePCM16WAV(t, target, base, sampleRate)
+
+	mediaID, err := st.EnsureVaultMedia(context.Background(), store.VaultMediaRecord{
+		MediaType: "movie", Title: "Movie", Year: 2020, FolderPath: media,
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	set, err := st.CreateVaultSet(context.Background(), store.VaultSetCreate{
+		GroupUUID: "group-loop", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
+
+	plPath := filepath.Join(dir, "track.pl.mka")
+	engPath := filepath.Join(dir, "track.eng.mka")
+	copyFileForTest(t, baseWAV, plPath)
+	copyFileForTest(t, donorWAV, engPath)
+	plID := insertTrack(t, st.DB, mediaID, plPath)
+	if _, err := st.DB.Exec(`UPDATE audio_tracks SET set_id = ? WHERE id = ?`, set.ID, plID); err != nil {
+		t.Fatalf("attach pl track to set: %v", err)
+	}
+	engData, err := os.ReadFile(engPath)
+	if err != nil {
+		t.Fatalf("read eng track: %v", err)
+	}
+	engSum := sha256.Sum256(engData)
+	if _, err := st.DB.Exec(`INSERT INTO audio_tracks
+		(vault_media_id, group_uuid, lang_iso2, lang_iso3, variant, file_path, sha256,
+		 codec, channels, channel_count, set_id)
+		VALUES (?, 'group-loop', 'en', 'eng', 'original', ?, ?, 'pcm_s16le', '2.0', 2, ?)`,
+		mediaID, engPath, hex.EncodeToString(engSum[:]), set.ID); err != nil {
+		t.Fatalf("insert sibling: %v", err)
+	}
+
+	res, err := st.DB.Exec(`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		VALUES ('fixture', 'radarr', 'http://fixture.invalid', X'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, _ := res.LastInsertId()
+	res, err = st.DB.Exec(`INSERT INTO arr_library_cache
+		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
+		VALUES (?, 'movie', 7, 'Movie', 'eng', ?, 'eligible', 1, '["eng"]')`,
+		instanceID, target)
+	if err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	libID, _ := res.LastInsertId()
+
+	return &hintLoopRig{
+		store: st, settings: ss, workDir: work, mediaDir: media,
+		target: target, libID: libID, trackID: plID,
+	}
+}
+
+func (r *hintLoopRig) newJob(t *testing.T) int64 {
+	t.Helper()
+	rec, err := r.store.CreateSyncJob(context.Background(), store.SyncJobCreate{
+		VaultTrackID:         r.trackID,
+		TargetLibraryCacheID: r.libID,
+		TargetVideoPath:      r.target,
+		TargetLangISO2:       "pl",
+	})
+	if err != nil {
+		t.Fatalf("CreateSyncJob: %v", err)
+	}
+	return rec.ID
+}
+
+func (r *hintLoopRig) newService(t *testing.T, engine analyze.Engine) *syncjob.Service {
+	t.Helper()
+	prober := probe.New(probe.Dependencies{
+		FFprobePath: "fake-ffprobe",
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(loopProbeJSON), nil
+		},
+	})
+	return syncjob.RegisterRoutes(http.NewServeMux(), syncjob.Dependencies{
+		DB: r.store.DB, Settings: r.settings, WorkDir: r.workDir,
+		Engine: engine, Prober: prober,
+	})
+}
+
+func (r *hintLoopRig) newWorker(t *testing.T, ex Executor, mx Muxer) *Worker {
+	t.Helper()
+	w, err := New(Dependencies{
+		Store: r.store, Settings: r.settings, Executor: ex, Muxer: mx,
+		Rescanner: &fakeRescanner{}, WorkDir: r.workDir,
+		Interval: time.Millisecond, Logf: t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("syncworker.New: %v", err)
+	}
+	return w
+}
+
+// TestHintLoopParksSeedsAndMuxesInManualMode is the whole P1 loop without HTTP
+// or a player: an unreliable report parks at needs_review, a hint queues the
+// job, the seeded re-run is confident and muxes with no click in Manual mode,
+// and the published offset is the engine's.
+func TestHintLoopParksSeedsAndMuxesInManualMode(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not on PATH")
+	}
+	r := newHintLoopRig(t)
+	jobID := r.newJob(t)
+
+	engine := &loopEngine{}
+	engine.set(1000, 300, 0.1, 1) // low quality + no z: unreliable
+	svc := r.newService(t, engine)
+	mx := &fakeMuxer{}
+	w := r.newWorker(t, svc, mx)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	w.drain(ctx)
+
+	first, _, err := r.store.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID: %v", err)
+	}
+	if first.Status != store.SyncJobNeedsReview {
+		t.Fatalf("first run status = %q (%s), want needs_review", first.Status, first.ErrorMessage)
+	}
+	if first.ErrorMessage != "" {
+		t.Fatalf("first run error_message = %q, want empty", first.ErrorMessage)
+	}
+	if len(mx.jobs) != 0 {
+		t.Fatalf("first run muxed %d jobs, want 0", len(mx.jobs))
+	}
+	if first.CalculatedOffsetMS == 0 {
+		t.Fatalf("first run stored no best-effort offset: %+v", first)
+	}
+	if _, ok, _ := r.store.LatestSyncHint(ctx, jobID); ok {
+		t.Fatal("a hint exists before the operator submitted one")
+	}
+	firstPass := len(engine.snapshot())
+	if firstPass == 0 {
+		t.Fatal("first run never reached the engine")
+	}
+
+	hint, submitted, err := r.store.RecordSyncHintAndQueue(ctx, jobID, store.SyncHint{
+		FilmTimeMS: 10000, DonorShiftMS: 9999,
+	})
+	if err != nil || !submitted {
+		t.Fatalf("RecordSyncHintAndQueue = %+v/%v/%v, want a recorded hint", hint, submitted, err)
+	}
+
+	engine.set(1234, 0, 0.9, 20) // confident and stable
+	w.drain(ctx)
+
+	final, _, err := r.store.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after hint: %v", err)
+	}
+	if final.Status != store.SyncJobCompleted {
+		t.Fatalf("final status = %q (%s), want completed", final.Status, final.ErrorMessage)
+	}
+	if len(mx.jobs) != 1 {
+		t.Fatalf("mux calls = %d, want exactly 1 (no Start click in Manual mode)", len(mx.jobs))
+	}
+	if got := mx.jobs[0].SyncOffsetMS; got != 1234 {
+		t.Fatalf("published offset = %d, want the report's 1234, never the hint's 9999", got)
+	}
+
+	seeded := engine.snapshot()[firstPass:]
+	if len(seeded) == 0 {
+		t.Fatal("the hinted run never reached the engine")
+	}
+	wantSeed := analyze.SeedInfo{OffsetMS: 9999, FilmTimeMS: 10000, BandMS: analyze.DefaultSeedBandMS}
+	for _, job := range seeded {
+		if job.Seed == nil || job.Seed.OffsetMS != wantSeed.OffsetMS || job.Seed.BandMS != wantSeed.BandMS {
+			t.Fatalf("hinted checkpoint seed = %+v, want offset %d band %d", job.Seed, wantSeed.OffsetMS, wantSeed.BandMS)
+		}
+	}
+
+	var report analyze.Report
+	if err := json.Unmarshal([]byte(final.CheckpointsJSON), &report); err != nil {
+		t.Fatalf("decode final report: %v", err)
+	}
+	if report.Verdict != analyze.VerdictOK {
+		t.Fatalf("final report verdict = %q, want ok", report.Verdict)
+	}
+	if report.Seed == nil || *report.Seed != wantSeed {
+		t.Fatalf("report seed = %+v, want the hint %+v", report.Seed, wantSeed)
+	}
+
+	hints, err := r.store.ListSyncHints(ctx, jobID)
+	if err != nil {
+		t.Fatalf("ListSyncHints: %v", err)
+	}
+	if len(hints) != 1 || hints[0].DonorShiftMS != 9999 || hints[0].FilmTimeMS != 10000 {
+		t.Fatalf("hints after the mux = %+v, want the one unchanged submission", hints)
+	}
+	var manual sql.NullInt64
+	if err := r.store.DB.QueryRow(`SELECT manual_offset_ms FROM sync_mux_jobs WHERE id = ?`, jobID).Scan(&manual); err != nil {
+		t.Fatalf("read manual_offset_ms: %v", err)
+	}
+	if manual.Valid {
+		t.Fatalf("manual_offset_ms = %d, want NULL", manual.Int64)
+	}
+	if _, err := os.Stat(filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10))); !os.IsNotExist(err) {
+		t.Fatalf("staging should be gone after the mux, stat err = %v", err)
+	}
+}
+
+// TestHintRoundStillUnmuxableReturnsToReview proves a hinted run that is still
+// not muxable goes back to needs_review instead of failing or muxing, keeps the
+// hint history, and gives the next run the latest hint as its seed.
+func TestHintRoundStillUnmuxableReturnsToReview(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not on PATH")
+	}
+	r := newHintLoopRig(t)
+	jobID := r.newJob(t)
+
+	engine := &loopEngine{}
+	engine.set(1000, 300, 0.1, 1) // unreliable on every run
+	svc := r.newService(t, engine)
+	mx := &fakeMuxer{}
+	w := r.newWorker(t, svc, mx)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	w.drain(ctx)
+	if rec, _, _ := r.store.SyncJobByID(ctx, jobID); rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("first run status = %q, want needs_review", rec.Status)
+	}
+
+	if _, ok, err := r.store.RecordSyncHintAndQueue(ctx, jobID, store.SyncHint{
+		FilmTimeMS: 5000, DonorShiftMS: 400,
+	}); err != nil || !ok {
+		t.Fatalf("first hint = %v/%v", ok, err)
+	}
+	afterFirst := len(engine.snapshot())
+	w.drain(ctx)
+	if rec, _, _ := r.store.SyncJobByID(ctx, jobID); rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("hinted run status = %q, want needs_review", rec.Status)
+	}
+	if len(mx.jobs) != 0 {
+		t.Fatalf("mux calls = %d after an unconvincing hinted run, want 0", len(mx.jobs))
+	}
+	for _, job := range engine.snapshot()[afterFirst:] {
+		if job.Seed == nil || job.Seed.OffsetMS != 400 {
+			t.Fatalf("second-run seed = %+v, want the first hint's 400", job.Seed)
+		}
+	}
+
+	if _, ok, err := r.store.RecordSyncHintAndQueue(ctx, jobID, store.SyncHint{
+		FilmTimeMS: 9000, DonorShiftMS: 800,
+	}); err != nil || !ok {
+		t.Fatalf("second hint = %v/%v", ok, err)
+	}
+	afterSecond := len(engine.snapshot())
+	w.drain(ctx)
+
+	rec, _, _ := r.store.SyncJobByID(ctx, jobID)
+	if rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("third run status = %q, want needs_review", rec.Status)
+	}
+	if rec.ErrorMessage != "" {
+		t.Fatalf("error_message = %q, want empty in review", rec.ErrorMessage)
+	}
+	hints, err := r.store.ListSyncHints(ctx, jobID)
+	if err != nil {
+		t.Fatalf("ListSyncHints: %v", err)
+	}
+	if len(hints) != 2 {
+		t.Fatalf("hint rows = %d, want 2 (history intact)", len(hints))
+	}
+	latest, ok, err := r.store.LatestSyncHint(ctx, jobID)
+	if err != nil || !ok || latest.DonorShiftMS != 800 {
+		t.Fatalf("latest hint = %+v/%v/%v, want the second submission", latest, ok, err)
+	}
+	for _, job := range engine.snapshot()[afterSecond:] {
+		if job.Seed == nil || job.Seed.OffsetMS != 800 {
+			t.Fatalf("third-run seed = %+v, want the latest hint's 800", job.Seed)
+		}
+	}
+	if len(mx.jobs) != 0 {
+		t.Fatalf("mux calls = %d, want 0 after two unconvincing rounds", len(mx.jobs))
+	}
 }

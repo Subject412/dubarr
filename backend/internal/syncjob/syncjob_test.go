@@ -645,6 +645,60 @@ func TestExecuteEndToEnd(t *testing.T) {
 	}
 }
 
+// TestAnalysisSeedLoadsTheLatestHint pins the one place a run learns its seed:
+// the latest sync_hints row, mapped to the shipped band. A job with no hint is
+// unseeded; a second hint replaces the first as the active seed.
+func TestAnalysisSeedLoadsTheLatestHint(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "track.pl.mka")
+	if err := os.WriteFile(trackPath, []byte("mka"), 0o600); err != nil {
+		t.Fatalf("write track: %v", err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-seed", "pl", trackPath)
+	target := filepath.Join(dir, "target.mkv")
+	if err := os.WriteFile(target, []byte("target"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	libID := insertLibrary(t, f.db.DB, target, "eligible", "eng")
+	rec, err := f.db.CreateSyncJob(ctx, store.SyncJobCreate{
+		VaultTrackID:         trackID,
+		TargetLibraryCacheID: libID,
+		TargetVideoPath:      target,
+		TargetLangISO2:       "pl",
+	})
+	if err != nil {
+		t.Fatalf("CreateSyncJob: %v", err)
+	}
+
+	seed, err := f.svc.analysisSeed(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("analysisSeed with no hint: %v", err)
+	}
+	if seed != nil {
+		t.Fatalf("seed = %+v, want nil without a hint", seed)
+	}
+
+	for _, h := range []struct{ film, shift int64 }{{10000, 300}, {20000, 9999}} {
+		if _, err := f.db.DB.Exec(
+			`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms) VALUES (?, ?, ?)`,
+			rec.ID, h.film, h.shift); err != nil {
+			t.Fatalf("insert hint: %v", err)
+		}
+	}
+
+	seed, err = f.svc.analysisSeed(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("analysisSeed: %v", err)
+	}
+	want := analyze.SeedInfo{OffsetMS: 9999, FilmTimeMS: 20000, BandMS: analyze.DefaultSeedBandMS}
+	if seed == nil || *seed != want {
+		t.Fatalf("seed = %+v, want the latest hint mapped to %+v", seed, want)
+	}
+}
+
 func mustRead(t *testing.T, path string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(path)

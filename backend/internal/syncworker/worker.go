@@ -18,10 +18,14 @@
 //
 // Failure policy:
 //
-//   - Execute failure, a non-muxable verdict (an unreliable or out-of-range
-//     report, or a drift this worker cannot correct — see muxableReport), a mux
-//     failure: the job is marked failed with the first line of the reason,
-//     staging under {WORK_DIR}/jobs/{id}/ is removed and no mux is attempted.
+//   - Execute failure, a mux failure, or a non-muxable verdict with nothing to
+//     review (no checkpoint offset, or a rejected piecewise plan): the job is
+//     marked failed with the first line of the reason, staging under
+//     {WORK_DIR}/jobs/{id}/ is removed and no mux is attempted.
+//   - A non-muxable verdict with at least one checkpoint offset (drifting,
+//     unreliable, out_of_range) parks at needs_review instead, where a hint
+//     seeds the next analysis and the engine still owns the published offset
+//     (ADR-0030).
 //   - A mux refusal is terminal, never retried: [mux.ErrUnsupportedContainer]
 //     (a target or destination that is not Matroska) and the other mux
 //     sentinels surface unchanged from Mux, so the job is marked failed once
@@ -435,15 +439,16 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 	return true, nil
 }
 
-// nextUnit picks the one job a pass runs next, in the drain order: a
-// requested mux, then the lowest-id queued analysis, then (Automatic only)
-// the oldest parked job. muxRequested reports which of the two mux selections
-// chose the row, so the start can require the marker that mode relied on.
+// nextUnit picks the one job a pass runs next, in the drain order: a mux a
+// marker or hint admitted, then the lowest-id queued analysis, then (Automatic
+// only) the oldest parked job. muxRequested reports whether the selected row
+// carried the operator's request marker, so the start can require the marker
+// that selection relied on.
 func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int64, kind unitKind, muxRequested, ok bool, err error) {
-	if id, ok, err := w.nextReadyForMux(ctx, false, visited); err != nil {
+	if id, requested, ok, err := w.nextReadyForMux(ctx, false, visited); err != nil {
 		return 0, unitAnalyze, false, false, err
 	} else if ok {
-		return id, unitMux, true, true, nil
+		return id, unitMux, requested, true, nil
 	}
 	if id, ok, err := w.nextQueued(ctx, visited); err != nil {
 		return 0, unitAnalyze, false, false, err
@@ -451,7 +456,7 @@ func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int
 		return id, unitAnalyze, false, true, nil
 	}
 	if w.automaticMux(ctx) {
-		if id, ok, err := w.nextReadyForMux(ctx, true, visited); err != nil {
+		if id, _, ok, err := w.nextReadyForMux(ctx, true, visited); err != nil {
 			return 0, unitAnalyze, false, false, err
 		} else if ok {
 			return id, unitMux, false, true, nil
@@ -539,6 +544,9 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	}
 	report = applied
 	if !muxableReport(report) {
+		if reviewableReport(report) {
+			return w.parkForHand(ctx, id, report, source, fallback, segments)
+		}
 		return w.failAnalyzedJob(ctx, id, report, source, fallback, segments, unmuxableFailure(report))
 	}
 
@@ -568,6 +576,26 @@ func (w *Worker) failAnalyzedJob(ctx context.Context, id int64, report analyze.R
 		w.errorf("syncworker: job %d report+failed not recorded: %v", id, ferr)
 	}
 	return err
+}
+
+// parkForHand records the report an analysis pass produced and moves
+// analyzing -> needs_review in one transaction (ADR-0030). It is the review
+// pause, not a failure: error_message stays NULL because the report's verdict
+// and review_reason are the reason, and the operator's next act is a hint. A
+// row that already left analyzing is left untouched, exactly as the fail path
+// treats it.
+func (w *Worker) parkForHand(ctx context.Context, id int64, report analyze.Report, source, fallback string, segments []transcode.Segment) error {
+	offset := appliedOffset(report, segments)
+	parked, err := w.store.RecordSyncJobReportAndNeedsReview(context.WithoutCancel(ctx), id,
+		string(report.SyncMethod), offset, report, source, fallback)
+	if err != nil {
+		return atStage("record", err)
+	}
+	if !parked {
+		return atStage("park", fmt.Errorf("syncworker: job %d is no longer analyzing", id))
+	}
+	w.logf("syncworker: job %d analysis recorded; needs a hint (needs_review)", id)
+	return nil
 }
 
 // applyReportPlan folds the worker's own correction decision into the report
@@ -1111,6 +1139,28 @@ func muxableReport(report analyze.Report) bool {
 	return report.Fit != nil && report.Fit.Shape == analyze.ShapeDrift && report.Fit.TempoApplied
 }
 
+// reviewableReport reports whether an unmuxable report is worth a human hint:
+// a low-confidence verdict (drifting, unreliable, out_of_range) that still
+// carries at least one measured checkpoint offset (ADR-0030). Such a report
+// parks at needs_review instead of failing, because a hint can steer the
+// engine to the right peak and the engine still measures the final offset.
+//
+// A rejected piecewise plan is never reviewable: the segmenter refused a
+// boundary, and no timing hint can make that cut trustworthy, so it stays
+// terminal failed. A report with no offsets is a hard error (Execute refuses
+// it) and also stays failed.
+func reviewableReport(report analyze.Report) bool {
+	if piecewiseRejected(report) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(report.Verdict)) {
+	case analyze.VerdictDrifting, analyze.VerdictUnreliable, analyze.VerdictOutOfRange:
+		return len(report.OffsetsMS) > 0
+	default:
+		return false
+	}
+}
+
 // piecewiseCut reports whether the report carries a segmentation the job could
 // cut on: the feature ran, nothing was rejected, and more than one run survived.
 //
@@ -1201,35 +1251,38 @@ func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool) (int6
 
 // nextReadyForMux returns the oldest job parked at ready_for_review that a
 // pass has not visited. automatic admits every parked job (the switch starts
-// them unprompted); otherwise only a row carrying the operator's request
-// marker is eligible, so Manual mode never starts a mux nobody asked for.
-func (w *Worker) nextReadyForMux(ctx context.Context, automatic bool, visited map[unitKey]bool) (int64, bool, error) {
+// them unprompted); otherwise only a row the operator requested or one carrying
+// a sync hint is eligible (ADR-0030). The hint row is the durable "this job is
+// assisted" marker: a hinted job muxes in Manual mode with no second click, and
+// a normal parked job with no hint still waits.
+func (w *Worker) nextReadyForMux(ctx context.Context, automatic bool, visited map[unitKey]bool) (id int64, requested, ok bool, err error) {
 	started := 0
 	if automatic {
 		started = 1
 	}
 	rows, err := w.store.DB.QueryContext(ctx, `
-		SELECT id FROM sync_mux_jobs
-		WHERE status = ? AND (mux_requested_at IS NOT NULL OR ?)
+		SELECT id, mux_requested_at IS NOT NULL FROM sync_mux_jobs
+		WHERE status = ? AND (mux_requested_at IS NOT NULL OR ?
+		      OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id))
 		ORDER BY id ASC`, store.SyncJobReadyForReview, started)
 	if err != nil {
-		return 0, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
+		return 0, false, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return 0, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
+		var marker int
+		if err := rows.Scan(&id, &marker); err != nil {
+			return 0, false, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
 		}
 		if visited[unitKey{id: id, kind: unitMux}] {
 			continue
 		}
-		return id, true, nil
+		return id, marker == 1, true, nil
 	}
 	if err := rows.Err(); err != nil {
-		return 0, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
+		return 0, false, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
 	}
-	return 0, false, nil
+	return 0, false, false, nil
 }
 
 // automaticMux reports whether mux.options.process_mode lets the worker start

@@ -11,6 +11,7 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import {
   api,
+  ApiError,
   type ApiTokenCreated,
   type ApiTokensResponse,
   type ApproveQueueTrack,
@@ -25,6 +26,7 @@ import {
   type CreateSyncJobBody,
   type ExtractionHistoryItem,
   type Health,
+  type HintResponse,
   type HistoryPage,
   type HistoryQuery,
   type LibraryMovieResource,
@@ -398,7 +400,15 @@ export function useCreateSyncJob(): UseMutationResult<SyncJob, Error, CreateSync
  * change on its own, so polling stops there. An empty list is the exception: it
  * still polls slowly so an open page picks up a job that parks in the queue.
  */
-const liveQueueStates = new Set(['queued', 'analyzing', 'ready_for_review', 'muxing'])
+// `needs_review` keeps the queue polling rather than stopping: a hint or
+// dismiss in another tab must reach this one without a manual refresh.
+const liveQueueStates = new Set([
+  'queued',
+  'analyzing',
+  'needs_review',
+  'ready_for_review',
+  'muxing',
+])
 const liveQueuePollMs = 3_000
 const emptyQueuePollMs = 12_000
 
@@ -496,6 +506,65 @@ export function useDismissSyncJob(): UseMutationResult<
     mutationFn: (id) => api.dismissSyncJob(id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    },
+  })
+}
+
+export type SubmitHintVariables = {
+  jobId: number
+  /** The playhead film time the hint refers to, from the row's anchor. */
+  filmTimeMs: number
+  /** The donor shift in ms; positive follows offset = t_target − t_donor. */
+  donorShiftMs: number
+}
+
+/**
+ * Submits a review hint (#253) and re-reads the queue and the job. A 409 means
+ * the row was not in review any more (a second submit, a cancel), so the read
+ * that follows is what corrects the page; the error itself is shown verbatim.
+ */
+export function useSubmitHint(): UseMutationResult<
+  HintResponse,
+  Error,
+  SubmitHintVariables
+> {
+  const client = useQueryClient()
+  const refresh = (jobId: number) => {
+    void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    void client.invalidateQueries({ queryKey: queryKeys.syncJob(jobId) })
+  }
+  return useMutation({
+    mutationFn: ({ jobId, filmTimeMs, donorShiftMs }) =>
+      api.submitHint(jobId, { film_time_ms: filmTimeMs, donor_shift_ms: donorShiftMs }),
+    onSuccess: (_data, { jobId }) => refresh(jobId),
+    onError: (error, { jobId }) => {
+      if (error instanceof ApiError && error.status === 409) refresh(jobId)
+    },
+  })
+}
+
+/**
+ * Dismisses a job in review (`needs_review → cancelled`). This is not the
+ * failed-row acknowledgement: it withdraws a live job, so the queue and the
+ * job detail are both re-read.
+ */
+export function useCancelSyncJob(): UseMutationResult<
+  { id: number; state: string },
+  Error,
+  number
+> {
+  const client = useQueryClient()
+  const refresh = (id: number) => {
+    void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    void client.invalidateQueries({ queryKey: queryKeys.syncJob(id) })
+  }
+  return useMutation({
+    mutationFn: (id) => api.cancelSyncJob(id),
+    onSuccess: (_data, id) => refresh(id),
+    onError: (error, id) => {
+      // A 409 means another tab already moved the row; re-read instead of
+      // leaving a stale review row offering an action the server refuses.
+      if (error instanceof ApiError && error.status === 409) refresh(id)
     },
   })
 }

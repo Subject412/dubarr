@@ -4,11 +4,14 @@ package acceptance
 //
 // This is a store/vault-level acceptance test: it drives the real queue and
 // vault HTTP seams (the 409 for a partial donor, the preview hash, the approval
-// row) and the real vault.Writer (which hashes and copies bytes), then performs
-// the extraction hook's write loop itself. The production hook lives in
-// cmd/dubarr/main.go as an unexported closure of package main, so it cannot be
-// imported here; runWholeSetUpgrade mirrors its begin -> write -> retire ->
-// transition order exactly, which is the store/vault contract P9 pins.
+// row) and the real vault.Writer (which hashes and copies bytes).
+//
+// The apply path here is NOT the production hook. runWholeSetUpgrade is a
+// store/vault-level fixture that mirrors the hook's begin -> write -> retire ->
+// transition order so the store/vault contract can be exercised without the
+// unexported package-main closure. The real hook lives in cmd/dubarr/main.go
+// (newVaultHook), and its ordering is pinned by wiring_test.go
+// (TestVaultHookUpgradesTheWholeSet and TestVaultHookRetiresUnsuppliedMembers).
 //
 // No media fixture is used: the writer only hashes and copies bytes, and the
 // donor probe is an injected ffprobe seam, so the suite needs no testfiles/ and
@@ -303,11 +306,12 @@ func (f *vsFixture) runArchive(queueID int64) (int64, map[string]int64) {
 	return set.ID, ids
 }
 
-// runWholeSetUpgrade performs the P4b extraction hook the production closure in
-// cmd/dubarr/main.go runs, at the store/vault level: create the installing set,
-// retire the old one, move every supplied member, retire each unsupplied member
-// the operator approved losing, then supersede/activate. It returns the old and
-// new set ids.
+// runWholeSetUpgrade is a store/vault-level fixture that mirrors the P4b
+// extraction hook's order: create the installing set, retire the old one, move
+// every supplied member, retire each unsupplied member the operator approved
+// losing, then supersede/activate. It is not the production hook: that closure
+// lives in cmd/dubarr/main.go (newVaultHook), and its ordering is pinned by
+// wiring_test.go. It returns the old and new set ids.
 func (f *vsFixture) runWholeSetUpgrade(queueID int64) (int64, int64) {
 	f.t.Helper()
 	ctx := context.Background()
@@ -711,331 +715,6 @@ func vsDumpTables(t *testing.T, db *sql.DB) string {
 	return b.String()
 }
 
-// TestVaultSetLifecycle walks #262 P9 end to end: archive, whole-set upgrade,
-// partial donor refused then retired, the P7 report, and set-scoped siblings.
-func TestVaultSetLifecycle(t *testing.T) {
-	f := newVSFixture(t)
-	ctx := context.Background()
-
-	// 1. Donor A: an ordinary archive of English+Polish is one active set with
-	// one group and two members.
-	donorA := f.seedCandidate("Donor.A.mkv")
-	f.approve(donorA)
-	setA, idsA := f.runArchive(donorA)
-	if got := f.set(t, setA); got.State != store.VaultSetActive {
-		t.Fatalf("set A state = %s, want active", got.State)
-	}
-	membersA := f.members(t, setA)
-	if len(membersA) != 2 {
-		t.Fatalf("set A has %d members, want 2", len(membersA))
-	}
-	if len(idsA) != 2 || idsA["pl"] == 0 || idsA["en"] == 0 {
-		t.Fatalf("archived ids = %+v, want pl and en", idsA)
-	}
-	if got := f.setCount(t, f.mediaID(t)); got != 1 {
-		t.Fatalf("title has %d sets after the first archive, want exactly one", got)
-	}
-	for _, member := range membersA {
-		if member.SetID != setA {
-			t.Errorf("member %d set_id = %d, want %d", member.ID, member.SetID, setA)
-		}
-		if member.GroupUUID != f.set(t, setA).GroupUUID {
-			t.Errorf("member %d group = %q, want the set's group", member.ID, member.GroupUUID)
-		}
-	}
-	groupA := f.set(t, setA).GroupUUID
-
-	// 2. Donor B supplies both languages: the preview lists the whole set, the
-	// apply moves both rows into one new set under one new group, keeps both old
-	// files in the trash with one replacement audit each, and supersedes A.
-	f.probeJSON = vsProbeBilingualJSON
-	donorB := f.seedCandidate("Donor.B.mkv")
-	previewB := f.preview(t, donorB, 1)
-	if previewB.Set == nil || previewB.Set.SetID != setA || previewB.Set.State != string(store.VaultSetActive) {
-		t.Fatalf("preview B set = %+v, want active set %d", previewB.Set, setA)
-	}
-	if len(previewB.Set.Proposed) != 2 || len(previewB.Set.Missing) != 0 || !previewB.Set.Complete {
-		t.Fatalf("preview B proposed/missing/complete = %d/%d/%v, want 2/0/true",
-			len(previewB.Set.Proposed), len(previewB.Set.Missing), previewB.Set.Complete)
-	}
-	rec := f.applyUpgrade(t, donorB, previewB, false)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("apply B = %d, body %s", rec.Code, rec.Body.String())
-	}
-	membersABefore := make(map[int64]store.VaultTrackRecord, len(membersA))
-	for _, member := range membersA {
-		membersABefore[member.ID] = member
-	}
-	setA2, setB := f.runWholeSetUpgrade(donorB)
-
-	if got := f.set(t, setA2); got.State != store.VaultSetSuperseded {
-		t.Errorf("old set state = %s, want superseded", got.State)
-	}
-	newSet := f.set(t, setB)
-	if newSet.State != store.VaultSetActive {
-		t.Errorf("new set state = %s, want active", newSet.State)
-	}
-	if got := f.setCount(t, f.mediaID(t)); got != 2 {
-		t.Errorf("title has %d sets after the upgrade, want the superseded and the new one", got)
-	}
-	var activeSets int
-	if err := f.st.DB.QueryRow(
-		`SELECT count(*) FROM vault_sets WHERE vault_media_id = ? AND state = 'active'`,
-		f.mediaID(t)).Scan(&activeSets); err != nil {
-		t.Fatalf("count active sets: %v", err)
-	}
-	if activeSets != 1 {
-		t.Errorf("title has %d active sets, want exactly one", activeSets)
-	}
-	if newSet.GroupUUID == groupA {
-		t.Errorf("new set group = the old group %q, want a new donor group", groupA)
-	}
-	membersB := f.members(t, setB)
-	if len(membersB) != 2 {
-		t.Fatalf("new set has %d members, want 2", len(membersB))
-	}
-	for _, member := range membersB {
-		before, ok := membersABefore[member.ID]
-		if !ok {
-			t.Fatalf("new set gained an unexpected member %d", member.ID)
-		}
-		if member.SetID != setB || member.GroupUUID != newSet.GroupUUID {
-			t.Errorf("member %d set/group = %d/%q, want %d/%q",
-				member.ID, member.SetID, member.GroupUUID, setB, newSet.GroupUUID)
-		}
-		if member.FilePath != before.FilePath {
-			t.Errorf("member %d path moved from %q to %q, want an in-place swap",
-				member.ID, before.FilePath, member.FilePath)
-		}
-	}
-
-	audits := f.replacementAudits(t, donorB)
-	if len(audits) != 2 {
-		t.Fatalf("replacement audits = %d, want one per member", len(audits))
-	}
-	for _, audit := range audits {
-		if audit.Status != string(store.VaultReplacementCompleted) {
-			t.Errorf("replacement audit %s status = %s, want completed", audit.LangISO2, audit.Status)
-		}
-		if !strings.HasPrefix(audit.TrashPath, ".trash/") {
-			t.Errorf("replacement audit %s trash_path = %q, want a vault-relative .trash path", audit.LangISO2, audit.TrashPath)
-		}
-		if got := vsSHA256(t, filepath.Join(f.vaultDir, filepath.FromSlash(audit.TrashPath))); got != audit.OldSHA256 {
-			t.Errorf("trashed %s file sha = %s, want the old digest %s", audit.LangISO2, got, audit.OldSHA256)
-		}
-	}
-	if got := len(f.trashFiles(t)); got != 2 {
-		t.Errorf("trash holds %d files, want the two replaced members", got)
-	}
-
-	// The same-set sibling read sees the other member of this set only.
-	siblings, err := f.st.SiblingVaultTracks(ctx, setB, idsA["en"])
-	if err != nil {
-		t.Fatalf("siblings of set %d: %v", setB, err)
-	}
-	if len(siblings) != 1 || siblings[0].ID != idsA["pl"] {
-		t.Fatalf("siblings = %+v, want only the same-set pl member %d", siblings, idsA["pl"])
-	}
-
-	// 3. Donor C supplies Polish only: the default answer is a 409 naming the
-	// English member; the explicit retire_missing retires it and moves Polish
-	// into one new active set with no mixed member.
-	f.probeJSON = vsProbePolishOnlyJSON
-	donorC := f.seedCandidate("Donor.C.mkv")
-	previewC := f.preview(t, donorC, 1)
-	if previewC.Set == nil || previewC.Set.SetID != setB || previewC.Set.Complete {
-		t.Fatalf("preview C set = %+v, want incomplete set %d", previewC.Set, setB)
-	}
-	if len(previewC.Set.Missing) != 1 || previewC.Set.Missing[0].TrackID != idsA["en"] {
-		t.Fatalf("preview C missing = %+v, want the English member %d", previewC.Set.Missing, idsA["en"])
-	}
-	missing := previewC.Set.Missing[0]
-	if name := probe.LanguageName(missing.Language); name != "English" {
-		t.Fatalf("missing language %q is %q, want English", missing.Language, name)
-	}
-
-	rec = f.applyUpgrade(t, donorC, previewC, false)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("apply C without retire_missing = %d, body %s, want 409", rec.Code, rec.Body.String())
-	}
-	msg := f.errorMessage(t, rec)
-	if !strings.Contains(msg, missing.Language+"/"+missing.Variant) {
-		t.Errorf("409 = %q, want it to name the English member as %s/%s",
-			msg, missing.Language, missing.Variant)
-	}
-	if !strings.Contains(msg, "retire_missing") {
-		t.Errorf("409 = %q, want it to name retire_missing", msg)
-	}
-	var pendingStatus string
-	if err := f.st.DB.QueryRow(`SELECT status FROM import_queue WHERE id = ?`, donorC).Scan(&pendingStatus); err != nil {
-		t.Fatalf("read refused queue row: %v", err)
-	}
-	if pendingStatus != string(store.ImportPendingApproval) {
-		t.Fatalf("queue row after 409 = %s, want pending_approval", pendingStatus)
-	}
-
-	rec = f.applyUpgrade(t, donorC, previewC, true)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("apply C with retire_missing = %d, body %s", rec.Code, rec.Body.String())
-	}
-	var (
-		replaceSet    int64
-		retireMissing bool
-	)
-	if err := f.st.DB.QueryRow(
-		`SELECT COALESCE(replace_set_id, 0), retire_unsupplied FROM import_queue WHERE id = ?`, donorC).
-		Scan(&replaceSet, &retireMissing); err != nil {
-		t.Fatalf("read approve intent: %v", err)
-	}
-	if replaceSet != setB || !retireMissing {
-		t.Fatalf("approve intent = set %d retire=%v, want %d/true", replaceSet, retireMissing, setB)
-	}
-
-	englishBefore, ok := f.track(t, idsA["en"])
-	if !ok {
-		t.Fatalf("English track %d is already gone", idsA["en"])
-	}
-	oldSetC, setC := f.runWholeSetUpgrade(donorC)
-	if got := f.set(t, oldSetC); got.State != store.VaultSetSuperseded {
-		t.Errorf("replaced set state = %s, want superseded", got.State)
-	}
-	newSetC := f.set(t, setC)
-	if newSetC.State != store.VaultSetActive {
-		t.Errorf("new set state = %s, want active", newSetC.State)
-	}
-	if _, found := f.track(t, idsA["en"]); found {
-		t.Error("the retired English member still has a row")
-	}
-	retired := f.retirements(t, f.mediaID(t))
-	if len(retired) != 1 {
-		t.Fatalf("retirements = %d, want the one English member", len(retired))
-	}
-	// track_id is NULL after the member row is deleted (ON DELETE SET NULL);
-	// the audit identifies the member by language, stored path and digest.
-	if retired[0].LangISO2 != "en" || retired[0].FilePath != englishBefore.FilePath {
-		t.Errorf("retirement = %+v, want the English member at %q", retired[0], englishBefore.FilePath)
-	}
-	if retired[0].SHA256 != englishBefore.SHA256 {
-		t.Errorf("retirement sha = %s, want the stored digest %s", retired[0].SHA256, englishBefore.SHA256)
-	}
-	if got := vsSHA256(t, filepath.Join(f.vaultDir, filepath.FromSlash(retired[0].TrashPath))); got != englishBefore.SHA256 {
-		t.Errorf("retired file in trash sha = %s, want %s", got, englishBefore.SHA256)
-	}
-	polishAfter, ok := f.track(t, idsA["pl"])
-	if !ok {
-		t.Fatal("the Polish member disappeared")
-	}
-	if polishAfter.SetID != setC {
-		t.Errorf("Polish member set_id = %d, want the new set %d", polishAfter.SetID, setC)
-	}
-	membersC := f.members(t, setC)
-	if len(membersC) != 1 || membersC[0].LangISO2 != "pl" {
-		t.Fatalf("new set members = %+v, want Polish only", membersC)
-	}
-	// No mixed set for this title: the one active set is one donor's track.
-	listings, err := f.st.ListVaultSetListings(ctx)
-	if err != nil {
-		t.Fatalf("list vault sets: %v", err)
-	}
-	for _, listing := range listings {
-		if listing.Set.ID == setC && (len(listing.MixedDimensions) > 0 || listing.MixedGroupConflict) {
-			t.Errorf("set %d reported mixed: %+v", setC, listing.MixedDimensions)
-		}
-	}
-
-	// 4. The P7 report lists a seeded mixed group and a legacy duplicate, and
-	// rewrites nothing.
-	mediaID := f.mediaID(t)
-	mixedGroup := "mixed-" + vsGroupUUID(t)
-	mixedSetID := f.seedSet(t, mediaID, mixedGroup, "active")
-	// audio_tracks.import_queue_id is a real FK, so the mixed dimensions come
-	// from real donor rows rather than invented ids.
-	mixedOne := f.seedCandidate("Mixed.One.mkv")
-	mixedTwo := f.seedCandidate("Mixed.Two.mkv")
-	legacyQueue := f.seedCandidate("Mixed.Legacy.mkv")
-	frID := f.seedTrack(t, mediaID, mixedSetID, mixedGroup, "fr", "standard", "mixed-fr.mka", mixedOne, "Release.One")
-	f.seedTrack(t, mediaID, mixedSetID, mixedGroup, "de", "standard", "mixed-de.mka", mixedTwo, "Release.Two")
-	legacyID := f.seedTrack(t, mediaID, 0, "legacy-"+vsGroupUUID(t), "fr", "standard", "legacy-fr.mka", legacyQueue, "Release.Legacy")
-	if _, err := f.st.DB.Exec(
-		`INSERT INTO vault_set_conflicts
-		 (kind, vault_media_id, lang_iso2, variant, group_uuid, track_id, detail)
-		 VALUES ('duplicate_member', ?, 'fr', 'standard', ?, ?,
-		         'pre-0017 duplicate member; kept as legacy and excluded from set reuse')`,
-		mediaID, mixedGroup, legacyID); err != nil {
-		t.Fatalf("seed duplicate conflict: %v", err)
-	}
-	reported := vsDumpTables(t, f.st.DB)
-
-	var anomalies struct {
-		Conflicts []struct {
-			Kind      string `json:"kind"`
-			TrackID   *int64 `json:"track_id"`
-			Path      string `json:"path"`
-			GroupUUID string `json:"group_uuid"`
-		} `json:"conflicts"`
-		MixedSets []struct {
-			ID              int64    `json:"id"`
-			Mixed           bool     `json:"mixed"`
-			MixedDimensions []string `json:"mixed_dimensions"`
-		} `json:"mixed_sets"`
-	}
-	rec = f.doJSON(t, http.MethodGet, "/api/vault/sets/anomalies", nil, &anomalies)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("anomalies = %d, body %s", rec.Code, rec.Body.String())
-	}
-	var (
-		sawDuplicate bool
-		sawMixed     bool
-	)
-	for _, conflict := range anomalies.Conflicts {
-		if conflict.Kind == "duplicate_member" && conflict.TrackID != nil && *conflict.TrackID == legacyID {
-			sawDuplicate = true
-			if conflict.Path == "" {
-				t.Error("duplicate_member conflict reported no file path")
-			}
-		}
-	}
-	for _, set := range anomalies.MixedSets {
-		if set.ID == mixedSetID && set.Mixed {
-			sawMixed = true
-			if !vsContains(set.MixedDimensions, "import_queue_id") {
-				t.Errorf("mixed set dimensions = %v, want import_queue_id", set.MixedDimensions)
-			}
-		}
-	}
-	if !sawDuplicate {
-		t.Errorf("anomalies did not report the duplicate member %d: %+v", legacyID, anomalies.Conflicts)
-	}
-	if !sawMixed {
-		t.Errorf("anomalies did not report the mixed set %d: %+v", mixedSetID, anomalies.MixedSets)
-	}
-	if after := vsDumpTables(t, f.st.DB); after != reported {
-		t.Error("the anomalies report changed a lifecycle row")
-	}
-
-	// 5. A sync read never stages a member of another set: the Polish member's
-	// set holds one member, and the active mixed set's fr/de rows are elsewhere.
-	crossSet, err := f.st.SiblingVaultTracks(ctx, setC, idsA["pl"])
-	if err != nil {
-		t.Fatalf("cross-set siblings: %v", err)
-	}
-	if len(crossSet) != 0 {
-		t.Fatalf("cross-set siblings = %+v, want zero references", crossSet)
-	}
-	allOfC, err := f.st.SiblingVaultTracks(ctx, setC, 0)
-	if err != nil {
-		t.Fatalf("read set C members: %v", err)
-	}
-	if len(allOfC) != 1 || allOfC[0].ID != idsA["pl"] {
-		t.Fatalf("set C siblings = %+v, want only its own Polish member", allOfC)
-	}
-	for _, sibling := range allOfC {
-		if sibling.ID == frID {
-			t.Fatalf("sync staged the cross-set member %d", frID)
-		}
-	}
-}
-
 // seedSet inserts one set directly for the report fixture.
 func (f *vsFixture) seedSet(t *testing.T, mediaID int64, group, state string) int64 {
 	t.Helper()
@@ -1053,7 +732,8 @@ func (f *vsFixture) seedSet(t *testing.T, mediaID int64, group, state string) in
 }
 
 // seedTrack inserts one audio_tracks row directly (the report fixture needs a
-// legacy set_id NULL duplicate, which the writer refuses).
+// legacy set_id NULL duplicate, which the writer refuses, and a same-group row
+// in another set that the set-scoped sibling read must not stage).
 func (f *vsFixture) seedTrack(t *testing.T, mediaID, setID int64, group, lang, variant, name string, queueID int64, release string) int64 {
 	t.Helper()
 	rel := filepath.ToSlash(filepath.Join("legacy", name))
@@ -1091,4 +771,414 @@ func vsContains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestVaultSetLifecycle walks #262 P9 end to end: archive, whole-set upgrade,
+// partial donor refused then retired, the P7 report, and set-scoped siblings.
+func TestVaultSetLifecycle(t *testing.T) {
+	f := newVSFixture(t)
+	ctx := context.Background()
+
+	// Cross-step state: each step below is its own subtest so a failure names
+	// the phase, but the steps share one fixture and one database, in order.
+	var (
+		setA     int64
+		idsA     map[string]int64
+		groupA   string
+		membersA []store.VaultTrackRecord
+		setB     int64
+		setC     int64
+		newSetCG string
+		frID     int64
+	)
+
+	t.Run("1-archive", func(t *testing.T) {
+		f.t = t
+		// 1. Donor A: an ordinary archive of English+Polish is one active set
+		// with one group and two members.
+		donorA := f.seedCandidate("Donor.A.mkv")
+		f.approve(donorA)
+		setA, idsA = f.runArchive(donorA)
+		if got := f.set(t, setA); got.State != store.VaultSetActive {
+			t.Fatalf("set A state = %s, want active", got.State)
+		}
+		membersA = f.members(t, setA)
+		if len(membersA) != 2 {
+			t.Fatalf("set A has %d members, want 2", len(membersA))
+		}
+		if len(idsA) != 2 || idsA["pl"] == 0 || idsA["en"] == 0 {
+			t.Fatalf("archived ids = %+v, want pl and en", idsA)
+		}
+		if got := f.setCount(t, f.mediaID(t)); got != 1 {
+			t.Fatalf("title has %d sets after the first archive, want exactly one", got)
+		}
+		for _, member := range membersA {
+			if member.SetID != setA {
+				t.Errorf("member %d set_id = %d, want %d", member.ID, member.SetID, setA)
+			}
+			if member.GroupUUID != f.set(t, setA).GroupUUID {
+				t.Errorf("member %d group = %q, want the set's group", member.ID, member.GroupUUID)
+			}
+		}
+		groupA = f.set(t, setA).GroupUUID
+	})
+
+	t.Run("2-upgrade", func(t *testing.T) {
+		f.t = t
+		// 2. Donor B supplies both languages: the preview lists the whole set,
+		// the apply moves both rows into one new set under one new group, keeps
+		// both old files in the trash with one replacement audit each, and
+		// supersedes A.
+		f.probeJSON = vsProbeBilingualJSON
+		donorB := f.seedCandidate("Donor.B.mkv")
+		previewB := f.preview(t, donorB, 1)
+		if previewB.Set == nil || previewB.Set.SetID != setA || previewB.Set.State != string(store.VaultSetActive) {
+			t.Fatalf("preview B set = %+v, want active set %d", previewB.Set, setA)
+		}
+		if len(previewB.Set.Proposed) != 2 || len(previewB.Set.Missing) != 0 || !previewB.Set.Complete {
+			t.Fatalf("preview B proposed/missing/complete = %d/%d/%v, want 2/0/true",
+				len(previewB.Set.Proposed), len(previewB.Set.Missing), previewB.Set.Complete)
+		}
+		rec := f.applyUpgrade(t, donorB, previewB, false)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("apply B = %d, body %s", rec.Code, rec.Body.String())
+		}
+		membersABefore := make(map[int64]store.VaultTrackRecord, len(membersA))
+		for _, member := range membersA {
+			membersABefore[member.ID] = member
+		}
+		setA2, newSetB := f.runWholeSetUpgrade(donorB)
+		setB = newSetB
+
+		if got := f.set(t, setA2); got.State != store.VaultSetSuperseded {
+			t.Errorf("old set state = %s, want superseded", got.State)
+		}
+		newSet := f.set(t, setB)
+		if newSet.State != store.VaultSetActive {
+			t.Errorf("new set state = %s, want active", newSet.State)
+		}
+		if got := f.setCount(t, f.mediaID(t)); got != 2 {
+			t.Errorf("title has %d sets after the upgrade, want the superseded and the new one", got)
+		}
+		var activeSets int
+		if err := f.st.DB.QueryRow(
+			`SELECT count(*) FROM vault_sets WHERE vault_media_id = ? AND state = 'active'`,
+			f.mediaID(t)).Scan(&activeSets); err != nil {
+			t.Fatalf("count active sets: %v", err)
+		}
+		if activeSets != 1 {
+			t.Errorf("title has %d active sets, want exactly one", activeSets)
+		}
+		if newSet.GroupUUID == groupA {
+			t.Errorf("new set group = the old group %q, want a new donor group", groupA)
+		}
+		membersB := f.members(t, setB)
+		if len(membersB) != 2 {
+			t.Fatalf("new set has %d members, want 2", len(membersB))
+		}
+		for _, member := range membersB {
+			before, ok := membersABefore[member.ID]
+			if !ok {
+				t.Fatalf("new set gained an unexpected member %d", member.ID)
+			}
+			if member.SetID != setB || member.GroupUUID != newSet.GroupUUID {
+				t.Errorf("member %d set/group = %d/%q, want %d/%q",
+					member.ID, member.SetID, member.GroupUUID, setB, newSet.GroupUUID)
+			}
+			if member.FilePath != before.FilePath {
+				t.Errorf("member %d path moved from %q to %q, want an in-place swap",
+					member.ID, before.FilePath, member.FilePath)
+			}
+		}
+
+		audits := f.replacementAudits(t, donorB)
+		if len(audits) != 2 {
+			t.Fatalf("replacement audits = %d, want one per member", len(audits))
+		}
+		for _, audit := range audits {
+			if audit.Status != string(store.VaultReplacementCompleted) {
+				t.Errorf("replacement audit %s status = %s, want completed", audit.LangISO2, audit.Status)
+			}
+			if !strings.HasPrefix(audit.TrashPath, ".trash/") {
+				t.Errorf("replacement audit %s trash_path = %q, want a vault-relative .trash path", audit.LangISO2, audit.TrashPath)
+			}
+			if got := vsSHA256(t, filepath.Join(f.vaultDir, filepath.FromSlash(audit.TrashPath))); got != audit.OldSHA256 {
+				t.Errorf("trashed %s file sha = %s, want the old digest %s", audit.LangISO2, got, audit.OldSHA256)
+			}
+		}
+		if got := len(f.trashFiles(t)); got != 2 {
+			t.Errorf("trash holds %d files, want the two replaced members", got)
+		}
+
+		// A same-set read must exclude a row from another set even when that row
+		// carries the target set's group; seed one so this read is proven
+		// set-scoped rather than group-scoped.
+		twinQueue := f.seedCandidate("Twin.It.mkv")
+		twinSet := f.seedSet(t, f.mediaID(t), "twin-"+vsGroupUUID(t), string(store.VaultSetActive))
+		f.seedTrack(t, f.mediaID(t), twinSet, newSet.GroupUUID, "it", "standard", "twin-it.mka", twinQueue, "Release.Twin")
+		siblings, err := f.st.SiblingVaultTracks(ctx, setB, idsA["en"])
+		if err != nil {
+			t.Fatalf("siblings of set %d: %v", setB, err)
+		}
+		if len(siblings) != 1 || siblings[0].ID != idsA["pl"] {
+			t.Fatalf("siblings = %+v, want only the same-set pl member %d", siblings, idsA["pl"])
+		}
+	})
+
+	t.Run("3-partial-donor", func(t *testing.T) {
+		f.t = t
+		// 3. Donor C supplies Polish only: the default answer is a 409 naming
+		// the English member; the explicit retire_missing retires it and moves
+		// Polish into one new active set with no mixed member.
+		f.probeJSON = vsProbePolishOnlyJSON
+		donorC := f.seedCandidate("Donor.C.mkv")
+		previewC := f.preview(t, donorC, 1)
+		if previewC.Set == nil || previewC.Set.SetID != setB || previewC.Set.Complete {
+			t.Fatalf("preview C set = %+v, want incomplete set %d", previewC.Set, setB)
+		}
+		if len(previewC.Set.Missing) != 1 || previewC.Set.Missing[0].TrackID != idsA["en"] {
+			t.Fatalf("preview C missing = %+v, want the English member %d", previewC.Set.Missing, idsA["en"])
+		}
+		missing := previewC.Set.Missing[0]
+		if name := probe.LanguageName(missing.Language); name != "English" {
+			t.Fatalf("missing language %q is %q, want English", missing.Language, name)
+		}
+
+		rec := f.applyUpgrade(t, donorC, previewC, false)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("apply C without retire_missing = %d, body %s, want 409", rec.Code, rec.Body.String())
+		}
+		msg := f.errorMessage(t, rec)
+		if !strings.Contains(msg, missing.Language+"/"+missing.Variant) {
+			t.Errorf("409 = %q, want it to name the English member as %s/%s",
+				msg, missing.Language, missing.Variant)
+		}
+		if !strings.Contains(msg, "retire_missing") {
+			t.Errorf("409 = %q, want it to name retire_missing", msg)
+		}
+		var pendingStatus string
+		if err := f.st.DB.QueryRow(`SELECT status FROM import_queue WHERE id = ?`, donorC).Scan(&pendingStatus); err != nil {
+			t.Fatalf("read refused queue row: %v", err)
+		}
+		if pendingStatus != string(store.ImportPendingApproval) {
+			t.Fatalf("queue row after 409 = %s, want pending_approval", pendingStatus)
+		}
+
+		rec = f.applyUpgrade(t, donorC, previewC, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("apply C with retire_missing = %d, body %s", rec.Code, rec.Body.String())
+		}
+		var (
+			replaceSet    int64
+			retireMissing bool
+		)
+		if err := f.st.DB.QueryRow(
+			`SELECT COALESCE(replace_set_id, 0), retire_unsupplied FROM import_queue WHERE id = ?`, donorC).
+			Scan(&replaceSet, &retireMissing); err != nil {
+			t.Fatalf("read approve intent: %v", err)
+		}
+		if replaceSet != setB || !retireMissing {
+			t.Fatalf("approve intent = set %d retire=%v, want %d/true", replaceSet, retireMissing, setB)
+		}
+
+		englishBefore, ok := f.track(t, idsA["en"])
+		if !ok {
+			t.Fatalf("English track %d is already gone", idsA["en"])
+		}
+		oldSetC, newSetC2 := f.runWholeSetUpgrade(donorC)
+		setC = newSetC2
+		if got := f.set(t, oldSetC); got.State != store.VaultSetSuperseded {
+			t.Errorf("replaced set state = %s, want superseded", got.State)
+		}
+		newSetC := f.set(t, setC)
+		newSetCG = newSetC.GroupUUID
+		if newSetC.State != store.VaultSetActive {
+			t.Errorf("new set state = %s, want active", newSetC.State)
+		}
+		if _, found := f.track(t, idsA["en"]); found {
+			t.Error("the retired English member still has a row")
+		}
+		retired := f.retirements(t, f.mediaID(t))
+		if len(retired) != 1 {
+			t.Fatalf("retirements = %d, want the one English member", len(retired))
+		}
+		// track_id is NULL after the member row is deleted (ON DELETE SET NULL);
+		// the audit identifies the member by language, stored path and digest.
+		if retired[0].LangISO2 != "en" || retired[0].FilePath != englishBefore.FilePath {
+			t.Errorf("retirement = %+v, want the English member at %q", retired[0], englishBefore.FilePath)
+		}
+		if retired[0].SHA256 != englishBefore.SHA256 {
+			t.Errorf("retirement sha = %s, want the stored digest %s", retired[0].SHA256, englishBefore.SHA256)
+		}
+		if got := vsSHA256(t, filepath.Join(f.vaultDir, filepath.FromSlash(retired[0].TrashPath))); got != englishBefore.SHA256 {
+			t.Errorf("retired file in trash sha = %s, want %s", got, englishBefore.SHA256)
+		}
+		polishAfter, ok := f.track(t, idsA["pl"])
+		if !ok {
+			t.Fatal("the Polish member disappeared")
+		}
+		if polishAfter.SetID != setC {
+			t.Errorf("Polish member set_id = %d, want the new set %d", polishAfter.SetID, setC)
+		}
+		membersC := f.members(t, setC)
+		if len(membersC) != 1 || membersC[0].LangISO2 != "pl" {
+			t.Fatalf("new set members = %+v, want Polish only", membersC)
+		}
+		// No mixed set for this title: the one active set is one donor's track.
+		listings, err := f.st.ListVaultSetListings(ctx)
+		if err != nil {
+			t.Fatalf("list vault sets: %v", err)
+		}
+		for _, listing := range listings {
+			if listing.Set.ID == setC && (len(listing.MixedDimensions) > 0 || listing.MixedGroupConflict) {
+				t.Errorf("set %d reported mixed: %+v", setC, listing.MixedDimensions)
+			}
+		}
+	})
+
+	t.Run("4-mixed-report", func(t *testing.T) {
+		f.t = t
+		// 4. The P7 report lists a seeded mixed group, a legacy duplicate and
+		// the group crossing a mixed_group conflict records, and rewrites
+		// nothing.
+		mediaID := f.mediaID(t)
+		mixedGroup := "mixed-" + vsGroupUUID(t)
+		mixedSetID := f.seedSet(t, mediaID, mixedGroup, string(store.VaultSetActive))
+		// audio_tracks.import_queue_id is a real FK, so the mixed dimensions
+		// come from real donor rows rather than invented ids.
+		mixedOne := f.seedCandidate("Mixed.One.mkv")
+		mixedTwo := f.seedCandidate("Mixed.Two.mkv")
+		legacyQueue := f.seedCandidate("Mixed.Legacy.mkv")
+		// fr belongs to mixedSetID but carries set C's group: a group-scoped
+		// sibling read would return it, a set-scoped one never will.
+		frID = f.seedTrack(t, mediaID, mixedSetID, newSetCG, "fr", "standard", "mixed-fr.mka", mixedOne, "Release.One")
+		f.seedTrack(t, mediaID, mixedSetID, mixedGroup, "de", "standard", "mixed-de.mka", mixedTwo, "Release.Two")
+		legacyID := f.seedTrack(t, mediaID, 0, "legacy-"+vsGroupUUID(t), "fr", "standard", "legacy-fr.mka", legacyQueue, "Release.Legacy")
+		if _, err := f.st.DB.Exec(
+			`INSERT INTO vault_set_conflicts
+			 (kind, vault_media_id, lang_iso2, variant, group_uuid, track_id, detail)
+			 VALUES ('duplicate_member', ?, 'fr', 'standard', ?, ?,
+			         'pre-0017 duplicate member; kept as legacy and excluded from set reuse')`,
+			mediaID, mixedGroup, legacyID); err != nil {
+			t.Fatalf("seed duplicate conflict: %v", err)
+		}
+		// An unresolved mixed_group conflict naming set C's group must surface
+		// even though set C's attached members agree on every dimension.
+		if _, err := f.st.DB.Exec(
+			`INSERT INTO vault_set_conflicts
+			 (kind, vault_media_id, group_uuid, detail)
+			 VALUES ('mixed_group', ?, ?,
+			         'pre-0017 group spans more than one donor job, release, title or episode; review and re-extract')`,
+			mediaID, newSetCG); err != nil {
+			t.Fatalf("seed mixed_group conflict: %v", err)
+		}
+		reported := vsDumpTables(t, f.st.DB)
+
+		var anomalies struct {
+			Conflicts []struct {
+				Kind      string `json:"kind"`
+				TrackID   *int64 `json:"track_id"`
+				Path      string `json:"path"`
+				GroupUUID string `json:"group_uuid"`
+			} `json:"conflicts"`
+			MixedSets []struct {
+				ID                 int64    `json:"id"`
+				Mixed              bool     `json:"mixed"`
+				MixedDimensions    []string `json:"mixed_dimensions"`
+				MixedGroupConflict bool     `json:"mixed_group_conflict"`
+			} `json:"mixed_sets"`
+		}
+		rec := f.doJSON(t, http.MethodGet, "/api/vault/sets/anomalies", nil, &anomalies)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("anomalies = %d, body %s", rec.Code, rec.Body.String())
+		}
+		var (
+			sawDuplicate     bool
+			sawMixed         bool
+			sawMixedConflict bool
+		)
+		for _, conflict := range anomalies.Conflicts {
+			if conflict.Kind == "duplicate_member" && conflict.TrackID != nil && *conflict.TrackID == legacyID {
+				sawDuplicate = true
+				if conflict.Path == "" {
+					t.Error("duplicate_member conflict reported no file path")
+				}
+			}
+		}
+		for _, set := range anomalies.MixedSets {
+			switch set.ID {
+			case mixedSetID:
+				if set.Mixed {
+					sawMixed = true
+					if !vsContains(set.MixedDimensions, "import_queue_id") {
+						t.Errorf("mixed set dimensions = %v, want import_queue_id", set.MixedDimensions)
+					}
+				}
+			case setC:
+				sawMixedConflict = true
+				if !set.Mixed || !set.MixedGroupConflict {
+					t.Errorf("set %d mixed/conflict = %v/%v, want true/true", setC, set.Mixed, set.MixedGroupConflict)
+				}
+				if len(set.MixedDimensions) != 0 {
+					t.Errorf("set %d mixed dimensions = %v, want none", setC, set.MixedDimensions)
+				}
+			}
+		}
+		if !sawDuplicate {
+			t.Errorf("anomalies did not report the duplicate member %d: %+v", legacyID, anomalies.Conflicts)
+		}
+		if !sawMixed {
+			t.Errorf("anomalies did not report the mixed set %d: %+v", mixedSetID, anomalies.MixedSets)
+		}
+		if !sawMixedConflict {
+			t.Errorf("anomalies did not report set %d through its mixed_group conflict: %+v", setC, anomalies.MixedSets)
+		}
+		if after := vsDumpTables(t, f.st.DB); after != reported {
+			t.Error("the anomalies report changed a lifecycle row")
+		}
+	})
+
+	t.Run("5-cross-set", func(t *testing.T) {
+		f.t = t
+		// 5. A sync read never stages a member of another set. Set C holds only
+		// the Polish member, while fr lives in another set but carries set C's
+		// group, so only a set-scoped read returns the Polish member alone.
+		crossSet, err := f.st.SiblingVaultTracks(ctx, setC, idsA["pl"])
+		if err != nil {
+			t.Fatalf("cross-set siblings: %v", err)
+		}
+		if len(crossSet) != 0 {
+			t.Fatalf("cross-set siblings = %+v, want zero references", crossSet)
+		}
+		allOfC, err := f.st.SiblingVaultTracks(ctx, setC, 0)
+		if err != nil {
+			t.Fatalf("read set C members: %v", err)
+		}
+		if len(allOfC) != 1 || allOfC[0].ID != idsA["pl"] {
+			t.Fatalf("set C siblings = %+v, want only its own Polish member", allOfC)
+		}
+		for _, sibling := range allOfC {
+			if sibling.ID == frID {
+				t.Fatalf("sync staged the cross-set member %d", frID)
+			}
+		}
+
+		// The active guard: a sibling in a fresh set that is forced retiring is
+		// never staged, even though it is a member of that set.
+		retiringQueue := f.seedCandidate("Retiring.Sibling.mkv")
+		retiringGroup := "retiring-" + vsGroupUUID(t)
+		retiringSet := f.seedSet(t, f.mediaID(t), retiringGroup, string(store.VaultSetActive))
+		retiringTarget := f.seedTrack(t, f.mediaID(t), retiringSet, retiringGroup, "es", "standard", "retiring-es.mka", retiringQueue, "Release.Retiring")
+		retiringSibling := f.seedTrack(t, f.mediaID(t), retiringSet, retiringGroup, "ja", "standard", "retiring-ja.mka", retiringQueue, "Release.Retiring")
+		if _, err := f.st.TransitionVaultSet(ctx, retiringSet, store.VaultSetRetiring); err != nil {
+			t.Fatalf("force set %d retiring: %v", retiringSet, err)
+		}
+		inactiveSiblings, err := f.st.SiblingVaultTracks(ctx, retiringSet, retiringTarget)
+		if err != nil {
+			t.Fatalf("retiring-set siblings: %v", err)
+		}
+		if len(inactiveSiblings) != 0 {
+			t.Fatalf("retiring set staged %+v, want zero references (sibling %d)", inactiveSiblings, retiringSibling)
+		}
+	})
 }

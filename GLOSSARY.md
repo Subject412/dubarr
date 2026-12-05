@@ -72,6 +72,14 @@ _Avoid_: source language
 The constant time shift applied to the donor track, defined as offset_ms = t_target − t_donor; positive delays the donor, negative advances it.
 _Avoid_: delay, shift, lag
 
+**Sync Hint**:
+A time-stamped playhead in the target plus a donor shift, submitted from the Sync Bench. It seeds the engine's search and is never the published offset.
+_Avoid_: manual offset, override
+
+**Local Lock**:
+The sub-second refinement of a Sync Hint around its playhead, returned as feedback while the full analysis runs; it never publishes.
+_Avoid_: preview offset, first guess
+
 **Checkpoint**:
 One sampling point along the timeline where donor and reference are cross-correlated; several checkpoints reveal constant offset, linear drift or mid-file cuts.
 _Avoid_: anchor, sync point
@@ -95,6 +103,18 @@ _Avoid_: accuracy, error
 **Preview Slice**:
 A short clip generated for visual inspection in Sync Studio; distinct from an analysis Checkpoint.
 _Avoid_: checkpoint (when meaning the studio clip)
+
+**Preview Sample**:
+The disposable low-quality video and audio copy generated for the Sync Bench: a six-minute activity-picked window, 360p H.264, separate target and donor tracks. It is never the library file and is distinct from a Preview Slice.
+_Avoid_: proxy, preview (when meaning the Slice)
+
+**Sample Window**:
+The six-minute span of the target chosen for a Preview Sample by an audio-activity score.
+_Avoid_: checkpoint window (that is an analysis window)
+
+**Sync Bench**:
+The Mux Queue surface that plays a Preview Sample with every target and donor track and submits a Sync Hint.
+_Avoid_: Sync Studio (that is the chart experiment surface), player
 
 **Drift**:
 A speed/FPS mismatch between donor and target: the checkpoint offsets form a straight, sloped line (high R², slope above the floor), so the whole track is corrected in one ffmpeg pass by a tempo factor, `atempo = 1 − slope/1000`. Sync Studio badges the fit shape as `drift`.
@@ -123,6 +143,10 @@ _Avoid_: job creation, insert (when meaning this moment)
 **Held**:
 A sync job that exists but may not start yet: the approval is recorded, the job was born `held` with a reason (`waiting_for_tags`, `missing_target`, `target_changed`), and it promotes itself to `queued` the next time eligibility is projected — no second approval. A held job is not a failure; a withdrawn approval cancels it with `cancelled_by_rejection`. The UI calls it **waiting** and shows the reason as a sentence.
 _Avoid_: blocked, stalled, pending
+
+**Needs a Hand**:
+The Mux Queue state (`needs_review`) of a sync job whose analysis produced a best-effort offset but no confident verdict. It is not a failure: the operator seeds a new analysis from the Sync Bench, and the engine still owns the published offset.
+_Avoid_: manual job, failed job
 
 **Variant**:
 The classification of an audio track: dubbing, lektor, original, standard or commentary; commentary is excluded by policy.

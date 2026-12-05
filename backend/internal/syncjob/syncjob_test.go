@@ -1368,16 +1368,17 @@ type queueJobsPayload struct {
 // unchanged.
 func TestSiblingReferenceRefusesInactiveVaultSet(t *testing.T) {
 	cases := []struct {
-		name  string
-		state store.VaultSetState // "" seeds a legacy row with set_id NULL
-		want  string
+		name      string
+		state     store.VaultSetState // "" seeds a legacy row with set_id NULL
+		want      string
+		wantState string // inactive sets name their state in the error for the UI
 	}{
-		{"retiring", store.VaultSetRetiring, "refusing to stage references"},
-		{"installing", store.VaultSetInstalling, "refusing to stage references"},
-		{"needs_attention", store.VaultSetNeedsAttention, "refusing to stage references"},
-		{"superseded", store.VaultSetSuperseded, "refusing to stage references"},
-		{"legacy no set", "", "has no vault set"},
-		{"active set proceeds", store.VaultSetActive, "has no file"},
+		{"retiring", store.VaultSetRetiring, "refusing to stage references", string(store.VaultSetRetiring)},
+		{"installing", store.VaultSetInstalling, "refusing to stage references", string(store.VaultSetInstalling)},
+		{"needs_attention", store.VaultSetNeedsAttention, "refusing to stage references", string(store.VaultSetNeedsAttention)},
+		{"superseded", store.VaultSetSuperseded, "refusing to stage references", string(store.VaultSetSuperseded)},
+		{"legacy no set", "", "has no vault set", ""},
+		{"active set proceeds", store.VaultSetActive, "has no file", ""},
 	}
 
 	for _, tc := range cases {
@@ -1426,6 +1427,9 @@ func TestSiblingReferenceRefusesInactiveVaultSet(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("runAnalysis error = %v, want it to name %q", err, tc.want)
+			}
+			if tc.wantState != "" && !strings.Contains(err.Error(), tc.wantState) {
+				t.Fatalf("runAnalysis error = %v, want it to name the %q state", err, tc.wantState)
 			}
 		})
 	}

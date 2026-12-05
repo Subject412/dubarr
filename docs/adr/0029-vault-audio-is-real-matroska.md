@@ -35,5 +35,6 @@ A vault audio file is a **real Matroska container** with a `.mka` extension.
   legacy raw `.mka` is still read and muxed.
 - No database or schema change: the container is not recorded, and codec fields
   still come from the staged file.
-- `CHANGELOG` drops the "raw ADTS under `.mka`" known limit and names the legacy
-  behaviour instead.
+- The `[Unreleased]` changelog entry names the change and the legacy behaviour;
+  the released `0.10.0` known limit stays as published history and is not
+  rewritten.

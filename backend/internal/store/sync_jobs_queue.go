@@ -5,19 +5,22 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 
 	"github.com/Subject412/dubarr/backend/internal/probe"
 )
 
-// muxQueueStatuses are the states the Mux Queue shows: the five live states
+// muxQueueStatuses are the states the Mux Queue shows: the six live states
 // plus a failed row, which is not terminal to the operator until dismissed.
-// Completed and cancelled are history and never appear.
+// Completed and cancelled are history and never appear. needs_review belongs
+// here because the queue row is the review surface (ADR-0030).
 var muxQueueStatuses = []SyncJobStatus{
 	SyncJobQueued,
 	SyncJobHeld,
 	SyncJobAnalyzing,
+	SyncJobNeedsReview,
 	SyncJobReadyForReview,
 	SyncJobMuxing,
 	SyncJobFailed,
@@ -35,7 +38,7 @@ type MuxQueueJob struct {
 	TargetLibraryCacheID int64
 	TargetTrackID        int64
 	// Status is the persisted state, not the public GET /api/sync/jobs
-	// vocabulary: the queue names the five live states plus failed.
+	// vocabulary: the queue names the six live states plus failed.
 	Status       SyncJobStatus
 	HeldReason   string
 	ErrorMessage string
@@ -56,6 +59,18 @@ type MuxQueueJob struct {
 	CalculatedOffsetMS int64
 	Verdict            string
 	PrecisionMS        float64
+	// ReviewReason is the report's own review_reason: why a job needs a hand
+	// even though its verdict alone does not demand one. Empty when absent.
+	ReviewReason string
+	// AnchorFilmTimeMS is the film midpoint (ms) of the report checkpoint the
+	// bench should open at: the highest match_z when any checkpoint measured
+	// one, otherwise the highest quality. 0 when the report has no checkpoints.
+	AnchorFilmTimeMS int64
+	// HintCount is how many hints the job has; LastHintMS is the newest
+	// donor_shift_ms, nil before the first hint. There is no active flag (the
+	// latest row is the seed), so these are the only durable hint signals here.
+	HintCount  int
+	LastHintMS *int64
 	// MuxRequestedAt and DismissedAt are the guarded markers: a request only
 	// means something on ready_for_review, a dismissal only on failed.
 	MuxRequestedAt string
@@ -67,7 +82,7 @@ type MuxQueueJob struct {
 }
 
 // ListMuxQueueJobs is the one joined read behind GET /api/sync/queue. It returns
-// the five live sync states plus undismissed failed rows, oldest first; a
+// the six live sync states plus undismissed failed rows, oldest first; a
 // dismissed failed row is hidden until its own record changes, which is what
 // dismissal means (the row and its error stay for history).
 func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
@@ -87,7 +102,10 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		       COALESCE(j.calculated_offset_ms, 0),
 		       COALESCE(j.checkpoints_json, '[]'),
 		       COALESCE(j.mux_requested_at, ''), COALESCE(j.dismissed_at, ''),
-		       COALESCE(j.updated_at, ''), j.mux_requested_at IS NOT NULL
+		       COALESCE(j.updated_at, ''), j.mux_requested_at IS NOT NULL,
+		       (SELECT count(*) FROM sync_hints h WHERE h.sync_job_id = j.id),
+		       (SELECT h.donor_shift_ms FROM sync_hints h
+		         WHERE h.sync_job_id = j.id ORDER BY h.id DESC LIMIT 1)
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
 		JOIN vault_media m ON m.id = a.vault_media_id
@@ -107,6 +125,7 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			season, episode sql.NullInt64
 			report          string
 			year            sql.NullInt64
+			lastHint        sql.NullInt64
 		)
 		if err := rows.Scan(&job.ID, &job.TargetLibraryCacheID, &job.TargetTrackID,
 			&job.Status, &job.HeldReason, &job.ErrorMessage,
@@ -115,7 +134,7 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			&season, &episode, &job.LangISO2,
 			&job.CalculatedOffsetMS, &report,
 			&job.MuxRequestedAt, &job.DismissedAt, &job.UpdatedAt,
-			&job.Requested); err != nil {
+			&job.Requested, &job.HintCount, &lastHint); err != nil {
 			return nil, fmt.Errorf("store: scan mux queue job: %w", err)
 		}
 		job.TargetFilename = filepath.Base(job.TargetVideoPath)
@@ -128,8 +147,15 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			v := int(episode.Int64)
 			job.Episode = &v
 		}
+		if lastHint.Valid {
+			v := lastHint.Int64
+			job.LastHintMS = &v
+		}
 		job.LanguageName = probe.LanguageName(job.LangISO2)
-		job.Verdict, job.PrecisionMS = queueReportFields(report)
+		parsed := parseQueueReport(report)
+		job.Verdict, job.PrecisionMS = parsed.Verdict, parsed.PrecisionMS
+		job.ReviewReason = parsed.ReviewReason
+		job.AnchorFilmTimeMS = parsed.anchorFilmTimeMS()
 		out = append(out, job)
 	}
 	if err := rows.Err(); err != nil {
@@ -138,20 +164,69 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 	return out, nil
 }
 
-// queueReportFields reads the two report fields the queue needs. checkpoints_json
-// holds the whole analyze.Report; a pre-analysis row stores '[]' (or NULL) and a
-// report this build cannot parse is reported as no verdict rather than failing
-// the listing — the row's state is still the operator's business.
-func queueReportFields(raw string) (verdict string, precisionMS float64) {
+// queueReport is the slice of analyze.Report the queue reads. It is a local
+// shape on purpose: the store must not import the analysis package, and an
+// additive report field needs no change here.
+type queueReport struct {
+	Verdict      string  `json:"verdict"`
+	PrecisionMS  float64 `json:"precision_ms"`
+	ReviewReason string  `json:"review_reason"`
+	Checkpoints  []struct {
+		SliceStartSec float64 `json:"slice_start_sec"`
+		SliceLenSec   float64 `json:"slice_len_sec"`
+		Quality       float64 `json:"correlation_quality"`
+		MatchZ        float64 `json:"match_z"`
+	} `json:"checkpoints"`
+}
+
+// parseQueueReport reads checkpoints_json. A pre-analysis row stores '[]' (or
+// NULL) and a report this build cannot parse is reported as an empty report
+// rather than failing the listing — the row's state is still the operator's
+// business.
+func parseQueueReport(raw string) queueReport {
+	var report queueReport
 	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "[]" {
-		return "", 0
-	}
-	var report struct {
-		Verdict     string  `json:"verdict"`
-		PrecisionMS float64 `json:"precision_ms"`
+		return report
 	}
 	if err := json.Unmarshal([]byte(raw), &report); err != nil {
-		return "", 0
+		return queueReport{}
 	}
+	return report
+}
+
+// queueReportFields reads the two report fields the history ledger needs.
+func queueReportFields(raw string) (verdict string, precisionMS float64) {
+	report := parseQueueReport(raw)
 	return report.Verdict, report.PrecisionMS
+}
+
+// anchorFilmTimeMS picks the checkpoint the bench should open at: the highest
+// match_z when any checkpoint measured one, otherwise the highest quality. The
+// anchor is that checkpoint's film midpoint in ms; 0 means the report has none.
+func (r queueReport) anchorFilmTimeMS() int64 {
+	if len(r.Checkpoints) == 0 {
+		return 0
+	}
+	best := 0
+	bestMatchZ := r.Checkpoints[0].MatchZ
+	anyMatchZ := false
+	for i, cp := range r.Checkpoints {
+		if cp.MatchZ > 0 {
+			anyMatchZ = true
+		}
+		if cp.MatchZ > bestMatchZ {
+			best, bestMatchZ = i, cp.MatchZ
+		}
+	}
+	if !anyMatchZ {
+		best = 0
+		bestQuality := r.Checkpoints[0].Quality
+		for i, cp := range r.Checkpoints {
+			if cp.Quality > bestQuality {
+				best, bestQuality = i, cp.Quality
+			}
+		}
+	}
+	cp := r.Checkpoints[best]
+	return int64(math.Round((cp.SliceStartSec + cp.SliceLenSec/2) * 1000))
 }

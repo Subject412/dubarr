@@ -18,7 +18,10 @@ func legalSyncJobMoves() [][2]SyncJobStatus {
 		{SyncJobHeld, SyncJobCancelled},           // rejection withdraws intent
 		{SyncJobAnalyzing, SyncJobHeld},           // claim-time gate recheck
 		{SyncJobAnalyzing, SyncJobReadyForReview}, // report recorded, mux pending
+		{SyncJobAnalyzing, SyncJobNeedsReview},    // unmuxable report with an offset
 		{SyncJobAnalyzing, SyncJobFailed},         // analysis/encoder/verdict error
+		{SyncJobNeedsReview, SyncJobQueued},       // hint submitted (atomic)
+		{SyncJobNeedsReview, SyncJobCancelled},    // operator dismiss
 		{SyncJobReadyForReview, SyncJobMuxing},    // start requested or Automatic
 		{SyncJobMuxing, SyncJobHeld},              // gate recheck mid-mux
 		{SyncJobMuxing, SyncJobCompleted},         // published
@@ -32,6 +35,7 @@ func allSyncJobStatuses() []SyncJobStatus {
 		SyncJobQueued,
 		SyncJobHeld,
 		SyncJobAnalyzing,
+		SyncJobNeedsReview,
 		SyncJobReadyForReview,
 		SyncJobMuxing,
 		SyncJobCompleted,
@@ -67,7 +71,8 @@ func TestSyncJobTerminalStatusesDeriveFromTable(t *testing.T) {
 		t.Fatalf("SyncJobTerminalStatuses() = %v, want %v", got, want)
 	}
 	for _, live := range []SyncJobStatus{
-		SyncJobQueued, SyncJobHeld, SyncJobAnalyzing, SyncJobReadyForReview, SyncJobMuxing,
+		SyncJobQueued, SyncJobHeld, SyncJobAnalyzing, SyncJobNeedsReview,
+		SyncJobReadyForReview, SyncJobMuxing,
 	} {
 		for _, got := range SyncJobTerminalStatuses() {
 			if got == live {
@@ -110,9 +115,14 @@ func TestSyncJobTransitionTableRefusesNamedIllegalMoves(t *testing.T) {
 		{"skipped step queued to completed", SyncJobQueued, SyncJobCompleted},
 		{"revive completed", SyncJobCompleted, SyncJobAnalyzing},
 		{"revive failed", SyncJobFailed, SyncJobQueued},
+		{"revive failed into review", SyncJobFailed, SyncJobNeedsReview},
+		{"review cannot fail directly", SyncJobNeedsReview, SyncJobFailed},
+		{"review must re-run, not queue for mux", SyncJobNeedsReview, SyncJobReadyForReview},
+		{"review cannot skip the hint", SyncJobNeedsReview, SyncJobAnalyzing},
 		{"parked job cannot be held", SyncJobReadyForReview, SyncJobHeld},
 		{"self move queued", SyncJobQueued, SyncJobQueued},
 		{"self move analyzing", SyncJobAnalyzing, SyncJobAnalyzing},
+		{"self move needs review", SyncJobNeedsReview, SyncJobNeedsReview},
 		{"self move ready", SyncJobReadyForReview, SyncJobReadyForReview},
 		{"self move completed", SyncJobCompleted, SyncJobCompleted},
 		{"self move failed", SyncJobFailed, SyncJobFailed},
@@ -137,14 +147,15 @@ func TestSyncJobTransitionTableRefusesNamedIllegalMoves(t *testing.T) {
 // a guard without touching this test fails here.
 func TestSyncJobGuardsDeriveFromTable(t *testing.T) {
 	wantSources := map[SyncJobStatus][]SyncJobStatus{
-		SyncJobQueued:         {SyncJobHeld, SyncJobMuxing},
+		SyncJobQueued:         {SyncJobHeld, SyncJobNeedsReview, SyncJobMuxing},
 		SyncJobHeld:           {SyncJobAnalyzing, SyncJobMuxing},
 		SyncJobAnalyzing:      {SyncJobQueued},
+		SyncJobNeedsReview:    {SyncJobAnalyzing},
 		SyncJobReadyForReview: {SyncJobAnalyzing},
 		SyncJobMuxing:         {SyncJobReadyForReview},
 		SyncJobCompleted:      {SyncJobMuxing},
 		SyncJobFailed:         {SyncJobAnalyzing, SyncJobMuxing},
-		SyncJobCancelled:      {SyncJobQueued, SyncJobHeld},
+		SyncJobCancelled:      {SyncJobQueued, SyncJobHeld, SyncJobNeedsReview},
 	}
 	for _, to := range allSyncJobStatuses() {
 		t.Run(string(to), func(t *testing.T) {

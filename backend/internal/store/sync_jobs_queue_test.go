@@ -43,7 +43,64 @@ func seedQueueJob(t *testing.T, st *Store, dir, name, title string, season, epis
 	return jobID
 }
 
-// TestListMuxQueueJobs covers the joined read: only the five live states plus an
+// TestAnchorFilmTimePicksBestCheckpoint pins the bench's opening position: the
+// film midpoint of the checkpoint with the highest match_z when any checkpoint
+// measured a z, otherwise the highest quality, and 0 when there are none.
+func TestAnchorFilmTimePicksBestCheckpoint(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	zWins := seedQueueJob(t, st, dir, "z-wins", "Shrek", nil, nil, "pl", SyncJobNeedsReview)
+	qualityWins := seedQueueJob(t, st, dir, "quality-wins", "Shrek", nil, nil, "pl", SyncJobNeedsReview)
+	noCheckpoints := seedQueueJob(t, st, dir, "no-checkpoints", "Shrek", nil, nil, "pl", SyncJobNeedsReview)
+
+	reports := map[int64]string{
+		// The quality-best checkpoint is deliberately not the z-best one, and
+		// the high-z checkpoint is not the first in the list.
+		zWins: `{"verdict":"drift","checkpoints":[` +
+			`{"slice_start_sec":200,"slice_len_sec":40,"correlation_quality":0.90,"match_z":1.5},` +
+			`{"slice_start_sec":400,"slice_len_sec":20,"correlation_quality":0.40,"match_z":14.0}]}`,
+		qualityWins: `{"verdict":"unreliable","checkpoints":[` +
+			`{"slice_start_sec":10,"slice_len_sec":10,"correlation_quality":0.30,"match_z":0},` +
+			`{"slice_start_sec":50,"slice_len_sec":30,"correlation_quality":0.80,"match_z":0}]}`,
+		noCheckpoints: `{"verdict":"out_of_range","checkpoints":[]}`,
+	}
+	for id, report := range reports {
+		if _, err := st.DB.Exec(
+			`UPDATE sync_mux_jobs SET checkpoints_json = ? WHERE id = ?`, report, id); err != nil {
+			t.Fatalf("record report of job %d: %v", id, err)
+		}
+	}
+
+	jobs, err := st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs: %v", err)
+	}
+	byID := map[int64]MuxQueueJob{}
+	for _, job := range jobs {
+		byID[job.ID] = job
+	}
+	for _, tc := range []struct {
+		id   int64
+		want int64
+		why  string
+	}{
+		{zWins, 410000, "highest match_z (start 400 s + 20/2)"},
+		{qualityWins, 65000, "highest quality when no z was measured (start 50 s + 30/2)"},
+		{noCheckpoints, 0, "no checkpoints"},
+	} {
+		if got := byID[tc.id].AnchorFilmTimeMS; got != tc.want {
+			t.Errorf("job %d anchor = %d, want %d (%s)", tc.id, got, tc.want, tc.why)
+		}
+	}
+}
+
+// TestListMuxQueueJobs covers the joined read: only the live states plus an
 // undismissed failed row, oldest first, with the media identity, the resolved
 // language name and the parsed report fields.
 func TestListMuxQueueJobs(t *testing.T) {
@@ -59,6 +116,7 @@ func TestListMuxQueueJobs(t *testing.T) {
 	queued := seedQueueJob(t, st, dir, "queued", "Shrek", nil, nil, "pl", SyncJobQueued)
 	held := seedQueueJob(t, st, dir, "held", "Friends", &season, &episode, "pol", SyncJobHeld)
 	analyzing := seedQueueJob(t, st, dir, "analyzing", "Shrek", nil, nil, "pl", SyncJobAnalyzing)
+	review := seedQueueJob(t, st, dir, "review", "Shrek", nil, nil, "pl", SyncJobNeedsReview)
 	ready := seedQueueJob(t, st, dir, "ready", "Friends", &season, &episode, "pl", SyncJobReadyForReview)
 	requested := seedQueueJob(t, st, dir, "requested", "Shrek", nil, nil, "pl", SyncJobReadyForReview)
 	muxing := seedQueueJob(t, st, dir, "muxing", "Shrek", nil, nil, "pl", SyncJobMuxing)
@@ -88,6 +146,24 @@ func TestListMuxQueueJobs(t *testing.T) {
 		`UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, requested); err != nil {
 		t.Fatalf("request mux: %v", err)
 	}
+	// The review row carries the report that parked it, a review reason and two
+	// hints; the anchor is the highest-match_z checkpoint's film midpoint.
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET calculated_offset_ms = 333, checkpoints_json = ? WHERE id = ?`,
+		`{"verdict":"unreliable","precision_ms":6.5,"review_reason":"the cut was not confident",`+
+			`"checkpoints":[`+
+			`{"slice_start_sec":100,"slice_len_sec":20,"correlation_quality":0.40,"match_z":12.5},`+
+			`{"slice_start_sec":300,"slice_len_sec":40,"correlation_quality":0.90,"match_z":0}]}`,
+		review); err != nil {
+		t.Fatalf("record review report: %v", err)
+	}
+	for _, shift := range []int64{250, 275} {
+		if _, err := st.DB.Exec(
+			`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms) VALUES (?, 1000, ?)`,
+			review, shift); err != nil {
+			t.Fatalf("insert review hint %d: %v", shift, err)
+		}
+	}
 
 	jobs, err := st.ListMuxQueueJobs(ctx)
 	if err != nil {
@@ -97,7 +173,7 @@ func TestListMuxQueueJobs(t *testing.T) {
 	for _, job := range jobs {
 		got = append(got, job.ID)
 	}
-	want := []int64{queued, held, analyzing, ready, requested, muxing, failed}
+	want := []int64{queued, held, analyzing, review, ready, requested, muxing, failed}
 	if len(got) != len(want) {
 		t.Fatalf("queue ids = %v, want %v (completed/cancelled/dismissed excluded)", got, want)
 	}
@@ -141,6 +217,36 @@ func TestListMuxQueueJobs(t *testing.T) {
 	}
 	if readyJob.CalculatedOffsetMS != -420 {
 		t.Errorf("ready offset = %d, want -420", readyJob.CalculatedOffsetMS)
+	}
+	if readyJob.HintCount != 0 || readyJob.LastHintMS != nil {
+		t.Errorf("ready hints = %d/%v, want 0/nil before a submission",
+			readyJob.HintCount, readyJob.LastHintMS)
+	}
+
+	reviewJob := byID[review]
+	if reviewJob.Status != SyncJobNeedsReview {
+		t.Errorf("review row status = %q, want needs_review", reviewJob.Status)
+	}
+	if reviewJob.Verdict != "unreliable" || reviewJob.PrecisionMS != 6.5 {
+		t.Errorf("review report = %q/%.2f, want unreliable/6.5", reviewJob.Verdict, reviewJob.PrecisionMS)
+	}
+	if reviewJob.CalculatedOffsetMS != 333 {
+		t.Errorf("review offset = %d, want the best-effort 333", reviewJob.CalculatedOffsetMS)
+	}
+	if reviewJob.ReviewReason != "the cut was not confident" {
+		t.Errorf("review reason = %q, want the report's reason", reviewJob.ReviewReason)
+	}
+	if reviewJob.AnchorFilmTimeMS != 110000 {
+		t.Errorf("review anchor = %d, want 110000 (highest match_z checkpoint midpoint)",
+			reviewJob.AnchorFilmTimeMS)
+	}
+	if reviewJob.HintCount != 2 || reviewJob.LastHintMS == nil || *reviewJob.LastHintMS != 275 {
+		t.Errorf("review hints = %d/%v, want 2/275 (the newest)",
+			reviewJob.HintCount, reviewJob.LastHintMS)
+	}
+	if readyJob.ReviewReason != "" || readyJob.AnchorFilmTimeMS != 0 {
+		t.Errorf("ready review fields = %q/%d, want empty/0",
+			readyJob.ReviewReason, readyJob.AnchorFilmTimeMS)
 	}
 	if readyJob.TargetFilename != "Shrek (2001).mkv" {
 		t.Errorf("target filename = %q", readyJob.TargetFilename)

@@ -52,8 +52,9 @@ func validCancelReason(reason string) bool {
 
 // SyncJobRecord is one row of sync_mux_jobs (schema.sql) as the sync
 // job API needs it. Status holds the persisted schema value
-// (queued/held/analyzing/ready_for_review/muxing/completed/failed/cancelled);
-// the API layer maps it onto the public queued/running/done/failed vocabulary.
+// (queued/held/analyzing/needs_review/ready_for_review/muxing/completed/failed/
+// cancelled); the API layer maps it onto the public queued/running/done/failed
+// vocabulary.
 type SyncJobRecord struct {
 	ID                   int64
 	TargetTrackID        int64
@@ -425,19 +426,22 @@ func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool,
 	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobHeld, "held_reason = ?", reason)
 }
 
-// CancelSyncJob cancels a job by id; the table admits queued|held only, so a
-// running job is left to the worker and cancelled stays terminal.
+// CancelSyncJob cancels a job by id; the table admits queued, held and
+// needs_review, so a running job is left to the worker and cancelled stays
+// terminal. needs_review is cancellable because dismissing the review is the
+// operator withdrawing the intent (ADR-0030).
 func (s *Store) CancelSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validCancelReason(reason) {
 		return false, fmt.Errorf("store: cancel sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued, SyncJobHeld}, SyncJobCancelled, "held_reason = ?", reason)
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued, SyncJobHeld, SyncJobNeedsReview}, SyncJobCancelled, "held_reason = ?", reason)
 }
 
-// CancelSyncJobsByOrigin cancels every queued|held job created by a queue row:
-// rejection withdraws the intent approval recorded. A finished job is untouched
-// and a running one is left to the worker (cancel is a queued|held transition),
-// so no work dir is orphaned mid-mux.
+// CancelSyncJobsByOrigin cancels every queued, held or needs_review job created
+// by a queue row: rejection withdraws the intent approval recorded. A finished
+// job is untouched and a running one is left to the worker (cancel is a
+// queued|held|needs_review transition), so no work dir is orphaned mid-mux. A
+// needs_review row is cancelled with its hint history intact.
 func (s *Store) CancelSyncJobsByOrigin(ctx context.Context, queueID int64, reason string) (int, error) {
 	if queueID <= 0 {
 		return 0, errors.New("store: cancel sync jobs: queue id must be positive")
@@ -567,9 +571,10 @@ func (s *Store) syncJobMarkerMiss(ctx context.Context, id int64, marker string) 
 }
 
 // OriginHasLiveSyncJob reports whether an approval already owns a job that can
-// still run (queued, held, analyzing, ready_for_review or muxing). Approve uses
-// it to stay idempotent: a second POST for a row whose extraction already bred
-// the job must answer success, not breed another one.
+// still run (queued, held, analyzing, needs_review, ready_for_review or muxing).
+// Approve uses it to stay idempotent: a second POST for a row whose extraction
+// already bred the job must answer success, not breed another one. A
+// needs_review row is live because a hint can still queue it again.
 func (s *Store) OriginHasLiveSyncJob(ctx context.Context, queueID int64) (bool, error) {
 	if queueID <= 0 {
 		return false, errors.New("store: live sync job of queue row: queue id must be positive")
@@ -577,9 +582,9 @@ func (s *Store) OriginHasLiveSyncJob(ctx context.Context, queueID int64) (bool, 
 	var one int
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT 1 FROM sync_mux_jobs
-		WHERE origin_queue_id = ? AND status IN (?, ?, ?, ?, ?)
+		WHERE origin_queue_id = ? AND status IN (?, ?, ?, ?, ?, ?)
 		LIMIT 1`, queueID, SyncJobQueued, SyncJobHeld, SyncJobAnalyzing,
-		SyncJobReadyForReview, SyncJobMuxing).Scan(&one)
+		SyncJobNeedsReview, SyncJobReadyForReview, SyncJobMuxing).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -671,10 +676,22 @@ func (s *Store) RecordSyncJobReportAndFail(ctx context.Context, id int64, syncMe
 		checkpoints, errMessage, analysisSource, analysisFallback)
 }
 
+// RecordSyncJobReportAndNeedsReview records the report an analysis pass
+// produced and moves analyzing -> needs_review in one transaction (ADR-0030).
+// The report stays the reason: error_message is cleared, never filled, because
+// the verdict and review_reason already say why the engine wants a hint. A
+// crash can never leave a report on an analyzing row without its status move.
+// found=false means the row was not analyzing (nothing was written), which
+// includes a row that already entered review.
+func (s *Store) RecordSyncJobReportAndNeedsReview(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, analysisSource, analysisFallback string) (bool, error) {
+	return s.recordSyncJobReportAndMove(ctx, id, SyncJobNeedsReview, syncMethod, offsetMS,
+		checkpoints, "", analysisSource, analysisFallback)
+}
+
 // recordSyncJobReportAndMove is the one report+status transaction behind the
-// worker's park and its report-bearing failure: the report columns and the
-// guarded move into to commit together, so the report is never visible on a
-// row whose status did not move with it.
+// worker's park, its review park and its report-bearing failure: the report
+// columns and the guarded move into to commit together, so the report is never
+// visible on a row whose status did not move with it.
 func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to SyncJobStatus, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
 	raw, err := json.Marshal(checkpoints)
 	if err != nil {
@@ -694,6 +711,16 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 	}
 	defer tx.Rollback()
 
+	// A request marker means something only on ready_for_review. Entering review
+	// starts a new analysis round, so a request must not survive into
+	// needs_review, where it would make the queue show requested:true and an
+	// un-hinted manual ready_for_review auto-mux. Clearing here (rather than in
+	// RequeueSyncJob) covers every path into the review state.
+	clearRequest := ""
+	if to == SyncJobNeedsReview {
+		clearRequest = ", mux_requested_at = NULL"
+	}
+
 	args := []any{syncMethod, offsetMS, string(raw), errMessage, analysisSource, analysisFallback, id}
 	args = append(args, guardArgs...)
 	res, err := tx.ExecContext(ctx, `
@@ -702,7 +729,7 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 		    calculated_offset_ms = ?, checkpoints_json = ?,
 		    error_message = NULLIF(?, ''),
 		    analysis_source = NULLIF(?, ''),
-		    analysis_fallback = NULLIF(?, ''),
+		    analysis_fallback = NULLIF(?, '')`+clearRequest+`,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND `+clause, args...)
 	if err != nil {

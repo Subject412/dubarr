@@ -1,19 +1,21 @@
-# Local toolbox (probed 2026-11-28)
+# Local toolbox (probed 2026-12-05, host `opencodelab`)
 
 Use these; do not assume anything else is installed.
 
-- Search: `rg` 15 (prefer `rg -n --max-columns 160 --max-count 20`, or `rg -l` for paths). `fd` for paths.
-- Filter/trim: `head`, `tail`, `grep`, `wc`, `sort`, `uniq`, `cut`, `tr`, `sed -n`, `jq`.
-- Git/GitHub: `git` 2.56, `gh` 2.106 (authenticated as Subject412).
-- Build: `go` 1.27, `cargo`/`rustc` 1.100, `docker` + compose. `frontend/node_modules` is installed but there is **no `node`/`npm`/`pnpm` binary** on this machine (probed 2026-12-01, after three agents lost time to the old claim): do not plan a local frontend gate, and do not emit `backend/web` locally at all. CI builds the SPA, and the workflow fails if the result differs from the committed bundle, so CI is the only authority on either.
-- Media: `ffmpeg`, `ffprobe`, `mkvmerge` on PATH. DB: `sqlite3`.
-- Also: `bat`, `eza`, `sd`, `make`, `duf`.
+- Search: `rg` 14 (prefer `rg -n --max-columns 160 --max-count 20`, or `rg -l` for paths). `fd` for paths.
+- Filter/trim: `head`, `tail`, `grep`, `wc`, `sort`, `uniq`, `cut`, `tr`, `sed -n`, `jq` 1.7.
+- Git/GitHub: `git` 2.47, `gh` 2.106 (authenticated as Subject412, HTTPS credential helper wired).
+- Build: `go` 1.27.4, `node` 26.14.0, `npm` 12.2.3, `docker` 26 + compose 5.8. `frontend/node_modules` is installed and `cd frontend && npm ci && npm run build && npm run lint` works; `npm run build` writes the SPA to `backend/web`. CI still builds the SPA and fails if the committed bundle differs, so regenerate and commit it rather than hand-editing it.
+- Media: `ffmpeg` n9.1, `ffprobe`, `mkvmerge` 104, all on PATH. DB: `sqlite3` 3.54.
+- Lab: `dubarr-lab` (wraps `/root/lab/dubarr/testenv`; compose project lives in `/root/lab/dubarr`).
+- MCP: `playwright` (headless Chromium, navigate/click/fill/screenshot/console) and `context7` (library docs) are configured in OpenCode.
+- Also: `bat`, `eza`, `sd`, `make`, `duf`, `tree`, `yq` 3.4 (Python jq wrapper), `delta`, `shellcheck`, `shfmt`, `tokei`.
 
-Not installed: `tree`, `yq`, `delta`, `shellcheck`, `shfmt`, `tokei`, `dust`, `bun`, `gopls`, `rust-analyzer`, `node`, `npm`, `pnpm`.
+Not installed: `cargo`, `rustc` (the repo has no Rust crate), `bun`, `gopls`, `rust-analyzer`, `pnpm`, `dust`.
 
 ## Shell
 
-Shell is bash-compatible and broadly allowed: `cd`, `echo`, `find`, `ls`, `head`, `tail`, `grep`, `rg`, `wc`, `sed`, `jq`, `git`, `gh`, `go`, pipes and redirection all work. Probe with `command -v` if unsure, but this list is authoritative.
+Shell is bash-compatible and broadly allowed: `cd`, `echo`, `find`, `ls`, `head`, `tail`, `grep`, `rg`, `wc`, `sed`, `jq`, `git`, `gh`, `go`, `npm`, pipes and redirection all work. Probe with `command -v` if unsure, but this list is authoritative.
 
 Only these are hard-denied. If one is refused, do not retry a variant:
 

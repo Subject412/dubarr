@@ -610,7 +610,7 @@ screen, no change to how a hint is analysed.
 
 | Route | Change |
 |---|---|
-| `GET /api/sync/jobs/{id}/preview?scene=N` | **new**, admin. 200 manifest; 202 `{"state":"generating"}`; 404 `{"state":"none"}`; 409/404 when the job is not `needs_review`. |
+| `GET /api/sync/jobs/{id}/preview?scene=N` | **new**, admin. `none` → call `Ensure`, return 202 `{"state":"generating"}`; `generating` → 202; `ready` → 200 manifest; `failed` → 409 with the error sentence. 404 unknown; 409/404 when the job is not `needs_review`. |
 | `GET /api/sync/jobs/{id}/preview/{scene}/{file}` | **new**, admin. `http.ServeContent` on an opened file, so `Range`, `If-Range`, `HEAD`, `206` and `416` work. Confine to `<jobDir>/scene<scene>/` and an allowlist of filenames (`video.mp4`, `target-*.m4a`, `donor-*.m4a`). MIME `video/mp4`/`audio/mp4`. `Cache-Control: private, no-store`. |
 
 **Deletion and sweep.**

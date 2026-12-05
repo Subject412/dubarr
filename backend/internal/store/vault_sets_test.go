@@ -106,6 +106,46 @@ func TestVaultSetTransitionTableRefusesNamedIllegalMoves(t *testing.T) {
 	}
 }
 
+// TestVaultSetAcceptsMembersTruthTable pins the writable vocabulary: the helper
+// is true exactly for active and installing, false for every terminal or
+// in-flight state and an unknown string, and the list it derives from names only
+// those two states.
+func TestVaultSetAcceptsMembersTruthTable(t *testing.T) {
+	cases := []struct {
+		name  string
+		state VaultSetState
+		want  bool
+	}{
+		{"active", VaultSetActive, true},
+		{"installing", VaultSetInstalling, true},
+		{"retiring", VaultSetRetiring, false},
+		{"superseded", VaultSetSuperseded, false},
+		{"needs_attention", VaultSetNeedsAttention, false},
+		{"unknown", VaultSetState("bogus"), false},
+		{"empty", VaultSetState(""), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := VaultSetAcceptsMembers(tc.state); got != tc.want {
+				t.Errorf("VaultSetAcceptsMembers(%q) = %v, want %v", tc.state, got, tc.want)
+			}
+		})
+	}
+
+	// The declaration and the predicate must agree: a state added to one but
+	// not the other fails here rather than widening a guard silently.
+	wantWritable := []VaultSetState{VaultSetActive, VaultSetInstalling}
+	if got := vaultSetWritableStates(); !reflect.DeepEqual(got, wantWritable) {
+		t.Fatalf("vaultSetWritableStates() = %v, want %v", got, wantWritable)
+	}
+	for _, state := range allVaultSetStates() {
+		want := state == VaultSetActive || state == VaultSetInstalling
+		if got := VaultSetAcceptsMembers(state); got != want {
+			t.Errorf("VaultSetAcceptsMembers(%q) = %v, want %v", state, got, want)
+		}
+	}
+}
+
 // TestVaultSetGuardsDeriveFromTable asserts the guarded UPDATE predicate and its
 // arguments are exactly the inverse of the table for every target, in
 // declaration order. The source map is hand-written so a table edit that widens

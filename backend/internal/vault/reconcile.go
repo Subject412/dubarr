@@ -149,11 +149,16 @@ func (w *Writer) finishForwardReplacement(ctx context.Context, row store.VaultRe
 		SourceReleaseName: detail.SourceReleaseName,
 		Notes:             detail.Notes,
 		ImportQueueID:     detail.ImportQueueID,
+		OldSetID:          detail.OldSetID,
+		NewSetID:          detail.NewSetID,
+		NewGroupUUID:      detail.NewGroupUUID,
 	}, now)
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, store.ErrVaultTrackChanged) || errors.Is(err, store.ErrVaultReplacementNotPrepared) {
+	if errors.Is(err, store.ErrVaultTrackChanged) ||
+		errors.Is(err, store.ErrVaultReplacementNotPrepared) ||
+		errors.Is(err, store.ErrVaultReplacementTargetSet) {
 		w.needsAttention(ctx, row.ID, err.Error(), now)
 		return nil
 	}

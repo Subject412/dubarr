@@ -13,6 +13,29 @@ import (
 // It mirrors MIN_SLICE_SAMPLES (lib.rs:24): below it the correlation is noise.
 const MinSliceSamples = 64
 
+// SeedMinQualityRatio is how close a seeded candidate's full-curve quality must
+// come to the global peak's before the seed may select it. An in-band peak that
+// scores below 0.8 of the global prominence is treated as a weaker alignment
+// (a repeated musical phrase, a shared sample library) rather than the hint's
+// answer, and the run falls back to the global peak. It is a divisor-free ratio
+// of two qualities computed over the same lag curve, so it does not depend on
+// the material's absolute correlation strength.
+const SeedMinQualityRatio = 0.8
+
+// Seed is a human hint that narrows *which* lag wins without shrinking the lag
+// scan, the lag curve the confidence numbers are measured on, or the applied
+// precision. OffsetMS is the hinted `t_target - t_donor`, in milliseconds, and
+// BandMS is the half-width of the accepted window around it.
+//
+// A seeded run still scans the full range and still reports Quality and MatchZ
+// over the whole curve: the seed only lets a genuine in-band peak outrank a
+// stronger global one. With no such peak the global peak wins and
+// [Analysis.SeedFallback] says so.
+type Seed struct {
+	OffsetMS int64
+	BandMS   int64
+}
+
 // lagCheckInterval is how often the lag scan looks at ctx. The scan can run for
 // a second at nfft = 2^22, which is longer than the deadline wants to wait.
 const lagCheckInterval = 4096
@@ -26,13 +49,16 @@ type Analysis struct {
 	// OffsetSamples is `t_target - t_donor` in samples: a positive value means
 	// the target's audio runs late relative to the donor.
 	//
-	// It is the integer lag of the global maximum, unchanged from 0.4.0, and
-	// it is what the mux stage applies.
+	// It is the integer lag of the selected maximum: the global maximum, unless
+	// a seed was supplied and its in-band candidate cleared
+	// [SeedMinQualityRatio] (see [AnalyzeSeeded]). Either way it is what the mux
+	// stage applies.
 	OffsetSamples int64
 
-	// Quality is the peak's prominence over the median lag response, in
+	// Quality is the global peak's prominence over the median lag response, in
 	// `0..=1`; see [peakProminence]. It is the 0.4.0 confidence number and
-	// keeps its exact formula and meaning.
+	// keeps its exact formula and meaning. A seed never re-scores it: the
+	// curve is the full lag range.
 	Quality float32
 
 	// OffsetSubSamples is OffsetSamples plus the parabolic interpolation of the
@@ -41,15 +67,27 @@ type Analysis struct {
 	// It lies within half a sample of OffsetSamples.
 	OffsetSubSamples float64
 
-	// MatchZ is the peak's distance from the window's own lag distribution, in
-	// standard deviations; see [matchZ]. It is scale-free, so it is comparable
-	// between a quiet dub and a loud one. 0 means "no z" (fewer than two scored
-	// lags, or a flat curve).
+	// MatchZ is the global peak's distance from the window's own lag
+	// distribution, in standard deviations; see [matchZ]. It is scale-free, so
+	// it is comparable between a quiet dub and a loud one. 0 means "no z"
+	// (fewer than two scored lags, or a flat curve). A seed never re-scores it:
+	// the distribution is the full lag range.
 	MatchZ float32
 
 	// PrecisionMS is one sample of the analysis rate, in milliseconds: the
 	// measurement precision of OffsetSamples and OffsetSubSamples.
 	PrecisionMS float64
+
+	// Seeded is true when the matcher applied a seed: the waveform matcher with
+	// a non-nil Seed. A matcher that ignores seeds (MFCC in v1) reports false,
+	// so an MFCC-only strategy cannot claim a seeded run it did not make.
+	Seeded bool
+
+	// SeedFallback is true when a seed was supplied and the matcher fell back to
+	// the global peak (no in-band candidate, or one below
+	// [SeedMinQualityRatio]), so OffsetSamples is the global peak. It is false
+	// for an unseeded run, which has no seed to fall back from.
+	SeedFallback bool
 }
 
 // result is what one correlation produced, including the peak NCC that
@@ -63,6 +101,10 @@ type result struct {
 	subSamples float64
 	// matchZ is the peak scored against the lag curve, in std deviations.
 	matchZ float64
+	// seeded is true when a seed was supplied to this correlation.
+	seeded bool
+	// seedFallback is true when a supplied seed did not select the answer.
+	seedFallback bool
 }
 
 // InvalidJob reports an argument the correlator cannot use. It renders the
@@ -126,7 +168,14 @@ func NewScratch() *Scratch { return &Scratch{} }
 // Analyze correlates on the package-level [Analyze], using this pool's
 // buffers for the two padded inputs.
 func (s *Scratch) Analyze(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64) (Analysis, error) {
-	r, err := correlate(ctx, s, target, donor, sampleRate, windowSec)
+	return s.AnalyzeSeeded(ctx, target, donor, sampleRate, windowSec, nil)
+}
+
+// AnalyzeSeeded is [Scratch.Analyze] with a sync hint: the full lag range is
+// scanned as always, and the hint only decides which genuine peak is selected
+// (see [AnalyzeSeeded]).
+func (s *Scratch) AnalyzeSeeded(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64, seed *Seed) (Analysis, error) {
+	r, err := correlate(ctx, s, target, donor, sampleRate, windowSec, seed)
 	if err != nil {
 		return Analysis{}, err
 	}
@@ -136,6 +185,8 @@ func (s *Scratch) Analyze(ctx context.Context, target, donor []float32, sampleRa
 		OffsetSubSamples: r.subSamples,
 		MatchZ:           float32(r.matchZ),
 		PrecisionMS:      1000 / float64(sampleRate),
+		Seeded:           r.seeded,
+		SeedFallback:     r.seedFallback,
 	}, nil
 }
 
@@ -150,7 +201,21 @@ func (s *Scratch) Analyze(ctx context.Context, target, donor []float32, sampleRa
 // For a job that correlates several slices of the same length, use a [Scratch]
 // instead: this function allocates one nfft-sized buffer per transform.
 func Analyze(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64) (Analysis, error) {
-	r, err := correlate(ctx, nil, target, donor, sampleRate, windowSec)
+	return AnalyzeSeeded(ctx, target, donor, sampleRate, windowSec, nil)
+}
+
+// AnalyzeSeeded correlates exactly as [Analyze] does and then lets a sync hint
+// choose between genuine peaks.
+//
+// The lag scan stays the full range, so the lag curve — and therefore Quality
+// and MatchZ — is identical to the unseeded run's. Inside [seed.OffsetMS ±
+// seed.BandMS] the strongest candidate is found; it replaces the global peak
+// only when its quality, measured against the same full curve, is at least
+// [SeedMinQualityRatio] of the global peak's. A weaker or absent in-band
+// candidate leaves the global answer in place and sets
+// [Analysis.SeedFallback]. A nil seed is exactly [Analyze].
+func AnalyzeSeeded(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64, seed *Seed) (Analysis, error) {
+	r, err := correlate(ctx, nil, target, donor, sampleRate, windowSec, seed)
 	if err != nil {
 		return Analysis{}, err
 	}
@@ -160,12 +225,15 @@ func Analyze(ctx context.Context, target, donor []float32, sampleRate uint32, wi
 		OffsetSubSamples: r.subSamples,
 		MatchZ:           float32(r.matchZ),
 		PrecisionMS:      1000 / float64(sampleRate),
+		Seeded:           r.seeded,
+		SeedFallback:     r.seedFallback,
 	}, nil
 }
 
 // correlate runs one correlation, taking and returning its padded inputs from
 // s when s is not nil.
-func correlate(ctx context.Context, s *Scratch, target, donor []float32, sampleRate uint32, windowSec float64) (result, error) {
+func correlate(ctx context.Context, s *Scratch, target, donor []float32, sampleRate uint32, windowSec float64, seed *Seed) (result, error) {
+
 	// Validation, in the reference engine's order and wording
 	// (correlation.rs:68-97). The order is part of the contract: a caller with
 	// two problems gets the error the Rust engine reported for the same input.
@@ -279,6 +347,23 @@ func correlate(ctx context.Context, s *Scratch, target, donor []float32, sampleR
 	best, peak, found := int64(0), 0.0, false
 	var sum, sumSq float64
 
+	// Seeded candidate tracking. The scan itself is unchanged: the hint only
+	// gets a second best-so-far, restricted to the lags inside its band, with
+	// its own neighbour capture so the parabolic fit describes the peak that is
+	// actually selected. The band is in samples; a zero or negative band matches
+	// no lag, so the run reports a fallback rather than claiming the seed won.
+	seeded := seed != nil
+	var seedLag, seedBand int64
+	if seeded {
+		seedLag = int64(math.Round(float64(seed.OffsetMS) * float64(sampleRate) / 1000))
+		seedBand = int64(math.Round(float64(seed.BandMS) * float64(sampleRate) / 1000))
+	}
+	var bandBest int64
+	var bandPeakVal float64
+	bandFound := false
+	bandLeft, bandRight := math.NaN(), math.NaN()
+	var bandBestIdx = -1
+
 	// Neighbour capture. `scores` holds only the lags that survived the overlap
 	// and denom tests, so it is not index-aligned with lag and cannot be
 	// indexed by i-1/i+1 afterwards. When a new best is found at loop index i,
@@ -344,6 +429,18 @@ func correlate(ctx context.Context, s *Scratch, target, donor []float32, sampleR
 		} else if i == bestIdx+1 {
 			right = ncc
 		}
+		if seeded && seedBand > 0 && lag >= seedLag-seedBand && lag <= seedLag+seedBand {
+			if !bandFound || ncc > bandPeakVal {
+				bandLeft, bandRight = math.NaN(), math.NaN()
+				if prevIdx == i-1 {
+					bandLeft = prevNCC
+				}
+				bandBest, bandPeakVal, bandFound = lag, ncc, true
+				bandBestIdx = i
+			} else if i == bandBestIdx+1 {
+				bandRight = ncc
+			}
+		}
 		prevIdx, prevNCC = i, ncc
 	}
 
@@ -351,21 +448,39 @@ func correlate(ctx context.Context, s *Scratch, target, donor []float32, sampleR
 		return result{}, &NoValidLag{}
 	}
 
-	// The fractional offset is interpolated before peakProminence reorders
-	// `scores` in place. It does not read scores — the neighbours were captured
-	// during the scan — but keeping the order explicit stops a future reader
-	// from "optimising" it into a lookup.
+	// Both candidates are scored on the full lag curve, so a narrow band cannot
+	// inflate confidence: select the median once and keep every reported number
+	// the unseeded run's. The seeded candidate only replaces the applied lag —
+	// and with it the parabolic fit — when it clears the quality gate; otherwise
+	// the global peak stands and the fallback is recorded.
+	median := selectOrderStatistic(scores, len(scores)/2)
+	quality := prominence(peak, median)
+
+	offset := best
 	delta := parabolicPeak(left, peak, right)
+	fallback := false
+	if seeded {
+		if bandFound {
+			if bandQuality := prominence(bandPeakVal, median); bandQuality >= quality*SeedMinQualityRatio {
+				offset = bandBest
+				delta = parabolicPeak(bandLeft, bandPeakVal, bandRight)
+			} else {
+				fallback = true
+			}
+		} else {
+			fallback = true
+		}
+	}
 	z := matchZ(peak, len(scores), sum, sumSq)
 
-	// The scan is over, so peakProminence may select the median in place; it
-	// would otherwise clone ~23 MB of scores at nfft = 2^22 for one value.
 	return result{
-		offset:     best,
-		peak:       peak,
-		quality:    peakProminence(peak, scores),
-		subSamples: float64(best) + delta,
-		matchZ:     z,
+		offset:       offset,
+		peak:         peak,
+		quality:      quality,
+		subSamples:   float64(offset) + delta,
+		matchZ:       z,
+		seeded:       seed != nil,
+		seedFallback: fallback,
 	}, nil
 }
 
@@ -433,20 +548,25 @@ func energy(prefix []float64, start, length int) float64 {
 // `denom <= 1e-12` before dividing, so scores holds only finite values and both
 // the comparisons here and the selection are a total order over them.
 //
-// It reorders scores in place. Its one caller, [correlate], drops the slice as
-// soon as the quality is computed, so no copy is made; a caller that needs its
-// input intact must pass a clone.
+// It reorders scores in place. Its callers ([correlate] and the tests) drop the
+// slice as soon as the quality is computed, so no copy is made; a caller that
+// needs its input intact must pass a clone.
 func peakProminence(peak float64, scores []float64) float32 {
 	if len(scores) == 0 {
 		return 0
 	}
-	median := selectOrderStatistic(scores, len(scores)/2)
+	return prominence(peak, selectOrderStatistic(scores, len(scores)/2))
+}
 
-	prominence := 0.0
+// prominence is [peakProminence]'s formula with the median already selected, so
+// a run that scores more than one candidate against the same curve pays for the
+// selection once.
+func prominence(peak, median float64) float32 {
+	value := 0.0
 	if headroom := 1 - median; headroom > 1e-12 {
-		prominence = (peak - median) / headroom
+		value = (peak - median) / headroom
 	}
-	return float32(min(max(prominence, 0), 1))
+	return float32(min(max(value, 0), 1))
 }
 
 // selectInsertionLimit is the window size at which [selectOrderStatistic]

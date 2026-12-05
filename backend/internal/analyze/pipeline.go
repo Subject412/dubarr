@@ -160,6 +160,7 @@ func evaluateCheckpoint(ctx context.Context, cfg Config, slicer Slicer, w Window
 		attempt.Quality = result.CorrelationQuality
 		attempt.MatchZ = result.MatchZ
 		attempt.PrecisionMS = result.PrecisionMS
+		attempt.SeedFallback = result.SeedFallback
 		attempt.Accepted = accepts(entry, result)
 		attempts = append(attempts, attempt)
 		if attempt.Accepted {
@@ -180,6 +181,7 @@ func evaluateCheckpoint(ctx context.Context, cfg Config, slicer Slicer, w Window
 	checkpoint.MatchZ = chosen.MatchZ
 	checkpoint.PrecisionMS = chosen.PrecisionMS
 	checkpoint.Technique = chosen.Technique
+	checkpoint.SeedFallback = chosen.SeedFallback
 	checkpoint.Attempts = attempts
 	return checkpoint, nil
 }
@@ -280,12 +282,13 @@ func applyAboveDriftToCheckpoint(ctx context.Context, cfg Config, entries []Tech
 			continue
 		}
 		attempt := Attempt{
-			Technique:   string(entry.ID),
-			OffsetMS:    result.OffsetMS,
-			OffsetSubMS: result.OffsetSubMS,
-			Quality:     result.CorrelationQuality,
-			MatchZ:      result.MatchZ,
-			PrecisionMS: result.PrecisionMS,
+			Technique:    string(entry.ID),
+			OffsetMS:     result.OffsetMS,
+			OffsetSubMS:  result.OffsetSubMS,
+			Quality:      result.CorrelationQuality,
+			MatchZ:       result.MatchZ,
+			PrecisionMS:  result.PrecisionMS,
+			SeedFallback: result.SeedFallback,
 		}
 		// At most one attempt per checkpoint carries Accepted: the row states
 		// one answer, and an attempt that clears its own gates but does not beat
@@ -303,6 +306,7 @@ func applyAboveDriftToCheckpoint(ctx context.Context, cfg Config, entries []Tech
 			checkpoint.MatchZ = attempt.MatchZ
 			checkpoint.PrecisionMS = attempt.PrecisionMS
 			checkpoint.Technique = attempt.Technique
+			checkpoint.SeedFallback = attempt.SeedFallback
 			best = attempt
 		}
 		checkpoint.Attempts = append(checkpoint.Attempts, attempt)

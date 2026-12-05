@@ -149,7 +149,7 @@ func replayMFCCGolden(t *testing.T, entry mfccGoldenEntry) float64 {
 		t.Fatalf("%s: donor: %v", entry.ID, err)
 	}
 
-	got, err := Analyze(context.Background(), target, donor, rate, job.WindowSec)
+	got, err := Analyze(context.Background(), target, donor, rate, job.WindowSec, nil)
 	if err != nil {
 		t.Fatalf("%s: analyze: %v", entry.ID, err)
 	}

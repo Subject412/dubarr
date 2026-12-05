@@ -3,6 +3,8 @@ package sync
 import (
 	"fmt"
 	"math"
+
+	"github.com/Subject412/dubarr/backend/internal/dsp/correlate"
 )
 
 // Job is one correlation job, run in-process against the Go DSP engine.
@@ -10,13 +12,15 @@ import (
 // TargetPath and DonorPath are staged WAV files; SliceStartSec/SliceLenSec
 // select the window analysed in both, on the same timeline positions.
 // WindowSec bounds the absolute offset search and defaults to
-// [DefaultWindowSec] when nil.
+// [DefaultWindowSec] when nil. Seed is an operator hint that narrows which
+// genuine peak is selected; nil is the unseeded run.
 type Job struct {
 	TargetPath    string
 	DonorPath     string
 	SliceStartSec float64
 	SliceLenSec   float64
 	WindowSec     *float64
+	Seed          *correlate.Seed
 }
 
 // Analyzed is the window that was actually analysed, in seconds
@@ -43,6 +47,12 @@ type Result struct {
 	OffsetSubMS        float64  `json:"offset_sub_ms,omitempty"`
 	MatchZ             float64  `json:"match_z,omitempty"`
 	PrecisionMS        float64  `json:"precision_ms,omitempty"`
+	// Seeded says the matcher applied the job's seed; SeedFallback says it then
+	// still used the global peak. A matcher that ignores seeds (MFCC in v1)
+	// reports both false. Both are omitempty so an unseeded result keeps its
+	// old JSON shape.
+	Seeded       bool `json:"seeded,omitempty"`
+	SeedFallback bool `json:"seed_fallback,omitempty"`
 }
 
 // validate rejects a job the engine would reject, before any file is opened. It

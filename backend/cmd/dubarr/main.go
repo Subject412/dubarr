@@ -37,6 +37,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/logs"
 	"github.com/Subject412/dubarr/backend/internal/mux"
 	"github.com/Subject412/dubarr/backend/internal/naming"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -1040,6 +1041,24 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 			}
 			if err != nil {
 				if upgrade != nil {
+					// writeNew publishes its destination before it records the
+					// row, and a plain archive writes no vault_replacements
+					// row, so a (nil, err) return can leave bytes that
+					// preparedReplacementsFor cannot see. The destination this
+					// track would occupy is the durable evidence; a lookup we
+					// cannot complete counts as a write, so a failure is never
+					// compensated over an artifact we could not rule out.
+					if replaceTrackIDFor(job.SelectedTracks, track.StreamIndex) == 0 {
+						checkCtx, cancel := vaultSetCleanupContext(ctx)
+						published, checkErr := newMemberPublished(checkCtx, settingsStore, folder, track, stems[i])
+						cancel()
+						if checkErr != nil {
+							err = errors.Join(err, checkErr)
+						}
+						if published || checkErr != nil {
+							upgrade.writes++
+						}
+					}
 					return upgrade.fail(ctx, st, fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err))
 				}
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
@@ -1243,7 +1262,7 @@ func (u *vaultSetUpgrade) fail(ctx context.Context, st *store.Store, cause error
 	// count itself fails, assume a write may have landed: compensating on an
 	// unproven empty set would reactivate the old set over new bytes and strand
 	// the track on a digest no later write can match.
-	prepared, countErr := preparedReplacementsFor(cleanupCtx, st, u.jobID)
+	prepared, countErr := st.CountPreparedVaultReplacementsForQueue(cleanupCtx, u.jobID)
 	if countErr != nil {
 		errs = append(errs, fmt.Errorf("count prepared vault replacements for queue row %d: %w", u.jobID, countErr))
 		prepared = 1
@@ -1270,22 +1289,36 @@ func (u *vaultSetUpgrade) fail(ctx context.Context, st *store.Store, cause error
 	return errors.Join(errs...)
 }
 
-// preparedReplacementsFor counts the prepared vault_replacements rows this
-// queue row owns. A prepared row whose swap already published the new bytes
-// (abortReplacement leaves it prepared when the destination carries the new
-// digest) is a durable write even when Writer.Write returned no entry.
-func preparedReplacementsFor(ctx context.Context, st *store.Store, queueID int64) (int, error) {
-	rows, err := st.ListPreparedVaultReplacements(ctx)
+// newMemberPublished reports whether the destination a new-language member
+// would occupy exists. writeNew renames the bytes there before recording the
+// audio_tracks row, so a published file is durable evidence of a write even
+// when Write returned no entry. A path that cannot be resolved is an error,
+// which the caller treats as evidence rather than absence.
+func newMemberPublished(ctx context.Context, settingsStore *settings.Store, folder string, track extract.StagedTrack, stem string) (bool, error) {
+	cfg, err := loadWriteNaming(ctx, settingsStore)
 	if err != nil {
-		return 0, err
+		return false, fmt.Errorf("read vault naming to check a failed new member: %w", err)
 	}
-	count := 0
-	for _, row := range rows {
-		if row.ImportQueueID == queueID {
-			count++
+	if strings.TrimSpace(cfg.vaultDir) == "" {
+		return false, errors.New("storage.paths.vault_dir is not configured to check a failed new member")
+	}
+	iso2 := probe.ISO639_1(track.Language)
+	if iso2 == "" {
+		return false, fmt.Errorf("language %q has no ISO 639-1 code to check a failed new member", track.Language)
+	}
+	finalPath := naming.VaultPath(
+		filepath.Join(cfg.vaultDir, filepath.FromSlash(strings.TrimSpace(folder))),
+		naming.Track{LangISO2: iso2},
+		stem,
+	)
+	info, err := os.Stat(finalPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
 		}
+		return false, fmt.Errorf("check failed new member %s: %w", finalPath, err)
 	}
-	return count, nil
+	return info.Mode().IsRegular(), nil
 }
 
 // archiveSetFor creates the one active Vault Set an extraction job writes into

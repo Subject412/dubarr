@@ -1179,6 +1179,45 @@ func TestUpgradePreviewResolvesTheClickedVariantSet(t *testing.T) {
 	}
 }
 
+// TestUpgradePreviewUpgradesALektorOnlySet pins the variant-only shape: when
+// the clicked language's only member is a lektor, no standard member owns the
+// key, so the clicked row's own set is the scope. The donor becomes a new
+// standard member and the lektor row is listed missing rather than the preview
+// refusing a set that has nothing standard to replace.
+func TestUpgradePreviewUpgradesALektorOnlySet(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	mediaID := u.seedMovieMedia(t)
+	setID := u.createVaultSet(t, mediaID, "set-lektor", nil, nil)
+	lektorID := u.seedSetMember(t, mediaID, setID, "pl", "lektor",
+		"Minions.pl.lektor.mka", "sha-lektor", []byte("lektor audio"))
+
+	preview := u.preview(t, id, "1")
+	if preview.Set == nil || preview.Set.SetID != setID {
+		t.Fatalf("preview.Set = %+v, want the lektor member's set %d", preview.Set, setID)
+	}
+	if len(preview.Set.Members) != 1 || preview.Set.Members[0].TrackID != lektorID ||
+		preview.Set.Members[0].Variant != "lektor" {
+		t.Errorf("members = %+v, want the lektor member %d", preview.Set.Members, lektorID)
+	}
+	var standard *upgradeProposedTrack
+	for i := range preview.Set.Proposed {
+		if preview.Set.Proposed[i].Language == "pl" {
+			standard = &preview.Set.Proposed[i]
+		}
+	}
+	if standard == nil || standard.Variant != donorTrackVariant || standard.ReplaceTrackID != 0 {
+		t.Fatalf("proposed = %+v, want pl proposed as a new standard member", preview.Set.Proposed)
+	}
+	if len(preview.Set.Missing) != 1 || preview.Set.Missing[0].TrackID != lektorID ||
+		preview.Set.Missing[0].Variant != "lektor" {
+		t.Errorf("missing = %+v, want the lektor member left missing", preview.Set.Missing)
+	}
+	if preview.Set.Complete {
+		t.Error("complete = true, want false while the lektor member is missing")
+	}
+}
+
 // TestUpgradePreviewHashGolden pins a literal token over every field the
 // confirmation covers. The independent helper in this file mirrors production;
 // if both drop the same field, only a fixed literal notices the contract has

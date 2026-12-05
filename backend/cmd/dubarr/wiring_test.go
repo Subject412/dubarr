@@ -2642,6 +2642,67 @@ func TestVaultHookUpgradeBirthsTheMuxJob(t *testing.T) {
 	}
 }
 
+// TestVaultHookTreatsAPublishedNewMemberAsAWrite pins the other durable-only
+// write: writeNew publishes a new-language destination before it records the
+// audio_tracks row, and a plain archive writes no vault_replacements row. When
+// the row insert fails after the publish, the destination itself must count as
+// a write, so both sets go needs_attention instead of the old set being
+// reactivated over an orphan that would make every retry collide.
+func TestVaultHookTreatsAPublishedNewMemberAsAWrite(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL+EN+DE.mkv")
+	oldSet, _, ids := r.seededSet(t)
+	// Make the new member's row insert fail after its bytes are published.
+	if _, err := r.st.DB.ExecContext(r.ctx, `CREATE TRIGGER fail_new_member
+		BEFORE INSERT ON audio_tracks WHEN NEW.lang_iso2 = 'de'
+		BEGIN SELECT RAISE(ABORT, 'simulated post-publish failure'); END`); err != nil {
+		t.Fatalf("create the post-publish failure trigger: %v", err)
+	}
+
+	upgrade := r.job(
+		store.ImportTrackSelection{StreamIndex: 2, LangISO2: "de"},
+		store.ImportTrackSelection{StreamIndex: 0, LangISO2: "pl", ReplaceVaultTrackID: ids["pl"]},
+		store.ImportTrackSelection{StreamIndex: 1, LangISO2: "en", ReplaceVaultTrackID: ids["en"]},
+	)
+	upgrade.ReplaceSetID = oldSet
+	tracks := []extract.StagedTrack{
+		// The new language is written first, so no earlier write can prove the
+		// set partial: only its published destination can.
+		{StreamIndex: 2, Language: "ger", Variant: "standard", Path: r.stage(t, "new.de.mka", "new german"), Codec: "eac3", Channels: "5.1", ChannelCount: 6, Duration: time.Second},
+		{StreamIndex: 0, Language: "pol", Variant: "standard", Path: r.stage(t, "new.pl.mka", "new polish"), Codec: "eac3", Channels: "5.1", ChannelCount: 6, Duration: time.Second},
+		{StreamIndex: 1, Language: "eng", Variant: "standard", Path: r.stage(t, "new.en.mka", "new english"), Codec: "eac3", Channels: "5.1", ChannelCount: 6, Duration: time.Second},
+	}
+	if err := r.hook(r.ctx, upgrade, tracks); err == nil {
+		t.Fatal("the hook succeeded after the new member's insert failed")
+	}
+
+	var published string
+	if err := filepath.Walk(r.vaultDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(path, ".de.mka") {
+			published = path
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk the vault: %v", err)
+	}
+	if published == "" {
+		t.Fatal("the new member's destination was not published; the test did not reach the durable write")
+	}
+	if got := setState(t, r.st, r.ctx, oldSet); got != string(store.VaultSetNeedsAttention) {
+		t.Errorf("old set state = %q, want needs_attention, not rollback", got)
+	}
+	var newSetID int64
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT id FROM vault_sets WHERE id <> ?`, oldSet).Scan(&newSetID); err != nil {
+		t.Fatalf("read the new set: %v", err)
+	}
+	if got := setState(t, r.st, r.ctx, newSetID); got != string(store.VaultSetNeedsAttention) {
+		t.Errorf("new set state = %q, want needs_attention", got)
+	}
+}
+
 // TestVaultHookRefusesAnUnsuppliedMemberWithoutRetire pins the hook's half of
 // the partial-set refusal: the missing member is named by inference and the
 // hook stops before it creates or writes a set.

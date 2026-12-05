@@ -1109,13 +1109,24 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if err != nil {
 		return upgradePreview{}, "", fmt.Errorf("queue: read the owner of %s/%s: %w", language, donorTrackVariant, err)
 	}
+	// The clicked language's only member can be a lektor/dubbing variant. The
+	// full-key lookup then misses even though the clicked row owns an active
+	// set, so fall back to that row's set (the pre-variant-split behaviour).
+	// The owner lookup still wins when a standard member exists, so a sibling
+	// set is never opened.
+	ownerFound := setFound
 	if !setFound {
 		if scope.SetID <= 0 {
 			// A pre-0017 detached row is never a reference, reuse or upgrade target.
 			return upgradePreview{}, "", approveConflictf("the vault track has no Vault Set; re-extract it before upgrading")
 		}
-		return upgradePreview{}, "", approveConflictf(
-			"the vault has no %s/%s track to replace", language, donorTrackVariant)
+		set, setFound, err = s.store.VaultSetByID(ctx, scope.SetID)
+		if err != nil {
+			return upgradePreview{}, "", fmt.Errorf("queue: read vault set %d: %w", scope.SetID, err)
+		}
+		if !setFound {
+			return upgradePreview{}, "", approveConflictf("the vault track's set is gone; refresh the vault")
+		}
 	}
 	if set.State != store.VaultSetActive {
 		return upgradePreview{}, "", approveConflictf("the vault set %d is %s; an upgrade needs an active set", set.ID, set.State)
@@ -1127,17 +1138,25 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if len(members) == 0 {
 		return upgradePreview{}, "", approveConflictf("the vault set %d has no members to replace", set.ID)
 	}
-	old, oldFound := store.VaultTrackRecord{}, false
-	for _, member := range members {
-		if member.LangISO2 == language && member.Variant == donorTrackVariant {
-			old = member
-			oldFound = true
-			break
+	old := scope
+	if ownerFound {
+		found := false
+		for _, member := range members {
+			if member.LangISO2 == language && member.Variant == donorTrackVariant {
+				old = member
+				found = true
+				break
+			}
 		}
-	}
-	if !oldFound {
-		return upgradePreview{}, "", approveConflictf(
-			"the vault set %d has no %s/%s member to replace", set.ID, language, donorTrackVariant)
+		if !found {
+			return upgradePreview{}, "", approveConflictf(
+				"the vault set %d has no %s/%s member to replace", set.ID, language, donorTrackVariant)
+		}
+	} else {
+		// No standard member owns the key: the clicked row is the variant the
+		// set carries for this language, so the donor becomes a new standard
+		// member and the variant row stays in missing.
+		old = scope
 	}
 	vaultDir, err := s.storageVaultDir(ctx)
 	if err != nil {

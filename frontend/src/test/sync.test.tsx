@@ -872,6 +872,19 @@ describe('sync studio', () => {
     expect(screen.getByRole('link', { name: /Mux Queue/ })).toHaveAttribute('href', '/mux')
   })
 
+  it('shows a needs_review job as Needs a hand, never as failed', async () => {
+    // #253: the job did not fail; the engine wants the operator's ear in the
+    // Mux Queue, so the Studio names the review pause.
+    const job = makeJob({ id: 40, status: 'needs_review', report: undefined })
+    stubJobList([job])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-40')
+    expect(within(row).getByText('Needs a hand')).toBeInTheDocument()
+    expect(within(row).queryByText('failed')).toBeNull()
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Needs a hand')
+  })
+
   it('keeps the checkpoint chart, the report and both actions on the Studio', async () => {
     // The copy change removes nothing: a failed job still offers Re-run, the
     // report still draws its chart and checkpoints, and Execute stays.

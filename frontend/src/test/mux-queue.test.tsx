@@ -23,6 +23,10 @@ function queueItem(overrides: Partial<MuxQueueItem> = {}): MuxQueueItem {
     state_reason: 'Analysis is ready; start the mux when you want it.',
     can_start: true,
     can_dismiss: false,
+    can_hint: false,
+    can_cancel: false,
+    anchor_film_time_ms: 0,
+    hint_count: 0,
     requested: false,
     ...overrides,
   }
@@ -83,26 +87,52 @@ const analyzingItem = queueItem({
   can_start: false,
 })
 
+/** A low-confidence job parked for a human hint (#253). */
+const reviewItem = queueItem({
+  id: 13,
+  state: 'needs_review',
+  calculated_offset_ms: 1200,
+  verdict: 'unreliable',
+  precision_ms: 10,
+  state_reason:
+    'The engine is not confident (unreliable). Align the donor by ear and submit a hint.',
+  can_start: false,
+  can_hint: true,
+  can_cancel: true,
+  anchor_film_time_ms: 1_842_000,
+  hint_count: 2,
+})
+
 const emptySettings = { settings: { 'mux.options': { output_mode: 'replace' } } }
+
+type HintRequestBody = { film_time_ms: number; donor_shift_ms: number }
 
 type MuxFetchOptions = {
   items?: MuxQueueItem[]
   settings?: Record<string, unknown>
   /** How a start or dismiss changes the listing the next GET serves. */
   onMutation?: (url: string, items: MuxQueueItem[]) => MuxQueueItem[]
+  /** The hint answer: a status and body, so a 409 can be pinned. */
+  onHint?: (body: HintRequestBody) => { status?: number; body: unknown }
+  /** The cancel answer; a 409 is how a competing tab's move surfaces here. */
+  onCancel?: () => { status?: number; body: unknown }
 }
 
 /**
  * One fetch mock for the page: the queue read, the settings the switch reads,
- * and both actions. `calls` records the write requests in order.
+ * and every write. `calls` records the write requests in order, `postBodies`
+ * their JSON bodies, and `queueReads` how often the listing was fetched.
  */
 function muxFetch(options: MuxFetchOptions = {}) {
   let items = options.items ?? []
   const calls: string[] = []
   const putBodies: Record<string, unknown>[] = []
+  const postBodies: Array<{ url: string; body: unknown }> = []
+  let queueReads = 0
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/sync/queue') && isMethod(init, 'GET')) {
+      queueReads += 1
       return jsonResponse({ items })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -118,12 +148,22 @@ function muxFetch(options: MuxFetchOptions = {}) {
     }
     if (url.includes('/api/sync/jobs/') && isMethod(init, 'POST')) {
       calls.push(`POST ${url}`)
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      postBodies.push({ url, body })
       if (options.onMutation) items = options.onMutation(url, items)
+      if (url.endsWith('/hint') && options.onHint) {
+        const answer = options.onHint(body as HintRequestBody)
+        return jsonResponse(answer.body, answer.status)
+      }
+      if (url.endsWith('/cancel') && options.onCancel) {
+        const answer = options.onCancel()
+        return jsonResponse(answer.body, answer.status)
+      }
       return jsonResponse({ id: 0, ok: true })
     }
     return jsonResponse({ error: 'not found' }, 404)
   })
-  return { fetchMock, calls, putBodies }
+  return { fetchMock, calls, putBodies, postBodies, queueReads: () => queueReads }
 }
 
 /** The full shell's probes plus the two pages a route test can land on. */
@@ -306,6 +346,164 @@ describe('Mux Queue actions', () => {
     })
     expect(await screen.findByTestId('mux-empty')).toBeInTheDocument()
     expect(calls).toEqual(['POST /api/sync/jobs/9/dismiss'])
+  })
+})
+
+describe('Mux Queue review rows (#253)', () => {
+  it('renders a review row as Needs a hand with an editable shift, hint count and no Start', async () => {
+    const { fetchMock } = muxFetch({ items: [reviewItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    expect(within(row).getByText('Needs a hand')).toBeInTheDocument()
+    expect(within(row).getByText('unreliable')).toBeInTheDocument()
+    expect(within(row).getByTestId('mux-offset-13')).toHaveTextContent('+1200 ms ± 10 ms')
+    expect(within(row).getByText(/The engine is not confident/)).toBeInTheDocument()
+    expect(within(row).getByTestId('mux-hints-13')).toHaveTextContent('2 hints so far')
+    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
+    expect(within(row).getByRole('button', { name: 'Submit hint' })).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Start mux' })).toBeNull()
+  })
+
+  it('submits the anchor film time and the shift, and keeps the local lock after the row queues', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls, postBodies, queueReads } = muxFetch({
+      items: [reviewItem],
+      // The hint queues the job, so the refetch removes the review row: the
+      // lock must still be readable on the page.
+      onMutation: (url, items) =>
+        url.endsWith('/hint')
+          ? items.map((item) =>
+              item.id === 13
+                ? { ...item, state: 'queued', can_hint: false, can_cancel: false }
+                : item,
+            )
+          : items,
+      onHint: () => ({
+        body: {
+          hint_id: 41,
+          state: 'queued',
+          local: { offset_ms: 1271, quality: 0.62, match_z: 12.3, precision_ms: 0.5, locked: true },
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    const input = within(row).getByLabelText('Donor shift (ms) for job 13')
+    await user.clear(input)
+    await user.type(input, '1270')
+    await user.click(within(row).getByRole('button', { name: 'Submit hint' }))
+
+    expect(await screen.findByTestId('mux-local-13')).toHaveTextContent(
+      'Local lock +1271 ms · z 12.3 · q 0.62',
+    )
+    // The row itself has moved on; the feedback outlives it.
+    await waitFor(() =>
+      expect(within(screen.getByTestId('mux-row-13')).getByText('Queued')).toBeInTheDocument(),
+    )
+    expect(within(screen.getByTestId('mux-row-13')).queryByText('Needs a hand')).toBeNull()
+    expect(postBodies).toEqual([
+      { url: '/api/sync/jobs/13/hint', body: { film_time_ms: 1_842_000, donor_shift_ms: 1270 } },
+    ])
+    expect(calls).toEqual(['POST /api/sync/jobs/13/hint'])
+    await waitFor(() => expect(queueReads()).toBeGreaterThan(1))
+  })
+
+  it('shows a 409 verbatim and keeps it after the refetch moves the row on', async () => {
+    const user = userEvent.setup()
+    const message = 'the job is no longer waiting for a hint'
+    const { fetchMock, queueReads } = muxFetch({
+      items: [reviewItem],
+      // The competing tab's hint queued the job, so the refetch no longer lists
+      // a review row; the refusal must outlive it.
+      onMutation: (url, items) =>
+        url.endsWith('/hint')
+          ? items.map((item) =>
+              item.id === 13
+                ? { ...item, state: 'queued', can_hint: false, can_cancel: false }
+                : item,
+            )
+          : items,
+      onHint: () => ({ status: 409, body: { error: message } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Submit hint' }))
+
+    expect(await screen.findByTestId('mux-review-error-13')).toHaveTextContent(message)
+    await waitFor(() =>
+      expect(within(screen.getByTestId('mux-row-13')).getByText('Queued')).toBeInTheDocument(),
+    )
+    expect(screen.getByTestId('mux-review-error-13')).toHaveTextContent(message)
+    expect(screen.queryByRole('button', { name: 'Submit hint' })).toBeNull()
+    await waitFor(() => expect(queueReads()).toBeGreaterThan(1))
+  })
+
+  it('dismisses a review row through the cancel route, not the failed-row dismiss', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = muxFetch({
+      items: [reviewItem],
+      onMutation: (url, items) =>
+        url.endsWith('/cancel') ? items.filter((item) => item.id !== 13) : items,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+
+    await waitFor(() => expect(screen.queryByTestId('mux-row-13')).toBeNull())
+    expect(calls).toEqual(['POST /api/sync/jobs/13/cancel'])
+  })
+
+  it('refetches after a 409 cancel so a stale review row keeps no buttons', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls, queueReads } = muxFetch({
+      items: [reviewItem],
+      // The competing tab already moved the job on, so the queue this tab reads
+      // next has no review row: only a refetch can drop the dead buttons.
+      onMutation: (url, items) =>
+        url.endsWith('/cancel')
+          ? items.map((item) =>
+              item.id === 13
+                ? { ...item, state: 'queued', can_hint: false, can_cancel: false }
+                : item,
+            )
+          : items,
+      onCancel: () => ({
+        status: 409,
+        body: { error: 'only a job in review can be dismissed' },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+
+    await waitFor(() => expect(queueReads()).toBeGreaterThan(1))
+    expect(
+      within(await screen.findByTestId('mux-row-13')).getByText('Queued'),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Submit hint' })).toBeNull()
+    expect(calls).toEqual(['POST /api/sync/jobs/13/cancel'])
+  })
+
+  it('shows Muxing shortly instead of Start for a ready row that already has a hint', async () => {
+    const { fetchMock } = muxFetch({ items: [queueItem({ hint_count: 1 })] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-7')
+    expect(within(row).getByText('Muxing shortly')).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Start mux' })).toBeNull()
   })
 })
 

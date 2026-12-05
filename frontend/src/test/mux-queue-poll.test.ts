@@ -18,6 +18,10 @@ function row(state: string): MuxQueueItem {
     state_reason: '',
     can_start: false,
     can_dismiss: false,
+    can_hint: false,
+    can_cancel: false,
+    anchor_film_time_ms: 0,
+    hint_count: 0,
     requested: false,
   }
 }
@@ -36,6 +40,7 @@ describe('mux queue poll interval', () => {
 
     expect(muxQueuePollInterval(queue('queued'))).toBe(3_000)
     expect(muxQueuePollInterval(queue('analyzing'))).toBe(3_000)
+    expect(muxQueuePollInterval(queue('needs_review'))).toBe(3_000)
     expect(muxQueuePollInterval(queue('ready_for_review'))).toBe(3_000)
     expect(muxQueuePollInterval(queue('muxing'))).toBe(3_000)
     expect(muxQueuePollInterval(queue('held', 'muxing'))).toBe(3_000)

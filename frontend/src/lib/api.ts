@@ -1178,6 +1178,8 @@ export type SyncJobStatus =
   | 'held'
   | 'cancelled'
   | 'ready_for_review'
+  // #253: the engine is not confident; the job waits for the operator's hint.
+  | 'needs_review'
 
 /**
  * The closed vocabulary a held (or cancelled) job carries (`store.HeldReason*`).
@@ -1474,13 +1476,14 @@ export type SyncJobsResponse = {
 /**
  * One row of GET /api/sync/queue: a live job joined to its media identity and
  * parsed report. `state` is the persisted status (not the public job
- * vocabulary), so the page names queued/held/analyzing/ready_for_review/muxing
- * plus an undismissed failed row exactly. `can_start` and `can_dismiss` are the
- * actions the server would accept right now, so the page never offers a button
- * the request would refuse.
+ * vocabulary), so the page names queued/held/analyzing/needs_review/
+ * ready_for_review/muxing plus an undismissed failed row exactly. `can_start`,
+ * `can_dismiss`, `can_hint` and `can_cancel` are the actions the server would
+ * accept right now, so the page never offers a button the request would refuse.
  */
 export type MuxQueueItem = {
   id: number
+  /** The persisted state; `needs_review` (#253) is the review pause. */
   state: string
   media_title: string
   media_year: number
@@ -1500,6 +1503,20 @@ export type MuxQueueItem = {
   error_message?: string
   can_start: boolean
   can_dismiss: boolean
+  /** Exactly `needs_review`: the row may take a hint (#253). */
+  can_hint: boolean
+  /** Exactly `needs_review`: Dismiss cancels the job rather than acknowledging it. */
+  can_cancel: boolean
+  /**
+   * The film time (ms) the review row sends with a hint: the midpoint of the
+   * report's best checkpoint, or 0 when the report has no checkpoints.
+   */
+  anchor_film_time_ms: number
+  hint_count: number
+  /** The latest hint's `donor_shift_ms`; absent before the first hint. */
+  last_hint_ms?: number
+  /** The report's own `review_reason`, when it recorded one. */
+  review_reason?: string
   /**
    * The durable start request (`mux_requested_at IS NOT NULL`), so a reload or a
    * second tab still reports a row whose mux is already asked for rather than
@@ -1512,6 +1529,39 @@ export type MuxQueueItem = {
 /** GET /api/sync/queue: five live states plus undismissed failed, oldest first. */
 export type MuxQueueResponse = {
   items: MuxQueueItem[]
+}
+
+/**
+ * The immediate local refine a hint returns (`syncjob.HintLocal`): feedback
+ * beside the queued hint, never the published offset. `locked` is the
+ * measurement's own claim; `error` carries a clamp or why nothing was measured.
+ */
+export type HintLocal = {
+  offset_ms: number
+  quality: number
+  match_z: number
+  precision_ms: number
+  locked: boolean
+  error?: string
+}
+
+/** The POST /api/sync/jobs/{id}/hint answer: the stored hint and its local lock. */
+export type HintResponse = {
+  hint_id: number
+  state: string
+  local: HintLocal
+}
+
+/** One stored hint (`syncjob.HintInfo`), newest first in the history. */
+export type SyncHint = {
+  id: number
+  film_time_ms: number
+  donor_shift_ms: number
+  local_offset_ms?: number
+  local_match_z?: number
+  local_quality?: number
+  local_error?: string
+  created_at?: string
 }
 
 // --- History (#199) ----------------------------------------------------------
@@ -1867,6 +1917,25 @@ export const api = {
     request<{ id: number; dismissed: boolean }>(`/api/sync/jobs/${id}/dismiss`, {
       method: 'POST',
     }),
+  /**
+   * Submits the operator's hint (#253): the playhead film time plus the donor
+   * shift in ms. A job in review queues on success; anything else is a 409. The
+   * response's `local` is feedback only — the engine re-runs and owns the
+   * published offset.
+   */
+  submitHint: (jobId: number, body: { film_time_ms: number; donor_shift_ms: number }) =>
+    request<HintResponse>(`/api/sync/jobs/${jobId}/hint`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  /** Dismisses a job in review: `needs_review → cancelled`, not a failure ack. */
+  cancelSyncJob: (jobId: number) =>
+    request<{ id: number; state: string }>(`/api/sync/jobs/${jobId}/cancel`, {
+      method: 'POST',
+    }),
+  /** A job's hint history, newest first; empty for a job never hinted. */
+  syncHints: (jobId: number) =>
+    request<{ items: SyncHint[] }>(`/api/sync/jobs/${jobId}/hints`),
   createSyncJob: (body: CreateSyncJobBody) =>
     request<SyncJob>('/api/sync/jobs', {
       method: 'POST',

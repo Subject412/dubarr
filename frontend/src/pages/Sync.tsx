@@ -36,6 +36,9 @@ const statusView: Record<SyncJobStatus, { tone: Tone; label: string }> = {
   // not running here, so it reads as ready and is started from `/mux`; the
   // Studio keeps Execute/Re-run for experiments.
   ready_for_review: { tone: 'success', label: 'Ready to mux' },
+  // #253: the analysis parked for a human hint. It is not a failure: the row
+  // waits in the Mux Queue for the operator's ear.
+  needs_review: { tone: 'warning', label: 'Needs a hand' },
   // #48: approved, and the job exists, but its target is not eligible yet. It
   // reads as waiting — nothing is broken, nothing is running, nothing is ready.
   held: { tone: 'warning', label: 'waiting' },

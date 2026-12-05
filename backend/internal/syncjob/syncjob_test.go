@@ -1052,28 +1052,36 @@ func (q *queueFixture) wireWorker(t *testing.T) {
 	q.presence.running.Store(true)
 }
 
+type queuePayloadItem struct {
+	ID                 int64   `json:"id"`
+	State              string  `json:"state"`
+	MediaTitle         string  `json:"media_title"`
+	MediaYear          int     `json:"media_year"`
+	MediaType          string  `json:"media_type"`
+	SeasonNumber       *int    `json:"season_number"`
+	EpisodeNumber      *int    `json:"episode_number"`
+	TargetFilename     string  `json:"target_filename"`
+	Language           string  `json:"language"`
+	LanguageName       string  `json:"language_name"`
+	CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
+	Verdict            string  `json:"verdict"`
+	PrecisionMS        float64 `json:"precision_ms"`
+	StateReason        string  `json:"state_reason"`
+	ErrorMessage       string  `json:"error_message"`
+	CanStart           bool    `json:"can_start"`
+	CanDismiss         bool    `json:"can_dismiss"`
+	CanHint            bool    `json:"can_hint"`
+	CanCancel          bool    `json:"can_cancel"`
+	AnchorFilmTimeMS   int64   `json:"anchor_film_time_ms"`
+	HintCount          int     `json:"hint_count"`
+	LastHintMS         *int64  `json:"last_hint_ms"`
+	ReviewReason       string  `json:"review_reason"`
+	Requested          bool    `json:"requested"`
+	UpdatedAt          string  `json:"updated_at"`
+}
+
 type queuePayload struct {
-	Items []struct {
-		ID                 int64   `json:"id"`
-		State              string  `json:"state"`
-		MediaTitle         string  `json:"media_title"`
-		MediaYear          int     `json:"media_year"`
-		MediaType          string  `json:"media_type"`
-		SeasonNumber       *int    `json:"season_number"`
-		EpisodeNumber      *int    `json:"episode_number"`
-		TargetFilename     string  `json:"target_filename"`
-		Language           string  `json:"language"`
-		LanguageName       string  `json:"language_name"`
-		CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
-		Verdict            string  `json:"verdict"`
-		PrecisionMS        float64 `json:"precision_ms"`
-		StateReason        string  `json:"state_reason"`
-		ErrorMessage       string  `json:"error_message"`
-		CanStart           bool    `json:"can_start"`
-		CanDismiss         bool    `json:"can_dismiss"`
-		Requested          bool    `json:"requested"`
-		UpdatedAt          string  `json:"updated_at"`
-	} `json:"items"`
+	Items []queuePayloadItem `json:"items"`
 }
 
 func getQueue(t *testing.T, mux *http.ServeMux) queuePayload {
@@ -1244,6 +1252,201 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		if item.CanDismiss != wantDismiss {
 			t.Errorf("%s can_dismiss = %v, want %v", item.State, item.CanDismiss, wantDismiss)
 		}
+	}
+}
+
+// seedHint inserts one hint row directly: RecordSyncHintAndQueue also moves the
+// job out of needs_review, and these tests pin the read model of a row that is
+// still parked.
+func seedHint(t *testing.T, db *store.Store, jobID, filmMS, shiftMS int64) {
+	t.Helper()
+	if _, err := db.DB.Exec(
+		`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms)
+		 VALUES (?, ?, ?)`, jobID, filmMS, shiftMS); err != nil {
+		t.Fatalf("insert hint for job %d: %v", jobID, err)
+	}
+}
+
+func queueItemByID(t *testing.T, mux *http.ServeMux, id int64) queuePayloadItem {
+	t.Helper()
+	for _, item := range getQueue(t, mux).Items {
+		if item.ID == id {
+			return item
+		}
+	}
+	t.Fatalf("job %d is not in the queue", id)
+	return queuePayloadItem{}
+}
+
+// TestMuxQueueReviewRowCarriesTheHandOff is the read model of a parked review
+// row: can_hint/can_cancel exactly on needs_review, can_start still false there,
+// the anchor checkpoint, the hint count and newest shift, and the report's own
+// review reason. A ready_for_review row keeps its old shape.
+func TestMuxQueueReviewRowCarriesTheHandOff(t *testing.T) {
+	q := newQueueFixture(t)
+	review := q.seed(t, store.SyncJobNeedsReview)
+	ready := q.seed(t, store.SyncJobReadyForReview)
+
+	const report = `{"verdict":"unreliable","precision_ms":0.5,
+		"review_reason":"No tempo was measured.",
+		"checkpoints":[
+			{"slice_start_sec":10,"slice_len_sec":20,"correlation_quality":0.4,"match_z":5},
+			{"slice_start_sec":100,"slice_len_sec":20,"correlation_quality":0.9,"match_z":12}
+		]}`
+	for _, id := range []int64{review, ready} {
+		if _, err := q.db.DB.Exec(
+			`UPDATE sync_mux_jobs SET calculated_offset_ms = -1250,
+			        checkpoints_json = ? WHERE id = ?`, report, id); err != nil {
+			t.Fatalf("record report: %v", err)
+		}
+	}
+	seedHint(t, q.db, review, 110000, -900)
+	seedHint(t, q.db, review, 110000, -1240)
+
+	got := queueItemByID(t, q.mux, review)
+	if got.State != string(store.SyncJobNeedsReview) {
+		t.Errorf("state = %q, want needs_review", got.State)
+	}
+	if !got.CanHint || !got.CanCancel {
+		t.Errorf("can_hint/can_cancel = %v/%v, want true/true", got.CanHint, got.CanCancel)
+	}
+	if got.CanStart || got.CanDismiss {
+		t.Errorf("can_start/can_dismiss = %v/%v, want false/false on a review row",
+			got.CanStart, got.CanDismiss)
+	}
+	if got.AnchorFilmTimeMS != 110000 {
+		t.Errorf("anchor = %d, want 110000 (the highest match_z checkpoint's midpoint)",
+			got.AnchorFilmTimeMS)
+	}
+	if got.HintCount != 2 {
+		t.Errorf("hint_count = %d, want 2", got.HintCount)
+	}
+	if got.LastHintMS == nil || *got.LastHintMS != -1240 {
+		t.Errorf("last_hint_ms = %v, want the newest shift -1240", got.LastHintMS)
+	}
+	if got.ReviewReason != "No tempo was measured." {
+		t.Errorf("review_reason = %q, want the report's own reason", got.ReviewReason)
+	}
+
+	plain := queueItemByID(t, q.mux, ready)
+	if plain.CanHint || plain.CanCancel {
+		t.Errorf("ready row can_hint/can_cancel = %v/%v, want false/false",
+			plain.CanHint, plain.CanCancel)
+	}
+	if !plain.CanStart {
+		t.Error("ready row can_start = false, want true (unchanged)")
+	}
+	if plain.HintCount != 0 || plain.LastHintMS != nil {
+		t.Errorf("ready hint = %d/%v, want 0/absent", plain.HintCount, plain.LastHintMS)
+	}
+	if !strings.Contains(plain.StateReason, "start the mux") {
+		t.Errorf("ready state_reason = %q, want the unchanged mux sentence", plain.StateReason)
+	}
+}
+
+// TestQueueStateReasonReviewSentence pins the server-owned review sentence: the
+// verdict is named, the operator is told what to do, and the report's reason is
+// appended only when it has one. No other state's sentence changes.
+func TestQueueStateReasonReviewSentence(t *testing.T) {
+	const base = "The engine is not confident (unreliable). Align the donor by ear and submit a hint."
+	if got := queueStateReason(store.MuxQueueJob{
+		Status: store.SyncJobNeedsReview, Verdict: "unreliable",
+	}); got != base {
+		t.Errorf("review sentence = %q, want %q", got, base)
+	}
+	reasoned := "No tempo was measured."
+	if got := queueStateReason(store.MuxQueueJob{
+		Status: store.SyncJobNeedsReview, Verdict: "drifting", ReviewReason: "  " + reasoned + " ",
+	}); got != "The engine is not confident (drifting). Align the donor by ear and submit a hint. "+reasoned {
+		t.Errorf("review sentence with reason = %q, want the reason appended", got)
+	}
+
+	// An unparseable report parses to a zero verdict: the row still needs a
+	// sentence, and empty parentheses would read like a bug to the operator.
+	if got := queueStateReason(store.MuxQueueJob{
+		Status: store.SyncJobNeedsReview,
+	}); got != "The engine is not confident. Align the donor by ear and submit a hint." {
+		t.Errorf("verdictless review sentence = %q, want no empty parentheses", got)
+	}
+	if got := queueStateReason(store.MuxQueueJob{
+		Status: store.SyncJobNeedsReview, ReviewReason: reasoned,
+	}); got != "The engine is not confident. Align the donor by ear and submit a hint. "+reasoned {
+		t.Errorf("verdictless review sentence with reason = %q, want the reason appended", got)
+	}
+
+	for _, tc := range []struct {
+		job  store.MuxQueueJob
+		want string
+	}{
+		{store.MuxQueueJob{Status: store.SyncJobQueued}, "Waiting to be analysed."},
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, "Analysis is ready; start the mux when you want it."},
+		{store.MuxQueueJob{Status: store.SyncJobHeld}, "Waiting for the target to become eligible."},
+	} {
+		if got := queueStateReason(tc.job); got != tc.want {
+			t.Errorf("%s state_reason = %q, want %q", tc.job.Status, got, tc.want)
+		}
+	}
+}
+
+// TestJobListPublicNeedsReview is the public vocabulary: needs_review is its own
+// status in the list, ?status=needs_review narrows to it, and an assisted run's
+// report carries its seed through GET /api/sync/jobs/{id}.
+func TestJobListPublicNeedsReview(t *testing.T) {
+	q := newQueueFixture(t)
+	review := q.seed(t, store.SyncJobNeedsReview)
+	queued := q.seed(t, store.SyncJobQueued)
+	const report = `{"verdict":"unreliable","precision_ms":0.5,
+		"seed":{"offset_ms":1234,"film_time_ms":110000,"band_ms":2000},
+		"checkpoints":[]}`
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET checkpoints_json = ? WHERE id = ?`, report, review); err != nil {
+		t.Fatalf("record report: %v", err)
+	}
+
+	get := func(path string) queueJobsPayload {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body %s", path, recorder.Code, recorder.Body.String())
+		}
+		var payload queueJobsPayload
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode jobs: %v", err)
+		}
+		return payload
+	}
+
+	statusByID := map[int64]string{}
+	for _, item := range get("/api/sync/jobs").Items {
+		statusByID[item.ID] = item.Status
+	}
+	if got := statusByID[review]; got != StatusNeedsReview {
+		t.Errorf("review job public status = %q, want %q", got, StatusNeedsReview)
+	}
+	if got := statusByID[queued]; got != StatusQueued {
+		t.Errorf("queued job public status = %q, want %q (unchanged)", got, StatusQueued)
+	}
+
+	filtered := get("/api/sync/jobs?status=" + StatusNeedsReview)
+	if len(filtered.Items) != 1 || filtered.Items[0].ID != review {
+		t.Errorf("?status=needs_review = %+v, want only job %d", filtered.Items, review)
+	}
+
+	recorder := httptest.NewRecorder()
+	q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet,
+		"/api/sync/jobs/"+strconv.FormatInt(review, 10), nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET job = %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	var info JobInfo
+	if err := json.Unmarshal(recorder.Body.Bytes(), &info); err != nil {
+		t.Fatalf("decode job: %v", err)
+	}
+	if info.Report == nil || info.Report.Seed == nil {
+		t.Fatalf("assisted report seed missing: %+v", info.Report)
+	}
+	if info.Report.Seed.OffsetMS != 1234 || info.Report.Seed.BandMS != 2000 {
+		t.Errorf("seed = %+v, want offset 1234 band 2000", *info.Report.Seed)
 	}
 }
 

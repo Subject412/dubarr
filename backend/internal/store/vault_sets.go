@@ -276,16 +276,18 @@ const vaultSetColumns = `
 	COALESCE(CAST(s.created_at AS TEXT), ''), COALESCE(CAST(s.retired_at AS TEXT), ''),
 	COALESCE(s.detail, '')`
 
-func scanVaultSet(scanner rowScanner) (VaultSetRecord, error) {
-	var (
-		rec             VaultSetRecord
-		season, episode sql.NullInt64
-	)
-	if err := scanner.Scan(&rec.ID, &rec.GroupUUID, &rec.VaultMediaID, &season, &episode,
+// vaultSetScanDest is the one scan destination list for vaultSetColumns, in the
+// same order. It is shared by the single-set reads and the joined set listing,
+// so a column cannot be selected in one place and scanned only in the other.
+func vaultSetScanDest(rec *VaultSetRecord, season, episode *sql.NullInt64) []any {
+	return []any{&rec.ID, &rec.GroupUUID, &rec.VaultMediaID, season, episode,
 		&rec.State, &rec.ImportQueueID, &rec.DonorLabel, &rec.CreatedAt,
-		&rec.RetiredAt, &rec.Detail); err != nil {
-		return VaultSetRecord{}, err
-	}
+		&rec.RetiredAt, &rec.Detail}
+}
+
+// finishVaultSet converts the nullable season/episode vaultSetScanDest read
+// into the record's optional pointers.
+func finishVaultSet(rec VaultSetRecord, season, episode sql.NullInt64) VaultSetRecord {
 	if season.Valid {
 		v := int(season.Int64)
 		rec.SeasonNumber = &v
@@ -294,7 +296,18 @@ func scanVaultSet(scanner rowScanner) (VaultSetRecord, error) {
 		v := int(episode.Int64)
 		rec.EpisodeNumber = &v
 	}
-	return rec, nil
+	return rec
+}
+
+func scanVaultSet(scanner rowScanner) (VaultSetRecord, error) {
+	var (
+		rec             VaultSetRecord
+		season, episode sql.NullInt64
+	)
+	if err := scanner.Scan(vaultSetScanDest(&rec, &season, &episode)...); err != nil {
+		return VaultSetRecord{}, err
+	}
+	return finishVaultSet(rec, season, episode), nil
 }
 
 // CreateVaultSet inserts a set and returns the persisted row. Only an ordinary
@@ -407,18 +420,63 @@ func (s *Store) ListLegacyVaultTracks(ctx context.Context) ([]VaultTrackRecord, 
 	return s.vaultMemberRows(ctx, "set_id IS NULL")
 }
 
+// vaultMemberColumns selects the audio_tracks fields every member read shares.
+// It is qualified with the t alias and every column is COALESCEd, so the one
+// list serves both the plain member reads and the set listing's LEFT JOIN: a
+// set with no members still yields one row whose member id is 0. Sharing the
+// list is what keeps ListVaultSetListings a fixed number of queries without a
+// second column definition to drift.
+const vaultMemberColumns = `
+	COALESCE(t.id, 0), COALESCE(t.vault_media_id, 0), t.season_number,
+	t.episode_number, COALESCE(t.group_uuid, ''), COALESCE(t.lang_iso2, ''),
+	COALESCE(t.lang_iso3, ''), COALESCE(t.variant, ''),
+	COALESCE(t.is_original_lang, 0), COALESCE(t.file_path, ''),
+	COALESCE(t.sha256, ''), COALESCE(t.codec, ''), COALESCE(t.channels, ''),
+	COALESCE(t.channel_count, 0), COALESCE(t.bitrate_bps, 0),
+	COALESCE(t.sample_rate, 0), COALESCE(t.source_fps, 0),
+	COALESCE(t.duration_ms, 0), COALESCE(t.source_release_name, ''),
+	COALESCE(t.notes, ''), COALESCE(t.import_queue_id, 0), COALESCE(t.set_id, 0)`
+
+// vaultMemberScanDest is the one scan destination list for vaultMemberColumns,
+// in the same order.
+func vaultMemberScanDest(rec *VaultTrackRecord, season, episode *sql.NullInt64) []any {
+	return []any{&rec.ID, &rec.VaultMediaID, season, episode, &rec.GroupUUID,
+		&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
+		&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
+		&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
+		&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID}
+}
+
+// finishVaultMember converts the nullable season/episode vaultMemberScanDest
+// read into the record's optional pointers.
+func finishVaultMember(rec VaultTrackRecord, season, episode sql.NullInt64) VaultTrackRecord {
+	if season.Valid {
+		v := int(season.Int64)
+		rec.SeasonNumber = &v
+	}
+	if episode.Valid {
+		v := int(episode.Int64)
+		rec.EpisodeNumber = &v
+	}
+	return rec
+}
+
+func scanVaultMemberRow(scanner rowScanner) (VaultTrackRecord, error) {
+	var (
+		rec             VaultTrackRecord
+		season, episode sql.NullInt64
+	)
+	if err := scanner.Scan(vaultMemberScanDest(&rec, &season, &episode)...); err != nil {
+		return VaultTrackRecord{}, err
+	}
+	return finishVaultMember(rec, season, episode), nil
+}
+
 // vaultMemberRows is the one read behind VaultSetMembers and the legacy group
 // listing. where is a fixed predicate (never caller text) and args bind it.
 func (s *Store) vaultMemberRows(ctx context.Context, where string, args ...any) ([]VaultTrackRecord, error) {
-	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, vault_media_id, season_number, episode_number, group_uuid,
-		       lang_iso2, COALESCE(lang_iso3, ''), variant, is_original_lang,
-		       file_path, sha256, codec, channels, channel_count,
-		       COALESCE(bitrate_bps, 0), COALESCE(sample_rate, 0),
-		       COALESCE(source_fps, 0), COALESCE(duration_ms, 0),
-		       COALESCE(source_release_name, ''), COALESCE(notes, ''),
-		       COALESCE(import_queue_id, 0), COALESCE(set_id, 0)
-		FROM audio_tracks WHERE `+where+` ORDER BY id`, args...)
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+vaultMemberColumns+
+		` FROM audio_tracks t WHERE `+where+` ORDER BY t.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list vault member rows (%s): %w", where, err)
 	}
@@ -426,24 +484,9 @@ func (s *Store) vaultMemberRows(ctx context.Context, where string, args ...any) 
 
 	out := []VaultTrackRecord{}
 	for rows.Next() {
-		var (
-			rec             VaultTrackRecord
-			season, episode sql.NullInt64
-		)
-		if err := rows.Scan(&rec.ID, &rec.VaultMediaID, &season, &episode, &rec.GroupUUID,
-			&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
-			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
-			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
-			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID); err != nil {
+		rec, err := scanVaultMemberRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("store: scan vault member row (%s): %w", where, err)
-		}
-		if season.Valid {
-			v := int(season.Int64)
-			rec.SeasonNumber = &v
-		}
-		if episode.Valid {
-			v := int(episode.Int64)
-			rec.EpisodeNumber = &v
 		}
 		out = append(out, rec)
 	}
@@ -515,34 +558,102 @@ func sameOptionalInt(a, b *int) bool {
 
 // VaultSetListing is one set with its attached members and the dimensions on
 // which those members disagree. It is the read-only shape the set and anomaly
-// reports render; an empty MixedDimensions is a clean set.
+// reports render; an empty MixedDimensions is a clean set. MixedGroupConflict
+// is true when an unresolved mixed_group conflict names the set, which the
+// attached members cannot show: the backfill recorded the conflict because a
+// detached duplicate made the group cross a donor, title or episode.
 type VaultSetListing struct {
-	Set             VaultSetRecord
-	Members         []VaultTrackRecord
-	MixedDimensions []string
+	Set                VaultSetRecord
+	Members            []VaultTrackRecord
+	MixedDimensions    []string
+	MixedGroupConflict bool
 }
 
 // ListVaultSetListings returns every set with its members and mixed
-// computation, ordered by media and episode like ListVaultSets. It performs no
-// writes.
+// computation, ordered by media and episode like ListVaultSets. It reads in a
+// fixed number of queries: one LEFT JOIN over sets and members, grouped in Go,
+// plus one read of the unresolved mixed_group conflict groups. A set with no
+// members still appears, with an empty member list. It performs no writes.
 func (s *Store) ListVaultSetListings(ctx context.Context) ([]VaultSetListing, error) {
-	sets, err := s.ListVaultSets(ctx)
+	conflicted, err := s.mixedGroupConflictGroups(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]VaultSetListing, 0, len(sets))
-	for _, set := range sets {
-		members, err := s.VaultSetMembers(ctx, set.ID)
-		if err != nil {
-			return nil, err
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+vaultSetColumns+`, `+vaultMemberColumns+`
+		  FROM vault_sets s
+		  LEFT JOIN audio_tracks t ON t.set_id = s.id
+		 ORDER BY s.vault_media_id, COALESCE(s.season_number, -1),
+		          COALESCE(s.episode_number, -1), s.id, t.id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list vault set listings: %w", err)
+	}
+	defer rows.Close()
+
+	out := []VaultSetListing{}
+	for rows.Next() {
+		var (
+			set                  VaultSetRecord
+			member               VaultTrackRecord
+			setSeason, setEps    sql.NullInt64
+			memberSeason, memEps sql.NullInt64
+		)
+		dest := vaultSetScanDest(&set, &setSeason, &setEps)
+		dest = append(dest, vaultMemberScanDest(&member, &memberSeason, &memEps)...)
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("store: scan vault set listing: %w", err)
 		}
-		out = append(out, VaultSetListing{
-			Set:             set,
-			Members:         members,
-			MixedDimensions: VaultSetMixedDimensions(members),
-		})
+		set = finishVaultSet(set, setSeason, setEps)
+		if n := len(out); n > 0 && out[n-1].Set.ID == set.ID {
+			out[n-1].Members = append(out[n-1].Members, finishVaultMember(member, memberSeason, memEps))
+			continue
+		}
+		listing := VaultSetListing{
+			Set:                set,
+			Members:            []VaultTrackRecord{},
+			MixedGroupConflict: conflicted[set.GroupUUID],
+		}
+		// A LEFT JOIN yields one row with member id 0 for a member-less set.
+		if member.ID > 0 {
+			listing.Members = append(listing.Members, finishVaultMember(member, memberSeason, memEps))
+		}
+		out = append(out, listing)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate vault set listings: %w", err)
+	}
+	for i := range out {
+		out[i].MixedDimensions = VaultSetMixedDimensions(out[i].Members)
 	}
 	return out, nil
+}
+
+// mixedGroupConflictGroups returns the group uuids named by unresolved
+// mixed_group conflicts. The listing uses it so a set whose attached members
+// agree still reports mixed when the backfill recorded a group crossing it. It
+// is a read: resolving a conflict is an operator action, never a side effect.
+func (s *Store) mixedGroupConflictGroups(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT DISTINCT group_uuid
+		  FROM vault_set_conflicts
+		 WHERE kind = 'mixed_group' AND resolved_at IS NULL
+		   AND group_uuid IS NOT NULL AND group_uuid <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list mixed group conflicts: %w", err)
+	}
+	defer rows.Close()
+
+	groups := map[string]bool{}
+	for rows.Next() {
+		var group string
+		if err := rows.Scan(&group); err != nil {
+			return nil, fmt.Errorf("store: scan mixed group conflict: %w", err)
+		}
+		groups[group] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate mixed group conflicts: %w", err)
+	}
+	return groups, nil
 }
 
 // VaultSetConflictRecord is one row of vault_set_conflicts with the file path

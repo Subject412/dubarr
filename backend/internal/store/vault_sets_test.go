@@ -1192,6 +1192,108 @@ func TestVaultSetListingsReportMembersAndMixed(t *testing.T) {
 	if len(cleanListing.MixedDimensions) != 0 {
 		t.Errorf("clean dimensions = %v, want none", cleanListing.MixedDimensions)
 	}
+	if cleanListing.MixedGroupConflict {
+		t.Errorf("clean set reported a mixed_group conflict: %+v", cleanListing)
+	}
+}
+
+// TestVaultSetListingsFoldUnresolvedMixedGroupConflicts pins the case attached
+// members cannot show: a set whose members all agree is still mixed when an
+// unresolved mixed_group conflict names its group, because the backfill counted
+// a detached duplicate. A resolved conflict and a member-less set stay quiet,
+// and a member-less set still appears in the listing.
+func TestVaultSetListingsFoldUnresolvedMixedGroupConflicts(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Conflict Listing", "/vault/ConflictListing")
+	season, episode := 1, 2
+
+	conflicted := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "conflict-listing", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode,
+	})
+	insertVaultSetMember(t, st, conflicted.ID, mediaID, &season, &episode, "pl", "dubbing")
+	insertVaultSetMember(t, st, conflicted.ID, mediaID, &season, &episode, "en", "dubbing")
+
+	resolvedSeason, resolvedEpisode := 3, 4
+	resolved := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "resolved-listing", VaultMediaID: mediaID,
+		SeasonNumber: &resolvedSeason, EpisodeNumber: &resolvedEpisode,
+	})
+	insertVaultSetMember(t, st, resolved.ID, mediaID, &resolvedSeason, &resolvedEpisode, "pl", "dubbing")
+	insertVaultSetMember(t, st, resolved.ID, mediaID, &resolvedSeason, &resolvedEpisode, "en", "dubbing")
+
+	emptySeason, emptyEpisode := 5, 6
+	empty := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "empty-listing", VaultMediaID: mediaID,
+		SeasonNumber: &emptySeason, EpisodeNumber: &emptyEpisode,
+	})
+
+	if _, err := st.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
+		VALUES ('mixed_group', ?, ?, ?, 'conflict-listing',
+		        'pre-0017 group spans more than one title or episode')`,
+		mediaID, season, episode); err != nil {
+		t.Fatalf("insert unresolved mixed conflict: %v", err)
+	}
+	if _, err := st.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid,
+		     detail, resolved_at)
+		VALUES ('mixed_group', ?, ?, ?, 'resolved-listing',
+		        'pre-0017 group spans two releases', CURRENT_TIMESTAMP)`,
+		mediaID, resolvedSeason, resolvedEpisode); err != nil {
+		t.Fatalf("insert resolved mixed conflict: %v", err)
+	}
+
+	listings, err := st.ListVaultSetListings(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultSetListings: %v", err)
+	}
+	byGroup := map[string]VaultSetListing{}
+	for _, listing := range listings {
+		byGroup[listing.Set.GroupUUID] = listing
+	}
+	if len(byGroup) != 3 {
+		t.Fatalf("ListVaultSetListings = %d sets, want the conflicted, resolved and empty sets: %+v",
+			len(byGroup), listings)
+	}
+
+	conflictListing, ok := byGroup["conflict-listing"]
+	if !ok {
+		t.Fatalf("conflicted set missing from %+v", listings)
+	}
+	if !conflictListing.MixedGroupConflict {
+		t.Errorf("mixed_group conflict not folded in: %+v", conflictListing)
+	}
+	if len(conflictListing.MixedDimensions) != 0 {
+		t.Errorf("attached members should agree, dimensions = %v", conflictListing.MixedDimensions)
+	}
+	if len(conflictListing.Members) != 2 {
+		t.Errorf("members = %d, want the 2 attached rows", len(conflictListing.Members))
+	}
+
+	resolvedListing, ok := byGroup["resolved-listing"]
+	if !ok {
+		t.Fatalf("resolved set missing from %+v", listings)
+	}
+	if resolvedListing.MixedGroupConflict {
+		t.Errorf("a resolved conflict marked the set mixed: %+v", resolvedListing)
+	}
+
+	emptyListing, ok := byGroup["empty-listing"]
+	if !ok {
+		t.Fatalf("member-less set missing from the join: %+v", listings)
+	}
+	if emptyListing.Set.ID != empty.ID || len(emptyListing.Members) != 0 {
+		t.Errorf("member-less set = %+v, want the empty set with no members", emptyListing)
+	}
 }
 
 // TestVaultSetConflictsAndLegacyRows pins the other half of the report: a

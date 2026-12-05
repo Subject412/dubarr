@@ -115,6 +115,13 @@ type VaultItem struct {
 	LocationState string `json:"location_state"`
 	// PathShape is "relative" or "legacy_absolute".
 	PathShape string `json:"path_shape"`
+	// SetID is the Vault Set this track is a member of, null for a legacy row.
+	// The three fields below describe that set in the same read; they are empty
+	// when SetID is null.
+	SetID         *int64 `json:"set_id"`
+	SetGroupUUID  string `json:"set_group_uuid"`
+	SetState      string `json:"set_state"`
+	SetDonorLabel string `json:"set_donor"`
 }
 
 type listResponse struct {
@@ -201,6 +208,11 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		if served != "" && served != "." {
 			filename = filepath.Base(served)
 		}
+		var setID *int64
+		if row.SetID > 0 {
+			id := row.SetID
+			setID = &id
+		}
 		resp.Items = append(resp.Items, VaultItem{
 			ID:                row.ID,
 			Title:             row.Title,
@@ -223,6 +235,10 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			ExpectedPath:      expected,
 			LocationState:     state,
 			PathShape:         shape,
+			SetID:             setID,
+			SetGroupUUID:      row.SetGroupUUID,
+			SetState:          string(row.SetState),
+			SetDonorLabel:     row.SetDonorLabel,
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -341,22 +357,26 @@ type VaultSetMemberItem struct {
 
 // VaultSetItem is one Vault Set with its members and the dimensions on which
 // those members disagree. State is exposed so a needs_attention title/episode
-// crossing is visible; Mixed is true exactly when MixedDimensions is non-empty.
+// crossing is visible. Mixed is true when MixedDimensions is non-empty or when
+// an unresolved mixed_group conflict names the set: a detached duplicate can
+// cross a group whose attached members still agree, so MixedGroupConflict
+// carries that reason and explains a mixed set with no mixed dimension.
 type VaultSetItem struct {
-	ID              int64                `json:"id"`
-	GroupUUID       string               `json:"group_uuid"`
-	VaultMediaID    int64                `json:"vault_media_id"`
-	SeasonNumber    *int                 `json:"season_number"`
-	EpisodeNumber   *int                 `json:"episode_number"`
-	State           string               `json:"state"`
-	Detail          string               `json:"detail,omitempty"`
-	ImportQueueID   int64                `json:"import_queue_id"`
-	DonorLabel      string               `json:"donor_label"`
-	CreatedAt       string               `json:"created_at"`
-	RetiredAt       string               `json:"retired_at,omitempty"`
-	Mixed           bool                 `json:"mixed"`
-	MixedDimensions []string             `json:"mixed_dimensions"`
-	Members         []VaultSetMemberItem `json:"members"`
+	ID                 int64                `json:"id"`
+	GroupUUID          string               `json:"group_uuid"`
+	VaultMediaID       int64                `json:"vault_media_id"`
+	SeasonNumber       *int                 `json:"season_number"`
+	EpisodeNumber      *int                 `json:"episode_number"`
+	State              string               `json:"state"`
+	Detail             string               `json:"detail"`
+	ImportQueueID      int64                `json:"import_queue_id"`
+	DonorLabel         string               `json:"donor_label"`
+	CreatedAt          string               `json:"created_at"`
+	RetiredAt          string               `json:"retired_at"`
+	Mixed              bool                 `json:"mixed"`
+	MixedDimensions    []string             `json:"mixed_dimensions"`
+	MixedGroupConflict bool                 `json:"mixed_group_conflict"`
+	Members            []VaultSetMemberItem `json:"members"`
 }
 
 type VaultSetsResponse struct {
@@ -379,7 +399,7 @@ type VaultSetConflictItem struct {
 	TrackID       *int64 `json:"track_id"`
 	Detail        string `json:"detail"`
 	DetectedAt    string `json:"detected_at"`
-	ResolvedAt    string `json:"resolved_at,omitempty"`
+	ResolvedAt    string `json:"resolved_at"`
 	Path          string `json:"path"`
 }
 
@@ -446,7 +466,11 @@ func (s *Service) handleSetAnomalies(w http.ResponseWriter, r *http.Request) {
 		resp.Conflicts = append(resp.Conflicts, vaultSetConflictItem(conflict, vaultDir))
 	}
 	for _, listing := range listings {
-		if len(listing.MixedDimensions) == 0 {
+		// A set is reported when its attached members disagree or when an
+		// unresolved mixed_group conflict names it: the conflict counts a
+		// detached duplicate the attached view cannot see, so filtering on
+		// MixedDimensions alone would hide it.
+		if len(listing.MixedDimensions) == 0 && !listing.MixedGroupConflict {
 			continue
 		}
 		resp.MixedSets = append(resp.MixedSets, vaultSetItem(listing, vaultDir))
@@ -461,20 +485,21 @@ func vaultSetItem(listing store.VaultSetListing, vaultDir string) VaultSetItem {
 		dimensions = []string{}
 	}
 	item := VaultSetItem{
-		ID:              listing.Set.ID,
-		GroupUUID:       listing.Set.GroupUUID,
-		VaultMediaID:    listing.Set.VaultMediaID,
-		SeasonNumber:    listing.Set.SeasonNumber,
-		EpisodeNumber:   listing.Set.EpisodeNumber,
-		State:           string(listing.Set.State),
-		Detail:          listing.Set.Detail,
-		ImportQueueID:   listing.Set.ImportQueueID,
-		DonorLabel:      listing.Set.DonorLabel,
-		CreatedAt:       listing.Set.CreatedAt,
-		RetiredAt:       listing.Set.RetiredAt,
-		Mixed:           len(dimensions) > 0,
-		MixedDimensions: dimensions,
-		Members:         make([]VaultSetMemberItem, 0, len(listing.Members)),
+		ID:                 listing.Set.ID,
+		GroupUUID:          listing.Set.GroupUUID,
+		VaultMediaID:       listing.Set.VaultMediaID,
+		SeasonNumber:       listing.Set.SeasonNumber,
+		EpisodeNumber:      listing.Set.EpisodeNumber,
+		State:              string(listing.Set.State),
+		Detail:             listing.Set.Detail,
+		ImportQueueID:      listing.Set.ImportQueueID,
+		DonorLabel:         listing.Set.DonorLabel,
+		CreatedAt:          listing.Set.CreatedAt,
+		RetiredAt:          listing.Set.RetiredAt,
+		Mixed:              len(dimensions) > 0 || listing.MixedGroupConflict,
+		MixedDimensions:    dimensions,
+		MixedGroupConflict: listing.MixedGroupConflict,
+		Members:            make([]VaultSetMemberItem, 0, len(listing.Members)),
 	}
 	for _, member := range listing.Members {
 		item.Members = append(item.Members, vaultSetMemberItem(member, vaultDir))

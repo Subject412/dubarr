@@ -25,13 +25,18 @@ const (
 
 // Correlator is the correlation seam: one answer for one pair of slices.
 //
-// [correlate.Analyze] is the waveform implementation; the mel-cepstral matcher
-// (internal/dsp/mfcc) is the other, and it fills the same [correlate.Analysis].
-// Sharing the seam is what makes a second matcher inherit everything the runner
-// does around the call — validation, WAV reading, the analysed-slice echo,
-// deadline classification, panic recovery — and the only thing that tells the
-// two apart downstream is the precision each one reports.
-type Correlator func(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64) (correlate.Analysis, error)
+// [correlate.AnalyzeSeeded] is the waveform implementation; the mel-cepstral
+// matcher (internal/dsp/mfcc) is the other, and it fills the same
+// [correlate.Analysis]. Sharing the seam is what makes a second matcher inherit
+// everything the runner does around the call — validation, WAV reading, the
+// analysed-slice echo, deadline classification, panic recovery — and the only
+// thing that tells the two apart downstream is the precision each one reports.
+//
+// seed is the job's optional sync hint. An implementation that cannot use it
+// (MFCC in v1) accepts and ignores it, leaving [correlate.Analysis.Seeded] and
+// [correlate.Analysis.SeedFallback] false so the run does not claim a seeded
+// answer or a fallback it never attempted.
+type Correlator func(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64, seed *correlate.Seed) (correlate.Analysis, error)
 
 // Runner runs one job at a time in-process against the Go DSP engine.
 //
@@ -74,7 +79,7 @@ func WithLogger(log *slog.Logger) Option {
 // inherits the validation, the WAV reading, the analysed-slice echo, the
 // deadline classification and the panic recovery, and its precision, z and
 // sub-sample offset are reported as the engine scored them. A nil correlator
-// keeps the default ([correlate.Analyze]).
+// keeps the default ([correlate.AnalyzeSeeded]).
 func WithCorrelator(c Correlator) Option {
 	return func(r *Runner) {
 		if c != nil {
@@ -91,7 +96,7 @@ func New(opts ...Option) *Runner {
 	r := &Runner{
 		timeout:   DefaultTimeout,
 		log:       slog.Default(),
-		correlate: correlate.Analyze,
+		correlate: correlate.AnalyzeSeeded,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -200,7 +205,7 @@ func (r *Runner) Run(ctx context.Context, job Job) (out Result, err error) {
 	if job.WindowSec != nil {
 		window = *job.WindowSec
 	}
-	analysis, correlateErr := r.correlate(ctx, targetSlice, donorSlice, rate, window)
+	analysis, correlateErr := r.correlate(ctx, targetSlice, donorSlice, rate, window, job.Seed)
 	// The deadline is classified first, as the subprocess bridge did, so an
 	// engine that gives up on a cancelled context is not mistaken for an
 	// analysis failure.
@@ -218,9 +223,11 @@ func (r *Runner) Run(ctx context.Context, job Job) (out Result, err error) {
 		// The interpolated offset is converted like the applied one but never
 		// applied: it is the same measurement at sub-sample resolution, and z is
 		// O(10), so three decimals is plenty for both.
-		OffsetSubMS: roundMillis(analysis.OffsetSubSamples * 1000 / float64(rate)),
-		MatchZ:      roundMillis(float64(analysis.MatchZ)),
-		PrecisionMS: roundMillis(analysis.PrecisionMS),
+		OffsetSubMS:  roundMillis(analysis.OffsetSubSamples * 1000 / float64(rate)),
+		MatchZ:       roundMillis(float64(analysis.MatchZ)),
+		PrecisionMS:  roundMillis(analysis.PrecisionMS),
+		Seeded:       analysis.Seeded,
+		SeedFallback: analysis.Seeded && analysis.SeedFallback,
 	}
 	result.Analyzed = Analyzed{
 		Start: float64(start) / float64(rate),

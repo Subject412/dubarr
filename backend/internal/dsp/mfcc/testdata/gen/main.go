@@ -322,12 +322,12 @@ func main() {
 	}
 
 	ctx := context.Background()
-	clean, err := mfcc.Analyze(ctx, target, donor, rate, 1.0)
+	clean, err := mfcc.Analyze(ctx, target, donor, rate, 1.0, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gen: clean mfcc: %v\n", err)
 		os.Exit(1)
 	}
-	damaged, err := mfcc.Analyze(ctx, target, degraded, rate, 1.0)
+	damaged, err := mfcc.Analyze(ctx, target, degraded, rate, 1.0, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gen: degraded mfcc: %v\n", err)
 		os.Exit(1)

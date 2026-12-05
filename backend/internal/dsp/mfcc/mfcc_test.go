@@ -59,7 +59,7 @@ func loadExpected(t *testing.T) expectedFile {
 // mustAnalyze runs the package entry point and fails the test on error.
 func mustAnalyze(t *testing.T, target, donor []float32, sampleRate uint32, windowSec float64) correlate.Analysis {
 	t.Helper()
-	got, err := Analyze(context.Background(), target, donor, sampleRate, windowSec)
+	got, err := Analyze(context.Background(), target, donor, sampleRate, windowSec, nil)
 	if err != nil {
 		t.Fatalf("Analyze: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestMFCCSurvivesClippingAndLowPass(t *testing.T) {
 // TestMFCCRejectsSilence mirrors correlate's SilentSlice, naming the slice.
 func TestMFCCRejectsSilence(t *testing.T) {
 	const rate = uint32(8000)
-	_, err := Analyze(context.Background(), make([]float32, 4000), make([]float32, 4000), rate, 1.0)
+	_, err := Analyze(context.Background(), make([]float32, 4000), make([]float32, 4000), rate, 1.0, nil)
 	var silent *correlate.SilentSlice
 	if !errors.As(err, &silent) {
 		t.Fatalf("error = %v, want *correlate.SilentSlice", err)
@@ -216,7 +216,7 @@ func TestMFCCRejectsSilence(t *testing.T) {
 func TestMFCCRejectsAShortSlice(t *testing.T) {
 	const rate = uint32(8000)
 	short := make([]float32, 63)
-	_, err := Analyze(context.Background(), short, short, rate, 1.0)
+	_, err := Analyze(context.Background(), short, short, rate, 1.0, nil)
 	var tooShort *correlate.SliceTooShort
 	if !errors.As(err, &tooShort) {
 		t.Fatalf("error = %v, want *correlate.SliceTooShort", err)
@@ -249,7 +249,7 @@ func TestMFCCRejectsABadWindow(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Analyze(context.Background(), tc.target, tc.donor, tc.rate, tc.windowSec)
+			_, err := Analyze(context.Background(), tc.target, tc.donor, tc.rate, tc.windowSec, nil)
 			var invalid *correlate.InvalidJob
 			if !errors.As(err, &invalid) {
 				t.Fatalf("error = %v, want *correlate.InvalidJob", err)
@@ -300,7 +300,7 @@ func TestMFCCIsCancellable(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	got, err := Analyze(ctx, samples, samples, 8000, 1.0)
+	got, err := Analyze(ctx, samples, samples, 8000, 1.0, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want an error wrapping context.Canceled", err)
 	}

@@ -635,7 +635,7 @@ func unrelatedNoise(seed uint64, samples int) []float32 {
 // scripted anywhere: the scale the z lives on is the whole subject of the test.
 func mfccOn(t *testing.T, target, donor []float32) correlate.Analysis {
 	t.Helper()
-	got, err := mfcc.Analyze(context.Background(), target, donor, excerptRate, excerptLenSec)
+	got, err := mfcc.Analyze(context.Background(), target, donor, excerptRate, excerptLenSec, nil)
 	if err != nil {
 		t.Fatalf("mfcc.Analyze: %v", err)
 	}

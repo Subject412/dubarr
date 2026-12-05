@@ -82,7 +82,13 @@ const (
 //
 // A cancelled ctx returns an error wrapping ctx.Err() and never a partial
 // Analysis.
-func Analyze(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64) (correlate.Analysis, error) {
+//
+// seed is the job's optional sync hint. This matcher ignores it in v1: it is a
+// `below_confidence` second opinion, and the seeded waveform answer wins when it
+// clears its gates, so a strategy whose first technique is MFCC is not seeded.
+// The parameter exists so the engine seam has one signature; the returned
+// Analysis never reports a seed fallback for a hint it did not attempt.
+func Analyze(ctx context.Context, target, donor []float32, sampleRate uint32, windowSec float64, seed *correlate.Seed) (correlate.Analysis, error) {
 	return analyze(ctx, target, donor, sampleRate, windowSec)
 }
 

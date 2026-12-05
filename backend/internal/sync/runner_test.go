@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/dsp/correlate"
+	"github.com/Subject412/dubarr/backend/internal/dsp/mfcc"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 )
 
@@ -151,7 +152,7 @@ func TestRunSuccess(t *testing.T) {
 func TestResultCarriesMatchZAndPrecision(t *testing.T) {
 	r := newTestRunner(t)
 	job := fixtureJob(t)
-	r.correlate = func(context.Context, []float32, []float32, uint32, float64) (correlate.Analysis, error) {
+	r.correlate = func(context.Context, []float32, []float32, uint32, float64, *correlate.Seed) (correlate.Analysis, error) {
 		return correlate.Analysis{
 			OffsetSamples:    2000,
 			Quality:          0.9,
@@ -215,7 +216,7 @@ func TestRunnerUsesTheInjectedCorrelator(t *testing.T) {
 	var gotTarget, gotDonor []float32
 	r := New(
 		WithLogger(discardLogger()),
-		WithCorrelator(func(_ context.Context, targetSlice, donorSlice []float32, rate uint32, windowSec float64) (correlate.Analysis, error) {
+		WithCorrelator(func(_ context.Context, targetSlice, donorSlice []float32, rate uint32, windowSec float64, _ *correlate.Seed) (correlate.Analysis, error) {
 			calls++
 			gotTarget, gotDonor, gotRate, gotWindow = targetSlice, donorSlice, rate, windowSec
 			return correlate.Analysis{
@@ -266,6 +267,78 @@ func TestRunnerUsesTheInjectedCorrelator(t *testing.T) {
 	}
 	if res.Analyzed.Start != 0.25 || res.Analyzed.Len != 1 {
 		t.Fatalf("analyzed = %+v, want start 0.25 len 1", res.Analyzed)
+	}
+}
+
+// TestRunnerPassesTheSeedAndReportsProvenance proves the seed reaches the
+// correlation seam untouched and that the runner records both halves of the
+// provenance: the job was seeded, and whether the correlator fell back to the
+// global peak.
+func TestRunnerPassesTheSeedAndReportsProvenance(t *testing.T) {
+	job := fixtureJob(t)
+	seed := &correlate.Seed{OffsetMS: 250, BandMS: 2000}
+	job.Seed = seed
+
+	r := newTestRunner(t)
+	var got *correlate.Seed
+	r.correlate = func(_ context.Context, _, _ []float32, _ uint32, _ float64, passed *correlate.Seed) (correlate.Analysis, error) {
+		got = passed
+		return correlate.Analysis{
+			OffsetSamples:    2000,
+			Quality:          0.9,
+			OffsetSubSamples: 2000,
+			MatchZ:           20,
+			PrecisionMS:      0.125,
+			Seeded:           passed != nil,
+			SeedFallback:     passed != nil,
+		}, nil
+	}
+
+	res, err := r.Run(context.Background(), job)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got != seed {
+		t.Fatalf("correlator seed = %+v, want the job's %+v", got, seed)
+	}
+	if !res.Seeded {
+		t.Fatal("seeded = false, want true for a seeded job")
+	}
+	if !res.SeedFallback {
+		t.Fatal("seed_fallback = false, want the correlator's true flag")
+	}
+
+	// An unseeded job passes nil and reports neither flag.
+	job.Seed = nil
+	res, err = r.Run(context.Background(), job)
+	if err != nil {
+		t.Fatalf("unseeded Run: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("correlator seed = %+v, want nil", got)
+	}
+	if res.Seeded || res.SeedFallback {
+		t.Fatalf("seeded/fallback = %v/%v, want false/false", res.Seeded, res.SeedFallback)
+	}
+}
+
+// TestMFCCOnlyStrategyDoesNotClaimASeededRun pins the provenance rule for a
+// matcher that ignores hints: MFCC accepts the seed for the shared signature
+// but cannot use it in v1, so the result must not claim a seeded run.
+func TestMFCCOnlyStrategyDoesNotClaimASeededRun(t *testing.T) {
+	r := New(WithLogger(discardLogger()), WithCorrelator(mfcc.Analyze))
+	job := fixtureJob(t)
+	job.Seed = &correlate.Seed{OffsetMS: 250, BandMS: 2000}
+
+	res, err := r.Run(context.Background(), job)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Seeded {
+		t.Fatal("seeded = true, want false: MFCC ignores the seed")
+	}
+	if res.SeedFallback {
+		t.Fatal("seed_fallback = true, want false: MFCC never attempted the seed")
 	}
 }
 
@@ -409,13 +482,13 @@ func TestRunTimeout(t *testing.T) {
 
 	// Block until the context expires, exactly like a slow correlation would.
 	blocked := true
-	r.correlate = func(ctx context.Context, target, donor []float32, rate uint32, window float64) (correlate.Analysis, error) {
+	r.correlate = func(ctx context.Context, target, donor []float32, rate uint32, window float64, seed *correlate.Seed) (correlate.Analysis, error) {
 		if blocked {
 			blocked = false
 			<-ctx.Done()
 			return correlate.Analysis{}, ctx.Err()
 		}
-		return correlate.Analyze(ctx, target, donor, rate, window)
+		return correlate.AnalyzeSeeded(ctx, target, donor, rate, window, seed)
 	}
 
 	start := time.Now()
@@ -447,12 +520,12 @@ func TestPanicBecomesTypedError(t *testing.T) {
 	job := fixtureJob(t)
 
 	panicked := false
-	r.correlate = func(ctx context.Context, target, donor []float32, rate uint32, window float64) (correlate.Analysis, error) {
+	r.correlate = func(ctx context.Context, target, donor []float32, rate uint32, window float64, seed *correlate.Seed) (correlate.Analysis, error) {
 		if !panicked {
 			panicked = true
 			panic("fft: checkAlloc: refusing a 2^22 plan")
 		}
-		return correlate.Analyze(ctx, target, donor, rate, window)
+		return correlate.AnalyzeSeeded(ctx, target, donor, rate, window, seed)
 	}
 
 	_, err := r.Run(context.Background(), job)
@@ -492,7 +565,7 @@ func TestCancelPropagates(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	entered := make(chan struct{})
-	r.correlate = func(ctx context.Context, _, _ []float32, _ uint32, _ float64) (correlate.Analysis, error) {
+	r.correlate = func(ctx context.Context, _, _ []float32, _ uint32, _ float64, _ *correlate.Seed) (correlate.Analysis, error) {
 		close(entered)
 		<-ctx.Done()
 		return correlate.Analysis{}, ctx.Err()

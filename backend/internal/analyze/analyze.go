@@ -39,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/dsp/correlate"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/reflang"
 	"github.com/Subject412/dubarr/backend/internal/sync"
@@ -52,6 +53,11 @@ const (
 	// bound itself lives in sync.defaults.max_offset_sec, which also widens
 	// the analysed slice the engine searches.
 	DefaultMaxOffsetSec = 180
+	// DefaultSeedBandMS is the half-width a sync hint is trusted over: a coarse
+	// by-ear drag should be inside ±2 s, and a wider band risks letting a
+	// repeated musical phrase win. Config.Seed may override it for tests and
+	// future tuning.
+	DefaultSeedBandMS int64 = 2000
 	// CheckWindowMarginSec widens the analysed slice beyond max_offset_sec so
 	// the engine can actually reach the bound: the engine caps |lag| at the
 	// slice length and only scores lags that keep at least 1/20 of the slice
@@ -465,6 +471,12 @@ type Config struct {
 	// — and, when unset here, fills in — the waveform entry.
 	Engines map[TechniqueID]Engine `json:"-"`
 
+	// Seed is the operator's sync hint for this run. It narrows which genuine
+	// correlation peak is selected, never how the report is judged; nil is the
+	// unseeded run, exactly as before the hint existed. A zero BandMS selects
+	// [DefaultSeedBandMS].
+	Seed *SeedInfo `json:"seed,omitempty"`
+
 	// Piecewise is the segmentation policy for this job (#84). Its zero value
 	// is the shipped one: off. When it is left at the zero value entirely,
 	// [Analyze] takes the policy from [Strategy.Piecewise] instead — the
@@ -478,6 +490,20 @@ type Config struct {
 // empty, full and anything unrecognised mean the whole-file path.
 func (c Config) windowed() bool {
 	return c.AnalysisSource == AnalysisSourceWindows
+}
+
+// effectiveSeed returns the configured seed with its band defaulted, or nil for
+// an unseeded run. The copy is what the jobs and the report carry, so both name
+// the same band.
+func (c Config) effectiveSeed() *SeedInfo {
+	if c.Seed == nil {
+		return nil
+	}
+	seed := *c.Seed
+	if seed.BandMS <= 0 {
+		seed.BandMS = DefaultSeedBandMS
+	}
+	return &seed
 }
 
 // slicer returns the slicer to run the plan against: cfg's own when set, else
@@ -541,6 +567,17 @@ type Request struct {
 	OriginalLanguage string
 }
 
+// SeedInfo is the sync hint a run was given, recorded so a report says why the
+// offsets were narrowed. OffsetMS is the hinted `t_target - t_donor`;
+// FilmTimeMS is the playhead position the operator submitted from (provenance
+// only — v1 applies the band at every checkpoint); BandMS is the accepted
+// half-width around the offset.
+type SeedInfo struct {
+	OffsetMS   int64 `json:"offset_ms"`
+	FilmTimeMS int64 `json:"film_time_ms"`
+	BandMS     int64 `json:"band_ms"`
+}
+
 // Attempt is one technique's answer on one checkpoint, whether or not it was
 // good enough to be used.
 //
@@ -559,6 +596,10 @@ type Attempt struct {
 	OffsetSubMS float64 `json:"offset_sub_ms"`
 	Accepted    bool    `json:"accepted"`
 	Error       string  `json:"error,omitempty"`
+	// SeedFallback is the engine's own flag: a seed was supplied and this
+	// attempt still used the global peak. False for an unseeded attempt and for
+	// a technique that ignores seeds.
+	SeedFallback bool `json:"seed_fallback,omitempty"`
 }
 
 // Checkpoint is one correlation point in the report.
@@ -583,6 +624,10 @@ type Checkpoint struct {
 	PrecisionMS   float64   `json:"precision_ms"`
 	Technique     string    `json:"technique"`
 	Attempts      []Attempt `json:"attempts,omitempty"`
+	// SeedFallback is the winning attempt's flag: the hint did not find a
+	// genuine in-band peak here, so the global peak was applied. It is false
+	// for an unseeded run.
+	SeedFallback bool `json:"seed_fallback,omitempty"`
 }
 
 // Report is the persisted multi-point analysis (sync_jobs.checkpoints_json).
@@ -635,6 +680,9 @@ type Report struct {
 	// instead of quietly doing less. Empty (and absent) for the shipped
 	// strategy, which always runs.
 	Notes []string `json:"notes,omitempty"`
+	// Seed records the hint this run was given. It is absent on an unseeded
+	// run, so a reader can tell "no hint" from "a hint of zero".
+	Seed *SeedInfo `json:"seed,omitempty"`
 }
 
 // Application records what was done to the dub copy before the mux, so the job
@@ -762,6 +810,9 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	if err := cfg.validate(); err != nil {
 		return Report{}, err
 	}
+	// The seed's band is normalised once, before any checkpoint runs, so the
+	// jobs and the report record the band the run actually used.
+	cfg.Seed = cfg.effectiveSeed()
 	// The strategy and the engines are resolved once, here, before a single
 	// checkpoint runs: a zero strategy is the shipped one, the engine argument
 	// is the waveform engine, and a technique this build cannot run is dropped
@@ -867,6 +918,7 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 		MatchZ:      make([]float64, len(plan)),
 		Thresholds:  DefaultThresholds,
 		Strategy:    cfg.Strategy,
+		Seed:        cfg.Seed,
 	}
 	for _, id := range cfg.skipped() {
 		report.Notes = append(report.Notes,
@@ -1080,6 +1132,9 @@ func runJob(ctx context.Context, engine Engine, cfg Config, slice Slice, w Windo
 		SliceStartSec: slice.EngineStartSec,
 		SliceLenSec:   slice.LenSec,
 		WindowSec:     &length,
+	}
+	if cfg.Seed != nil {
+		job.Seed = &correlate.Seed{OffsetMS: cfg.Seed.OffsetMS, BandMS: cfg.Seed.BandMS}
 	}
 	jobCtx, cancelJob := context.WithTimeout(ctx, JobTimeout(cfg))
 	defer cancelJob()

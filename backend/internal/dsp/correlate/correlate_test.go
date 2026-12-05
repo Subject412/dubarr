@@ -32,7 +32,7 @@ func whiteProgramme(n int, seed uint64) []float32 {
 func TestAutocorrelationPeakIsOne(t *testing.T) {
 	programme := syntheticProgramme(8000, 4.0)
 
-	raw, err := correlate(context.Background(), nil, programme, programme, 8000, 1.0)
+	raw, err := correlate(context.Background(), nil, programme, programme, 8000, 1.0, nil)
 	if err != nil {
 		t.Fatalf("correlate: %v", err)
 	}

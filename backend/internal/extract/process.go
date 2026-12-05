@@ -150,6 +150,12 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		if err != nil {
 			return nil, fmt.Errorf("extract: probe staged output %s: %w", out, err)
 		}
+		// The staged track is what the vault writer archives, so the container
+		// must be true before it leaves extraction (ADR-0029). Both extraction
+		// paths are checked here rather than trusting the tool that wrote them.
+		if !isMatroskaFormat(info.Format) {
+			return nil, fmt.Errorf("extract: staged output %s is %q, not a Matroska container", out, info.Format)
+		}
 		got := info.Tracks[0]
 		length, source := w.extractionLength(ctx, out, info)
 		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d probed duration=%v measured=%v from %s",
@@ -214,6 +220,7 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 	}
 	args := []string{"tracks", donor}
 	outputs := make([]string, 0, len(tracks))
+	raws := make([]string, 0, len(tracks))
 	durations := make([]time.Duration, 0, len(tracks))
 	for _, track := range tracks {
 		// mkvmerge's audio ids are not ffprobe stream indices: the video stream
@@ -224,8 +231,13 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 			return nil, nil, fmt.Errorf("extract: donor %s: %w", donor, err)
 		}
 		out := stagedTrackPath(jobDir, base, track)
-		args = append(args, fmt.Sprintf("%d:%s", mkvTracks[pos].ID, out))
+		// mkvextract writes the track's elementary stream, not a container; the
+		// raw bytes are staged beside the final name and wrapped before the
+		// vault sees them. The extension is a local scratch name only.
+		raw := out + ".extracted"
+		args = append(args, fmt.Sprintf("%d:%s", mkvTracks[pos].ID, raw))
 		outputs = append(outputs, out)
+		raws = append(raws, raw)
 		// Validate against this track's own donor length: donor audio tracks
 		// may differ in length, so the container duration is only a fallback.
 		// The selected stream's packet span is the reference; its probe
@@ -249,14 +261,52 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 	if outp, err := w.run(ctx, bin, args...); err != nil {
 		return nil, nil, fmt.Errorf("extract: mkvextract %s: %w: %s", donor, err, firstLine(outp))
 	}
+	for i := range outputs {
+		if _, err := w.wrapMatroska(ctx, raws[i], outputs[i]); err != nil {
+			return nil, nil, err
+		}
+		if err := os.Remove(raws[i]); err != nil {
+			return nil, nil, fmt.Errorf("extract: remove raw track %s: %w", raws[i], err)
+		}
+	}
 	return outputs, durations, nil
+}
+
+// wrapMatroska republishes an extracted elementary stream as a real Matroska
+// container. It is a copy operation: -c copy preserves the donor's codec,
+// channel count, sample rate and packet timeline, so no audio is re-encoded.
+// src and dst both live in the job staging directory; only dst reaches the vault
+// writer, and the final rename makes it appear atomically (ADR-0029).
+func (w *Worker) wrapMatroska(ctx context.Context, src, dst string) (string, error) {
+	bin, err := w.ffmpegBinary()
+	if err != nil {
+		return "", err
+	}
+	// ffmpeg picks its demuxer from the content, so the source needs no
+	// container extension; -f matroska makes the muxer explicit for the partial
+	// name, which does not end in .mka.
+	partial := dst + ".partial"
+	outp, err := w.run(ctx, bin, "-nostdin", "-y", "-i", src,
+		"-map", "0:a:0", "-c", "copy", "-f", "matroska", partial)
+	if err != nil {
+		if rmErr := os.Remove(partial); rmErr != nil && !os.IsNotExist(rmErr) {
+			w.debugf("extract: remove partial %s: %v", partial, rmErr)
+		}
+		return "", fmt.Errorf("extract: wrap %s in Matroska: %w: %s", src, err, firstLine(outp))
+	}
+	if err := os.Rename(partial, dst); err != nil {
+		return "", fmt.Errorf("extract: publish wrapped track %s: %w", dst, err)
+	}
+	return dst, nil
 }
 
 // extractWithFFmpeg copies each selected audio stream out of a non-Matroska
 // donor (MP4/M4A/MOV and friends) into the same .mka staging shape mkvextract
 // produces. The stream is remuxed, never re-encoded: -c copy keeps the donor
 // codec and channel count so validateExtraction checks the same facts on both
-// paths. ffprobe remains the source of the stream index, duration and language.
+// paths, and ffmpeg's .mka output muxer writes a real Matroska container in the
+// same pass — this path needs no separate wrap (ADR-0029). ffprobe remains the
+// source of the stream index, duration and language.
 func (w *Worker) extractWithFFmpeg(ctx context.Context, donor, jobDir, base string, media *probe.MediaInfo, tracks []selectedTrack, donorPackets map[int]time.Duration) ([]string, []time.Duration, error) {
 	bin, err := w.ffmpegBinary()
 	if err != nil {
@@ -458,7 +508,8 @@ func (w *Worker) audioTracks(ctx context.Context, donor string) ([]mkvAudioTrack
 
 // measureDonorTrack extracts one donor track to a scratch file, giving its own
 // duration independently of mkvmerge's identification version. The scratch file
-// is a raw elementary stream, so it is measured the same way a staged output is.
+// is a raw elementary stream, so it is measured the same way a legacy raw staged
+// output is.
 func (w *Worker) measureDonorTrack(ctx context.Context, donor string, id int) (time.Duration, error) {
 	bin, err := w.mkvextractBinary()
 	if err != nil {
@@ -597,10 +648,10 @@ func (w *Worker) measurePacketSpans(ctx context.Context, path, selector string) 
 
 // measureAudioLength measures a file's audio timeline from its packets: the
 // last packet end minus the first packet start. It is the honest length for
-// every shape the extractor writes, including a raw elementary stream (ADTS,
-// AC-3, DTS), where ffprobe's format duration is only a bitrate estimate. ok is
-// false when no packet timing parsed, so the caller can fall back; the error is
-// a failed ffprobe invocation, not a measurement.
+// every shape the extractor writes (a Matroska track) and for a legacy raw
+// elementary stream (ADTS, AC-3, DTS), where ffprobe's format duration is only a
+// bitrate estimate. ok is false when no packet timing parsed, so the caller can
+// fall back; the error is a failed ffprobe invocation, not a measurement.
 func (w *Worker) measureAudioLength(ctx context.Context, path string) (time.Duration, bool, error) {
 	spans, err := w.measurePacketSpans(ctx, path, "a:0")
 	if err != nil {

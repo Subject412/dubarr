@@ -11,6 +11,11 @@ change.
 
 ### Extraction
 
+- **Vault files are real Matroska.** After extraction the track is wrapped into a
+  Matroska container with a copy operation (`ffmpeg -c copy`), so the audio is
+  never re-encoded and a `.mka` in the vault actually is a Matroska file. Files
+  written by earlier versions stay raw elementary streams under `.mka` and are
+  not rewritten; readers keep accepting both shapes (ADR-0029, #242).
 - **New extractions record the measured packet-span length** in
   `audio_tracks.duration_ms`; existing rows keep the old bitrate estimate until
   the track is replaced or re-extracted, with no backfill.
@@ -63,7 +68,8 @@ covered episodes, and the new state is a projection rather than a stored status.
 - A full dub that shares no language with the target still cannot be proven by
   the sync engine and stays refused (`out_of_range`) rather than muxed; that is
   the evidence rule, not a media-type limit.
-- Raw ADTS tracks are stored under a `.mka` extension (#242).
+- Files written by earlier versions are raw elementary streams (ADTS, FLAC)
+  under a `.mka` name. They are not rewritten and stay readable (#242, ADR-0029).
 
 ## [0.9.0] - 2026-11-30
 

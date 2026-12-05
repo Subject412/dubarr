@@ -45,7 +45,10 @@
 // probed audio tracks positionally — never through ffprobe's container-wide
 // stream index, which a video stream shifts — while every other container is
 // copied stream-by-stream with ffmpeg -map 0:<index> -c copy into the same
-// .mka shape. mkvmerge's audio-count cross-check is Matroska-only. Each extracted
+// .mka shape. mkvextract writes an elementary stream, so that output is wrapped
+// in a real Matroska container with ffmpeg -c copy before it is staged; the
+// ffmpeg path muxes straight into Matroska. Neither step re-encodes the audio.
+// mkvmerge's audio-count cross-check is Matroska-only. Each extracted
 // file is re-probed: codec and channel count must match the donor track and the
 // length must stay within DurationTolerance of that track's length — the
 // selected stream's packet timeline measured in the donor (last packet end minus
@@ -55,9 +58,9 @@
 // measure of the extracted track (Matroska only), and finally the container
 // duration.
 // The extracted file's own length is measured the same way, because ffprobe's
-// duration for a raw elementary stream such as ADTS is only a bitrate estimate;
-// the probe's number is used only when the file exposes no packet timing. The
-// worker is serialized
+// duration for a raw elementary stream (a legacy .mka from before containers
+// were written) is only a bitrate estimate; the probe's number is used only
+// when the file exposes no packet timing. The worker is serialized
 // (concurrency 1) and reaps staging directories left behind by a previous boot
 // at startup.
 package extract

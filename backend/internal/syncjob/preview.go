@@ -41,6 +41,21 @@ func (s *Service) previewState(jobID int64) string {
 	return string(s.previewer.State(jobID))
 }
 
+// dropPreview deletes a job's disposable samples in the background once it has
+// left review (ADR-0030). Neither the HTTP response nor the worker drain may
+// wait on the disk; Delete is idempotent and the sweep catches a missed delete.
+func (s *Service) dropPreview(jobID int64) {
+	if s.previewer == nil {
+		return
+	}
+	previewer := s.previewer
+	go func() {
+		if err := previewer.Delete(jobID); err != nil && s.logger != nil {
+			s.logger.Warn(fmt.Sprintf("syncjob: job %d preview cleanup: %v", jobID, err))
+		}
+	}()
+}
+
 // handlePreview serves one scene's manifest, starting a generation when the
 // cache is empty. Only a job in review owns samples; every other status is a
 // 409 so a stale page cannot resurrect a job that has moved on.

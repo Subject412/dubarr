@@ -523,6 +523,8 @@ func TestStateAndDeleteAreIdempotent(t *testing.T) {
 	if got := h.manager.State(testJobID); got != StateReady {
 		t.Fatalf("state = %q, want ready", got)
 	}
+	// Delete is the "left review" hook; a needs_review job keeps its samples.
+	h.st.job.Status = store.SyncJobCompleted
 	for i := 0; i < 2; i++ {
 		if err := h.manager.Delete(testJobID); err != nil {
 			t.Fatalf("Delete #%d: %v", i+1, err)
@@ -533,6 +535,44 @@ func TestStateAndDeleteAreIdempotent(t *testing.T) {
 	}
 	if _, err := h.manager.Manifest(testJobID, 0); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Manifest after Delete error = %v, want fs.ErrNotExist", err)
+	}
+}
+
+// TestDeleteKeepsAPreviewThatReparkedDuringTheWait: a hint's delete can block
+// behind a generation holding the job lock. If the job re-parks in review
+// before that encode ends, its samples are live again and must survive.
+func TestDeleteKeepsAPreviewThatReparkedDuringTheWait(t *testing.T) {
+	h := newHarness(t)
+	h.generate()
+	h.st.job.Status = store.SyncJobQueued
+
+	unlock := h.manager.lockJob(testJobID)
+	done := make(chan error, 1)
+	go func() { done <- h.manager.Delete(testJobID) }()
+
+	// The job returns to review while the delete waits for the encode's lock.
+	h.st.job.Status = store.SyncJobNeedsReview
+	unlock()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got := h.manager.State(testJobID); got != StateReady {
+		t.Errorf("state after re-park = %q, want ready", got)
+	}
+}
+
+// TestDeleteRemovesAPreviewThatLeftReview pins the normal hint path: once the
+// job is no longer in needs_review, Delete removes the directory.
+func TestDeleteRemovesAPreviewThatLeftReview(t *testing.T) {
+	h := newHarness(t)
+	h.generate()
+	h.st.job.Status = store.SyncJobCompleted
+	if err := h.manager.Delete(testJobID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got := h.manager.State(testJobID); got != StateNone {
+		t.Errorf("state = %q, want none", got)
 	}
 }
 

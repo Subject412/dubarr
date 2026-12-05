@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,6 +260,42 @@ func newWorkerLogging(t *testing.T, r *rig, ex Executor, mx Muxer, rs Rescanner,
 	return w
 }
 
+// fakePreviewer records the two lifecycle hooks the worker drives. Delete runs
+// in a goroutine, so the channel is how a test waits without sleeping.
+type fakePreviewer struct {
+	mu       sync.Mutex
+	ensured  []int64
+	deleted  []int64
+	deletedC chan int64
+}
+
+func (f *fakePreviewer) Ensure(_ context.Context, jobID int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensured = append(f.ensured, jobID)
+}
+
+func (f *fakePreviewer) Delete(jobID int64) error {
+	f.mu.Lock()
+	f.deleted = append(f.deleted, jobID)
+	f.mu.Unlock()
+	if f.deletedC != nil {
+		f.deletedC <- jobID
+	}
+	return nil
+}
+
+func (f *fakePreviewer) waitDeleted(t *testing.T) int64 {
+	t.Helper()
+	select {
+	case id := <-f.deletedC:
+		return id
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview Delete was not called")
+		return 0
+	}
+}
+
 // processPass runs one drain pass, the worker loop's unit between ticks. In
 // Automatic mode it carries a queued job from analysis through mux; a job
 // failure is recorded on the row rather than returned.
@@ -420,6 +457,74 @@ func TestProcessOnceParksUnmuxableVerdictWithoutMux(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging should be cleaned on a review park, stat err = %v", err)
+	}
+}
+
+// TestProcessOnceEnsuresPreviewOnPark: parking for review starts the disposable
+// bench samples for that job, exactly once, without a mux.
+func TestProcessOnceEnsuresPreviewOnPark(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	report := stableReport()
+	report.Verdict = analyze.VerdictDrifting
+	report.Classification = analyze.ClassificationDrifting
+	pv := &fakePreviewer{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, &fakeMuxer{}, &fakeRescanner{})
+	w.previewer = pv
+
+	processPass(t, w)
+	pv.mu.Lock()
+	ensured := append([]int64(nil), pv.ensured...)
+	pv.mu.Unlock()
+	if len(ensured) != 1 || ensured[0] != jobID {
+		t.Fatalf("Ensure calls = %v, want [%d]", ensured, jobID)
+	}
+	if rec, _, _ := r.store.SyncJobByID(context.Background(), jobID); rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status = %q, want needs_review", rec.Status)
+	}
+}
+
+// TestProcessOnceDropsPreviewAfterMux: a completed mux deletes the samples the
+// review may have left behind, off the drain path.
+func TestProcessOnceDropsPreviewAfterMux(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	pv := &fakePreviewer{deletedC: make(chan int64, 1)}
+	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, &fakeMuxer{}, &fakeRescanner{})
+	w.previewer = pv
+
+	processPass(t, w)
+	if got := pv.waitDeleted(t); got != jobID {
+		t.Fatalf("Delete(%d), want %d", got, jobID)
+	}
+	if rec, _, _ := r.store.SyncJobByID(context.Background(), jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q, want completed", rec.Status)
+	}
+}
+
+// TestPreviewHooksAreNilSafe: the default worker has no previewer, and both
+// hooks must stay no-ops on a parked job and a completed mux.
+func TestPreviewHooksAreNilSafe(t *testing.T) {
+	r := newRig(t)
+	parked := r.newJob(t)
+	report := stableReport()
+	report.Verdict = analyze.VerdictDrifting
+	report.Classification = analyze.ClassificationDrifting
+	w := newWorker(t, r, &fakeExecutor{report: report}, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+	if rec, _, _ := r.store.SyncJobByID(context.Background(), parked); rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("parked status = %q, want needs_review", rec.Status)
+	}
+
+	muxed := r.newJob(t)
+	w = newWorker(t, r, &fakeExecutor{report: stableReport()}, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+	if rec, _, _ := r.store.SyncJobByID(context.Background(), muxed); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("muxed status = %q, want completed", rec.Status)
 	}
 }
 

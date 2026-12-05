@@ -455,6 +455,18 @@ func (m *Manager) Delete(jobID int64) error {
 	m.mu.Unlock()
 	unlock := m.lockJob(jobID)
 	defer unlock()
+	// The hint that asked for this delete may have waited here for a whole
+	// encode, and the job can re-park in review before the lock is released.
+	// Its samples are then live again: keep them, mirroring the sweep's owner
+	// check. A read error is not proof the preview is orphaned, so keep too.
+	rec, ok, err := m.store.SyncJobByID(context.Background(), jobID)
+	if err != nil {
+		m.logf("preview: delete job %d: %v", jobID, err)
+		return nil
+	}
+	if ok && rec.Status == store.SyncJobNeedsReview {
+		return nil
+	}
 	if err := os.RemoveAll(m.jobDir(jobID)); err != nil {
 		return fmt.Errorf("preview: delete job %d: %w", jobID, err)
 	}

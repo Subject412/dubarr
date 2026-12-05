@@ -37,6 +37,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/logs"
 	"github.com/Subject412/dubarr/backend/internal/mux"
 	"github.com/Subject412/dubarr/backend/internal/naming"
+	"github.com/Subject412/dubarr/backend/internal/preview"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
@@ -257,6 +258,19 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 	}
 	logger.Logger().Info("dubarr starting", "component", "main", "version", version)
 
+	// ADR-0030: the disposable sync-bench sample cache. A boot failure only
+	// disables the samples; the numeric hint path stays usable.
+	previewManager, previewErr := preview.New(preview.Dependencies{
+		CacheDir: filepath.Join(cfg.DataDir, "preview"),
+		Store:    st,
+		Settings: settingsStore,
+		Logger:   logger.Logger(),
+	})
+	if previewErr != nil {
+		logger.Logger().Warn("preview samples disabled", "component", "preview", "error", previewErr)
+		previewManager = nil
+	}
+
 	// Built here and mounted last as the catch-all, so this is the last boot
 	// step that can fail. Every worker context below is created after it, so
 	// no error return can skip a cancel func and leak a context.
@@ -365,6 +379,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		MuxWorkerPresent: syncPresence,
 		RequireAdmin:     authSvc.RequireAdmin,
 		Logger:           logger.Logger(),
+		Previewer:        syncPreviewer(previewManager),
 	})
 
 	logs.RegisterRoutes(mux, logs.Dependencies{
@@ -445,12 +460,20 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 	// queued) when the storage or sync configuration is not complete yet; a
 	// broken chain must not take the HTTP API down.
 	syncCtx, syncCancel := context.WithCancel(context.Background())
+	// The sample cache keeps its own context: disabling the sync worker must
+	// not stop generation and sweeping for jobs already in review.
+	previewCtx, previewCancel := context.WithCancel(context.Background())
+	if previewManager != nil {
+		go previewManager.Run(previewCtx)
+		go previewManager.SweepLoop(previewCtx)
+	}
 	syncWorker, syncErr := wireSyncWorker(syncCtx, syncWiring{
-		Settings: settingsStore,
-		Store:    st,
-		Secrets:  sec,
-		Logf:     logger.Logf("syncworker"),
-		Errorf:   logger.Errorf("syncworker"),
+		Settings:  settingsStore,
+		Store:     st,
+		Secrets:   sec,
+		Previewer: previewManager,
+		Logf:      logger.Logf("syncworker"),
+		Errorf:    logger.Errorf("syncworker"),
 	})
 	if syncErr != nil {
 		logger.Logger().Warn("sync worker disabled", "component", "syncworker", "error", syncErr)
@@ -485,6 +508,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		AutoMatch:             autoMatch,
 		AfterPass:             afterPass,
 		MarkSyncWorkerRunning: syncPresence.markRunning,
+		Previewer:             previewManager,
 	})
 	sup.adoptBoot(context.Background(), bootSubsystems{
 		Scanner:     watchScanner,
@@ -495,6 +519,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		SyncStop:    syncCancel,
 		Library:     libraryPoller,
 		LibraryStop: libraryCancel,
+		PreviewStop: previewCancel,
 	})
 	// The wizard and the settings editor both go through the settings store,
 	// so one hook covers both save paths.
@@ -675,6 +700,9 @@ type syncWiring struct {
 	Store    *store.Store
 	// Secrets decrypts arr_instances.api_key_enc for the M5-4 rescan.
 	Secrets arrrescan.Decrypter
+	// Previewer is the shared disposable sample cache (ADR-0030). Nil when its
+	// boot construction failed; the worker's hooks are then no-ops.
+	Previewer *preview.Manager
 	// Interval overrides the idle cadence; 0 keeps syncworker.DefaultInterval.
 	Interval time.Duration
 	// Logf reports why the worker stays disabled, and carries the per-job
@@ -683,6 +711,25 @@ type syncWiring struct {
 	// Errorf carries a job failure at error level (job id + stage). Nil falls
 	// back to Logf.
 	Errorf func(format string, args ...any)
+}
+
+// syncPreviewer converts the concrete sample cache to the route hook interface.
+// Assigning a nil *preview.Manager straight to the interface would produce a
+// non-nil interface holding a nil pointer, so every `previewer == nil` guard
+// would pass the trap through to Ensure/Delete/State.
+func syncPreviewer(m *preview.Manager) syncjob.Previewer {
+	if m == nil {
+		return nil
+	}
+	return m
+}
+
+// workerPreviewer is syncPreviewer for the worker's narrower hook interface.
+func workerPreviewer(m *preview.Manager) syncworker.Previewer {
+	if m == nil {
+		return nil
+	}
+	return m
 }
 
 // wireSyncWorker builds the M5-3 chain: queued sync jobs are analysed by the
@@ -751,6 +798,7 @@ func wireSyncWorker(ctx context.Context, deps syncWiring) (*syncworker.Worker, e
 		Executor:  executor,
 		Muxer:     mux.New(mux.Dependencies{}),
 		Rescanner: rescanner,
+		Previewer: workerPreviewer(deps.Previewer),
 		WorkDir:   paths.WorkDir,
 		Interval:  deps.Interval,
 		Logf:      logf,

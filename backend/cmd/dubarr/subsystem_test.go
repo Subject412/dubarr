@@ -11,6 +11,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/library"
 	"github.com/Subject412/dubarr/backend/internal/logs"
+	"github.com/Subject412/dubarr/backend/internal/preview"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -300,5 +301,35 @@ func TestBootRefusesATempFolderInsideTheVault(t *testing.T) {
 	}
 	if !rig.hasLog("warn", "storage", "temp folder is not usable") {
 		t.Error("boot did not warn that the temp folder is inside the vault")
+	}
+}
+
+// TestSupervisorKeepsAndStopsThePreviewManager pins the boot-lifecycle holes the
+// sync worker's own context exposed: the manager survives into a post-settings
+// re-wire, and Stop cancels the generation/sweep loops even when no sync worker
+// was started.
+func TestSupervisorKeepsAndStopsThePreviewManager(t *testing.T) {
+	rig := newSupervisorRig(t)
+	manager, err := preview.New(preview.Dependencies{CacheDir: t.TempDir(), Store: rig.store})
+	if err != nil {
+		t.Fatalf("preview.New: %v", err)
+	}
+	sup := newSubsystemSupervisor(supervisorWiring{
+		Settings:  rig.settings,
+		Store:     rig.store,
+		Logger:    rig.logger,
+		Previewer: manager,
+	})
+	if sup.previewer != manager {
+		t.Fatal("supervisor did not keep the preview manager for a later worker re-wire")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sup.adoptBoot(context.Background(), bootSubsystems{PreviewStop: cancel})
+	sup.Stop()
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("Stop did not cancel the preview loops' context")
 	}
 }

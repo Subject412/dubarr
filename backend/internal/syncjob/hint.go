@@ -544,6 +544,7 @@ func (s *Service) handleHint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "the job is no longer waiting for a hint")
 		return
 	}
+	s.dropPreview(id)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"hint_id": stored.ID,
 		"state":   StatusQueued,
@@ -629,6 +630,7 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "the job is no longer waiting for review")
 		return
 	}
+	s.dropPreview(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":    id,
 		"state": string(store.SyncJobCancelled),

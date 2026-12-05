@@ -831,3 +831,28 @@ func TestCancelRouteDismissesReview(t *testing.T) {
 		t.Errorf("hints after cancel = %d/%v, want the history kept", len(hints), err)
 	}
 }
+
+// TestLeavingReviewDropsPreviewSamples: a hint and a dismissal each delete the
+// job's disposable samples once the guarded move commits, off the response path.
+func TestLeavingReviewDropsPreviewSamples(t *testing.T) {
+	h := newHintHarness(t)
+	pv := &fakePreviewer{deleted: make(chan int64, 2)}
+	h.f.svc.previewer = pv
+
+	hinted := h.newJob(store.SyncJobNeedsReview)
+	rec := h.postHint(hinted, `{"film_time_ms":120000,"donor_shift_ms":1234}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("hint = %d %s, want 202", rec.Code, rec.Body)
+	}
+	if got := pv.waitDeleted(t); got != hinted {
+		t.Errorf("Delete after hint = %d, want %d", got, hinted)
+	}
+
+	dismissed := h.newJob(store.SyncJobNeedsReview)
+	if rec := h.cancel(dismissed); rec.Code != http.StatusOK {
+		t.Fatalf("cancel = %d %s, want 200", rec.Code, rec.Body)
+	}
+	if got := pv.waitDeleted(t); got != dismissed {
+		t.Errorf("Delete after cancel = %d, want %d", got, dismissed)
+	}
+}

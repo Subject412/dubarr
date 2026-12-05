@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,13 +51,41 @@ type fakePreviewer struct {
 	manifest    *preview.Manifest
 	failure     string
 	ensureCalls []int64
+
+	mu          sync.Mutex
+	deleteCalls []int64
+	deleted     chan int64
 }
 
 func (f *fakePreviewer) Ensure(_ context.Context, jobID int64) {
 	f.ensureCalls = append(f.ensureCalls, jobID)
 }
 
-func (f *fakePreviewer) Delete(int64) error { return nil }
+// Delete is called off the HTTP path, so the channel is how a test waits for it
+// and the mutex keeps the recorded calls race-free.
+func (f *fakePreviewer) Delete(jobID int64) error {
+	f.mu.Lock()
+	f.deleteCalls = append(f.deleteCalls, jobID)
+	f.mu.Unlock()
+	if f.deleted != nil {
+		select {
+		case f.deleted <- jobID:
+		default:
+		}
+	}
+	return nil
+}
+
+func (f *fakePreviewer) waitDeleted(t *testing.T) int64 {
+	t.Helper()
+	select {
+	case id := <-f.deleted:
+		return id
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview Delete was not called")
+		return 0
+	}
+}
 
 func (f *fakePreviewer) State(int64) preview.PreviewState { return f.state }
 

@@ -2500,6 +2500,77 @@ func TestVaultHookRetiresUnsuppliedMembers(t *testing.T) {
 	}
 }
 
+// TestVaultHookAppliesALektorOnlySetAsAVariantUpgrade pins the fallback the
+// variant-only old set unlocks: a lektor set has no standard member to replace
+// by id, so every selection is a new standard archive (ReplaceVaultTrackID 0)
+// into the replacement set, and the unsupplied lektor member is retired to the
+// Vault Trash. The new set ends active with only the donor's standard track.
+func TestVaultHookAppliesALektorOnlySetAsAVariantUpgrade(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL lektor.mkv")
+	seed := r.job(store.ImportTrackSelection{StreamIndex: 0, LangISO2: "pl"})
+	seedTracks := []extract.StagedTrack{
+		{StreamIndex: 0, Language: "pol", Variant: "lektor", Path: r.stage(t, "old.pl.lektor.mka", "old lektor"), Codec: "ac3", Channels: "2.0", ChannelCount: 2, Duration: time.Second},
+	}
+	if err := r.hook(r.ctx, seed, seedTracks); err != nil {
+		t.Fatalf("seed the lektor-only vault set: %v", err)
+	}
+	var oldSet int64
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT id FROM vault_sets WHERE state = 'active'`).Scan(&oldSet); err != nil {
+		t.Fatalf("read the seeded lektor set: %v", err)
+	}
+
+	upgrade := r.job(
+		store.ImportTrackSelection{StreamIndex: 3, LangISO2: "pl", ReplaceVaultTrackID: 0},
+	)
+	upgrade.ReplaceSetID = oldSet
+	upgrade.RetireUnsupplied = true
+	tracks := []extract.StagedTrack{
+		{StreamIndex: 3, Language: "pol", Variant: "standard", Path: r.stage(t, "new.pl.mka", "new polish"), Codec: "eac3", Channels: "5.1", ChannelCount: 6, Duration: time.Second},
+	}
+	if err := r.hook(r.ctx, upgrade, tracks); err != nil {
+		t.Fatalf("lektor-only whole-set upgrade hook: %v", err)
+	}
+
+	var newSetID int64
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT id FROM vault_sets WHERE state = 'active'`).Scan(&newSetID); err != nil {
+		t.Fatalf("read the new active set: %v", err)
+	}
+	if got := setState(t, r.st, r.ctx, oldSet); got != string(store.VaultSetSuperseded) {
+		t.Errorf("old set state = %q, want superseded", got)
+	}
+	if got := setMemberCount(t, r.st, r.ctx, oldSet); got != 0 {
+		t.Errorf("old set members = %d, want 0", got)
+	}
+	if got := setMemberCount(t, r.st, r.ctx, newSetID); got != 1 {
+		t.Errorf("new set members = %d, want the one standard member", got)
+	}
+	var (
+		variant string
+		relPath string
+	)
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT variant, file_path FROM audio_tracks WHERE set_id = ?`, newSetID).
+		Scan(&variant, &relPath); err != nil {
+		t.Fatalf("read the new standard member: %v", err)
+	}
+	if variant != "standard" {
+		t.Errorf("new member variant = %q, want standard", variant)
+	}
+	if got, err := os.ReadFile(filepath.Join(r.vaultDir, filepath.FromSlash(relPath))); err != nil || string(got) != "new polish" {
+		t.Errorf("new member file = %q (err %v), want the donor's new standard bytes", got, err)
+	}
+	var trashPath string
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT trash_path FROM vault_retirements WHERE set_id = ?`, oldSet).Scan(&trashPath); err != nil {
+		t.Fatalf("read the retirement audit: %v", err)
+	}
+	if retired, err := os.ReadFile(filepath.Join(r.vaultDir, filepath.FromSlash(trashPath))); err != nil || string(retired) != "old lektor" {
+		t.Errorf("trash file %s = %q (err %v), want the retired lektor bytes", trashPath, retired, err)
+	}
+}
+
 // TestVaultHookCompensatesAFailedWholeSetUpgrade pins the early-failure branch:
 // nothing was written, so the old set returns to active and the empty new set is
 // abandoned as superseded.

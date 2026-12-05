@@ -302,3 +302,71 @@ func TestCreateVaultReplacementRequiresVaultRelativePaths(t *testing.T) {
 		}
 	}
 }
+
+// TestCountPreparedVaultReplacementsForQueueIsScoped proves the count a failed
+// whole-set upgrade leans on sees only the open rows one queue row wrote: a
+// completed row and another queue's prepared row must not read as a write.
+func TestCountPreparedVaultReplacementsForQueueIsScoped(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	trackID := seedReplacementTrack(t, s)
+	queueA := seedImportQueue(t, s)
+	res, err := s.DB.Exec(
+		`INSERT INTO import_queue (source_file_path, filename, file_size, status)
+		 VALUES ('/other.mkv', 'other.mkv', 1, 'completed')`)
+	if err != nil {
+		t.Fatalf("insert the second import_queue: %v", err)
+	}
+	queueB, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("second import_queue id: %v", err)
+	}
+
+	newPrepared := func(queueID int64) int64 {
+		t.Helper()
+		id, err := s.CreateVaultReplacement(ctx, VaultReplacementRecord{
+			TrackID:       trackID,
+			ImportQueueID: queueID,
+			VaultMediaID:  1,
+			LangISO2:      "pl",
+			FinalPath:     "a.pl.mka",
+			TrashPath:     ".trash/a.pl.mka",
+			OldSHA256:     "old",
+			NewSHA256:     "new",
+			StartedAt:     time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatalf("CreateVaultReplacement for queue %d: %v", queueID, err)
+		}
+		return id
+	}
+
+	completedA := newPrepared(queueA)
+	if err := s.FinishVaultReplacement(ctx, completedA, VaultReplacementCompleted, "", time.Now().UTC()); err != nil {
+		t.Fatalf("close the completed row: %v", err)
+	}
+	preparedA := newPrepared(queueA)
+	preparedB := newPrepared(queueB)
+
+	got, err := s.CountPreparedVaultReplacementsForQueue(ctx, queueA)
+	if err != nil {
+		t.Fatalf("CountPreparedVaultReplacementsForQueue(queueA): %v", err)
+	}
+	if got != 1 {
+		t.Errorf("prepared rows for queueA = %d, want only %d (not the completed row)", got, preparedA)
+	}
+	got, err = s.CountPreparedVaultReplacementsForQueue(ctx, queueB)
+	if err != nil {
+		t.Fatalf("CountPreparedVaultReplacementsForQueue(queueB): %v", err)
+	}
+	if got != 1 {
+		t.Errorf("prepared rows for queueB = %d, want only %d", got, preparedB)
+	}
+	if got, err := s.CountPreparedVaultReplacementsForQueue(ctx, 0); err != nil || got != 0 {
+		t.Errorf("prepared rows for queue 0 = %d (err %v), want 0", got, err)
+	}
+}

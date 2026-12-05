@@ -1044,7 +1044,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 					// writeNew publishes its destination before it records the
 					// row, and a plain archive writes no vault_replacements
 					// row, so a (nil, err) return can leave bytes that
-					// preparedReplacementsFor cannot see. The destination this
+					// CountPreparedVaultReplacementsForQueue cannot see. The destination this
 					// track would occupy is the durable evidence; a lookup we
 					// cannot complete counts as a write, so a failure is never
 					// compensated over an artifact we could not rule out.

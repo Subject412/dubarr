@@ -382,7 +382,11 @@ func TestProcessOnceToleratesRetiredKeepBakRow(t *testing.T) {
 	}
 }
 
-func TestProcessOnceFailsUnmuxableVerdictWithoutMux(t *testing.T) {
+// TestProcessOnceParksUnmuxableVerdictWithoutMux: a reviewable report with
+// offsets is not a dead end. ADR-0030 parks it at needs_review so the operator
+// can submit a hint; the report is recorded and error_message stays empty, and
+// no mux is attempted.
+func TestProcessOnceParksUnmuxableVerdictWithoutMux(t *testing.T) {
 	r := newRig(t)
 	jobID := r.newJob(t)
 	audio := r.stage(t, jobID)
@@ -398,11 +402,49 @@ func TestProcessOnceFailsUnmuxableVerdictWithoutMux(t *testing.T) {
 		t.Fatalf("Mux called %d times for a drifting verdict, want 0", len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "drifting") {
-		t.Fatalf("status/message = %q/%q, want failed mentioning drifting", rec.Status, rec.ErrorMessage)
+	if rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status = %q, want needs_review", rec.Status)
+	}
+	if rec.ErrorMessage != "" {
+		t.Fatalf("error_message = %q, want empty on a review park", rec.ErrorMessage)
+	}
+	if rec.CalculatedOffsetMS != medianOffsetMS(report.OffsetsMS) {
+		t.Errorf("calculated_offset_ms = %d, want the median %d", rec.CalculatedOffsetMS, medianOffsetMS(report.OffsetsMS))
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Verdict != analyze.VerdictDrifting {
+		t.Errorf("stored verdict = %q, want drifting", stored.Verdict)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging should be cleaned on failure, stat err = %v", err)
+		t.Fatalf("staging should be cleaned on a review park, stat err = %v", err)
+	}
+}
+
+// TestProcessOnceFailsUnmuxableWithoutOffsets: no checkpoint offset means no
+// best-effort guess to refine, so the job is a hard failure, not a review row.
+func TestProcessOnceFailsUnmuxableWithoutOffsets(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	report := analyze.Report{
+		Verdict:        analyze.VerdictUnreliable,
+		Classification: analyze.ClassificationUnreliable,
+		SyncMethod:     "same_lang_reference",
+	}
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+
+	processPass(t, w)
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux called %d times for an offset-less report, want 0", len(mx.jobs))
+	}
+	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "not muxable") {
+		t.Fatalf("status/message = %q/%q, want failed mentioning not muxable", rec.Status, rec.ErrorMessage)
 	}
 }
 
@@ -1293,6 +1335,115 @@ func TestMuxableReport(t *testing.T) {
 	}
 }
 
+// TestReviewableReport pins which unmuxable reports park for a human hint
+// instead of failing (ADR-0030): a low-confidence verdict with at least one
+// measured offset. A rejected piecewise plan and a report with no offsets are
+// never reviewable, because a timing hint cannot fix either.
+func TestReviewableReport(t *testing.T) {
+	cases := []struct {
+		name   string
+		report analyze.Report
+		want   bool
+	}{
+		{"drifting with offsets", analyze.Report{
+			Verdict: analyze.VerdictDrifting, OffsetsMS: []float64{1200},
+		}, true},
+		{"unreliable with offsets", analyze.Report{
+			Verdict: analyze.VerdictUnreliable, OffsetsMS: []float64{1200, 1210},
+		}, true},
+		{"out of range with offsets", analyze.Report{
+			Verdict: analyze.VerdictOutOfRange, OffsetsMS: []float64{250000},
+		}, true},
+		{"ok is not reviewable", analyze.Report{
+			Verdict: analyze.VerdictOK, OffsetsMS: []float64{1200},
+		}, false},
+		{"drifting with no offsets", analyze.Report{Verdict: analyze.VerdictDrifting}, false},
+		{"unreliable with no offsets", analyze.Report{Verdict: analyze.VerdictUnreliable}, false},
+		{"empty verdict with offsets", analyze.Report{OffsetsMS: []float64{1200}}, false},
+		{"drifting with a rejected piecewise plan", analyze.Report{
+			Verdict:   analyze.VerdictDrifting,
+			OffsetsMS: []float64{1200},
+			Piecewise: &analyze.Piecewise{
+				Segments:       []analyze.Segment{{StartSec: 0, EndSec: 2400, OffsetMS: 1205}},
+				RejectedReason: "boundary at 1500 s is not confident enough",
+			},
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reviewableReport(tc.report); got != tc.want {
+				t.Fatalf("reviewableReport(%q, offsets %d) = %v, want %v",
+					tc.report.Verdict, len(tc.report.OffsetsMS), got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHintedJobMuxesInManualModeAtTheReportedOffset is the durable-intent path
+// (ADR-0030): a parked job with a hint muxes in Manual mode without a request
+// marker, at the report's offset rather than the hint's, and manual_offset_ms
+// stays unused. A parked job with no hint still waits.
+func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+
+	hintedID := r.newJob(t)
+	audio := r.stage(t, hintedID)
+	waitingID := r.newJob(t)
+	r.stage(t, waitingID)
+
+	report := stableReport()
+	report.OffsetsMS = []float64{1234}
+	w := newWorker(t, r, &fakeExecutor{report: report}, &fakeMuxer{}, &fakeRescanner{})
+
+	// Both jobs analyse and park; Manual mode starts neither mux.
+	processPass(t, w)
+	for _, id := range []int64{hintedID, waitingID} {
+		rec, _, _ := r.store.SyncJobByID(context.Background(), id)
+		if rec.Status != store.SyncJobReadyForReview {
+			t.Fatalf("job %d status = %q, want ready_for_review", id, rec.Status)
+		}
+	}
+
+	// The hint is durable intent: +9999 ms here, never the published offset.
+	if _, err := r.store.DB.Exec(
+		`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms) VALUES (?, 10000, 9999)`,
+		hintedID); err != nil {
+		t.Fatalf("insert hint: %v", err)
+	}
+
+	mx := &fakeMuxer{}
+	w = newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 || mx.jobs[0].ID != hintedID {
+		t.Fatalf("muxed jobs = %+v, want only hinted job %d", mx.jobs, hintedID)
+	}
+	if got := mx.jobs[0].SyncOffsetMS; got != 1234 {
+		t.Fatalf("published offset = %d, want the report's 1234 (never the hint's 9999)", got)
+	}
+	var manual sql.NullInt64
+	if err := r.store.DB.QueryRow(`SELECT manual_offset_ms FROM sync_mux_jobs WHERE id = ?`, hintedID).Scan(&manual); err != nil {
+		t.Fatalf("read manual_offset_ms: %v", err)
+	}
+	if manual.Valid {
+		t.Fatalf("manual_offset_ms = %d, want NULL", manual.Int64)
+	}
+	var donorShift int64
+	if err := r.store.DB.QueryRow(`SELECT donor_shift_ms FROM sync_hints WHERE sync_job_id = ?`, hintedID).Scan(&donorShift); err != nil {
+		t.Fatalf("read hint: %v", err)
+	}
+	if donorShift != 9999 {
+		t.Fatalf("hint donor_shift_ms = %d, want 9999 (unchanged)", donorShift)
+	}
+	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging should be cleaned after the mux, stat err = %v", err)
+	}
+	if rec, _, _ := r.store.SyncJobByID(context.Background(), waitingID); rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("un-hinted job status = %q, want ready_for_review (Manual still waits)", rec.Status)
+	}
+}
+
 // TestProcessOnceAppliesDriftTempoInOneEncode is #86 end to end at the worker:
 // a drifting report with a clean fit is compensated in ONE ffmpeg pass, muxed
 // at the intercept scaled by the factor it was stretched with (not the median),
@@ -1400,7 +1551,11 @@ func TestProcessOnceAppliesDriftTempoInOneEncode(t *testing.T) {
 // TestProcessOnceDriftingWithoutTempoStaysUnmuxable is the other half: a cut is
 // a drifting verdict this worker cannot fix, so today's behaviour stands —
 // failed, nothing encoded, nothing muxed.
-func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
+// TestProcessOnceDriftingWithoutTempoParksForReview: a drifting report whose
+// cut the worker will not correct is not muxable, but it carries offsets, so
+// ADR-0030 parks it at needs_review with the report's own reason instead of
+// failing it.
+func TestProcessOnceDriftingWithoutTempoParksForReview(t *testing.T) {
 	r := newRig(t)
 	jobID := r.newJob(t)
 	r.stage(t, jobID)
@@ -1425,15 +1580,15 @@ func TestProcessOnceDriftingWithoutTempoStaysUnmuxable(t *testing.T) {
 		t.Fatalf("Mux called %d times for a cut, want 0", len(mx.jobs))
 	}
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != store.SyncJobFailed {
-		t.Fatalf("status = %q, want failed", rec.Status)
+	if rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status = %q, want needs_review", rec.Status)
 	}
-	if !strings.Contains(rec.ErrorMessage, "not muxable") || !strings.Contains(rec.ErrorMessage, "drifting") {
-		t.Fatalf("error message = %q, want it to name the unmuxable drifting verdict", rec.ErrorMessage)
+	if rec.ErrorMessage != "" {
+		t.Fatalf("error_message = %q, want empty on a review park", rec.ErrorMessage)
 	}
-	// A failed analysis keeps the report it produced: the row still shows why
+	// A review park keeps the report it produced: the row still shows why
 	// (verdict), what it measured (precision) and the shift it would have
-	// applied (median offset), not just the error.
+	// applied (median offset), not just the status.
 	if rec.CalculatedOffsetMS != medianOffsetMS(report.OffsetsMS) {
 		t.Errorf("calculated_offset_ms = %d, want the median %d", rec.CalculatedOffsetMS, medianOffsetMS(report.OffsetsMS))
 	}

@@ -719,6 +719,26 @@ type analysisRun struct {
 	DecodedSec float64
 }
 
+// analysisSeed loads this job's latest sync hint as the run's correlator seed
+// (ADR-0030). The hint narrows which genuine lag the engine selects; it never
+// supplies the published offset, so the seed is the hint's donor shift and the
+// film time it was taken at, with the shipped band. No hint means an unseeded
+// run, exactly as before hints existed.
+func (s *Service) analysisSeed(ctx context.Context, jobID int64) (*analyze.SeedInfo, error) {
+	hint, ok, err := s.store.LatestSyncHint(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+	return &analyze.SeedInfo{
+		OffsetMS:   hint.DonorShiftMS,
+		FilmTimeMS: hint.FilmTimeMS,
+		BandMS:     analyze.DefaultSeedBandMS,
+	}, nil
+}
+
 // runAnalysis runs one job's analysis: it stages the group, probes the two
 // analysis inputs, decides the mode once, and then takes exactly one of the two
 // paths — the windows with their retry/fallback policy, or the whole tracks.
@@ -818,6 +838,11 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 	}
 
 	policy, cfg := s.analysisPolicy(ctx)
+	seed, err := s.analysisSeed(ctx, rec.ID)
+	if err != nil {
+		return analysisRun{}, fmt.Errorf("syncjob: load sync hint: %w", err)
+	}
+	cfg.Seed = seed
 	resolved := reflang.Resolve(targetTracks, vaultTracks, policy, lib.OriginalLanguageISO2)
 	if len(resolved.Pairs) == 0 {
 		return analysisRun{}, fmt.Errorf("syncjob: no reference strategy: %s", resolved.Reason)

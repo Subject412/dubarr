@@ -136,6 +136,9 @@ type Dependencies struct {
 	Prober *probe.Prober
 	// Logger is the central logger (nil keeps the stdlib default).
 	Logger *slog.Logger
+	// Previewer serves the disposable samples of a job in review. Nil keeps
+	// the preview routes at 503 and reports preview_state "none".
+	Previewer Previewer
 }
 
 // Service holds the resolved dependencies for the registered handlers.
@@ -149,6 +152,7 @@ type Service struct {
 	ffmpegPath       string
 	prober           *probe.Prober
 	logger           *slog.Logger
+	previewer        Previewer
 	// probeTimings is the probe seam for source timing: one call per analysis
 	// input, returning the container's MediaInfo. Nil resolves the service's
 	// prober, so tests supply ffprobe output instead of shelling out.
@@ -177,6 +181,8 @@ type Service struct {
 //	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
 //	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
 //	POST /api/sync/jobs/{id}/cancel  dismiss a job in review (200)
+//	GET  /api/sync/jobs/{id}/preview a scene manifest for a job in review
+//	GET  /api/sync/jobs/{id}/preview/{scene}/{file} a sample, byte-ranged
 //	GET  /api/history/extractions    terminal extraction rows, newest id first
 //	GET  /api/history/muxes          terminal mux rows, newest id first
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
@@ -190,6 +196,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		ffmpegPath:       deps.FFmpegPath,
 		prober:           deps.Prober,
 		logger:           deps.Logger,
+		previewer:        deps.Previewer,
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -208,6 +215,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
 	mux.Handle("GET /api/sync/jobs/{id}/hints", admin(svc.handleHints))
 	mux.Handle("POST /api/sync/jobs/{id}/cancel", admin(svc.handleCancel))
+	mux.Handle("GET /api/sync/jobs/{id}/preview", admin(svc.handlePreview))
+	mux.Handle("GET /api/sync/jobs/{id}/preview/{scene}/{file}", admin(svc.handlePreviewMedia))
 	mux.Handle("GET /api/history/extractions", admin(svc.handleExtractionHistory))
 	mux.Handle("GET /api/history/muxes", admin(svc.handleMuxHistory))
 	return svc
@@ -446,8 +455,12 @@ type MuxQueueItem struct {
 	// Requested is the operator's durable start request: true exactly for a
 	// job a click asked the mux for, false for one an Automatic pass picked up.
 	// It survives a page reload, unlike the page's own optimistic marker.
-	Requested bool   `json:"requested"`
-	UpdatedAt string `json:"updated_at,omitempty"`
+	Requested bool `json:"requested"`
+	// PreviewState is the cache-derived state of a review row's bench samples
+	// (none/generating/ready/failed); empty for every other state, and "none"
+	// when no preview manager is wired. It is not a lifecycle status.
+	PreviewState string `json:"preview_state,omitempty"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
 }
 
 // heldReasonSentences translate the closed held vocabulary into the sentence
@@ -471,13 +484,13 @@ func (s *Service) handleQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]MuxQueueItem, 0, len(jobs))
 	for _, job := range jobs {
-		items = append(items, muxQueueItem(job))
+		items = append(items, s.muxQueueItem(job))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
-	return MuxQueueItem{
+func (s *Service) muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
+	item := MuxQueueItem{
 		ID:                 job.ID,
 		State:              string(job.Status),
 		MediaTitle:         job.MediaTitle,
@@ -504,6 +517,10 @@ func muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
 		Requested:          job.Requested,
 		UpdatedAt:          job.UpdatedAt,
 	}
+	if job.Status == store.SyncJobNeedsReview {
+		item.PreviewState = s.previewState(job.ID)
+	}
+	return item
 }
 
 // queueStateReason is the sentence a queue row carries. A held row speaks its

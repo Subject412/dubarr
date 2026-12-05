@@ -1076,6 +1076,7 @@ type queuePayloadItem struct {
 	HintCount          int     `json:"hint_count"`
 	LastHintMS         *int64  `json:"last_hint_ms"`
 	ReviewReason       string  `json:"review_reason"`
+	PreviewState       string  `json:"preview_state"`
 	Requested          bool    `json:"requested"`
 	UpdatedAt          string  `json:"updated_at"`
 }

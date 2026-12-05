@@ -1197,6 +1197,93 @@ func TestVaultSetListingsReportMembersAndMixed(t *testing.T) {
 	}
 }
 
+// TestVaultSetListingsMovieNullCoordinates pins the LEFT JOIN against a set with
+// no episode. A movie's season_number and episode_number are NULL, so the join
+// must scan them as absent and the COALESCE(-1) ordering must still run. A
+// numbered set on the same media must sort after it, the movie's two members
+// must appear exactly once (the join must not fan them into duplicates), and the
+// numbered set must be unaffected.
+func TestVaultSetListingsMovieNullCoordinates(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Null Listing", "/vault/NullListing")
+
+	movie := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "movie-listing", VaultMediaID: mediaID, DonorLabel: "Donor M",
+	})
+	plID := insertVaultSetMember(t, st, movie.ID, mediaID, nil, nil, "pl", "dubbing")
+	enID := insertVaultSetMember(t, st, movie.ID, mediaID, nil, nil, "en", "standard")
+
+	season, episode := 1, 2
+	episodeSet := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "episode-listing", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode, DonorLabel: "Donor E",
+	})
+	insertVaultSetMember(t, st, episodeSet.ID, mediaID, &season, &episode, "pl", "dubbing")
+
+	listings, err := st.ListVaultSetListings(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultSetListings: %v", err)
+	}
+	if len(listings) != 2 {
+		t.Fatalf("ListVaultSetListings = %d sets, want the movie and episode sets: %+v",
+			len(listings), listings)
+	}
+	// NULL season coalesces to -1, so the movie set sorts before season 1 on the
+	// same media.
+	if listings[0].Set.ID != movie.ID {
+		t.Errorf("first set = %d, want the movie set %d", listings[0].Set.ID, movie.ID)
+	}
+	if listings[1].Set.ID != episodeSet.ID {
+		t.Errorf("second set = %d, want the episode set %d", listings[1].Set.ID, episodeSet.ID)
+	}
+
+	movieListing := listings[0]
+	if movieListing.Set.SeasonNumber != nil || movieListing.Set.EpisodeNumber != nil {
+		t.Errorf("movie set coordinates = %v/%v, want nil/nil",
+			movieListing.Set.SeasonNumber, movieListing.Set.EpisodeNumber)
+	}
+	if len(movieListing.Members) != 2 {
+		t.Errorf("movie members = %d, want 2", len(movieListing.Members))
+	}
+	seen := map[int64]int{}
+	for _, member := range movieListing.Members {
+		seen[member.ID]++
+		if member.SeasonNumber != nil || member.EpisodeNumber != nil {
+			t.Errorf("movie member %d coordinates = %v/%v, want nil/nil",
+				member.ID, member.SeasonNumber, member.EpisodeNumber)
+		}
+		if member.SetID != movie.ID {
+			t.Errorf("movie member %d set = %d, want %d", member.ID, member.SetID, movie.ID)
+		}
+	}
+	if len(seen) != 2 || seen[plID] != 1 || seen[enID] != 1 {
+		t.Errorf("movie members = %v, want %d and %d exactly once", seen, plID, enID)
+	}
+	if len(movieListing.MixedDimensions) != 0 {
+		t.Errorf("movie dimensions = %v, want none", movieListing.MixedDimensions)
+	}
+
+	episodeListing := listings[1]
+	if episodeListing.Set.SeasonNumber == nil || *episodeListing.Set.SeasonNumber != season {
+		t.Errorf("episode set season = %v, want %d", episodeListing.Set.SeasonNumber, season)
+	}
+	if episodeListing.Set.EpisodeNumber == nil || *episodeListing.Set.EpisodeNumber != episode {
+		t.Errorf("episode set episode = %v, want %d", episodeListing.Set.EpisodeNumber, episode)
+	}
+	if len(episodeListing.Members) != 1 || episodeListing.Members[0].VaultMediaID != mediaID {
+		t.Errorf("episode members = %+v, want the one seeded member", episodeListing.Members)
+	}
+	if len(episodeListing.MixedDimensions) != 0 {
+		t.Errorf("episode dimensions = %v, want none", episodeListing.MixedDimensions)
+	}
+}
+
 // TestVaultSetListingsFoldUnresolvedMixedGroupConflicts pins the case attached
 // members cannot show: a set whose members all agree is still mixed when an
 // unresolved mixed_group conflict names its group, because the backfill counted

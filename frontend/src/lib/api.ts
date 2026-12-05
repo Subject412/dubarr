@@ -515,9 +515,68 @@ export type QueueUpgradeAffectedTarget = {
 }
 
 /**
+ * One member of the Vault Set the upgrade replaces. `track_id` and `sha256` are
+ * the identity the apply must still find, so the panel names the exact file.
+ */
+export type QueueUpgradeSetMember = {
+  track_id: number
+  language: string
+  variant: string
+  file_path: string
+  sha256: string
+  codec: string
+  channels: string
+  channel_count: number
+  bitrate_bps: number
+  size: number
+}
+
+/**
+ * One donor stream the upgrade would write into the new set.
+ * `replace_track_id` is the old member it replaces; 0 means the donor supplies
+ * a language the set lacks, so it becomes a new member.
+ */
+export type QueueUpgradeProposedTrack = {
+  stream_index: number
+  language: string
+  /** The donor's own tag; "" means the operator's naming is the confirmation. */
+  probed_language: string
+  variant: string
+  replace_track_id: number
+  mux: boolean
+  codec: string
+  channels: string
+  channel_count: number
+  bitrate_bps: number
+}
+
+/** A current member the donor does not supply; only retire_missing retires it. */
+export type QueueUpgradeMissingTrack = {
+  track_id: number
+  language: string
+  variant: string
+}
+
+/**
+ * The whole-set half of the upgrade preview (#262). `complete` is false when
+ * the donor omits a current member: the server then refuses the replacement
+ * unless the operator sends `retire_missing`.
+ */
+export type QueueUpgradeSet = {
+  set_id: number
+  state: string
+  members: QueueUpgradeSetMember[]
+  proposed: QueueUpgradeProposedTrack[]
+  missing: QueueUpgradeMissingTrack[]
+  complete: boolean
+}
+
+/**
  * GET /api/queue/{id}/upgrade: the replacement preview. `preview_hash` travels
  * back on the confirm, where the server recomputes it and refuses a mismatch as
- * a 409, so the operator confirms the file and track they actually saw.
+ * a 409, so the operator confirms the file and track they actually saw. `set`
+ * is null on a payload that predates the set model; `old`/`new` keep the
+ * clicked member either way.
  */
 export type QueueUpgradePreview = {
   queue_id: number
@@ -531,6 +590,7 @@ export type QueueUpgradePreview = {
   /** Whether the replacement is also muxed into a target that still lacks the language. */
   mux: boolean
   affected_targets: QueueUpgradeAffectedTarget[]
+  set?: QueueUpgradeSet | null
   preview_hash: string
 }
 
@@ -540,11 +600,17 @@ export type QueueUpgradeApplied = {
   replacing: boolean
 }
 
-/** The confirm body; `language` names an untagged donor track. */
+/**
+ * The confirm body. The server derives one selection per proposed set member
+ * from the preview, so the clicked `stream_index` names the donor track and
+ * `retire_missing` is the operator's only whole-set choice. It is sent only
+ * when true: a complete donor never asks for a retirement.
+ */
 export type QueueUpgradeRequest = {
   stream_index: number
   language?: string
   preview_hash: string
+  retire_missing?: boolean
 }
 
 // --- Library hierarchy (#56) -------------------------------------------------
@@ -884,6 +950,13 @@ export type VaultItem = {
   location_state: 'in_place' | 'needs_organise' | 'no_arr_target' | 'outside_media_roots'
   /** How the row is stored today: relative to the vault, or a legacy absolute path. */
   path_shape: 'relative' | 'legacy_absolute'
+  /** The Vault Set this row is a member of; null (or absent) is a legacy row. */
+  set_id?: number | null
+  set_group_uuid?: string
+  /** Set lifecycle state; "" for a legacy row. */
+  set_state?: string
+  /** The donor release the set came from; "" when the set has no label. */
+  set_donor?: string
 }
 
 export type VaultResponse = {
@@ -892,6 +965,81 @@ export type VaultResponse = {
   needs_organise: number
   no_arr_target: number
   outside_media_roots: number
+}
+
+/**
+ * The closed Vault Set lifecycle (#262, `store.VaultSetState`). Kept as a union
+ * but read loosely on the wire so a newer state still renders as itself.
+ */
+export type VaultSetState = 'active' | 'installing' | 'retiring' | 'superseded' | 'needs_attention'
+
+/** One member row of a set, or one detached pre-0017 row in the legacy group. */
+export type VaultSetMemberItem = {
+  id: number
+  /** Null for a legacy row: the report never invents a set. */
+  set_id: number | null
+  vault_media_id: number
+  season_number: number | null
+  episode_number: number | null
+  group_uuid: string
+  language: string
+  variant: string
+  import_queue_id: number
+  source_release_name: string
+  path: string
+  sha256: string
+}
+
+/**
+ * One Vault Set with its members and the dimensions they disagree on. `mixed`
+ * folds in an unresolved `mixed_group` conflict, which `mixed_group_conflict`
+ * carries so a set with no disagreeing dimension still explains itself.
+ */
+export type VaultSetItem = {
+  id: number
+  group_uuid: string
+  vault_media_id: number
+  season_number: number | null
+  episode_number: number | null
+  state: string
+  detail: string
+  import_queue_id: number
+  donor_label: string
+  created_at: string
+  retired_at: string
+  mixed: boolean
+  mixed_dimensions: string[]
+  mixed_group_conflict: boolean
+  members: VaultSetMemberItem[]
+}
+
+/** GET /api/vault/sets: every set, plus the detached legacy rows as their own group. */
+export type VaultSetsResponse = {
+  sets: VaultSetItem[]
+  legacy: VaultSetMemberItem[]
+}
+
+/** One recorded `vault_set_conflicts` row; `path` is "" when it holds no track. */
+export type VaultSetConflictItem = {
+  id: number
+  kind: string
+  vault_media_id: number
+  season_number: number | null
+  episode_number: number | null
+  language: string
+  variant: string
+  group_uuid: string
+  track_id: number | null
+  detail: string
+  detected_at: string
+  resolved_at: string
+  path: string
+}
+
+/** GET /api/vault/sets/anomalies: recorded conflicts plus the computed mixed sets. */
+export type VaultSetAnomaliesResponse = {
+  conflicts: VaultSetConflictItem[]
+  mixed_sets: VaultSetItem[]
 }
 
 /** Which archived tracks a rename plan covers (#47). */
@@ -1665,6 +1813,10 @@ export const api = {
     )
   },
   vault: () => request<VaultResponse>('/api/vault'),
+  /** Every Vault Set with its members and mixed flag, plus the detached legacy rows. */
+  vaultSets: () => request<VaultSetsResponse>('/api/vault/sets'),
+  /** The read-only conflict report: recorded conflicts and the computed mixed sets. */
+  vaultSetAnomalies: () => request<VaultSetAnomaliesResponse>('/api/vault/sets/anomalies'),
   /**
    * Plans a rename for the scope and returns every row. It writes nothing: no
    * directories, no files, no rows. A plan with a conflict comes back without a

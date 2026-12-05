@@ -730,6 +730,22 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 	if !ok {
 		return analysisRun{}, fmt.Errorf("syncjob: vault track %d not found", rec.TargetTrackID)
 	}
+	// A reference may only come from the target's own active set (P6, #262). A
+	// set that is mid-upgrade or quarantined would anchor the job on audio the
+	// operator has already retired, and a legacy row has no set to anchor on.
+	if track.SetID == 0 {
+		return analysisRun{}, fmt.Errorf("syncjob: target vault track %d has no vault set; refusing to stage references", track.ID)
+	}
+	set, ok, err := s.store.VaultSetByID(ctx, track.SetID)
+	if err != nil {
+		return analysisRun{}, err
+	}
+	if !ok {
+		return analysisRun{}, fmt.Errorf("syncjob: target vault track %d names vault set %d that does not exist", track.ID, track.SetID)
+	}
+	if set.State != store.VaultSetActive {
+		return analysisRun{}, fmt.Errorf("syncjob: target vault track %d belongs to a %s vault set; refusing to stage references", track.ID, set.State)
+	}
 	lib, ok, err := s.store.LibraryCacheJobTargetByID(ctx, rec.TargetLibraryCacheID)
 	if err != nil {
 		return analysisRun{}, err
@@ -749,7 +765,7 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 		return analysisRun{}, errors.New("syncjob: storage.paths.work_dir is not configured")
 	}
 
-	siblings, err := s.store.SiblingVaultTracks(ctx, track.VaultMediaID, track.GroupUUID, rec.TargetTrackID)
+	siblings, err := s.store.SiblingVaultTracks(ctx, set.ID, rec.TargetTrackID)
 	if err != nil {
 		return analysisRun{}, err
 	}

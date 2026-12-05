@@ -169,7 +169,18 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureVaultMedia: %v", err)
 	}
+	// P6 (#262): analysis anchors only on the target's own active set, so the
+	// fixture archives both tracks as one member set.
+	set, err := st.CreateVaultSet(context.Background(), store.VaultSetCreate{
+		GroupUUID: "group-1", VaultMediaID: mediaID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
 	plID := insertTrack(t, st.DB, mediaID, plPath)
+	if _, err := st.DB.Exec(`UPDATE audio_tracks SET set_id = ? WHERE id = ?`, set.ID, plID); err != nil {
+		t.Fatalf("attach pl track to set: %v", err)
+	}
 	// Sibling reference in the original language (eng), hashed like the vault
 	// writer would.
 	engData, err := os.ReadFile(engPath)
@@ -179,9 +190,9 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	engSum := sha256.Sum256(engData)
 	res, err := st.DB.Exec(`INSERT INTO audio_tracks
 		(vault_media_id, group_uuid, lang_iso2, lang_iso3, variant, file_path, sha256,
-		 codec, channels, channel_count)
-		VALUES (?, 'group-1', 'en', 'eng', 'original', ?, ?, 'pcm_s16le', '2.0', 2)`,
-		mediaID, engPath, hex.EncodeToString(engSum[:]))
+		 codec, channels, channel_count, set_id)
+		VALUES (?, 'group-1', 'en', 'eng', 'original', ?, ?, 'pcm_s16le', '2.0', 2, ?)`,
+		mediaID, engPath, hex.EncodeToString(engSum[:]), set.ID)
 	if err != nil {
 		t.Fatalf("insert sibling: %v", err)
 	}

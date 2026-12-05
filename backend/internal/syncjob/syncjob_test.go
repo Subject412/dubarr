@@ -101,6 +101,23 @@ func insertLibrary(t *testing.T, db *sql.DB, targetPath, eligibility, originalLa
 
 func insertTrack(t *testing.T, db *sql.DB, mediaID int64, group, lang, path string) int64 {
 	t.Helper()
+	// P6 (#262): a sync reference is staged only from the target's own active
+	// set, so the fixture archives each group_uuid as one active set.
+	var setID int64
+	if err := db.QueryRow(
+		`SELECT COALESCE((SELECT id FROM vault_sets WHERE group_uuid = ?), 0)`,
+		group).Scan(&setID); err != nil {
+		t.Fatalf("look up set for group %q: %v", group, err)
+	}
+	if setID == 0 {
+		res, err := db.Exec(
+			`INSERT INTO vault_sets (group_uuid, vault_media_id, state)
+			 VALUES (?, ?, 'active')`, group, mediaID)
+		if err != nil {
+			t.Fatalf("insert set %q: %v", group, err)
+		}
+		setID, _ = res.LastInsertId()
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read track fixture: %v", err)
@@ -108,9 +125,9 @@ func insertTrack(t *testing.T, db *sql.DB, mediaID int64, group, lang, path stri
 	sum := sha256.Sum256(data)
 	res, err := db.Exec(`INSERT INTO audio_tracks
 		(vault_media_id, group_uuid, lang_iso2, lang_iso3, variant, file_path, sha256,
-		 codec, channels, channel_count)
-		VALUES (?, ?, ?, ?, 'dubbing', ?, ?, 'pcm_s16le', '2.0', 2)`,
-		mediaID, group, lang, lang, path, hex.EncodeToString(sum[:]))
+		 codec, channels, channel_count, set_id)
+		VALUES (?, ?, ?, ?, 'dubbing', ?, ?, 'pcm_s16le', '2.0', 2, ?)`,
+		mediaID, group, lang, lang, path, hex.EncodeToString(sum[:]), setID)
 	if err != nil {
 		t.Fatalf("insert track: %v", err)
 	}
@@ -1341,4 +1358,79 @@ type queueJobsPayload struct {
 		ID     int64  `json:"id"`
 		Status string `json:"status"`
 	} `json:"items"`
+}
+
+// TestAnalysisRefusesInactiveTargetSet pins P6 (#262): analysis anchors only on
+// the target track's own active set. A target whose set is installing,
+// retiring, needs_attention or superseded is refused before anything is staged,
+// and a legacy target with no set is refused too. An active set still reaches
+// the rest of the job (here: the missing library row), so its behaviour is
+// unchanged.
+func TestSiblingReferenceRefusesInactiveVaultSet(t *testing.T) {
+	cases := []struct {
+		name      string
+		state     store.VaultSetState // "" seeds a legacy row with set_id NULL
+		want      string
+		wantState string // inactive sets name their state in the error for the UI
+	}{
+		{"retiring", store.VaultSetRetiring, "refusing to stage references", string(store.VaultSetRetiring)},
+		{"installing", store.VaultSetInstalling, "refusing to stage references", string(store.VaultSetInstalling)},
+		{"needs_attention", store.VaultSetNeedsAttention, "refusing to stage references", string(store.VaultSetNeedsAttention)},
+		{"superseded", store.VaultSetSuperseded, "refusing to stage references", string(store.VaultSetSuperseded)},
+		{"legacy no set", "", "has no vault set", ""},
+		{"active set proceeds", store.VaultSetActive, "has no file", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			mediaID := insertMedia(t, f.db)
+
+			var setArg any
+			group := "legacy-group"
+			if tc.state != "" {
+				group = "set-" + string(tc.state) + "-" + tc.name
+				set, err := f.db.CreateVaultSet(ctx, store.VaultSetCreate{
+					GroupUUID: group, VaultMediaID: mediaID,
+				})
+				if err != nil {
+					t.Fatalf("CreateVaultSet: %v", err)
+				}
+				if tc.state != store.VaultSetActive {
+					if _, err := f.db.DB.Exec(
+						`UPDATE vault_sets SET state = ? WHERE id = ?`,
+						string(tc.state), set.ID); err != nil {
+						t.Fatalf("force set %d to %q: %v", set.ID, tc.state, err)
+					}
+				}
+				setArg = set.ID
+			}
+
+			res, err := f.db.DB.Exec(`
+				INSERT INTO audio_tracks
+				    (vault_media_id, group_uuid, lang_iso2, variant, file_path,
+				     sha256, codec, channels, channel_count, set_id)
+				VALUES (?, ?, 'pl', 'dubbing', ?, 'sha-refuse', 'eac3', '2.0', 2, ?)`,
+				mediaID, group, "/vault/refuse-"+tc.name+".mka", setArg)
+			if err != nil {
+				t.Fatalf("insert target track: %v", err)
+			}
+			trackID, err := res.LastInsertId()
+			if err != nil {
+				t.Fatalf("target track id: %v", err)
+			}
+
+			_, err = f.svc.runAnalysis(ctx, store.SyncJobRecord{TargetTrackID: trackID})
+			if err == nil {
+				t.Fatalf("runAnalysis accepted a %q target set", tc.state)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runAnalysis error = %v, want it to name %q", err, tc.want)
+			}
+			if tc.wantState != "" && !strings.Contains(err.Error(), tc.wantState) {
+				t.Fatalf("runAnalysis error = %v, want it to name the %q state", err, tc.wantState)
+			}
+		})
+	}
 }

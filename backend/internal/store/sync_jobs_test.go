@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1172,5 +1173,96 @@ func TestMigration0008RebuildsSyncMuxJobsPreservingRows(t *testing.T) {
 	}
 	if got := mustJob(t, st, ids[SyncJobQueued]); got.Status != SyncJobHeld {
 		t.Errorf("held row after re-migrate = %q, want held", got.Status)
+	}
+}
+
+// TestSiblingVaultTracksScopesToActiveSet pins P6 (#262): reference candidates
+// are the other members of the target track's own active set. A member of a
+// different set, a legacy row with set_id NULL, and any member of an inactive
+// set are never staged.
+func TestSiblingVaultTracksScopesToActiveSet(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name  string
+		build func(t *testing.T, st *Store, mediaID int64) (setID, targetID int64, want []int64)
+	}{
+		{
+			name: "same-set sibling staged and cross-set row never staged",
+			build: func(t *testing.T, st *Store, mediaID int64) (int64, int64, []int64) {
+				home := mustCreateVaultSet(t, st, VaultSetCreate{
+					GroupUUID: "set-home", VaultMediaID: mediaID,
+				})
+				target := insertVaultSetMember(t, st, home.ID, mediaID, nil, nil, "pl", "dubbing")
+				sibling := insertVaultSetMember(t, st, home.ID, mediaID, nil, nil, "en", "standard")
+				other := mustCreateVaultSet(t, st, VaultSetCreate{
+					GroupUUID: "set-other", VaultMediaID: mediaID,
+				})
+				insertVaultSetMember(t, st, other.ID, mediaID, nil, nil, "de", "dubbing")
+				return home.ID, target, []int64{sibling}
+			},
+		},
+		{
+			name: "legacy set_id NULL never staged",
+			build: func(t *testing.T, st *Store, mediaID int64) (int64, int64, []int64) {
+				home := mustCreateVaultSet(t, st, VaultSetCreate{
+					GroupUUID: "set-legacy", VaultMediaID: mediaID,
+				})
+				target := insertVaultSetMember(t, st, home.ID, mediaID, nil, nil, "pl", "dubbing")
+				// Same media and group_uuid as the target, but detached: the old
+				// group-scoped query would have staged it.
+				if _, err := st.DB.Exec(`
+					INSERT INTO audio_tracks
+					    (vault_media_id, group_uuid, lang_iso2, variant, file_path,
+					     sha256, codec, channels, channel_count)
+					VALUES (?, 'set-legacy', 'en', 'standard', ?, 'sha-legacy',
+					        'eac3', '2.0', 2)`,
+					mediaID, "/vault/legacy.mka"); err != nil {
+					t.Fatalf("insert legacy row: %v", err)
+				}
+				return home.ID, target, nil
+			},
+		},
+		{
+			name: "inactive set stages nothing",
+			build: func(t *testing.T, st *Store, mediaID int64) (int64, int64, []int64) {
+				home := mustCreateVaultSet(t, st, VaultSetCreate{
+					GroupUUID: "set-retiring", VaultMediaID: mediaID,
+				})
+				target := insertVaultSetMember(t, st, home.ID, mediaID, nil, nil, "pl", "dubbing")
+				insertVaultSetMember(t, st, home.ID, mediaID, nil, nil, "en", "standard")
+				forceVaultSetState(t, st, home.ID, VaultSetRetiring)
+				return home.ID, target, nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			mediaID, err := st.EnsureVaultMedia(ctx, VaultMediaRecord{
+				MediaType: "movie", Title: "Siblings", FolderPath: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("EnsureVaultMedia: %v", err)
+			}
+
+			setID, targetID, want := tc.build(t, st, mediaID)
+			got, err := st.SiblingVaultTracks(ctx, setID, targetID)
+			if err != nil {
+				t.Fatalf("SiblingVaultTracks: %v", err)
+			}
+			gotIDs := make([]int64, len(got))
+			for i := range got {
+				gotIDs[i] = got[i].ID
+			}
+			if !slices.Equal(gotIDs, want) {
+				t.Fatalf("staged siblings = %v, want %v", gotIDs, want)
+			}
+		})
 	}
 }

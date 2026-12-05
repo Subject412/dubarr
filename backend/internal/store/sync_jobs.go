@@ -890,20 +890,22 @@ func (s *Store) LibraryCacheJobTargetByID(ctx context.Context, id int64) (Librar
 	return rec, true, nil
 }
 
-// SiblingVaultTracks lists the archived tracks that share a vault media row and
-// group_uuid, excluding excludeID. These are the reference candidates staged by
-// Copy-on-Work.
-func (s *Store) SiblingVaultTracks(ctx context.Context, vaultMediaID int64, groupUUID string, excludeID int64) ([]VaultTrackRecord, error) {
+// SiblingVaultTracks lists the other members of the target track's vault set,
+// excluding excludeID. Only an active set supplies reference candidates: the
+// set is resolved by id, never by a caller-supplied group_uuid, so a row from
+// another set and a legacy row with set_id NULL can never be staged.
+func (s *Store) SiblingVaultTracks(ctx context.Context, setID, excludeID int64) ([]VaultTrackRecord, error) {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, vault_media_id, season_number, episode_number, group_uuid,
-		       lang_iso2, COALESCE(lang_iso3, ''), variant, is_original_lang,
-		       file_path, sha256, codec, channels, channel_count,
-		       COALESCE(bitrate_bps, 0), COALESCE(sample_rate, 0),
-		       COALESCE(source_fps, 0), COALESCE(duration_ms, 0),
-		       COALESCE(source_release_name, ''), COALESCE(notes, '')
-		FROM audio_tracks
-		WHERE vault_media_id = ? AND group_uuid = ? AND id <> ?
-		ORDER BY id`, vaultMediaID, groupUUID, excludeID)
+		SELECT t.id, t.vault_media_id, t.season_number, t.episode_number, t.group_uuid,
+		       t.lang_iso2, COALESCE(t.lang_iso3, ''), t.variant, t.is_original_lang,
+		       t.file_path, t.sha256, t.codec, t.channels, t.channel_count,
+		       COALESCE(t.bitrate_bps, 0), COALESCE(t.sample_rate, 0),
+		       COALESCE(t.source_fps, 0), COALESCE(t.duration_ms, 0),
+		       COALESCE(t.source_release_name, ''), COALESCE(t.notes, '')
+		FROM audio_tracks t
+		JOIN vault_sets s ON s.id = t.set_id
+		WHERE t.set_id = ? AND s.state = ? AND t.id <> ?
+		ORDER BY t.id`, setID, string(VaultSetActive), excludeID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sibling vault tracks: %w", err)
 	}

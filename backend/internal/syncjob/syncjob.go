@@ -62,6 +62,11 @@ const (
 	// the Mux Queue and the Studio can tell "waiting for a click" from "running";
 	// muxing still folds into StatusRunning.
 	StatusReadyForReview = "ready_for_review"
+	// StatusNeedsReview is the non-terminal review pause (ADR-0030): the engine
+	// produced a best-effort offset but cannot vouch for it, so the Mux Queue row
+	// is the operator's hand-off. It is its own public status rather than
+	// running or failed, because neither describes waiting for a hint.
+	StatusNeedsReview = "needs_review"
 )
 
 // SourceTiming is what the container says about one analysis input before it
@@ -391,17 +396,17 @@ func statusFilter(raw string) (string, bool) {
 	status := strings.TrimSpace(raw)
 	switch status {
 	case "", StatusQueued, StatusRunning, StatusDone, StatusFailed, StatusHeld,
-		StatusCancelled, StatusReadyForReview:
+		StatusCancelled, StatusReadyForReview, StatusNeedsReview:
 		return status, true
 	}
 	return "", false
 }
 
 // MuxQueueItem is one row of GET /api/sync/queue. State is the persisted status
-// (not the public GET /api/sync/jobs vocabulary), so the page can name the five
-// live states plus failed exactly as the schema does. CanStart and CanDismiss
-// are the actions the server would accept right now, so the page never offers
-// a button that would be refused.
+// (not the public GET /api/sync/jobs vocabulary), so the page can name the six
+// live states plus failed exactly as the schema does. CanStart, CanDismiss,
+// CanHint and CanCancel are the actions the server would accept right now, so
+// the page never offers a button that would be refused.
 type MuxQueueItem struct {
 	ID         int64  `json:"id"`
 	State      string `json:"state"`
@@ -425,6 +430,19 @@ type MuxQueueItem struct {
 	ErrorMessage string `json:"error_message,omitempty"`
 	CanStart     bool   `json:"can_start"`
 	CanDismiss   bool   `json:"can_dismiss"`
+	// CanHint and CanCancel are the review hand-off: both true exactly on
+	// needs_review, where Start is not offered and Dismiss does not apply.
+	CanHint   bool `json:"can_hint"`
+	CanCancel bool `json:"can_cancel"`
+	// AnchorFilmTimeMS is the report checkpoint the bench should open at (its
+	// film midpoint); 0 when the report has no checkpoints. HintCount and
+	// LastHintMS are the durable hint history the review row shows.
+	AnchorFilmTimeMS int64  `json:"anchor_film_time_ms"`
+	HintCount        int    `json:"hint_count"`
+	LastHintMS       *int64 `json:"last_hint_ms,omitempty"`
+	// ReviewReason is the report's own explanation, absent when the verdict
+	// alone explains the pause.
+	ReviewReason string `json:"review_reason,omitempty"`
 	// Requested is the operator's durable start request: true exactly for a
 	// job a click asked the mux for, false for one an Automatic pass picked up.
 	// It survives a page reload, unlike the page's own optimistic marker.
@@ -477,15 +495,21 @@ func muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
 		ErrorMessage:       job.ErrorMessage,
 		CanStart:           job.Status == store.SyncJobReadyForReview,
 		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
+		CanHint:            job.Status == store.SyncJobNeedsReview,
+		CanCancel:          job.Status == store.SyncJobNeedsReview,
+		AnchorFilmTimeMS:   job.AnchorFilmTimeMS,
+		HintCount:          job.HintCount,
+		LastHintMS:         job.LastHintMS,
+		ReviewReason:       job.ReviewReason,
 		Requested:          job.Requested,
 		UpdatedAt:          job.UpdatedAt,
 	}
 }
 
 // queueStateReason is the sentence a queue row carries. A held row speaks its
-// hold reason, a failed row its recorded error; the live states say what they
-// are doing. A held row with no known code gets a neutral sentence, never the
-// code itself.
+// hold reason, a failed row its recorded error, a review row the verdict it
+// could not confirm; the live states say what they are doing. A held row with
+// no known code gets a neutral sentence, never the code itself.
 func queueStateReason(job store.MuxQueueJob) string {
 	switch job.Status {
 	case store.SyncJobHeld:
@@ -504,6 +528,21 @@ func queueStateReason(job store.MuxQueueJob) string {
 		return "Analysing the track."
 	case store.SyncJobReadyForReview:
 		return "Analysis is ready; start the mux when you want it."
+	case store.SyncJobNeedsReview:
+		// Server-owned: the verdict is the engine's own word for what it could
+		// not confirm, and the operator's action is the hint. The report's
+		// review reason explains the pause when it has one. A row whose report
+		// does not parse carries no verdict, so the sentence drops it rather
+		// than rendering empty parentheses.
+		sentence := "The engine is not confident"
+		if verdict := strings.TrimSpace(job.Verdict); verdict != "" {
+			sentence += " (" + verdict + ")"
+		}
+		sentence += ". Align the donor by ear and submit a hint."
+		if reason := strings.TrimSpace(job.ReviewReason); reason != "" {
+			sentence += " " + reason
+		}
+		return sentence
 	case store.SyncJobMuxing:
 		return "Muxing into the target."
 	}
@@ -650,6 +689,10 @@ func publicStatus(status store.SyncJobStatus) string {
 		// Parked analysis is waiting for the operator, not running: it names
 		// its own state so the queues and the Studio can offer the mux.
 		return StatusReadyForReview
+	case store.SyncJobNeedsReview:
+		// A review pause waits for a hint, like ready_for_review waits for a
+		// click: neither running nor finished, so it keeps its own name.
+		return StatusNeedsReview
 	case store.SyncJobHeld:
 		// A held job is waiting, not finished: it is its own public state and
 		// must never be folded into done or failed.

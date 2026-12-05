@@ -37,8 +37,8 @@ const (
 // The two sentences a local refine can attach to an otherwise queued hint.
 const (
 	// hintClampError is the negative-seek clamp: the playhead and the shift ask
-	// for donor audio before the donor's start, so the seek is clamped to 0 and
-	// the measurement is only as good as the overlap it has.
+	// for an origin before either input's start, so the measurement is withheld —
+	// a lock built on the clamped overlap would report a wrong geometry.
 	hintClampError = "not enough donor audio before this point"
 	// hintNoLockError is a weak or absent peak. The hint still queues: the local
 	// refine is feedback, and the full analysis decides.

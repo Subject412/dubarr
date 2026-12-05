@@ -130,6 +130,18 @@ type Dependencies struct {
 	Logger *slog.Logger
 	// Timeout bounds one ffmpeg invocation; 0 selects DefaultTimeout.
 	Timeout time.Duration
+	// MaxTotalBytes caps the whole cache; Sweep evicts the oldest job dirs
+	// first. 0 selects DefaultMaxTotalBytes.
+	MaxTotalBytes int64
+	// ManifestMaxAge is how old a manifest may be before Sweep removes its
+	// job dir. 0 selects DefaultManifestMaxAge.
+	ManifestMaxAge time.Duration
+	// TmpMaxAge is how old a *.tmp must be before Sweep removes it. 0 selects
+	// DefaultTmpMaxAge.
+	TmpMaxAge time.Duration
+	// LockMaxAge is how old a generation lock may be before it is treated as
+	// a crash leftover. 0 selects DefaultLockMaxAge.
+	LockMaxAge time.Duration
 }
 
 // Manager generates and describes preview samples. One generation runs at a
@@ -144,6 +156,17 @@ type Manager struct {
 	stream   func(ctx context.Context, name string, args ...string) (io.ReadCloser, error)
 	logger   *slog.Logger
 	timeout  time.Duration
+
+	// Sweep limits; New applies the package defaults when unset.
+	maxTotalBytes  int64
+	maxManifestAge time.Duration
+	tmpMaxAge      time.Duration
+	lockMaxAge     time.Duration
+
+	// jobLocks serialises one job's directory between Generate and Sweep, so
+	// a generation is never removed mid-encode. Entries are reference-counted
+	// and dropped when unused; jobLocks and each refs count are guarded by mu.
+	jobLocks map[int64]*jobLock
 
 	// genMu serialises Generate, so the sync test path and Run cannot both
 	// write the same directory.
@@ -176,6 +199,12 @@ func New(deps Dependencies) (*Manager, error) {
 		timeout:  deps.Timeout,
 		pending:  make(map[int64]struct{}),
 		wake:     make(chan struct{}, 1),
+
+		maxTotalBytes:  deps.MaxTotalBytes,
+		maxManifestAge: deps.ManifestMaxAge,
+		tmpMaxAge:      deps.TmpMaxAge,
+		lockMaxAge:     deps.LockMaxAge,
+		jobLocks:       make(map[int64]*jobLock),
 	}
 	if m.ffmpeg == "" {
 		m.ffmpeg = "ffmpeg"
@@ -198,6 +227,18 @@ func New(deps Dependencies) (*Manager, error) {
 	}
 	if m.timeout <= 0 {
 		m.timeout = DefaultTimeout
+	}
+	if m.maxTotalBytes <= 0 {
+		m.maxTotalBytes = DefaultMaxTotalBytes
+	}
+	if m.maxManifestAge <= 0 {
+		m.maxManifestAge = DefaultManifestMaxAge
+	}
+	if m.tmpMaxAge <= 0 {
+		m.tmpMaxAge = DefaultTmpMaxAge
+	}
+	if m.lockMaxAge <= 0 {
+		m.lockMaxAge = DefaultLockMaxAge
 	}
 	return m, nil
 }
@@ -289,6 +330,9 @@ func (m *Manager) Generate(ctx context.Context, jobID int64) error {
 	if m.State(jobID) == StateReady {
 		return nil
 	}
+
+	unlock := m.lockJob(jobID)
+	defer unlock()
 
 	rec, ok, err := m.store.SyncJobByID(ctx, jobID)
 	if err != nil {
@@ -409,19 +453,66 @@ func (m *Manager) Delete(jobID int64) error {
 		}
 	}
 	m.mu.Unlock()
+	unlock := m.lockJob(jobID)
+	defer unlock()
 	if err := os.RemoveAll(m.jobDir(jobID)); err != nil {
 		return fmt.Errorf("preview: delete job %d: %w", jobID, err)
 	}
 	return nil
 }
 
-// State derives the preview state from the cache.
+// jobLock is one job's directory mutex. refs counts the goroutines holding or
+// waiting for it, so the map entry disappears when the job is idle.
+type jobLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockJob returns the release for one job's directory. Generate holds it for
+// the whole generation; Sweep and Delete hold it across a removal, so a
+// generation that starts after a sweep's scan is never deleted mid-encode.
+func (m *Manager) lockJob(jobID int64) func() {
+	m.mu.Lock()
+	lock, ok := m.jobLocks[jobID]
+	if !ok {
+		lock = &jobLock{}
+		m.jobLocks[jobID] = lock
+	}
+	lock.refs++
+	m.mu.Unlock()
+
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		m.mu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(m.jobLocks, jobID)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// lockLive reports whether dir carries a generation lock written within the
+// lock max age. A lock is written once at the start of Generate, so an old
+// lock is a process that died mid-encode.
+func (m *Manager) lockLive(dir string, now time.Time) bool {
+	info, err := os.Stat(filepath.Join(dir, lockFile))
+	if err != nil {
+		return false
+	}
+	return now.Sub(info.ModTime()) < m.lockMaxAge
+}
+
+// State derives the preview state from the cache. A lock older than the max
+// age is a crash leftover, not a running generation, so the manifest or error
+// file decides and the bench may regenerate.
 func (m *Manager) State(jobID int64) PreviewState {
 	if jobID <= 0 {
 		return StateNone
 	}
 	dir := m.jobDir(jobID)
-	if fileExists(filepath.Join(dir, lockFile)) {
+	if m.lockLive(dir, time.Now()) {
 		return StateGenerating
 	}
 	if fileExists(m.manifestPath(jobID, 0)) {

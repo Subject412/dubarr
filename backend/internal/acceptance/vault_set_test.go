@@ -11,7 +11,9 @@ package acceptance
 // transition order so the store/vault contract can be exercised without the
 // unexported package-main closure. The real hook lives in cmd/dubarr/main.go
 // (newVaultHook), and its ordering is pinned by wiring_test.go
-// (TestVaultHookUpgradesTheWholeSet and TestVaultHookRetiresUnsuppliedMembers).
+// (TestVaultHookUpgradesTheWholeSet and TestVaultHookRetiresUnsuppliedMembers),
+// including the compensation order when the first write fails
+// (TestVaultHookSupersedesTheSetWhenTheFirstWriteFails).
 //
 // No media fixture is used: the writer only hashes and copies bytes, and the
 // donor probe is an injected ffprobe seam, so the suite needs no testfiles/ and
@@ -1024,7 +1026,7 @@ func TestVaultSetLifecycle(t *testing.T) {
 		if len(membersC) != 1 || membersC[0].LangISO2 != "pl" {
 			t.Fatalf("new set members = %+v, want Polish only", membersC)
 		}
-		// No mixed set for this title: the one active set is one donor's track.
+		// Set C is not mixed — its only member is one donor's track.
 		listings, err := f.st.ListVaultSetListings(ctx)
 		if err != nil {
 			t.Fatalf("list vault sets: %v", err)

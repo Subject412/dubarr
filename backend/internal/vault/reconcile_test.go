@@ -389,3 +389,98 @@ func TestReconcileReplacementsNeedsAttentionOnIncompleteDetail(t *testing.T) {
 		})
 	}
 }
+
+// TestReconcileReplacementMemberCollisionNeedsAttentionOnce pins the no-retry
+// claim: a prepared row whose forward completion would collide with a member key
+// the target set already owns becomes needs_attention and is not prepared again,
+// so a second boot changes nothing instead of retrying the impossible move
+// forever.
+func TestReconcileReplacementMemberCollisionNeedsAttentionOnce(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes"))
+	before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID: %v", err)
+	}
+	// A pre-0017 legacy row sits outside the member index, so the target set can
+	// already own this key without the seed failing on the partial unique index.
+	if _, err := h.db.DB.Exec(`UPDATE audio_tracks SET set_id = NULL WHERE id = ?`, old.ID); err != nil {
+		t.Fatalf("detach old row: %v", err)
+	}
+	target := h.newEmptySet(t)
+	if _, err := h.db.RecordVaultTrack(h.ctx, store.VaultTrackRecord{
+		VaultMediaID:  before.VaultMediaID,
+		SeasonNumber:  before.SeasonNumber,
+		EpisodeNumber: before.EpisodeNumber,
+		GroupUUID:     target.GroupUUID,
+		LangISO2:      before.LangISO2,
+		Variant:       before.Variant,
+		FilePath:      "Target.pl.mka",
+		SHA256:        "sha-target",
+		Codec:         "eac3",
+		Channels:      "5.1",
+		ChannelCount:  6,
+		SetID:         target.ID,
+	}); err != nil {
+		t.Fatalf("RecordVaultTrack(target member): %v", err)
+	}
+
+	newContent := []byte("new bytes collide with the target member key")
+	if err := os.Chmod(old.Path, 0o600); err != nil {
+		t.Fatalf("unlock final for the simulation: %v", err)
+	}
+	if err := os.WriteFile(old.Path, newContent, 0o600); err != nil {
+		t.Fatalf("write new final: %v", err)
+	}
+	id := h.prepareReplacement(t, old, ".trash/20261130T120000Z-1-old.pl.mka",
+		digestOf(newContent), newSetReplacementDetail(t, 0, target))
+
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("ReconcileReplacements: %v", err)
+	}
+	rec, found := replacementStatus(t, h, id)
+	if !found || rec.Status != store.VaultReplacementNeedsAttention {
+		t.Fatalf("replacement after reconcile = %+v (found %v), want needs_attention", rec, found)
+	}
+	if rec.Detail == "" {
+		t.Error("needs_attention row has no detail for the operator")
+	}
+	firstDetail, firstFinished := rec.Detail, rec.FinishedAt
+
+	// The member did not move and the target key is still owned by its member.
+	track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil {
+		t.Fatalf("VaultTrackByID after reconcile: %v", err)
+	}
+	if track.SetID != 0 || track.GroupUUID != before.GroupUUID || track.SHA256 != old.SHA256 {
+		t.Errorf("track changed by a refused collision completion: %+v", track)
+	}
+	var prepared int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements WHERE status = ?`,
+		string(store.VaultReplacementPrepared)).Scan(&prepared); err != nil {
+		t.Fatalf("count prepared replacements: %v", err)
+	}
+	if prepared != 0 {
+		t.Fatalf("prepared rows = %d, want 0: the collision must not be retried", prepared)
+	}
+
+	// A second boot sees no prepared row, so the terminal classification stays.
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("second ReconcileReplacements: %v", err)
+	}
+	again, found := replacementStatus(t, h, id)
+	if !found || again.Status != store.VaultReplacementNeedsAttention {
+		t.Fatalf("replacement after second reconcile = %+v (found %v), want needs_attention", again, found)
+	}
+	if again.Detail != firstDetail || !again.FinishedAt.Equal(firstFinished) {
+		t.Errorf("second reconcile rewrote the terminal row: detail %q->%q, finished_at %v->%v",
+			firstDetail, again.Detail, firstFinished, again.FinishedAt)
+	}
+	var rows int
+	if err := h.db.DB.QueryRow(`SELECT count(*) FROM vault_replacements`).Scan(&rows); err != nil {
+		t.Fatalf("count replacements: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("vault_replacements rows = %d, want the single classified row", rows)
+	}
+}

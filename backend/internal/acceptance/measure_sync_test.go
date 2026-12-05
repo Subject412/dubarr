@@ -822,7 +822,7 @@ func TestMeasureSyncResources(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("VaultTrackByID(%d) = %v/%v", pol.ID, ok, err)
 	}
-	siblings, err := h.st.SiblingVaultTracks(ctx, polRec.VaultMediaID, polRec.GroupUUID, pol.ID)
+	siblings, err := h.st.SiblingVaultTracks(ctx, polRec.SetID, pol.ID)
 	if err != nil {
 		t.Fatalf("SiblingVaultTracks: %v", err)
 	}

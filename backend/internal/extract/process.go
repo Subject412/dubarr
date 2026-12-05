@@ -158,8 +158,9 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		}
 		got := info.Tracks[0]
 		length, source := w.extractionLength(ctx, out, info)
-		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d probed duration=%v measured=%v from %s",
-			job.ID, out, got.Codec, got.Channels, info.Duration, length, source)
+		bitrate := stagedTrackBitrate(info, got.BitrateBPS, length)
+		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d bitrate=%d probed duration=%v measured=%v from %s",
+			job.ID, out, got.Codec, got.Channels, bitrate, info.Duration, length, source)
 		staged = append(staged, StagedTrack{
 			StreamIndex:  tracks[i].Track.Index,
 			Path:         out,
@@ -167,7 +168,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 			Codec:        got.Codec,
 			Channels:     ChannelLayout(got),
 			ChannelCount: got.Channels,
-			BitrateBPS:   got.BitrateBPS,
+			BitrateBPS:   bitrate,
 			SampleRate:   got.SampleRate,
 			Duration:     stagedTrackDuration(length, source, info),
 		})
@@ -719,6 +720,19 @@ func stagedTrackDuration(length time.Duration, source string, info *probe.MediaI
 		return length
 	}
 	return info.Duration
+}
+
+// stagedTrackBitrate is the bitrate recorded for a staged track. ffprobe reports
+// no stream bitrate for AAC copied out of a raw ADTS elementary stream into
+// Matroska (`aac,N/A`), so a zero falls back to what the staged file itself
+// proves: its own size over the measured span. A zero must not reach the vault,
+// because Transcode Rules treat an unknown value as non-matching and a min/max
+// bitrate rule would silently stop applying (ADR-0010).
+func stagedTrackBitrate(info *probe.MediaInfo, probed int, length time.Duration) int {
+	if probed > 0 || info.Size <= 0 || length <= 0 {
+		return probed
+	}
+	return int(math.Round(float64(info.Size) * 8 / length.Seconds()))
 }
 
 // validateExtraction re-probes an extracted file and checks it against the

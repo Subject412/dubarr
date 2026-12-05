@@ -68,8 +68,7 @@ covered episodes, and the new state is a projection rather than a stored status.
 - A full dub that shares no language with the target still cannot be proven by
   the sync engine and stays refused (`out_of_range`) rather than muxed; that is
   the evidence rule, not a media-type limit.
-- Files written by earlier versions are raw elementary streams (ADTS, FLAC)
-  under a `.mka` name. They are not rewritten and stay readable (#242, ADR-0029).
+- Raw ADTS tracks are stored under a `.mka` extension (#242).
 
 ## [0.9.0] - 2026-11-30
 

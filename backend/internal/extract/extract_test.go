@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -175,6 +176,27 @@ func buildAACMatroskaDonor(t *testing.T, dir, name, lang string, seconds float64
 	if outp, err := exec.Command(mkvmerge, "-o", out, "--quiet",
 		"--language", "0:"+lang, src).CombinedOutput(); err != nil {
 		t.Fatalf("mkvmerge aac donor: %v: %s", err, outp)
+	}
+	return out
+}
+
+// buildFLACMatroskaDonor renders a FLAC track straight into Matroska, giving
+// the raw-FLAC legacy shape (mkvextract writes FLAC header bytes) without a
+// second container.
+func buildFLACMatroskaDonor(t *testing.T, dir, name string, seconds float64, channels int) string {
+	t.Helper()
+	ffmpeg := tool(t, "ffmpeg")
+	out := filepath.Join(dir, name)
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%g", seconds),
+		"-ac", strconv.Itoa(channels),
+		"-c:a", "flac",
+		"-metadata:s:a:0", "language=pol",
+		out,
+	}
+	if outp, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg flac donor: %v: %s", err, outp)
 	}
 	return out
 }
@@ -1230,6 +1252,52 @@ func TestMeasureAudioLengthRawADTSIsExact(t *testing.T) {
 	}
 }
 
+// TestLegacyRawMKAIsStillReadAndMuxed holds the reader-tolerance half of
+// ADR-0029: files written before the wrap existed are raw ADTS or FLAC bytes
+// under a .mka name, and they must stay readable by both ffprobe and mkvmerge.
+// The vault is not rewritten; this proves the old shape still flows through the
+// mux path.
+func TestLegacyRawMKAIsStillReadAndMuxed(t *testing.T) {
+	h := newHarness(t)
+	mkvmerge := tool(t, "mkvmerge")
+	dir := t.TempDir()
+	cases := []struct {
+		name  string
+		codec string
+		donor string
+	}{
+		{"adts", "aac", buildAACMatroskaDonor(t, dir, "Legacy AAC.mkv", "pol", 1, 2)},
+		{"flac", "flac", buildFLACMatroskaDonor(t, dir, "Legacy FLAC.mkv", 1, 2)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := extractRawADTS(t, tc.donor, filepath.Join(dir, tc.name+"-legacy.mka"))
+			info, err := h.worker.prober.Probe(h.ctx, legacy)
+			if err != nil {
+				t.Fatalf("probe legacy .mka: %v", err)
+			}
+			if isMatroskaFormat(info.Format) {
+				t.Fatalf("legacy fixture format = %q, want a raw elementary stream", info.Format)
+			}
+			if len(info.Tracks) != 1 || info.Tracks[0].Codec != tc.codec {
+				t.Fatalf("legacy track = %+v, want one %s track", info.Tracks, tc.codec)
+			}
+
+			target := filepath.Join(dir, tc.name+"-muxed.mkv")
+			if outp, err := exec.Command(mkvmerge, "-o", target, "--quiet", legacy).CombinedOutput(); err != nil {
+				t.Fatalf("mkvmerge legacy .mka: %v: %s", err, outp)
+			}
+			muxed, err := h.worker.prober.Probe(h.ctx, target)
+			if err != nil {
+				t.Fatalf("probe muxed target: %v", err)
+			}
+			if len(muxed.Tracks) != 1 || muxed.Tracks[0].Codec != tc.codec {
+				t.Errorf("muxed track = %+v, want the legacy %s track", muxed.Tracks, tc.codec)
+			}
+		})
+	}
+}
+
 // TestStagedTrackDurationIsTheMeasuredLength is #242 part 1: the vault must
 // record the extraction's measured packet span, not ffprobe's bitrate estimate.
 // Whether the estimate happens to be wrong is ffprobe's business; the
@@ -1458,7 +1526,8 @@ func TestValidateExtractionNamesProbeSourceOnFallback(t *testing.T) {
 
 // TestExtractionOfAACDonorValidates is the end-to-end acceptance test for the
 // happy path: an approved AAC track in a Matroska donor reaches completed, and
-// the staged file is the raw elementary stream mkvextract writes.
+// the staged file is a real Matroska container, not the raw ADTS elementary
+// stream mkvextract writes (ADR-0029).
 func TestExtractionOfAACDonorValidates(t *testing.T) {
 	h := newHarness(t)
 	dir := t.TempDir()
@@ -1485,8 +1554,8 @@ func TestExtractionOfAACDonorValidates(t *testing.T) {
 	if len(info.Tracks) != 1 || info.Tracks[0].Codec != "aac" || info.Tracks[0].Channels != 2 {
 		t.Fatalf("staged track = %+v, want one aac/2ch track", info.Tracks)
 	}
-	if isMatroskaFormat(info.Format) {
-		t.Errorf("staged format = %q, want the raw elementary stream mkvextract writes", info.Format)
+	if !isMatroskaFormat(info.Format) {
+		t.Errorf("staged format = %q, want a real Matroska container", info.Format)
 	}
 }
 
@@ -1527,6 +1596,16 @@ func TestExtractionCopiesNonMatroskaDonorStream(t *testing.T) {
 	if name := filepath.Base(got.Path); !strings.Contains(name, ".und.") {
 		t.Errorf("staged file = %q, want the .und. staged name", name)
 	}
+	// Both extraction paths must reach the vault as real Matroska (ADR-0029):
+	// the ffmpeg copy muxes straight into the container, it does not leave the
+	// donor's MP4 box format in place.
+	stagedInfo, err := h.worker.prober.Probe(h.ctx, got.Path)
+	if err != nil {
+		t.Fatalf("probe staged: %v", err)
+	}
+	if !isMatroskaFormat(stagedInfo.Format) {
+		t.Errorf("staged format = %q, want a real Matroska container", stagedInfo.Format)
+	}
 	if got.Codec != want.Codec || got.ChannelCount != want.Channels {
 		t.Errorf("staged codec/channels = %s/%d, want %s/%d", got.Codec, got.ChannelCount, want.Codec, want.Channels)
 	}
@@ -1540,14 +1619,17 @@ func TestExtractionCopiesNonMatroskaDonorStream(t *testing.T) {
 }
 
 // TestExtractionKeepsMKVExtractForMatroskaDonor pins the branch: a Matroska
-// donor still goes through mkvextract, so a deliberately broken ffmpeg must
-// never be invoked.
+// donor is still extracted by mkvextract, so ffmpeg never reads the donor. It
+// is invoked once per track, but only to wrap the extracted elementary stream
+// in Matroska (ADR-0029).
 func TestExtractionKeepsMKVExtractForMatroskaDonor(t *testing.T) {
 	h := newHarness(t)
-	ffmpeg := filepath.Join(t.TempDir(), "ffmpeg-should-not-run")
-	script := "#!/bin/sh\ntouch \"$0.called\"\nexit 1\n"
+	realFFmpeg := tool(t, "ffmpeg")
+	ffmpeg := filepath.Join(t.TempDir(), "ffmpeg-logging")
+	// Record every invocation, then delegate so the wrap still runs.
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.called\"\nexec " + realFFmpeg + " \"$@\"\n"
 	if err := os.WriteFile(ffmpeg, []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
+		t.Fatalf("write logging ffmpeg: %v", err)
 	}
 	w, err := New(Dependencies{
 		Store:      h.db,
@@ -1568,8 +1650,18 @@ func TestExtractionKeepsMKVExtractForMatroskaDonor(t *testing.T) {
 	if status, msg := h.status(id); status != "completed" || msg != "" {
 		t.Fatalf("status = %q err %q, want completed through mkvextract", status, msg)
 	}
-	if _, err := os.Stat(ffmpeg + ".called"); !os.IsNotExist(err) {
-		t.Fatalf("ffmpeg was invoked for a Matroska donor (marker err = %v)", err)
+
+	calls, err := os.ReadFile(ffmpeg + ".called")
+	if err != nil {
+		t.Fatalf("read ffmpeg calls: %v (expected one Matroska wrap)", err)
+	}
+	for _, call := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if strings.Contains(call, donor) {
+			t.Errorf("ffmpeg read the Matroska donor instead of mkvextract: %s", call)
+		}
+		if !strings.Contains(call, "-c copy") || !strings.Contains(call, "-f matroska") {
+			t.Errorf("ffmpeg call is not a copy-only Matroska wrap: %s", call)
+		}
 	}
 
 	for _, tc := range []struct {
@@ -1652,5 +1744,235 @@ func TestExtractionSkipsMKVTrackCountCheckForNonMatroska(t *testing.T) {
 	}
 	if len(info.Tracks) != 1 || info.Tracks[0].Codec != want.Codec || info.Tracks[0].Channels != want.Channels {
 		t.Fatalf("staged track = %+v, want %s/%d channels", info.Tracks, want.Codec, want.Channels)
+	}
+}
+
+// TestStagedTrackBitrateFallsBackToFileSize is the deterministic half of the
+// #242 wrap regression: ffprobe states no stream bitrate for AAC in Matroska, so
+// a zero must be derived from the file the vault would archive. A positive probe
+// value is never overridden.
+func TestStagedTrackBitrateFallsBackToFileSize(t *testing.T) {
+	cases := []struct {
+		name   string
+		info   *probe.MediaInfo
+		probed int
+		length time.Duration
+		want   int
+	}{
+		{
+			name:   "a probed bitrate wins",
+			info:   &probe.MediaInfo{Size: 80000},
+			probed: 128000,
+			length: 5 * time.Second,
+			want:   128000,
+		},
+		{
+			name:   "an unstated bitrate is derived from the file",
+			info:   &probe.MediaInfo{Size: 75000},
+			length: 5 * time.Second,
+			want:   120000,
+		},
+		{
+			name:   "no size and no span stays unknown",
+			info:   &probe.MediaInfo{},
+			length: 0,
+			want:   0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stagedTrackBitrate(tc.info, tc.probed, tc.length); got != tc.want {
+				t.Errorf("stagedTrackBitrate = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestExtractionRecordsTheSourceBitrateThroughTheWrap guards the metadata a
+// Transcode Rule matches on: wrapping the extracted AAC in Matroska loses the
+// bitrate ffprobe could state for the raw ADTS stream, so the staged track must
+// still carry a non-zero bitrate close to the source, not zero.
+func TestExtractionRecordsTheSourceBitrateThroughTheWrap(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	donor := buildAACMatroskaDonor(t, dir, "AAC Bitrate PL.mkv", "pol", aacFixtureSeconds, 2)
+
+	// The source bitrate is measured from the same raw elementary stream the
+	// extraction stages: its bytes over its packet span. ffprobe's own ADTS
+	// estimate is derived from a duration it gets wrong, so it is not the
+	// reference for "close to the source".
+	raw := extractRawADTS(t, donor, filepath.Join(dir, "source-raw.aac"))
+	rawInfo, err := h.worker.prober.Probe(h.ctx, raw)
+	if err != nil {
+		t.Fatalf("probe raw source: %v", err)
+	}
+	rawLength, ok, err := h.worker.measureAudioLength(h.ctx, raw)
+	if err != nil || !ok {
+		t.Fatalf("measure raw source = (%v, %v, %v), want a packet timeline", rawLength, ok, err)
+	}
+	source := float64(rawInfo.Size) * 8 / rawLength.Seconds()
+
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with vault hook: %v", err)
+	}
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: 0, LangISO2: "pl", Mux: true,
+	}})
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("vault hook got %d tracks, want 1", len(captured))
+	}
+	got := captured[0].BitrateBPS
+	if got <= 0 {
+		t.Fatalf("BitrateBPS = %d, want the source bitrate (ffprobe states none for AAC in Matroska)", got)
+	}
+	if delta := math.Abs(float64(got)-source) / source; delta > 0.05 {
+		t.Errorf("BitrateBPS = %d, want within 5%% of the source %.0f", got, source)
+	}
+	if info, err := w.prober.Probe(h.ctx, captured[0].Path); err == nil && info.Tracks[0].BitrateBPS != 0 {
+		t.Logf("fixture note: ffprobe now states %d for the wrapped track; the fallback was not exercised",
+			info.Tracks[0].BitrateBPS)
+	}
+}
+
+// TestExtractionFailsWhenMatroskaWrapFails pins the wrap's failure path: a
+// failing ffmpeg must fail the job with the wrap's reason, wipe the job
+// directory and leave no raw, partial or staged track behind.
+func TestExtractionFailsWhenMatroskaWrapFails(t *testing.T) {
+	h := newHarness(t)
+	ffmpeg := filepath.Join(t.TempDir(), "ffmpeg-failing")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.called\"\nexit 1\n"
+	if err := os.WriteFile(ffmpeg, []byte(script), 0o700); err != nil {
+		t.Fatalf("write failing ffmpeg: %v", err)
+	}
+	w, err := New(Dependencies{
+		Store:      h.db,
+		Settings:   h.worker.settings,
+		DataDir:    h.data,
+		Prober:     h.worker.prober,
+		FFmpegPath: ffmpeg,
+		Logf:       func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	donor := buildAudioDonor(t, t.TempDir(), "Wrap Fails.mkv",
+		testDonorTrack{lang: "pol", seconds: 1, channels: 1})
+	id := h.seedExtracting(donor)
+
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	status, msg := h.status(id)
+	if status != "failed" {
+		t.Fatalf("status = %q, want failed", status)
+	}
+	if !strings.Contains(msg, "wrap") || !strings.Contains(msg, "in Matroska") {
+		t.Errorf("error = %q, want the Matroska wrap's reason", msg)
+	}
+	if _, err := os.Stat(h.stagingDir(id)); !os.IsNotExist(err) {
+		t.Fatalf("job staging dir present after a failed wrap (stat err = %v)", err)
+	}
+	// The wrapped call ran after mkvextract wrote the raw stream, so the raw
+	// really existed and the cleanup removed it rather than never writing it.
+	calls, err := os.ReadFile(ffmpeg + ".called")
+	if err != nil {
+		t.Fatalf("read ffmpeg calls: %v (expected the wrap to be attempted)", err)
+	}
+	for _, call := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if !strings.Contains(call, ".extracted") || !strings.Contains(call, "-f matroska") {
+			t.Errorf("ffmpeg call is not the wrap of the extracted stream: %s", call)
+		}
+	}
+	assertNoStagingLeftovers(t, filepath.Join(h.work, "extract"))
+}
+
+// TestExtractionRejectsAStagedOutputThatIsNotMatroska covers the container guard
+// ADR-0029 relies on: a "wrap" that leaves the elementary stream in place must
+// fail the job rather than let raw audio reach the vault under a .mka name.
+func TestExtractionRejectsAStagedOutputThatIsNotMatroska(t *testing.T) {
+	h := newHarness(t)
+	ffmpeg := filepath.Join(t.TempDir(), "ffmpeg-copy")
+	// Copy the input to the output, modelling a wrap that did nothing.
+	script := `#!/bin/sh
+src=""
+prev=""
+last=""
+for arg in "$@"; do
+  if [ "$prev" = "-i" ]; then src="$arg"; fi
+  prev="$arg"
+  last="$arg"
+done
+cp "$src" "$last"
+`
+	if err := os.WriteFile(ffmpeg, []byte(script), 0o700); err != nil {
+		t.Fatalf("write copying ffmpeg: %v", err)
+	}
+	w, err := New(Dependencies{
+		Store:      h.db,
+		Settings:   h.worker.settings,
+		DataDir:    h.data,
+		Prober:     h.worker.prober,
+		FFmpegPath: ffmpeg,
+		Logf:       func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+	donor := buildAACMatroskaDonor(t, t.TempDir(), "No Wrap PL.mkv", "pol", aacFixtureSeconds, 2)
+	id := h.seedApproved(donor, []store.ImportTrackSelection{{
+		StreamIndex: 0, LangISO2: "pl", Mux: true,
+	}})
+
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	status, msg := h.status(id)
+	if status != "failed" || !strings.Contains(msg, "not a Matroska container") {
+		t.Fatalf("status = %q err %q, want failed naming the container", status, msg)
+	}
+	if _, err := os.Stat(h.stagingDir(id)); !os.IsNotExist(err) {
+		t.Fatalf("job staging dir present after a container refusal (stat err = %v)", err)
+	}
+	assertNoStagingLeftovers(t, filepath.Join(h.work, "extract"))
+}
+
+// assertNoStagingLeftovers proves a failed job left no partial extraction
+// behind anywhere under the staging root.
+func assertNoStagingLeftovers(t *testing.T, root string) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		for _, suffix := range []string{".mka", ".partial", ".extracted"} {
+			if strings.HasSuffix(entry.Name(), suffix) {
+				t.Errorf("staging leftover %s survives a failed job", path)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk staging root: %v", err)
 	}
 }

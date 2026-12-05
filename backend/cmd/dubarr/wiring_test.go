@@ -515,11 +515,11 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 }
 
 // TestWireExtractRecordsTheMeasuredVaultDuration is #242 part 1's end-to-end
-// acceptance: a raw-ADTS extraction stores its measured packet span in
+// acceptance: a Matroska-donor extraction stores its measured packet span in
 // audio_tracks.duration_ms. Whether ffprobe's estimate is materially wrong is
 // not required; TestStagedTrackDurationPrefersTheMeasuredLength proves the
-// choice deterministically. The vault file is still raw ADTS under a .mka name;
-// that limit is #242 part 2 and unchanged.
+// choice deterministically. The vault file is a real Matroska container
+// (ADR-0029).
 func TestWireExtractRecordsTheMeasuredVaultDuration(t *testing.T) {
 	rig := newExtractRig(t)
 	donorPath := rig.buildWiringAACDonor(t, "Shrek (2001) PL.DUB.mkv")
@@ -553,8 +553,8 @@ func TestWireExtractRecordsTheMeasuredVaultDuration(t *testing.T) {
 
 	path := filepath.Join(rig.vaultDir, filePath)
 	format := ffprobeFormatName(t, path)
-	if !strings.Contains(format, "aac") || strings.Contains(format, "matroska") {
-		t.Fatalf("vault file format = %q, want a raw ADTS stream (the .mka container limit is #242 part 2)", format)
+	if !strings.Contains(format, "matroska") {
+		t.Fatalf("vault file format = %q, want a real Matroska container (ADR-0029)", format)
 	}
 	span := packetSpanMS(t, path)
 	estimate := formatDurationMS(t, path)
@@ -1082,8 +1082,8 @@ func (r *extractRig) buildWiringDonor(t *testing.T, name string, langs ...string
 }
 
 // buildWiringAACDonor renders a 5 s AAC track and muxes it into a Matroska
-// donor under the media root, tagged Polish. The extractor stages it as a raw
-// ADTS elementary stream, the shape #242 part 1 fixes.
+// donor under the media root, tagged Polish. The extractor stages it as a real
+// Matroska container (ADR-0029).
 func (r *extractRig) buildWiringAACDonor(t *testing.T, name string) string {
 	t.Helper()
 	ffmpeg, err := exec.LookPath("ffmpeg")

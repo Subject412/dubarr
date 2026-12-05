@@ -1,14 +1,19 @@
 import { Fragment, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
 import {
   ApiError,
-  api,
   type VaultOrganiseRunFile,
   type VaultPlanFile,
   type VaultPlanResponse,
   type VaultSetConflictItem,
 } from '../lib/api'
-import { useOrganiseApply, useOrganisePreview, useOrganiseRuns, useVault } from '../lib/hooks'
+import {
+  useOrganiseApply,
+  useOrganisePreview,
+  useOrganiseRuns,
+  useVault,
+  useVaultSetAnomalies,
+  useVaultSets,
+} from '../lib/hooks'
 import { createdLabel } from '../lib/vault'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 import { TrackGroups } from '../components/vault/TrackGroups'
@@ -369,16 +374,8 @@ export function VaultPage() {
   // The set listing and its conflict report are read-only annotations: the
   // archive table renders from `/api/vault` either way, so a failed read only
   // drops the set detail instead of taking the page down with it.
-  const vaultSets = useQuery({
-    queryKey: ['vault', 'sets'],
-    queryFn: api.vaultSets,
-    staleTime: 10_000,
-  })
-  const anomalies = useQuery({
-    queryKey: ['vault', 'sets', 'anomalies'],
-    queryFn: api.vaultSetAnomalies,
-    staleTime: 10_000,
-  })
+  const vaultSets = useVaultSets()
+  const anomalies = useVaultSetAnomalies()
 
   const [plan, setPlan] = useState<VaultPlanResponse | null>(null)
   const [previewFailure, setPreviewFailure] = useState<Failure | null>(null)
@@ -751,6 +748,15 @@ export function VaultPage() {
 
       {items.length > 0 && (
         <div className="mt-5">
+          {vaultSets.isError && (
+            <p
+              data-testid="vault-sets-error"
+              role="status"
+              className="mb-2 text-xs text-zinc-500"
+            >
+              Set details unavailable; the archive below is still current.
+            </p>
+          )}
           <TrackGroups items={items} sets={vaultSets.data?.sets} />
         </div>
       )}

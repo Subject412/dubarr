@@ -136,7 +136,7 @@ function SetHeaderRow({
       data-testid={`vault-set-${folder === '' ? 'root' : folder}::${group.key}`}
       className="border-b border-ink-800 bg-ink-950/60"
     >
-      <td colSpan={columns} className="px-4 py-2">
+      <th scope="rowgroup" colSpan={columns} className="px-4 py-2 text-left font-normal">
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={
@@ -171,7 +171,7 @@ function SetHeaderRow({
               : 'A recorded conflict names this set even though its members agree. Re-extract the donor to clean it up.'}
           </p>
         )}
-      </td>
+      </th>
     </tr>
   )
 }

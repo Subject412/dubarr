@@ -104,16 +104,24 @@ const SETS: VaultSetItem[] = [
   set({ id: 5, members: [member({ id: 1 }), member({ id: 2, language: 'en' })] }),
 ]
 
-function vaultFetch(overrides: { sets?: unknown; anomalies?: unknown } = {}) {
+function vaultFetch(
+  overrides: { sets?: unknown; anomalies?: unknown; setsStatus?: number; anomaliesStatus?: number } = {},
+) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.endsWith('/api/vault/organise/runs') && isMethod(init, 'GET')) {
       return jsonResponse({ items: [] })
     }
     if (url.endsWith('/api/vault/sets/anomalies') && isMethod(init, 'GET')) {
+      if (overrides.anomaliesStatus) {
+        return jsonResponse({ error: 'boom' }, overrides.anomaliesStatus)
+      }
       return jsonResponse(overrides.anomalies ?? { conflicts: [], mixed_sets: [] })
     }
     if (url.endsWith('/api/vault/sets') && isMethod(init, 'GET')) {
+      if (overrides.setsStatus) {
+        return jsonResponse({ error: 'boom' }, overrides.setsStatus)
+      }
       return jsonResponse(overrides.sets ?? { sets: SETS, legacy: [member({ id: 4, set_id: null })] })
     }
     if (url.endsWith('/api/vault') && isMethod(init, 'GET')) {
@@ -189,6 +197,10 @@ describe('the vault page grouped by set', () => {
 
     const primary = within(folder).getByTestId('vault-set-Shrek (2001)::5')
     expect(within(primary).getByText('2 members')).toBeInTheDocument()
+    // The header is a row-group header, not a stray data cell.
+    const setHeader = primary.querySelector('th')
+    expect(setHeader).not.toBeNull()
+    expect(setHeader).toHaveAttribute('scope', 'rowgroup')
 
     const other = within(folder).getByTestId('vault-set-Shrek (2001)::6')
     expect(within(other).getByText('Shrek.OTHER.mkv')).toBeInTheDocument()
@@ -251,5 +263,22 @@ describe('the vault page grouped by set', () => {
     expect(fetchMock.mock.calls.some(([, init]) => isMethod(init as RequestInit, 'POST'))).toBe(
       false,
     )
+  })
+
+  it('keeps the vault rows when the set reads fail, with one-line notices', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('fetch', vaultFetch({ setsStatus: 500, anomaliesStatus: 500 }))
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    // The archive itself still renders every row.
+    const folder = await screen.findByTestId('vault-group-Shrek (2001)')
+    await user.click(within(folder).getByRole('button'))
+    expect(within(folder).getAllByTestId(/^vault-item-/)).toHaveLength(4)
+
+    // The failure is named once, not silently swallowed into `Set #N`.
+    expect(screen.getByTestId('vault-sets-error')).toHaveTextContent(
+      'Set details unavailable; the archive below is still current.',
+    )
+    expect(screen.queryByTestId('vault-set-anomalies')).toBeNull()
   })
 })

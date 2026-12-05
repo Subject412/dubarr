@@ -1763,7 +1763,9 @@ describe('whole-set upgrade preview (#262)', () => {
     const missing = within(panel).getByTestId('upgrade-missing')
     expect(within(missing).getByText(/does not supply en\/standard/)).toBeInTheDocument()
     expect(within(missing).getByText(/partial donor/)).toBeInTheDocument()
-    expect(within(panel).getByTestId('upgrade-member-42')).toHaveTextContent('Retire to Trash')
+    expect(within(panel).getByTestId('upgrade-member-42')).toHaveTextContent(
+      'Retire to Trash — only if you replace',
+    )
 
     const keep = within(panel).getByRole('button', { name: 'Keep the current set' })
     expect(

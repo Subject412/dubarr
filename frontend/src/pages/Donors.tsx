@@ -1185,7 +1185,11 @@ function DonorRow({
                                   {proposal ? (
                                     <Badge tone="accent">Replace</Badge>
                                   ) : (
-                                    <Badge tone="warning">Retire to Trash</Badge>
+                                    <Badge tone="warning">
+                                      {upgradePartial
+                                        ? 'Retire to Trash — only if you replace'
+                                        : 'Retire to Trash'}
+                                    </Badge>
                                   )}
                                 </td>
                               </tr>

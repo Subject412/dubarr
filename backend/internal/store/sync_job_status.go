@@ -23,9 +23,16 @@ const (
 	SyncJobHeld SyncJobStatus = "held"
 	// SyncJobAnalyzing means the worker owns the row. A claim-time gate
 	// recheck returns it to the projection (-> held); a recorded report parks
-	// it for the mux (-> ready_for_review); an analysis, encoder or verdict
-	// error is terminal (-> failed).
+	// it for the mux (-> ready_for_review); an unmuxable report with a usable
+	// offset parks it for a human hint (-> needs_review); an analysis, encoder
+	// or verdict error is terminal (-> failed).
 	SyncJobAnalyzing SyncJobStatus = "analyzing"
+	// SyncJobNeedsReview is the non-terminal review pause (ADR-0030): the
+	// engine could not trust its report but has a best-effort offset, so the
+	// operator may submit a hint (-> queued, atomic with the hint insert) or
+	// dismiss the job (-> cancelled). It is never terminal, so history excludes
+	// it and the Mux Queue owns it.
+	SyncJobNeedsReview SyncJobStatus = "needs_review"
 	// SyncJobReadyForReview holds a recorded, muxable report. Starting the mux
 	// (an operator request in Manual mode, or Automatic) moves it to muxing.
 	SyncJobReadyForReview SyncJobStatus = "ready_for_review"
@@ -50,6 +57,7 @@ var syncJobStatusOrder = []SyncJobStatus{
 	SyncJobQueued,
 	SyncJobHeld,
 	SyncJobAnalyzing,
+	SyncJobNeedsReview,
 	SyncJobReadyForReview,
 	SyncJobMuxing,
 	SyncJobCompleted,
@@ -66,8 +74,10 @@ var syncJobTransitions = map[SyncJobStatus][]SyncJobStatus{
 	SyncJobQueued: {SyncJobAnalyzing, SyncJobCancelled},
 	// The eligibility projection releases; rejection withdraws the intent.
 	SyncJobHeld: {SyncJobQueued, SyncJobCancelled},
-	// Gate recheck, recorded report, or a terminal error.
-	SyncJobAnalyzing: {SyncJobHeld, SyncJobReadyForReview, SyncJobFailed},
+	// Gate recheck, recorded report, a review park, or a terminal error.
+	SyncJobAnalyzing: {SyncJobHeld, SyncJobReadyForReview, SyncJobNeedsReview, SyncJobFailed},
+	// Hint submitted, or the operator dismisses the job.
+	SyncJobNeedsReview: {SyncJobQueued, SyncJobCancelled},
 	// Start mux: an operator request in Manual mode, or Automatic.
 	SyncJobReadyForReview: {SyncJobMuxing},
 	// Gate recheck, publish, mux error, or a changed target (ADR-0018).

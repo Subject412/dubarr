@@ -389,6 +389,158 @@ func TestRecordSyncJobReportAndFailIsAtomic(t *testing.T) {
 	}
 }
 
+// TestRecordSyncJobReportAndNeedsReviewIsAtomic covers the review park
+// (ADR-0030): the report and analyzing -> needs_review commit together, the
+// verdict/review_reason stay the only reason (error_message is cleared, never
+// written), and a row that is no longer analyzing gains neither write.
+func TestRecordSyncJobReportAndNeedsReviewIsAtomic(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET error_message = 'previous attempt' WHERE id = ?`, jobID); err != nil {
+		t.Fatalf("seed error_message: %v", err)
+	}
+	report := map[string]any{
+		"verdict": "unreliable", "precision_ms": 4.5,
+		"review_reason": "the cut was not confident",
+		"checkpoints": []any{map[string]any{
+			"slice_start_sec": 100.0, "slice_len_sec": 20.0,
+			"offset_ms": -340.0, "match_z": 3.2, "correlation_quality": 0.4,
+		}},
+	}
+	moved, err := st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "same_lang_reference", -340,
+		report, "windows", "")
+	if err != nil || !moved {
+		t.Fatalf("RecordSyncJobReportAndNeedsReview = %v/%v, want true/nil", moved, err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobNeedsReview {
+		t.Fatalf("status = %q, want %q", rec.Status, SyncJobNeedsReview)
+	}
+	if rec.ErrorMessage != "" {
+		t.Errorf("error_message = %q, want cleared: the report is the reason", rec.ErrorMessage)
+	}
+	if rec.SyncMethod != "same_lang_reference" || rec.CalculatedOffsetMS != -340 ||
+		rec.AnalysisSource != "windows" ||
+		!strings.Contains(rec.CheckpointsJSON, `"verdict":"unreliable"`) ||
+		!strings.Contains(rec.CheckpointsJSON, `"review_reason":"the cut was not confident"`) {
+		t.Errorf("review row = %+v, want the recorded report", rec)
+	}
+
+	// needs_review is not a declared source for itself: a second park is
+	// refused and leaves the first report and its cleared error untouched.
+	moved, err = st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "lowpass_fallback", 999,
+		map[string]any{"verdict": "out_of_range"}, "full", "fallback")
+	if err != nil || moved {
+		t.Fatalf("second park = %v/%v, want false/nil", moved, err)
+	}
+	after, _, err := st.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after refusal: %v", err)
+	}
+	if after.Status != SyncJobNeedsReview || after.SyncMethod != rec.SyncMethod ||
+		after.CalculatedOffsetMS != rec.CalculatedOffsetMS ||
+		after.CheckpointsJSON != rec.CheckpointsJSON || after.ErrorMessage != "" {
+		t.Errorf("refused review row changed: before %+v, after %+v", rec, after)
+	}
+
+	// A queued row is the crash-shaped refusal: neither the report nor the
+	// status is written.
+	queuedID := insertJobInStatus(t, st, SyncJobQueued)
+	before, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID before refusal: %v", err)
+	}
+	moved, err = st.RecordSyncJobReportAndNeedsReview(ctx, queuedID, "same_lang_reference", 999,
+		map[string]any{"verdict": "unreliable"}, "windows", "")
+	if err != nil || moved {
+		t.Fatalf("park of a queued row = %v/%v, want false/nil", moved, err)
+	}
+	queuedAfter, _, err := st.SyncJobByID(ctx, queuedID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after queued refusal: %v", err)
+	}
+	if queuedAfter.Status != SyncJobQueued || queuedAfter.SyncMethod != "" ||
+		queuedAfter.CalculatedOffsetMS != 0 || queuedAfter.ErrorMessage != "" ||
+		queuedAfter.CheckpointsJSON != before.CheckpointsJSON {
+		t.Errorf("refused queued row changed: before %+v, after %+v", before, queuedAfter)
+	}
+}
+
+// TestNeedsReviewParkClearsMuxRequest follows the requeue path (muxing ->
+// queued -> analyzing) into review and pins that a stale start request does not
+// survive: the marker is cleared by the park itself, so the queue reports
+// requested:false and an un-hinted manual ready_for_review cannot auto-mux.
+func TestNeedsReviewParkClearsMuxRequest(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobMuxing)
+	if _, err := st.DB.Exec(`
+		UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP,
+		       error_message = 'mux stopped' WHERE id = ?`, jobID); err != nil {
+		t.Fatalf("seed the request marker: %v", err)
+	}
+	if moved, err := st.RequeueSyncJob(ctx, jobID); err != nil || !moved {
+		t.Fatalf("RequeueSyncJob = %v/%v, want true/nil", moved, err)
+	}
+	if moved, err := st.ClaimSyncJob(ctx, jobID); err != nil || !moved {
+		t.Fatalf("ClaimSyncJob = %v/%v, want true/nil", moved, err)
+	}
+	// Requeue/claim do not own the marker: it is still there when review starts.
+	_, muxRequested := syncJobMarkers(t, st, jobID)
+	if !muxRequested.Valid {
+		t.Fatal("the seeded mux_requested_at vanished before the review park")
+	}
+
+	moved, err := st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "same_lang_reference", -200,
+		map[string]any{"verdict": "unreliable", "checkpoints": []any{}},
+		"windows", "")
+	if err != nil || !moved {
+		t.Fatalf("RecordSyncJobReportAndNeedsReview = %v/%v, want true/nil", moved, err)
+	}
+	rec := mustJob(t, st, jobID)
+	if rec.Status != SyncJobNeedsReview {
+		t.Fatalf("status = %q, want needs_review", rec.Status)
+	}
+	_, muxRequested = syncJobMarkers(t, st, jobID)
+	if muxRequested.Valid {
+		t.Errorf("mux_requested_at = %q after the review park, want NULL", muxRequested.String)
+	}
+	if rec.MuxRequestedAt != "" {
+		t.Errorf("SyncJobRecord.MuxRequestedAt = %q, want empty", rec.MuxRequestedAt)
+	}
+
+	jobs, err := st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs: %v", err)
+	}
+	for _, job := range jobs {
+		if job.ID != jobID {
+			continue
+		}
+		if job.Requested || job.MuxRequestedAt != "" {
+			t.Errorf("queue row = requested %v marker %q, want false/empty",
+				job.Requested, job.MuxRequestedAt)
+		}
+		return
+	}
+	t.Fatalf("review job %d is missing from the queue", jobID)
+}
+
 // TestSyncJobAnalysisSourceMigrationOnPopulatedDB applies 0007 to a database
 // that stopped at 0006 and already holds a job: the ALTER TABLE runs over data,
 // and the existing row simply has no analysis mode.
@@ -944,6 +1096,7 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 	}{
 		{SyncJobQueued, true},
 		{SyncJobHeld, true},
+		{SyncJobNeedsReview, true},
 		{SyncJobAnalyzing, false},
 		{SyncJobReadyForReview, false},
 		{SyncJobMuxing, false},
@@ -980,8 +1133,9 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 }
 
 // TestCancelSyncJobsByOriginLeavesCompletedRows is rejection's half of the
-// slice: every queued|held job created by the queue row is cancelled, a
-// finished or running job is left alone, and another row's jobs never move.
+// slice: every queued, held or needs_review job created by the queue row is
+// cancelled, a finished or running job is left alone, and another row's jobs
+// never move.
 func TestCancelSyncJobsByOriginLeavesCompletedRows(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(dir)
@@ -1012,6 +1166,7 @@ func TestCancelSyncJobsByOriginLeavesCompletedRows(t *testing.T) {
 	}
 	held := newJob(origin, SyncJobHeld)
 	queued := newJob(origin, SyncJobQueued)
+	review := newJob(origin, SyncJobNeedsReview)
 	completed := newJob(origin, SyncJobCompleted)
 	analyzing := newJob(origin, SyncJobAnalyzing)
 	unrelated := newJob(otherOrigin, SyncJobHeld)
@@ -1020,10 +1175,10 @@ func TestCancelSyncJobsByOriginLeavesCompletedRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CancelSyncJobsByOrigin: %v", err)
 	}
-	if n != 2 {
-		t.Fatalf("cancelled = %d, want 2 (held + queued)", n)
+	if n != 3 {
+		t.Fatalf("cancelled = %d, want 3 (held + queued + needs_review)", n)
 	}
-	for _, id := range []int64{held.ID, queued.ID} {
+	for _, id := range []int64{held.ID, queued.ID, review.ID} {
 		got := mustJob(t, st, id)
 		if got.Status != SyncJobCancelled || got.HeldReason != CancelReasonRejection {
 			t.Errorf("job %d = status %q reason %q, want cancelled/cancelled_by_rejection",
@@ -1046,6 +1201,72 @@ func TestCancelSyncJobsByOriginLeavesCompletedRows(t *testing.T) {
 	}
 	if _, err := st.CancelSyncJobsByOrigin(ctx, 0, CancelReasonRejection); err == nil {
 		t.Error("CancelSyncJobsByOrigin accepted a zero queue id")
+	}
+}
+
+// TestOriginHasLiveSyncJobIncludesNeedsReview pins approve's idempotence: a
+// review row is still live (a hint can queue it again), so a retried approval
+// must not breed a second job for the same queue row. Terminal rows are not
+// live, and another origin never answers for this one.
+func TestOriginHasLiveSyncJobIncludesNeedsReview(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	instanceID := insertArrInstance(t, st)
+	trackID := insertVaultTrack(t, st, dir, "shrek")
+	cacheID := insertArrCacheRow(t, st, instanceID, 1, "Shrek", "/media/movies", `[]`,
+		filepath.Join(dir, "Shrek.mkv"))
+
+	for _, tc := range []struct {
+		status SyncJobStatus
+		live   bool
+	}{
+		{SyncJobQueued, true},
+		{SyncJobHeld, true},
+		{SyncJobAnalyzing, true},
+		{SyncJobNeedsReview, true},
+		{SyncJobReadyForReview, true},
+		{SyncJobMuxing, true},
+		{SyncJobCompleted, false},
+		{SyncJobFailed, false},
+		{SyncJobCancelled, false},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			origin := insertApprovalQueueRow(t, st, dir, "Shrek."+string(tc.status)+".mkv")
+			rec, err := st.CreateSyncJob(ctx, SyncJobCreate{
+				VaultTrackID: trackID, TargetLibraryCacheID: cacheID,
+				TargetVideoPath: filepath.Join(dir, "Shrek.mkv"), TargetLangISO2: "pl",
+				OriginQueueID: &origin,
+			})
+			if err != nil {
+				t.Fatalf("CreateSyncJob: %v", err)
+			}
+			setJobStatus(t, st, rec.ID, tc.status)
+			live, err := st.OriginHasLiveSyncJob(ctx, origin)
+			if err != nil {
+				t.Fatalf("OriginHasLiveSyncJob: %v", err)
+			}
+			if live != tc.live {
+				t.Fatalf("OriginHasLiveSyncJob(%q) = %v, want %v", tc.status, live, tc.live)
+			}
+			if live {
+				other, err := st.OriginHasLiveSyncJob(ctx, origin+1000)
+				if err != nil {
+					t.Fatalf("OriginHasLiveSyncJob(other): %v", err)
+				}
+				if other {
+					t.Errorf("another origin answered live for a %q job", tc.status)
+				}
+			}
+		})
+	}
+	if _, err := st.OriginHasLiveSyncJob(ctx, 0); err == nil {
+		t.Error("OriginHasLiveSyncJob accepted a zero queue id")
 	}
 }
 

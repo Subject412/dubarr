@@ -451,7 +451,9 @@ func (w *Writer) checkMemberFree(ctx context.Context, req Request, iso2 string) 
 // (ADR-0015): identity is verified against the stored row, the destination is
 // the stored path, the old file is hard-linked into the Vault Trash before the
 // atomic rename, and one vault_replacements row records both digests. The row
-// keeps its id, media, language, variant and group.
+// keeps its id, media, language and variant; a set move rewrites set_id and
+// group_uuid from the target set, so the member never claims the old donor's
+// group.
 func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, staged string, size int64, iso2, iso3 string) (*Entry, error) {
 	old, found, err := w.store.VaultTrackByID(ctx, req.ReplaceTrackID)
 	if err != nil {
@@ -585,6 +587,17 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		if newGroupUUID != "" && newGroupUUID != set.GroupUUID {
 			return nil, fmt.Errorf("%w: target set %d carries group %q, not %q",
 				ErrInvalidRequest, newSetID, set.GroupUUID, newGroupUUID)
+		}
+		// The target must share the row's scope, not just its media: a set for
+		// the right media but another episode would let the UPDATE overwrite
+		// the destination and then fail completion, which reconciliation would
+		// record as a false "track changed". Refuse before the audit, link and
+		// rename; CompleteVaultReplacement repeats the scope guard in SQL.
+		if set.VaultMediaID != old.VaultMediaID ||
+			!sameOptionalInt(set.SeasonNumber, old.SeasonNumber) ||
+			!sameOptionalInt(set.EpisodeNumber, old.EpisodeNumber) {
+			return nil, fmt.Errorf("%w: set %d is scoped to another title or episode",
+				store.ErrVaultReplacementTargetSet, set.ID)
 		}
 		// The set owns its group: a member must carry the same group_uuid or it
 		// would claim a sibling relationship the set does not have.

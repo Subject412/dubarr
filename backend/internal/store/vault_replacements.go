@@ -481,17 +481,43 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 	}
 	if affected != 1 {
 		if update.NewSetID > 0 {
-			var state string
-			err := tx.QueryRowContext(ctx,
-				`SELECT state FROM vault_sets WHERE id = ?`, update.NewSetID).Scan(&state)
+			// Re-read the target's scope as well as its state: a set for the
+			// right media but another episode matched zero rows through the
+			// SQL guard, and calling that a changed track would hide the real
+			// refusal from reconciliation.
+			var (
+				state    string
+				mismatch int
+			)
+			err := tx.QueryRowContext(ctx, `
+				SELECT s.state,
+				       (s.vault_media_id <> t.vault_media_id
+				        OR COALESCE(s.season_number, -1) <> COALESCE(t.season_number, -1)
+				        OR COALESCE(s.episode_number, -1) <> COALESCE(t.episode_number, -1))
+				  FROM vault_sets s
+				  JOIN audio_tracks t ON t.id = ?
+				 WHERE s.id = ?`, update.TrackID, update.NewSetID).
+				Scan(&state, &mismatch)
 			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("%w: set %d does not exist", ErrVaultReplacementTargetSet, update.NewSetID)
+				var exists int
+				switch qerr := tx.QueryRowContext(ctx,
+					`SELECT 1 FROM vault_sets WHERE id = ?`, update.NewSetID).Scan(&exists); {
+				case errors.Is(qerr, sql.ErrNoRows):
+					return fmt.Errorf("%w: set %d does not exist", ErrVaultReplacementTargetSet, update.NewSetID)
+				case qerr != nil:
+					return fmt.Errorf("store: read target vault set %d: %w", update.NewSetID, qerr)
+				}
+				return fmt.Errorf("%w: track %d", ErrVaultTrackChanged, update.TrackID)
 			}
 			if err != nil {
 				return fmt.Errorf("store: read target vault set %d: %w", update.NewSetID, err)
 			}
 			if !VaultSetAcceptsMembers(VaultSetState(state)) {
 				return fmt.Errorf("%w: set %d is %s", ErrVaultReplacementTargetSet, update.NewSetID, state)
+			}
+			if mismatch != 0 {
+				return fmt.Errorf("%w: set %d is scoped to another title or episode",
+					ErrVaultReplacementTargetSet, update.NewSetID)
 			}
 		}
 		return fmt.Errorf("%w: track %d", ErrVaultTrackChanged, update.TrackID)

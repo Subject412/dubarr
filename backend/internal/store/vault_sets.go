@@ -397,6 +397,19 @@ func (s *Store) ListVaultSets(ctx context.Context) ([]VaultSetRecord, error) {
 // It is the member view an upgrade preview and the vault listing group by; a
 // legacy row (set_id NULL) is never returned.
 func (s *Store) VaultSetMembers(ctx context.Context, setID int64) ([]VaultTrackRecord, error) {
+	return s.vaultMemberRows(ctx, "set_id = ?", setID)
+}
+
+// ListLegacyVaultTracks returns the pre-0017 rows with no set, oldest first.
+// The report shows them as a distinct legacy group: they are never an invented
+// set, a reference, a reuse target or an upgrade target. Read-only.
+func (s *Store) ListLegacyVaultTracks(ctx context.Context) ([]VaultTrackRecord, error) {
+	return s.vaultMemberRows(ctx, "set_id IS NULL")
+}
+
+// vaultMemberRows is the one read behind VaultSetMembers and the legacy group
+// listing. where is a fixed predicate (never caller text) and args bind it.
+func (s *Store) vaultMemberRows(ctx context.Context, where string, args ...any) ([]VaultTrackRecord, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id, vault_media_id, season_number, episode_number, group_uuid,
 		       lang_iso2, COALESCE(lang_iso3, ''), variant, is_original_lang,
@@ -405,9 +418,9 @@ func (s *Store) VaultSetMembers(ctx context.Context, setID int64) ([]VaultTrackR
 		       COALESCE(source_fps, 0), COALESCE(duration_ms, 0),
 		       COALESCE(source_release_name, ''), COALESCE(notes, ''),
 		       COALESCE(import_queue_id, 0), COALESCE(set_id, 0)
-		FROM audio_tracks WHERE set_id = ? ORDER BY id`, setID)
+		FROM audio_tracks WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: list members of vault set %d: %w", setID, err)
+		return nil, fmt.Errorf("store: list vault member rows (%s): %w", where, err)
 	}
 	defer rows.Close()
 
@@ -422,7 +435,7 @@ func (s *Store) VaultSetMembers(ctx context.Context, setID int64) ([]VaultTrackR
 			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
 			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
 			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID); err != nil {
-			return nil, fmt.Errorf("store: scan member of vault set %d: %w", setID, err)
+			return nil, fmt.Errorf("store: scan vault member row (%s): %w", where, err)
 		}
 		if season.Valid {
 			v := int(season.Int64)
@@ -435,7 +448,164 @@ func (s *Store) VaultSetMembers(ctx context.Context, setID int64) ([]VaultTrackR
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: iterate members of vault set %d: %w", setID, err)
+		return nil, fmt.Errorf("store: iterate vault member rows (%s): %w", where, err)
+	}
+	return out, nil
+}
+
+// vaultSetMixDimensions names the five donor dimensions the report compares, in
+// declaration order. It is the report's vocabulary, not a lifecycle constant.
+var vaultSetMixDimensions = []string{
+	"import_queue_id",
+	"source_release_name",
+	"vault_media_id",
+	"season_number",
+	"episode_number",
+}
+
+// VaultSetMixedDimensions returns, in declaration order, the dimensions on
+// which a set's attached members disagree: the donor job, the donor release,
+// the title, the season and the episode. An empty result is the quiet case —
+// every member is the same donor's track. Season and episode compare like the
+// migration's COALESCE(..., -1) predicate, so a nil season differs from season
+// zero while nil matches nil. It is a pure read: nothing is rewritten.
+func VaultSetMixedDimensions(members []VaultTrackRecord) []string {
+	if len(members) < 2 {
+		return nil
+	}
+	first := members[0]
+	var mixed []string
+	for _, dimension := range vaultSetMixDimensions {
+		for _, member := range members[1:] {
+			if vaultMemberDimensionDiffers(dimension, first, member) {
+				mixed = append(mixed, dimension)
+				break
+			}
+		}
+	}
+	return mixed
+}
+
+// vaultMemberDimensionDiffers compares one named donor dimension.
+func vaultMemberDimensionDiffers(dimension string, a, b VaultTrackRecord) bool {
+	switch dimension {
+	case "import_queue_id":
+		return a.ImportQueueID != b.ImportQueueID
+	case "source_release_name":
+		return a.SourceReleaseName != b.SourceReleaseName
+	case "vault_media_id":
+		return a.VaultMediaID != b.VaultMediaID
+	case "season_number":
+		return !sameOptionalInt(a.SeasonNumber, b.SeasonNumber)
+	case "episode_number":
+		return !sameOptionalInt(a.EpisodeNumber, b.EpisodeNumber)
+	default:
+		return false
+	}
+}
+
+// sameOptionalInt compares nullable season/episode values, keeping nil distinct
+// from 0 (the database's COALESCE(x, -1) semantics).
+func sameOptionalInt(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// VaultSetListing is one set with its attached members and the dimensions on
+// which those members disagree. It is the read-only shape the set and anomaly
+// reports render; an empty MixedDimensions is a clean set.
+type VaultSetListing struct {
+	Set             VaultSetRecord
+	Members         []VaultTrackRecord
+	MixedDimensions []string
+}
+
+// ListVaultSetListings returns every set with its members and mixed
+// computation, ordered by media and episode like ListVaultSets. It performs no
+// writes.
+func (s *Store) ListVaultSetListings(ctx context.Context) ([]VaultSetListing, error) {
+	sets, err := s.ListVaultSets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VaultSetListing, 0, len(sets))
+	for _, set := range sets {
+		members, err := s.VaultSetMembers(ctx, set.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, VaultSetListing{
+			Set:             set,
+			Members:         members,
+			MixedDimensions: VaultSetMixedDimensions(members),
+		})
+	}
+	return out, nil
+}
+
+// VaultSetConflictRecord is one row of vault_set_conflicts with the file path
+// its track still holds. FilePath is empty when the conflict names no track
+// (mixed_group, legacy_set) or the track has been deleted; TrackID 0 means the
+// same. Nothing here is resolved or rewritten by a read.
+type VaultSetConflictRecord struct {
+	ID            int64
+	Kind          string
+	VaultMediaID  int64
+	SeasonNumber  *int
+	EpisodeNumber *int
+	LangISO2      string
+	Variant       string
+	GroupUUID     string
+	TrackID       int64
+	Detail        string
+	DetectedAt    string
+	ResolvedAt    string
+	FilePath      string
+}
+
+// ListVaultSetConflicts returns the recorded set anomalies, ordered by kind and
+// id, each joined to the path its track still holds. ResolvedAt is exposed so a
+// report can distinguish history from a live anomaly; the read writes nothing.
+func (s *Store) ListVaultSetConflicts(ctx context.Context) ([]VaultSetConflictRecord, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT c.id, c.kind, c.vault_media_id, c.season_number, c.episode_number,
+		       COALESCE(c.lang_iso2, ''), COALESCE(c.variant, ''),
+		       COALESCE(c.group_uuid, ''), COALESCE(c.track_id, 0),
+		       COALESCE(c.detail, ''), COALESCE(CAST(c.detected_at AS TEXT), ''),
+		       COALESCE(CAST(c.resolved_at AS TEXT), ''), COALESCE(t.file_path, '')
+		  FROM vault_set_conflicts c
+		  LEFT JOIN audio_tracks t ON t.id = c.track_id
+		 ORDER BY c.kind, c.id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list vault set conflicts: %w", err)
+	}
+	defer rows.Close()
+
+	out := []VaultSetConflictRecord{}
+	for rows.Next() {
+		var (
+			rec             VaultSetConflictRecord
+			season, episode sql.NullInt64
+		)
+		if err := rows.Scan(&rec.ID, &rec.Kind, &rec.VaultMediaID, &season, &episode,
+			&rec.LangISO2, &rec.Variant, &rec.GroupUUID, &rec.TrackID, &rec.Detail,
+			&rec.DetectedAt, &rec.ResolvedAt, &rec.FilePath); err != nil {
+			return nil, fmt.Errorf("store: scan vault set conflict: %w", err)
+		}
+		if season.Valid {
+			v := int(season.Int64)
+			rec.SeasonNumber = &v
+		}
+		if episode.Valid {
+			v := int(episode.Int64)
+			rec.EpisodeNumber = &v
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate vault set conflicts: %w", err)
 	}
 	return out, nil
 }

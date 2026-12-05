@@ -47,6 +47,8 @@ type Service struct {
 // RegisterRoutes mounts:
 //
 //	GET  /api/vault                     archived audio tracks, newest first, read-only
+//	GET  /api/vault/sets                sets with members, state, donor label and mixed flag
+//	GET  /api/vault/sets/anomalies      recorded conflicts plus computed mixed sets
 //	POST /api/vault/organise/preview    plan a rename; writes nothing
 //	POST /api/vault/organise/apply      apply a previewed plan, all-or-nothing
 //	GET  /api/vault/organise/runs       audit history
@@ -66,6 +68,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		return svc.requireAdmin(h)
 	}
 	mux.Handle("GET /api/vault", admin(svc.handleList))
+	mux.Handle("GET /api/vault/sets", admin(svc.handleListSets))
+	mux.Handle("GET /api/vault/sets/anomalies", admin(svc.handleSetAnomalies))
 	mux.Handle("POST /api/vault/organise/preview", admin(svc.handleOrganisePreview))
 	mux.Handle("POST /api/vault/organise/apply", admin(svc.handleOrganiseApply))
 	mux.Handle("GET /api/vault/organise/runs", admin(svc.handleOrganiseRuns))
@@ -314,6 +318,219 @@ func fileSize(path string) (int64, bool) {
 		return 0, false
 	}
 	return info.Size(), true
+}
+
+// VaultSetMemberItem is one member row of a set, or one detached pre-0017 row
+// in the legacy group. SetID is null for a legacy row: the report never invents
+// a set for it. Path uses the vault listing's spelling (vault-relative, or the
+// legacy absolute path when it has no relative form).
+type VaultSetMemberItem struct {
+	ID                int64  `json:"id"`
+	SetID             *int64 `json:"set_id"`
+	VaultMediaID      int64  `json:"vault_media_id"`
+	SeasonNumber      *int   `json:"season_number"`
+	EpisodeNumber     *int   `json:"episode_number"`
+	GroupUUID         string `json:"group_uuid"`
+	Language          string `json:"language"`
+	Variant           string `json:"variant"`
+	ImportQueueID     int64  `json:"import_queue_id"`
+	SourceReleaseName string `json:"source_release_name"`
+	Path              string `json:"path"`
+	SHA256            string `json:"sha256"`
+}
+
+// VaultSetItem is one Vault Set with its members and the dimensions on which
+// those members disagree. State is exposed so a needs_attention title/episode
+// crossing is visible; Mixed is true exactly when MixedDimensions is non-empty.
+type VaultSetItem struct {
+	ID              int64                `json:"id"`
+	GroupUUID       string               `json:"group_uuid"`
+	VaultMediaID    int64                `json:"vault_media_id"`
+	SeasonNumber    *int                 `json:"season_number"`
+	EpisodeNumber   *int                 `json:"episode_number"`
+	State           string               `json:"state"`
+	Detail          string               `json:"detail,omitempty"`
+	ImportQueueID   int64                `json:"import_queue_id"`
+	DonorLabel      string               `json:"donor_label"`
+	CreatedAt       string               `json:"created_at"`
+	RetiredAt       string               `json:"retired_at,omitempty"`
+	Mixed           bool                 `json:"mixed"`
+	MixedDimensions []string             `json:"mixed_dimensions"`
+	Members         []VaultSetMemberItem `json:"members"`
+}
+
+type VaultSetsResponse struct {
+	Sets   []VaultSetItem       `json:"sets"`
+	Legacy []VaultSetMemberItem `json:"legacy"`
+}
+
+// VaultSetConflictItem is one recorded vault_set_conflicts row with the path
+// its track still holds. TrackID and Path are null/empty when the conflict
+// names no track (mixed_group, legacy_set) or the track has been deleted.
+type VaultSetConflictItem struct {
+	ID            int64  `json:"id"`
+	Kind          string `json:"kind"`
+	VaultMediaID  int64  `json:"vault_media_id"`
+	SeasonNumber  *int   `json:"season_number"`
+	EpisodeNumber *int   `json:"episode_number"`
+	Language      string `json:"language"`
+	Variant       string `json:"variant"`
+	GroupUUID     string `json:"group_uuid"`
+	TrackID       *int64 `json:"track_id"`
+	Detail        string `json:"detail"`
+	DetectedAt    string `json:"detected_at"`
+	ResolvedAt    string `json:"resolved_at,omitempty"`
+	Path          string `json:"path"`
+}
+
+type VaultSetAnomaliesResponse struct {
+	Conflicts []VaultSetConflictItem `json:"conflicts"`
+	MixedSets []VaultSetItem         `json:"mixed_sets"`
+}
+
+// handleListSets reports every set with the dimensions on which its members
+// disagree, plus the detached pre-0017 rows as a distinct legacy group. It is
+// strictly read-only: a mixed set is shown, never rewritten.
+func (s *Service) handleListSets(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault store is not configured")
+		return
+	}
+	listings, err := s.store.ListVaultSetListings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read vault sets")
+		return
+	}
+	legacy, err := s.store.ListLegacyVaultTracks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read legacy vault tracks")
+		return
+	}
+	vaultDir := s.listingConfig(r.Context()).vaultDir
+	resp := VaultSetsResponse{
+		Sets:   make([]VaultSetItem, 0, len(listings)),
+		Legacy: make([]VaultSetMemberItem, 0, len(legacy)),
+	}
+	for _, listing := range listings {
+		resp.Sets = append(resp.Sets, vaultSetItem(listing, vaultDir))
+	}
+	for _, rec := range legacy {
+		resp.Legacy = append(resp.Legacy, vaultSetMemberItem(rec, vaultDir))
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleSetAnomalies reports the recorded conflicts plus the computed mixed
+// sets. No apply route and no write: the operator decides what to re-extract.
+func (s *Service) handleSetAnomalies(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault store is not configured")
+		return
+	}
+	conflicts, err := s.store.ListVaultSetConflicts(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read vault set conflicts")
+		return
+	}
+	listings, err := s.store.ListVaultSetListings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read vault sets")
+		return
+	}
+	vaultDir := s.listingConfig(r.Context()).vaultDir
+	resp := VaultSetAnomaliesResponse{
+		Conflicts: make([]VaultSetConflictItem, 0, len(conflicts)),
+		MixedSets: make([]VaultSetItem, 0),
+	}
+	for _, conflict := range conflicts {
+		resp.Conflicts = append(resp.Conflicts, vaultSetConflictItem(conflict, vaultDir))
+	}
+	for _, listing := range listings {
+		if len(listing.MixedDimensions) == 0 {
+			continue
+		}
+		resp.MixedSets = append(resp.MixedSets, vaultSetItem(listing, vaultDir))
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// vaultSetItem projects one store listing into the API shape.
+func vaultSetItem(listing store.VaultSetListing, vaultDir string) VaultSetItem {
+	dimensions := listing.MixedDimensions
+	if dimensions == nil {
+		dimensions = []string{}
+	}
+	item := VaultSetItem{
+		ID:              listing.Set.ID,
+		GroupUUID:       listing.Set.GroupUUID,
+		VaultMediaID:    listing.Set.VaultMediaID,
+		SeasonNumber:    listing.Set.SeasonNumber,
+		EpisodeNumber:   listing.Set.EpisodeNumber,
+		State:           string(listing.Set.State),
+		Detail:          listing.Set.Detail,
+		ImportQueueID:   listing.Set.ImportQueueID,
+		DonorLabel:      listing.Set.DonorLabel,
+		CreatedAt:       listing.Set.CreatedAt,
+		RetiredAt:       listing.Set.RetiredAt,
+		Mixed:           len(dimensions) > 0,
+		MixedDimensions: dimensions,
+		Members:         make([]VaultSetMemberItem, 0, len(listing.Members)),
+	}
+	for _, member := range listing.Members {
+		item.Members = append(item.Members, vaultSetMemberItem(member, vaultDir))
+	}
+	return item
+}
+
+// vaultSetMemberItem projects one member row, keeping a detached row's set id
+// null instead of inventing a set.
+func vaultSetMemberItem(rec store.VaultTrackRecord, vaultDir string) VaultSetMemberItem {
+	item := VaultSetMemberItem{
+		ID:                rec.ID,
+		VaultMediaID:      rec.VaultMediaID,
+		SeasonNumber:      rec.SeasonNumber,
+		EpisodeNumber:     rec.EpisodeNumber,
+		GroupUUID:         rec.GroupUUID,
+		Language:          rec.LangISO2,
+		Variant:           rec.Variant,
+		ImportQueueID:     rec.ImportQueueID,
+		SourceReleaseName: rec.SourceReleaseName,
+		SHA256:            rec.SHA256,
+	}
+	if rec.FilePath != "" {
+		item.Path = displayVaultPath(vaultDir, rec.FilePath)
+	}
+	if rec.SetID > 0 {
+		setID := rec.SetID
+		item.SetID = &setID
+	}
+	return item
+}
+
+// vaultSetConflictItem projects one conflict row with the path its track still
+// holds.
+func vaultSetConflictItem(conflict store.VaultSetConflictRecord, vaultDir string) VaultSetConflictItem {
+	item := VaultSetConflictItem{
+		ID:            conflict.ID,
+		Kind:          conflict.Kind,
+		VaultMediaID:  conflict.VaultMediaID,
+		SeasonNumber:  conflict.SeasonNumber,
+		EpisodeNumber: conflict.EpisodeNumber,
+		Language:      conflict.LangISO2,
+		Variant:       conflict.Variant,
+		GroupUUID:     conflict.GroupUUID,
+		Detail:        conflict.Detail,
+		DetectedAt:    conflict.DetectedAt,
+		ResolvedAt:    conflict.ResolvedAt,
+	}
+	if conflict.FilePath != "" {
+		item.Path = displayVaultPath(vaultDir, conflict.FilePath)
+	}
+	if conflict.TrackID > 0 {
+		trackID := conflict.TrackID
+		item.TrackID = &trackID
+	}
+	return item
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

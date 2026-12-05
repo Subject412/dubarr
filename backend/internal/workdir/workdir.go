@@ -26,7 +26,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
-	"github.com/Subject412/dubarr/backend/internal/vaultpath"
+	"github.com/Subject412/dubarr/backend/internal/vault"
 )
 
 // TrackReader is the store surface staging needs. *store.Store satisfies it.
@@ -295,21 +295,23 @@ func (s *Stager) vaultDir(ctx context.Context) (string, error) {
 }
 
 // resolveStoredPath maps a stored audio_tracks.file_path to the path to open.
-// Both shapes are read until the Organise Run converts a legacy row: a relative
-// path is resolved under vault_dir through the shared containment check, an
-// absolute path is used unchanged.
+// Both shapes are read until the Organise Run converts a legacy row; the rule
+// itself lives in [vault.ResolvePath] so staging and every other reader agree,
+// and only the package's typed errors are translated here.
 func resolveStoredPath(vaultDir, stored string) (string, error) {
-	if filepath.IsAbs(stored) {
-		return filepath.Clean(stored), nil
+	resolved, err := vault.ResolvePath(vaultDir, stored)
+	if err == nil {
+		return resolved, nil
 	}
-	if strings.TrimSpace(vaultDir) == "" {
+	switch {
+	case errors.Is(err, vault.ErrNotConfigured):
 		return "", fmt.Errorf("%w: track path %q is relative", ErrVaultNotConfigured, stored)
-	}
-	resolved, ok := vaultpath.ResolveWithin(vaultDir, stored)
-	if !ok {
+	case errors.Is(err, vault.ErrVaultPathEscape):
 		return "", fmt.Errorf("%w: track path %q leaves %s", ErrVaultPathEscape, stored, vaultDir)
+	case errors.Is(err, vault.ErrInvalidRequest):
+		return "", fmt.Errorf("%w: track path is empty", ErrInvalidJob)
 	}
-	return resolved, nil
+	return "", err
 }
 
 // copyVerified streams src into dst (which must not exist), hashing the bytes

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/vault"
 )
 
 type vaultFileSig struct {
@@ -626,5 +627,54 @@ func TestReapStaleRemovesOldJobsOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(jobDir(f.workDir, 2)); err != nil {
 		t.Fatalf("recent job 2 was removed: %v", err)
+	}
+}
+
+// TestResolveStoredPathMatchesTheVaultRule: staging's error translation must
+// not drift from the one containment rule it delegates to. Every stored shape
+// resolves to the same path (or the same success/failure), and each typed
+// failure keeps its package-local sentinel.
+func TestResolveStoredPathMatchesTheVaultRule(t *testing.T) {
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		t.Fatalf("mkdir vault: %v", err)
+	}
+	cases := []struct {
+		name     string
+		vaultDir string
+		stored   string
+	}{
+		{"relative", vaultDir, filepath.Join("movies", "a.mka")},
+		{"absolute", vaultDir, filepath.Join(dir, "abs.mka")},
+		{"escape", vaultDir, "../outside.mka"},
+		{"empty", vaultDir, "  "},
+		{"no_vault_dir", "", filepath.Join("movies", "a.mka")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotErr := resolveStoredPath(tc.vaultDir, tc.stored)
+			want, wantErr := vault.ResolvePath(tc.vaultDir, tc.stored)
+			if (gotErr == nil) != (wantErr == nil) {
+				t.Fatalf("errors disagree: workdir %v, vault %v", gotErr, wantErr)
+			}
+			if got != want {
+				t.Errorf("path = %q, want %q", got, want)
+			}
+			switch tc.name {
+			case "escape":
+				if !errors.Is(gotErr, ErrVaultPathEscape) {
+					t.Errorf("escape error = %v, want ErrVaultPathEscape", gotErr)
+				}
+			case "no_vault_dir":
+				if !errors.Is(gotErr, ErrVaultNotConfigured) {
+					t.Errorf("no-vault error = %v, want ErrVaultNotConfigured", gotErr)
+				}
+			case "empty":
+				if !errors.Is(gotErr, ErrInvalidJob) {
+					t.Errorf("empty error = %v, want ErrInvalidJob", gotErr)
+				}
+			}
+		})
 	}
 }

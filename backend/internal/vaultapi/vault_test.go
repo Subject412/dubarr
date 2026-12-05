@@ -2,7 +2,9 @@ package vaultapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -81,24 +83,30 @@ func (h *harness) seedTrack(t *testing.T, name, lang, codec, channels string, se
 	}
 }
 
+type vaultItemJSON struct {
+	ID                int64  `json:"id"`
+	Title             string `json:"title"`
+	MediaType         string `json:"media_type"`
+	SeasonNumber      *int   `json:"season_number"`
+	EpisodeNumber     *int   `json:"episode_number"`
+	Filename          string `json:"filename"`
+	FileSize          *int64 `json:"file_size"`
+	SHA256            string `json:"sha256"`
+	Language          string `json:"language"`
+	Variant           string `json:"variant"`
+	Codec             string `json:"codec"`
+	Channels          string `json:"channels"`
+	ChannelCount      int    `json:"channel_count"`
+	SourceReleaseName string `json:"source_release_name"`
+	CreatedAt         string `json:"created_at"`
+	SetID             *int64 `json:"set_id"`
+	SetGroupUUID      string `json:"set_group_uuid"`
+	SetState          string `json:"set_state"`
+	SetDonor          string `json:"set_donor"`
+}
+
 type vaultResponse struct {
-	Items []struct {
-		ID                int64  `json:"id"`
-		Title             string `json:"title"`
-		MediaType         string `json:"media_type"`
-		SeasonNumber      *int   `json:"season_number"`
-		EpisodeNumber     *int   `json:"episode_number"`
-		Filename          string `json:"filename"`
-		FileSize          *int64 `json:"file_size"`
-		SHA256            string `json:"sha256"`
-		Language          string `json:"language"`
-		Variant           string `json:"variant"`
-		Codec             string `json:"codec"`
-		Channels          string `json:"channels"`
-		ChannelCount      int    `json:"channel_count"`
-		SourceReleaseName string `json:"source_release_name"`
-		CreatedAt         string `json:"created_at"`
-	} `json:"items"`
+	Items []vaultItemJSON `json:"items"`
 }
 
 func decode(t *testing.T, rec *httptest.ResponseRecorder) vaultResponse {
@@ -122,6 +130,60 @@ func TestListVaultEmpty(t *testing.T) {
 	}
 	if len(body.Items) != 0 {
 		t.Errorf("items = %d, want 0", len(body.Items))
+	}
+}
+
+// TestListVaultExposesSetMembership pins the GET /api/vault contract: each item
+// carries its set id (null for a legacy row), the set's group uuid, state and
+// donor label. It is a read-only projection; nothing here writes.
+func TestListVaultExposesSetMembership(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "series", Title: "Shrek", Year: 2001, TVDBID: 42, FolderPath: "/vault/Shrek",
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	season, episode := 1, 2
+	set := h.seedSet(t, "list-group", mediaID, &season, &episode, "Donor A")
+	member := h.seedMember(t, set.ID, mediaID, &season, &episode, "list-group", "pl", "dubbing", "list/pl.mka")
+	detached := h.seedMember(t, 0, mediaID, &season, &episode, "list-group", "en", "dubbing", "list/en.mka")
+
+	rec := h.request(http.MethodGet, "/api/vault")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	byID := map[int64]vaultItemJSON{}
+	for _, item := range body.Items {
+		byID[item.ID] = item
+	}
+
+	attached, ok := byID[member]
+	if !ok {
+		t.Fatalf("set member missing from %s", rec.Body.String())
+	}
+	if attached.SetID == nil || *attached.SetID != set.ID {
+		t.Errorf("set_id = %v, want %d", attached.SetID, set.ID)
+	}
+	if attached.SetGroupUUID != "list-group" || attached.SetState != "active" || attached.SetDonor != "Donor A" {
+		t.Errorf("set fields = %q/%q/%q", attached.SetGroupUUID, attached.SetState, attached.SetDonor)
+	}
+
+	legacy, ok := byID[detached]
+	if !ok {
+		t.Fatalf("detached row missing from %s", rec.Body.String())
+	}
+	if legacy.SetID != nil {
+		t.Errorf("legacy set_id = %v, want null", *legacy.SetID)
+	}
+	if legacy.SetGroupUUID != "" || legacy.SetState != "" || legacy.SetDonor != "" {
+		t.Errorf("legacy set fields = %q/%q/%q, want empty", legacy.SetGroupUUID, legacy.SetState, legacy.SetDonor)
+	}
+	if !strings.Contains(rec.Body.String(), `"set_id":null`) {
+		t.Errorf("legacy set_id is not JSON null: %s", rec.Body.String())
 	}
 }
 
@@ -351,5 +413,381 @@ func TestVaultListingIgnoresTrash(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), ".trash") || strings.Contains(rec.Body.String(), "previous dub bytes") {
 		t.Errorf("the trash leaked into the vault listing: %s", rec.Body.String())
+	}
+}
+
+// vaultSetJSON is the decoded shape of one set from GET /api/vault/sets.
+type vaultSetJSON struct {
+	ID                 int64             `json:"id"`
+	GroupUUID          string            `json:"group_uuid"`
+	VaultMediaID       int64             `json:"vault_media_id"`
+	SeasonNumber       *int              `json:"season_number"`
+	EpisodeNumber      *int              `json:"episode_number"`
+	State              string            `json:"state"`
+	DonorLabel         string            `json:"donor_label"`
+	Detail             string            `json:"detail"`
+	Mixed              bool              `json:"mixed"`
+	MixedDimensions    []string          `json:"mixed_dimensions"`
+	MixedGroupConflict bool              `json:"mixed_group_conflict"`
+	Members            []vaultMemberJSON `json:"members"`
+}
+
+type vaultMemberJSON struct {
+	ID            int64  `json:"id"`
+	VaultMediaID  int64  `json:"vault_media_id"`
+	GroupUUID     string `json:"group_uuid"`
+	Language      string `json:"language"`
+	Variant       string `json:"variant"`
+	ImportQueueID int64  `json:"import_queue_id"`
+	Path          string `json:"path"`
+}
+
+type vaultSetsJSON struct {
+	Sets   []vaultSetJSON    `json:"sets"`
+	Legacy []vaultMemberJSON `json:"legacy"`
+}
+
+type vaultAnomaliesJSON struct {
+	Conflicts []struct {
+		ID         int64  `json:"id"`
+		Kind       string `json:"kind"`
+		TrackID    *int64 `json:"track_id"`
+		Path       string `json:"path"`
+		GroupUUID  string `json:"group_uuid"`
+		Language   string `json:"language"`
+		Variant    string `json:"variant"`
+		Detail     string `json:"detail"`
+		DetectedAt string `json:"detected_at"`
+	} `json:"conflicts"`
+	MixedSets []vaultSetJSON `json:"mixed_sets"`
+}
+
+// seedSet writes one vault_sets row through the real store API.
+func (h *harness) seedSet(t *testing.T, group string, mediaID int64, season, episode *int, donor string) store.VaultSetRecord {
+	t.Helper()
+	set, err := h.db.CreateVaultSet(context.Background(), store.VaultSetCreate{
+		GroupUUID:     group,
+		VaultMediaID:  mediaID,
+		SeasonNumber:  season,
+		EpisodeNumber: episode,
+		DonorLabel:    donor,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultSet(%q): %v", group, err)
+	}
+	return set
+}
+
+// seedMember archives one audio_tracks row, attached to setID when non-zero.
+func (h *harness) seedMember(t *testing.T, setID, mediaID int64, season, episode *int, group, lang, variant, path string) int64 {
+	t.Helper()
+	id, err := h.db.RecordVaultTrack(context.Background(), store.VaultTrackRecord{
+		VaultMediaID:      mediaID,
+		SeasonNumber:      season,
+		EpisodeNumber:     episode,
+		GroupUUID:         group,
+		LangISO2:          lang,
+		Variant:           variant,
+		FilePath:          path,
+		SHA256:            "sha-" + path,
+		Codec:             "eac3",
+		Channels:          "5.1",
+		ChannelCount:      6,
+		SourceReleaseName: "Donor.A.mkv",
+		SetID:             setID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack(%q): %v", path, err)
+	}
+	return id
+}
+
+// dumpVaultTables renders every row of the named tables, columns included, so
+// a test can prove two read-only routes changed nothing.
+func dumpVaultTables(t *testing.T, db *sql.DB, tables ...string) string {
+	t.Helper()
+	var out strings.Builder
+	for _, table := range tables {
+		rows, err := db.Query("SELECT * FROM " + table + " ORDER BY rowid")
+		if err != nil {
+			t.Fatalf("dump %s: %v", table, err)
+		}
+		cols, err := rows.Columns()
+		if err != nil {
+			rows.Close()
+			t.Fatalf("dump %s columns: %v", table, err)
+		}
+		for rows.Next() {
+			values := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range values {
+				ptrs[i] = &values[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				rows.Close()
+				t.Fatalf("dump %s scan: %v", table, err)
+			}
+			out.WriteString(table)
+			for i, value := range values {
+				fmt.Fprintf(&out, "|%s=%v", cols[i], value)
+			}
+			out.WriteString("\n")
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("dump %s iterate: %v", table, err)
+		}
+		rows.Close()
+	}
+	return out.String()
+}
+
+// TestVaultSetsReportMixedAndLegacyReadOnly seeds a mixed set, a duplicate
+// legacy loser and a clean set, calls both P7 routes, asserts the payload, and
+// proves the three tables are byte-for-byte unchanged. Nothing here rewrites a
+// set, a member or a conflict.
+func TestVaultSetsReportMixedAndLegacyReadOnly(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	mixedMedia, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "series", Title: "Shrek", Year: 2001, TVDBID: 42, FolderPath: "/vault/Shrek",
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia(mixed): %v", err)
+	}
+	otherMedia, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "series", Title: "Shrek 2", Year: 2004, TVDBID: 43, FolderPath: "/vault/Shrek2",
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia(other): %v", err)
+	}
+
+	season, episode := 1, 2
+	mixed := h.seedSet(t, "mixed-group", mixedMedia, &season, &episode, "Donor A")
+	h.seedMember(t, mixed.ID, mixedMedia, &season, &episode, "mixed-group", "pl", "dubbing", "mixed/pl.mka")
+	h.seedMember(t, mixed.ID, otherMedia, &season, &episode, "mixed-group", "en", "dubbing", "mixed/en.mka")
+	// A title crossing cannot supply a reference; the backfill would have put
+	// the set in needs_attention, and the report must expose that state.
+	if _, err := h.db.DB.Exec(
+		`UPDATE vault_sets SET state = 'needs_attention', detail = ? WHERE id = ?`,
+		"group spans more than one title", mixed.ID); err != nil {
+		t.Fatalf("force needs_attention: %v", err)
+	}
+
+	loser := h.seedMember(t, 0, mixedMedia, &season, &episode, "mixed-group", "pl", "dubbing", "mixed/pl-legacy.mka")
+	if _, err := h.db.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, lang_iso2,
+		     variant, group_uuid, track_id, detail)
+		VALUES ('duplicate_member', ?, ?, ?, 'pl', 'dubbing', 'mixed-group', ?,
+		        'pre-0017 duplicate member; kept as legacy')`,
+		mixedMedia, season, episode, loser); err != nil {
+		t.Fatalf("insert duplicate conflict: %v", err)
+	}
+	if _, err := h.db.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
+		VALUES ('mixed_group', ?, ?, ?, 'mixed-group',
+		        'pre-0017 group spans more than one donor job, release, title or episode')`,
+		mixedMedia, season, episode); err != nil {
+		t.Fatalf("insert mixed conflict: %v", err)
+	}
+
+	cleanSeason, cleanEpisode := 3, 4
+	clean := h.seedSet(t, "clean-group", mixedMedia, &cleanSeason, &cleanEpisode, "Donor B")
+	h.seedMember(t, clean.ID, mixedMedia, &cleanSeason, &cleanEpisode, "clean-group", "pl", "dubbing", "clean/pl.mka")
+	h.seedMember(t, clean.ID, mixedMedia, &cleanSeason, &cleanEpisode, "clean-group", "en", "dubbing", "clean/en.mka")
+
+	before := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")
+
+	rec := h.request(http.MethodGet, "/api/vault/sets")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault/sets = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var sets vaultSetsJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &sets); err != nil {
+		t.Fatalf("decode sets: %v (body %s)", err, rec.Body.String())
+	}
+	byGroup := map[string]vaultSetJSON{}
+	for _, set := range sets.Sets {
+		byGroup[set.GroupUUID] = set
+	}
+	if len(byGroup) != 2 {
+		t.Fatalf("sets = %d, want the mixed and clean sets: %s", len(byGroup), rec.Body.String())
+	}
+
+	mixedJSON, ok := byGroup["mixed-group"]
+	if !ok {
+		t.Fatalf("mixed set missing: %s", rec.Body.String())
+	}
+	if !mixedJSON.Mixed || len(mixedJSON.MixedDimensions) != 1 || mixedJSON.MixedDimensions[0] != "vault_media_id" {
+		t.Errorf("mixed = %v/%v, want true/[vault_media_id]", mixedJSON.Mixed, mixedJSON.MixedDimensions)
+	}
+	if mixedJSON.State != "needs_attention" {
+		t.Errorf("state = %q, want needs_attention exposed", mixedJSON.State)
+	}
+	if mixedJSON.DonorLabel != "Donor A" {
+		t.Errorf("donor_label = %q, want Donor A", mixedJSON.DonorLabel)
+	}
+	if len(mixedJSON.Members) != 2 {
+		t.Fatalf("mixed members = %d, want 2", len(mixedJSON.Members))
+	}
+	paths := map[string]bool{}
+	for _, member := range mixedJSON.Members {
+		paths[member.Path] = true
+		if member.GroupUUID != "mixed-group" {
+			t.Errorf("member group = %q", member.GroupUUID)
+		}
+	}
+	if !paths["mixed/pl.mka"] || !paths["mixed/en.mka"] {
+		t.Errorf("mixed member paths = %v", paths)
+	}
+
+	cleanJSON, ok := byGroup["clean-group"]
+	if !ok {
+		t.Fatalf("clean set missing: %s", rec.Body.String())
+	}
+	if cleanJSON.Mixed {
+		t.Errorf("clean set reported mixed: %+v", cleanJSON)
+	}
+	if cleanJSON.MixedDimensions == nil || len(cleanJSON.MixedDimensions) != 0 {
+		t.Errorf("clean mixed_dimensions = %v, want an empty array", cleanJSON.MixedDimensions)
+	}
+
+	if len(sets.Legacy) != 1 || sets.Legacy[0].ID != loser || sets.Legacy[0].Path != "mixed/pl-legacy.mka" {
+		t.Errorf("legacy = %+v, want only the detached loser %d", sets.Legacy, loser)
+	}
+
+	rec = h.request(http.MethodGet, "/api/vault/sets/anomalies")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault/sets/anomalies = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var anomalies vaultAnomaliesJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &anomalies); err != nil {
+		t.Fatalf("decode anomalies: %v (body %s)", err, rec.Body.String())
+	}
+	if len(anomalies.Conflicts) != 2 {
+		t.Fatalf("conflicts = %d, want 2: %s", len(anomalies.Conflicts), rec.Body.String())
+	}
+	var duplicate, mixedConflict *struct {
+		ID         int64  `json:"id"`
+		Kind       string `json:"kind"`
+		TrackID    *int64 `json:"track_id"`
+		Path       string `json:"path"`
+		GroupUUID  string `json:"group_uuid"`
+		Language   string `json:"language"`
+		Variant    string `json:"variant"`
+		Detail     string `json:"detail"`
+		DetectedAt string `json:"detected_at"`
+	}
+	for i := range anomalies.Conflicts {
+		switch anomalies.Conflicts[i].Kind {
+		case "duplicate_member":
+			duplicate = &anomalies.Conflicts[i]
+		case "mixed_group":
+			mixedConflict = &anomalies.Conflicts[i]
+		}
+	}
+	if duplicate == nil || duplicate.TrackID == nil || *duplicate.TrackID != loser {
+		t.Fatalf("duplicate conflict = %+v, want track %d", duplicate, loser)
+	}
+	if duplicate.Path != "mixed/pl-legacy.mka" || duplicate.Language != "pl" || duplicate.Variant != "dubbing" {
+		t.Errorf("duplicate conflict = %+v, want the file path it still holds", duplicate)
+	}
+	if mixedConflict == nil || mixedConflict.Path != "" || mixedConflict.TrackID != nil {
+		t.Errorf("mixed_group conflict = %+v, want no track and no path", mixedConflict)
+	}
+	if len(anomalies.MixedSets) != 1 || anomalies.MixedSets[0].GroupUUID != "mixed-group" {
+		t.Errorf("mixed_sets = %+v, want the mixed group", anomalies.MixedSets)
+	}
+	if !anomalies.MixedSets[0].Mixed || anomalies.MixedSets[0].State != "needs_attention" {
+		t.Errorf("mixed_sets[0] = %+v, want mixed and needs_attention", anomalies.MixedSets[0])
+	}
+
+	after := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")
+	if before != after {
+		t.Errorf("the read-only report wrote to the database:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// TestVaultSetReportsFoldConflictNamedCleanSet pins the fix for a set whose
+// attached members agree but whose group the backfill recorded as an unresolved
+// mixed_group conflict: both report routes mark it mixed and name the conflict,
+// while mixed_dimensions stays empty. The detail/retired_at/resolved_at keys are
+// asserted present when empty, the response's one JSON convention.
+func TestVaultSetReportsFoldConflictNamedCleanSet(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "series", Title: "Shrek", Year: 2001, TVDBID: 42, FolderPath: "/vault/Shrek",
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	season, episode := 1, 2
+	set := h.seedSet(t, "conflict-group", mediaID, &season, &episode, "Donor A")
+	h.seedMember(t, set.ID, mediaID, &season, &episode, "conflict-group", "pl", "dubbing", "conflict/pl.mka")
+	h.seedMember(t, set.ID, mediaID, &season, &episode, "conflict-group", "en", "dubbing", "conflict/en.mka")
+	if _, err := h.db.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
+		VALUES ('mixed_group', ?, ?, ?, 'conflict-group',
+		        'pre-0017 group spans more than one donor job')`,
+		mediaID, season, episode); err != nil {
+		t.Fatalf("insert mixed conflict: %v", err)
+	}
+
+	before := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")
+
+	rec := h.request(http.MethodGet, "/api/vault/sets")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault/sets = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var sets vaultSetsJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &sets); err != nil {
+		t.Fatalf("decode sets: %v (body %s)", err, rec.Body.String())
+	}
+	if len(sets.Sets) != 1 {
+		t.Fatalf("sets = %+v, want the conflicted set", sets.Sets)
+	}
+	listing := sets.Sets[0]
+	if !listing.Mixed || !listing.MixedGroupConflict {
+		t.Errorf("set = %+v, want mixed with the mixed_group conflict named", listing)
+	}
+	if listing.MixedDimensions == nil || len(listing.MixedDimensions) != 0 {
+		t.Errorf("mixed_dimensions = %v, want an empty array for agreeing members", listing.MixedDimensions)
+	}
+	if len(listing.Members) != 2 {
+		t.Errorf("members = %d, want 2", len(listing.Members))
+	}
+	for _, key := range []string{`"detail":""`, `"retired_at":""`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Errorf("empty %s is omitted from the set payload: %s", key, rec.Body.String())
+		}
+	}
+
+	rec = h.request(http.MethodGet, "/api/vault/sets/anomalies")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault/sets/anomalies = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var anomalies vaultAnomaliesJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &anomalies); err != nil {
+		t.Fatalf("decode anomalies: %v (body %s)", err, rec.Body.String())
+	}
+	if len(anomalies.MixedSets) != 1 || anomalies.MixedSets[0].GroupUUID != "conflict-group" {
+		t.Fatalf("mixed_sets = %+v, want the conflict-named set", anomalies.MixedSets)
+	}
+	if !anomalies.MixedSets[0].Mixed || !anomalies.MixedSets[0].MixedGroupConflict {
+		t.Errorf("mixed_sets[0] = %+v, want mixed and the conflict named", anomalies.MixedSets[0])
+	}
+	if !strings.Contains(rec.Body.String(), `"resolved_at":""`) {
+		t.Errorf("empty resolved_at is omitted from the conflicts payload: %s", rec.Body.String())
+	}
+
+	after := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")
+	if before != after {
+		t.Errorf("the read-only report wrote to the database:\nbefore:\n%s\nafter:\n%s", before, after)
 	}
 }

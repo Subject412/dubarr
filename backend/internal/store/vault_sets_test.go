@@ -1060,3 +1060,405 @@ func TestActivateVaultSetTransactionRefusesCrossingAttach(t *testing.T) {
 		t.Errorf("state after a concurrent crossing attach = %q, want needs_attention", after.State)
 	}
 }
+
+// TestVaultSetMixedDimensions pins the read-only mixed computation: a set is
+// mixed exactly when its attached members disagree on one of the five donor
+// dimensions, and the report names the dimensions in declaration order. Season
+// and episode compare like the migration's COALESCE(..., -1) predicate, so nil
+// and 0 are different values while nil matches nil.
+func TestVaultSetMixedDimensions(t *testing.T) {
+	intp := func(v int) *int { return &v }
+	equal := func() VaultTrackRecord {
+		return VaultTrackRecord{
+			VaultMediaID:      7,
+			SeasonNumber:      intp(1),
+			EpisodeNumber:     intp(2),
+			ImportQueueID:     11,
+			SourceReleaseName: "donor-a",
+			LangISO2:          "pl",
+			Variant:           "dubbing",
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*VaultTrackRecord)
+		want   []string
+	}{
+		{name: "all equal", mutate: func(*VaultTrackRecord) {}, want: nil},
+		{name: "language and variant do not count", mutate: func(m *VaultTrackRecord) {
+			m.LangISO2, m.Variant = "en", "standard"
+		}, want: nil},
+		{name: "import queue", mutate: func(m *VaultTrackRecord) { m.ImportQueueID = 12 },
+			want: []string{"import_queue_id"}},
+		{name: "source release", mutate: func(m *VaultTrackRecord) { m.SourceReleaseName = "donor-b" },
+			want: []string{"source_release_name"}},
+		{name: "vault media", mutate: func(m *VaultTrackRecord) { m.VaultMediaID = 8 },
+			want: []string{"vault_media_id"}},
+		{name: "season", mutate: func(m *VaultTrackRecord) { m.SeasonNumber = intp(2) },
+			want: []string{"season_number"}},
+		{name: "episode", mutate: func(m *VaultTrackRecord) { m.EpisodeNumber = intp(3) },
+			want: []string{"episode_number"}},
+		{name: "nil season differs from zero", mutate: func(m *VaultTrackRecord) { m.SeasonNumber = intp(0) },
+			want: []string{"season_number"}},
+		{name: "declaration order", mutate: func(m *VaultTrackRecord) {
+			m.VaultMediaID, m.SeasonNumber = 8, intp(2)
+		}, want: []string{"vault_media_id", "season_number"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := equal(), equal()
+			tc.mutate(&second)
+			got := VaultSetMixedDimensions([]VaultTrackRecord{first, second})
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("VaultSetMixedDimensions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	if got := VaultSetMixedDimensions(nil); got != nil {
+		t.Errorf("VaultSetMixedDimensions(nil) = %v, want nil", got)
+	}
+	if got := VaultSetMixedDimensions([]VaultTrackRecord{equal()}); got != nil {
+		t.Errorf("VaultSetMixedDimensions(one member) = %v, want nil", got)
+	}
+	// Nil season/episode matches nil: two movies are not mixed just because
+	// they have no season. (A nil-vs-value pair is covered by the table.)
+	movies := []VaultTrackRecord{{VaultMediaID: 7}, {VaultMediaID: 7}}
+	if got := VaultSetMixedDimensions(movies); got != nil {
+		t.Errorf("VaultSetMixedDimensions(two movies) = %v, want nil", got)
+	}
+}
+
+// TestVaultSetListingsReportMembersAndMixed pins the read-only set listing: each
+// set carries its members, a mixed set names the disagreeing dimension, and an
+// all-equal set is not mixed.
+func TestVaultSetListingsReportMembersAndMixed(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Mixed Listing", "/vault/MixedListing")
+	season, episode := 1, 2
+
+	mixed := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "mixed-listing", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode, DonorLabel: "Donor A",
+	})
+	insertVaultSetMember(t, st, mixed.ID, mediaID, &season, &episode, "pl", "dubbing")
+	otherSeason := 2
+	insertVaultSetMember(t, st, mixed.ID, mediaID, &otherSeason, &episode, "en", "standard")
+
+	cleanSeason, cleanEpisode := 3, 4
+	clean := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "clean-listing", VaultMediaID: mediaID,
+		SeasonNumber: &cleanSeason, EpisodeNumber: &cleanEpisode, DonorLabel: "Donor B",
+	})
+	insertVaultSetMember(t, st, clean.ID, mediaID, &cleanSeason, &cleanEpisode, "pl", "dubbing")
+	insertVaultSetMember(t, st, clean.ID, mediaID, &cleanSeason, &cleanEpisode, "en", "dubbing")
+
+	listings, err := st.ListVaultSetListings(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultSetListings: %v", err)
+	}
+	byGroup := map[string]VaultSetListing{}
+	for _, listing := range listings {
+		byGroup[listing.Set.GroupUUID] = listing
+	}
+	if len(byGroup) != 2 {
+		t.Fatalf("ListVaultSetListings = %d sets, want 2", len(byGroup))
+	}
+
+	mixedListing, ok := byGroup["mixed-listing"]
+	if !ok {
+		t.Fatalf("mixed set missing from %+v", listings)
+	}
+	if len(mixedListing.Members) != 2 {
+		t.Errorf("mixed members = %d, want 2", len(mixedListing.Members))
+	}
+	if want := []string{"season_number"}; !reflect.DeepEqual(mixedListing.MixedDimensions, want) {
+		t.Errorf("mixed dimensions = %v, want %v", mixedListing.MixedDimensions, want)
+	}
+
+	cleanListing, ok := byGroup["clean-listing"]
+	if !ok {
+		t.Fatalf("clean set missing from %+v", listings)
+	}
+	if len(cleanListing.Members) != 2 {
+		t.Errorf("clean members = %d, want 2", len(cleanListing.Members))
+	}
+	if len(cleanListing.MixedDimensions) != 0 {
+		t.Errorf("clean dimensions = %v, want none", cleanListing.MixedDimensions)
+	}
+	if cleanListing.MixedGroupConflict {
+		t.Errorf("clean set reported a mixed_group conflict: %+v", cleanListing)
+	}
+}
+
+// TestVaultSetListingsMovieNullCoordinates pins the LEFT JOIN against a set with
+// no episode. A movie's season_number and episode_number are NULL, so the join
+// must scan them as absent and the COALESCE(-1) ordering must still run. A
+// numbered set on the same media must sort after it, the movie's two members
+// must appear exactly once (the join must not fan them into duplicates), and the
+// numbered set must be unaffected.
+func TestVaultSetListingsMovieNullCoordinates(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Null Listing", "/vault/NullListing")
+
+	movie := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "movie-listing", VaultMediaID: mediaID, DonorLabel: "Donor M",
+	})
+	plID := insertVaultSetMember(t, st, movie.ID, mediaID, nil, nil, "pl", "dubbing")
+	enID := insertVaultSetMember(t, st, movie.ID, mediaID, nil, nil, "en", "standard")
+
+	season, episode := 1, 2
+	episodeSet := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "episode-listing", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode, DonorLabel: "Donor E",
+	})
+	insertVaultSetMember(t, st, episodeSet.ID, mediaID, &season, &episode, "pl", "dubbing")
+
+	listings, err := st.ListVaultSetListings(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultSetListings: %v", err)
+	}
+	if len(listings) != 2 {
+		t.Fatalf("ListVaultSetListings = %d sets, want the movie and episode sets: %+v",
+			len(listings), listings)
+	}
+	// NULL season coalesces to -1, so the movie set sorts before season 1 on the
+	// same media.
+	if listings[0].Set.ID != movie.ID {
+		t.Errorf("first set = %d, want the movie set %d", listings[0].Set.ID, movie.ID)
+	}
+	if listings[1].Set.ID != episodeSet.ID {
+		t.Errorf("second set = %d, want the episode set %d", listings[1].Set.ID, episodeSet.ID)
+	}
+
+	movieListing := listings[0]
+	if movieListing.Set.SeasonNumber != nil || movieListing.Set.EpisodeNumber != nil {
+		t.Errorf("movie set coordinates = %v/%v, want nil/nil",
+			movieListing.Set.SeasonNumber, movieListing.Set.EpisodeNumber)
+	}
+	if len(movieListing.Members) != 2 {
+		t.Errorf("movie members = %d, want 2", len(movieListing.Members))
+	}
+	seen := map[int64]int{}
+	for _, member := range movieListing.Members {
+		seen[member.ID]++
+		if member.SeasonNumber != nil || member.EpisodeNumber != nil {
+			t.Errorf("movie member %d coordinates = %v/%v, want nil/nil",
+				member.ID, member.SeasonNumber, member.EpisodeNumber)
+		}
+		if member.SetID != movie.ID {
+			t.Errorf("movie member %d set = %d, want %d", member.ID, member.SetID, movie.ID)
+		}
+	}
+	if len(seen) != 2 || seen[plID] != 1 || seen[enID] != 1 {
+		t.Errorf("movie members = %v, want %d and %d exactly once", seen, plID, enID)
+	}
+	if len(movieListing.MixedDimensions) != 0 {
+		t.Errorf("movie dimensions = %v, want none", movieListing.MixedDimensions)
+	}
+
+	episodeListing := listings[1]
+	if episodeListing.Set.SeasonNumber == nil || *episodeListing.Set.SeasonNumber != season {
+		t.Errorf("episode set season = %v, want %d", episodeListing.Set.SeasonNumber, season)
+	}
+	if episodeListing.Set.EpisodeNumber == nil || *episodeListing.Set.EpisodeNumber != episode {
+		t.Errorf("episode set episode = %v, want %d", episodeListing.Set.EpisodeNumber, episode)
+	}
+	if len(episodeListing.Members) != 1 || episodeListing.Members[0].VaultMediaID != mediaID {
+		t.Errorf("episode members = %+v, want the one seeded member", episodeListing.Members)
+	}
+	if len(episodeListing.MixedDimensions) != 0 {
+		t.Errorf("episode dimensions = %v, want none", episodeListing.MixedDimensions)
+	}
+}
+
+// TestVaultSetListingsFoldUnresolvedMixedGroupConflicts pins the case attached
+// members cannot show: a set whose members all agree is still mixed when an
+// unresolved mixed_group conflict names its group, because the backfill counted
+// a detached duplicate. A resolved conflict and a member-less set stay quiet,
+// and a member-less set still appears in the listing.
+func TestVaultSetListingsFoldUnresolvedMixedGroupConflicts(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Conflict Listing", "/vault/ConflictListing")
+	season, episode := 1, 2
+
+	conflicted := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "conflict-listing", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode,
+	})
+	insertVaultSetMember(t, st, conflicted.ID, mediaID, &season, &episode, "pl", "dubbing")
+	insertVaultSetMember(t, st, conflicted.ID, mediaID, &season, &episode, "en", "dubbing")
+
+	resolvedSeason, resolvedEpisode := 3, 4
+	resolved := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "resolved-listing", VaultMediaID: mediaID,
+		SeasonNumber: &resolvedSeason, EpisodeNumber: &resolvedEpisode,
+	})
+	insertVaultSetMember(t, st, resolved.ID, mediaID, &resolvedSeason, &resolvedEpisode, "pl", "dubbing")
+	insertVaultSetMember(t, st, resolved.ID, mediaID, &resolvedSeason, &resolvedEpisode, "en", "dubbing")
+
+	emptySeason, emptyEpisode := 5, 6
+	empty := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "empty-listing", VaultMediaID: mediaID,
+		SeasonNumber: &emptySeason, EpisodeNumber: &emptyEpisode,
+	})
+
+	if _, err := st.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
+		VALUES ('mixed_group', ?, ?, ?, 'conflict-listing',
+		        'pre-0017 group spans more than one title or episode')`,
+		mediaID, season, episode); err != nil {
+		t.Fatalf("insert unresolved mixed conflict: %v", err)
+	}
+	if _, err := st.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid,
+		     detail, resolved_at)
+		VALUES ('mixed_group', ?, ?, ?, 'resolved-listing',
+		        'pre-0017 group spans two releases', CURRENT_TIMESTAMP)`,
+		mediaID, resolvedSeason, resolvedEpisode); err != nil {
+		t.Fatalf("insert resolved mixed conflict: %v", err)
+	}
+
+	listings, err := st.ListVaultSetListings(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultSetListings: %v", err)
+	}
+	byGroup := map[string]VaultSetListing{}
+	for _, listing := range listings {
+		byGroup[listing.Set.GroupUUID] = listing
+	}
+	if len(byGroup) != 3 {
+		t.Fatalf("ListVaultSetListings = %d sets, want the conflicted, resolved and empty sets: %+v",
+			len(byGroup), listings)
+	}
+
+	conflictListing, ok := byGroup["conflict-listing"]
+	if !ok {
+		t.Fatalf("conflicted set missing from %+v", listings)
+	}
+	if !conflictListing.MixedGroupConflict {
+		t.Errorf("mixed_group conflict not folded in: %+v", conflictListing)
+	}
+	if len(conflictListing.MixedDimensions) != 0 {
+		t.Errorf("attached members should agree, dimensions = %v", conflictListing.MixedDimensions)
+	}
+	if len(conflictListing.Members) != 2 {
+		t.Errorf("members = %d, want the 2 attached rows", len(conflictListing.Members))
+	}
+
+	resolvedListing, ok := byGroup["resolved-listing"]
+	if !ok {
+		t.Fatalf("resolved set missing from %+v", listings)
+	}
+	if resolvedListing.MixedGroupConflict {
+		t.Errorf("a resolved conflict marked the set mixed: %+v", resolvedListing)
+	}
+
+	emptyListing, ok := byGroup["empty-listing"]
+	if !ok {
+		t.Fatalf("member-less set missing from the join: %+v", listings)
+	}
+	if emptyListing.Set.ID != empty.ID || len(emptyListing.Members) != 0 {
+		t.Errorf("member-less set = %+v, want the empty set with no members", emptyListing)
+	}
+}
+
+// TestVaultSetConflictsAndLegacyRows pins the other half of the report: a
+// detached pre-0017 row is returned as a legacy track (never as an invented
+// set), and a conflict row joins the file path its track still holds.
+func TestVaultSetConflictsAndLegacyRows(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	mediaID := newVaultMedia(t, st.DB, "Legacy Report", "/vault/LegacyReport")
+	season, episode := 1, 2
+	set := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "legacy-report", VaultMediaID: mediaID,
+		SeasonNumber: &season, EpisodeNumber: &episode,
+	})
+	insertVaultSetMember(t, st, set.ID, mediaID, &season, &episode, "pl", "dubbing")
+
+	loser, err := st.RecordVaultTrack(ctx, VaultTrackRecord{
+		VaultMediaID: mediaID, SeasonNumber: &season, EpisodeNumber: &episode,
+		GroupUUID: "legacy-report", LangISO2: "pl", Variant: "dubbing",
+		FilePath: "/vault/LegacyReport/legacy.pl.mka", SHA256: "sha-legacy",
+		Codec: "eac3", Channels: "2.0", ChannelCount: 2,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack: %v", err)
+	}
+	if _, err := st.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, lang_iso2,
+		     variant, group_uuid, track_id, detail)
+		VALUES ('duplicate_member', ?, ?, ?, 'pl', 'dubbing', 'legacy-report', ?,
+		        'pre-0017 duplicate member')`,
+		mediaID, season, episode, loser); err != nil {
+		t.Fatalf("insert duplicate conflict: %v", err)
+	}
+	if _, err := st.DB.Exec(`
+		INSERT INTO vault_set_conflicts
+		    (kind, vault_media_id, season_number, episode_number, group_uuid, detail)
+		VALUES ('mixed_group', ?, ?, ?, 'legacy-report', 'pre-0017 group spans two releases')`,
+		mediaID, season, episode); err != nil {
+		t.Fatalf("insert mixed conflict: %v", err)
+	}
+
+	legacy, err := st.ListLegacyVaultTracks(ctx)
+	if err != nil {
+		t.Fatalf("ListLegacyVaultTracks: %v", err)
+	}
+	if len(legacy) != 1 || legacy[0].ID != loser {
+		t.Errorf("legacy tracks = %+v, want the one detached row %d", legacy, loser)
+	}
+
+	conflicts, err := st.ListVaultSetConflicts(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultSetConflicts: %v", err)
+	}
+	if len(conflicts) != 2 {
+		t.Fatalf("conflicts = %d, want 2", len(conflicts))
+	}
+	var duplicate, mixed VaultSetConflictRecord
+	for _, conflict := range conflicts {
+		switch conflict.Kind {
+		case "duplicate_member":
+			duplicate = conflict
+		case "mixed_group":
+			mixed = conflict
+		}
+	}
+	if duplicate.TrackID != loser || duplicate.FilePath != "/vault/LegacyReport/legacy.pl.mka" {
+		t.Errorf("duplicate conflict = %+v, want track %d and its file path", duplicate, loser)
+	}
+	if duplicate.LangISO2 != "pl" || duplicate.Variant != "dubbing" {
+		t.Errorf("duplicate member key = %q/%q", duplicate.LangISO2, duplicate.Variant)
+	}
+	if mixed.TrackID != 0 || mixed.FilePath != "" {
+		t.Errorf("mixed_group conflict = %+v, want no track and no path", mixed)
+	}
+}

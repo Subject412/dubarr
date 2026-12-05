@@ -359,8 +359,8 @@ the unexported `transitionVaultSet` (exposed as `TransitionVaultSet`), with
 | `store.VaultTrackUpdate` / `VaultReplacementDetail` | add `NewSetID`, `NewGroupUUID`; completion updates `set_id` and `group_uuid` under the old-set guard and only into an `active`/`installing` target set. |
 | `vault.Request` | add `ReplaceSetID`; `SetID` is required for a new track and is written to `audio_tracks.set_id`. |
 | `GET /api/vault` | `items[]` add `set_id` (number or null), `set_group_uuid`, `set_state`, `set_donor`. No removal of existing fields. |
-| `GET /api/vault/sets` | read-only list of sets with members, state, donor label, mixed flag. |
-| `GET /api/vault/sets/anomalies` | read-only report of `mixed_group` and legacy/duplicate conflicts. No apply route; no writes. |
+| `GET /api/vault/sets` | read-only list of sets with members, state, donor label, mixed flag. `mixed` is true when the five dimensions disagree or when an unresolved `vault_set_conflicts` `mixed_group` row names the set — carried in `mixed_group_conflict` so a detached duplicate cannot hide behind a clean-looking set; `legacy` lists the `set_id NULL` rows. |
+| `GET /api/vault/sets/anomalies` | read-only report of `mixed_group` and legacy/duplicate conflicts, each carrying its file path where the row still has a track, plus the computed mixed sets. No apply route; no writes. |
 | `GET /api/queue/{id}/upgrade` | add `set`: `{set_id, state, members[], proposed[], missing[], complete}`. Existing `old`/`new` keep the clicked member for compatibility. |
 | `POST /api/queue/{id}/upgrade` | body adds `retire_missing` (bool), the operator's explicit choice; persisted as `import_queue.retire_unsupplied`. A partial request answers 409 naming the missing member unless `retire_missing` is true; no setting fallback. Canvas hash binds every member and the flag. |
 
@@ -566,7 +566,11 @@ Adds read-only routes:
 - `GET /api/vault/sets`: sets with members, state, donor label, and a computed
   `mixed` flag over all five dimensions (`import_queue_id`,
   `source_release_name`, `vault_media_id`, season, episode). `state` is exposed
-  so a `needs_attention` title/episode crossing is visible.
+  so a `needs_attention` title/episode crossing is visible. The flag also folds
+  in an unresolved `mixed_group` conflict that names the set (`mixed_group_conflict`
+  explains a mixed set with no disagreeing dimension), so a conflict cannot hide
+  behind a clean-looking set. `detail`, `retired_at` and `resolved_at` are
+  always present in JSON (empty, not omitted) so a client can read a stable shape.
 - `GET /api/vault/sets/anomalies`: `vault_set_conflicts` plus computed mixed
   sets, with the file path each row still holds.
 

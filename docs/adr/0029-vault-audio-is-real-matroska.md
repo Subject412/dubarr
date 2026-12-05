@@ -35,6 +35,10 @@ A vault audio file is a **real Matroska container** with a `.mka` extension.
   legacy raw `.mka` is still read and muxed.
 - No database or schema change: the container is not recorded, and codec fields
   still come from the staged file.
+- A wrapped file's probe does not report a bitrate, so the staged bitrate is the
+  source probe's value where available, otherwise derived from the staged size
+  and measured span. A transcode rule sitting exactly on a bitrate boundary may
+  therefore differ by the container overhead (~1–2 %).
 - The `[Unreleased]` changelog entry names the change and the legacy behaviour;
   the released `0.10.0` known limit stays as published history and is not
   rewritten.

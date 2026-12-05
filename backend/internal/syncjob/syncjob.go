@@ -30,7 +30,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -46,7 +45,6 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	"github.com/Subject412/dubarr/backend/internal/sync"
-	"github.com/Subject412/dubarr/backend/internal/workdir"
 )
 
 // Public status vocabulary of GET /api/sync/jobs (PLAN.md M4-6, #48). The
@@ -171,6 +169,9 @@ type Service struct {
 //	GET  /api/sync/queue             the Mux Queue: live jobs plus undismissed failed
 //	POST /api/sync/jobs/{id}/mux     request the mux of a parked job (202)
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
+//	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
+//	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
+//	POST /api/sync/jobs/{id}/cancel  dismiss a job in review (200)
 //	GET  /api/history/extractions    terminal extraction rows, newest id first
 //	GET  /api/history/muxes          terminal mux rows, newest id first
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
@@ -199,6 +200,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/sync/queue", admin(svc.handleQueue))
 	mux.Handle("POST /api/sync/jobs/{id}/mux", admin(svc.handleRequestMux))
 	mux.Handle("POST /api/sync/jobs/{id}/dismiss", admin(svc.handleDismiss))
+	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
+	mux.Handle("GET /api/sync/jobs/{id}/hints", admin(svc.handleHints))
+	mux.Handle("POST /api/sync/jobs/{id}/cancel", admin(svc.handleCancel))
 	mux.Handle("GET /api/history/extractions", admin(svc.handleExtractionHistory))
 	mux.Handle("GET /api/history/muxes", admin(svc.handleMuxHistory))
 	return svc
@@ -743,120 +747,17 @@ func (s *Service) analysisSeed(ctx context.Context, jobID int64) (*analyze.SeedI
 // analysis inputs, decides the mode once, and then takes exactly one of the two
 // paths — the windows with their retry/fallback policy, or the whole tracks.
 func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (analysisRun, error) {
-	track, ok, err := s.store.VaultTrackByID(ctx, rec.TargetTrackID)
-	if err != nil {
-		return analysisRun{}, err
-	}
-	if !ok {
-		return analysisRun{}, fmt.Errorf("syncjob: vault track %d not found", rec.TargetTrackID)
-	}
-	// A reference may only come from the target's own active set (P6, #262). A
-	// set that is mid-upgrade or quarantined would anchor the job on audio the
-	// operator has already retired, and a legacy row has no set to anchor on.
-	if track.SetID == 0 {
-		return analysisRun{}, fmt.Errorf("syncjob: target vault track %d has no vault set; refusing to stage references", track.ID)
-	}
-	set, ok, err := s.store.VaultSetByID(ctx, track.SetID)
-	if err != nil {
-		return analysisRun{}, err
-	}
-	if !ok {
-		return analysisRun{}, fmt.Errorf("syncjob: target vault track %d names vault set %d that does not exist", track.ID, track.SetID)
-	}
-	if set.State != store.VaultSetActive {
-		return analysisRun{}, fmt.Errorf("syncjob: target vault track %d belongs to a %s vault set; refusing to stage references", track.ID, set.State)
-	}
-	lib, ok, err := s.store.LibraryCacheJobTargetByID(ctx, rec.TargetLibraryCacheID)
-	if err != nil {
-		return analysisRun{}, err
-	}
-	if !ok || lib.TargetFilePath == "" {
-		return analysisRun{}, fmt.Errorf("syncjob: library target %d has no file", rec.TargetLibraryCacheID)
-	}
-	if _, err := os.Stat(lib.TargetFilePath); err != nil {
-		return analysisRun{}, fmt.Errorf("syncjob: target file: %w", err)
-	}
-
-	workDir := s.workDir
-	if workDir == "" {
-		workDir = s.configuredWorkDir(ctx)
-	}
-	if workDir == "" {
-		return analysisRun{}, errors.New("syncjob: storage.paths.work_dir is not configured")
-	}
-
-	siblings, err := s.store.SiblingVaultTracks(ctx, set.ID, rec.TargetTrackID)
-	if err != nil {
-		return analysisRun{}, err
-	}
-	ids := make([]int64, 0, len(siblings))
-	for _, sib := range siblings {
-		ids = append(ids, sib.ID)
-	}
-
-	stager, err := workdir.New(workDir, s.store, s.settings)
-	if err != nil {
-		return analysisRun{}, err
-	}
-	staging, err := stager.Stage(ctx, workdir.Job{
-		ID:                rec.ID,
-		TargetTrackID:     rec.TargetTrackID,
-		ReferenceTrackIDs: ids,
-	})
+	in, err := s.analysisInputs(ctx, rec, true)
 	if err != nil {
 		return analysisRun{}, err
 	}
 	succeeded := false
-	defer func() {
-		if !succeeded {
-			_ = stager.Cleanup(rec.ID)
-		}
-	}()
-
-	// Staged paths keyed by audio_tracks id. staging.References is ordered
-	// like ids, which mirrors the sibling query order.
-	staged := map[int64]string{track.ID: staging.Target.Path}
-	for i, sib := range siblings {
-		if i < len(staging.References) {
-			staged[sib.ID] = staging.References[i].Path
-		}
-	}
-
-	prober := s.prober
-	if prober == nil {
-		prober = probe.New(probe.Dependencies{})
-	}
-	info, err := s.probeMediaInfo(ctx, prober, lib.TargetFilePath)
-	if err != nil {
-		return analysisRun{}, fmt.Errorf("syncjob: probe target: %w", err)
-	}
-	targetTracks := info.Tracks
-	vaultTracks := make([]probe.AudioTrack, 0, 1+len(siblings))
-	vaultTracks = append(vaultTracks, trackAudioTrack(track, 0))
-	for _, sib := range siblings {
-		vaultTracks = append(vaultTracks, trackAudioTrack(sib, len(vaultTracks)))
-	}
-
-	policy, cfg := s.analysisPolicy(ctx)
-	seed, err := s.analysisSeed(ctx, rec.ID)
-	if err != nil {
-		return analysisRun{}, fmt.Errorf("syncjob: load sync hint: %w", err)
-	}
-	cfg.Seed = seed
-	resolved := reflang.Resolve(targetTracks, vaultTracks, policy, lib.OriginalLanguageISO2)
-	if len(resolved.Pairs) == 0 {
-		return analysisRun{}, fmt.Errorf("syncjob: no reference strategy: %s", resolved.Reason)
-	}
-	pair := resolved.Pairs[0]
-	// Vault tracks are indexed by their position in the staged group: 0 is the
-	// job's target track, i+1 is siblings[i].
-	donorID := track.ID
-	if pair.Vault.Index > 0 && pair.Vault.Index <= len(siblings) {
-		donorID = siblings[pair.Vault.Index-1].ID
-	}
-	donorPath, ok := staged[donorID]
-	if !ok {
-		return analysisRun{}, fmt.Errorf("syncjob: staged copy of track %d is missing", donorID)
+	if in.stager != nil {
+		defer func() {
+			if !succeeded {
+				_ = in.stager.Cleanup(rec.ID)
+			}
+		}()
 	}
 
 	// The two analysis inputs' real timings, probed once, here, before
@@ -869,7 +770,7 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 	// one that does not, for a reason the operator cannot act on. Unknown
 	// timings simply mean the window plan cannot be built, and the job takes
 	// the whole-file path - which is exactly the behaviour that predates it.
-	timings, err := s.sourceTimings(ctx, prober, lib.TargetFilePath, pair.Target.Index, donorPath)
+	timings, err := s.sourceTimings(ctx, in.prober, in.library.TargetFilePath, in.pair.Target.Index, in.donorPath)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Warn("syncjob: source timing unknown; analysing the whole file",
@@ -883,6 +784,13 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 	if err != nil {
 		return analysisRun{}, err
 	}
+
+	cfg := in.cfg
+	seed, err := s.analysisSeed(ctx, rec.ID)
+	if err != nil {
+		return analysisRun{}, fmt.Errorf("syncjob: load sync hint: %w", err)
+	}
+	cfg.Seed = seed
 
 	// ONE decision, here, before any decode: the setting asked for windows, the
 	// container stated both durations and both origins, and the plan fits.
@@ -904,22 +812,22 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 		timings:  timings,
 		wholeSec: wholeDecodeSeconds(timings),
 		req: analyze.Request{
-			TargetPath:       filepath.Join(staging.Dir, "target.wav"),
-			DonorPath:        filepath.Join(staging.Dir, "donor.wav"),
+			TargetPath:       filepath.Join(in.staging.Dir, "target.wav"),
+			DonorPath:        filepath.Join(in.staging.Dir, "donor.wav"),
 			DurationSec:      mode.DurationSec,
-			TargetTracks:     targetTracks,
-			VaultTracks:      vaultTracks,
-			Policy:           policy,
-			OriginalLanguage: lib.OriginalLanguageISO2,
+			TargetTracks:     in.targetTracks,
+			VaultTracks:      in.vaultTracks,
+			Policy:           in.policy,
+			OriginalLanguage: in.library.OriginalLanguageISO2,
 		},
 		decode: analysisDecode{
 			ffmpeg:       ffmpeg,
-			targetPath:   lib.TargetFilePath,
-			targetStream: pair.Target.Index,
-			donorPath:    donorPath,
-			filter:       analysisFilter(pair.Method),
-			targetWAV:    filepath.Join(staging.Dir, "target.wav"),
-			donorWAV:     filepath.Join(staging.Dir, "donor.wav"),
+			targetPath:   in.library.TargetFilePath,
+			targetStream: in.pair.Target.Index,
+			donorPath:    in.donorPath,
+			filter:       in.filter,
+			targetWAV:    filepath.Join(in.staging.Dir, "target.wav"),
+			donorWAV:     filepath.Join(in.staging.Dir, "donor.wav"),
 		},
 	}
 
@@ -1540,6 +1448,17 @@ func (s *Service) logAnalysisFallback(jobID int64, reason string, timings Source
 		int64(timings.Target.Duration.Seconds()), int64(timings.Donor.Duration.Seconds())))
 }
 
+// proberOrDefault is the prober every probe seam falls back to: the injected
+// one, or an ffprobe wrapper this call owns. A caller that probes more than
+// once keeps the returned instance (analysisInputs carries it to sourceTimings),
+// so one job reads the same file through one cache.
+func (s *Service) proberOrDefault() *probe.Prober {
+	if s.prober != nil {
+		return s.prober
+	}
+	return probe.New(probe.Dependencies{})
+}
+
 // probeMediaInfo is the media-info probe reference resolution runs: the test
 // seam when set, else the real prober.
 func (s *Service) probeMediaInfo(ctx context.Context, prober *probe.Prober, path string) (probe.MediaInfo, error) {
@@ -1647,19 +1566,30 @@ func trackAudioTrack(rec store.VaultTrackRecord, index int) probe.AudioTrack {
 	}
 }
 
-func (s *Service) configuredWorkDir(ctx context.Context) string {
+// storagePaths reads storage.paths. A missing section, an unreadable row or a
+// malformed value reads as "nothing configured", which every caller already
+// handles as "fall back to the default or refuse the job".
+func (s *Service) storagePaths(ctx context.Context) settings.StoragePaths {
+	var paths settings.StoragePaths
 	if s.settings == nil {
-		return ""
+		return paths
 	}
 	raw, ok, err := s.settings.Get(ctx, settings.KeyStoragePaths)
 	if err != nil || !ok {
-		return ""
+		return paths
 	}
-	var paths settings.StoragePaths
 	if err := json.Unmarshal(raw, &paths); err != nil {
-		return ""
+		return settings.StoragePaths{}
 	}
-	return paths.WorkDir
+	return paths
+}
+
+func (s *Service) configuredWorkDir(ctx context.Context) string {
+	return s.storagePaths(ctx).WorkDir
+}
+
+func (s *Service) configuredVaultDir(ctx context.Context) string {
+	return s.storagePaths(ctx).VaultDir
 }
 
 func (s *Service) analysisPolicy(ctx context.Context) (reflang.Languages, analyze.Config) {

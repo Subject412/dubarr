@@ -1,7 +1,8 @@
-import { screen, within } from '@testing-library/react'
+import { act, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import type { VaultItem, VaultSetItem, VaultSetMemberItem } from '../lib/api'
+import { queryKeys } from '../lib/hooks'
 import { groupVaultTracks, LEGACY_SET_LABEL, setStateLabel } from '../lib/vault'
 import { VaultPage } from '../pages/Vault'
 import { isMethod, jsonResponse, renderWithProviders } from './helpers'
@@ -275,10 +276,58 @@ describe('the vault page grouped by set', () => {
     await user.click(within(folder).getByRole('button'))
     expect(within(folder).getAllByTestId(/^vault-item-/)).toHaveLength(4)
 
-    // The failure is named once, not silently swallowed into `Set #N`.
+    // The failure is named once, not silently swallowed into `Set #N`, and the
+    // missing conflict report is covered rather than reading as "no conflicts".
     expect(screen.getByTestId('vault-sets-error')).toHaveTextContent(
-      'Set details unavailable; the archive below is still current.',
+      'Set details unavailable (set headers or the conflict report)',
+    )
+    expect(screen.getByTestId('vault-sets-error')).toHaveTextContent(
+      'the archive below is still current.',
     )
     expect(screen.queryByTestId('vault-set-anomalies')).toBeNull()
+  })
+
+  it('names a failed conflict report instead of reading as no conflicts', async () => {
+    vi.stubGlobal('fetch', vaultFetch({ anomaliesStatus: 500 }))
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    // The set listing is fine, so the archive still carries its headers.
+    const folder = await screen.findByTestId('vault-group-Shrek (2001)')
+    await userEvent.setup().click(within(folder).getByRole('button'))
+    expect(within(folder).getByText('Shrek.2001.PL.DUB')).toBeInTheDocument()
+
+    // The vanished panel is stated, not left to look like an empty report.
+    expect(await screen.findByTestId('vault-sets-error')).toHaveTextContent('the conflict report')
+    expect(screen.queryByTestId('vault-set-anomalies')).toBeNull()
+  })
+
+  it('keeps the set headers without a notice when a background refetch fails', async () => {
+    const base = vaultFetch()
+    let failSets = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (failSets && String(input).endsWith('/api/vault/sets') && isMethod(init, 'GET')) {
+          return jsonResponse({ error: 'boom' }, 500)
+        }
+        return base(input, init)
+      }),
+    )
+    const user = userEvent.setup()
+    const { client } = renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const folder = await screen.findByTestId('vault-group-Shrek (2001)')
+    await user.click(within(folder).getByRole('button'))
+    expect(within(folder).getByText('Shrek.2001.PL.DUB')).toBeInTheDocument()
+
+    failSets = true
+    await act(async () => {
+      await client.refetchQueries({ queryKey: queryKeys.vaultSets, exact: true })
+    })
+
+    // The failure left the cached answer in place: the headers are still real,
+    // so claiming the details are unavailable would be a lie.
+    expect(screen.queryByTestId('vault-sets-error')).toBeNull()
+    expect(within(folder).getByText('Shrek.2001.PL.DUB')).toBeInTheDocument()
   })
 })

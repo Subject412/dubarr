@@ -1736,8 +1736,10 @@ describe('whole-set upgrade preview (#262)', () => {
     expect(within(english).getByText('en/standard')).toBeInTheDocument()
     expect(within(english).getByText(/192 kbps/)).toBeInTheDocument()
 
-    // A complete donor has nothing to retire, so no partial-donor choices.
+    // A complete donor has nothing to retire, so no partial-donor choices and
+    // no retire badge: it only ever qualifies a member this donor cannot replace.
     expect(within(panel).queryByTestId('upgrade-missing')).toBeNull()
+    expect(within(panel).queryByText(/Retire to Trash/)).toBeNull()
     expect(within(panel).queryByRole('button', { name: /Keep the current set/ })).toBeNull()
   })
 

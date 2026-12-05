@@ -384,6 +384,11 @@ export function VaultPage() {
   const [done, setDone] = useState('')
 
   const items = vault.data?.items ?? []
+  // A failed background refetch keeps react-query's cached answer, so each read
+  // has only lost its detail when the failure left no data behind.
+  const setsDetailLost = vaultSets.isError && !vaultSets.data
+  const conflictsLost = anomalies.isError && !anomalies.data
+  const detailReadLost = setsDetailLost || conflictsLost
   const runRows = runs.data?.items ?? []
   const needsOrganise = vault.data?.needs_organise ?? 0
   const noArrTarget = vault.data?.no_arr_target ?? 0
@@ -746,18 +751,19 @@ export function VaultPage() {
         </div>
       )}
 
-      {items.length > 0 && (
+      {(detailReadLost || items.length > 0) && (
         <div className="mt-5">
-          {vaultSets.isError && (
+          {detailReadLost && (
             <p
               data-testid="vault-sets-error"
               role="status"
               className="mb-2 text-xs text-zinc-500"
             >
-              Set details unavailable; the archive below is still current.
+              Set details unavailable (set headers or the conflict report); the archive below is
+              still current.
             </p>
           )}
-          <TrackGroups items={items} sets={vaultSets.data?.sets} />
+          {items.length > 0 && <TrackGroups items={items} sets={vaultSets.data?.sets} />}
         </div>
       )}
 

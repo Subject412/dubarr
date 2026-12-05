@@ -344,6 +344,22 @@ func (s *Store) ListPreparedVaultReplacements(ctx context.Context) ([]VaultRepla
 	return out, nil
 }
 
+// CountPreparedVaultReplacementsForQueue counts the prepared rows one queue row
+// wrote. A prepared row whose swap already published the new bytes is durable
+// evidence of a write even when the writer returned no entry.
+func (s *Store) CountPreparedVaultReplacementsForQueue(ctx context.Context, queueID int64) (int, error) {
+	if queueID <= 0 {
+		return 0, nil
+	}
+	var count int
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT count(*) FROM vault_replacements WHERE import_queue_id = ? AND status = ?`,
+		queueID, string(VaultReplacementPrepared)).Scan(&count); err != nil {
+		return 0, fmt.Errorf("store: count prepared vault replacements for queue row %d: %w", queueID, err)
+	}
+	return count, nil
+}
+
 // FinishVaultReplacement closes a row into a terminal status, guarded by the
 // transition table (only prepared has outgoing moves). detail replaces the
 // prepared metadata with an operator-facing sentence for needs_attention.

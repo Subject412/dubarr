@@ -420,6 +420,33 @@ func TestRequeueImportCandidate(t *testing.T) {
 		}
 	})
 
+	t.Run("requeue clears the whole-set upgrade intent", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "extracting"})
+		id := ids["/w/candidate.mkv"]
+		setID, _ := seedUpgradeSet(t, s, ctx, "upgrade-old", [2]string{"pl", "standard"})
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET replace_set_id = ?, retire_unsupplied = 1 WHERE id = ?`,
+			setID, id); err != nil {
+			t.Fatalf("seed the upgrade intent: %v", err)
+		}
+
+		if err := s.RequeueImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RequeueImportCandidate: %v", err)
+		}
+		var (
+			storedSet    int64
+			storedRetire bool
+		)
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COALESCE(replace_set_id, 0), retire_unsupplied FROM import_queue WHERE id = ?`, id).
+			Scan(&storedSet, &storedRetire); err != nil {
+			t.Fatalf("read requeued row: %v", err)
+		}
+		if storedSet != 0 || storedRetire {
+			t.Errorf("requeued set/retire = %d/%v, want 0/false", storedSet, storedRetire)
+		}
+	})
+
 	t.Run("unknown id is not found", func(t *testing.T) {
 		s, ctx, _ := extractionFixture(t, nil)
 		if err := s.RequeueImportCandidate(ctx, 4242); !errors.Is(err, ErrImportCandidateNotFound) {
@@ -599,5 +626,133 @@ func TestImportNamedMethodIllegalMoves(t *testing.T) {
 				t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
 			}
 		})
+	}
+}
+
+// seedUpgradeSet inserts one vault media, one active Vault Set and its member
+// tracks, returning the set id and the audio_tracks ids in the order given.
+// lang/variant pairs are distinct so the partial member index accepts them.
+func seedUpgradeSet(t *testing.T, s *Store, ctx context.Context, group string, members ...[2]string) (int64, []int64) {
+	t.Helper()
+	res, err := s.DB.ExecContext(ctx,
+		`INSERT INTO vault_media (media_type, title, year, vault_folder_path)
+		 VALUES ('movie', 'Shrek', 2001, '/vault')`)
+	if err != nil {
+		t.Fatalf("insert vault media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("media id: %v", err)
+	}
+	res, err = s.DB.ExecContext(ctx,
+		`INSERT INTO vault_sets (group_uuid, vault_media_id, state) VALUES (?, ?, 'active')`,
+		group, mediaID)
+	if err != nil {
+		t.Fatalf("insert vault set: %v", err)
+	}
+	setID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("set id: %v", err)
+	}
+	ids := make([]int64, 0, len(members))
+	for i, member := range members {
+		res, err = s.DB.ExecContext(ctx,
+			`INSERT INTO audio_tracks
+			 (vault_media_id, group_uuid, lang_iso2, variant, file_path, sha256,
+			  codec, channels, channel_count, set_id)
+			 VALUES (?, ?, ?, ?, ?, ?, 'ac3', '5.1', 6, ?)`,
+			mediaID, group, member[0], member[1],
+			"/vault/"+group+"-"+member[0]+"-"+member[1]+".mka",
+			"sha-"+group+"-"+member[0]+"-"+member[1], setID)
+		if err != nil {
+			t.Fatalf("insert member %d: %v", i, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("member id %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+	return setID, ids
+}
+
+// TestApproveImportCandidateRecordsAWholeSetUpgrade pins P4b's approval shape:
+// every proposed track may carry a replacement id when all belong to the named
+// set, and both the durable set id and the operator's retire_missing choice are
+// readable by the extraction worker.
+func TestApproveImportCandidateRecordsAWholeSetUpgrade(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
+	id := ids["/w/candidate.mkv"]
+	setID, trackIDs := seedUpgradeSet(t, s, ctx, "upgrade-old", [2]string{"pl", "standard"}, [2]string{"en", "standard"})
+
+	selection := []ImportTrackSelection{
+		{StreamIndex: 1, LangISO2: "pl", Mux: true, ReplaceVaultTrackID: trackIDs[0]},
+		{StreamIndex: 2, LangISO2: "en", ReplaceVaultTrackID: trackIDs[1]},
+	}
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{
+		Tracks:           selection,
+		ReplaceSetID:     setID,
+		RetireUnsupplied: true,
+	}); err != nil {
+		t.Fatalf("ApproveImportCandidate: %v", err)
+	}
+
+	var (
+		status       string
+		storedSet    int64
+		storedRetire bool
+		selectedRaw  string
+	)
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT status, COALESCE(replace_set_id, 0), retire_unsupplied, selected_exports_json
+		   FROM import_queue WHERE id = ?`, id).
+		Scan(&status, &storedSet, &storedRetire, &selectedRaw); err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if status != "extracting" || storedSet != setID || !storedRetire {
+		t.Errorf("row = status %q set %d retire %v, want extracting/%d/true", status, storedSet, storedRetire, setID)
+	}
+	var got []ImportTrackSelection
+	if err := json.Unmarshal([]byte(selectedRaw), &got); err != nil {
+		t.Fatalf("decode selection: %v", err)
+	}
+	if !reflect.DeepEqual(got, selection) {
+		t.Errorf("selection = %+v, want %+v", got, selection)
+	}
+
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v), want a job", ok, err)
+	}
+	if job.ReplaceSetID != setID || !job.RetireUnsupplied {
+		t.Errorf("job set/retire = %d/%v, want %d/true", job.ReplaceSetID, job.RetireUnsupplied, setID)
+	}
+	if !reflect.DeepEqual(job.SelectedTracks, selection) {
+		t.Errorf("job selection = %+v, want %+v", job.SelectedTracks, selection)
+	}
+}
+
+// TestApproveImportCandidateRefusesAReplacementFromAnotherSet pins the store
+// half of "multiple replacement ids are legal only inside one set": a selection
+// naming a track the replacement set does not own is refused before anything is
+// written, and the row stays pending.
+func TestApproveImportCandidateRefusesAReplacementFromAnotherSet(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
+	id := ids["/w/candidate.mkv"]
+	setID, trackIDs := seedUpgradeSet(t, s, ctx, "upgrade-old", [2]string{"pl", "standard"})
+	_, otherIDs := seedUpgradeSet(t, s, ctx, "upgrade-other", [2]string{"en", "standard"})
+
+	err := s.ApproveImportCandidate(ctx, id, ImportApproval{
+		Tracks: []ImportTrackSelection{
+			{StreamIndex: 1, LangISO2: "pl", ReplaceVaultTrackID: trackIDs[0]},
+			{StreamIndex: 2, LangISO2: "en", ReplaceVaultTrackID: otherIDs[0]},
+		},
+		ReplaceSetID: setID,
+	})
+	if !errors.Is(err, ErrImportCandidateReplaceSet) {
+		t.Fatalf("error = %v, want ErrImportCandidateReplaceSet", err)
+	}
+	if status, _ := queueRow(t, s, ctx, id); status != "pending_approval" {
+		t.Errorf("status = %q after a refused whole-set approval, want pending_approval", status)
 	}
 }

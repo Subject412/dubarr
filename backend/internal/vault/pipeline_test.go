@@ -1703,6 +1703,105 @@ func TestCompleteVaultReplacementChecksTheTargetSetContract(t *testing.T) {
 			t.Fatalf("CompleteVaultReplacement = %v, want ErrVaultReplacementTargetSet for a cross-scope set", err)
 		}
 	})
+	// Same media, another episode: the completion's own scope re-read must
+	// report the target-set refusal, not ErrVaultTrackChanged. The writer's
+	// pre-check is covered elsewhere; this case reaches the store directly so
+	// a COALESCE sentinel or nil-vs-0 mix-up in the re-read would surface.
+	t.Run("cross episode", func(t *testing.T) {
+		h := newHarness(t)
+		media := store.VaultMediaRecord{
+			MediaType: "series",
+			Title:     "Cyberpunk: Edgerunners",
+			Year:      2022,
+			TVDBID:    424242,
+		}
+		season, episode := intPtr(1), intPtr(2)
+		mediaID, err := h.db.EnsureVaultMedia(h.ctx, media)
+		if err != nil {
+			t.Fatalf("EnsureVaultMedia: %v", err)
+		}
+		group, err := newGroupUUID()
+		if err != nil {
+			t.Fatalf("newGroupUUID: %v", err)
+		}
+		oldSet, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+			GroupUUID: group, VaultMediaID: mediaID,
+			SeasonNumber: season, EpisodeNumber: episode,
+		})
+		if err != nil {
+			t.Fatalf("CreateVaultSet(old): %v", err)
+		}
+		staged := h.stage(1, "old-donor.pl.1.mka", []byte("old bytes"))
+		req := baseRequest(staged)
+		req.Media = media
+		req.BaseName = "Cyberpunk Edgerunners (2022) S01E02"
+		req.Folder = "series/Cyberpunk Edgerunners (2022)/Season 01"
+		req.SeasonNumber, req.EpisodeNumber = season, episode
+		req.SetID = oldSet.ID
+		old, err := h.writer.Write(h.ctx, req)
+		if err != nil {
+			t.Fatalf("archive old episode: %v", err)
+		}
+		before, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+		if err != nil {
+			t.Fatalf("VaultTrackByID: %v", err)
+		}
+		targetGroup, err := newGroupUUID()
+		if err != nil {
+			t.Fatalf("newGroupUUID: %v", err)
+		}
+		target, err := h.db.CreateVaultSet(h.ctx, store.VaultSetCreate{
+			GroupUUID: targetGroup, VaultMediaID: mediaID,
+			SeasonNumber: season, EpisodeNumber: intPtr(1),
+		})
+		if err != nil {
+			t.Fatalf("CreateVaultSet(target): %v", err)
+		}
+
+		newSum := digestOf([]byte("new bytes"))
+		finalRel, err := filepath.Rel(h.vault, old.Path)
+		if err != nil {
+			t.Fatalf("relative final path: %v", err)
+		}
+		auditID, err := h.db.CreateVaultReplacement(h.ctx, store.VaultReplacementRecord{
+			TrackID:      old.ID,
+			VaultMediaID: mediaID,
+			LangISO2:     "pl",
+			FinalPath:    finalRel,
+			TrashPath:    ".trash/20261130T120000Z-1-old.pl.mka",
+			OldSHA256:    old.SHA256,
+			NewSHA256:    newSum,
+			Status:       store.VaultReplacementPrepared,
+			StartedAt:    time.Now().UTC(),
+			Detail:       newReplacementDetail(t, 0),
+		})
+		if err != nil {
+			t.Fatalf("CreateVaultReplacement: %v", err)
+		}
+
+		err = h.db.CompleteVaultReplacement(h.ctx, auditID, store.VaultTrackUpdate{
+			TrackID: old.ID, OldSHA256: old.SHA256, SHA256: newSum,
+			Codec: "eac3", Channels: "5.1", ChannelCount: 6,
+			OldSetID: before.SetID, NewSetID: target.ID, NewGroupUUID: target.GroupUUID,
+		}, time.Now().UTC())
+		if !errors.Is(err, store.ErrVaultReplacementTargetSet) {
+			t.Fatalf("CompleteVaultReplacement = %v, want ErrVaultReplacementTargetSet for another episode", err)
+		}
+		if errors.Is(err, store.ErrVaultTrackChanged) {
+			t.Fatalf("CompleteVaultReplacement = %v, want the scope refusal, not ErrVaultTrackChanged", err)
+		}
+		track, _, err := h.db.VaultTrackByID(h.ctx, old.ID)
+		if err != nil {
+			t.Fatalf("VaultTrackByID after refusal: %v", err)
+		}
+		if track.SetID != before.SetID || track.GroupUUID != before.GroupUUID || track.SHA256 != old.SHA256 {
+			t.Errorf("track changed by a cross-episode completion: %+v", track)
+		}
+		rec, found := replacementStatus(t, h, auditID)
+		if !found || rec.Status != store.VaultReplacementPrepared {
+			t.Errorf("audit row = %+v (found %v), want prepared", rec, found)
+		}
+	})
 }
 
 // TestCompleteVaultReplacementRefusesADuplicateMemberKey covers the race the

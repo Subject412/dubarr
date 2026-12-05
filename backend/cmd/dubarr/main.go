@@ -971,26 +971,39 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		// replacement treats the donor's tracks as one unit. A pure replacement
 		// pass writes no new member and leaves the existing set untouched, so a
 		// set is created only when at least one track is a new archive.
-		setID, err := archiveSetFor(ctx, st, job, media, groupUUID, tracks)
-		if err != nil {
-			return err
+		var (
+			setID   int64
+			upgrade *vaultSetUpgrade
+		)
+		if job.ReplaceSetID > 0 {
+			upgrade, err = beginVaultSetUpgrade(ctx, st, job, media, groupUUID)
+			if err != nil {
+				return err
+			}
+			setID = upgrade.newSetID
+		} else {
+			setID, err = archiveSetFor(ctx, st, job, media, groupUUID, tracks)
+			if err != nil {
+				return err
+			}
+			// One cleanup path for every failure after the set exists: a set
+			// whose writes left it member-less is superseded, and a cleanup
+			// failure is joined into the error instead of masking the original
+			// cause.
+			defer func() {
+				if err == nil {
+					return
+				}
+				// The failed request's ctx may already be cancelled; cleanup
+				// still has to read and transition the set, so it gets its own
+				// short budget that keeps the request's values.
+				cleanupCtx, cancel := vaultSetCleanupContext(ctx)
+				defer cancel()
+				if cleanupErr := discardEmptyArchiveSet(cleanupCtx, st, setID); cleanupErr != nil {
+					err = errors.Join(err, cleanupErr)
+				}
+			}()
 		}
-		// One cleanup path for every failure after the set exists: a set whose
-		// writes left it member-less is superseded, and a cleanup failure is
-		// joined into the error instead of masking the original cause.
-		defer func() {
-			if err == nil {
-				return
-			}
-			// The failed request's ctx may already be cancelled; cleanup still
-			// has to read and transition the set, so it gets its own short
-			// budget that keeps the request's values.
-			cleanupCtx, cancel := vaultSetCleanupContext(ctx)
-			defer cancel()
-			if cleanupErr := discardEmptyArchiveSet(cleanupCtx, st, setID); cleanupErr != nil {
-				err = errors.Join(err, cleanupErr)
-			}
-		}()
 		staged := make(map[int]*vault.Entry, len(tracks))
 		for i, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
@@ -1016,12 +1029,27 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				// writer swaps the bytes in place instead of archiving a second
 				// track for the same language (ADR-0015).
 				ReplaceTrackID: replaceTrackIDFor(job.SelectedTracks, track.StreamIndex),
+				ReplaceSetID:   job.ReplaceSetID,
 				// Actor and Reason stay empty: the approved queue row is the actor.
 			})
+			if entry != nil && upgrade != nil {
+				// Write can return an entry with a staging-cleanup error after
+				// the bytes and row are durable: count it as a write so a
+				// later failure is treated as partial, not compensated.
+				upgrade.writes++
+			}
 			if err != nil {
+				if upgrade != nil {
+					return upgrade.fail(ctx, st, fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err))
+				}
 				return fmt.Errorf("archive %s: %w", filepath.Base(track.Path), err)
 			}
 			staged[track.StreamIndex] = entry
+		}
+		if upgrade != nil {
+			if err := upgrade.finish(ctx, st, writer, job); err != nil {
+				return upgrade.fail(ctx, st, err)
+			}
 		}
 
 		mux := muxSelection(job.SelectedTracks)
@@ -1075,6 +1103,149 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		}
 		return nil
 	}
+}
+
+// vaultSetUpgrade is the in-flight whole-set replacement: the old set moving to
+// retiring, the new set installing, and the members the donor does not supply.
+// It is constructed before the first write so a failure can be classified as
+// compensated (no write landed) or unprovable (a partial set was written).
+type vaultSetUpgrade struct {
+	oldSet      store.VaultSetRecord
+	newSetID    int64
+	missing     []store.VaultTrackRecord
+	writes      int
+	oldRetiring bool
+}
+
+// vaultSetUpgradeRetireReason is the audit reason for a member a whole-set
+// upgrade retires because the donor does not supply it.
+const vaultSetUpgradeRetireReason = "whole-set upgrade: the donor does not supply this member"
+
+// beginVaultSetUpgrade creates the new installing set and moves the old set to
+// retiring (ADR-0028). The new set is created first: a failure before any write
+// then only has to return the old set to active and abandon the empty new set.
+func beginVaultSetUpgrade(ctx context.Context, st *store.Store, job store.ImportExtractionJob, media store.VaultMediaRecord, groupUUID string) (*vaultSetUpgrade, error) {
+	old, found, err := st.VaultSetByID(ctx, job.ReplaceSetID)
+	if err != nil {
+		return nil, fmt.Errorf("queue row %d: read the set being replaced: %w", job.ID, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("queue row %d: the set being replaced %d does not exist", job.ID, job.ReplaceSetID)
+	}
+	if old.State != store.VaultSetActive {
+		return nil, fmt.Errorf("queue row %d: vault set %d is %s, not active", job.ID, old.ID, old.State)
+	}
+	members, err := st.VaultSetMembers(ctx, old.ID)
+	if err != nil {
+		return nil, fmt.Errorf("queue row %d: read members of vault set %d: %w", job.ID, old.ID, err)
+	}
+	supplied := make(map[int64]bool, len(job.SelectedTracks))
+	for _, track := range job.SelectedTracks {
+		if track.ReplaceVaultTrackID > 0 {
+			supplied[track.ReplaceVaultTrackID] = true
+		}
+	}
+	missing := make([]store.VaultTrackRecord, 0, len(members))
+	for _, member := range members {
+		if !supplied[member.ID] {
+			missing = append(missing, member)
+		}
+	}
+	if len(missing) > 0 && !job.RetireUnsupplied {
+		return nil, fmt.Errorf("queue row %d: the donor does not supply %d member(s) of vault set %d and retire_missing was not approved",
+			job.ID, len(missing), old.ID)
+	}
+
+	mediaID, err := st.EnsureVaultMedia(ctx, media)
+	if err != nil {
+		return nil, fmt.Errorf("queue row %d: record the vault media before the new set: %w", job.ID, err)
+	}
+	newSet, err := st.CreateVaultSet(ctx, store.VaultSetCreate{
+		GroupUUID:     groupUUID,
+		VaultMediaID:  mediaID,
+		SeasonNumber:  job.SeasonNumber,
+		EpisodeNumber: job.EpisodeNumber,
+		State:         store.VaultSetInstalling,
+		ImportQueueID: job.ID,
+		DonorLabel:    job.Filename,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("queue row %d: create the new vault set: %w", job.ID, err)
+	}
+	moved, err := st.TransitionVaultSet(ctx, old.ID, store.VaultSetRetiring)
+	if err != nil {
+		_, _ = st.TransitionVaultSet(ctx, newSet.ID, store.VaultSetSuperseded)
+		return nil, fmt.Errorf("queue row %d: start retiring vault set %d: %w", job.ID, old.ID, err)
+	}
+	if !moved {
+		_, _ = st.TransitionVaultSet(ctx, newSet.ID, store.VaultSetSuperseded)
+		return nil, fmt.Errorf("queue row %d: vault set %d could not move to retiring", job.ID, old.ID)
+	}
+	return &vaultSetUpgrade{
+		oldSet:      old,
+		newSetID:    newSet.ID,
+		missing:     missing,
+		oldRetiring: true,
+	}, nil
+}
+
+// finish completes the upgrade: retire the members the operator agreed to lose,
+// then move the old set to superseded and the new set to active. Archive-only
+// upgrades call it too, so the set lifecycle never depends on a mux being born.
+func (u *vaultSetUpgrade) finish(ctx context.Context, st *store.Store, writer *vault.Writer, job store.ImportExtractionJob) error {
+	if job.RetireUnsupplied {
+		for _, member := range u.missing {
+			if err := writer.RetireTrack(ctx, member.ID, vaultSetUpgradeRetireReason, ""); err != nil {
+				return fmt.Errorf("retire unsupplied member %d (%s/%s): %w",
+					member.ID, member.LangISO2, member.Variant, err)
+			}
+		}
+	}
+	if _, err := st.TransitionVaultSet(ctx, u.oldSet.ID, store.VaultSetSuperseded); err != nil {
+		return fmt.Errorf("supersede the replaced vault set %d: %w", u.oldSet.ID, err)
+	}
+	moved, err := st.TransitionVaultSet(ctx, u.newSetID, store.VaultSetActive)
+	if err != nil {
+		return fmt.Errorf("activate the new vault set %d: %w", u.newSetID, err)
+	}
+	if !moved {
+		return fmt.Errorf("new vault set %d could not move to active", u.newSetID)
+	}
+	return nil
+}
+
+// fail settles a failed upgrade. Before any write the old set can be returned to
+// active and the empty new set abandoned; after a write the state cannot be
+// undone, so both sets are marked needs_attention for the operator and the
+// report. Cleanup gets its own context budget so a cancelled request can still
+// record the outcome.
+func (u *vaultSetUpgrade) fail(ctx context.Context, st *store.Store, cause error) error {
+	cleanupCtx, cancel := vaultSetCleanupContext(ctx)
+	defer cancel()
+
+	errs := []error{cause}
+	if u.writes == 0 {
+		if u.oldRetiring {
+			if _, err := st.TransitionVaultSet(cleanupCtx, u.oldSet.ID, store.VaultSetActive); err != nil &&
+				!errors.Is(err, store.ErrVaultSetNotFound) {
+				errs = append(errs, fmt.Errorf("return vault set %d to active: %w", u.oldSet.ID, err))
+			}
+		}
+		if _, err := st.TransitionVaultSet(cleanupCtx, u.newSetID, store.VaultSetSuperseded); err != nil &&
+			!errors.Is(err, store.ErrVaultSetNotFound) {
+			errs = append(errs, fmt.Errorf("abandon the new vault set %d: %w", u.newSetID, err))
+		}
+		return errors.Join(errs...)
+	}
+	reason := fmt.Sprintf("whole-set upgrade from set %d failed after %d write(s): %v",
+		u.oldSet.ID, u.writes, cause)
+	for _, id := range []int64{u.oldSet.ID, u.newSetID} {
+		if err := st.MarkVaultSetNeedsAttention(cleanupCtx, id, reason); err != nil &&
+			!errors.Is(err, store.ErrVaultSetState) && !errors.Is(err, store.ErrVaultSetNotFound) {
+			errs = append(errs, fmt.Errorf("mark vault set %d needs_attention: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // archiveSetFor creates the one active Vault Set an extraction job writes into

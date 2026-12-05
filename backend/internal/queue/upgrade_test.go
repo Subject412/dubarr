@@ -25,6 +25,10 @@ import (
 type upgradeFixture struct {
 	*harness
 	vaultDir string
+	// mediaID is the one movie vault_media row seeded tracks share, so a test
+	// that seeds two sets for one title uses the same member-key scope the
+	// production catalogue would.
+	mediaID int64
 }
 
 func newUpgradeFixture(t *testing.T) *upgradeFixture {
@@ -43,9 +47,22 @@ func newUpgradeFixture(t *testing.T) *upgradeFixture {
 
 // seedVaultTrack writes one archived movie track the matched cache row can
 // resolve (title + year), returning its audio_tracks id. name distinguishes
-// languages: file_path is UNIQUE.
+// languages: file_path is UNIQUE. The track is the only member of its own active
+// Vault Set, so a whole-set upgrade of it leaves every other seeded track alone.
 func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, content []byte) int64 {
 	t.Helper()
+	mediaID := u.seedMovieMedia(t)
+	setID := u.createVaultSet(t, mediaID, "group-"+name, nil, nil)
+	return u.seedSetMember(t, mediaID, setID, lang, "standard", name, sha, content)
+}
+
+// seedMovieMedia inserts the vault_media row a movie's tracks belong to. The
+// first call's row is reused, so several seeded sets stay scoped to one title.
+func (u *upgradeFixture) seedMovieMedia(t *testing.T) int64 {
+	t.Helper()
+	if u.mediaID != 0 {
+		return u.mediaID
+	}
 	ctx := context.Background()
 	var (
 		title string
@@ -66,7 +83,30 @@ func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, co
 	if err != nil {
 		t.Fatalf("vault media id: %v", err)
 	}
+	u.mediaID = mediaID
+	return mediaID
+}
 
+// createVaultSet inserts one active vault_set scoped to the movie.
+func (u *upgradeFixture) createVaultSet(t *testing.T, mediaID int64, group string, season, episode *int) int64 {
+	t.Helper()
+	res, err := u.db.ExecContext(context.Background(),
+		`INSERT INTO vault_sets (group_uuid, vault_media_id, season_number, episode_number, state)
+		 VALUES (?, ?, ?, ?, 'active')`,
+		group, mediaID, season, episode)
+	if err != nil {
+		t.Fatalf("insert vault set: %v", err)
+	}
+	setID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault set id: %v", err)
+	}
+	return setID
+}
+
+// seedSetMember writes one archived track into an existing set.
+func (u *upgradeFixture) seedSetMember(t *testing.T, mediaID, setID int64, lang, variant, name, sha string, content []byte) int64 {
+	t.Helper()
 	rel := filepath.ToSlash(filepath.Join("movies", name))
 	path := filepath.Join(u.vaultDir, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -76,12 +116,13 @@ func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, co
 		t.Fatalf("write vault track: %v", err)
 	}
 
-	res, err = u.db.ExecContext(ctx,
+	res, err := u.db.ExecContext(context.Background(),
 		`INSERT INTO audio_tracks
 		 (vault_media_id, group_uuid, lang_iso2, variant, file_path, sha256,
-		  codec, channels, channel_count, bitrate_bps)
-		 VALUES (?, ?, ?, 'dubbing', ?, ?, 'ac3', '5.1', 6, 640000)`,
-		mediaID, "group-"+lang, lang, rel, sha)
+		  codec, channels, channel_count, bitrate_bps, set_id)
+		 VALUES (?, (SELECT group_uuid FROM vault_sets WHERE id = ?), ?, ?, ?, ?,
+		         'ac3', '5.1', 6, 640000, ?)`,
+		mediaID, setID, lang, variant, rel, sha, setID)
 	if err != nil {
 		t.Fatalf("insert vault track: %v", err)
 	}
@@ -90,6 +131,21 @@ func (u *upgradeFixture) seedVaultTrack(t *testing.T, lang, name, sha string, co
 		t.Fatalf("vault track id: %v", err)
 	}
 	return id
+}
+
+// seedVaultSet writes one active movie set holding the given languages and
+// returns the set id plus member ids by language. label keeps group UUIDs and
+// file paths unique when a test seeds a second set for the same title.
+func (u *upgradeFixture) seedVaultSet(t *testing.T, label string, langs ...string) (int64, map[string]int64) {
+	t.Helper()
+	mediaID := u.seedMovieMedia(t)
+	setID := u.createVaultSet(t, mediaID, "set-"+label, nil, nil)
+	ids := make(map[string]int64, len(langs))
+	for _, lang := range langs {
+		ids[lang] = u.seedSetMember(t, mediaID, setID, lang, "standard",
+			"Minions."+label+"."+lang+".mka", label+"-"+lang+"-sha", []byte(lang+" old audio"))
+	}
+	return setID, ids
 }
 
 // seedSeriesVaultTrack writes one archived episode track for the matched
@@ -130,11 +186,23 @@ func (u *upgradeFixture) seedSeriesVaultTrack(t *testing.T, lang, name, sha stri
 	}
 
 	res, err = u.db.ExecContext(ctx,
+		`INSERT INTO vault_sets (group_uuid, vault_media_id, season_number, episode_number, state)
+		 VALUES (?, ?, ?, ?, 'active')`,
+		"group-"+name, mediaID, season, episode)
+	if err != nil {
+		t.Fatalf("insert series vault set: %v", err)
+	}
+	setID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("series vault set id: %v", err)
+	}
+
+	res, err = u.db.ExecContext(ctx,
 		`INSERT INTO audio_tracks
 		 (vault_media_id, season_number, episode_number, group_uuid, lang_iso2, variant,
-		  file_path, sha256, codec, channels, channel_count, bitrate_bps)
-		 VALUES (?, ?, ?, ?, ?, 'dubbing', ?, ?, 'ac3', '5.1', 6, 640000)`,
-		mediaID, season, episode, "group-"+lang, lang, rel, sha)
+		  file_path, sha256, codec, channels, channel_count, bitrate_bps, set_id)
+		 VALUES (?, ?, ?, ?, ?, 'standard', ?, ?, 'ac3', '5.1', 6, 640000, ?)`,
+		mediaID, season, episode, "group-"+name, lang, rel, sha, setID)
 	if err != nil {
 		t.Fatalf("insert series vault track: %v", err)
 	}
@@ -226,10 +294,17 @@ func (u *upgradeFixture) preview(t *testing.T, queueID int64, streamIndex string
 
 // upgradeBody is the POST body the UI sends back after a preview.
 func upgradeBody(preview upgradePreview) string {
+	return upgradeBodyWithRetire(preview, false)
+}
+
+// upgradeBodyWithRetire is upgradeBody plus the operator's explicit
+// retire_missing choice for a partial donor.
+func upgradeBodyWithRetire(preview upgradePreview, retire bool) string {
 	raw, _ := json.Marshal(map[string]any{
-		"stream_index": preview.New.StreamIndex,
-		"language":     preview.Language,
-		"preview_hash": preview.PreviewHash,
+		"stream_index":   preview.New.StreamIndex,
+		"language":       preview.Language,
+		"preview_hash":   preview.PreviewHash,
+		"retire_missing": retire,
 	})
 	return string(raw)
 }
@@ -246,21 +321,41 @@ func (u *upgradeFixture) donorPathOf(t *testing.T, queueID int64) string {
 }
 
 // wantUpgradeHash derives the preview token independently of the handler: the
-// documented formula over the operator's inputs plus the donor file's observed
-// size and mtime. A change to either side alone fails the comparison, which is
-// the point of the token.
+// documented formula over the clicked member, the whole set (id, state, member
+// ids/digests), every proposed stream and the missing list, plus the donor
+// file's observed size and mtime. A change to either side alone fails the
+// comparison, which is the point of the token.
 func wantUpgradeHash(t *testing.T, preview upgradePreview, donorPath string) string {
 	t.Helper()
 	info, err := os.Stat(donorPath)
 	if err != nil {
 		t.Fatalf("stat donor %s: %v", donorPath, err)
 	}
-	raw := fmt.Sprintf("%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%d\x00%d",
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d",
 		preview.QueueID, preview.Old.TrackID, preview.New.StreamIndex, preview.Language,
 		preview.Old.SHA256, preview.TargetPath, preview.Mux,
-		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS,
-		info.Size(), info.ModTime().UnixNano())
-	sum := sha256.Sum256([]byte(raw))
+		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS)
+	if set := preview.Set; set != nil {
+		fmt.Fprintf(&b, "\x00%d\x00%s\x00%t\x00%d", set.SetID, set.State, set.Complete, len(set.Members))
+		for _, member := range set.Members {
+			fmt.Fprintf(&b, "\x00%d\x00%s\x00%s\x00%s",
+				member.TrackID, member.Language, member.Variant, member.SHA256)
+		}
+		fmt.Fprintf(&b, "\x00%d", len(set.Proposed))
+		for _, proposed := range set.Proposed {
+			fmt.Fprintf(&b, "\x00%d\x00%s\x00%s\x00%d\x00%t\x00%s\x00%s\x00%d\x00%d",
+				proposed.StreamIndex, proposed.Language, proposed.Variant,
+				proposed.ReplaceTrackID, proposed.Mux, proposed.Codec,
+				proposed.Channels, proposed.ChannelCount, proposed.BitrateBPS)
+		}
+		fmt.Fprintf(&b, "\x00%d", len(set.Missing))
+		for _, missing := range set.Missing {
+			fmt.Fprintf(&b, "\x00%d\x00%s\x00%s", missing.TrackID, missing.Language, missing.Variant)
+		}
+	}
+	fmt.Fprintf(&b, "\x00%d\x00%d", info.Size(), info.ModTime().UnixNano())
+	sum := sha256.Sum256([]byte(b.String()))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
@@ -445,15 +540,30 @@ func TestUpgradeApplyArchivesOnlyWhenTargetHasLanguage(t *testing.T) {
 	if status != "extracting" {
 		t.Fatalf("status = %q, want extracting", status)
 	}
-	if len(selection) != 1 {
-		t.Fatalf("selection = %+v, want exactly the replacement track", selection)
+	var got *store.ImportTrackSelection
+	for i := range selection {
+		if selection[i].StreamIndex == preview.New.StreamIndex {
+			got = &selection[i]
+		}
 	}
-	got := selection[0]
+	if got == nil {
+		t.Fatalf("selection = %+v, want the clicked stream", selection)
+	}
 	if got.ReplaceVaultTrackID != oldID || got.ReuseVaultTrackID != 0 || got.Mux {
-		t.Errorf("selection = %+v, want replace=%d, no reuse, mux=false", got, oldID)
+		t.Errorf("selection = %+v, want replace=%d, no reuse, mux=false", *got, oldID)
 	}
 	if got.StreamIndex != 1 || got.LangISO2 != "pl" || got.ProbedLangISO2 != "pl" {
-		t.Errorf("selection = %+v, want stream 1 pl probed pl", got)
+		t.Errorf("selection = %+v, want stream 1 pl probed pl", *got)
+	}
+	// The donor's English is a new language: the whole-set upgrade archives it
+	// beside the replacement instead of silently dropping it.
+	if len(selection) != 2 {
+		t.Fatalf("selection = %+v, want the replacement plus the new en member", selection)
+	}
+	for _, entry := range selection {
+		if entry.LangISO2 == "en" && entry.ReplaceVaultTrackID != 0 {
+			t.Errorf("new en entry = %+v, want ReplaceVaultTrackID 0", entry)
+		}
 	}
 }
 
@@ -478,8 +588,14 @@ func TestUpgradeApplyMuxesWhenTargetLacksLanguage(t *testing.T) {
 	if status != "extracting" {
 		t.Fatalf("status = %q, want extracting", status)
 	}
-	if len(selection) != 1 || !selection[0].Mux || selection[0].ReplaceVaultTrackID != oldID {
-		t.Fatalf("selection = %+v, want one muxing replacement of track %d", selection, oldID)
+	if len(selection) != 2 {
+		t.Fatalf("selection = %+v, want the muxing replacement plus the new en member", selection)
+	}
+	if got := selection[0]; !got.Mux || got.ReplaceVaultTrackID != oldID {
+		t.Fatalf("selection[0] = %+v, want one muxing replacement of track %d", got, oldID)
+	}
+	if got := selection[1]; got.Mux || got.ReplaceVaultTrackID != 0 || got.LangISO2 != "en" {
+		t.Errorf("selection[1] = %+v, want a non-muxing new en member", got)
 	}
 	// The operator's action is never badged as auto-accepted.
 	var raw string
@@ -652,10 +768,11 @@ func TestUpgradePreviewConfirmsAnUntaggedDonorStream(t *testing.T) {
 	}
 
 	_, selection := u.statusOf(t, id)
-	if len(selection) != 1 {
-		t.Fatalf("selection = %+v, want 1", selection)
+	if len(selection) != 2 {
+		t.Fatalf("selection = %+v, want the confirmed pl replacement plus the new en member", selection)
 	}
-	if got := selection[0]; got.LangISO2 != "pl" || got.ProbedLangISO2 != "" || !got.LanguageConfirmed ||
+	got := selection[0]
+	if got.LangISO2 != "pl" || got.ProbedLangISO2 != "" || !got.LanguageConfirmed ||
 		got.ReplaceVaultTrackID != oldID || !got.Mux {
 		t.Errorf("selection = %+v, want pl confirmed from an untagged stream replacing %d", got, oldID)
 	}
@@ -857,5 +974,237 @@ func TestUpgradePreviewHashSeparatesFields(t *testing.T) {
 	}
 	if upgradePreviewHash(a, stamp) != upgradePreviewHash(a, stamp) {
 		t.Error("the same state hashed differently on two calls")
+	}
+}
+
+// upgradePolishOnlyProbeJSON is a donor that supplies only the Polish dub: a partial
+// set upgrade must name the English member it cannot replace.
+const upgradePolishOnlyProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"},
+ {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"pol"}}
+]}`
+
+// TestUpgradePreviewListsTheWholeSet pins P4b's preview shape: the clicked
+// member's set with every member, the donor stream proposed for each, an empty
+// missing list and a complete verdict. Old/New still describe the clicked member
+// for a client that has not learned the set shape.
+func TestUpgradePreviewListsTheWholeSet(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	setID, ids := u.seedVaultSet(t, "whole", "pl", "en")
+
+	preview := u.preview(t, id, "1")
+	if preview.Set == nil {
+		t.Fatal("preview.Set = nil, want the clicked member's whole set")
+	}
+	set := preview.Set
+	if set.SetID != setID || set.State != "active" {
+		t.Errorf("set = %d/%q, want %d/active", set.SetID, set.State, setID)
+	}
+	if len(set.Members) != 2 || set.Members[0].TrackID != ids["pl"] || set.Members[1].TrackID != ids["en"] {
+		t.Fatalf("members = %+v, want both seeded members in id order", set.Members)
+	}
+	if len(set.Proposed) != 2 || len(set.Missing) != 0 || !set.Complete {
+		t.Fatalf("proposed/missing/complete = %+v/%+v/%v, want 2/0/true",
+			set.Proposed, set.Missing, set.Complete)
+	}
+	if got := set.Proposed[0]; got.StreamIndex != 1 || got.Language != "pl" ||
+		got.ReplaceTrackID != ids["pl"] || !got.Mux {
+		t.Errorf("proposed[0] = %+v, want the clicked pl replacement muxing", got)
+	}
+	if got := set.Proposed[1]; got.StreamIndex != 2 || got.Language != "en" ||
+		got.ReplaceTrackID != ids["en"] || got.Mux {
+		t.Errorf("proposed[1] = %+v, want the en replacement archive-only", got)
+	}
+	if preview.Old.TrackID != ids["pl"] || preview.New.StreamIndex != 1 || preview.Language != "pl" {
+		t.Errorf("clicked old/new/language = %d/%d/%q, want the pl member", preview.Old.TrackID, preview.New.StreamIndex, preview.Language)
+	}
+	if want := wantUpgradeHash(t, preview, u.donorPathOf(t, id)); preview.PreviewHash != want {
+		t.Errorf("preview_hash = %q, want %q", preview.PreviewHash, want)
+	}
+}
+
+// TestUpgradePartialSetNamesTheMissingAndRetiresOnApproval pins the operator's
+// only two choices for a partial donor: a 409 naming the missing member, or an
+// explicit retire_missing that records the set and the retirement intent.
+func TestUpgradePartialSetNamesTheMissingAndRetiresOnApproval(t *testing.T) {
+	u := newUpgradeFixture(t)
+	u.probeJSON = upgradePolishOnlyProbeJSON
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	setID, ids := u.seedVaultSet(t, "partial", "pl", "en")
+
+	preview := u.preview(t, id, "1")
+	if preview.Set == nil || preview.Set.Complete {
+		t.Fatalf("preview.Set = %+v, want an incomplete whole-set preview", preview.Set)
+	}
+	if len(preview.Set.Missing) != 1 || preview.Set.Missing[0].TrackID != ids["en"] ||
+		preview.Set.Missing[0].Language != "en" {
+		t.Fatalf("missing = %+v, want the en member", preview.Set.Missing)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("apply without retire_missing = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "en/standard") || !strings.Contains(msg, "retire_missing") {
+		t.Errorf("error = %q, want it to name en/standard and retire_missing", msg)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+
+	rec = u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBodyWithRetire(preview, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply with retire_missing = %d, body %s", rec.Code, rec.Body.String())
+	}
+	status, selection := u.statusOf(t, id)
+	if status != "extracting" || len(selection) != 1 || selection[0].ReplaceVaultTrackID != ids["pl"] {
+		t.Fatalf("status/selection = %q/%+v, want extracting with the pl replacement", status, selection)
+	}
+	var (
+		storedSet    int64
+		storedRetire bool
+	)
+	if err := u.db.QueryRow(
+		`SELECT COALESCE(replace_set_id, 0), retire_unsupplied FROM import_queue WHERE id = ?`, id).
+		Scan(&storedSet, &storedRetire); err != nil {
+		t.Fatalf("read approval intent: %v", err)
+	}
+	if storedSet != setID || !storedRetire {
+		t.Errorf("stored replace set/retire = %d/%v, want %d/true", storedSet, storedRetire, setID)
+	}
+}
+
+// TestUpgradeAddsANewLanguageToTheSet proves a donor language the set lacks is
+// proposed as a new member (ReplaceVaultTrackID 0), not treated as a missing
+// member of the old set.
+func TestUpgradeAddsANewLanguageToTheSet(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	_, ids := u.seedVaultSet(t, "add", "pl")
+
+	preview := u.preview(t, id, "1")
+	if preview.Set == nil || !preview.Set.Complete || len(preview.Set.Proposed) != 2 {
+		t.Fatalf("preview.Set = %+v, want a complete pl+en proposal", preview.Set)
+	}
+	var newMember *upgradeProposedTrack
+	for i := range preview.Set.Proposed {
+		if preview.Set.Proposed[i].Language == "en" {
+			newMember = &preview.Set.Proposed[i]
+		}
+	}
+	if newMember == nil || newMember.ReplaceTrackID != 0 {
+		t.Fatalf("en proposal = %+v, want a new member with ReplaceVaultTrackID 0", newMember)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s", rec.Code, rec.Body.String())
+	}
+	_, selection := u.statusOf(t, id)
+	if len(selection) != 2 {
+		t.Fatalf("selection = %+v, want both the pl replacement and the new en member", selection)
+	}
+	if selection[0].ReplaceVaultTrackID != ids["pl"] || selection[1].ReplaceVaultTrackID != 0 ||
+		selection[1].LangISO2 != "en" {
+		t.Errorf("selection = %+v, want pl replacement then new en", selection)
+	}
+}
+
+// TestUpgradeRefusesAKeyOwnedByAnotherSet is the no-merge rule: a proposed
+// member active in a different set is a 409 naming that set, and nothing is
+// approved.
+func TestUpgradeRefusesAKeyOwnedByAnotherSet(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["pl"]`)
+	u.seedVaultSet(t, "mine", "pl")
+	otherSet, _ := u.seedVaultSet(t, "other", "en")
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	msg := errorMessage(t, rec)
+	if !strings.Contains(msg, fmt.Sprintf("vault set %d", otherSet)) || !strings.Contains(msg, "en/standard") {
+		t.Errorf("error = %q, want it to name set %d and en/standard", msg, otherSet)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+}
+
+// TestUpgradePreviewHashCoversTheWholeSet pins every P4b input: the set id, a
+// member digest, a proposed language and the missing list each change the token
+// on their own.
+func TestUpgradePreviewHashCoversTheWholeSet(t *testing.T) {
+	stamp := donorStamp{size: 1234, modTimeN: 42}
+	base := upgradePreview{
+		QueueID:    7,
+		Language:   "pl",
+		TargetPath: "/media/x",
+		Old:        upgradeOldTrack{TrackID: 41, SHA256: "aa"},
+		New:        upgradeNewTrack{StreamIndex: 1, Codec: "eac3", Channels: "5.1", BitrateBPS: 640000},
+		Mux:        true,
+		Set: &upgradeSetPreview{
+			SetID: 9,
+			State: "active",
+			Members: []upgradeSetMember{
+				{TrackID: 41, Language: "pl", Variant: "standard", SHA256: "aa"},
+			},
+			Proposed: []upgradeProposedTrack{
+				{StreamIndex: 1, Language: "pl", Variant: "standard", ReplaceTrackID: 41, Mux: true},
+			},
+			Complete: true,
+		},
+	}
+	want := upgradePreviewHash(base, stamp)
+
+	memberDigest := base
+	memberDigest.Set = &upgradeSetPreview{
+		SetID:    9,
+		State:    "active",
+		Members:  []upgradeSetMember{{TrackID: 41, Language: "pl", Variant: "standard", SHA256: "bb"}},
+		Proposed: base.Set.Proposed,
+		Complete: true,
+	}
+	if upgradePreviewHash(memberDigest, stamp) == want {
+		t.Error("a changed member digest did not change the token")
+	}
+
+	setID := base
+	setID.Set = &upgradeSetPreview{
+		SetID:    10,
+		State:    "active",
+		Members:  base.Set.Members,
+		Proposed: base.Set.Proposed,
+		Complete: true,
+	}
+	if upgradePreviewHash(setID, stamp) == want {
+		t.Error("a changed set id did not change the token")
+	}
+
+	language := base
+	language.Set = &upgradeSetPreview{
+		SetID:    9,
+		State:    "active",
+		Members:  base.Set.Members,
+		Proposed: []upgradeProposedTrack{{StreamIndex: 1, Language: "en", Variant: "standard", ReplaceTrackID: 41}},
+		Complete: true,
+	}
+	if upgradePreviewHash(language, stamp) == want {
+		t.Error("a changed proposed language did not change the token")
+	}
+
+	missing := base
+	missing.Set = &upgradeSetPreview{
+		SetID:    9,
+		State:    "active",
+		Members:  base.Set.Members,
+		Proposed: base.Set.Proposed,
+		Missing:  []upgradeMissingTrack{{TrackID: 42, Language: "en", Variant: "standard"}},
+		Complete: false,
+	}
+	if upgradePreviewHash(missing, stamp) == want {
+		t.Error("a changed missing list did not change the token")
 	}
 }

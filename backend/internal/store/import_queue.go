@@ -37,6 +37,11 @@ var (
 	// is a settings guarantee, not a schema UNIQUE, so the store never trusts
 	// the kind test alone.
 	ErrImportCandidateInstanceMismatch = errors.New("store: import candidate arr instance does not match the library target")
+	// ErrImportCandidateReplaceSet reports a whole-set approval whose
+	// replacement tracks do not all belong to the named Vault Set. Replacement
+	// is a set operation: switching one member while its siblings stay behind
+	// would produce exactly the mixed set ADR-0028 forbids.
+	ErrImportCandidateReplaceSet = errors.New("store: replacement tracks do not belong to the replacement set")
 )
 
 // RecordImportCandidate inserts a newly discovered donor file into the
@@ -161,6 +166,16 @@ type ImportApproval struct {
 	// extracting like any other, and a requeue drops the member so the badge
 	// cannot outlive the approval that earned it.
 	AutoAccepted bool
+	// ReplaceSetID names the old Vault Set a whole-set upgrade replaces
+	// (migration 0017, ADR-0028). 0 is the per-track legacy shape: at most one
+	// ReplaceVaultTrackID is then legal. With a set id, several replacement
+	// tracks are legal only when every one belongs to it.
+	ReplaceSetID int64
+	// RetireUnsupplied records the operator's explicit choice to retire every
+	// old member the donor does not supply. It is written to
+	// import_queue.retire_unsupplied so the extraction hook does not have to
+	// infer the decision from JSON.
+	RetireUnsupplied bool
 }
 
 // ApproveImportCandidate records an approval's explicit track selection, the
@@ -177,7 +192,7 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	if libraryCacheID < 0 {
 		return fmt.Errorf("store: import candidate %d: library cache id must be positive", id)
 	}
-	if err := validateImportTrackSelection(approval.Tracks); err != nil {
+	if err := validateImportTrackSelection(approval.Tracks, approval.ReplaceSetID); err != nil {
 		return fmt.Errorf("store: import candidate %d: %w", id, err)
 	}
 	selectionRaw, err := json.Marshal(approval.Tracks)
@@ -207,6 +222,9 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	}
 	if status != string(ImportPendingApproval) {
 		return ErrImportCandidateState
+	}
+	if err := validateImportReplaceMembership(ctx, tx, approval.Tracks, approval.ReplaceSetID); err != nil {
+		return err
 	}
 
 	var match any
@@ -249,7 +267,8 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 		return fmt.Errorf("store: encode import candidate document: %w", err)
 	}
 
-	if err := markImportExtracting(ctx, tx, id, string(selectionRaw), string(encoded), match, approval.RequireExactMatch); err != nil {
+	if err := markImportExtracting(ctx, tx, id, string(selectionRaw), string(encoded), match,
+		approval.RequireExactMatch, approval.ReplaceSetID, approval.RetireUnsupplied); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -269,10 +288,11 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 // confirmation: naming an untagged track is itself the operator's choice.
 //
 // The selection is also a set: a repeated stream index would stage and write the
-// same track twice, and the second write would trash the first's bytes, while a
-// second replacement id names an intent the hook only forwards once. Both are
-// refused here rather than left to whichever reader notices first.
-func validateImportTrackSelection(tracks []ImportTrackSelection) error {
+// same track twice, and the second write would trash the first's bytes. A second
+// replacement id is legal only for a whole-set upgrade (replaceSetID > 0), where
+// every entry names a member of that one set; the membership itself is checked
+// against the database by validateImportReplaceMembership.
+func validateImportTrackSelection(tracks []ImportTrackSelection, replaceSetID int64) error {
 	if len(tracks) == 0 {
 		return ErrImportCandidateNoTracks
 	}
@@ -294,7 +314,7 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 			return fmt.Errorf("track %d cannot both reuse and replace vault audio", track.StreamIndex)
 		}
 		if track.ReplaceVaultTrackID > 0 {
-			if replaces {
+			if replaces && replaceSetID <= 0 {
 				return fmt.Errorf("tracks %d and %d both replace vault audio; an upgrade replaces one track",
 					replaceStream, track.StreamIndex)
 			}
@@ -308,6 +328,41 @@ func validateImportTrackSelection(tracks []ImportTrackSelection) error {
 		if probed != "" && !strings.EqualFold(chosen, probed) && !track.LanguageConfirmed {
 			return fmt.Errorf("track %d changes the probed language %q to %q without confirmation",
 				track.StreamIndex, probed, chosen)
+		}
+	}
+	return nil
+}
+
+// validateImportReplaceMembership proves every replacement id belongs to the
+// named replacement set. It runs inside the approval transaction, after the row
+// is known to be pending, so a tampered selection is refused before any status
+// moves. A legacy per-track replacement (replaceSetID 0) is left to the writer,
+// which guards the row's own set.
+func validateImportReplaceMembership(ctx context.Context, q importQueueQuerier, tracks []ImportTrackSelection, replaceSetID int64) error {
+	if replaceSetID <= 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(tracks))
+	for _, track := range tracks {
+		id := track.ReplaceVaultTrackID
+		if id <= 0 {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			return fmt.Errorf("%w: track %d is replaced twice", ErrImportCandidateReplaceSet, id)
+		}
+		seen[id] = struct{}{}
+		var setID sql.NullInt64
+		err := q.QueryRowContext(ctx, `SELECT set_id FROM audio_tracks WHERE id = ?`, id).Scan(&setID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: track %d does not exist", ErrImportCandidateReplaceSet, id)
+		}
+		if err != nil {
+			return fmt.Errorf("store: read replacement track %d set: %w", id, err)
+		}
+		if !setID.Valid || setID.Int64 != replaceSetID {
+			return fmt.Errorf("%w: track %d belongs to set %d, not %d",
+				ErrImportCandidateReplaceSet, id, setID.Int64, replaceSetID)
 		}
 	}
 	return nil
@@ -838,7 +893,7 @@ type importQueueQuerier interface {
 // UPDATE records the intent and moves the row. The guard admits exactly the
 // source statuses importTransitions declares, and a zero-row write is classified
 // by re-reading the row.
-func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRaw, document string, match any, requireExactMatch bool) error {
+func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRaw, document string, match any, requireExactMatch bool, replaceSetID int64, retireUnsupplied bool) error {
 	if err := assertImportMove(ImportPendingApproval, ImportExtracting); err != nil {
 		return fmt.Errorf("store: approve import candidate %d: %w", id, err)
 	}
@@ -853,8 +908,9 @@ func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRa
 	return transitionImportRowWhere(ctx, tx, id, ImportExtracting, fixedImportStateMiss(ErrImportCandidateState),
 		extraWhere, extraArgs,
 		`selected_exports_json = ?, parsed_raw_json = ?,
-		     matched_library_cache_id = COALESCE(?, matched_library_cache_id)`,
-		selectionRaw, document, match)
+		     matched_library_cache_id = COALESCE(?, matched_library_cache_id),
+		     replace_set_id = ?, retire_unsupplied = ?`,
+		selectionRaw, document, match, nullableID(replaceSetID), retireUnsupplied)
 }
 
 // importStateMiss names the error a refused guarded move reports, given the
@@ -1029,6 +1085,12 @@ type ImportExtractionJob struct {
 	// intent, recorded on the queue row at approval. It wins over the gate where
 	// the sync job is born.
 	ForceIgnoreTagFilter bool
+	// ReplaceSetID is the old Vault Set a whole-set upgrade replaces (0 for an
+	// ordinary archive or a legacy per-track replacement). RetireUnsupplied
+	// records the operator's explicit choice to retire every old member the
+	// donor does not supply, so the hook never infers it from JSON.
+	ReplaceSetID     int64
+	RetireUnsupplied bool
 	// Match metadata from arr_library_cache (media_type is "movie" or
 	// "episode"; empty when the donor has no matched target).
 	Title         string
@@ -1059,14 +1121,16 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		       alc.title, alc.media_type, alc.year, alc.tmdb_id, alc.tvdb_id,
 		       alc.season_number, alc.episode_number, alc.target_file_path,
 		       alc.media_folder_path, alc.imdb_id,
-		       iq.matched_library_cache_id
+		       iq.matched_library_cache_id,
+		       COALESCE(iq.replace_set_id, 0), iq.retire_unsupplied
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
 		WHERE `+statusClause+`
 		ORDER BY iq.created_at, iq.id
 		LIMIT 1`, statusArgs...).Scan(&job.ID, &job.SourceFilePath, &job.Filename, &job.FileSize,
 		&selection, &raw, &orig, &title, &mediaType, &year, &tmdb, &tvdb,
-		&season, &episode, &cacheTarget, &cacheFolder, &cacheIMDB, &cacheID)
+		&season, &episode, &cacheTarget, &cacheFolder, &cacheIMDB, &cacheID,
+		&job.ReplaceSetID, &job.RetireUnsupplied)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ImportExtractionJob{}, false, nil
 	}

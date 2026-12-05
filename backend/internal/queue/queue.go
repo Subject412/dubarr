@@ -758,6 +758,64 @@ type upgradeAffectedTarget struct {
 	Status     string `json:"status"`
 }
 
+// donorTrackVariant is the only variant a donor stream can claim. Variant
+// inference from donors is a non-goal (#262), so a donor track matches a set
+// member only when that member is "standard"; a dubbing/lektor variant-only
+// member is reported missing instead of being silently replaced.
+const donorTrackVariant = "standard"
+
+// upgradeSetMember is one current member of the Vault Set the operator is
+// replacing: the row identity and digest every apply must still find.
+type upgradeSetMember struct {
+	TrackID      int64  `json:"track_id"`
+	Language     string `json:"language"`
+	Variant      string `json:"variant"`
+	FilePath     string `json:"file_path"`
+	SHA256       string `json:"sha256"`
+	Codec        string `json:"codec"`
+	Channels     string `json:"channels"`
+	ChannelCount int    `json:"channel_count"`
+	BitrateBPS   int    `json:"bitrate_bps"`
+	Size         int64  `json:"size"`
+}
+
+// upgradeProposedTrack is one donor stream the upgrade would write into the new
+// set. ReplaceTrackID is the old member it replaces in place; 0 means the donor
+// supplies a language the current set lacks, so it is archived as a new member.
+type upgradeProposedTrack struct {
+	StreamIndex    int    `json:"stream_index"`
+	Language       string `json:"language"`
+	ProbedLanguage string `json:"probed_language"`
+	Variant        string `json:"variant"`
+	ReplaceTrackID int64  `json:"replace_track_id"`
+	Mux            bool   `json:"mux"`
+	Codec          string `json:"codec"`
+	Channels       string `json:"channels"`
+	ChannelCount   int    `json:"channel_count"`
+	BitrateBPS     int    `json:"bitrate_bps"`
+}
+
+// upgradeMissingTrack is a current member the donor does not supply. It is only
+// retired when the operator approves retire_missing; otherwise the apply is a
+// 409 naming it.
+type upgradeMissingTrack struct {
+	TrackID  int64  `json:"track_id"`
+	Language string `json:"language"`
+	Variant  string `json:"variant"`
+}
+
+// upgradeSetPreview is the whole-set half of GET /api/queue/{id}/upgrade. A
+// proposed member whose key is already owned by a different set is refused
+// during the preview; two sets are never merged.
+type upgradeSetPreview struct {
+	SetID    int64                  `json:"set_id"`
+	State    string                 `json:"state"`
+	Members  []upgradeSetMember     `json:"members"`
+	Proposed []upgradeProposedTrack `json:"proposed"`
+	Missing  []upgradeMissingTrack  `json:"missing"`
+	Complete bool                   `json:"complete"`
+}
+
 // upgradePreview is the read-only answer GET /api/queue/{id}/upgrade serves.
 // PreviewHash travels back on the POST: the apply recomputes it from current
 // state and refuses a mismatch, so the operator's confirmation is about the
@@ -773,7 +831,10 @@ type upgradePreview struct {
 	New             upgradeNewTrack         `json:"new"`
 	Mux             bool                    `json:"mux"`
 	AffectedTargets []upgradeAffectedTarget `json:"affected_targets"`
-	PreviewHash     string                  `json:"preview_hash"`
+	// Set is the whole Vault Set the clicked member belongs to. Old/New keep
+	// the clicked member for a client that has not learned the set shape yet.
+	Set         *upgradeSetPreview `json:"set"`
+	PreviewHash string             `json:"preview_hash"`
 }
 
 // upgradeApplied is the POST answer: the approval was recorded and it replaces
@@ -785,10 +846,13 @@ type upgradeApplied struct {
 
 // upgradeApplyRequest is the POST body. stream_index is a pointer so an
 // omitted field is refused instead of defaulting to a legal index.
+// RetireMissing is the operator's explicit choice to replace the whole set even
+// when the donor does not supply every current member.
 type upgradeApplyRequest struct {
-	StreamIndex *int   `json:"stream_index"`
-	Language    string `json:"language"`
-	PreviewHash string `json:"preview_hash"`
+	StreamIndex   *int   `json:"stream_index"`
+	Language      string `json:"language"`
+	PreviewHash   string `json:"preview_hash"`
+	RetireMissing bool   `json:"retire_missing"`
 }
 
 // handleUpgradePreview serves the read-only replacement preview: the archived
@@ -848,7 +912,7 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	preview, probedLanguage, err := s.upgradePreviewFor(ctx, id, *req.StreamIndex, req.Language)
+	preview, _, err := s.upgradePreviewFor(ctx, id, *req.StreamIndex, req.Language)
 	if err != nil {
 		writeUpgradeError(w, err, "could not update the queue item")
 		return
@@ -857,20 +921,43 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "the upgrade preview is stale; refresh it")
 		return
 	}
-	err = s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
-		Tracks: []store.ImportTrackSelection{{
-			StreamIndex:         preview.New.StreamIndex,
-			LangISO2:            preview.Language,
-			ProbedLangISO2:      probedLanguage,
-			LanguageConfirmed:   probedLanguage == "",
-			Mux:                 preview.Mux,
+	if preview.Set == nil || len(preview.Set.Proposed) == 0 {
+		writeError(w, http.StatusConflict, "the vault set has no track this donor can replace")
+		return
+	}
+	// A partial donor is refused by default with the missing member named. The
+	// only way past it is the operator's explicit retire_missing: there is no
+	// setting that grants it.
+	if !preview.Set.Complete && !req.RetireMissing {
+		names := make([]string, 0, len(preview.Set.Missing))
+		for _, missing := range preview.Set.Missing {
+			names = append(names, missing.Language+"/"+missing.Variant)
+		}
+		writeError(w, http.StatusConflict,
+			"the donor does not supply "+strings.Join(names, ", ")+
+				"; replace the whole set and retire them with retire_missing")
+		return
+	}
+	selection := make([]store.ImportTrackSelection, 0, len(preview.Set.Proposed))
+	for _, proposed := range preview.Set.Proposed {
+		selection = append(selection, store.ImportTrackSelection{
+			StreamIndex:         proposed.StreamIndex,
+			LangISO2:            proposed.Language,
+			ProbedLangISO2:      proposed.ProbedLanguage,
+			LanguageConfirmed:   proposed.ProbedLanguage == "",
+			Mux:                 proposed.Mux,
 			ReuseVaultTrackID:   0,
-			ReplaceVaultTrackID: preview.Old.TrackID,
-		}},
+			ReplaceVaultTrackID: proposed.ReplaceTrackID,
+		})
+	}
+	err = s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
+		Tracks:         selection,
 		LibraryCacheID: preview.LibraryCacheID,
-		// An upgrade is always the operator's action: never badge it as
-		// automatic (the store writes the member only when this is true).
-		AutoAccepted: false,
+		// A whole-set upgrade is always the operator's action: never badge it
+		// as automatic (the store writes the member only when this is true).
+		AutoAccepted:     false,
+		ReplaceSetID:     preview.Set.SetID,
+		RetireUnsupplied: req.RetireMissing,
 	})
 	if err != nil {
 		writeUpgradeError(w, err, "could not update the queue item")
@@ -1007,6 +1094,27 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if !oldFound {
 		return upgradePreview{}, "", approveConflictf("the vault track is gone; refresh the vault")
 	}
+	if old.SetID <= 0 {
+		// A pre-0017 detached row is never a reference, reuse or upgrade target.
+		return upgradePreview{}, "", approveConflictf("the vault track has no Vault Set; re-extract it before upgrading")
+	}
+	set, setFound, err := s.store.VaultSetByID(ctx, old.SetID)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read vault set %d: %w", old.SetID, err)
+	}
+	if !setFound {
+		return upgradePreview{}, "", approveConflictf("the vault track's set is gone; refresh the vault")
+	}
+	if set.State != store.VaultSetActive {
+		return upgradePreview{}, "", approveConflictf("the vault set %d is %s; an upgrade needs an active set", set.ID, set.State)
+	}
+	members, err := s.store.VaultSetMembers(ctx, set.ID)
+	if err != nil {
+		return upgradePreview{}, "", fmt.Errorf("queue: read members of vault set %d: %w", set.ID, err)
+	}
+	if len(members) == 0 {
+		return upgradePreview{}, "", approveConflictf("the vault set %d has no members to replace", set.ID)
+	}
 	vaultDir, err := s.storageVaultDir(ctx)
 	if err != nil {
 		return upgradePreview{}, "", err
@@ -1014,16 +1122,146 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if vaultDir == "" {
 		return upgradePreview{}, "", approveConflictf("storage.paths.vault_dir is not configured")
 	}
-	oldFile, err := os.Stat(resolveVaultTrackPath(vaultDir, old.FilePath))
-	if err != nil || !oldFile.Mode().IsRegular() {
-		return upgradePreview{}, "", approveConflictf("the vault track file is missing; refresh the vault")
+
+	membersByKey := make(map[string]store.VaultTrackRecord, len(members))
+	memberSize := make(map[int64]int64, len(members))
+	setMembers := make([]upgradeSetMember, 0, len(members))
+	for _, member := range members {
+		info, statErr := os.Stat(resolveVaultTrackPath(vaultDir, member.FilePath))
+		if statErr != nil || !info.Mode().IsRegular() {
+			return upgradePreview{}, "", approveConflictf(
+				"the vault file for %s/%s is missing; refresh the vault", member.LangISO2, member.Variant)
+		}
+		membersByKey[vaultMemberKey(member.LangISO2, member.Variant)] = member
+		memberSize[member.ID] = info.Size()
+		setMembers = append(setMembers, upgradeSetMember{
+			TrackID:      member.ID,
+			Language:     member.LangISO2,
+			Variant:      member.Variant,
+			FilePath:     member.FilePath,
+			SHA256:       member.SHA256,
+			Codec:        member.Codec,
+			Channels:     member.Channels,
+			ChannelCount: member.ChannelCount,
+			BitrateBPS:   member.BitrateBPS,
+			Size:         info.Size(),
+		})
 	}
 
-	// mux is the shared selection rule over the operator's stream: a
-	// replacement is muxed only when the target lacks the language and the
-	// language is in target_languages. When the target already carries it the
-	// upgrade is archive-only.
-	mux := decision.Mux
+	// A donor decision proposes a write when it is eligible (the same refusals
+	// approve enforces) and either matches a current member key or the policy
+	// wants it as a new language. Variant inference is not attempted: the donor
+	// is "standard", so a variant-only member is reported missing.
+	eligible := func(d donor.TrackDecision) bool {
+		switch d.Reason {
+		case donor.ReasonCommentary, donor.ReasonUntagged,
+			donor.ReasonNotInDonorLanguages, donor.ReasonDuplicateLanguage:
+			return false
+		}
+		return d.Language != ""
+	}
+	decisionByKey := make(map[string]donor.TrackDecision, len(decisions))
+	for _, d := range decisions {
+		if eligible(d) {
+			decisionByKey[vaultMemberKey(d.Language, donorTrackVariant)] = d
+		}
+	}
+	proposed := make([]upgradeProposedTrack, 0, len(members)+len(decisions))
+	added := make(map[int]bool, len(decisions))
+	add := func(d donor.TrackDecision, replaceTrackID int64) {
+		if added[d.Track.Index] {
+			return
+		}
+		added[d.Track.Index] = true
+		proposed = append(proposed, upgradeProposedTrack{
+			StreamIndex:    d.Track.Index,
+			Language:       d.Language,
+			ProbedLanguage: probedLanguageOf(d.Track),
+			Variant:        donorTrackVariant,
+			ReplaceTrackID: replaceTrackID,
+			Codec:          d.Track.Codec,
+			Channels:       extract.ChannelLayout(d.Track),
+			ChannelCount:   d.Track.Channels,
+			BitrateBPS:     d.Track.BitrateBPS,
+		})
+	}
+
+	replaced := make(map[int64]bool, len(members))
+	clickedReplace := int64(0)
+	if member, ok := membersByKey[vaultMemberKey(decision.Language, donorTrackVariant)]; ok {
+		clickedReplace = member.ID
+	}
+	add(decision, clickedReplace)
+	if clickedReplace > 0 {
+		replaced[clickedReplace] = true
+	}
+	for _, member := range members {
+		if member.ID == clickedReplace {
+			continue
+		}
+		d, ok := decisionByKey[vaultMemberKey(member.LangISO2, member.Variant)]
+		if !ok {
+			continue
+		}
+		add(d, member.ID)
+		replaced[member.ID] = true
+	}
+	for _, d := range decisions {
+		if !eligible(d) || !d.Wanted {
+			continue
+		}
+		add(d, 0)
+	}
+
+	// One mux slot, the same shared rule approve uses: the first proposed track
+	// that still needs the target wins. A replacement of a language the target
+	// already carries is archive-only.
+	order := make([]int, len(proposed))
+	for i := range proposed {
+		order[i] = proposed[i].StreamIndex
+	}
+	if muxIndex, hasMux := donor.MuxTrack(order, decisions); hasMux {
+		for i := range proposed {
+			proposed[i].Mux = proposed[i].StreamIndex == muxIndex
+		}
+	}
+
+	// A proposed key already owned by another set is a refusal, never a merge:
+	// two donors cannot be combined into one set by an upgrade.
+	for _, p := range proposed {
+		owner, exists, err := s.store.VaultSetMemberOwner(ctx, store.VaultSetMemberKey{
+			VaultMediaID:  old.VaultMediaID,
+			SeasonNumber:  old.SeasonNumber,
+			EpisodeNumber: old.EpisodeNumber,
+			LangISO2:      p.Language,
+			Variant:       p.Variant,
+		})
+		if err != nil {
+			return upgradePreview{}, "", fmt.Errorf("queue: read owner of %s/%s: %w", p.Language, p.Variant, err)
+		}
+		if exists && owner.ID != set.ID {
+			return upgradePreview{}, "", approveConflictf(
+				"vault set %d (%s) already owns %s/%s; a whole-set upgrade does not merge sets",
+				owner.ID, owner.State, p.Language, p.Variant)
+		}
+	}
+
+	missing := make([]upgradeMissingTrack, 0, len(members))
+	for _, member := range members {
+		if replaced[member.ID] {
+			continue
+		}
+		missing = append(missing, upgradeMissingTrack{
+			TrackID:  member.ID,
+			Language: member.LangISO2,
+			Variant:  member.Variant,
+		})
+	}
+
+	// mux is the verdict for the clicked track: the operator sees what happens
+	// to the track they chose first, and the whole set around it.
+	clicked := proposed[0]
+	mux := clicked.Mux
 
 	jobs, err := s.store.MuxJobsForTrack(ctx, old.ID)
 	if err != nil {
@@ -1053,21 +1291,44 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 			Channels:     old.Channels,
 			ChannelCount: old.ChannelCount,
 			BitrateBPS:   old.BitrateBPS,
-			Size:         oldFile.Size(),
+			Size:         memberSize[old.ID],
 		},
 		New: upgradeNewTrack{
-			StreamIndex:  streamIndex,
-			Language:     language,
-			Codec:        track.Codec,
-			Channels:     extract.ChannelLayout(*track),
-			ChannelCount: track.Channels,
-			BitrateBPS:   track.BitrateBPS,
+			StreamIndex:  clicked.StreamIndex,
+			Language:     clicked.Language,
+			Codec:        clicked.Codec,
+			Channels:     clicked.Channels,
+			ChannelCount: clicked.ChannelCount,
+			BitrateBPS:   clicked.BitrateBPS,
 		},
 		Mux:             mux,
 		AffectedTargets: affected,
+		Set: &upgradeSetPreview{
+			SetID:    set.ID,
+			State:    string(set.State),
+			Members:  setMembers,
+			Proposed: proposed,
+			Missing:  missing,
+			Complete: len(missing) == 0,
+		},
 	}
 	preview.PreviewHash = upgradePreviewHash(preview, stamp)
 	return preview, probed, nil
+}
+
+// vaultMemberKey is the member identity an upgrade matches on: language and
+// variant, NUL-joined so neither token can shift the boundary.
+func vaultMemberKey(language, variant string) string {
+	return language + "\x00" + variant
+}
+
+// probedLanguageOf reads a donor stream's own language tag, the value the
+// approval records beside the chosen one.
+func probedLanguageOf(track probe.AudioTrack) string {
+	if code := probe.ISO639_1(track.LanguageISO1); code != "" {
+		return code
+	}
+	return probe.ISO639_1(track.Language)
 }
 
 // donorStamp is the donor file's observed size and modification time: the
@@ -1079,24 +1340,43 @@ type donorStamp struct {
 }
 
 // upgradePreviewHash is the confirmation token: the identity of everything the
-// operator saw and is about to write. It covers the mux verdict, the new
-// stream's shape and the donor file's size/mtime as well as the row, track,
-// language, digest and target, so a target that gained or lost the language
-// (flipping archive-only <-> mux), a donor rewritten in place at the same index
-// and language, or a donor swapped for different bytes behind identical
-// descriptors all fail the POST's recomputation instead of applying against a
+// operator saw and is about to write. It covers the whole set (its id, state and
+// every member's id/digest), every proposed stream's index, language, variant
+// and replacement target, the missing list and the donor file's size/mtime, as
+// well as the clicked member, mux verdict and target. A member digest that moved
+// after the preview, a donor rewritten in place, or a set whose missing list
+// changed all fail the POST's recomputation instead of applying against a
 // preview nobody re-checked.
 //
-// Fields are joined with NUL, which cannot occur inside a path or a language
-// token, so target_path (library-supplied free text) cannot shift a field
-// boundary and make two different states hash alike.
+// Fields are joined with NUL, which cannot occur inside a path, a language or a
+// variant token, so target_path (library-supplied free text) cannot shift a
+// field boundary and make two different states hash alike.
 func upgradePreviewHash(preview upgradePreview, donor donorStamp) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf(
-		"%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%d\x00%d",
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d",
 		preview.QueueID, preview.Old.TrackID, preview.New.StreamIndex, preview.Language,
 		preview.Old.SHA256, preview.TargetPath, preview.Mux,
-		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS,
-		donor.size, donor.modTimeN)))
+		preview.New.Codec, preview.New.Channels, preview.New.BitrateBPS)
+	if set := preview.Set; set != nil {
+		fmt.Fprintf(&b, "\x00%d\x00%s\x00%t\x00%d", set.SetID, set.State, set.Complete, len(set.Members))
+		for _, member := range set.Members {
+			fmt.Fprintf(&b, "\x00%d\x00%s\x00%s\x00%s",
+				member.TrackID, member.Language, member.Variant, member.SHA256)
+		}
+		fmt.Fprintf(&b, "\x00%d", len(set.Proposed))
+		for _, proposed := range set.Proposed {
+			fmt.Fprintf(&b, "\x00%d\x00%s\x00%s\x00%d\x00%t\x00%s\x00%s\x00%d\x00%d",
+				proposed.StreamIndex, proposed.Language, proposed.Variant,
+				proposed.ReplaceTrackID, proposed.Mux, proposed.Codec,
+				proposed.Channels, proposed.ChannelCount, proposed.BitrateBPS)
+		}
+		fmt.Fprintf(&b, "\x00%d", len(set.Missing))
+		for _, missing := range set.Missing {
+			fmt.Fprintf(&b, "\x00%d\x00%s\x00%s", missing.TrackID, missing.Language, missing.Variant)
+		}
+	}
+	fmt.Fprintf(&b, "\x00%d\x00%d", donor.size, donor.modTimeN)
+	sum := sha256.Sum256([]byte(b.String()))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
@@ -1134,6 +1414,10 @@ func resolveVaultTrackPath(vaultDir, stored string) string {
 // writeUpgradeError maps the upgrade refusals onto 404/409 and leaves store
 // sentinels to the shared mutation mapper with the caller's fallback sentence.
 func writeUpgradeError(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, store.ErrImportCandidateReplaceSet) {
+		writeError(w, http.StatusConflict, "the selected tracks do not all belong to the set being replaced")
+		return
+	}
 	var refusal *approveRefusal
 	if errors.As(err, &refusal) {
 		switch {

@@ -2592,3 +2592,145 @@ func TestVaultHookLeavesBothSetsNeedsAttentionOnAPartialUpgrade(t *testing.T) {
 		t.Errorf("completed replacements = %d, want the one member that landed", replacements)
 	}
 }
+
+// TestVaultHookUpgradeBirthsTheMuxJob proves a whole-set upgrade does not stop
+// at the archive: when an approved stream is the mux slot, the hook completes
+// the set transitions and then lets BirthSyncJob record the job against the
+// moved member.
+func TestVaultHookUpgradeBirthsTheMuxJob(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL+EN.mkv")
+	oldSet, _, ids := r.seededSet(t)
+	var cacheID int64
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT id FROM arr_library_cache ORDER BY id LIMIT 1`).Scan(&cacheID); err != nil {
+		t.Fatalf("read library cache id: %v", err)
+	}
+
+	upgrade := r.job(
+		store.ImportTrackSelection{StreamIndex: 3, LangISO2: "pl", Mux: true, ReplaceVaultTrackID: ids["pl"]},
+		store.ImportTrackSelection{StreamIndex: 4, LangISO2: "en", ReplaceVaultTrackID: ids["en"]},
+	)
+	upgrade.ReplaceSetID = oldSet
+	upgrade.MatchedLibraryCacheID = cacheID
+	upgrade.ForceIgnoreTagFilter = true
+	upgrade.Filename = "Shrek (2001) PL+EN BETTER.mkv"
+	tracks := []extract.StagedTrack{
+		{StreamIndex: 3, Language: "pol", Variant: "standard", Path: r.stage(t, "new.pl.mka", "new polish"), Codec: "eac3", Channels: "5.1", ChannelCount: 6, Duration: time.Second},
+		{StreamIndex: 4, Language: "eng", Variant: "standard", Path: r.stage(t, "new.en.mka", "new english"), Codec: "eac3", Channels: "5.1", ChannelCount: 6, Duration: time.Second},
+	}
+	if err := r.hook(r.ctx, upgrade, tracks); err != nil {
+		t.Fatalf("whole-set upgrade hook: %v", err)
+	}
+
+	var (
+		jobTrackID, jobCacheID, originID int64
+		status, lang                     string
+	)
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT target_track_id, target_library_cache_id, target_lang_iso2, status, origin_queue_id
+		   FROM sync_mux_jobs`).
+		Scan(&jobTrackID, &jobCacheID, &lang, &status, &originID); err != nil {
+		t.Fatalf("read the born sync job: %v", err)
+	}
+	if jobTrackID != ids["pl"] || jobCacheID != cacheID || lang != "pl" ||
+		status != string(store.SyncJobQueued) || originID != r.queueID {
+		t.Errorf("sync job = track %d cache %d lang %q status %q origin %d, want %d/%d/pl/queued/%d",
+			jobTrackID, jobCacheID, lang, status, originID, ids["pl"], cacheID, r.queueID)
+	}
+	if got := setState(t, r.st, r.ctx, oldSet); got != string(store.VaultSetSuperseded) {
+		t.Errorf("old set state = %q, want superseded before the job was born", got)
+	}
+}
+
+// TestVaultHookRefusesAnUnsuppliedMemberWithoutRetire pins the hook's half of
+// the partial-set refusal: the missing member is named by inference and the
+// hook stops before it creates or writes a set.
+func TestVaultHookRefusesAnUnsuppliedMemberWithoutRetire(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL.mkv")
+	oldSet, _, ids := r.seededSet(t)
+
+	upgrade := r.job(
+		store.ImportTrackSelection{StreamIndex: 3, LangISO2: "pl", ReplaceVaultTrackID: ids["pl"]},
+	)
+	upgrade.ReplaceSetID = oldSet
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 3, Language: "pol", Variant: "standard",
+		Path: r.stage(t, "new.pl.mka", "new polish"), Codec: "eac3", Channels: "5.1",
+		ChannelCount: 6, Duration: time.Second,
+	}}
+	err := r.hook(r.ctx, upgrade, tracks)
+	if err == nil {
+		t.Fatal("the hook upgraded a partial set without the operator's retire_missing")
+	}
+	if !strings.Contains(err.Error(), "retire_missing") {
+		t.Errorf("error = %v, want it to name retire_missing", err)
+	}
+	var setCount int
+	if err := r.st.DB.QueryRowContext(r.ctx, `SELECT count(*) FROM vault_sets`).Scan(&setCount); err != nil {
+		t.Fatalf("count sets: %v", err)
+	}
+	if setCount != 1 {
+		t.Errorf("vault_sets = %d, want only the original set", setCount)
+	}
+	if got := setState(t, r.st, r.ctx, oldSet); got != string(store.VaultSetActive) {
+		t.Errorf("old set state = %q, want it left active", got)
+	}
+	if got := setMemberCount(t, r.st, r.ctx, oldSet); got != 2 {
+		t.Errorf("old set members = %d, want both left in place", got)
+	}
+}
+
+// TestVaultSetUpgradeFailCountsPreparedReplacementAsAWrite pins the compensation
+// decision at its hard edge: Writer.Write can return nil with an error after the
+// bytes and a prepared vault_replacements row are durable. That row, not a
+// returned entry, is the proof a write landed; the early-failure branch must not
+// reactivate the old set over the new bytes.
+func TestVaultSetUpgradeFailCountsPreparedReplacementAsAWrite(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL+EN.mkv")
+	oldSetID, _, ids := r.seededSet(t)
+	oldSet, found, err := r.st.VaultSetByID(r.ctx, oldSetID)
+	if err != nil || !found {
+		t.Fatalf("read old set = (found=%v, err=%v)", found, err)
+	}
+	if moved, err := r.st.TransitionVaultSet(r.ctx, oldSetID, store.VaultSetRetiring); err != nil || !moved {
+		t.Fatalf("start retiring the old set = (moved=%v, err=%v)", moved, err)
+	}
+	newSet, err := r.st.CreateVaultSet(r.ctx, store.VaultSetCreate{
+		GroupUUID:     oldSet.GroupUUID + "-new",
+		VaultMediaID:  oldSet.VaultMediaID,
+		State:         store.VaultSetInstalling,
+		ImportQueueID: r.queueID,
+		DonorLabel:    "Shrek (2001) PL+EN BETTER.mkv",
+	})
+	if err != nil {
+		t.Fatalf("create the installing set: %v", err)
+	}
+	track, found, err := r.st.VaultTrackByID(r.ctx, ids["pl"])
+	if err != nil || !found {
+		t.Fatalf("read replacement target = (found=%v, err=%v)", found, err)
+	}
+	if _, err := r.st.CreateVaultReplacement(r.ctx, store.VaultReplacementRecord{
+		TrackID:       track.ID,
+		ImportQueueID: r.queueID,
+		VaultMediaID:  track.VaultMediaID,
+		LangISO2:      track.LangISO2,
+		FinalPath:     track.FilePath,
+		TrashPath:     ".trash/prepared.pl.mka",
+		OldSHA256:     track.SHA256,
+		NewSHA256:     "new-sha",
+		Status:        store.VaultReplacementPrepared,
+	}); err != nil {
+		t.Fatalf("record the prepared replacement: %v", err)
+	}
+
+	upgrade := &vaultSetUpgrade{oldSet: oldSet, newSetID: newSet.ID, jobID: r.queueID}
+	if err := upgrade.fail(r.ctx, r.st, errors.New("simulated failure after the bytes landed")); err == nil {
+		t.Fatal("fail returned no error")
+	}
+	if got := setState(t, r.st, r.ctx, oldSetID); got != string(store.VaultSetNeedsAttention) {
+		t.Errorf("old set state = %q, want needs_attention", got)
+	}
+	if got := setState(t, r.st, r.ctx, newSet.ID); got != string(store.VaultSetNeedsAttention) {
+		t.Errorf("new set state = %q, want needs_attention", got)
+	}
+}

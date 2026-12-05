@@ -420,6 +420,33 @@ func TestRequeueImportCandidate(t *testing.T) {
 		}
 	})
 
+	t.Run("requeue clears the whole-set upgrade intent", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "extracting"})
+		id := ids["/w/candidate.mkv"]
+		setID, _ := seedUpgradeSet(t, s, ctx, "upgrade-old", [2]string{"pl", "standard"})
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET replace_set_id = ?, retire_unsupplied = 1 WHERE id = ?`,
+			setID, id); err != nil {
+			t.Fatalf("seed the upgrade intent: %v", err)
+		}
+
+		if err := s.RequeueImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RequeueImportCandidate: %v", err)
+		}
+		var (
+			storedSet    int64
+			storedRetire bool
+		)
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COALESCE(replace_set_id, 0), retire_unsupplied FROM import_queue WHERE id = ?`, id).
+			Scan(&storedSet, &storedRetire); err != nil {
+			t.Fatalf("read requeued row: %v", err)
+		}
+		if storedSet != 0 || storedRetire {
+			t.Errorf("requeued set/retire = %d/%v, want 0/false", storedSet, storedRetire)
+		}
+	})
+
 	t.Run("unknown id is not found", func(t *testing.T) {
 		s, ctx, _ := extractionFixture(t, nil)
 		if err := s.RequeueImportCandidate(ctx, 4242); !errors.Is(err, ErrImportCandidateNotFound) {

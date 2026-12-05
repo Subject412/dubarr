@@ -775,14 +775,22 @@ func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("store: read import candidate %d: %w", id, err)
 	}
-	set, setArgs, err := encodeWithoutJSONMember(id, raw, autoAcceptedJSONKey)
+	// A requeued row has no approval, so it also has no whole-set upgrade
+	// intent: clear both durable approval columns as well as the badge. Leaving
+	// them behind would make the next approval inherit a set and a
+	// retire_missing choice the operator never made.
+	set := "replace_set_id = NULL, retire_unsupplied = 0"
+	setArgs := []any(nil)
+	docSet, docArgs, err := encodeWithoutJSONMember(id, raw, autoAcceptedJSONKey)
 	if err != nil {
 		// A corrupt document must not wedge the queue: withdrawing the
 		// approval is the operator's recovery, so the status move still runs
 		// and only the badge removal is skipped.
 		slog.Default().Warn("store: requeue leaving a malformed parsed_raw_json untouched",
 			"component", "store", "queue_id", id, "error", err)
-		set, setArgs = "", nil
+	} else if docSet != "" {
+		set += ", " + docSet
+		setArgs = docArgs
 	}
 	if err := transitionImportRow(ctx, tx, id, ImportPendingApproval, importStateMissFromStatus, set, setArgs...); err != nil {
 		return err

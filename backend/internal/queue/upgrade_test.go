@@ -1133,6 +1133,94 @@ func TestUpgradeRefusesAKeyOwnedByAnotherSet(t *testing.T) {
 	}
 }
 
+// TestUpgradePreviewResolvesTheClickedVariantSet pins the full-key resolution:
+// a standard and a dubbing member may belong to two active sets, and the
+// newest language row must not make the preview open the sibling's set. The
+// owning row's digest and mux history travel, not the sibling's.
+func TestUpgradePreviewResolvesTheClickedVariantSet(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	mediaID := u.seedMovieMedia(t)
+	setID := u.createVaultSet(t, mediaID, "set-standard", nil, nil)
+	standardID := u.seedSetMember(t, mediaID, setID, "pl", "standard",
+		"Minions.pl.standard.mka", "sha-standard", []byte("standard audio"))
+	otherSetID := u.createVaultSet(t, mediaID, "set-dubbing", nil, nil)
+	dubbingID := u.seedSetMember(t, mediaID, otherSetID, "pl", "dubbing",
+		"Minions.pl.dubbing.mka", "sha-dubbing", []byte("dubbing audio"))
+	cacheID := u.cacheIDOf(t, id)
+	u.seedCompletedMuxJob(t, cacheID, standardID, "/media/standard.mkv")
+	u.seedCompletedMuxJob(t, cacheID, dubbingID, "/media/dubbing.mkv")
+
+	preview := u.preview(t, id, "1")
+	if preview.Set == nil || preview.Set.SetID != setID {
+		t.Fatalf("preview.Set = %+v, want the standard member's set %d", preview.Set, setID)
+	}
+	if len(preview.Set.Members) != 1 || preview.Set.Members[0].TrackID != standardID ||
+		preview.Set.Members[0].Variant != "standard" {
+		t.Errorf("members = %+v, want only the standard member %d", preview.Set.Members, standardID)
+	}
+	if preview.Old.TrackID != standardID || preview.Old.SHA256 != "sha-standard" {
+		t.Errorf("old = %+v, want the owning standard row %d", preview.Old, standardID)
+	}
+	var standardProposal *upgradeProposedTrack
+	for i := range preview.Set.Proposed {
+		if preview.Set.Proposed[i].Language == "pl" {
+			standardProposal = &preview.Set.Proposed[i]
+		}
+		if preview.Set.Proposed[i].ReplaceTrackID == dubbingID {
+			t.Errorf("proposed = %+v, want the variant sibling left alone", preview.Set.Proposed)
+		}
+	}
+	if standardProposal == nil || standardProposal.ReplaceTrackID != standardID {
+		t.Errorf("proposed = %+v, want the standard replacement", preview.Set.Proposed)
+	}
+	if len(preview.AffectedTargets) != 1 || preview.AffectedTargets[0].TargetPath != "/media/standard.mkv" {
+		t.Errorf("affected = %+v, want the standard row's mux history only", preview.AffectedTargets)
+	}
+}
+
+// TestUpgradePreviewHashGolden pins a literal token over every field the
+// confirmation covers. The independent helper in this file mirrors production;
+// if both drop the same field, only a fixed literal notices the contract has
+// shrunk.
+func TestUpgradePreviewHashGolden(t *testing.T) {
+	preview := upgradePreview{
+		QueueID:        7,
+		LibraryCacheID: 9,
+		LibraryTitle:   "Shrek",
+		Year:           2001,
+		TargetPath:     "/media/Shrek (2001).mkv",
+		Language:       "pl",
+		Old: upgradeOldTrack{
+			TrackID: 41, FilePath: "movies/Shrek.pl.mka", SHA256: "old-sha",
+			Codec: "ac3", Channels: "5.1", ChannelCount: 6, BitrateBPS: 640000, Size: 1234,
+		},
+		New: upgradeNewTrack{
+			StreamIndex: 3, Language: "pl", Codec: "eac3",
+			Channels: "5.1", ChannelCount: 6, BitrateBPS: 640000,
+		},
+		Mux: true,
+		Set: &upgradeSetPreview{
+			SetID: 11,
+			State: "active",
+			Members: []upgradeSetMember{{
+				TrackID: 41, Language: "pl", Variant: "standard", SHA256: "old-sha",
+			}},
+			Proposed: []upgradeProposedTrack{{
+				StreamIndex: 3, Language: "pl", ProbedLanguage: "pl", Variant: "standard",
+				ReplaceTrackID: 41, Mux: true, Codec: "eac3", Channels: "5.1",
+				ChannelCount: 6, BitrateBPS: 640000,
+			}},
+			Missing:  []upgradeMissingTrack{{TrackID: 42, Language: "en", Variant: "standard"}},
+			Complete: false,
+		},
+	}
+	const want = "sha256:d0f1881fdd89b024fc15b07fe421ff2e32eb59750595c8376e43c5974a017713"
+	if got := upgradePreviewHash(preview, donorStamp{size: 1234, modTimeN: 5678}); got != want {
+		t.Fatalf("preview hash = %q, want the literal %q", got, want)
+	}
+}
+
 // TestUpgradePreviewHashCoversTheWholeSet pins every P4b input: the set id, a
 // member digest, a proposed language and the missing list each change the token
 // on their own.

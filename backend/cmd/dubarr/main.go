@@ -1110,11 +1110,11 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 // It is constructed before the first write so a failure can be classified as
 // compensated (no write landed) or unprovable (a partial set was written).
 type vaultSetUpgrade struct {
-	oldSet      store.VaultSetRecord
-	newSetID    int64
-	missing     []store.VaultTrackRecord
-	writes      int
-	oldRetiring bool
+	oldSet   store.VaultSetRecord
+	newSetID int64
+	jobID    int64
+	missing  []store.VaultTrackRecord
+	writes   int
 }
 
 // vaultSetUpgradeRetireReason is the audit reason for a member a whole-set
@@ -1174,19 +1174,32 @@ func beginVaultSetUpgrade(ctx context.Context, st *store.Store, job store.Import
 	}
 	moved, err := st.TransitionVaultSet(ctx, old.ID, store.VaultSetRetiring)
 	if err != nil {
-		_, _ = st.TransitionVaultSet(ctx, newSet.ID, store.VaultSetSuperseded)
-		return nil, fmt.Errorf("queue row %d: start retiring vault set %d: %w", job.ID, old.ID, err)
+		return nil, errors.Join(
+			fmt.Errorf("queue row %d: start retiring vault set %d: %w", job.ID, old.ID, err),
+			abandonNewVaultSet(ctx, st, newSet.ID))
 	}
 	if !moved {
-		_, _ = st.TransitionVaultSet(ctx, newSet.ID, store.VaultSetSuperseded)
-		return nil, fmt.Errorf("queue row %d: vault set %d could not move to retiring", job.ID, old.ID)
+		return nil, errors.Join(
+			fmt.Errorf("queue row %d: vault set %d could not move to retiring", job.ID, old.ID),
+			abandonNewVaultSet(ctx, st, newSet.ID))
 	}
 	return &vaultSetUpgrade{
-		oldSet:      old,
-		newSetID:    newSet.ID,
-		missing:     missing,
-		oldRetiring: true,
+		oldSet:   old,
+		newSetID: newSet.ID,
+		jobID:    job.ID,
+		missing:  missing,
 	}, nil
+}
+
+// abandonNewVaultSet supersedes the empty installing set a failed upgrade
+// created. It reuses the archive cleanup so a set that already has a member is
+// left for the partial-failure path, and a set already superseded is the end
+// state this cleanup wanted. Cleanup gets its own budget because the request
+// that failed may have a cancelled context.
+func abandonNewVaultSet(ctx context.Context, st *store.Store, setID int64) error {
+	cleanupCtx, cancel := vaultSetCleanupContext(ctx)
+	defer cancel()
+	return discardEmptyArchiveSet(cleanupCtx, st, setID)
 }
 
 // finish completes the upgrade: retire the members the operator agreed to lose,
@@ -1224,12 +1237,21 @@ func (u *vaultSetUpgrade) fail(ctx context.Context, st *store.Store, cause error
 	defer cancel()
 
 	errs := []error{cause}
-	if u.writes == 0 {
-		if u.oldRetiring {
-			if _, err := st.TransitionVaultSet(cleanupCtx, u.oldSet.ID, store.VaultSetActive); err != nil &&
-				!errors.Is(err, store.ErrVaultSetNotFound) {
-				errs = append(errs, fmt.Errorf("return vault set %d to active: %w", u.oldSet.ID, err))
-			}
+	// A write can return nil with an error after its bytes and prepared
+	// vault_replacements row are durable. Counting the open rows for this queue
+	// row is the proof that nothing was written; entry != nil is not. If the
+	// count itself fails, assume a write may have landed: compensating on an
+	// unproven empty set would reactivate the old set over new bytes and strand
+	// the track on a digest no later write can match.
+	prepared, countErr := preparedReplacementsFor(cleanupCtx, st, u.jobID)
+	if countErr != nil {
+		errs = append(errs, fmt.Errorf("count prepared vault replacements for queue row %d: %w", u.jobID, countErr))
+		prepared = 1
+	}
+	if u.writes == 0 && prepared == 0 {
+		if _, err := st.TransitionVaultSet(cleanupCtx, u.oldSet.ID, store.VaultSetActive); err != nil &&
+			!errors.Is(err, store.ErrVaultSetNotFound) {
+			errs = append(errs, fmt.Errorf("return vault set %d to active: %w", u.oldSet.ID, err))
 		}
 		if _, err := st.TransitionVaultSet(cleanupCtx, u.newSetID, store.VaultSetSuperseded); err != nil &&
 			!errors.Is(err, store.ErrVaultSetNotFound) {
@@ -1237,8 +1259,8 @@ func (u *vaultSetUpgrade) fail(ctx context.Context, st *store.Store, cause error
 		}
 		return errors.Join(errs...)
 	}
-	reason := fmt.Sprintf("whole-set upgrade from set %d failed after %d write(s): %v",
-		u.oldSet.ID, u.writes, cause)
+	reason := fmt.Sprintf("whole-set upgrade from set %d failed after %d write(s) and %d prepared replacement(s): %v",
+		u.oldSet.ID, u.writes, prepared, cause)
 	for _, id := range []int64{u.oldSet.ID, u.newSetID} {
 		if err := st.MarkVaultSetNeedsAttention(cleanupCtx, id, reason); err != nil &&
 			!errors.Is(err, store.ErrVaultSetState) && !errors.Is(err, store.ErrVaultSetNotFound) {
@@ -1246,6 +1268,24 @@ func (u *vaultSetUpgrade) fail(ctx context.Context, st *store.Store, cause error
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// preparedReplacementsFor counts the prepared vault_replacements rows this
+// queue row owns. A prepared row whose swap already published the new bytes
+// (abortReplacement leaves it prepared when the destination carries the new
+// digest) is a durable write even when Writer.Write returned no entry.
+func preparedReplacementsFor(ctx context.Context, st *store.Store, queueID int64) (int, error) {
+	rows, err := st.ListPreparedVaultReplacements(ctx)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, row := range rows {
+		if row.ImportQueueID == queueID {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // archiveSetFor creates the one active Vault Set an extraction job writes into

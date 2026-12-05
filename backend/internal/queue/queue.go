@@ -1083,27 +1083,39 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 		return upgradePreview{}, "", approveConflictf("donor language %q already has a better track; this one is not selected", decision.Language)
 	}
 
-	oldID, ok := vault[language]
+	// Resolve the set by the full member key, never by language alone. The
+	// language map is ordered by track id, so with pl/standard in one set and
+	// pl/dubbing in another it can name the sibling's set; the preview would
+	// then open the wrong set and 409 a legitimate upgrade against the key the
+	// clicked stream actually owns.
+	scopeID, ok := vault[language]
 	if !ok {
 		return upgradePreview{}, "", approveConflictf("the vault has no %s track to replace", language)
 	}
-	old, oldFound, err := s.store.VaultTrackByID(ctx, oldID)
+	scope, scopeFound, err := s.store.VaultTrackByID(ctx, scopeID)
 	if err != nil {
-		return upgradePreview{}, "", fmt.Errorf("queue: read vault track %d: %w", oldID, err)
+		return upgradePreview{}, "", fmt.Errorf("queue: read vault track %d: %w", scopeID, err)
 	}
-	if !oldFound {
+	if !scopeFound {
 		return upgradePreview{}, "", approveConflictf("the vault track is gone; refresh the vault")
 	}
-	if old.SetID <= 0 {
-		// A pre-0017 detached row is never a reference, reuse or upgrade target.
-		return upgradePreview{}, "", approveConflictf("the vault track has no Vault Set; re-extract it before upgrading")
-	}
-	set, setFound, err := s.store.VaultSetByID(ctx, old.SetID)
+	set, setFound, err := s.store.VaultSetMemberOwner(ctx, store.VaultSetMemberKey{
+		VaultMediaID:  scope.VaultMediaID,
+		SeasonNumber:  scope.SeasonNumber,
+		EpisodeNumber: scope.EpisodeNumber,
+		LangISO2:      language,
+		Variant:       donorTrackVariant,
+	})
 	if err != nil {
-		return upgradePreview{}, "", fmt.Errorf("queue: read vault set %d: %w", old.SetID, err)
+		return upgradePreview{}, "", fmt.Errorf("queue: read the owner of %s/%s: %w", language, donorTrackVariant, err)
 	}
 	if !setFound {
-		return upgradePreview{}, "", approveConflictf("the vault track's set is gone; refresh the vault")
+		if scope.SetID <= 0 {
+			// A pre-0017 detached row is never a reference, reuse or upgrade target.
+			return upgradePreview{}, "", approveConflictf("the vault track has no Vault Set; re-extract it before upgrading")
+		}
+		return upgradePreview{}, "", approveConflictf(
+			"the vault has no %s/%s track to replace", language, donorTrackVariant)
 	}
 	if set.State != store.VaultSetActive {
 		return upgradePreview{}, "", approveConflictf("the vault set %d is %s; an upgrade needs an active set", set.ID, set.State)
@@ -1114,6 +1126,18 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	}
 	if len(members) == 0 {
 		return upgradePreview{}, "", approveConflictf("the vault set %d has no members to replace", set.ID)
+	}
+	old, oldFound := store.VaultTrackRecord{}, false
+	for _, member := range members {
+		if member.LangISO2 == language && member.Variant == donorTrackVariant {
+			old = member
+			oldFound = true
+			break
+		}
+	}
+	if !oldFound {
+		return upgradePreview{}, "", approveConflictf(
+			"the vault set %d has no %s/%s member to replace", set.ID, language, donorTrackVariant)
 	}
 	vaultDir, err := s.storageVaultDir(ctx)
 	if err != nil {

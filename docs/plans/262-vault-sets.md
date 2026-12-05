@@ -1,7 +1,12 @@
 # Vault sets: one donor, one replacement unit (#262)
 
-Status: P0a/P0b landed on `feat/262-vault-sets-p0` (protected documents, migration
-0017, backfill, schema/backfill tests). P1–P9 are plan only; no code written.
+Status: P0a/P0b (protected documents, migration 0017, backfill, schema/backfill
+tests), P1 (store set model and transition table), P2 (set-writing ingest), P3
+(retire to Vault Trash with audit), P4 (replacement, and whole-set upgrade
+preview/apply), P5 (no automatic replacement), P6 (sync set guard), P7 (mixed-set
+and legacy report) and P9 (acceptance) are merged on `main`. P8 (vault UI
+grouped by set, whole-set operator preview) is in review on
+`feat/262-vault-set-ui`.
 Date: 2026-12-04
 Authority: `VISION.md` (data-safety invariants: nothing overwritten without an
 explicit, previewed operator decision), `AGENTS.md` (state modelling, TDD,
@@ -738,9 +743,11 @@ decode. No Docker/lab run is required; P9 is a store/vault acceptance test.
 3. **Set-level crash recovery.** Per-track `vault_replacements` reconciliation
    already proves a single swap; a set can still end in `needs_attention`. The
    plan does not invent automatic repair beyond the provable forward case.
-4. **Frontend cannot be verified here.** P8 is source-only on this host; the
-   committed `backend/web` bundle is produced elsewhere. CI is the only
-   authority.
+4. **Frontend built locally, CI still the authority.** The host runs node 26/npm
+   12 (`.opencode/TOOLBOX.md`, probed 2026-12-05), so P8 builds the SPA here and
+   commits the regenerated `backend/web` bundle. CI rebuilds and fails if the
+   committed bundle differs, so CI remains the authority on whether it is
+   current.
 5. **Multiple active sets with disjoint keys (settled).** Strictly one member
    per key, no per-title cap: the plan permits a dubbing and a lektor set side by
    side. A title-level cap would change the unique index and P6/P8 grouping; it

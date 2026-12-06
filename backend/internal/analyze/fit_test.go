@@ -120,6 +120,9 @@ func TestFitTimelineCutAtTheSplit(t *testing.T) {
 	if math.Abs(fit.CutUncertaintySec-(high-low)/2) > 1e-9 {
 		t.Fatalf("cut uncertainty = %v s, want half the gap %v s", fit.CutUncertaintySec, (high-low)/2)
 	}
+	if fit.RateSuspect {
+		t.Fatal("RateSuspect = true for a real cut: a re-cut is never a rate difference")
+	}
 }
 
 // TestFitTimelineMixedWhenTheLineDoesNotHold: offsets with neither a line nor a
@@ -135,6 +138,44 @@ func TestFitTimelineMixedWhenTheLineDoesNotHold(t *testing.T) {
 	}
 	if fit.TempoFactor != 0 {
 		t.Fatalf("tempo factor = %v, want 0 for a timeline no line explains", fit.TempoFactor)
+	}
+	if fit.RateSuspect {
+		t.Fatal("RateSuspect = true for a non-monotonic mix: it must park for review, not be failed as a rate difference")
+	}
+}
+
+// TestFitTimelineLivePALReport pins the stored shrek2/pal row that published a
+// constant offset from a ramped timeline. Only three of its six checkpoints
+// clear the 0.20 drift floor, so the correction gate cannot confirm a rate;
+// the trusted six-point line is still monotonic and above the slope floor, so
+// the fit must refuse with RateSuspect rather than report a drift or a factor.
+// MaxResidualMS mirrors the live report's seconds-wide miss (2885.69 ms).
+func TestFitTimelineLivePALReport(t *testing.T) {
+	starts := []float64{0, 48.8575, 135.172, 221.486375, 307.800875, 385.429875}
+	offsets := []float64{-23680, -19100, -12860, -11100, -7720, -7720}
+	qualities := []float64{0.342, 0.206, 0.191, 0.203, 0.121, 0.132}
+	matchZ := []float64{5.238, 4.053, 3.910, 3.671, 5.996, 5.072}
+
+	windows := make([]Window, len(starts))
+	for i, start := range starts {
+		windows[i] = Window{FilmStartSec: start}
+	}
+
+	fit := FitTimeline(windows, offsets, qualities, matchZ, DefaultThresholds)
+	if fit.Shape == ShapeDrift {
+		t.Fatalf("shape = %q (slope %v, R2 %v), want anything but %q: the line misses its own checkpoints",
+			fit.Shape, fit.SlopeMSPerSec, fit.R2, ShapeDrift)
+	}
+	if fit.TempoFactor != 0 {
+		t.Fatalf("tempo factor = %v, want 0: an unconfirmed rate must not authorise an encode", fit.TempoFactor)
+	}
+	if !fit.RateSuspect {
+		t.Fatalf("RateSuspect = false for the live PAL ramp (slope %v, max residual %v ms); want a refusal",
+			fit.SlopeMSPerSec, fit.MaxResidualMS)
+	}
+	if fit.MaxResidualMS <= 2000 {
+		t.Fatalf("max residual = %v ms, want > 2000: the live fit misses its checkpoints by seconds",
+			fit.MaxResidualMS)
 	}
 }
 

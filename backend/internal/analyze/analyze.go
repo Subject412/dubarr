@@ -97,6 +97,17 @@ const LowQualityThreshold = 0.10
 // are different claims. The applied offset still uses every point's median.
 const DriftQualityFloor = 0.20
 
+// DriftMinPoints is the number of confident checkpoints the correction gate
+// requires before a tempo factor may be emitted. Three points can always be
+// read as a cut, so four is the smallest set that can authorise an encode.
+const DriftMinPoints = 4
+
+// DriftInlierResidualMS is the largest residual a checkpoint may keep from the
+// drift line and still count as an inlier. It is the stable band: a real
+// clock difference is a straight line to within decode jitter, while the live
+// PAL row's "drift" missed its own checkpoints by seconds.
+const DriftInlierResidualMS = StableSpreadThresholdMS
+
 // Thresholds is the one table every verdict limit comes from. Re-tuning the
 // engine is an edit here, not a hunt through [classify].
 //
@@ -140,6 +151,13 @@ type Thresholds struct {
 	// above_drift technique (slice 03), introduced here so the table stays the
 	// one place limits live.
 	AboveDriftResidualMS float64 `json:"above_drift_residual_ms"`
+	// DriftMinPoints is the number of confident checkpoints a rate correction
+	// needs before it may emit a tempo factor.
+	DriftMinPoints int `json:"drift_min_points"`
+	// DriftInlierResidualMS is the residual above which a checkpoint is not an
+	// inlier of the drift line. The drift gate requires every surviving point
+	// to sit inside it; a line that misses its own points is not a drift.
+	DriftInlierResidualMS float64 `json:"drift_inlier_residual_ms"`
 }
 
 // DefaultThresholds is the table that judges every report, and the table a
@@ -154,6 +172,8 @@ var DefaultThresholds = Thresholds{
 	FitR2Min:                0.98,
 	DriftSlopeFloorMSPerSec: 1.0,
 	AboveDriftResidualMS:    4 * StableSpreadThresholdMS,
+	DriftMinPoints:          DriftMinPoints,
+	DriftInlierResidualMS:   DriftInlierResidualMS,
 }
 
 // Per-job engine timeout. One correlation job scans the whole widened slice

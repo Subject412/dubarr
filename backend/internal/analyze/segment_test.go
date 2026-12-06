@@ -1295,11 +1295,15 @@ func TestResidualDriftCleanThreePointsAreNotEnough(t *testing.T) {
 	cps := driftCheckpoints(0, 45, 5, 1000, 0, 0.9)
 	cps = append(cps, driftCheckpoints(1500, 45, 3, 2000, 4.0, 0.9)...)
 
-	// Fixture guard: the run is a textbook drift, so it is the floor and not
-	// the residual gate that has to refuse it.
-	if fit := globalFit(cps[5:], DefaultThresholds); fit.Shape != ShapeDrift || fit.MaxResidualMS > 1e-9 {
-		t.Fatalf("cleaned run = (%q, residual %v ms), want a drift on its line: the fixture is not clean",
-			fit.Shape, fit.MaxResidualMS)
+	// Fixture guard: the run is a textbook line (slope 4.0, residual 0), so
+	// it is the four-point floor and not the residual gate that refuses it.
+	// The fit still reports the line, but three points cannot be classified as
+	// a drift — the corrected gate requires four confident points before a
+	// factor may be emitted.
+	if fit := globalFit(cps[5:], DefaultThresholds); fit.Shape != ShapeInsufficient ||
+		math.Abs(fit.SlopeMSPerSec-4.0) > 1e-9 || fit.MaxResidualMS > 1e-9 {
+		t.Fatalf("cleaned run = (%q, slope %v, residual %v ms), want an insufficient line at 4.0 ms/s on its line: the fixture is not clean",
+			fit.Shape, fit.SlopeMSPerSec, fit.MaxResidualMS)
 	}
 
 	if slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds); ok {
@@ -1307,11 +1311,12 @@ func TestResidualDriftCleanThreePointsAreNotEnough(t *testing.T) {
 	}
 }
 
-// TestResidualDriftRejectsPoisonedEndpoint: the residual is what convicts a
-// poisoned end point the slope alone would let through. R² is taken about zero,
-// so a large absolute offset keeps it near 1 even for a line the end point has
-// bent; only the maximum distance from that line grows.
-func TestResidualDriftRejectsPoisonedEndpoint(t *testing.T) {
+// TestResidualDriftRejectsPoisonedEndpoints: the inlier gate trims a lone bad
+// checkpoint — one witness cannot convict the line it is the only outlier
+// against — but two points off the line leave too few inliers to fit. R² is
+// taken about zero, so a large absolute offset keeps it near 1 even for a line
+// the end points have bent; the inlier count is what refuses it.
+func TestResidualDriftRejectsPoisonedEndpoints(t *testing.T) {
 	plan := cutPlan(
 		Segment{StartSec: 0, EndSec: 1500},
 		Segment{StartSec: 1500, EndSec: 3000},
@@ -1324,11 +1329,23 @@ func TestResidualDriftRejectsPoisonedEndpoint(t *testing.T) {
 		t.Fatalf("ResidualDrift(clean) = (%v, %d, %v), want (4.0, 0, true)", slope, segment, ok)
 	}
 
+	// One poisoned end point is exactly what the inlier gate exists to trim:
+	// the five-point Theil–Sen line ignores it and the run is still a drift.
 	poisoned := append([]Checkpoint(nil), clean...)
-	poisoned[4].OffsetMS += 300 // 300 ms past the line: beyond AboveDriftResidualMS
+	poisoned[4].OffsetMS += 300 // 300 ms past the line: beyond the inlier band
+
+	if slope, segment, ok := ResidualDrift(poisoned, plan, DefaultThresholds); !ok ||
+		math.Abs(slope-4.0) > 1e-9 || segment != 0 {
+		t.Fatalf("ResidualDrift(one poisoned point) = (%v, %d, %v), want (4.0, 0, true): a single outlier is trimmed",
+			slope, segment, ok)
+	}
+
+	// Two poisoned points leave only three inliers, below the four-point
+	// floor, so the run is refused rather than corrected.
+	poisoned[0].OffsetMS += 300
 
 	if slope, segment, ok := ResidualDrift(poisoned, plan, DefaultThresholds); ok {
-		t.Fatalf("ResidualDrift(poisoned) = (%v, %d, true), want false: the residual convicts the end point", slope, segment)
+		t.Fatalf("ResidualDrift(two poisoned points) = (%v, %d, true), want false: too few inliers remain", slope, segment)
 	}
 }
 
@@ -1356,10 +1373,11 @@ func TestResidualDriftTieKeepsLowerIndex(t *testing.T) {
 
 // TestResidualDriftExcludesLowQuality: an unreadable checkpoint inside a run is
 // a non-match, not evidence. Five points on one 4.0 ms/s line with three below
-// LowQuality leave only two points, so the run is skipped. Remove the explicit
-// gate and FitTimeline's own fallback (fewer than three trusted points sees them
-// all) would call the same five points a drift — that is what makes this test
-// prove the gate ran rather than the fit having quietly excluded them.
+// LowQuality leave only two points, so the run is skipped. The guard drops only
+// the drift-quality floor, not the quality gate: with DriftQuality = 0
+// FitTimeline reads all five as a drift, which is what makes this test prove
+// ResidualDrift's own quality filter ran rather than the fit having quietly
+// excluded them.
 func TestResidualDriftExcludesLowQuality(t *testing.T) {
 	plan := cutPlan(
 		Segment{StartSec: 0, EndSec: 1500},
@@ -1372,7 +1390,9 @@ func TestResidualDriftExcludesLowQuality(t *testing.T) {
 	}
 	cps = append(cps, run...)
 
-	if fit := globalFit(run, DefaultThresholds); fit.Shape != ShapeDrift || math.Abs(fit.SlopeMSPerSec-4.0) > 1e-9 {
+	ungated := DefaultThresholds
+	ungated.DriftQuality = 0 // remove the drift floor so the five points speak
+	if fit := globalFit(run, ungated); fit.Shape != ShapeDrift || math.Abs(fit.SlopeMSPerSec-4.0) > 1e-9 {
 		t.Fatalf("ungated run = (%q, %v), want a 4.0 ms/s drift: the test would not prove the gate", fit.Shape, fit.SlopeMSPerSec)
 	}
 	if slope, segment, ok := ResidualDrift(cps, plan, DefaultThresholds); ok {

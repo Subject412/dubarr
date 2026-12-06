@@ -8,6 +8,7 @@ import {
   useSubmitHint,
 } from '../lib/hooks'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
+import { SyncBench } from '../components/SyncBench'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
@@ -107,19 +108,31 @@ type ReviewFeedback = {
 function ReviewRow({
   item,
   onFeedback,
+  onPreviewUnavailable,
+  onPreviewRecovered,
 }: {
   item: MuxQueueItem
   /** Hands the submit answer to the page, where it survives the row's refetch. */
   onFeedback: (id: number, feedback: ReviewFeedback) => void
+  /** Tells the page the sample cannot be played, so it shows a notice. */
+  onPreviewUnavailable: (id: number, message: string) => void
+  /** Clears that notice once a manifest lands again. */
+  onPreviewRecovered: (id: number) => void
 }) {
   const submit = useSubmitHint()
   const cancel = useCancelSyncJob()
   const [shift, setShift] = useState(() => String(Math.round(item.calculated_offset_ms)))
+  // The bench is mounted on expand, so the preview request is not part of the
+  // page load. The P1 number stays reachable either way.
+  const [expanded, setExpanded] = useState(false)
+  const [numberForm, setNumberForm] = useState(false)
   const submitting = submit.isPending && submit.variables?.jobId === item.id
   const dismissing = cancel.isPending && cancel.variables === item.id
   const hintCount =
     item.hint_count === 1 ? '1 hint so far' : `${item.hint_count} hints so far`
   const title = `${mediaLabel(item)} · job #${item.id}`
+  const previewState = item.preview_state ?? ''
+  const previewReady = previewState === 'ready'
 
   const send = () => {
     const donorShift = Math.round(Number(shift))
@@ -146,22 +159,31 @@ function ReviewRow({
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <label className="flex items-center gap-2 text-[11px] text-zinc-400">
-          <span>Donor shift (ms)</span>
-          <input
-            type="number"
-            step={10}
-            aria-label={`Donor shift (ms) for job ${item.id}`}
-            data-testid={`mux-shift-${item.id}`}
-            value={shift}
-            onChange={(event) => setShift(event.target.value)}
-            className="w-28 rounded-md border border-ink-700 bg-ink-950/70 px-2 py-1 font-mono text-sm text-zinc-100 focus:border-accent-500 focus:outline-none"
-          />
-        </label>
-        {item.can_hint && (
-          <Button size="sm" disabled={submitting} onClick={send}>
-            Submit hint
-          </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+        >
+          {expanded ? 'Hide bench' : 'Open bench'}
+        </Button>
+        {previewState === 'generating' && (
+          <span data-testid={`mux-preparing-${item.id}`} className="text-[11px] text-amber-300/90">
+            Preparing sample…
+          </span>
+        )}
+        {previewState === 'failed' && (
+          <span
+            data-testid={`mux-preview-failed-${item.id}`}
+            className="text-[11px] text-amber-300/90"
+          >
+            The preview sample could not be prepared; the numeric shift below still works.
+          </span>
+        )}
+        {item.hint_count > 0 && (
+          <span data-testid={`mux-hints-${item.id}`} className="text-[11px] text-zinc-500">
+            {hintCount}
+          </span>
         )}
         {item.can_cancel && (
           <Button
@@ -173,12 +195,52 @@ function ReviewRow({
             Dismiss
           </Button>
         )}
-        {item.hint_count > 0 && (
-          <span data-testid={`mux-hints-${item.id}`} className="text-[11px] text-zinc-500">
-            {hintCount}
-          </span>
-        )}
       </div>
+
+      {expanded && (
+        <SyncBench
+          job={item}
+          startAtFilmMs={item.anchor_film_time_ms}
+          // One feedback path: the bench's submit lands in the page's
+          // ReviewFeedback, which outlives this row, instead of a local line.
+          onFeedback={(feedback) => onFeedback(item.id, { title, ...feedback })}
+          onPreviewUnavailable={(message) => {
+            // A dead sample must not strand the operator: reopen the number.
+            setNumberForm(true)
+            onPreviewUnavailable(item.id, message)
+          }}
+          onPreviewRecovered={() => onPreviewRecovered(item.id)}
+        />
+      )}
+
+      {expanded && previewReady && !numberForm && (
+        <Button size="sm" variant="ghost" onClick={() => setNumberForm(true)}>
+          Use a number instead
+        </Button>
+      )}
+
+      {(!expanded || !previewReady || numberForm) && (
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-2 text-[11px] text-zinc-400">
+            <span>Donor shift (ms)</span>
+            <input
+              type="number"
+              step={10}
+              aria-label={`Donor shift (ms) for job ${item.id}`}
+              data-testid={`mux-shift-${item.id}`}
+              value={shift}
+              onChange={(event) => setShift(event.target.value)}
+              className="w-28 rounded-md border border-ink-700 bg-ink-950/70 px-2 py-1 font-mono text-sm text-zinc-100 focus:border-accent-500 focus:outline-none"
+            />
+          </label>
+          {item.can_hint && (
+            <Button size="sm" disabled={submitting} onClick={send}>
+              Submit hint at engine anchor
+            </Button>
+          )}
+        </div>
+      )}
+
       {cancel.error && (
         <p data-testid={`mux-cancel-error-${item.id}`} className="text-[11px] text-red-300">
           {cancel.error.message}
@@ -196,6 +258,8 @@ function MuxQueueRow({
   onStart,
   onDismiss,
   onFeedback,
+  onPreviewUnavailable,
+  onPreviewRecovered,
 }: {
   item: MuxQueueItem
   starting: boolean
@@ -205,6 +269,8 @@ function MuxQueueRow({
   onStart: () => void
   onDismiss: () => void
   onFeedback: (id: number, feedback: ReviewFeedback) => void
+  onPreviewUnavailable: (id: number, message: string) => void
+  onPreviewRecovered: (id: number) => void
 }) {
   const state = stateBadge(item.state)
   const verdict = item.verdict ? verdictBadge(item.verdict) : null
@@ -254,7 +320,14 @@ function MuxQueueRow({
           )}
         </div>
       </div>
-      {item.state === 'needs_review' && <ReviewRow item={item} onFeedback={onFeedback} />}
+      {item.state === 'needs_review' && (
+        <ReviewRow
+          item={item}
+          onFeedback={onFeedback}
+          onPreviewUnavailable={onPreviewUnavailable}
+          onPreviewRecovered={onPreviewRecovered}
+        />
+      )}
       {(item.state === 'held' || item.state === 'failed') && item.state_reason && (
         <p
           data-testid={`mux-reason-${item.id}`}
@@ -299,10 +372,22 @@ export function MuxQueuePage() {
   // job and the review row disappears in the same refetch, so a message held in
   // the row would be gone before the operator read it.
   const [feedback, setFeedback] = useState<Record<number, ReviewFeedback>>({})
+  // A sample that will not play is also page state: the notice names the job
+  // while the row's numeric form stays usable.
+  const [previewNotices, setPreviewNotices] = useState<Record<number, string>>({})
   const items = queue.data?.items ?? []
   const actionError = start.error ?? dismiss.error
   const rememberFeedback = (id: number, entry: ReviewFeedback) =>
     setFeedback((current) => ({ ...current, [id]: entry }))
+  const rememberPreviewNotice = (id: number, message: string) =>
+    setPreviewNotices((current) => ({ ...current, [id]: message }))
+  const forgetPreviewNotice = (id: number) =>
+    setPreviewNotices((current) => {
+      if (!(id in current)) return current
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
 
   return (
     <div className="space-y-4">
@@ -358,6 +443,14 @@ export function MuxQueuePage() {
         </Alert>
       ))}
 
+      {Object.entries(previewNotices).map(([id, message]) => (
+        <Alert key={`preview-${id}`} tone="warning">
+          <p data-testid={`mux-preview-notice-${id}`} className="text-[11px]">
+            {message}
+          </p>
+        </Alert>
+      ))}
+
       {!queue.isLoading && !queue.error && items.length === 0 && <EmptyQueue />}
 
       {items.length > 0 && (
@@ -381,6 +474,8 @@ export function MuxQueuePage() {
                 }
                 onDismiss={() => dismiss.mutate(item.id)}
                 onFeedback={rememberFeedback}
+                onPreviewUnavailable={rememberPreviewNotice}
+                onPreviewRecovered={forgetPreviewNotice}
               />
             ))}
           </ul>

@@ -195,11 +195,43 @@ describe('sync bench', () => {
     expect(donor.currentTime).toBeCloseTo(198.7, 6)
   })
 
-  it('submits the playhead film time and the shift, and shows the local lock', async () => {
+  it('enables a donor mid-play and maps it to the master clock', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = benchFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    const donor = screen.getByTestId('sync-bench-donor-501') as HTMLAudioElement
+    const play = vi.spyOn(donor, 'play')
+    fireEvent.loadedMetadata(video)
+    await user.click(screen.getByRole('button', { name: 'Play' }))
+    fireEvent.play(video)
+    video.currentTime = 10
+    // The donor is outside the default mix, so it is not running yet.
+    expect(donor.paused).toBe(true)
+
+    await user.click(screen.getByLabelText('Enable donor 501'))
+
+    // The next value, not the stale render's `enabled`, decides the play set.
+    expect(play).toHaveBeenCalled()
+    expect(donor.paused).toBe(false)
+    expect(donor.currentTime).toBeCloseTo(198.8, 6)
+
+    await user.click(screen.getByLabelText('Enable donor 501'))
+    // Turning it off must stop it before the drift loop can seek it back in.
+    expect(donor.paused).toBe(true)
+    expect(donor.playbackRate).toBe(1)
+  })
+
+  it('submits the playhead film time and the shift through onFeedback', async () => {
     const user = userEvent.setup()
     const { fetchMock, posts } = benchFetch()
     vi.stubGlobal('fetch', fetchMock)
-    renderWithProviders(<SyncBench job={job} />)
+    const onFeedback = vi.fn()
+    renderWithProviders(<SyncBench job={job} onFeedback={onFeedback} />)
 
     const video = (await screen.findByTestId(
       'sync-bench-video-13',
@@ -207,12 +239,48 @@ describe('sync bench', () => {
     video.currentTime = 12.5
     fireEvent.loadedMetadata(video)
 
-    await user.click(screen.getByRole('button', { name: 'Submit hint' }))
+    await user.click(screen.getByRole('button', { name: 'Submit hint at playhead' }))
 
     expect(posts).toHaveLength(1)
     expect(posts[0].body).toEqual({ film_time_ms: 1_854_500, donor_shift_ms: 1200 })
-    expect(await screen.findByTestId('sync-bench-local-13')).toHaveTextContent(
-      'Local lock +1200 ms · z 12.3 · q 0.62',
+    // One feedback path: the bench hands the answer to the page, which owns the
+    // line that survives the row's refetch. No local copy is rendered here.
+    expect(onFeedback).toHaveBeenCalledWith({ local: localLock })
+    expect(screen.queryByTestId('sync-bench-local-13')).toBeNull()
+  })
+
+  it.each([
+    {
+      label: 'inside the window',
+      anchor: manifest.window_start_ms + 30_000,
+      sec: 30,
+      film: manifest.window_start_ms + 30_000,
+    },
+    {
+      label: 'before the window',
+      anchor: manifest.window_start_ms - 60_000,
+      sec: 0,
+      film: manifest.window_start_ms,
+    },
+    {
+      label: 'after the window',
+      anchor: manifest.window_start_ms + manifest.window_len_ms + 60_000,
+      sec: manifest.window_len_ms / 1000,
+      film: manifest.window_start_ms + manifest.window_len_ms,
+    },
+  ])('clamps the anchor $label into the sample', async ({ anchor, sec, film }) => {
+    const { fetchMock } = benchFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} startAtFilmMs={anchor} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    fireEvent.loadedMetadata(video)
+
+    expect(video.currentTime).toBeCloseTo(sec, 6)
+    expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+      `Film time ${film} ms`,
     )
   })
 
@@ -314,7 +382,7 @@ describe('sync bench', () => {
       'could not be played',
     )
     expect(onUnavailable).toHaveBeenCalledOnce()
-    expect(screen.getByRole('button', { name: 'Submit hint' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Submit hint at playhead' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Retry preview' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Play' })).toBeInTheDocument()
   })
@@ -324,7 +392,7 @@ describe('sync bench', () => {
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<SyncBench job={job} />)
 
-    expect(await screen.findByText('Generating bench preview')).toBeInTheDocument()
+    expect(await screen.findByTestId('sync-bench-preparing-13')).toBeInTheDocument()
     expect(await screen.findByTestId('sync-bench-video-13')).toBeInTheDocument()
     expect(previewReads()).toBeGreaterThanOrEqual(2)
   })

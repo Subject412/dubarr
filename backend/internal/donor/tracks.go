@@ -4,6 +4,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/langtoken"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
+	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
 // Reason is why a donor track is or is not wanted. The set is closed: the UI
@@ -63,6 +64,12 @@ type TrackDecision struct {
 	TargetHas         bool
 	VaultHas          bool
 	Reason            Reason
+	// Role is the archived track's role (ADR-0031). A language in
+	// target_languages is archival and keeps the byte copy; one reachable only
+	// as a reference language is reference and may be compressed at ingest. A
+	// shared language is archival, and a decision outside the set difference
+	// keeps the zero value, which Effective maps to archival.
+	Role store.TrackRole
 }
 
 // Decide is the donor selection: a set difference over the donor's probed
@@ -93,6 +100,17 @@ func Decide(tracks []probe.AudioTrack, policy settings.LanguagesPolicy, original
 func DecideWithAssignment(tracks []probe.AudioTrack, assigned map[int]string, policy settings.LanguagesPolicy, original string, targetLangs []string, targetKnown bool, vault map[string]int64) []TrackDecision {
 	donorLangs := expandLanguages(policy.DonorLanguages, original)
 	targetCodes := expandLanguages(policy.TargetLanguages, original)
+	referenceCodes := expandLanguages(policy.ReferenceLanguages, original)
+	// `all` does not expand through expandLanguages: it means every admitted
+	// non-target donor language, and the default branch below has already
+	// required donorLangs[lang].
+	hasAll := false
+	for _, raw := range policy.ReferenceLanguages {
+		if tok, ok := langtoken.Token(raw); ok && tok == langtoken.All {
+			hasAll = true
+			break
+		}
+	}
 	targetHas := make(map[string]bool, len(targetLangs))
 	if targetKnown {
 		for _, raw := range targetLangs {
@@ -127,6 +145,14 @@ func DecideWithAssignment(tracks []probe.AudioTrack, assigned map[int]string, po
 			if id, ok := vault[lang]; ok {
 				d.VaultHas = true
 				d.ReuseVaultTrackID = id // provisional; only a wanted track keeps it
+			}
+
+			// The role is a property of the archived track, not of this job:
+			// target_languages wins, so a shared language stays archival.
+			if !targetCodes[lang] && (referenceCodes[lang] || hasAll) {
+				d.Role = store.TrackRoleReference
+			} else {
+				d.Role = store.TrackRoleArchival
 			}
 
 			targetNeed := targetCodes[lang] && (!targetKnown || !d.TargetHas)

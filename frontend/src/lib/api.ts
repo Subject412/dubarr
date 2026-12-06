@@ -1504,7 +1504,11 @@ export type SyncJobsResponse = {
  */
 export type MuxQueueItem = {
   id: number
-  /** The persisted state; `needs_review` (#253) is the review pause. */
+  /**
+   * The persisted state; `needs_review` (#253) is the review pause. A `queued`
+   * row means different things by mode: in Manual it is genuinely waiting for
+   * Start sync, in Automatic the worker claims it as soon as it can.
+   */
   state: string
   media_title: string
   media_year: number
@@ -1522,6 +1526,12 @@ export type MuxQueueItem = {
   /** The server-owned sentence for this row: a hold reason or the recorded error. */
   state_reason: string
   error_message?: string
+  /**
+   * True on `ready_for_review`, and on `queued` only in Manual: starting a
+   * queued row requests the whole run (analysis then mux), while a ready row
+   * requests only the mux. False on a queued row in Automatic, which the worker
+   * claims without a click.
+   */
   can_start: boolean
   can_dismiss: boolean
   /** Exactly `needs_review`: the row may take a hint (#253). */
@@ -1546,8 +1556,9 @@ export type MuxQueueItem = {
   preview_state?: string
   /**
    * The durable start request (`mux_requested_at IS NOT NULL`), so a reload or a
-   * second tab still reports a row whose mux is already asked for rather than
-   * offering a Start the server would refuse with a 409.
+   * second tab still reports a row whose run is already asked for rather than
+   * offering a Start the server would refuse with a 409. On a queued row it
+   * means the whole sync was requested; on a ready row, only the mux.
    */
   requested: boolean
   updated_at?: string

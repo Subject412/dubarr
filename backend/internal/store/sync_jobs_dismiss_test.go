@@ -94,11 +94,12 @@ func TestDismissFailedSyncJob(t *testing.T) {
 	}
 }
 
-// TestRequestSyncJobMux covers the durable start request: only a
-// ready_for_review job gains mux_requested_at, every other live or terminal
-// status is refused, and StartSyncJobMux consumes the request by moving the job
-// to muxing and clearing the marker in one guarded write. An unrequested ready
-// job starts too: Automatic mode has no marker to consume.
+// TestRequestSyncJobMux covers the durable start request on both startable
+// statuses: ready_for_review starts the mux and queued starts the whole sync,
+// each gaining mux_requested_at without changing status. Every other live or
+// terminal status is refused, and StartSyncJobMux consumes a ready request by
+// moving the job to muxing and clearing the marker in one guarded write. An
+// unrequested ready job starts too: Automatic mode has no marker to consume.
 func TestRequestSyncJobMux(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {
@@ -128,11 +129,41 @@ func TestRequestSyncJobMux(t *testing.T) {
 		t.Fatalf("second request error = %v, want ErrSyncJobState", err)
 	}
 
-	for _, status := range []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing, SyncJobFailed} {
+	// A queued row starts the whole sync: the marker is written and the status
+	// stays queued until the worker claims it. Nothing else is touched.
+	queuedID := insertJobInStatus(t, st, SyncJobQueued)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET error_message = NULL WHERE id = ?`, queuedID); err != nil {
+		t.Fatalf("clear queued error: %v", err)
+	}
+	if err := st.RequestSyncJobMux(ctx, queuedID); err != nil {
+		t.Fatalf("request start of queued job: %v", err)
+	}
+	rec, ok, err = st.SyncJobByID(ctx, queuedID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID after queued request = %v/%v", ok, err)
+	}
+	if rec.Status != SyncJobQueued {
+		t.Errorf("queued status after request = %q, want %q (the request is a marker)", rec.Status, SyncJobQueued)
+	}
+	if rec.MuxRequestedAt == "" {
+		t.Fatal("queued MuxRequestedAt = empty, want the stored start request")
+	}
+	if rec.ErrorMessage != "" || rec.HeldReason != "" {
+		t.Errorf("queued row changed beyond the marker: error %q, held reason %q", rec.ErrorMessage, rec.HeldReason)
+	}
+	if err := st.RequestSyncJobMux(ctx, queuedID); !errors.Is(err, ErrSyncJobState) {
+		t.Fatalf("second queued request error = %v, want ErrSyncJobState", err)
+	}
+
+	for _, status := range []SyncJobStatus{
+		SyncJobHeld, SyncJobAnalyzing, SyncJobNeedsReview, SyncJobMuxing,
+		SyncJobCompleted, SyncJobFailed, SyncJobCancelled,
+	} {
 		t.Run(string(status), func(t *testing.T) {
 			id := insertJobInStatus(t, st, status)
 			if err := st.RequestSyncJobMux(ctx, id); !errors.Is(err, ErrSyncJobState) {
-				t.Fatalf("request mux of %s job error = %v, want ErrSyncJobState", status, err)
+				t.Fatalf("request start of %s job error = %v, want ErrSyncJobState", status, err)
 			}
 			if _, marker := syncJobMarkers(t, st, id); marker.Valid {
 				t.Errorf("%s job mux_requested_at = %q, want NULL", status, marker.String)
@@ -140,7 +171,16 @@ func TestRequestSyncJobMux(t *testing.T) {
 		})
 	}
 
-	// Start consumes the request: ready_for_review -> muxing, marker cleared.
+	// A queued row is not a mux start: StartSyncJobMux only admits
+	// ready_for_review, so the request stays pending for the analysis claim.
+	if started, err := st.StartSyncJobMux(ctx, queuedID, true); err != nil || started {
+		t.Fatalf("start queued job = %v/%v, want false/nil", started, err)
+	}
+	if _, marker := syncJobMarkers(t, st, queuedID); !marker.Valid {
+		t.Error("a refused mux start cleared the queued start request")
+	}
+
+	// Start consumes the ready request: ready_for_review -> muxing, marker clear.
 	started, err := st.StartSyncJobMux(ctx, readyID, true)
 	if err != nil || !started {
 		t.Fatalf("start requested job = %v/%v, want true/nil", started, err)
@@ -176,4 +216,103 @@ func TestRequestSyncJobMux(t *testing.T) {
 	if started, err := st.StartSyncJobMux(ctx, 4242, false); err != nil || started {
 		t.Fatalf("start unknown id = %v/%v, want false/nil", started, err)
 	}
+}
+
+// TestSyncJobRunRequestMarkerLifecycle pins every non-click writer of the run
+// request: a hint sets it atomically with needs_review -> queued, a hold clears
+// it, both failure paths clear it, and a target-changed requeue sets it so the
+// operator's intent survives the re-run.
+func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	assertMarker := func(t *testing.T, id int64, want bool) {
+		t.Helper()
+		_, marker := syncJobMarkers(t, st, id)
+		if marker.Valid != want {
+			t.Fatalf("job %d mux_requested_at = %v, want set=%v", id, marker, want)
+		}
+		if want && marker.String == "" {
+			t.Fatalf("job %d mux_requested_at = empty, want a timestamp", id)
+		}
+	}
+
+	t.Run("hint sets the marker with the queue move", func(t *testing.T) {
+		id := insertJobInStatus(t, st, SyncJobNeedsReview)
+		if _, queued, err := st.RecordSyncHintAndQueue(ctx, id, SyncHint{
+			FilmTimeMS: 1000, DonorShiftMS: 120,
+		}); err != nil || !queued {
+			t.Fatalf("RecordSyncHintAndQueue = %v/%v, want true/nil", queued, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobQueued {
+			t.Fatalf("status after hint = %q, want queued", rec.Status)
+		}
+		assertMarker(t, id, true)
+	})
+
+	t.Run("hold clears the marker", func(t *testing.T) {
+		id := insertJobInStatus(t, st, SyncJobQueued)
+		if err := st.RequestSyncJobMux(ctx, id); err != nil {
+			t.Fatalf("request start: %v", err)
+		}
+		if ok, err := st.ClaimSyncJob(ctx, id); err != nil || !ok {
+			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
+		}
+		if held, err := st.HoldSyncJob(ctx, id, HeldReasonWaitingForTags); err != nil || !held {
+			t.Fatalf("HoldSyncJob = %v/%v", held, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobHeld {
+			t.Fatalf("status after hold = %q, want held", rec.Status)
+		}
+		assertMarker(t, id, false)
+	})
+
+	t.Run("fail clears the marker", func(t *testing.T) {
+		id := insertJobInStatus(t, st, SyncJobQueued)
+		if err := st.RequestSyncJobMux(ctx, id); err != nil {
+			t.Fatalf("request start: %v", err)
+		}
+		if ok, err := st.ClaimSyncJob(ctx, id); err != nil || !ok {
+			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
+		}
+		if failed, err := st.FailSyncJob(ctx, id, "analysis broke"); err != nil || !failed {
+			t.Fatalf("FailSyncJob = %v/%v", failed, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobFailed {
+			t.Fatalf("status after failure = %q, want failed", rec.Status)
+		}
+		assertMarker(t, id, false)
+	})
+
+	t.Run("report-bearing failure clears the marker", func(t *testing.T) {
+		id := insertJobInStatus(t, st, SyncJobQueued)
+		if err := st.RequestSyncJobMux(ctx, id); err != nil {
+			t.Fatalf("request start: %v", err)
+		}
+		if ok, err := st.ClaimSyncJob(ctx, id); err != nil || !ok {
+			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
+		}
+		if failed, err := st.RecordSyncJobReportAndFail(ctx, id, "same_lang_reference", 10, 0, nil, "unmuxable", "", ""); err != nil || !failed {
+			t.Fatalf("RecordSyncJobReportAndFail = %v/%v", failed, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobFailed {
+			t.Fatalf("status after report failure = %q, want failed", rec.Status)
+		}
+		assertMarker(t, id, false)
+	})
+
+	t.Run("target-changed requeue sets the marker", func(t *testing.T) {
+		id := insertJobInStatus(t, st, SyncJobMuxing)
+		if requeued, err := st.RequeueSyncJob(ctx, id); err != nil || !requeued {
+			t.Fatalf("RequeueSyncJob = %v/%v", requeued, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobQueued {
+			t.Fatalf("status after requeue = %q, want queued", rec.Status)
+		}
+		assertMarker(t, id, true)
+	})
 }

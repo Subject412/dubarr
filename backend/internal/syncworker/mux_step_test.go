@@ -74,12 +74,46 @@ func jobRec(t *testing.T, r *rig, id int64) store.SyncJobRecord {
 	return rec
 }
 
-// group 1: Manual mode analyses, records the report and offset and parks the
-// job; it must not call the muxer, and the work directory is gone.
-func TestManualAnalysisParksForReviewWithoutMux(t *testing.T) {
+// group 1: in Manual mode a queued job is not work until the operator starts
+// the run. A pass makes no executor or mux call, the row stays queued and no
+// request marker is written behind the operator's back.
+func TestManualQueuedWaitsForStart(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	jobID := r.newJob(t)
+
+	ex := &fakeExecutor{report: stableReport()}
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, ex, mx, &fakeRescanner{})
+
+	processPass(t, w)
+	processPass(t, w)
+
+	if len(ex.calls) != 0 {
+		t.Fatalf("Execute calls = %v, want none before Start", ex.calls)
+	}
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d, want 0 in Manual mode before Start", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobQueued {
+		t.Fatalf("status = %q (%s), want queued", rec.Status, rec.ErrorMessage)
+	}
+	if rec.MuxRequestedAt != "" {
+		t.Fatalf("mux_requested_at = %q, want none", rec.MuxRequestedAt)
+	}
+}
+
+// group 1b: one Start owns the whole run. In Manual a requested queued job
+// analyses, records its report and muxes in a single drain pass, ending
+// completed with the marker consumed.
+func TestManualStartAnalysesAndMuxesInOnePass(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
 
 	ex := &fakeExecutor{report: stableReport()}
 	mx := &fakeMuxer{}
@@ -89,12 +123,12 @@ func TestManualAnalysisParksForReviewWithoutMux(t *testing.T) {
 	if len(ex.calls) != 1 || ex.calls[0] != jobID {
 		t.Fatalf("Execute calls = %v, want [%d]", ex.calls, jobID)
 	}
-	if len(mx.jobs) != 0 {
-		t.Fatalf("Mux calls = %d, want 0 in Manual mode", len(mx.jobs))
+	if len(mx.jobs) != 1 || mx.jobs[0].ID != jobID {
+		t.Fatalf("Mux calls = %+v, want one mux of job %d in the same pass", mx.jobs, jobID)
 	}
 	rec := jobRec(t, r, jobID)
-	if rec.Status != store.SyncJobReadyForReview {
-		t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 	if rec.CalculatedOffsetMS != 1205 {
 		t.Fatalf("calculated_offset_ms = %d, want the median 1205", rec.CalculatedOffsetMS)
@@ -106,8 +140,11 @@ func TestManualAnalysisParksForReviewWithoutMux(t *testing.T) {
 	if stored.Verdict != analyze.VerdictOK {
 		t.Fatalf("persisted report verdict = %q, want ok", stored.Verdict)
 	}
+	if rec.MuxRequestedAt != "" {
+		t.Fatalf("mux_requested_at = %q, want the request consumed by the run", rec.MuxRequestedAt)
+	}
 	if _, err := os.Stat(filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging should be removed when the job parks, stat err = %v", err)
+		t.Fatalf("staging should be removed after the mux, stat err = %v", err)
 	}
 }
 
@@ -134,13 +171,14 @@ func TestAutomaticModeAnalysesAndMuxesInOnePass(t *testing.T) {
 	}
 }
 
-// group 3: a request marker written after the job parked starts the mux on the
-// next pass in Manual mode. The mux step stages the vault track again, so the
-// file the muxer receives exists (the analysis staging was cleaned).
+// group 3: a request marker on a parked job starts the mux on the next pass in
+// Manual mode. The mux step stages the vault track again, so the file the muxer
+// receives exists (the analysis staging was cleaned).
 func TestRequestMarkerStartsMuxAndRestages(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	jobID := r.newJob(t)
+	parkForMux(t, r, jobID, stableReport())
 	expectedStage := filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10),
 		fmt.Sprintf("target-%d-track.pl.mka", r.trackID))
 
@@ -161,6 +199,9 @@ func TestRequestMarkerStartsMuxAndRestages(t *testing.T) {
 	rec := jobRec(t, r, jobID)
 	if rec.Status != store.SyncJobReadyForReview {
 		t.Fatalf("status before the request = %q, want ready_for_review", rec.Status)
+	}
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d before the request, want 0", len(mx.jobs))
 	}
 	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
@@ -218,6 +259,162 @@ func TestRequestedUnmuxableReportFailsWithoutMux(t *testing.T) {
 		if !strings.Contains(rec.ErrorMessage, want) {
 			t.Fatalf("error_message = %q, want it to carry %q", rec.ErrorMessage, want)
 		}
+	}
+}
+
+// group 4b: a started job whose report needs a human parks at needs_review
+// with no mux and no leftover run request; the hint is then the only action.
+func TestManualStartedReviewableReportParksWithoutMux(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+
+	report := analyze.Report{
+		Verdict:        analyze.VerdictUnreliable,
+		Classification: analyze.ClassificationUnreliable,
+		SyncMethod:     "same_lang_reference",
+		OffsetsMS:      []float64{1200, 1210},
+	}
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d, want 0 for a reviewable report", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status = %q (%s), want needs_review", rec.Status, rec.ErrorMessage)
+	}
+	if rec.MuxRequestedAt != "" {
+		t.Fatalf("mux_requested_at = %q, want cleared when the row entered review", rec.MuxRequestedAt)
+	}
+}
+
+// group 4c: a hint is durable start intent. Submitting one on a parked row
+// re-analyses and muxes in the same drain, with no second Start.
+func TestManualHintRunsWithoutSecondStart(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	review := analyze.Report{
+		Verdict:        analyze.VerdictUnreliable,
+		Classification: analyze.ClassificationUnreliable,
+		SyncMethod:     "same_lang_reference",
+		OffsetsMS:      []float64{1200, 1210},
+	}
+	w := newWorker(t, r, &fakeExecutor{report: review}, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status before the hint = %q, want needs_review", rec.Status)
+	}
+
+	if _, queued, err := r.store.RecordSyncHintAndQueue(context.Background(), jobID, store.SyncHint{
+		FilmTimeMS: 10000, DonorShiftMS: 999,
+	}); err != nil || !queued {
+		t.Fatalf("RecordSyncHintAndQueue = %v/%v, want true/nil", queued, err)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobQueued || rec.MuxRequestedAt == "" {
+		t.Fatalf("hinted job = %q/marker %q, want queued with the hint's run request",
+			rec.Status, rec.MuxRequestedAt)
+	}
+
+	mx := &fakeMuxer{}
+	w = newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1 without a second Start", len(mx.jobs))
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+}
+
+// group 4d: a held job promoted by the eligibility projection waits for Start
+// in Manual, exactly like any other queued birth.
+func TestManualReleasedHeldJobWaitsForStart(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	ctx := context.Background()
+	rec, err := r.store.CreateSyncJob(ctx, store.SyncJobCreate{
+		VaultTrackID:         r.trackID,
+		TargetLibraryCacheID: r.libID,
+		TargetVideoPath:      r.target,
+		TargetLangISO2:       "pl",
+		Status:               store.SyncJobHeld,
+		HeldReason:           store.HeldReasonWaitingForTags,
+	})
+	if err != nil {
+		t.Fatalf("CreateSyncJob(held): %v", err)
+	}
+	released, err := r.store.ReleaseHeldJobs(ctx, func(store.HeldJob) bool { return true })
+	if err != nil || released != 1 {
+		t.Fatalf("ReleaseHeldJobs = %d/%v, want 1/nil", released, err)
+	}
+	if rec := jobRec(t, r, rec.ID); rec.Status != store.SyncJobQueued {
+		t.Fatalf("status after release = %q, want queued", rec.Status)
+	}
+
+	ex := &fakeExecutor{report: stableReport()}
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, ex, mx, &fakeRescanner{})
+	processPass(t, w)
+	if len(ex.calls) != 0 || len(mx.jobs) != 0 {
+		t.Fatalf("released job ran before Start: executor %v, mux %d", ex.calls, len(mx.jobs))
+	}
+
+	if err := r.store.RequestSyncJobMux(ctx, rec.ID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	processPass(t, w)
+	if rec := jobRec(t, r, rec.ID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status after Start = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+}
+
+// group 4e: a target-changed requeue keeps the operator's run request, so the
+// next Manual pass re-analyses and muxes the new file without a second click.
+func TestManualRequeuePreservesTheRunRequest(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+
+	ex := &fakeExecutor{report: stableReport()}
+	requeue := &scriptedMuxer{errs: map[int64]error{
+		jobID: fmt.Errorf("%w: %s", mux.ErrTargetChanged, r.target),
+	}}
+	w := newWorker(t, r, ex, requeue, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(ex.calls) != 1 || requeue.count(jobID) != 1 {
+		t.Fatalf("first pass executor %v mux %d, want one of each", ex.calls, requeue.count(jobID))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobQueued {
+		t.Fatalf("status after requeue = %q, want queued", rec.Status)
+	}
+	if rec.MuxRequestedAt == "" {
+		t.Fatal("the requeue did not preserve the run request")
+	}
+
+	mx := &fakeMuxer{}
+	w = newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+	processPass(t, w)
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d on the pass after the requeue, want 1 without another Start", len(mx.jobs))
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status after the second pass = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 }
 

@@ -273,6 +273,8 @@ function MuxQueueRow({
   onPreviewRecovered: (id: number) => void
 }) {
   const state = stateBadge(item.state)
+  const stateLabel =
+    item.state === 'queued' && item.can_start ? 'Not started' : state.label
   const verdict = item.verdict ? verdictBadge(item.verdict) : null
 
   return (
@@ -297,7 +299,7 @@ function MuxQueueRow({
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
-          <Badge tone={state.tone}>{state.label}</Badge>
+          <Badge tone={state.tone}>{stateLabel}</Badge>
           {item.state === 'ready_for_review' && item.hint_count > 0 ? (
             // A hinted job is muxed by the worker without a click (#253), so
             // offering Start would be a button the server never needs.
@@ -309,7 +311,7 @@ function MuxQueueRow({
           ) : (
             item.can_start && (
               <Button size="sm" disabled={starting} onClick={onStart}>
-                Start mux
+                Start sync
               </Button>
             )
           )}
@@ -363,10 +365,10 @@ export function MuxQueuePage() {
   const queue = useMuxQueue()
   const start = useStartMux()
   const dismiss = useDismissSyncJob()
-  // A start is a durable request: the row keeps reading `ready_for_review`
-  // until the worker claims it, so this click is remembered for the seconds
-  // before the refetch reports `requested`; after that the server's flag stands
-  // (and survives a reload or a second tab).
+  // A start is a durable request: a queued row keeps reading `queued` until the
+  // worker claims it, and a parked row keeps reading `ready_for_review`, so this
+  // click is remembered for the seconds before the refetch reports `requested`;
+  // after that the server's flag stands (and survives a reload or a second tab).
   const [requested, setRequested] = useState<ReadonlySet<number>>(new Set())
   // A hint answer is page state, not row state: a successful submit queues the
   // job and the review row disappears in the same refetch, so a message held in
@@ -393,7 +395,7 @@ export function MuxQueuePage() {
     <div className="space-y-4">
       <PageHeader
         title="Mux Queue"
-        description="Every analysed job waiting for its mux, any job that needs a hand, plus any failed job until it is dismissed. Start a ready job here; the worker muxes it into the target and the row leaves the queue when it is done."
+        description="Every sync job that has not finished, plus any failed job until it is dismissed. In Manual mode a job waits for Start sync: starting a queued row analyses it and muxes a muxable report, and starting a ready row runs only the mux. The row leaves the queue when it is done."
         actions={
           <>
             <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} waiting</Badge>
@@ -412,7 +414,7 @@ export function MuxQueuePage() {
       <ProcessModeSwitch
         section="mux.options"
         ariaLabel="Process mode"
-        notice="Automatic starts each mux as soon as its analysis is ready."
+        notice="Automatic analyses and muxes each job as soon as it is approved. Manual waits for Start sync."
       />
 
       {queue.isLoading && <Spinner label="Loading mux queue" />}
@@ -463,7 +465,8 @@ export function MuxQueuePage() {
                 starting={start.isPending && start.variables === item.id}
                 startRequested={
                   item.requested ||
-                  (item.state === 'ready_for_review' && requested.has(item.id))
+                  ((item.state === 'ready_for_review' || item.state === 'queued') &&
+                    requested.has(item.id))
                 }
                 dismissing={dismiss.isPending && dismiss.variables === item.id}
                 onStart={() =>

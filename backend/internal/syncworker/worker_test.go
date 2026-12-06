@@ -311,8 +311,9 @@ func processPassCtx(t *testing.T, w *Worker, ctx context.Context) {
 	w.drain(ctx)
 }
 
-// setManualMux puts a rig back on the shipped Manual default: analysis runs,
-// but only a request marker (or a later switch to Automatic) starts the mux.
+// setManualMux puts a rig back on the shipped Manual default: neither the
+// analysis nor the mux runs until an operator start request (or a later switch
+// to Automatic).
 func setManualMux(t *testing.T, r *rig) {
 	t.Helper()
 	setMuxOptions(t, r.settings, settings.MuxOptions{
@@ -1292,7 +1293,7 @@ func TestDrainSkipsRequeuedJobAndRunsTheJobsBehindIt(t *testing.T) {
 }
 
 // TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass covers the case the
-// head-of-line test cannot: the row was analysed and parked in an earlier pass,
+// head-of-line test cannot: the row was parked with a report in an earlier pass,
 // so the pass that muxes it has only the mux step in visited. A target-changed
 // requeue must spend its analysis too; otherwise the same drain re-analyses the
 // job it just muxed.
@@ -1300,28 +1301,23 @@ func TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	jobID := r.newJob(t)
-
-	ex := &fakeExecutor{report: stableReport()}
-	w := newWorker(t, r, ex, &fakeMuxer{}, &fakeRescanner{})
-	processPass(t, w)
+	parkForMux(t, r, jobID, stableReport())
 	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobReadyForReview {
 		t.Fatalf("status after the parking pass = %q, want ready_for_review", rec.Status)
-	}
-	if len(ex.calls) != 1 {
-		t.Fatalf("executor calls after the parking pass = %v, want one analysis", ex.calls)
 	}
 
 	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
+	ex := &fakeExecutor{report: stableReport()}
 	mx := &scriptedMuxer{errs: map[int64]error{
 		jobID: fmt.Errorf("%w: %s", mux.ErrTargetChanged, r.target),
 	}}
-	w = newWorker(t, r, ex, mx, &fakeRescanner{})
+	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 	w.drain(context.Background())
 
-	if len(ex.calls) != 1 {
-		t.Fatalf("executor calls = %v, want the earlier analysis only (no re-analysis in the mux pass)", ex.calls)
+	if len(ex.calls) != 0 {
+		t.Fatalf("executor calls = %v, want none in the mux pass", ex.calls)
 	}
 	if got := mx.count(jobID); got != 1 {
 		t.Fatalf("requeued job muxed %d times in one pass, want 1", got)
@@ -1493,21 +1489,19 @@ func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
 	setManualMux(t, r)
 
 	hintedID := r.newJob(t)
-	audio := r.stage(t, hintedID)
 	waitingID := r.newJob(t)
-	r.stage(t, waitingID)
 
 	report := stableReport()
 	report.OffsetsMS = []float64{1234}
-	w := newWorker(t, r, &fakeExecutor{report: report}, &fakeMuxer{}, &fakeRescanner{})
-
-	// Both jobs analyse and park; Manual mode starts neither mux.
-	processPass(t, w)
-	for _, id := range []int64{hintedID, waitingID} {
-		rec, _, _ := r.store.SyncJobByID(context.Background(), id)
-		if rec.Status != store.SyncJobReadyForReview {
-			t.Fatalf("job %d status = %q, want ready_for_review", id, rec.Status)
-		}
+	// Both jobs carry a recorded, muxable report; Manual mode starts neither
+	// mux without a marker or a hint.
+	parkForMux(t, r, hintedID, report)
+	parkForMux(t, r, waitingID, report)
+	// parkForMux records its own probe offset; this test pins the report's
+	// median instead, so put it on the row the mux reads.
+	if _, err := r.store.DB.Exec(
+		`UPDATE sync_mux_jobs SET calculated_offset_ms = 1234 WHERE id = ?`, hintedID); err != nil {
+		t.Fatalf("set calculated offset: %v", err)
 	}
 
 	// The hint is durable intent: +9999 ms here, never the published offset.
@@ -1518,7 +1512,7 @@ func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
 	}
 
 	mx := &fakeMuxer{}
-	w = newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	processPass(t, w)
 
 	if len(mx.jobs) != 1 || mx.jobs[0].ID != hintedID {
@@ -1541,7 +1535,7 @@ func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
 	if donorShift != 9999 {
 		t.Fatalf("hint donor_shift_ms = %d, want 9999 (unchanged)", donorShift)
 	}
-	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(r.workDir, "jobs", strconv.FormatInt(hintedID, 10))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging should be cleaned after the mux, stat err = %v", err)
 	}
 	if rec, _, _ := r.store.SyncJobByID(context.Background(), waitingID); rec.Status != store.SyncJobReadyForReview {
@@ -2887,12 +2881,15 @@ func TestProcessOnceSeparateModeMuxesTheTrimmedAudio(t *testing.T) {
 }
 
 // TestProcessOncePersistsReportConfidenceScore pins the worker's hand-off: the
-// analysed report's confidence scalar is persisted with the report, so a parked
-// job exposes 100 × the median checkpoint quality.
+// analysed report's confidence scalar is persisted with the report, so a job
+// that run to completion exposes 100 × the median checkpoint quality.
 func TestProcessOncePersistsReportConfidenceScore(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
 
 	report := stableReport()
 	report.Qualities = []float64{0.9, 0.7, 0.5}
@@ -2901,8 +2898,8 @@ func TestProcessOncePersistsReportConfidenceScore(t *testing.T) {
 	processPass(t, w)
 
 	rec := jobRec(t, r, jobID)
-	if rec.Status != store.SyncJobReadyForReview {
-		t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 	if rec.ConfidenceScore != 70 {
 		t.Errorf("confidence_score = %v, want 70 (100 × median quality)", rec.ConfidenceScore)

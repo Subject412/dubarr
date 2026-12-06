@@ -68,6 +68,7 @@ const heldItem = queueItem({
     'Waiting for tags — the job starts by itself once the target carries the required filename tags.',
   can_start: false,
 })
+/** A queued row in Automatic: the worker claims it without a click. */
 const queuedItem = queueItem({
   id: 11,
   state: 'queued',
@@ -76,6 +77,16 @@ const queuedItem = queueItem({
   precision_ms: 0,
   state_reason: 'Waiting to be analysed.',
   can_start: false,
+})
+/** A queued row in Manual (#311): it waits for Start sync. */
+const manualQueuedItem = queueItem({
+  id: 14,
+  state: 'queued',
+  calculated_offset_ms: 0,
+  verdict: '',
+  precision_ms: 0,
+  state_reason: 'Not started. Start the sync when you are ready.',
+  can_start: true,
 })
 const analyzingItem = queueItem({
   id: 12,
@@ -281,7 +292,7 @@ describe('Mux Queue rows', () => {
     expect(within(readyRow).getByText('Polish (pl)')).toBeInTheDocument()
     expect(within(readyRow).getByTestId('mux-offset-7')).toHaveTextContent('+120 ms ± 10 ms')
     expect(within(readyRow).getByText('Ready to mux')).toBeInTheDocument()
-    expect(within(readyRow).getByRole('button', { name: 'Start mux' })).toBeInTheDocument()
+    expect(within(readyRow).getByRole('button', { name: 'Start sync' })).toBeInTheDocument()
     expect(within(readyRow).queryByRole('button', { name: 'Dismiss' })).toBeNull()
 
     const episodeRow = screen.getByTestId('mux-row-8')
@@ -294,7 +305,7 @@ describe('Mux Queue rows', () => {
 
     const failedRow = screen.getByTestId('mux-row-9')
     expect(within(failedRow).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
-    expect(within(failedRow).queryByRole('button', { name: 'Start mux' })).toBeNull()
+    expect(within(failedRow).queryByRole('button', { name: 'Start sync' })).toBeNull()
     expect(within(failedRow).getByText('mkvmerge: boom')).toBeInTheDocument()
 
     const heldRow = screen.getByTestId('mux-row-10')
@@ -329,13 +340,13 @@ describe('Mux Queue actions', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-7')
-    await user.click(within(row).getByRole('button', { name: 'Start mux' }))
+    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
 
     await waitFor(() => {
       expect(within(screen.getByTestId('mux-row-7')).getByText('Muxing')).toBeInTheDocument()
     })
     expect(
-      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start mux' }),
+      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start sync' }),
     ).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
   })
@@ -349,7 +360,7 @@ describe('Mux Queue actions', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-7')
-    await user.click(within(row).getByRole('button', { name: 'Start mux' }))
+    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
 
     await waitFor(() => {
       expect(
@@ -357,7 +368,7 @@ describe('Mux Queue actions', () => {
       ).toBeDisabled()
     })
     expect(
-      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start mux' }),
+      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start sync' }),
     ).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
   })
@@ -372,8 +383,68 @@ describe('Mux Queue actions', () => {
 
     const row = await screen.findByTestId('mux-row-7')
     expect(within(row).getByRole('button', { name: 'Requested' })).toBeDisabled()
-    expect(within(row).queryByRole('button', { name: 'Start mux' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
     expect(calls).toEqual([])
+  })
+
+  it('shows a Manual queued row as Not started and Start sync analyses it', async () => {
+    const user = userEvent.setup()
+    // In Manual a queued row is genuine waiting work: the server advertises
+    // can_start, so the page offers the whole-run Start and a not-yet-started
+    // badge instead of implying the worker is already busy.
+    const { fetchMock, calls } = muxFetch({ items: [manualQueuedItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-14')
+    expect(within(row).getByText('Not started')).toBeInTheDocument()
+    expect(within(row).queryByText('Queued')).toBeNull()
+    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('mux-row-14')).getByRole('button', { name: 'Requested' }),
+      ).toBeDisabled()
+    })
+    expect(calls).toEqual(['POST /api/sync/jobs/14/mux'])
+  })
+
+  it('keeps a queued row as Queued without a Start in Automatic', async () => {
+    // The same state in Automatic is not the operator's to start: the worker
+    // claims it, so can_start is false and only the badge shows.
+    const { fetchMock, calls } = muxFetch({ items: [queuedItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-11')
+    expect(within(row).getByText('Queued')).toBeInTheDocument()
+    expect(within(row).queryByText('Not started')).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
+    expect(calls).toEqual([])
+  })
+
+  it('keeps Requested on a queued row while the refetch still reports it queued', async () => {
+    const user = userEvent.setup()
+    // A requested queued row keeps reading `queued` until the worker claims it;
+    // the optimistic Requested must survive that refetch rather than vanishing
+    // and re-offering Start on the same unclaimed row.
+    const { fetchMock, calls } = muxFetch({ items: [manualQueuedItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-14')
+    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('mux-row-14')).getByRole('button', { name: 'Requested' }),
+      ).toBeDisabled()
+    })
+    expect(within(screen.getByTestId('mux-row-14')).getByText('Not started')).toBeInTheDocument()
+    expect(
+      within(screen.getByTestId('mux-row-14')).queryByRole('button', { name: 'Start sync' }),
+    ).toBeNull()
+    expect(calls).toEqual(['POST /api/sync/jobs/14/mux'])
   })
 
   it('dismisses a failed job through the dismiss route and drops the row', async () => {
@@ -412,7 +483,7 @@ describe('Mux Queue review rows (#253)', () => {
     expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
     expect(within(row).getByRole('button', { name: 'Submit hint at engine anchor' })).toBeInTheDocument()
     expect(within(row).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Start mux' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
   })
 
   it('opens the bench lazily and collapses the numeric form behind a disclosure', async () => {
@@ -723,7 +794,7 @@ describe('Mux Queue review rows (#253)', () => {
 
     const row = await screen.findByTestId('mux-row-7')
     expect(within(row).getByText('Muxing shortly')).toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Start mux' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
   })
 })
 
@@ -745,7 +816,7 @@ describe('Mux Queue process mode', () => {
     await user.click(screen.getByRole('button', { name: 'automatic' }))
 
     expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(
-      'Automatic starts each mux as soon as its analysis is ready.',
+      'Automatic analyses and muxes each job as soon as it is approved. Manual waits for Start sync.',
     )
     expect(putBodies.at(-1)?.['mux.options']).toMatchObject({
       output_mode: 'replace',

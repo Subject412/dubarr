@@ -6,32 +6,32 @@
   "permissions": [
     {
       "action": "edit",
-      "resource": "~/lab/dubarr/*",
+      "resource": "/mnt/labshare/dubarr/*",
       "effect": "deny"
     },
     {
       "action": "read",
-      "resource": "~/lab/dubarr/.env",
+      "resource": "/mnt/labshare/dubarr/.env",
       "effect": "deny"
     },
     {
       "action": "read",
-      "resource": "~/lab/dubarr/snapshots/*",
+      "resource": "/mnt/labshare/dubarr/snapshots/*",
       "effect": "deny"
     },
     {
       "action": "read",
-      "resource": "~/lab/dubarr/state/dubarr/config/*",
+      "resource": "/mnt/labshare/dubarr/state/dubarr/config/*",
       "effect": "deny"
     },
     {
       "action": "read",
-      "resource": "~/lab/dubarr/state/sonarr/config/*",
+      "resource": "/mnt/labshare/dubarr/state/sonarr/config/*",
       "effect": "deny"
     },
     {
       "action": "read",
-      "resource": "~/lab/dubarr/state/radarr/config/*",
+      "resource": "/mnt/labshare/dubarr/state/radarr/config/*",
       "effect": "deny"
     }
   ],

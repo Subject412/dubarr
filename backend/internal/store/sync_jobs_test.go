@@ -497,7 +497,7 @@ func TestNeedsReviewParkClearsMuxRequest(t *testing.T) {
 	if moved, err := st.RequeueSyncJob(ctx, jobID); err != nil || !moved {
 		t.Fatalf("RequeueSyncJob = %v/%v, want true/nil", moved, err)
 	}
-	if moved, err := st.ClaimSyncJob(ctx, jobID); err != nil || !moved {
+	if moved, err := st.ClaimSyncJob(ctx, jobID, false); err != nil || !moved {
 		t.Fatalf("ClaimSyncJob = %v/%v, want true/nil", moved, err)
 	}
 	// Requeue/claim do not own the marker: it is still there when review starts.
@@ -539,6 +539,56 @@ func TestNeedsReviewParkClearsMuxRequest(t *testing.T) {
 		return
 	}
 	t.Fatalf("review job %d is missing from the queue", jobID)
+}
+
+// TestClaimSyncJobRequiresRunRequest pins the atomic Manual admission: with
+// requireRequest a queued row with neither the run marker nor a hint cannot be
+// claimed, so the #48 select/claim race cannot start an unrequested job. The
+// same row claims when the requirement is off, and each of the two durable
+// admissions (marker, hint) is enough on its own.
+func TestClaimSyncJobRequiresRunRequest(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	unrequested := insertJobInStatus(t, st, SyncJobQueued)
+	if moved, err := st.ClaimSyncJob(ctx, unrequested, true); err != nil || moved {
+		t.Fatalf("ClaimSyncJob(requireRequest) = %v/%v, want false/nil", moved, err)
+	}
+	if rec := mustJob(t, st, unrequested); rec.Status != SyncJobQueued {
+		t.Fatalf("refused row status = %q, want queued", rec.Status)
+	}
+	if moved, err := st.ClaimSyncJob(ctx, unrequested, false); err != nil || !moved {
+		t.Fatalf("ClaimSyncJob(unconditional) = %v/%v, want true/nil", moved, err)
+	}
+	if rec := mustJob(t, st, unrequested); rec.Status != SyncJobAnalyzing {
+		t.Fatalf("claimed row status = %q, want analyzing", rec.Status)
+	}
+
+	requested := insertJobInStatus(t, st, SyncJobQueued)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, requested); err != nil {
+		t.Fatalf("seed the run marker: %v", err)
+	}
+	if moved, err := st.ClaimSyncJob(ctx, requested, true); err != nil || !moved {
+		t.Fatalf("ClaimSyncJob(marked) = %v/%v, want true/nil", moved, err)
+	}
+
+	hinted := insertJobInStatus(t, st, SyncJobQueued)
+	if _, err := st.DB.Exec(
+		`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms) VALUES (?, 10000, 500)`,
+		hinted); err != nil {
+		t.Fatalf("seed the hint: %v", err)
+	}
+	if moved, err := st.ClaimSyncJob(ctx, hinted, true); err != nil || !moved {
+		t.Fatalf("ClaimSyncJob(hinted) = %v/%v, want true/nil", moved, err)
+	}
+	if rec := mustJob(t, st, hinted); rec.Status != SyncJobAnalyzing {
+		t.Fatalf("hinted row status = %q, want analyzing", rec.Status)
+	}
 }
 
 // TestSyncJobAnalysisSourceMigrationOnPopulatedDB applies 0007 to a database

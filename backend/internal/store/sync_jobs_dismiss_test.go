@@ -259,7 +259,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 		if err := st.RequestSyncJobMux(ctx, id); err != nil {
 			t.Fatalf("request start: %v", err)
 		}
-		if ok, err := st.ClaimSyncJob(ctx, id); err != nil || !ok {
+		if ok, err := st.ClaimSyncJob(ctx, id, false); err != nil || !ok {
 			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
 		}
 		if held, err := st.HoldSyncJob(ctx, id, HeldReasonWaitingForTags); err != nil || !held {
@@ -276,7 +276,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 		if err := st.RequestSyncJobMux(ctx, id); err != nil {
 			t.Fatalf("request start: %v", err)
 		}
-		if ok, err := st.ClaimSyncJob(ctx, id); err != nil || !ok {
+		if ok, err := st.ClaimSyncJob(ctx, id, false); err != nil || !ok {
 			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
 		}
 		if failed, err := st.FailSyncJob(ctx, id, "analysis broke"); err != nil || !failed {
@@ -293,7 +293,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 		if err := st.RequestSyncJobMux(ctx, id); err != nil {
 			t.Fatalf("request start: %v", err)
 		}
-		if ok, err := st.ClaimSyncJob(ctx, id); err != nil || !ok {
+		if ok, err := st.ClaimSyncJob(ctx, id, false); err != nil || !ok {
 			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
 		}
 		if failed, err := st.RecordSyncJobReportAndFail(ctx, id, "same_lang_reference", 10, 0, nil, "unmuxable", "", ""); err != nil || !failed {

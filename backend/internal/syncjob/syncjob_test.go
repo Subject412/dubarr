@@ -606,7 +606,7 @@ func TestExecuteEndToEnd(t *testing.T) {
 	defer cancel()
 	// Execute is status-preserving, so the worker's claim happens first; the
 	// analysis then leaves the row exactly as it found it.
-	if _, err := f.db.ClaimSyncJob(ctx, job.ID); err != nil {
+	if _, err := f.db.ClaimSyncJob(ctx, job.ID, false); err != nil {
 		t.Fatalf("ClaimSyncJob: %v", err)
 	}
 	report, source, fallback, err := f.svc.Execute(ctx, job.ID)

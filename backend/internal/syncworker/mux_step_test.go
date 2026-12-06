@@ -27,7 +27,7 @@ import (
 func parkForMux(t *testing.T, r *rig, jobID int64, report analyze.Report) {
 	t.Helper()
 	ctx := context.Background()
-	if ok, err := r.store.ClaimSyncJob(ctx, jobID); err != nil || !ok {
+	if ok, err := r.store.ClaimSyncJob(ctx, jobID, false); err != nil || !ok {
 		t.Fatalf("ClaimSyncJob(%d) = %v/%v", jobID, ok, err)
 	}
 	offset := int64(1205)
@@ -334,6 +334,80 @@ func TestManualHintRunsWithoutSecondStart(t *testing.T) {
 	}
 	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+}
+
+// TestManualHintedReheldJobRunsAfterRelease pins ADR-0030's durable hint across
+// a gate re-hold. The hint queues the row, the claim-time re-check holds it for
+// a target that vanished (clearing the run marker), and the release returns it
+// to queued with only the hint row left. Manual must still select and claim it
+// without a second Start: the hint is the durable intent, the marker is not.
+func TestManualHintedReheldJobRunsAfterRelease(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	ctx := context.Background()
+	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(ctx, jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+
+	// An unreliable report parks the run at needs_review and clears the marker.
+	review := analyze.Report{
+		Verdict:        analyze.VerdictUnreliable,
+		Classification: analyze.ClassificationUnreliable,
+		SyncMethod:     "same_lang_reference",
+		OffsetsMS:      []float64{1200, 1210},
+	}
+	w := newWorker(t, r, &fakeExecutor{report: review}, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status before the hint = %q, want needs_review", rec.Status)
+	}
+
+	if _, queued, err := r.store.RecordSyncHintAndQueue(ctx, jobID, store.SyncHint{
+		FilmTimeMS: 10000, DonorShiftMS: 999,
+	}); err != nil || !queued {
+		t.Fatalf("RecordSyncHintAndQueue = %v/%v, want true/nil", queued, err)
+	}
+
+	// The target vanishes before the re-analysis, so the claim-time re-check
+	// holds the row and clears the marker the hint set.
+	if err := os.Remove(r.target); err != nil {
+		t.Fatalf("remove target: %v", err)
+	}
+	processPass(t, w)
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobHeld || rec.HeldReason != store.HeldReasonMissingTarget {
+		t.Fatalf("status after the claim-time re-check = %q (%s), want held/missing_target",
+			rec.Status, rec.HeldReason)
+	}
+	if rec.MuxRequestedAt != "" {
+		t.Fatalf("mux_requested_at = %q, want cleared by the hold", rec.MuxRequestedAt)
+	}
+
+	// The projection releases it back to queued with no marker at all.
+	released, err := r.store.ReleaseHeldJobs(ctx, func(store.HeldJob) bool { return true })
+	if err != nil || released != 1 {
+		t.Fatalf("ReleaseHeldJobs = %d/%v, want 1/nil", released, err)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobQueued || rec.MuxRequestedAt != "" {
+		t.Fatalf("released job = %q/marker %q, want queued with no marker", rec.Status, rec.MuxRequestedAt)
+	}
+	if err := os.WriteFile(r.target, []byte("target"), 0o600); err != nil {
+		t.Fatalf("restore target: %v", err)
+	}
+
+	// Manual still runs it: the hint is the admission the selection and the
+	// atomic claim share.
+	ex := &fakeExecutor{report: stableReport()}
+	mx := &fakeMuxer{}
+	w = newWorker(t, r, ex, mx, &fakeRescanner{})
+	processPass(t, w)
+	if len(ex.calls) != 1 || ex.calls[0] != jobID {
+		t.Fatalf("Execute calls = %v, want [%d] without a second Start", ex.calls, jobID)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status after the hinted rerun = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 }
 

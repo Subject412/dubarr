@@ -1,9 +1,9 @@
-import { fireEvent, screen, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { SyncBench } from '../components/SyncBench'
 import { donorTimeSec } from '../components/sync-bench-time'
-import type { MuxQueueItem, PreviewManifest } from '../lib/api'
+import type { MuxQueueItem, PreviewManifest, SyncHint } from '../lib/api'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
 const manifest: PreviewManifest = {
@@ -80,6 +80,39 @@ type PreviewMode =
   | 'error-once'
   | 'auth'
 
+/** One ranked scene list: the base manifest plus a second candidate window. */
+const twoSceneManifest: PreviewManifest = {
+  ...manifest,
+  scenes: [
+    { start_ms: 1_842_000, score: 12.5 },
+    { start_ms: 3_000_000, score: 9.1 },
+  ],
+}
+
+/** Scene 1: another window, same film, its own sample URLs (#253, P4). */
+const sceneOneManifest: PreviewManifest = {
+  ...twoSceneManifest,
+  scene: 1,
+  window_start_ms: 3_000_000,
+  video: { url: '/api/sync/jobs/13/preview/1/video.mp4' },
+  target_tracks: [
+    {
+      stream_index: 1,
+      language: 'en',
+      url: '/api/sync/jobs/13/preview/1/target-1.m4a',
+      offset_ms: 0,
+    },
+  ],
+  donor_tracks: [
+    {
+      track_id: 501,
+      language: 'pl',
+      url: '/api/sync/jobs/13/preview/1/donor-501.m4a',
+      len_ms: 740_000,
+    },
+  ],
+}
+
 const localLock = {
   offset_ms: 1200,
   quality: 0.62,
@@ -88,28 +121,68 @@ const localLock = {
   locked: true,
 }
 
+type BenchFetchOptions = {
+  /** Hints the history read serves; given oldest first to prove the sort. */
+  hints?: SyncHint[]
+  /** The initial scene's manifest when it differs from the fixture. */
+  primary?: PreviewManifest
+  /** Per-scene manifests for a switch. */
+  scenes?: Record<number, PreviewManifest>
+  /** Scenes whose first read answers 202 generating (the bench must poll). */
+  generatingOnce?: number[]
+  /** Per-scene read override, e.g. a failed encode. */
+  sceneAnswer?: (scene: number) => { status?: number; body: unknown } | null
+  /** The scene POST answer; absent answers 202. */
+  scenePost?: (body: { index: number }) => { status?: number; body: unknown }
+}
+
 /**
  * One fetch mock for the bench: the preview read (200 manifest, 202 generating,
- * 409 failed) and the hint write. `posts` records the hint body verbatim so the
- * playhead/shift payload is pinned.
+ * 409 failed), the scene POST, the hint history and the hint write. `posts`
+ * records the hint body verbatim so the playhead/shift payload is pinned;
+ * `scenePosts` records the requested scene index.
  */
-function benchFetch(mode: PreviewMode = 'ready') {
+function benchFetch(mode: PreviewMode = 'ready', options: BenchFetchOptions = {}) {
   const posts: Array<{ url: string; body: unknown }> = []
+  const scenePosts: Array<{ index: number }> = []
+  const sceneReads: Record<number, number> = {}
   let previewReads = 0
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
-    if (url.includes('/api/sync/jobs/13/preview')) {
+    if (url.includes('/api/sync/jobs/13/preview/scene') && isMethod(init, 'POST')) {
+      const body = JSON.parse(String(init?.body)) as { index: number }
+      scenePosts.push(body)
+      const answer = options.scenePost?.(body)
+      return jsonResponse(
+        answer?.body ?? { state: 'generating', scene: body.index },
+        answer?.status ?? 202,
+      )
+    }
+    if (url.includes('/api/sync/jobs/13/preview') && isMethod(init, 'GET')) {
       previewReads += 1
+      const scene = Number(
+        new URL(url, 'http://localhost').searchParams.get('scene') ?? '0',
+      )
+      sceneReads[scene] = (sceneReads[scene] ?? 0) + 1
       if (mode === 'failed') return jsonResponse({ error: 'ffmpeg exploded' }, 409)
       if (mode === 'auth') return jsonResponse({ error: 'unauthorized' }, 401)
       if (mode === 'generating') return jsonResponse({ state: 'generating' }, 202)
-      if (mode === 'generating-once' && previewReads === 1) {
+      if (mode === 'generating-once' && scene === 0 && sceneReads[scene] === 1) {
         return jsonResponse({ state: 'generating' }, 202)
       }
-      if (mode === 'error-once' && previewReads === 1) {
+      if (mode === 'error-once' && scene === 0 && sceneReads[scene] === 1) {
         return jsonResponse({ error: 'transient' }, 500)
       }
-      return jsonResponse(manifest)
+      const override = options.sceneAnswer?.(scene)
+      if (override) return jsonResponse(override.body, override.status)
+      if (scene > 0 && options.generatingOnce?.includes(scene) && sceneReads[scene] === 1) {
+        return jsonResponse({ state: 'generating' }, 202)
+      }
+      const served = scene === 0 ? options.primary : options.scenes?.[scene]
+      return jsonResponse(served ?? manifest)
+    }
+    if (url.endsWith('/api/sync/jobs/13/hints') && isMethod(init, 'GET')) {
+      return jsonResponse({ items: options.hints ?? [] })
     }
     if (url.endsWith('/api/sync/jobs/13/hint') && isMethod(init, 'POST')) {
       const body = JSON.parse(String(init?.body)) as unknown
@@ -118,7 +191,13 @@ function benchFetch(mode: PreviewMode = 'ready') {
     }
     return jsonResponse({ error: 'not found' }, 404)
   })
-  return { fetchMock, posts, previewReads: () => previewReads }
+  return {
+    fetchMock,
+    posts,
+    previewReads: () => previewReads,
+    scenePosts,
+    sceneReads: (scene: number) => sceneReads[scene] ?? 0,
+  }
 }
 
 describe('donor time', () => {
@@ -427,5 +506,299 @@ describe('sync bench', () => {
       'ffmpeg exploded',
     )
     expect(screen.queryByTestId('sync-bench-video-13')).toBeNull()
+  })
+
+  it('hides Try another scene when the manifest offers one window', async () => {
+    const { fetchMock } = benchFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    await screen.findByTestId('sync-bench-video-13')
+    expect(
+      screen.queryByRole('button', { name: 'Try another scene' }),
+    ).toBeNull()
+  })
+})
+
+describe('sync bench polish (#253, P4)', () => {
+  it('switches scenes after polling, keeping the shift and rewinding the clock', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, scenePosts, sceneReads } = benchFetch('ready', {
+      primary: twoSceneManifest,
+      scenes: { 1: sceneOneManifest },
+      generatingOnce: [1],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    fireEvent.loadedMetadata(video)
+    video.currentTime = 42
+    fireEvent.timeUpdate(video)
+    expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+      '1884000 ms',
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Donor shift +100 ms' }))
+    expect(screen.getByTestId('sync-bench-shift-13')).toHaveTextContent('+1300 ms')
+
+    await user.click(screen.getByRole('button', { name: 'Try another scene' }))
+
+    await waitFor(() => expect(scenePosts).toEqual([{ index: 1 }]))
+    // The second scene is 202 on its first read: the bench polls it.
+    await waitFor(() =>
+      expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+        '3000000 ms',
+      ),
+    )
+    expect(sceneReads(1)).toBeGreaterThanOrEqual(2)
+    expect(screen.getByTestId('sync-bench-shift-13')).toHaveTextContent('+1300 ms')
+    expect(video.currentTime).toBeCloseTo(0, 6)
+    expect(video.getAttribute('src')).toBe(sceneOneManifest.video.url)
+  })
+
+  it('keeps the current scene and shows the sentence when another scene fails', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = benchFetch('ready', {
+      primary: twoSceneManifest,
+      sceneAnswer: (scene) =>
+        scene === 1
+          ? { status: 409, body: { error: 'scene encode failed' } }
+          : null,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    expect(video.getAttribute('src')).toBe(twoSceneManifest.video.url)
+
+    await user.click(screen.getByRole('button', { name: 'Try another scene' }))
+
+    expect(await screen.findByTestId('sync-bench-scene-error-13')).toHaveTextContent(
+      'scene encode failed',
+    )
+    // The old sample stays playable and the control is available again.
+    expect(video.getAttribute('src')).toBe(twoSceneManifest.video.url)
+    expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+      '1842000 ms',
+    )
+    expect(
+      await screen.findByRole('button', { name: 'Try another scene' }),
+    ).toBeEnabled()
+  })
+
+  it('starts at the window start when cycling back to the opened scene', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = benchFetch('ready', {
+      primary: twoSceneManifest,
+      scenes: { 1: sceneOneManifest },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(
+      <SyncBench job={job} startAtFilmMs={manifest.window_start_ms + 30_000} />,
+    )
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    fireEvent.loadedMetadata(video)
+    // The anchor applies once, when the bench opens.
+    expect(video.currentTime).toBeCloseTo(30, 6)
+
+    await user.click(screen.getByRole('button', { name: 'Try another scene' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+        '3000000 ms',
+      ),
+    )
+    fireEvent.loadedMetadata(video)
+    expect(video.currentTime).toBeCloseTo(0, 6)
+
+    // Cycling back to scene 0 is still a switch: no anchor may re-arm.
+    await user.click(screen.getByRole('button', { name: 'Try another scene' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+        '1842000 ms',
+      ),
+    )
+    fireEvent.loadedMetadata(video)
+    expect(video.currentTime).toBeCloseTo(0, 6)
+  })
+
+  it('reports a scene request failure without starting a poll', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, scenePosts, sceneReads } = benchFetch('ready', {
+      primary: twoSceneManifest,
+      scenePost: () => ({
+        status: 409,
+        body: { error: 'only a job in review has preview samples' },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    await user.click(screen.getByRole('button', { name: 'Try another scene' }))
+
+    expect(await screen.findByTestId('sync-bench-scene-error-13')).toHaveTextContent(
+      'only a job in review has preview samples',
+    )
+    expect(scenePosts).toEqual([{ index: 1 }])
+    // The POST failed, so the bench never asks for the scene it could not queue.
+    expect(sceneReads(1)).toBe(0)
+    expect(video.getAttribute('src')).toBe(twoSceneManifest.video.url)
+  })
+
+  it('re-reads the current manifest when a candidate scene is missing', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, sceneReads } = benchFetch('ready', {
+      primary: twoSceneManifest,
+      sceneAnswer: (scene) =>
+        scene === 1
+          ? { status: 404, body: { error: 'preview scene not found' } }
+          : null,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    const initialReads = sceneReads(0)
+    await user.click(screen.getByRole('button', { name: 'Try another scene' }))
+
+    expect(await screen.findByTestId('sync-bench-scene-error-13')).toHaveTextContent(
+      'preview scene not found',
+    )
+    // The stale index is not replayed: the current scene's manifest is re-read.
+    await waitFor(() => expect(sceneReads(0)).toBeGreaterThan(initialReads))
+    expect(video.getAttribute('src')).toBe(twoSceneManifest.video.url)
+  })
+
+  it('renders a legacy manifest with no scene list and hides the switch', async () => {
+    const legacyManifest: PreviewManifest = {
+      ...manifest,
+      scenes: null as unknown as PreviewManifest['scenes'],
+    }
+    const { fetchMock } = benchFetch('ready', { primary: legacyManifest })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    expect(await screen.findByTestId('sync-bench-video-13')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Try another scene' }),
+    ).toBeNull()
+  })
+
+  it('marks only checkpoints inside the window, seeking and linking to the Studio', async () => {
+    const user = userEvent.setup()
+    const checkpointManifest: PreviewManifest = {
+      ...manifest,
+      checkpoints: [
+        {
+          position_pct: 5,
+          film_time_ms: manifest.window_start_ms - 60_000,
+          offset_ms: 900,
+          quality: 0.4,
+        },
+        {
+          position_pct: 50,
+          film_time_ms: manifest.window_start_ms + 60_000,
+          offset_ms: 1234,
+          quality: 0.62,
+        },
+        {
+          position_pct: 95,
+          film_time_ms:
+            manifest.window_start_ms + manifest.window_len_ms + 60_000,
+          offset_ms: 1500,
+          quality: 0.3,
+        },
+      ],
+    }
+    const { fetchMock } = benchFetch('ready', { primary: checkpointManifest })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const video = (await screen.findByTestId(
+      'sync-bench-video-13',
+    )) as HTMLVideoElement
+    fireEvent.loadedMetadata(video)
+
+    // The two checkpoints outside the six-minute window have no marker.
+    expect(screen.queryByTestId('sync-bench-marker-0')).toBeNull()
+    expect(screen.queryByTestId('sync-bench-marker-2')).toBeNull()
+
+    const marker = screen.getByTestId('sync-bench-marker-1')
+    expect(marker).toHaveTextContent('+1234 ms')
+    expect(marker).toHaveAttribute('title', expect.stringContaining('quality 0.62'))
+    expect(screen.getByTestId('sync-bench-marker-link-1')).toHaveAttribute(
+      'href',
+      '/sync?job=13',
+    )
+
+    await user.click(marker)
+    expect(video.currentTime).toBeCloseTo(60, 6)
+    expect(screen.getByTestId('sync-bench-film-time-13')).toHaveTextContent(
+      '1902000 ms',
+    )
+  })
+
+  it('lists the hint history newest first as audit, never as a control', async () => {
+    const hints: SyncHint[] = [
+      {
+        id: 1,
+        film_time_ms: 1_850_000,
+        donor_shift_ms: 1100,
+        local_error: 'not enough donor audio before this point',
+        created_at: '2026-12-06 09:00:00',
+      },
+      {
+        id: 2,
+        film_time_ms: 1_900_000,
+        donor_shift_ms: 1250,
+        local_offset_ms: 1234,
+        local_match_z: 12.3,
+        local_quality: 0.62,
+        created_at: '2026-12-06 10:00:00',
+      },
+    ]
+    const { fetchMock } = benchFetch('ready', { hints })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const history = await screen.findByTestId('sync-bench-history-13')
+    await waitFor(() =>
+      expect(within(history).getAllByTestId(/^sync-bench-hint-/)).toHaveLength(2),
+    )
+    const items = within(history).getAllByTestId(/^sync-bench-hint-/)
+    expect(items.map((item) => item.getAttribute('data-testid'))).toEqual([
+      'sync-bench-hint-2',
+      'sync-bench-hint-1',
+    ])
+    expect(items[0]).toHaveTextContent('film 1900000 ms')
+    expect(items[0]).toHaveTextContent('shift +1250 ms')
+    expect(items[0]).toHaveTextContent('local +1234 ms · q 0.62 · z 12.3')
+    expect(items[0]).toHaveTextContent('2026-12-06 10:00:00')
+    expect(items[1]).toHaveTextContent(
+      'local error: not enough donor audio before this point',
+    )
+    expect(within(history).queryByRole('spinbutton')).toBeNull()
+  })
+
+  it('says when no hints have been submitted for the job yet', async () => {
+    const { fetchMock } = benchFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    expect(await screen.findByTestId('sync-bench-history-empty-13')).toHaveTextContent(
+      'No hints submitted',
+    )
   })
 })

@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import type {
   LibrarySearchItem,
   SyncAttempt,
@@ -1039,7 +1039,20 @@ export function SyncPage() {
   // file a finished job under "Waiting".
   const [waitingOnly, setWaitingOnly] = useState(false)
   const jobs = useSyncJobs(waitingOnly ? 'held' : undefined)
-  const [selectedId, setSelectedId] = useState<number | null>(null)
+  // A bench marker links here as `/sync?job=<id>` (#253, P4). The query names
+  // the job to open in the existing list/detail; an invalid value is ignored.
+  const [searchParams] = useSearchParams()
+  const linkedParam = Number(searchParams.get('job'))
+  const linkedId = Number.isInteger(linkedParam) && linkedParam > 0 ? linkedParam : null
+  const [selectedId, setSelectedId] = useState<number | null>(linkedId)
+  // The link means "show me this job", which a held-only filter could hide.
+  // oxlint-disable react/set-state-in-effect
+  useEffect(() => {
+    if (linkedId === null) return
+    setSelectedId(linkedId)
+    setWaitingOnly(false)
+  }, [linkedId])
+  // oxlint-enable react/set-state-in-effect
   const create = useCreateSyncJob()
   const allItems = jobs.data?.items ?? []
   const items = waitingOnly ? allItems.filter((job) => job.status === 'held') : allItems

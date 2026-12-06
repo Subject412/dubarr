@@ -2023,6 +2023,19 @@ export const api = {
   syncHints: (jobId: number) =>
     request<{ items: SyncHint[] }>(`/api/sync/jobs/${jobId}/hints`),
   /**
+   * Asks the preview cache to generate another ranked window (#253, P4). The
+   * server bounds the index by the published scene list and answers 202 before
+   * the encode runs, so the bench polls `previewManifest` for that scene.
+   */
+  previewScene: (jobId: number, index: number) =>
+    request<{ state: string; scene: number }>(
+      `/api/sync/jobs/${jobId}/preview/scene`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ index }),
+      },
+    ),
+  /**
    * Reads one scene's preview manifest (#253). A 202 is "generating"; a 409 is
    * either a failed generation (with its recorded sentence) or a job that has
    * left review, and a 503 means no preview manager is wired — all three mean

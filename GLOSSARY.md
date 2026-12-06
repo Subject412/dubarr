@@ -7,7 +7,7 @@ Dubarr archives dubbing/lektor audio from donor files and muxes it, time-synchro
 ### Media & flow
 
 **Donor**:
-An incoming video file in the Watch Folder whose audio tracks are wanted (e.g. Polish dubbing or lektor), typically a lower-quality release. Its selected tracks are extracted losslessly into the Audio Vault after approval.
+An incoming video file in the Watch Folder whose audio tracks are wanted (e.g. Polish dubbing or lektor), typically a lower-quality release. Its dub tracks are extracted losslessly into the Audio Vault after approval; a reference-only track may be stored compressed when the operator opts in (ADR-0031).
 _Avoid_: source, upload, input file
 
 **Target**:
@@ -17,6 +17,14 @@ _Avoid_: destination, output file
 **Audio Vault**:
 The write-once archive of extracted audio tracks, kept separate from the video library so that deleting or replacing a video never deletes archived audio. Its left-nav page is labelled **Library** (renamed in 0.8.0); the domain term stays Audio Vault so it is never read as the arr library.
 _Avoid_: archive, repository; "library" as a synonym for the vault
+
+**Archival Track**:
+A vault track that may be muxed into a Target. It is stored at donor fidelity — a byte copy, never re-encoded — because its quality is the product.
+_Avoid_: dub track (a dub can also serve as a reference), lossless copy
+
+**Reference-only Track**:
+A vault track kept only to give the sync engine a shared-language timing signal; it is never a mux source. When the operator enables reference compression it is stored as Opus at ingest (ADR-0031); otherwise it is a byte copy like any track.
+_Avoid_: guide track, anchor, lossy vault track
 
 **Donor Group**:
 The historical `group_uuid` term for the tracks extracted from one donor file. The lifecycle unit is now the **Vault Set** (ADR-0028); `group_uuid` stays as immutable ingest provenance and is not a reference key.

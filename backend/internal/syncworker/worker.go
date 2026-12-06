@@ -141,6 +141,15 @@ type Transcoder interface {
 	TrimCopy(ctx context.Context, req transcode.TrimRequest) (transcode.TrimResult, error)
 }
 
+// Previewer is the disposable sync-bench sample cache (ADR-0030). It is the
+// slice of *preview.Manager the worker drives; nil disables both hooks.
+// Ensure is asynchronous by contract, so parking never waits for a transcode,
+// and Delete is idempotent, so a missed delete is caught by the sweep.
+type Previewer interface {
+	Ensure(ctx context.Context, jobID int64)
+	Delete(jobID int64) error
+}
+
 // Dependencies configure a Worker.
 type Dependencies struct {
 	// Store persists sync job state and reads the vault/library rows. Required.
@@ -159,6 +168,9 @@ type Dependencies struct {
 	// builds the ffmpeg-backed transcoder, so the composition root needs no
 	// extra wiring and a host without ffmpeg fails only the affected job.
 	Transcoder Transcoder
+	// Previewer generates a job's disposable bench samples when it parks for
+	// review and drops them once it leaves. Optional: nil disables both hooks.
+	Previewer Previewer
 	// WorkDir is storage.paths.work_dir (the temp folder root). Required.
 	WorkDir string
 	// Interval is the idle cadence; 0 selects DefaultInterval.
@@ -179,6 +191,7 @@ type Worker struct {
 	muxer      Muxer
 	rescanner  Rescanner
 	transcoder Transcoder
+	previewer  Previewer
 	workDir    string
 	interval   time.Duration
 	logf       func(string, ...any)
@@ -234,6 +247,7 @@ func New(deps Dependencies) (*Worker, error) {
 		muxer:      deps.Muxer,
 		rescanner:  deps.Rescanner,
 		transcoder: transcoder,
+		previewer:  deps.Previewer,
 		workDir:    deps.WorkDir,
 		interval:   interval,
 		logf:       logf,
@@ -595,6 +609,12 @@ func (w *Worker) parkForHand(ctx context.Context, id int64, report analyze.Repor
 		return atStage("park", fmt.Errorf("syncworker: job %d is no longer analyzing", id))
 	}
 	w.logf("syncworker: job %d analysis recorded; needs a hint (needs_review)", id)
+	// The review row is what the samples are for, so generation starts now
+	// (ADR-0030). Ensure is asynchronous; the analysis path never waits for a
+	// transcode, and a failed generation leaves the numeric hint path intact.
+	if w.previewer != nil {
+		w.previewer.Ensure(context.WithoutCancel(ctx), id)
+	}
 	return nil
 }
 
@@ -927,7 +947,12 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 	//
 	// The analysis source and its fallback travel from the row the analysis
 	// wrote: the final record must not erase how the report was produced.
-	return atStage("finish", w.finish(context.WithoutCancel(ctx), id, offset, report, rec))
+	if err := w.finish(context.WithoutCancel(ctx), id, offset, report, rec); err != nil {
+		return atStage("finish", err)
+	}
+	// The job is terminal, so nothing will read its review samples again.
+	w.dropPreview(id)
+	return nil
 }
 
 // recordedReport decodes the report the analysis persisted on the row. An
@@ -1666,6 +1691,20 @@ func (w *Worker) cleanup(jobID int64) {
 	if err := stager.Cleanup(jobID); err != nil {
 		w.logf("syncworker: job %d cleanup: %v", jobID, err)
 	}
+}
+
+// dropPreview removes a job's disposable bench samples in the background: the
+// mux already published, so a slow disk must not hold the drain. Delete is
+// idempotent, and the cache sweep catches anything left behind (ADR-0030).
+func (w *Worker) dropPreview(jobID int64) {
+	if w.previewer == nil {
+		return
+	}
+	go func() {
+		if err := w.previewer.Delete(jobID); err != nil {
+			w.logf("syncworker: job %d preview cleanup: %v", jobID, err)
+		}
+	}()
 }
 
 // medianOffsetMS mirrors syncjob's persisted offset: the median checkpoint

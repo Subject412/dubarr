@@ -28,6 +28,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/extract"
 	"github.com/Subject412/dubarr/backend/internal/library"
 	"github.com/Subject412/dubarr/backend/internal/logs"
+	"github.com/Subject412/dubarr/backend/internal/preview"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -59,6 +60,10 @@ type supervisorWiring struct {
 	// presence flag the HTTP API asks before accepting a mux request. Nil is
 	// allowed (the flag then stays false).
 	MarkSyncWorkerRunning func()
+	// Previewer is the shared disposable sample cache (ADR-0030). A worker
+	// re-wired after a settings save must carry the same manager, or its
+	// park/mux hooks would silently do nothing. Nil disables them.
+	Previewer *preview.Manager
 }
 
 // bootSubsystems is what boot managed to build. A nil member (and its nil
@@ -72,6 +77,10 @@ type bootSubsystems struct {
 	SyncStop    context.CancelFunc
 	Library     *arrsync.Poller
 	LibraryStop context.CancelFunc
+	// PreviewStop cancels the preview generation and sweep loops started at
+	// boot. Unlike the workers it owns no goroutine to drain: both return when
+	// their context is cancelled.
+	PreviewStop context.CancelFunc
 }
 
 // subsystemSupervisor starts pipeline subsystems whose settings became complete
@@ -87,6 +96,7 @@ type subsystemSupervisor struct {
 	autoMatch             func(ctx context.Context, sourcePath string) error
 	afterPass             func(context.Context)
 	markSyncWorkerRunning func()
+	previewer             *preview.Manager
 
 	mu      sync.Mutex
 	stopped bool
@@ -108,6 +118,8 @@ type subsystemSupervisor struct {
 
 	library     *arrsync.Poller
 	libraryStop context.CancelFunc
+
+	previewStop context.CancelFunc
 }
 
 // newSubsystemSupervisor builds the supervisor. It starts nothing; adoptBoot
@@ -123,6 +135,7 @@ func newSubsystemSupervisor(deps supervisorWiring) *subsystemSupervisor {
 		autoMatch:             deps.AutoMatch,
 		afterPass:             deps.AfterPass,
 		markSyncWorkerRunning: deps.MarkSyncWorkerRunning,
+		previewer:             deps.Previewer,
 	}
 }
 
@@ -160,6 +173,9 @@ func (s *subsystemSupervisor) adoptBoot(ctx context.Context, boot bootSubsystems
 		s.library = boot.Library
 		s.libraryStop = boot.LibraryStop
 	}
+	// The preview loops run at boot whether or not the sync worker did, so the
+	// stop is recorded independently of boot.Sync.
+	s.previewStop = boot.PreviewStop
 }
 
 // ensureWorkRoot creates the temp folder at boot, so a missing folder, a
@@ -309,11 +325,12 @@ func (s *subsystemSupervisor) startSync(paths settings.StoragePaths) {
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	worker, err := wireSyncWorker(runCtx, syncWiring{
-		Settings: s.settings,
-		Store:    s.store,
-		Secrets:  s.secrets,
-		Logf:     s.logger.Logf("syncworker"),
-		Errorf:   s.logger.Errorf("syncworker"),
+		Settings:  s.settings,
+		Store:     s.store,
+		Secrets:   s.secrets,
+		Previewer: s.previewer,
+		Logf:      s.logger.Logf("syncworker"),
+		Errorf:    s.logger.Errorf("syncworker"),
 	})
 	if err != nil {
 		cancel()
@@ -399,6 +416,7 @@ func (s *subsystemSupervisor) Stop() {
 	extractWorker, extractStop := s.extract, s.extractStop
 	syncWorker, syncStop := s.sync, s.syncStop
 	poller, libraryStop := s.library, s.libraryStop
+	previewStop := s.previewStop
 	s.mu.Unlock()
 
 	if scannerStop != nil {
@@ -424,5 +442,8 @@ func (s *subsystemSupervisor) Stop() {
 	}
 	if poller != nil {
 		poller.Stop()
+	}
+	if previewStop != nil {
+		previewStop()
 	}
 }

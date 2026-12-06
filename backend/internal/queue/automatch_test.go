@@ -275,8 +275,8 @@ func TestAutoMatchLeavesTiesAndNonExactAlone(t *testing.T) {
 			if wantMatch && got.ParseConfidence != "exact" {
 				t.Errorf("confidence = %q, want exact", got.ParseConfidence)
 			}
-			if !wantMatch && got.ParseConfidence != "" {
-				t.Errorf("unmatched row claims confidence %q", got.ParseConfidence)
+			if !wantMatch && got.ParseConfidence != "unmatched" {
+				t.Errorf("unmatched row confidence = %q, want unmatched", got.ParseConfidence)
 			}
 		})
 	}
@@ -512,7 +512,7 @@ func TestAutoMatchRecordsNotInLibrary(t *testing.T) {
 		t.Fatalf("AutoMatch: %v", err)
 	}
 	got := h.queueSummary(t, queueID)
-	if got.Matched || got.ParseConfidence != "" {
+	if got.Matched || got.ParseConfidence != "unmatched" {
 		t.Fatalf("row = matched:%v confidence:%q, want unmatched", got.Matched, got.ParseConfidence)
 	}
 	if got.Status != "pending_approval" {
@@ -2080,5 +2080,30 @@ func TestRetryUnmatchedNeverAutoApproves(t *testing.T) {
 	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
 		t.Fatalf("status = %q auto = %v, want the retry to leave the row for the operator", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoMatchMissRecordsUnmatchedParseConfidence pins the explicit miss: the
+// exact ladder proves no row, so the projection carries "unmatched" rather
+// than an empty provenance, while the identity outcome keeps the distinction.
+func TestAutoMatchMissRecordsUnmatchedParseConfidence(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Minions and Monsters", Year: 2026},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	queueID := h.seedUnmatchedCandidate(t, "Minions.and.Monsters.2026.PL.DUB.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a miss was matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.ParseConfidence != "unmatched" {
+		t.Errorf("parse_confidence = %q, want unmatched", got.ParseConfidence)
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want empty on a miss", got.MatchedBy)
 	}
 }

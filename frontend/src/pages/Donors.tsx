@@ -442,12 +442,24 @@ function libraryLabel(entry: LibrarySearchItem): string {
 /** Inline typeahead over the arr-synced library for the manual match fallback. */
 function LibrarySearchBox({ onSelect }: { onSelect: (entry: LibrarySearchItem) => void }) {
   const [query, setQuery] = useState('')
+  const [includeSpecials, setIncludeSpecials] = useState(false)
   const debounced = useDebouncedValue(query, 300)
-  const search = useLibrarySearch(debounced)
+  const search = useLibrarySearch(debounced, includeSpecials)
   const tooShort = debounced.trim().length < 2
 
   return (
     <div className="mt-2">
+      <label className="mb-2 flex items-center gap-2 text-xs text-zinc-400">
+        <input
+          type="checkbox"
+          data-testid="include-specials"
+          aria-label="Include specials"
+          checked={includeSpecials}
+          onChange={(event) => setIncludeSpecials(event.target.checked)}
+          className="h-4 w-4 rounded border-ink-600 bg-ink-950 text-accent-500 focus:ring-accent-500"
+        />
+        Include specials
+      </label>
       <Input
         value={query}
         onChange={(event) => setQuery(event.target.value)}
@@ -677,6 +689,7 @@ const matchEvidenceLabel: Record<string, string> = {
   imdb: 'IMDB id',
   tvdb: 'TVDB id',
   title_year: 'title + year',
+  lookup: 'arr title lookup',
 }
 
 /**

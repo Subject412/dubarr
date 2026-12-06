@@ -301,6 +301,38 @@ func (h *harness) seedLibraryRow(t *testing.T, title string, year int) (int64, s
 	return id, targetPath
 }
 
+// seedEpisodeLibraryRow inserts one Sonarr episode cache row with the given
+// coordinate and returns its id. It is the specials-toggle fixture, which needs
+// season_number 0 and a real episode number.
+func (h *harness) seedEpisodeLibraryRow(t *testing.T, title string, season, episode int) int64 {
+	t.Helper()
+	ctx := context.Background()
+	res, err := h.db.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		 VALUES ('aux-series', 'sonarr', 'http://sonarr.invalid', x'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("instance id: %v", err)
+	}
+	res, err = h.db.ExecContext(ctx,
+		`INSERT INTO arr_library_cache
+		 (arr_instance_id, media_type, external_item_id, title, original_language_iso2, year,
+		  season_number, episode_number, target_file_path, audio_languages_json, eligibility_status)
+		 VALUES (?, 'episode', ?, ?, 'en', 1998, ?, ?, '', '["en"]', 'eligible')`,
+		instanceID, season*100+episode, title, season, episode)
+	if err != nil {
+		t.Fatalf("insert episode library row: %v", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("episode library id: %v", err)
+	}
+	return id
+}
+
 // writeDonorInto drops the PL.DUB donor next to dir so approve can pair it.
 func (h *harness) writeDonorInto(t *testing.T, dir string) string {
 	t.Helper()
@@ -471,6 +503,51 @@ func TestSearchLibraryEndpoint(t *testing.T) {
 	}
 	if len(empty.Items) != 0 {
 		t.Errorf("blank query items = %d, want 0", len(empty.Items))
+	}
+}
+
+// TestSearchLibraryEndpointSpecialsToggle pins #304 at the route: season-0 rows
+// are excluded by default, returned after the normal rows when
+// include_specials=1, and a blank q still answers [].
+func TestSearchLibraryEndpointSpecialsToggle(t *testing.T) {
+	h := newHarness(t)
+	special := h.seedEpisodeLibraryRow(t, "Show", 0, 7)
+	normal := h.seedEpisodeLibraryRow(t, "Show", 1, 1)
+
+	type item struct {
+		ID           int64 `json:"id"`
+		SeasonNumber *int  `json:"season_number"`
+	}
+	decode := func(t *testing.T, path string) []item {
+		t.Helper()
+		rec := h.request(http.MethodGet, path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("search %s = %d, body %s", path, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Items []item `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return body.Items
+	}
+
+	got := decode(t, "/api/imports/search-library?q=Show")
+	if len(got) != 1 || got[0].ID != normal {
+		t.Fatalf("default items = %+v, want only the S01 row %d", got, normal)
+	}
+
+	got = decode(t, "/api/imports/search-library?q=Show&include_specials=1")
+	if len(got) != 2 {
+		t.Fatalf("toggled items = %+v, want both rows", got)
+	}
+	if got[0].ID != normal || got[1].ID != special {
+		t.Fatalf("toggled order = %+v, want S01 %d first then the special %d", got, normal, special)
+	}
+
+	if blank := decode(t, "/api/imports/search-library?q="); len(blank) != 0 {
+		t.Errorf("blank query items = %+v, want none", blank)
 	}
 }
 

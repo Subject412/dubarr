@@ -323,8 +323,8 @@ func TestRecordImportIdentityOnlyForPendingUnmatched(t *testing.T) {
 		got.ParsedYear != 2026 || got.ParsedMediaType != "movie" {
 		t.Errorf("identity = %+v, want the recorded outcome", got)
 	}
-	if got.Status != "pending_approval" || got.ParseConfidence != "" || got.Matched {
-		t.Errorf("identity write changed the row: %+v", got)
+	if got.Status != "pending_approval" || got.ParseConfidence != "unmatched" || got.Matched {
+		t.Errorf("identity write = %+v, want the non-exact outcome to read unmatched", got)
 	}
 
 	// Every row that is not a pending, unmatched row refuses the write.

@@ -41,13 +41,16 @@ type identitySeed struct {
 	instanceID int64
 	mediaType  string
 	externalID int64
-	title      string
-	year       int
-	tmdbID     int64
-	tvdbID     int64
-	imdbID     string
-	season     sql.NullInt64
-	episode    sql.NullInt64
+	// seriesID is the Sonarr series id an episode row was synced under: the
+	// lookup names the series, so the coordinate is resolved against it.
+	seriesID int64
+	title    string
+	year     int
+	tmdbID   int64
+	tvdbID   int64
+	imdbID   string
+	season   sql.NullInt64
+	episode  sql.NullInt64
 }
 
 // identityCache inserts one seeded cache row and returns its id.
@@ -55,11 +58,11 @@ func identityCache(t *testing.T, s *Store, ctx context.Context, seed identitySee
 	t.Helper()
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO arr_library_cache
-		 (arr_instance_id, media_type, external_item_id, title, original_language_iso2, year,
+		 (arr_instance_id, media_type, external_item_id, series_id, title, original_language_iso2, year,
 		  tmdb_id, tvdb_id, imdb_id, season_number, episode_number,
 		  target_file_path, audio_languages_json, eligibility_status)
-		 VALUES (?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
-		seed.instanceID, seed.mediaType, seed.externalID, seed.title, seed.year,
+		 VALUES (?, ?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
+		seed.instanceID, seed.mediaType, seed.externalID, nullableID(seed.seriesID), seed.title, seed.year,
 		nullableID(seed.tmdbID), nullableID(seed.tvdbID), nullableText(seed.imdbID),
 		nullableCoordinate(seed.season), nullableCoordinate(seed.episode))
 	if err != nil {
@@ -370,5 +373,104 @@ func TestIdentifyCandidatePoolCarriesIDs(t *testing.T) {
 	}
 	if len(exact) != 1 || exact[0].ID != withIDs || exact[0].TMDBID != 1315772 {
 		t.Errorf("exact matches = %+v, want row %d with its tmdb id", exact, withIDs)
+	}
+}
+
+// identityParseConfidence reads the raw column so a test can tell NULL from a
+// written value.
+func identityParseConfidence(t *testing.T, s *Store, ctx context.Context, id int64) sql.NullString {
+	t.Helper()
+	var confidence sql.NullString
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT parse_confidence FROM import_queue WHERE id = ?`, id).Scan(&confidence); err != nil {
+		t.Fatalf("read parse_confidence of %d: %v", id, err)
+	}
+	return confidence
+}
+
+// TestRecordImportIdentityWritesUnmatchedForNonExactOutcomes pins the explicit
+// resting state: every non-exact ladder outcome records the literal, and the
+// identity document is still written.
+func TestRecordImportIdentityWritesUnmatchedForNonExactOutcomes(t *testing.T) {
+	for _, outcome := range []string{"not_in_library", "ambiguous", "unparsed"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, ctx := newIdentityStore(t)
+			if _, err := s.RecordImportCandidate(ctx, "/w/"+outcome+".mkv", outcome+".mkv", 10); err != nil {
+				t.Fatalf("RecordImportCandidate: %v", err)
+			}
+			identity := ImportIdentity{Outcome: outcome, Title: "Shrek", Year: 2001, MediaType: "movie"}
+			if applied, err := s.RecordImportIdentity(ctx, 1, identity); err != nil || !applied {
+				t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+			}
+			if got := identityParseConfidence(t, s, ctx, 1); !got.Valid || got.String != "unmatched" {
+				t.Errorf("parse_confidence = %+v, want unmatched", got)
+			}
+			if _, ok := readParsedDoc(t, s, 1)[identityJSONKey]; !ok {
+				t.Errorf("identity document missing after a %s write", outcome)
+			}
+		})
+	}
+}
+
+// TestRecordImportIdentityExactLeavesParseConfidenceForTheMatchWriter pins the
+// division of labour: an exact outcome writes no provenance of its own, because
+// SetImportCandidateExactMatch follows immediately and owns the exact literal.
+func TestRecordImportIdentityExactLeavesParseConfidenceForTheMatchWriter(t *testing.T) {
+	s, ctx := newIdentityStore(t)
+	if _, err := s.RecordImportCandidate(ctx, "/w/exact.mkv", "exact.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
+
+	if applied, err := s.RecordImportIdentity(ctx, 1,
+		ImportIdentity{Outcome: "exact", Title: "Shrek", Year: 2001, MediaType: "movie", MatchedBy: "title_year"}); err != nil || !applied {
+		t.Fatalf("RecordImportIdentity = (applied=%v, err=%v)", applied, err)
+	}
+	if got := identityParseConfidence(t, s, ctx, 1); got.Valid {
+		t.Fatalf("parse_confidence = %q after an exact identity, want NULL until the match writer", got.String)
+	}
+
+	if applied, err := s.SetImportCandidateExactMatch(ctx, 1, cacheID); err != nil || !applied {
+		t.Fatalf("SetImportCandidateExactMatch = (applied=%v, err=%v)", applied, err)
+	}
+	if got := identityParseConfidence(t, s, ctx, 1); !got.Valid || got.String != "exact" {
+		t.Errorf("parse_confidence = %+v, want exact after the match writer", got)
+	}
+}
+
+// TestRecordImportIdentityStillRefusesMatchedOrNonPendingRows pins the unchanged
+// guard: a refused write leaves both the document and parse_confidence alone.
+func TestRecordImportIdentityStillRefusesMatchedOrNonPendingRows(t *testing.T) {
+	s, ctx := newIdentityStore(t)
+	cacheID := libraryFixture(t, s, ctx, "Shrek")[0]
+	if _, err := s.RecordImportCandidate(ctx, "/w/matched.mkv", "matched.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate(matched): %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = ?, parse_confidence = 'manual' WHERE id = 1`,
+		cacheID); err != nil {
+		t.Fatalf("seed matched row: %v", err)
+	}
+	if _, err := s.RecordImportCandidate(ctx, "/w/extracting.mkv", "extracting.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate(extracting): %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET status = 'extracting' WHERE id = 2`); err != nil {
+		t.Fatalf("seed extracting row: %v", err)
+	}
+
+	for _, id := range []int64{1, 2} {
+		before := identityParseConfidence(t, s, ctx, id)
+		applied, err := s.RecordImportIdentity(ctx, id,
+			ImportIdentity{Outcome: "not_in_library", Title: "Shrek", Year: 2001, MediaType: "movie"})
+		if err != nil || applied {
+			t.Errorf("row %d: RecordImportIdentity = (applied=%v, err=%v), want a refusal", id, applied, err)
+		}
+		if after := identityParseConfidence(t, s, ctx, id); after != before {
+			t.Errorf("row %d: parse_confidence changed on a refused write: %+v -> %+v", id, before, after)
+		}
+		if doc := readParsedDoc(t, s, id); len(doc) != 0 {
+			t.Errorf("row %d: refused write changed the document: %v", id, doc)
+		}
 	}
 }

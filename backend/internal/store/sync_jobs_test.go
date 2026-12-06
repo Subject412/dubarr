@@ -172,7 +172,7 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 		t.Fatalf("fresh row analysis = %q/%q, want empty", rec.AnalysisSource, rec.AnalysisFallback)
 	}
 
-	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, nil, "", "windows", ""); err != nil {
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, 0, nil, "", "windows", ""); err != nil {
 		t.Fatalf("RecordSyncJobReport: %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, jobID)
@@ -184,7 +184,7 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 	}
 
 	// The worker finishes the row again after the mux; the mode must survive it.
-	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, nil, "", "full", "2-suspect-windows"); err != nil {
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, 0, nil, "", "full", "2-suspect-windows"); err != nil {
 		t.Fatalf("RecordSyncJobReport (worker): %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, jobID)
@@ -197,7 +197,7 @@ func TestSyncJobAnalysisSourcePersists(t *testing.T) {
 
 	// An empty mode is stored as NULL, so a job without one reads the same as a
 	// row that predates the column.
-	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, nil, "", "", ""); err != nil {
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 120, 0, nil, "", "", ""); err != nil {
 		t.Fatalf("RecordSyncJobReport (cleared): %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, jobID)
@@ -222,7 +222,7 @@ func TestRecordSyncJobReportPreservesStatus(t *testing.T) {
 
 	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
 	report := map[string]any{"verdict": "ok", "sync_method": "same_lang_reference"}
-	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 1200, report, "", "windows", ""); err != nil {
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 1200, 0, report, "", "windows", ""); err != nil {
 		t.Fatalf("RecordSyncJobReport: %v", err)
 	}
 	rec, ok, err := st.SyncJobByID(ctx, jobID)
@@ -243,7 +243,7 @@ func TestRecordSyncJobReportPreservesStatus(t *testing.T) {
 	// The worker records the row again after the mux, while it is muxing; the
 	// status must survive that write too.
 	muxingID := insertJobInStatus(t, st, SyncJobMuxing)
-	if err := st.RecordSyncJobReport(ctx, muxingID, "same_lang_reference", 5, nil, "", "", ""); err != nil {
+	if err := st.RecordSyncJobReport(ctx, muxingID, "same_lang_reference", 5, 0, nil, "", "", ""); err != nil {
 		t.Fatalf("RecordSyncJobReport (muxing): %v", err)
 	}
 	rec, _, err = st.SyncJobByID(ctx, muxingID)
@@ -273,7 +273,7 @@ func TestRecordSyncJobReportAndParkIsAtomic(t *testing.T) {
 
 	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
 	report := map[string]any{"verdict": "ok", "sync_method": "same_lang_reference"}
-	parked, err := st.RecordSyncJobReportAndPark(ctx, jobID, "same_lang_reference", 1200, report, "", "windows", "")
+	parked, err := st.RecordSyncJobReportAndPark(ctx, jobID, "same_lang_reference", 1200, 0, report, "", "windows", "")
 	if err != nil || !parked {
 		t.Fatalf("RecordSyncJobReportAndPark = %v/%v, want true/nil", parked, err)
 	}
@@ -296,7 +296,7 @@ func TestRecordSyncJobReportAndParkIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID before refusal: %v", err)
 	}
-	parked, err = st.RecordSyncJobReportAndPark(ctx, queuedID, "same_lang_reference", 999,
+	parked, err = st.RecordSyncJobReportAndPark(ctx, queuedID, "same_lang_reference", 999, 0,
 		map[string]any{"verdict": "ok"}, "boom", "windows", "fallback")
 	if err != nil || parked {
 		t.Fatalf("RecordSyncJobReportAndPark on a queued row = %v/%v, want false/nil", parked, err)
@@ -328,7 +328,7 @@ func TestRecordSyncJobReportAndFailIsAtomic(t *testing.T) {
 	jobID := insertJobInStatus(t, st, SyncJobAnalyzing)
 	report := map[string]any{"verdict": "drifting", "precision_ms": 1.5,
 		"sync_method": "same_lang_reference"}
-	failed, err := st.RecordSyncJobReportAndFail(ctx, jobID, "same_lang_reference", -340, report,
+	failed, err := st.RecordSyncJobReportAndFail(ctx, jobID, "same_lang_reference", -340, 0, report,
 		"sync report is not muxable", "windows", "")
 	if err != nil || !failed {
 		t.Fatalf("RecordSyncJobReportAndFail = %v/%v, want true/nil", failed, err)
@@ -350,7 +350,7 @@ func TestRecordSyncJobReportAndFailIsAtomic(t *testing.T) {
 	// Failed is terminal: a second report-bearing failure is refused and the
 	// first report stays exactly as it was, so both columns move together or
 	// neither does.
-	failed, err = st.RecordSyncJobReportAndFail(ctx, jobID, "different_method", 999,
+	failed, err = st.RecordSyncJobReportAndFail(ctx, jobID, "different_method", 999, 0,
 		map[string]any{"verdict": "ok"}, "boom", "full", "fallback")
 	if err != nil || failed {
 		t.Fatalf("RecordSyncJobReportAndFail on a failed row = %v/%v, want false/nil", failed, err)
@@ -373,7 +373,7 @@ func TestRecordSyncJobReportAndFailIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID before refusal: %v", err)
 	}
-	failed, err = st.RecordSyncJobReportAndFail(ctx, queuedID, "same_lang_reference", 999,
+	failed, err = st.RecordSyncJobReportAndFail(ctx, queuedID, "same_lang_reference", 999, 0,
 		map[string]any{"verdict": "ok"}, "boom", "windows", "")
 	if err != nil || failed {
 		t.Fatalf("RecordSyncJobReportAndFail on a queued row = %v/%v, want false/nil", failed, err)
@@ -414,7 +414,7 @@ func TestRecordSyncJobReportAndNeedsReviewIsAtomic(t *testing.T) {
 			"offset_ms": -340.0, "match_z": 3.2, "correlation_quality": 0.4,
 		}},
 	}
-	moved, err := st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "same_lang_reference", -340,
+	moved, err := st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "same_lang_reference", -340, 0,
 		report, "windows", "")
 	if err != nil || !moved {
 		t.Fatalf("RecordSyncJobReportAndNeedsReview = %v/%v, want true/nil", moved, err)
@@ -438,7 +438,7 @@ func TestRecordSyncJobReportAndNeedsReviewIsAtomic(t *testing.T) {
 
 	// needs_review is not a declared source for itself: a second park is
 	// refused and leaves the first report and its cleared error untouched.
-	moved, err = st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "lowpass_fallback", 999,
+	moved, err = st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "lowpass_fallback", 999, 0,
 		map[string]any{"verdict": "out_of_range"}, "full", "fallback")
 	if err != nil || moved {
 		t.Fatalf("second park = %v/%v, want false/nil", moved, err)
@@ -460,7 +460,7 @@ func TestRecordSyncJobReportAndNeedsReviewIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncJobByID before refusal: %v", err)
 	}
-	moved, err = st.RecordSyncJobReportAndNeedsReview(ctx, queuedID, "same_lang_reference", 999,
+	moved, err = st.RecordSyncJobReportAndNeedsReview(ctx, queuedID, "same_lang_reference", 999, 0,
 		map[string]any{"verdict": "unreliable"}, "windows", "")
 	if err != nil || moved {
 		t.Fatalf("park of a queued row = %v/%v, want false/nil", moved, err)
@@ -506,7 +506,7 @@ func TestNeedsReviewParkClearsMuxRequest(t *testing.T) {
 		t.Fatal("the seeded mux_requested_at vanished before the review park")
 	}
 
-	moved, err := st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "same_lang_reference", -200,
+	moved, err := st.RecordSyncJobReportAndNeedsReview(ctx, jobID, "same_lang_reference", -200, 0,
 		map[string]any{"verdict": "unreliable", "checkpoints": []any{}},
 		"windows", "")
 	if err != nil || !moved {
@@ -1485,5 +1485,109 @@ func TestSiblingVaultTracksScopesToActiveSet(t *testing.T) {
 				t.Fatalf("staged siblings = %v, want %v", gotIDs, want)
 			}
 		})
+	}
+}
+
+// TestReportWritersPersistConfidenceScore pins the 0..100 scalar on all four
+// report writers: the value is stored beside the offset and the lifecycle move
+// is unchanged.
+func TestReportWritersPersistConfidenceScore(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	const confidence = 73.5
+	report := map[string]any{"verdict": "ok", "sync_method": "same_lang_reference"}
+
+	tests := []struct {
+		name       string
+		from       SyncJobStatus
+		wantStatus SyncJobStatus
+		call       func(id int64) error
+	}{
+		{
+			name: "status-preserving report", from: SyncJobMuxing, wantStatus: SyncJobMuxing,
+			call: func(id int64) error {
+				return st.RecordSyncJobReport(ctx, id, "same_lang_reference", 1200, confidence, report, "", "windows", "")
+			},
+		},
+		{
+			name: "park", from: SyncJobAnalyzing, wantStatus: SyncJobReadyForReview,
+			call: func(id int64) error {
+				_, err := st.RecordSyncJobReportAndPark(ctx, id, "same_lang_reference", 1200, confidence, report, "", "windows", "")
+				return err
+			},
+		},
+		{
+			name: "fail", from: SyncJobAnalyzing, wantStatus: SyncJobFailed,
+			call: func(id int64) error {
+				_, err := st.RecordSyncJobReportAndFail(ctx, id, "same_lang_reference", 1200, confidence, report, "boom", "windows", "")
+				return err
+			},
+		},
+		{
+			name: "needs review", from: SyncJobAnalyzing, wantStatus: SyncJobNeedsReview,
+			call: func(id int64) error {
+				_, err := st.RecordSyncJobReportAndNeedsReview(ctx, id, "same_lang_reference", 1200, confidence, report, "windows", "")
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			jobID := insertJobInStatus(t, st, tc.from)
+			if err := tc.call(jobID); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			rec, ok, err := st.SyncJobByID(ctx, jobID)
+			if err != nil || !ok {
+				t.Fatalf("SyncJobByID = %v/%v", ok, err)
+			}
+			if rec.ConfidenceScore != confidence {
+				t.Errorf("confidence_score = %v, want %v", rec.ConfidenceScore, confidence)
+			}
+			if rec.Status != tc.wantStatus {
+				t.Errorf("status = %q, want %q", rec.Status, tc.wantStatus)
+			}
+			if rec.CalculatedOffsetMS != 1200 {
+				t.Errorf("calculated_offset_ms = %d, want 1200", rec.CalculatedOffsetMS)
+			}
+		})
+	}
+}
+
+// TestRecordSyncJobReportZeroWithoutAnalysis pins the overwrite: a report with
+// no quality writes 0 rather than leaving the previous scalar behind.
+func TestRecordSyncJobReportZeroWithoutAnalysis(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	jobID := insertJobInStatus(t, st, SyncJobMuxing)
+	if err := st.RecordSyncJobReport(ctx, jobID, "same_lang_reference", 1200, 88, map[string]any{"verdict": "ok"}, "", "", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport: %v", err)
+	}
+	rec, _, err := st.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID: %v", err)
+	}
+	if rec.ConfidenceScore != 88 {
+		t.Fatalf("confidence_score = %v, want 88 before the empty report", rec.ConfidenceScore)
+	}
+
+	if err := st.RecordSyncJobReport(ctx, jobID, "", 0, 0, nil, "", "", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport (nil): %v", err)
+	}
+	rec, _, err = st.SyncJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("SyncJobByID after nil: %v", err)
+	}
+	if rec.ConfidenceScore != 0 {
+		t.Errorf("confidence_score = %v, want 0 after a report with no analysis", rec.ConfidenceScore)
 	}
 }

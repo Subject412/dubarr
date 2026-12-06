@@ -80,6 +80,10 @@ type Radarr interface {
 	// Parse asks Radarr's own parser to identify one release name
 	// (GET /api/v3/parse?title=...), normalised onto ParseResult.
 	Parse(ctx context.Context, title string) (ParseResult, error)
+	// Lookup asks Radarr's own title search (GET /api/v3/movie/lookup?term=…)
+	// and normalises the hits onto LookupResult. A blank term is answered
+	// locally without a request.
+	Lookup(ctx context.Context, term string) ([]LookupResult, error)
 }
 
 // Sonarr is the Sonarr-specific client surface.
@@ -95,6 +99,10 @@ type Sonarr interface {
 	// Parse asks Sonarr's own parser to identify one release name
 	// (GET /api/v5/parse?title=...), normalised onto ParseResult.
 	Parse(ctx context.Context, title string) (ParseResult, error)
+	// Lookup asks Sonarr's own title search (GET /api/v5/series/lookup?term=…)
+	// and normalises the hits onto LookupResult. A blank term is answered
+	// locally without a request.
+	Lookup(ctx context.Context, term string) ([]LookupResult, error)
 }
 
 // core performs authenticated JSON GETs against one base URL.

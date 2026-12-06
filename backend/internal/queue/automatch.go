@@ -15,16 +15,20 @@
 // type — a token names the series, so it also needs the parse's coordinates.
 // Only when neither proves an id does store.ExactLibraryMatches run, whose rule
 // is title+year for a movie and title+season/episode (with the parsed year
-// absent or the series year) for an episode. Neither path uses the capped
-// identify pool, so a competing exact row cannot be truncated away and read as
-// uniqueness.
+// absent or the series year) for an episode. Only when all three rungs miss
+// does the arr's own title lookup run once (ADR-0026 as amended): it may supply
+// an identity only when exactly one of its results is present in the mirror at
+// the parsed coordinate. Neither path uses the capped identify pool, so a
+// competing exact row cannot be truncated away and read as uniqueness.
 //
 // Whatever arr proved is persisted as the row's identity outcome, whether or not
 // it matched: not_in_library (a proved title absent from the synced mirror),
 // ambiguous (a tie) or unparsed (arr parsed nothing). A parser that could not be
 // asked records nothing, so a transient failure never overwrites a previous
 // outcome. A filename token that resolves to no mirror row is not_in_library
-// too, and never falls back to the title: the token is an id, not a spelling.
+// too, and never falls back to the title: the token is an id, not a spelling. A
+// title-lookup failure likewise writes nothing, and a zero or tied lookup is
+// not_in_library (the owner's rule, not ambiguous).
 package queue
 
 import (
@@ -43,7 +47,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
-// Match evidence vocabulary: the one place the four matched_by values are
+// Match evidence vocabulary: the one place the five matched_by values are
 // declared. A store reader only stores the string and the card only renders it;
 // no other package retypes these spellings.
 const (
@@ -58,6 +62,10 @@ const (
 	// title+year, or an episode's title+coordinates) because no usable id was
 	// present.
 	MatchByTitleYear = "title_year"
+	// MatchByLookup is an automatic match proved by the arr's own title lookup
+	// resolving exactly one mirrored row at the parsed coordinate. It is the
+	// last rung, reached only when no id and no title hit.
+	MatchByLookup = "lookup"
 )
 
 // autoMatchRowCap bounds how many unmatched rows one retry pass visits. A
@@ -148,8 +156,13 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 	// unique; a tie or a title absent from the mirror still has an identity to
 	// show, and an id-only verdict records an empty title with its media type.
 	var firstParsed *parsedIdentity
+	// lookupMissCandidate is the one kind whose exact ladder missed and whose
+	// parse may be handed to the arr's own title search. At most one per row:
+	// an episode parse outranks a movie parse because coordinates are stronger
+	// evidence, and the lookup runs at most once after the loop.
+	var lookupMissCandidate *lookupMiss
 	for _, kind := range kinds {
-		parser, reason, err := s.identifyParser(ctx, kind)
+		parser, instanceID, reason, err := s.identifyParser(ctx, kind, row.InstanceID)
 		if err != nil {
 			return false, err
 		}
@@ -227,6 +240,18 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 		if err != nil {
 			return false, err
 		}
+		// The fourth rung: this kind's exact ladder proved no id and no row, so
+		// the arr's own title search may identify it — but only from a title
+		// plus usable coordinates and never from a multi-episode release. The
+		// miss is collected, not run here, so the ladder still finishes across
+		// kinds and the lookup happens at most once.
+		if len(matches) == 0 && !arrIDProved && !tokenProved {
+			if miss, ok := lookupMissFor(parser, instanceID, kind, mediaType, parsed); ok {
+				if lookupMissCandidate == nil || mediaType == "episode" {
+					lookupMissCandidate = &miss
+				}
+			}
+		}
 		for _, match := range matches {
 			if _, ok := seen[match.ID]; ok {
 				continue
@@ -240,6 +265,10 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 				evidence[match.ID] = MatchByTitleYear
 			}
 		}
+	}
+
+	if len(hits) == 0 && lookupMissCandidate != nil {
+		return s.lookupMatch(ctx, queueRowID, *lookupMissCandidate)
 	}
 
 	switch len(hits) {
@@ -360,6 +389,115 @@ func episodeCoordinate(parsed arr.ParseResult) (season, episode int, ok bool) {
 		return 0, 0, false
 	}
 	return parsed.SeasonNumbers[0], parsed.EpisodeNumbers[0], true
+}
+
+// lookupMiss is the one kind a fallback title lookup may ask about: its client,
+// the instance that answered, and the parse facts the mirror read needs.
+type lookupMiss struct {
+	parser     parser
+	kind       string
+	mediaType  string
+	parsed     arr.ParseResult
+	season     int
+	episode    int
+	instanceID int64
+}
+
+// lookupMissFor decides whether one kind's parse can be handed to the arr title
+// lookup. A multi-episode release names no single coordinate, a blank title is
+// not a search term, a movie needs a positive parsed year (a bare title is not
+// worth guessing from; the mirrored arr id is the identity, not the year), and
+// an episode needs exactly one season+episode. Season 0 is legal (specials).
+func lookupMissFor(p parser, instanceID int64, kind, mediaType string, parsed arr.ParseResult) (lookupMiss, bool) {
+	if parsed.MultiEpisode || strings.TrimSpace(parsed.Title) == "" {
+		return lookupMiss{}, false
+	}
+	miss := lookupMiss{
+		parser:     p,
+		kind:       kind,
+		mediaType:  mediaType,
+		parsed:     parsed,
+		instanceID: instanceID,
+	}
+	switch mediaType {
+	case "movie":
+		if parsed.Year <= 0 {
+			return lookupMiss{}, false
+		}
+		miss.season, miss.episode = parsed.SeasonNumber, parsed.EpisodeNumber
+	case "episode":
+		season, episode, ok := episodeCoordinate(parsed)
+		if !ok {
+			return lookupMiss{}, false
+		}
+		miss.season, miss.episode = season, episode
+	default:
+		return lookupMiss{}, false
+	}
+	return miss, true
+}
+
+// lookupMatch is the match half of the fourth rung: one arr title search, then
+// exactly one mirrored row at the parsed coordinate. It accepts only a single
+// result, counted over mirror rows (a result absent from the cache contributes
+// nothing) and bounded by store.LibraryLookupIDCap so an oversized response is
+// refused rather than truncated into a false "exactly one". Zero rows and a tie
+// are both not_in_library, per the owner's rule; a lookup failure writes
+// nothing at all.
+func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookupMiss) (bool, error) {
+	identity := &parsedIdentity{result: miss.parsed, mediaType: miss.mediaType}
+	lookupCtx, cancel := context.WithTimeout(ctx, s.identifyDeadline())
+	results, err := miss.parser.Lookup(lookupCtx, miss.parsed.Title)
+	cancel()
+	if err != nil {
+		// The verdict is unknown, not empty: no identity write, no match.
+		slog.Default().Warn("queue auto-match: arr title lookup failed, leaving the row unmatched",
+			"component", "queue", "queue_id", queueRowID, "kind", miss.kind, "error", err)
+		return false, nil
+	}
+
+	ids := make([]int64, 0, len(results))
+	for _, result := range results {
+		ids = append(ids, result.ID)
+	}
+	ids, ok := store.LookupIDs(ids)
+	if !ok || len(ids) == 0 {
+		// An id of 0 means arr knows the title but does not hold it, so it is
+		// dropped; an over-cap response cannot be proven unique. Both are
+		// not_in_library, never a title match.
+		if !ok {
+			slog.Default().Warn("queue auto-match: arr title lookup returned more ids than can be proven unique, leaving the row unmatched",
+				"component", "queue", "queue_id", queueRowID, "kind", miss.kind,
+				"results", len(results), "cap", store.LibraryLookupIDCap)
+		}
+		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityNotInLibrary, identity, "")
+	}
+
+	rows, err := s.store.LibraryMatchesByArrIDs(ctx, miss.instanceID, miss.mediaType, ids, miss.season, miss.episode)
+	if err != nil {
+		return false, err
+	}
+	if len(rows) != 1 {
+		if len(rows) > 1 {
+			slog.Default().Info("queue auto-match: arr title lookup tie, leaving the row unmatched",
+				"component", "queue", "queue_id", queueRowID, "kind", miss.kind, "candidates", len(rows))
+		}
+		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityNotInLibrary, identity, "")
+	}
+
+	if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, identity, MatchByLookup); err != nil {
+		return false, err
+	}
+	applied, err := s.store.SetImportCandidateExactMatch(ctx, queueRowID, rows[0].ID)
+	if err != nil {
+		return false, err
+	}
+	if applied {
+		slog.Default().Info("queue auto-match: matched exactly one library candidate by arr title lookup",
+			"component", "queue", "queue_id", queueRowID, "library_cache_id", rows[0].ID,
+			"title", rows[0].Title)
+	}
+	return applied, nil
 }
 
 // matchEvidence names the ladder rung that produced one external-id hit, from

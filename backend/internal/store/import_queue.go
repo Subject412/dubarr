@@ -397,11 +397,18 @@ const exactValue = "exact"
 
 const (
 	// parseConfidenceExact is the provenance of an automatic match, written
-	// only by SetImportCandidateExactMatch.
+	// only by SetImportCandidateExactMatch. RecordImportIdentity writes nothing
+	// for an exact outcome, so the two writers never race on the column.
 	parseConfidenceExact = exactValue
 	// parseConfidenceManual is the provenance of an operator's pick, written
 	// only by SetImportCandidateLibraryMatch.
 	parseConfidenceManual = "manual"
+	// parseConfidenceUnmatched is the explicit resting state of a ladder miss:
+	// RecordImportIdentity writes it for every non-exact outcome
+	// (not_in_library, ambiguous, unparsed). The frozen `ambiguous` literal
+	// stays reserved and unwritten; the identity outcome in parsed_raw_json
+	// keeps the tie's distinction.
+	parseConfidenceUnmatched = "unmatched"
 	// identityOutcomeExact is donor.IdentityExact's value. The store cannot
 	// import internal/donor (donor imports store), so the summary reader names
 	// it here as the one place the match-evidence gate compares the outcome.
@@ -428,7 +435,7 @@ type ImportIdentity struct {
 	Year      int    `json:"year,omitempty"`
 	MediaType string `json:"media_type,omitempty"`
 	// MatchedBy is the evidence that produced the automatic match:
-	// "tmdb" | "imdb" | "tvdb" | "title_year". Empty when no match was written
+	// "tmdb" | "imdb" | "tvdb" | "title_year" | "lookup". Empty when no match was written
 	// (not_in_library / ambiguous / unparsed) and on a manual pick. The
 	// vocabulary is owned by internal/queue; this package only stores it.
 	MatchedBy string `json:"matched_by,omitempty"`
@@ -445,8 +452,10 @@ type ImportIdentity struct {
 //
 // The guard is the same one the automatic matcher relies on: only a
 // pending_approval row with no match may be written, so a manual pick, an
-// approval or a finished row is never reopened by a late parse. No status and
-// no parse_confidence is written; other document members (such as
+// approval or a finished row is never reopened by a late parse. No status is
+// written; a non-exact outcome also writes parse_confidence='unmatched', the
+// explicit resting state, while an exact outcome leaves the column for
+// SetImportCandidateExactMatch to own. Other document members (such as
 // force_ignore_tag_filter) are preserved. A refused write returns false, nil.
 func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity ImportIdentity) (bool, error) {
 	encodedIdentity, err := json.Marshal(identity)
@@ -495,10 +504,21 @@ func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity Imp
 	}
 
 	statusClause, statusArgs := importStatusEquals("status", ImportPendingApproval)
+	set := `parsed_raw_json = ?, updated_at = CURRENT_TIMESTAMP`
+	args := []any{string(encoded)}
+	if identity.Outcome != identityOutcomeExact {
+		// A non-exact outcome is an explicit miss: the literal is written in
+		// the same guarded UPDATE. An exact outcome leaves the column alone
+		// because SetImportCandidateExactMatch follows and owns `exact`.
+		set = `parsed_raw_json = ?, parse_confidence = ?, updated_at = CURRENT_TIMESTAMP`
+		args = append(args, parseConfidenceUnmatched)
+	}
+	args = append(args, id)
+	args = append(args, statusArgs...)
 	res, err := tx.ExecContext(ctx,
-		`UPDATE import_queue SET parsed_raw_json = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND `+statusClause+` AND matched_library_cache_id IS NULL`,
-		append([]any{string(encoded), id}, statusArgs...)...)
+		`UPDATE import_queue SET `+set+
+			` WHERE id = ? AND `+statusClause+` AND matched_library_cache_id IS NULL`,
+		args...)
 	if err != nil {
 		return false, fmt.Errorf("store: record import candidate %d identity: %w", id, err)
 	}
@@ -545,10 +565,11 @@ type ImportCandidateSummary struct {
 	LibraryTitle string
 	// ParseConfidence is how the current match was made: "exact" when the
 	// automatic matcher proved a single exact candidate, "manual" when an
-	// operator picked it. It is empty for an unmatched row (and for a row whose
-	// match predates the vocabulary). It is derived from the column, never
-	// inferred from the presence of a match, because a manual pick and an
-	// automatic one are the same persistence but different provenance.
+	// operator picked it, "unmatched" when the ladder's non-exact outcome was
+	// recorded. It is empty only for a legacy row (or a row whose match
+	// predates the vocabulary). It is derived from the column, never inferred
+	// from the presence of a match, because a manual pick and an automatic one
+	// are the same persistence but different provenance.
 	ParseConfidence string
 	// IdentityOutcome, ParsedTitle, ParsedYear and ParsedMediaType are the
 	// persisted arr parse result (the `identity` member of parsed_raw_json).
@@ -559,7 +580,7 @@ type ImportCandidateSummary struct {
 	ParsedYear      int
 	ParsedMediaType string
 	// MatchedBy is the persisted match evidence ("tmdb" | "imdb" | "tvdb" |
-	// "title_year"). It is only meaningful when ParseConfidence is exact; a
+	// "title_year" | "lookup"). It is only meaningful when ParseConfidence is exact; a
 	// manual pick leaves it empty and a legacy exact row may have none, in which
 	// case the card shows "—" rather than guessing.
 	MatchedBy string

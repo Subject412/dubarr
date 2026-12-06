@@ -139,12 +139,16 @@ type transitionResponse struct {
 // handleSearchLibrary serves the manual-match lookup: a case-insensitive title
 // substring search over the arr-synced library cache, used when
 // the automatic /api/v3/parse match failed (e.g. localized release names).
+// Season-0 specials are excluded unless include_specials is 1 or true (#304).
 func (s *Service) handleSearchLibrary(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
 		return
 	}
-	items, err := s.store.ListLibrarySearch(r.Context(), r.URL.Query().Get("q"))
+	query := r.URL.Query()
+	flag := strings.TrimSpace(query.Get("include_specials"))
+	includeSpecials := flag == "1" || strings.EqualFold(flag, "true")
+	items, err := s.store.ListLibrarySearch(r.Context(), query.Get("q"), includeSpecials)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not search the library")
 		return

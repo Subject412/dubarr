@@ -64,11 +64,16 @@ type SyncJobRecord struct {
 	Status               SyncJobStatus
 	SyncMethod           string
 	CalculatedOffsetMS   int64
-	CheckpointsJSON      string
-	ErrorMessage         string
-	CreatedAt            string
-	UpdatedAt            string
-	WorkDirPath          string
+	// ConfidenceScore is the 0..100 quality scalar from the analysis report:
+	// 100 × the median correlation quality of the checkpoints behind the
+	// published offset. It is 0 on a row that never received a report, and it
+	// is descriptive only — it never gates, parks or fails a job.
+	ConfidenceScore float64
+	CheckpointsJSON string
+	ErrorMessage    string
+	CreatedAt       string
+	UpdatedAt       string
+	WorkDirPath     string
 	// OutputPath is where the mux published the file (ADR-0011). In replace
 	// mode it is the Target; in separate mode it is the file inside
 	// storage.paths.output_dir. Empty until a mux has completed.
@@ -218,6 +223,7 @@ const syncJobColumns = `
 	       COALESCE(target_video_path, ''), target_lang_iso2,
 	       status, COALESCE(sync_method, ''),
 	       COALESCE(calculated_offset_ms, 0),
+	       COALESCE(confidence_score, 0),
 	       COALESCE(checkpoints_json, '[]'),
 	       COALESCE(error_message, ''),
 	       COALESCE(created_at, ''), COALESCE(updated_at, ''),
@@ -232,7 +238,7 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 	var rec SyncJobRecord
 	err := scanner.Scan(&rec.ID, &rec.TargetTrackID, &rec.TargetLibraryCacheID,
 		&rec.TargetVideoPath, &rec.TargetLangISO2, &rec.Status, &rec.SyncMethod,
-		&rec.CalculatedOffsetMS, &rec.CheckpointsJSON, &rec.ErrorMessage,
+		&rec.CalculatedOffsetMS, &rec.ConfidenceScore, &rec.CheckpointsJSON, &rec.ErrorMessage,
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.WorkDirPath, &rec.OutputPath,
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
@@ -607,7 +613,9 @@ func (s *Store) OriginHasLiveSyncJob(ctx context.Context, queueID int64) (bool, 
 // fallback) and analysisFallback is why a windowed request did not run as
 // windows ("" when it did). Both are written as NULL when empty, so a row that
 // predates migration 0007 and a job that ran its requested mode read the same.
-func (s *Store) RecordSyncJobReport(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) error {
+// confidenceScore is Report.ConfidenceScore(): 100 × the median checkpoint
+// quality behind the published offset, 0 when the report has no checkpoint.
+func (s *Store) RecordSyncJobReport(ctx context.Context, id int64, syncMethod string, offsetMS int64, confidenceScore float64, checkpoints any, errMessage, analysisSource, analysisFallback string) error {
 	raw, err := json.Marshal(checkpoints)
 	if err != nil {
 		return fmt.Errorf("store: marshal checkpoints: %w", err)
@@ -618,12 +626,12 @@ func (s *Store) RecordSyncJobReport(ctx context.Context, id int64, syncMethod st
 	res, err := s.DB.ExecContext(ctx, `
 		UPDATE sync_mux_jobs
 		SET sync_method = NULLIF(?, ''),
-		    calculated_offset_ms = ?, checkpoints_json = ?,
+		    calculated_offset_ms = ?, confidence_score = ?, checkpoints_json = ?,
 		    error_message = NULLIF(?, ''),
 		    analysis_source = NULLIF(?, ''),
 		    analysis_fallback = NULLIF(?, ''),
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE id = ?`, syncMethod, offsetMS, string(raw), errMessage,
+		WHERE id = ?`, syncMethod, offsetMS, confidenceScore, string(raw), errMessage,
 		analysisSource, analysisFallback, id)
 	if err != nil {
 		return fmt.Errorf("store: record sync job %d report: %w", id, err)
@@ -658,9 +666,9 @@ func (s *Store) ClaimSyncJob(ctx context.Context, id int64) (bool, error) {
 // commit, or neither does. found=false means the row was not analyzing (nothing
 // was written); an unknown id is reported the same way, since the guarded
 // update matches no row.
-func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
+func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMethod string, offsetMS int64, confidenceScore float64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
 	return s.recordSyncJobReportAndMove(ctx, id, SyncJobReadyForReview, syncMethod, offsetMS,
-		checkpoints, errMessage, analysisSource, analysisFallback)
+		confidenceScore, checkpoints, errMessage, analysisSource, analysisFallback)
 }
 
 // RecordSyncJobReportAndFail records the report an analysis pass produced and
@@ -671,9 +679,9 @@ func (s *Store) RecordSyncJobReportAndPark(ctx context.Context, id int64, syncMe
 // visible without the terminal move: either both writes commit, or neither
 // does. found=false means the row was not in a source the table declares for
 // failed (nothing was written), which includes an already-terminal row.
-func (s *Store) RecordSyncJobReportAndFail(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
+func (s *Store) RecordSyncJobReportAndFail(ctx context.Context, id int64, syncMethod string, offsetMS int64, confidenceScore float64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
 	return s.recordSyncJobReportAndMove(ctx, id, SyncJobFailed, syncMethod, offsetMS,
-		checkpoints, errMessage, analysisSource, analysisFallback)
+		confidenceScore, checkpoints, errMessage, analysisSource, analysisFallback)
 }
 
 // RecordSyncJobReportAndNeedsReview records the report an analysis pass
@@ -683,16 +691,16 @@ func (s *Store) RecordSyncJobReportAndFail(ctx context.Context, id int64, syncMe
 // crash can never leave a report on an analyzing row without its status move.
 // found=false means the row was not analyzing (nothing was written), which
 // includes a row that already entered review.
-func (s *Store) RecordSyncJobReportAndNeedsReview(ctx context.Context, id int64, syncMethod string, offsetMS int64, checkpoints any, analysisSource, analysisFallback string) (bool, error) {
+func (s *Store) RecordSyncJobReportAndNeedsReview(ctx context.Context, id int64, syncMethod string, offsetMS int64, confidenceScore float64, checkpoints any, analysisSource, analysisFallback string) (bool, error) {
 	return s.recordSyncJobReportAndMove(ctx, id, SyncJobNeedsReview, syncMethod, offsetMS,
-		checkpoints, "", analysisSource, analysisFallback)
+		confidenceScore, checkpoints, "", analysisSource, analysisFallback)
 }
 
 // recordSyncJobReportAndMove is the one report+status transaction behind the
 // worker's park, its review park and its report-bearing failure: the report
 // columns and the guarded move into to commit together, so the report is never
 // visible on a row whose status did not move with it.
-func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to SyncJobStatus, syncMethod string, offsetMS int64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
+func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to SyncJobStatus, syncMethod string, offsetMS int64, confidenceScore float64, checkpoints any, errMessage, analysisSource, analysisFallback string) (bool, error) {
 	raw, err := json.Marshal(checkpoints)
 	if err != nil {
 		return false, fmt.Errorf("store: marshal checkpoints: %w", err)
@@ -721,12 +729,12 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 		clearRequest = ", mux_requested_at = NULL"
 	}
 
-	args := []any{syncMethod, offsetMS, string(raw), errMessage, analysisSource, analysisFallback, id}
+	args := []any{syncMethod, offsetMS, confidenceScore, string(raw), errMessage, analysisSource, analysisFallback, id}
 	args = append(args, guardArgs...)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE sync_mux_jobs
 		SET sync_method = NULLIF(?, ''),
-		    calculated_offset_ms = ?, checkpoints_json = ?,
+		    calculated_offset_ms = ?, confidence_score = ?, checkpoints_json = ?,
 		    error_message = NULLIF(?, ''),
 		    analysis_source = NULLIF(?, ''),
 		    analysis_fallback = NULLIF(?, '')`+clearRequest+`,

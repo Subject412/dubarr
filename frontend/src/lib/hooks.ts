@@ -103,7 +103,8 @@ export const queryKeys = {
     ['history', 'extractions', filters] as const,
   muxHistory: (filters: HistoryFilters = {}) => ['history', 'muxes', filters] as const,
   browse: (path: string) => ['browse', path] as const,
-  librarySearch: (q: string) => ['library', 'search', q] as const,
+  librarySearch: (q: string, includeSpecials = false) =>
+    ['library', 'search', q, includeSpecials] as const,
   /** Prefix `['library','health']`; the Library page invalidates it as one key. */
   libraryHealth: ['library', 'health'] as const,
   /** Both kinds' roots in one read; `useLibraryRoots(kind)` selects its half. */
@@ -797,11 +798,14 @@ export function useDebouncedValue<T>(value: T, delayMs = 300): T {
 }
 
 /** Manual library lookup; only runs once the debounced query has 2+ chars. */
-export function useLibrarySearch(q: string): UseQueryResult<LibrarySearchResponse> {
+export function useLibrarySearch(
+  q: string,
+  includeSpecials = false,
+): UseQueryResult<LibrarySearchResponse> {
   const query = q.trim()
   return useQuery({
-    queryKey: queryKeys.librarySearch(query),
-    queryFn: () => api.searchLibrary(query),
+    queryKey: queryKeys.librarySearch(query, includeSpecials),
+    queryFn: () => api.searchLibrary(query, includeSpecials),
     enabled: query.length >= 2,
     staleTime: 10_000,
   })

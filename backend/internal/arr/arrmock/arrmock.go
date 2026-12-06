@@ -67,6 +67,7 @@ type Movie struct {
 	OriginalTitle    string     `json:"originalTitle,omitempty"`
 	Year             int        `json:"year"`
 	TmdbID           int        `json:"tmdbId"`
+	ImdbID           string     `json:"imdbId,omitempty"`
 	Path             string     `json:"path"`
 	FolderName       string     `json:"folderName"`
 	QualityProfileID int        `json:"qualityProfileId"`
@@ -85,6 +86,7 @@ type Series struct {
 	OriginalTitle    string   `json:"originalTitle,omitempty"`
 	Year             int      `json:"year"`
 	TvdbID           int      `json:"tvdbId"`
+	ImdbID           string   `json:"imdbId,omitempty"`
 	Path             string   `json:"path"`
 	FolderName       string   `json:"folderName"`
 	QualityProfileID int      `json:"qualityProfileId"`
@@ -122,6 +124,11 @@ type Fixtures struct {
 	QualityProfiles []QualityProfile
 	RootFolders     []RootFolder
 	Tags            []Tag
+	// MovieLookup and SeriesLookup are the arrays {base}/movie/lookup and
+	// {base}/series/lookup answer with. A hit whose ID is 0 is a title arr
+	// knows but does not hold, exactly like the real response.
+	MovieLookup  []Movie
+	SeriesLookup []Series
 	// Parse is the verdict GET {base}/parse?title=... answers with. A zero
 	// value is an instance that parsed nothing.
 	Parse ParseResponse
@@ -163,10 +170,14 @@ type Server struct {
 
 	mu         sync.Mutex
 	failStatus int
-	delay      time.Duration
-	requests   []RecordedRequest
-	commands   []CommandRequest
-	parses     []string
+	// lookupFailStatus fails only the lookup routes, so a test can prove the
+	// parse succeeded and the lookup alone failed.
+	lookupFailStatus int
+	delay            time.Duration
+	requests         []RecordedRequest
+	commands         []CommandRequest
+	parses           []string
+	lookups          []string
 }
 
 // New starts a fake of the given kind. An empty apiKey falls back to
@@ -224,11 +235,13 @@ func New(kind Kind, apiKey string, fx Fixtures) *Server {
 	}))
 	switch kind {
 	case Radarr:
+		mux.HandleFunc(base+"/movie/lookup", serveLookup(s, fx.MovieLookup))
 		mux.HandleFunc(base+"/movie", s.handle(func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, nonNil(fx.Movies))
 		}))
 		mux.HandleFunc(base+"/movie/{id}", s.handle(serveByID("movie", fx.Movies, func(m Movie) int { return m.ID })))
 	case Sonarr:
+		mux.HandleFunc(base+"/series/lookup", serveLookup(s, fx.SeriesLookup))
 		mux.HandleFunc(base+"/series", s.handle(func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, nonNil(fx.Series))
 		}))
@@ -275,6 +288,22 @@ func (s *Server) FailAll(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failStatus = status
+}
+
+// FailLookup makes only the lookup route answer the given HTTP status, so a
+// test can fail the lookup after a successful parse (FailAll would fail the
+// parse too). Passing 0 restores normal behaviour.
+func (s *Server) FailLookup(status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lookupFailStatus = status
+}
+
+// Lookups returns a copy of the terms sent to the lookup route, oldest first.
+func (s *Server) Lookups() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.lookups...)
 }
 
 // SetDelay makes every subsequent request sleep before responding, so tests
@@ -329,6 +358,28 @@ func (s *Server) handle(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// serveLookup answers the product's lookup route from a fixture array. It
+// records every term, even one the failure switch rejects, so a test can prove
+// the lookup was attempted exactly once.
+func serveLookup[T any](s *Server, items []T) http.HandlerFunc {
+	return s.handle(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"message": "method not allowed"})
+			return
+		}
+		term := r.URL.Query().Get("term")
+		s.mu.Lock()
+		s.lookups = append(s.lookups, term)
+		status := s.lookupFailStatus
+		s.mu.Unlock()
+		if status != 0 {
+			writeJSON(w, status, map[string]string{"message": "mock lookup failure"})
+			return
+		}
+		writeJSON(w, http.StatusOK, nonNil(items))
+	})
 }
 
 // serveByID answers GET {base}/movie/{id} or {base}/series/{id} from the

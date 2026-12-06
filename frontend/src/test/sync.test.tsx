@@ -160,6 +160,66 @@ describe('sync studio', () => {
     })
   })
 
+  // #304: a special is reachable from the sync target picker too, under the
+  // same default-off Include specials rule as the donor identify search.
+  it('reaches a Season-00 target only when include specials is ticked', async () => {
+    const user = userEvent.setup()
+    const s01e01 = {
+      id: 41,
+      title: 'Kraina Lodu',
+      year: 2013,
+      media_type: 'episode',
+      season_number: 1,
+      episode_number: 1,
+      original_language_iso2: 'en',
+    }
+    const s01e02 = { ...s01e01, id: 42, episode_number: 2 }
+    const s00e07 = { ...s01e01, id: 43, season_number: 0, episode_number: 7 }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/vault')) return jsonResponse({ items: vaultItems })
+      if (url.includes('/api/imports/search-library')) {
+        const includeSpecials =
+          new URL(url, 'http://localhost').searchParams.get('include_specials') === '1'
+        return jsonResponse({ items: includeSpecials ? [s01e01, s01e02, s00e07] : [] })
+      }
+      if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [] })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await screen.findByText(/Vault is empty|#11/)
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    const toggle = screen.getByTestId('include-specials')
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toHaveAttribute('aria-label', 'Include specials')
+
+    await user.type(screen.getByLabelText('Library target search'), 'Kraina Lodu S00E07')
+    expect(await screen.findByText('No library matches.')).toBeInTheDocument()
+    const first = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes('/api/imports/search-library'),
+    )
+    expect(
+      new URL(String(first?.[0]), 'http://localhost').searchParams.has('include_specials'),
+    ).toBe(false)
+    expect(screen.queryByTestId('library-result-43')).not.toBeInTheDocument()
+
+    await user.click(toggle)
+    await waitFor(() => {
+      const requests = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes('/api/imports/search-library'),
+      )
+      const last = requests[requests.length - 1]
+      expect(
+        new URL(String(last?.[0]), 'http://localhost').searchParams.get('include_specials'),
+      ).toBe('1')
+    })
+    const normal = await screen.findByTestId('library-result-41')
+    const special = screen.getByTestId('library-result-43')
+    expect(normal.compareDocumentPosition(special) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('polls a running job until it settles on done', async () => {
     const running = makeJob({ id: 5, status: 'running', report: undefined, calculated_offset_ms: 0 })
     const done = makeJob({ id: 5, status: 'done' })

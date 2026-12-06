@@ -15,6 +15,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/syncband"
 )
 
 func openStore(t *testing.T) *Store {
@@ -97,6 +98,9 @@ func TestSeedDefaults(t *testing.T) {
 	}
 	if len(sd.PreviewPositionsPct) != 5 || sd.PreviewPositionsPct[4] != 90 {
 		t.Errorf("preview positions = %v", sd.PreviewPositionsPct)
+	}
+	if sd.LowpassFilter != syncband.Default {
+		t.Errorf("seed lowpass_filter = %q, want %q", sd.LowpassFilter, syncband.Default)
 	}
 
 	sp := decode[StoragePaths](t, all[KeyStoragePaths])
@@ -2514,6 +2518,7 @@ func validSyncDefaults() SyncDefaults {
 		PreviewWindowSec:       60,
 		ParallelCheckpoints:    DefaultParallelCheckpoints,
 		AnalysisSource:         DefaultAnalysisSource,
+		LowpassFilter:          syncband.Default,
 	}
 }
 
@@ -2697,6 +2702,250 @@ func TestSyncDefaultsAnalysisSourceRoundTrips(t *testing.T) {
 	raw := mustGet(t, s, ctx, KeySyncDefaults)
 	if got := decode[SyncDefaults](t, raw).AnalysisSource; got != analyze.AnalysisSourceWindows {
 		t.Fatalf("stored analysis_source = %q, want windows (%s)", got, raw)
+	}
+}
+
+// The low-pass band follows the analysis_source contract, with a named
+// allowlist instead of a two-value mode: absent is the shipped band, a present
+// "" is the compiled default and is materialised on write, and every other
+// value must be an exact name from syncband. Raw ffmpeg text is an unknown
+// value, not a filter.
+func TestSyncDefaultsLowpassFilterDecode(t *testing.T) {
+	var absent SyncDefaults
+	if err := json.Unmarshal([]byte(legacySyncDefaults), &absent); err != nil {
+		t.Fatalf("unmarshal legacy row: %v", err)
+	}
+	if absent.LowpassFilter != syncband.Default {
+		t.Errorf("absent lowpass_filter = %q, want %q", absent.LowpassFilter, syncband.Default)
+	}
+	if err := validateSync(&absent); err != nil {
+		t.Errorf("legacy row failed validation: %v", err)
+	}
+
+	var empty SyncDefaults
+	if err := json.Unmarshal([]byte(`{"lowpass_filter":""}`), &empty); err != nil {
+		t.Fatalf("unmarshal empty: %v", err)
+	}
+	if empty.LowpassFilter != "" {
+		t.Fatalf("present \"\" decoded as %q; it must stay empty for the write boundary to materialise", empty.LowpassFilter)
+	}
+
+	for _, name := range syncband.Names() {
+		var got SyncDefaults
+		if err := json.Unmarshal([]byte(`{"lowpass_filter":"`+name+`"}`), &got); err != nil {
+			t.Fatalf("unmarshal %q: %v", name, err)
+		}
+		if got.LowpassFilter != name {
+			t.Errorf("present %q decoded as %q", name, got.LowpassFilter)
+		}
+	}
+}
+
+func TestDefaultsLowpassFilter(t *testing.T) {
+	sd, ok := Defaults("")[KeySyncDefaults].(SyncDefaults)
+	if !ok {
+		t.Fatalf("Defaults()[%s] is not a SyncDefaults", KeySyncDefaults)
+	}
+	if sd.LowpassFilter != syncband.Default {
+		t.Errorf("default lowpass_filter = %q, want %q", sd.LowpassFilter, syncband.Default)
+	}
+}
+
+// "" is accepted as the compiled default; every other value must be one of the
+// five names, and the rejection names all of them. Case is not normalised, so
+// "Current" is a typo the operator is told about rather than silently repaired.
+func TestValidateSyncLowpassFilter(t *testing.T) {
+	for _, name := range append([]string{""}, syncband.Names()...) {
+		p := validSyncDefaults()
+		p.LowpassFilter = name
+		if err := validateSync(&p); err != nil {
+			t.Errorf("validateSync rejected %q: %v", name, err)
+		}
+	}
+	allowed := "lowpass_filter must be one of " + strings.Join(syncband.Names(), ", ")
+	for _, name := range []string{"nope", "Current", "CURRENT", "highpass=f=4000", "current ", " current"} {
+		p := validSyncDefaults()
+		p.LowpassFilter = name
+		err := validateSync(&p)
+		if err == nil {
+			t.Errorf("validateSync accepted %q", name)
+			continue
+		}
+		if err.Error() != allowed {
+			t.Errorf("message for %q = %q, want %q", name, err.Error(), allowed)
+		}
+	}
+}
+
+// The served legacy section carries the field, and the PATCH of that exact
+// served object stores the materialised name without rewriting anything else.
+func TestSyncDefaultsLowpassFilterLegacyRow(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
+		KeySyncDefaults, legacySyncDefaults); err != nil {
+		t.Fatalf("insert legacy sync.defaults: %v", err)
+	}
+
+	served := mustGet(t, s, ctx, KeySyncDefaults)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(served, &fields); err != nil {
+		t.Fatalf("decode served section: %v (%s)", err, served)
+	}
+	if got := string(fields["lowpass_filter"]); got != `"`+syncband.Default+`"` {
+		t.Fatalf("served lowpass_filter = %s, want %q (%s)", got, syncband.Default, served)
+	}
+	if sd := decode[SyncDefaults](t, served); sd.LowpassFilter != syncband.Default || sd.CheckpointWindowSec != 150 {
+		t.Fatalf("served section lost a value: %+v", sd)
+	}
+
+	// The read must not rewrite the stored bytes.
+	var stored string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeySyncDefaults).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacySyncDefaults {
+		t.Errorf("Get rewrote the stored row:\n got %s\nwant %s", stored, legacySyncDefaults)
+	}
+
+	if err := s.Set(ctx, KeySyncDefaults, served); err != nil {
+		t.Fatalf("PATCH of the served legacy section: %v", err)
+	}
+	after := mustGet(t, s, ctx, KeySyncDefaults)
+	if got := decode[SyncDefaults](t, after).LowpassFilter; got != syncband.Default {
+		t.Fatalf("lowpass_filter after PATCH = %q, want %q (%s)", got, syncband.Default, after)
+	}
+	var rewritten map[string]json.RawMessage
+	if err := json.Unmarshal(after, &rewritten); err != nil {
+		t.Fatalf("decode rewritten row: %v", err)
+	}
+	if got := string(rewritten["lowpass_filter"]); got != `"`+syncband.Default+`"` {
+		t.Errorf("stored lowpass_filter = %s, want %q", got, syncband.Default)
+	}
+}
+
+// A direct row can carry a name the settings API never accepts (import, backup,
+// hand edit). The read repairs it to the shipped band so the control-less SPA
+// can save the section again; the stored bytes and the write-path refusal stay.
+func TestSyncDefaultsUnknownLowpassFilterServedAsDefault(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	stored := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
+		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
+		`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+		`"lowpass_filter":"nope"}`
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
+		KeySyncDefaults, stored); err != nil {
+		t.Fatalf("insert unknown sync.defaults: %v", err)
+	}
+
+	served := mustGet(t, s, ctx, KeySyncDefaults)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(served, &fields); err != nil {
+		t.Fatalf("decode served section: %v (%s)", err, served)
+	}
+	if got := string(fields["lowpass_filter"]); got != `"`+syncband.Default+`"` {
+		t.Fatalf("served lowpass_filter = %s, want %q (%s)", got, syncband.Default, served)
+	}
+	if got := decode[SyncDefaults](t, served).LowpassFilter; got != syncband.Default {
+		t.Fatalf("decoded lowpass_filter = %q, want %q", got, syncband.Default)
+	}
+
+	// The read must not rewrite the stored bytes.
+	var rawStored string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeySyncDefaults).Scan(&rawStored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if rawStored != stored {
+		t.Errorf("Get rewrote the stored row:\n got %s\nwant %s", rawStored, stored)
+	}
+
+	// The repaired section saves again; the unknown name is still refused on
+	// the write path.
+	if err := s.Set(ctx, KeySyncDefaults, served); err != nil {
+		t.Fatalf("PATCH of the repaired section: %v", err)
+	}
+	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(stored)); err == nil {
+		t.Error("Set accepted the unknown lowpass_filter directly")
+	} else if !strings.Contains(err.Error(), "lowpass_filter must be one of") {
+		t.Errorf("Set error %q does not carry the allowlist message", err)
+	}
+}
+
+// Every name round-trips through the store unchanged, so a later default swap
+// cannot silently rewrite an operator's explicit choice.
+func TestSyncDefaultsLowpassFilterRoundTrips(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	for _, name := range syncband.Names() {
+		body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
+			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
+			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"lowpass_filter":"` + name + `"}`
+		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
+			t.Fatalf("Set(%q): %v", name, err)
+		}
+		raw := mustGet(t, s, ctx, KeySyncDefaults)
+		if got := decode[SyncDefaults](t, raw).LowpassFilter; got != name {
+			t.Fatalf("stored lowpass_filter = %q, want %q (%s)", got, name, raw)
+		}
+	}
+}
+
+// A client that sends "" (or omits the key) must not leave the DB with a row
+// every later reader has to interpret: normalize materialises the default.
+func TestSetMaterialisesEmptyLowpassFilter(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	for _, body := range []string{
+		legacySyncDefaults,
+		`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
+			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
+			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"lowpass_filter":""}`,
+	} {
+		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
+			t.Fatalf("Set(%s): %v", body, err)
+		}
+		raw := mustGet(t, s, ctx, KeySyncDefaults)
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("decode stored row: %v (%s)", err, raw)
+		}
+		if got := string(fields["lowpass_filter"]); got != `"`+syncband.Default+`"` {
+			t.Errorf("stored lowpass_filter = %s, want %q (%s)", got, syncband.Default, raw)
+		}
+	}
+}
+
+// A typo and raw ffmpeg text are refused by the write path with the allowlist
+// in the message, and the stored row is left as it was.
+func TestSetRejectsUnknownLowpassFilter(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(legacySyncDefaults)); err != nil {
+		t.Fatalf("seed sync.defaults: %v", err)
+	}
+	for _, name := range []string{"nope", "Current", "highpass=f=4000"} {
+		body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
+			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
+			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"lowpass_filter":"` + name + `"}`
+		err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body))
+		if err == nil {
+			t.Errorf("Set accepted lowpass_filter=%q", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "lowpass_filter must be one of "+strings.Join(syncband.Names(), ", ")) {
+			t.Errorf("Set(%q) error %q does not name the allowed values", name, err)
+		}
+	}
+	if got := decode[SyncDefaults](t, mustGet(t, s, ctx, KeySyncDefaults)).LowpassFilter; got != syncband.Default {
+		t.Errorf("a rejected write changed lowpass_filter to %q", got)
 	}
 }
 

@@ -671,6 +671,8 @@ type DonorsFetchOptions = {
   policyError?: string
   /** The identify answer; a fixture can supply ids, evidence or an error envelope. */
   identify?: { body: unknown; status?: number }
+  /** Manual library-search items; `specials` is served when include_specials=1. */
+  librarySearch?: { default: unknown[]; specials: unknown[] }
   /** Status for the match route, so a test can model a refused pick. */
   matchStatus?: number
   /** The replacement preview; a fixture can model a refusal instead. */
@@ -747,7 +749,14 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       return jsonResponse({ settings: body.settings })
     }
     if (url.includes('/api/imports/search-library')) {
-      return jsonResponse({ items: libraryResults })
+      const includeSpecials =
+        new URL(url, 'http://localhost').searchParams.get('include_specials') === '1'
+      const items = options.librarySearch
+        ? includeSpecials
+          ? options.librarySearch.specials
+          : options.librarySearch.default
+        : libraryResults
+      return jsonResponse({ items })
     }
     if (url.includes('/api/queue/3/identify') || url.includes('/api/queue/4/identify')) {
       const answer = options.identify
@@ -937,6 +946,56 @@ describe('donor page states, tracks and explicit approval', () => {
     )
     await user.click(searchHit)
     await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(2))
+  })
+
+  // #304: Season-0 specials stay out of the window until the operator asks.
+  it('include specials is unchecked by default and requests specials only when ticked', async () => {
+    const s01e01 = {
+      id: 41,
+      title: 'Kraina Lodu',
+      year: 2013,
+      media_type: 'episode',
+      season_number: 1,
+      episode_number: 1,
+      original_language_iso2: 'en',
+    }
+    const s01e02 = { ...s01e01, id: 42, episode_number: 2 }
+    const s00e07 = { ...s01e01, id: 43, season_number: 0, episode_number: 7 }
+    const fetchMock = donorsFetch({
+      files: [notIdentifiedFile],
+      librarySearch: { default: [s01e01, s01e02], specials: [s01e01, s01e02, s00e07] },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    const toggle = within(row).getByTestId('include-specials')
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toHaveAttribute('aria-label', 'Include specials')
+
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'kraina')
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/imports/search-library', 'GET').length).toBeGreaterThan(0),
+    )
+    const first = calls(fetchMock, '/api/imports/search-library', 'GET')[0]
+    expect(
+      new URL(String(first?.[0]), 'http://localhost').searchParams.has('include_specials'),
+    ).toBe(false)
+
+    const normal = await within(row).findByRole('button', { name: /S01E01/ })
+    expect(within(row).queryByRole('button', { name: /S00E07/ })).not.toBeInTheDocument()
+
+    await user.click(toggle)
+    await waitFor(() => {
+      const requests = calls(fetchMock, '/api/imports/search-library', 'GET')
+      const last = requests[requests.length - 1]
+      expect(
+        new URL(String(last?.[0]), 'http://localhost').searchParams.get('include_specials'),
+      ).toBe('1')
+    })
+    const special = await within(row).findByRole('button', { name: /S00E07/ })
+    expect(normal.compareDocumentPosition(special) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('seeds the track selection from the tracks a manual match brings in', async () => {

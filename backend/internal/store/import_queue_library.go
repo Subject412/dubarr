@@ -116,17 +116,25 @@ func splitLibrarySearchCoordinate(q string) (title string, coord *libraryCoordin
 // hidden one; a malformed token stays title text like any other spelling.
 // Media kind is not narrowed: the search returns whatever the mirror holds.
 //
+// Season-0 specials are excluded unless includeSpecials is true (#304): a
+// series with many specials would otherwise fill the cap and hide its normal
+// episodes. The exclusion is uniform, even for an explicit S00Exx query; the
+// operator ticks Include specials to see them. A NULL season is a movie, not a
+// special, and always survives. When included, specials sort after every
+// normal episode/movie: the CASE key is inert when the filter already removed
+// them, so the order is one rule whether or not the flag is set.
+//
 // LIKE wildcards in q are escaped: a literal "%" is matched as text, never as
 // "everything". An empty/blank query returns no rows instead of the whole
 // library.
-func (s *Store) ListLibrarySearch(ctx context.Context, q string) ([]LibrarySearchItem, error) {
+func (s *Store) ListLibrarySearch(ctx context.Context, q string, includeSpecials bool) ([]LibrarySearchItem, error) {
 	term := strings.TrimSpace(q)
 	if term == "" {
 		return []LibrarySearchItem{}, nil
 	}
 	title, coord, _ := splitLibrarySearchCoordinate(term)
-	predicates := make([]string, 0, 2)
-	args := make([]any, 0, 3)
+	predicates := make([]string, 0, 3)
+	args := make([]any, 0, 4)
 	if title != "" {
 		predicates = append(predicates, "title LIKE ?"+likeEscapeSQL)
 		args = append(args, likeContainsPattern(title))
@@ -134,6 +142,9 @@ func (s *Store) ListLibrarySearch(ctx context.Context, q string) ([]LibrarySearc
 	if coord != nil {
 		predicates = append(predicates, "season_number = ? AND episode_number = ?")
 		args = append(args, coord.season, coord.episode)
+	}
+	if !includeSpecials {
+		predicates = append(predicates, "(season_number IS NULL OR season_number <> 0)")
 	}
 	if len(predicates) == 0 {
 		return []LibrarySearchItem{}, nil
@@ -144,7 +155,8 @@ func (s *Store) ListLibrarySearch(ctx context.Context, q string) ([]LibrarySearc
 		       COALESCE(original_language_iso2, '')
 		FROM arr_library_cache
 		WHERE `+strings.Join(predicates, " AND ")+`
-		ORDER BY title COLLATE NOCASE, year, season_number, episode_number, id
+		ORDER BY CASE WHEN season_number = 0 THEN 1 ELSE 0 END,
+		         title COLLATE NOCASE, year, season_number, episode_number, id
 		LIMIT ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: search library: %w", err)

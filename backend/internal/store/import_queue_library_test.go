@@ -50,7 +50,7 @@ func TestListLibrarySearchMatchesTitleSubstring(t *testing.T) {
 	ctx := context.Background()
 	ids := libraryFixture(t, s, ctx, "Kraina Lodu", "Shrek", "Lodowy Król")
 
-	got, err := s.ListLibrarySearch(ctx, "lod")
+	got, err := s.ListLibrarySearch(ctx, "lod", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestListLibrarySearchMatchesTitleSubstring(t *testing.T) {
 		t.Errorf("result metadata = %+v", got[0])
 	}
 
-	none, err := s.ListLibrarySearch(ctx, "no such title")
+	none, err := s.ListLibrarySearch(ctx, "no such title", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch miss: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestListLibrarySearchMatchesTitleSubstring(t *testing.T) {
 		t.Errorf("miss results = %+v, want none", none)
 	}
 
-	empty, err := s.ListLibrarySearch(ctx, "   ")
+	empty, err := s.ListLibrarySearch(ctx, "   ", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch empty: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestListLibrarySearchEscapesLikeWildcards(t *testing.T) {
 	ctx := context.Background()
 	libraryFixture(t, s, ctx, "100% Wolf", "Kraina Lodu")
 
-	got, err := s.ListLibrarySearch(ctx, "0%")
+	got, err := s.ListLibrarySearch(ctx, "0%", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestListLibrarySearchLimitsToTwenty(t *testing.T) {
 	}
 	libraryFixture(t, s, ctx, titles...)
 
-	got, err := s.ListLibrarySearch(ctx, "match")
+	got, err := s.ListLibrarySearch(ctx, "match", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestListLibrarySearchQualifiesWithSeasonEpisode(t *testing.T) {
 	ids := episodeSearchFixture(t, s, ctx, rows...)
 	want := ids[len(ids)-1]
 
-	all, err := s.ListLibrarySearch(ctx, "Show")
+	all, err := s.ListLibrarySearch(ctx, "Show", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(title only): %v", err)
 	}
@@ -193,7 +193,7 @@ func TestListLibrarySearchQualifiesWithSeasonEpisode(t *testing.T) {
 	}
 
 	for _, q := range []string{"Show S02E05", "Show s2e5", "show S02E05", "Show  S2E05"} {
-		got, err := s.ListLibrarySearch(ctx, q)
+		got, err := s.ListLibrarySearch(ctx, q, false)
 		if err != nil {
 			t.Fatalf("ListLibrarySearch(%q): %v", q, err)
 		}
@@ -220,7 +220,7 @@ func TestListLibrarySearchByCoordinateAlone(t *testing.T) {
 	)
 	specials, target := ids[0], ids[1]
 
-	got, err := s.ListLibrarySearch(ctx, "S01E02")
+	got, err := s.ListLibrarySearch(ctx, "S01E02", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(S01E02): %v", err)
 	}
@@ -228,7 +228,7 @@ func TestListLibrarySearchByCoordinateAlone(t *testing.T) {
 		t.Fatalf("coordinate-only results = %+v, want just the S01E02 row %d", got, target)
 	}
 
-	got, err = s.ListLibrarySearch(ctx, "Show S01E02")
+	got, err = s.ListLibrarySearch(ctx, "Show S01E02", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(Show S01E02): %v", err)
 	}
@@ -253,7 +253,10 @@ func TestListLibrarySearchMalformedCoordinateStaysTitle(t *testing.T) {
 	)
 	literal := ids[1]
 
-	got, err := s.ListLibrarySearch(ctx, "Show S01E")
+	// The literal-title row is a season-0 special, so this parsing test asks for
+	// specials to keep proving "S01E" stays title text rather than being
+	// filtered out by the #304 default.
+	got, err := s.ListLibrarySearch(ctx, "Show S01E", true)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(Show S01E): %v", err)
 	}
@@ -279,7 +282,7 @@ func TestListLibrarySearchAcceptsPastedCoordinate(t *testing.T) {
 	)
 	welded, release := ids[0], ids[2]
 
-	got, err := s.ListLibrarySearch(ctx, "WinnieS01E01")
+	got, err := s.ListLibrarySearch(ctx, "WinnieS01E01", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(WinnieS01E01): %v", err)
 	}
@@ -287,7 +290,7 @@ func TestListLibrarySearchAcceptsPastedCoordinate(t *testing.T) {
 		t.Fatalf("welded-token results = %+v, want just the S01E01 row %d", got, welded)
 	}
 
-	got, err = s.ListLibrarySearch(ctx, "Show.S01E02.1080p")
+	got, err = s.ListLibrarySearch(ctx, "Show.S01E02.1080p", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(Show.S01E02.1080p): %v", err)
 	}
@@ -297,12 +300,146 @@ func TestListLibrarySearchAcceptsPastedCoordinate(t *testing.T) {
 
 	// A token followed by more word characters is not a coordinate: "S01E01x"
 	// is searched as title text, so it must not surface the S01E01 row.
-	got, err = s.ListLibrarySearch(ctx, "S01E01x")
+	got, err = s.ListLibrarySearch(ctx, "S01E01x", false)
 	if err != nil {
 		t.Fatalf("ListLibrarySearch(S01E01x): %v", err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("welded-tail results = %+v, want none (title text, not a filter)", got)
+	}
+}
+
+// specialsAndNormalFixture seeds 20 Season-0 specials followed by three Season-1
+// episodes, all under "Show", and returns the ids: specials first, then the
+// normal episodes.
+func specialsAndNormalFixture(t *testing.T, s *Store, ctx context.Context) ([]int64, []int64) {
+	t.Helper()
+	rows := make([]searchEpisodeRow, 0, 23)
+	for i := 1; i <= 20; i++ {
+		rows = append(rows, searchEpisodeRow{title: "Show", season: 0, episode: i})
+	}
+	for i := 1; i <= 3; i++ {
+		rows = append(rows, searchEpisodeRow{title: "Show", season: 1, episode: i})
+	}
+	ids := episodeSearchFixture(t, s, ctx, rows...)
+	return ids[:20], ids[20:]
+}
+
+// TestListLibrarySearchExcludesSpecialsByDefault pins #304: the 20-row window
+// must not be filled by Season-0 specials, so the title's S01 rows stay findable.
+func TestListLibrarySearchExcludesSpecialsByDefault(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	_, normal := specialsAndNormalFixture(t, s, ctx)
+
+	got, err := s.ListLibrarySearch(ctx, "Show", false)
+	if err != nil {
+		t.Fatalf("ListLibrarySearch: %v", err)
+	}
+	if len(got) != len(normal) {
+		t.Fatalf("results = %d, want the %d S01 rows: %+v", len(got), len(normal), got)
+	}
+	for i, want := range normal {
+		if got[i].ID != want {
+			t.Errorf("result %d = %d, want S01 row %d", i, got[i].ID, want)
+		}
+	}
+	for _, item := range got {
+		if item.SeasonNumber != nil && *item.SeasonNumber == 0 {
+			t.Errorf("default search returned a special: %+v", item)
+		}
+	}
+}
+
+// TestListLibrarySearchIncludesSpecialsAndOrdersNormalFirst pins that the
+// toggle surfaces specials after every normal episode, still capped at 20.
+func TestListLibrarySearchIncludesSpecialsAndOrdersNormalFirst(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	specials, normal := specialsAndNormalFixture(t, s, ctx)
+
+	got, err := s.ListLibrarySearch(ctx, "Show", true)
+	if err != nil {
+		t.Fatalf("ListLibrarySearch: %v", err)
+	}
+	if len(got) != LibrarySearchLimit {
+		t.Fatalf("results = %d, want the %d-row cap", len(got), LibrarySearchLimit)
+	}
+	for i, want := range normal {
+		if got[i].ID != want {
+			t.Errorf("result %d = %d, want S01 row %d", i, got[i].ID, want)
+		}
+	}
+	for i := len(normal); i < len(got); i++ {
+		item := got[i]
+		if item.SeasonNumber == nil || *item.SeasonNumber != 0 {
+			t.Errorf("result %d = %+v, want a special after the normal rows", i, item)
+			continue
+		}
+		if item.ID != specials[i-len(normal)] {
+			t.Errorf("result %d = %d, want special id %d", i, item.ID, specials[i-len(normal)])
+		}
+	}
+}
+
+// TestListLibrarySearchSpecialsFilterLeavesMovies pins that a NULL season is not
+// zero: movies survive the default filter.
+func TestListLibrarySearchSpecialsFilterLeavesMovies(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	id := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
+
+	got, err := s.ListLibrarySearch(ctx, "Kraina", false)
+	if err != nil {
+		t.Fatalf("ListLibrarySearch: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != id || got[0].SeasonNumber != nil {
+		t.Fatalf("movie results = %+v, want just the NULL-season movie %d", got, id)
+	}
+}
+
+// TestListLibrarySearchCoordinateOnASpecialNeedsTheToggle pins that the default
+// exclusion is uniform: an explicit S00Exx query is empty until the operator
+// ticks Include specials.
+func TestListLibrarySearchCoordinateOnASpecialNeedsTheToggle(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	ids := episodeSearchFixture(t, s, ctx,
+		searchEpisodeRow{title: "Show", season: 0, episode: 2},
+		searchEpisodeRow{title: "Show", season: 1, episode: 1},
+	)
+	special := ids[0]
+
+	got, err := s.ListLibrarySearch(ctx, "S00E02", false)
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(S00E02): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("default S00E02 results = %+v, want none", got)
+	}
+
+	got, err = s.ListLibrarySearch(ctx, "S00E02", true)
+	if err != nil {
+		t.Fatalf("ListLibrarySearch(S00E02, specials): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != special {
+		t.Fatalf("toggled S00E02 results = %+v, want the special %d", got, special)
 	}
 }
 

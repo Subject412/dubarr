@@ -1938,8 +1938,12 @@ export const api = {
       .join('&')
     return request<WatchFilesResponse>(`/api/watch/files${query ? `?${query}` : ''}`)
   },
-  searchLibrary: (q: string) =>
-    request<LibrarySearchResponse>(`/api/imports/search-library?q=${encodeURIComponent(q)}`),
+  searchLibrary: (q: string, includeSpecials = false) =>
+    request<LibrarySearchResponse>(
+      `/api/imports/search-library?q=${encodeURIComponent(q)}${
+        includeSpecials ? '&include_specials=1' : ''
+      }`,
+    ),
   /** Radarr as one flat, server-paged list. */
   libraryMovies: (query: LibraryHierarchyQuery = {}) =>
     request<LibraryPagedResponse<LibraryMovieResource>>(

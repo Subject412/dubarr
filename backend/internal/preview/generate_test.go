@@ -351,7 +351,7 @@ func TestGenerateArgsUseTheWindowAndMargins(t *testing.T) {
 		}
 		for _, want := range []string{
 			"-ss " + startSec, "-t 360.000", "-map 0:" + strconv.Itoa(idx),
-			"-vn", "-c:a aac", "-b:a 128k", "+faststart",
+			"-vn", "-c:a aac", "-b:a 192k", "-ac 2", "+faststart",
 		} {
 			if !strings.Contains(call, want) {
 				t.Errorf("target-%d argv missing %q:\n%s", idx, want, call)
@@ -368,7 +368,7 @@ func TestGenerateArgsUseTheWindowAndMargins(t *testing.T) {
 	sampleStart := mf.WindowStartMS - mf.DonorLeadMS
 	for _, want := range []string{
 		"-ss " + seconds(float64(sampleStart)/1000), "-t 740.000",
-		"-map 0:a:0", "-c:a aac", "-b:a 128k",
+		"-map 0:a:0", "-c:a aac", "-b:a 192k", "-ac 2",
 	} {
 		if !strings.Contains(donor, want) {
 			t.Errorf("donor argv missing %q:\n%s", want, donor)

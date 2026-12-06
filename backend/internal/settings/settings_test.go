@@ -120,6 +120,10 @@ func TestSeedDefaults(t *testing.T) {
 	if so.PollIntervalSec != DefaultArrPollIntervalSec || !so.HideUnmonitoredEpisodes {
 		t.Errorf("arr.sonarr.options = %+v", so)
 	}
+	vo := decode[VaultOptions](t, all[KeyVaultOptions])
+	if vo.CompressReferences {
+		t.Errorf("vault.options = %+v, want compress_references false", vo)
+	}
 }
 
 // TestArrProductOptionsDefaultsHideAndPoll pins the shipped shape of the two
@@ -1182,8 +1186,10 @@ func TestExportWhitelistsKnownKeys(t *testing.T) {
 			t.Errorf("export included non-section key %q", key)
 		}
 	}
-	if _, ok := exp.Settings[KeyMuxOptions]; !ok {
-		t.Error("export dropped a whitelisted section")
+	for _, key := range []string{KeyMuxOptions, KeyVaultOptions} {
+		if _, ok := exp.Settings[key]; !ok {
+			t.Errorf("export dropped whitelisted section %q", key)
+		}
 	}
 }
 
@@ -3789,6 +3795,39 @@ func TestVaultNamingRoundTrip(t *testing.T) {
 	}
 	if got.EpisodeTemplate != DefaultEpisodeTemplate {
 		t.Fatalf("episode_template = %q", got.EpisodeTemplate)
+	}
+}
+
+// TestVaultOptionsRoundTrip pins the opt-in compression toggle: it seeds false,
+// a save of true is served back, and the section stays strict (an unknown field
+// and a non-bool value are refused, leaving the row untouched).
+func TestVaultOptionsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if got := decode[VaultOptions](t, mustGet(t, s, ctx, KeyVaultOptions)); got.CompressReferences {
+		t.Fatalf("seeded compress_references = true, want false")
+	}
+
+	if err := s.Set(ctx, KeyVaultOptions, json.RawMessage(`{"compress_references":true}`)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if got := decode[VaultOptions](t, mustGet(t, s, ctx, KeyVaultOptions)); !got.CompressReferences {
+		t.Fatal("served compress_references = false after setting it true")
+	}
+
+	for _, bad := range []string{
+		`{"compress_references":true,"quality":"opus"}`,
+		`{"compress_references":"yes"}`,
+	} {
+		if err := s.Set(ctx, KeyVaultOptions, json.RawMessage(bad)); err == nil {
+			t.Errorf("Set(%s) accepted an invalid section", bad)
+		}
+	}
+	if got := decode[VaultOptions](t, mustGet(t, s, ctx, KeyVaultOptions)); !got.CompressReferences {
+		t.Fatal("a refused write changed the stored value")
 	}
 }
 

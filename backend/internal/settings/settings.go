@@ -16,6 +16,7 @@
 //	arr.sonarr.options Sonarr poll cadence and hide-unmonitored-episodes toggle
 //	arr.connections    Radarr/Sonarr instances (API keys live in internal/secrets)
 //	vault.naming       arr-style vault file name patterns
+//	vault.options      reference-only track compression (opt-in, default off)
 //
 // mux/watch/arr sections are an extension of the original key list: the spec
 // only names the first five, but the settled defaults for the mux output mode,
@@ -71,6 +72,7 @@ const (
 	KeyArrConnections   = "arr.connections"
 	KeyAudioOptions     = "audio.options"
 	KeyVaultNaming      = "vault.naming"
+	KeyVaultOptions     = "vault.options"
 )
 
 // KeyImportsOptions was the donor-pattern section. It is retired: donor
@@ -92,7 +94,7 @@ var knownKeys = []string{
 	KeyStoragePaths, KeyLanguagesPolicy, KeyTargetTagFilter, KeySyncDefaults,
 	KeySyncStrategy, KeySecurityOptions, KeyMuxOptions, KeyWatchOptions,
 	KeyArrRadarrOptions, KeyArrSonarrOptions, KeyArrConnections,
-	KeyAudioOptions, KeyVaultNaming,
+	KeyAudioOptions, KeyVaultNaming, KeyVaultOptions,
 }
 
 // KnownKeys returns the writable section keys in stable order.
@@ -610,6 +612,17 @@ type VaultNaming struct {
 	EpisodeTemplate string `json:"episode_template"`
 }
 
+// VaultOptions is the vault.options section.
+//
+// CompressReferences decides whether a reference-only track — a language kept
+// only for sync timing, never a mux source — is encoded once, at ingest, to
+// Opus. It defaults to false and applies to new ingests only: an existing vault
+// track is never rewritten, so turning it on cannot change a single archived
+// file or digest.
+type VaultOptions struct {
+	CompressReferences bool `json:"compress_references"`
+}
+
 // UnmarshalJSON refuses the retired season_folder by name before the strict
 // decode: the vault folder now follows the arr library, whose path already
 // carries "Season 01", so a second knob could only disagree with it.
@@ -751,6 +764,9 @@ func Defaults(dataDir string) map[string]any {
 		KeyVaultNaming: VaultNaming{
 			MovieTemplate:   DefaultMovieTemplate,
 			EpisodeTemplate: DefaultEpisodeTemplate,
+		},
+		KeyVaultOptions: VaultOptions{
+			CompressReferences: false,
 		},
 	}
 }
@@ -1661,6 +1677,10 @@ func normalize(key string, raw json.RawMessage) (string, error) {
 		if err == nil {
 			err = validateVaultNaming(&p)
 		}
+		v = p
+	case KeyVaultOptions:
+		var p VaultOptions
+		err = strict(raw, &p)
 		v = p
 	}
 	if err != nil {

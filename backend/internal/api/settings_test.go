@@ -250,6 +250,48 @@ func TestSettingsPutWatchProcessModeRoundtrip(t *testing.T) {
 	}
 }
 
+// TestSettingsPutVaultOptionsRoundtrip is the HTTP half of the reference
+// compression toggle: the section is served with the opt-in field, a PUT of
+// true round-trips, and the strict decoder refuses an unknown field.
+func TestSettingsPutVaultOptionsRoundtrip(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	env := h.getSettings()
+	var vo settings.VaultOptions
+	if err := json.Unmarshal(env.Settings[settings.KeyVaultOptions], &vo); err != nil {
+		t.Fatalf("decode vault.options: %v", err)
+	}
+	if vo.CompressReferences {
+		t.Fatal("served compress_references = true on a fresh install")
+	}
+
+	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{
+			settings.KeyVaultOptions: map[string]any{"compress_references": true},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT vault.options = %d: %s", code, body)
+	}
+	env = h.getSettings()
+	if err := json.Unmarshal(env.Settings[settings.KeyVaultOptions], &vo); err != nil {
+		t.Fatalf("decode vault.options: %v", err)
+	}
+	if !vo.CompressReferences {
+		t.Fatal("PUT not persisted: compress_references = false")
+	}
+
+	code, _ = h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{
+			settings.KeyVaultOptions: map[string]any{"compress_references": true, "quality": "opus"},
+		},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT vault.options with an unknown field = %d, want 400", code)
+	}
+}
+
 // TestSettingsPutLanguagesPolicyRoundtrip is the HTTP half of the three-group
 // policy: the card PUTs the complete section, it round-trips, switching a value
 // is an ordinary save, and a client still sending the retired names is refused

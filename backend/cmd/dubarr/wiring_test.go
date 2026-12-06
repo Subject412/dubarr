@@ -1895,6 +1895,79 @@ func TestHookArchivesReferenceRowWithRole(t *testing.T) {
 	}
 }
 
+// TestVaultHookRefusesReferenceMuxTarget is P4 at the composition root: the
+// archived row the hook resolved as the mux target is reference-only, so the
+// birth fails the queue row loudly and no sync job exists.
+func TestVaultHookRefusesReferenceMuxTarget(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL+EN.mkv")
+	job := r.job(store.ImportTrackSelection{
+		StreamIndex: 0, LangISO2: "eng", TrackRole: store.TrackRoleReference, Mux: true,
+	})
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 0, Language: "eng", Variant: "standard",
+		Path:               r.stage(t, "donor.en.mka", "english reference"),
+		Role:               store.TrackRoleReference,
+		SourceCodec:        "flac",
+		SourceChannelCount: 8,
+		Codec:              "opus", Channels: "2.0", ChannelCount: 2,
+		SampleRate: 48000, Duration: time.Second,
+	}}
+	err := r.hook(r.ctx, job, tracks)
+	if err == nil {
+		t.Fatal("vault hook returned nil, want the reference-only mux refusal")
+	}
+	for _, want := range []string{
+		fmt.Sprintf("birth sync job for queue row %d", job.ID),
+		"is reference-only and cannot be a mux source",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+	var jobs int
+	if err := r.st.DB.QueryRowContext(r.ctx, `SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want none for a refused mux target", jobs)
+	}
+}
+
+// TestVaultHookArchivesReferenceWithoutMux pins the archive-only path: a
+// reference-only approval (Mux=false) archives the row and returns nil.
+func TestVaultHookArchivesReferenceWithoutMux(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL+EN.mkv")
+	job := r.job(store.ImportTrackSelection{
+		StreamIndex: 0, LangISO2: "eng", TrackRole: store.TrackRoleReference, Mux: false,
+	})
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 0, Language: "eng", Variant: "standard",
+		Path:               r.stage(t, "donor.en.mka", "english reference"),
+		Role:               store.TrackRoleReference,
+		SourceCodec:        "flac",
+		SourceChannelCount: 8,
+		Codec:              "opus", Channels: "2.0", ChannelCount: 2,
+		SampleRate: 48000, Duration: time.Second,
+	}}
+	if err := r.hook(r.ctx, job, tracks); err != nil {
+		t.Fatalf("vault hook: %v", err)
+	}
+	var role string
+	if err := r.st.DB.QueryRowContext(r.ctx, `SELECT track_role FROM audio_tracks`).Scan(&role); err != nil {
+		t.Fatalf("read the archived reference row: %v", err)
+	}
+	if role != string(store.TrackRoleReference) {
+		t.Errorf("track_role = %q, want %q", role, store.TrackRoleReference)
+	}
+	var jobs int
+	if err := r.st.DB.QueryRowContext(r.ctx, `SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want none for an archive-only approval", jobs)
+	}
+}
+
 // TestVaultHookSupersedesTheSetWhenTheFirstWriteFails pins the cleanup path:
 // a set created for an extraction whose first archive write fails is
 // superseded instead of being left empty and active.

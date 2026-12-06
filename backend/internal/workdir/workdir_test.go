@@ -111,6 +111,13 @@ func writeVaultFile(t *testing.T, vaultDir, name, data string) (string, string) 
 // recordTrack seeds a vault_media row and returns the audio_tracks id.
 func recordTrack(t *testing.T, s *store.Store, ctx context.Context, path, digest string) int64 {
 	t.Helper()
+	return recordTrackRole(t, s, ctx, path, digest, "")
+}
+
+// recordTrackRole is recordTrack with an explicit role; the zero role archives
+// as archival.
+func recordTrackRole(t *testing.T, s *store.Store, ctx context.Context, path, digest string, role store.TrackRole) int64 {
+	t.Helper()
 	mediaID, err := s.EnsureVaultMedia(ctx, store.VaultMediaRecord{
 		MediaType:  "movie",
 		Title:      "Fixture",
@@ -131,6 +138,7 @@ func recordTrack(t *testing.T, s *store.Store, ctx context.Context, path, digest
 		Codec:        "eac3",
 		Channels:     "5.1",
 		ChannelCount: 6,
+		TrackRole:    role,
 	})
 	if err != nil {
 		t.Fatalf("RecordVaultTrack: %v", err)
@@ -241,6 +249,71 @@ func TestStageCopiesAndVerifiesTracks(t *testing.T) {
 	}
 	if err := f.stager.Cleanup(42); err != nil {
 		t.Fatalf("second Cleanup = %v, want nil", err)
+	}
+	assertVaultUnchanged(t, before, snapshotVault(t, f.vaultDir))
+}
+
+// TestStageRefusesReferenceAsTarget is P4 at staging: a job already queued with
+// a reference-only row as its mux source fails here, as a failed job, instead of
+// reaching the mux. The job directory is wiped like every other stage failure.
+func TestStageRefusesReferenceAsTarget(t *testing.T) {
+	f := newFixture(t)
+	path, digest := writeVaultFile(t, f.vaultDir, "Movie (2001).en.mka", "reference-bytes")
+	id := recordTrackRole(t, f.store, f.ctx, path, digest, store.TrackRoleReference)
+
+	before := snapshotVault(t, f.vaultDir)
+	_, err := f.stager.Stage(f.ctx, Job{ID: 13, TargetTrackID: id})
+	if !errors.Is(err, ErrReferenceTrack) {
+		t.Fatalf("Stage error = %v, want ErrReferenceTrack", err)
+	}
+	for _, want := range []string{strconv.FormatInt(id, 10), "en"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+	if _, err := os.Stat(jobDir(f.workDir, 13)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed staging was not wiped: %v", err)
+	}
+	assertVaultUnchanged(t, before, snapshotVault(t, f.vaultDir))
+}
+
+// TestStageAcceptsReferenceAsRef is the required twin: correlation is exactly
+// what a reference-only row is kept for, so it stages as a ref with today's
+// checksum, .mka and path checks.
+func TestStageAcceptsReferenceAsRef(t *testing.T) {
+	f := newFixture(t)
+	targetPath, targetSHA := writeVaultFile(t, f.vaultDir, "Movie (2001).pl.mka", "target-audio-bytes")
+	refPath, refSHA := writeVaultFile(t, f.vaultDir, "Movie (2001).en.mka", "reference-bytes")
+	targetID := recordTrack(t, f.store, f.ctx, targetPath, targetSHA)
+	refID := recordTrackRole(t, f.store, f.ctx, refPath, refSHA, store.TrackRoleReference)
+
+	before := snapshotVault(t, f.vaultDir)
+	staging, err := f.stager.Stage(f.ctx, Job{ID: 14, TargetTrackID: targetID, ReferenceTrackIDs: []int64{refID}})
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if len(staging.References) != 1 {
+		t.Fatalf("references = %d, want 1", len(staging.References))
+	}
+	for _, tc := range []struct {
+		name string
+		got  StagedTrack
+		sha  string
+		data string
+	}{
+		{"target", staging.Target, targetSHA, "target-audio-bytes"},
+		{"reference", staging.References[0], refSHA, "reference-bytes"},
+	} {
+		if tc.got.SHA256 != tc.sha {
+			t.Errorf("%s sha = %q, want %q", tc.name, tc.got.SHA256, tc.sha)
+		}
+		data, err := os.ReadFile(tc.got.Path)
+		if err != nil {
+			t.Fatalf("read staged %s: %v", tc.name, err)
+		}
+		if string(data) != tc.data {
+			t.Errorf("%s staged bytes = %q, want %q", tc.name, data, tc.data)
+		}
 	}
 	assertVaultUnchanged(t, before, snapshotVault(t, f.vaultDir))
 }

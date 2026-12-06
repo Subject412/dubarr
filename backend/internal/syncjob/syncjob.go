@@ -45,6 +45,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	"github.com/Subject412/dubarr/backend/internal/sync"
+	"github.com/Subject412/dubarr/backend/internal/syncband"
 )
 
 // Public status vocabulary of GET /api/sync/jobs (PLAN.md M4-6, #48). The
@@ -888,6 +889,7 @@ func (s *Service) runAnalysis(ctx context.Context, rec store.SyncJobRecord) (ana
 			targetStream: in.pair.Target.Index,
 			donorPath:    in.donorPath,
 			filter:       in.filter,
+			filterName:   in.filterName,
 			targetWAV:    filepath.Join(in.staging.Dir, "target.wav"),
 			donorWAV:     filepath.Join(in.staging.Dir, "donor.wav"),
 		},
@@ -928,12 +930,16 @@ func (s *Service) newRunSlicer(jr jobRun) *windowSlicer {
 
 // analysisDecode is one job's decode inputs: the two analysis inputs, their
 // streams and band filter, and the two WAV paths the whole-track path writes.
+// filterName is the syncband entry filter came from, carried only so a
+// low-pass report can echo the band without parsing ffmpeg text; the decode
+// itself takes the expression alone.
 type analysisDecode struct {
 	ffmpeg       string
 	targetPath   string
 	targetStream int
 	donorPath    string
 	filter       string
+	filterName   string
 	targetWAV    string
 	donorWAV     string
 }
@@ -954,6 +960,18 @@ type jobRun struct {
 	wholeSec float64
 	req      analyze.Request
 	decode   analysisDecode
+}
+
+// labeledReport records the selected low-pass band on a report, and only for
+// the cross-language fallback: a same-language report ran the fixed speech band
+// and has no selectable band to name. The label comes from the decode both
+// analysis paths shared, so a windowed report and a whole-track report describe
+// the same band.
+func (jr jobRun) labeledReport(report analyze.Report) analyze.Report {
+	if report.SyncMethod == reflang.LowpassFallback {
+		report.LowpassFilter = jr.decode.filterName
+	}
+	return report
 }
 
 // Why a job did not request the windowed path. The first three are the mode
@@ -1211,7 +1229,7 @@ func (s *Service) runWhole(ctx context.Context, engine analyze.Engine, jr jobRun
 		return analysisRun{}, err
 	}
 	return analysisRun{
-		Report:     report,
+		Report:     jr.labeledReport(report),
 		Source:     analyze.AnalysisSourceFull,
 		DecodedSec: jr.wholeSec + prober.DecodedSeconds(),
 	}, nil
@@ -1253,6 +1271,7 @@ func (s *Service) runWindowed(ctx context.Context, engine analyze.Engine, jr job
 			fmt.Sprintf("%d-%s", failures, windowCause(err)))
 	}
 
+	report = jr.labeledReport(report)
 	windows := windowsFromReport(report)
 	suspects := analyze.Suspects(windows, report.OffsetsMS, report.Qualities, maxLagMS(windows))
 	switch {
@@ -1654,15 +1673,22 @@ func (s *Service) configuredVaultDir(ctx context.Context) string {
 	return s.storagePaths(ctx).VaultDir
 }
 
-func (s *Service) analysisPolicy(ctx context.Context) (reflang.Languages, analyze.Config) {
-	policy := reflang.Languages{}
-	cfg := analyze.DefaultConfig()
+// analysisPolicy is the one settings snapshot a job's analysis needs: the
+// reference-language policy, the analyzer config, and the cross-language
+// low-pass band as its syncband name and ffmpeg expression. The band is
+// resolved from the same sync.defaults read as cfg, so the two cannot describe
+// different rows; a nil settings service, an unreadable row or a name outside
+// the allowlist all leave the shipped default, never an unknown expression.
+func (s *Service) analysisPolicy(ctx context.Context) (policy reflang.Languages, cfg analyze.Config, lowpassName, lowpassExpr string) {
+	cfg = analyze.DefaultConfig()
 	// The shipped strategy is the default until a row says otherwise, so a job
 	// with no settings service (or an unreadable row) still runs the 0.4.0
 	// pipeline.
 	cfg.Strategy = analyze.DefaultStrategy()
+	lowpassName = syncband.Default
+	lowpassExpr, _ = syncband.Expr(lowpassName)
 	if s.settings == nil {
-		return policy, cfg
+		return policy, cfg, lowpassName, lowpassExpr
 	}
 	if raw, ok, err := s.settings.Get(ctx, settings.KeyLanguagesPolicy); err == nil && ok {
 		var lp settings.LanguagesPolicy
@@ -1707,7 +1733,19 @@ func (s *Service) analysisPolicy(ctx context.Context) (reflang.Languages, analyz
 			default:
 				cfg.AnalysisSource = settings.DefaultAnalysisSource
 			}
+			// Same defence in depth for the band: a present empty value is the
+			// compiled default, and an unknown name (which validation forbids)
+			// is resolved below rather than handed to ffmpeg.
+			if sd.LowpassFilter != "" {
+				lowpassName = sd.LowpassFilter
+			}
 		}
+	}
+	if expr, ok := syncband.Expr(lowpassName); ok {
+		lowpassExpr = expr
+	} else {
+		lowpassName = syncband.Default
+		lowpassExpr, _ = syncband.Expr(lowpassName)
 	}
 	if raw, ok, err := s.settings.Get(ctx, settings.KeySyncStrategy); err == nil && ok {
 		var so settings.StrategyOptions
@@ -1715,7 +1753,7 @@ func (s *Service) analysisPolicy(ctx context.Context) (reflang.Languages, analyz
 			cfg.Strategy = sanitizeStrategy(analyze.Strategy(so))
 		}
 	}
-	return policy, cfg
+	return policy, cfg, lowpassName, lowpassExpr
 }
 
 // enginesFor registers every technique this build can actually run, by id: the
@@ -1812,11 +1850,13 @@ func (s *Service) resolveFFmpeg() (string, error) {
 	return path, nil
 }
 
-// analysisFilter shapes the correlation band: speech for a same-language
-// pair, a 30-200 Hz low-pass for the cross-language fallback.
-func analysisFilter(method reflang.Method) string {
+// analysisFilter shapes the correlation band: a fixed speech band for a
+// same-language pair, the configured low-pass band for the cross-language
+// fallback. lowpassExpr is already resolved through syncband, so an unknown
+// name never reaches ffmpeg; a same-language pair ignores it entirely.
+func analysisFilter(method reflang.Method, lowpassExpr string) string {
 	if method == reflang.LowpassFallback {
-		return "highpass=f=30,lowpass=f=200"
+		return lowpassExpr
 	}
 	return "highpass=f=80,lowpass=f=3500"
 }

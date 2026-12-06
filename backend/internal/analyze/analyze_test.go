@@ -2470,3 +2470,26 @@ func TestIntegrationPiecewiseAcceptedIsOK(t *testing.T) {
 		t.Fatalf("piecewise.step_sec = %v, want %v", got, want)
 	}
 }
+
+// TestReportLowpassFilterOmitempty pins the report's own self-description: a
+// low-pass report names the selected band, and a same-language report has no
+// key at all rather than an empty one.
+func TestReportLowpassFilterOmitempty(t *testing.T) {
+	fallback := Report{SyncMethod: reflang.LowpassFallback, LowpassFilter: "bandreject_speech"}
+	data, err := json.Marshal(fallback)
+	if err != nil {
+		t.Fatalf("marshal fallback report: %v", err)
+	}
+	if !strings.Contains(string(data), `"lowpass_filter":"bandreject_speech"`) {
+		t.Errorf("fallback report does not name the band: %s", data)
+	}
+
+	sameLang := Report{SyncMethod: reflang.SameLangReference}
+	data, err = json.Marshal(sameLang)
+	if err != nil {
+		t.Fatalf("marshal same-language report: %v", err)
+	}
+	if strings.Contains(string(data), `"lowpass_filter"`) {
+		t.Errorf("same-language report carries a lowpass_filter key: %s", data)
+	}
+}

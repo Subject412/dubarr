@@ -148,7 +148,7 @@ func (s *Service) analysisInputs(ctx context.Context, rec store.SyncJobRecord, s
 		vaultTracks = append(vaultTracks, trackAudioTrack(sib, len(vaultTracks)))
 	}
 
-	policy, cfg := s.analysisPolicy(ctx)
+	policy, cfg, filterName, lowpassExpr := s.analysisPolicy(ctx)
 	resolved := reflang.Resolve(targetTracks, vaultTracks, policy, lib.OriginalLanguageISO2)
 	if len(resolved.Pairs) == 0 {
 		return analysisInputs{}, fmt.Errorf("syncjob: no reference strategy: %s", resolved.Reason)
@@ -160,7 +160,9 @@ func (s *Service) analysisInputs(ctx context.Context, rec store.SyncJobRecord, s
 	if pair.Vault.Index > 0 && pair.Vault.Index <= len(siblings) {
 		donorID = siblings[pair.Vault.Index-1].ID
 	}
-
+	// One band per pair: the name is metadata for the report, the expression is
+	// the one string both the whole-track and window decodes carry. It came from
+	// the same settings snapshot as the policy and cfg above.
 	inputs := analysisInputs{
 		library:        lib,
 		targetTracks:   targetTracks,
@@ -169,7 +171,8 @@ func (s *Service) analysisInputs(ctx context.Context, rec store.SyncJobRecord, s
 		cfg:            cfg,
 		pair:           pair,
 		donorTrackID:   donorID,
-		filter:         analysisFilter(pair.Method),
+		filter:         analysisFilter(pair.Method, lowpassExpr),
+		filterName:     filterName,
 		targetDuration: targetDuration(info, pair.Target.Index),
 		prober:         prober,
 	}
@@ -250,10 +253,12 @@ type analysisInputs struct {
 	pair         reflang.Pair
 	// donorTrackID is the vault track the pair selected; donorPath is its copy
 	// in whatever form this call decoded (staged for a run, the vault source
-	// for a hint). filter is the pair's correlation band.
+	// for a hint). filter is the pair's correlation band and filterName is the
+	// syncband entry it came from, echoed by a low-pass report.
 	donorTrackID int64
 	donorPath    string
 	filter       string
+	filterName   string
 	// targetDuration is the target reference stream's own container duration
 	// (or the container's when the stream states none); 0 when unknown.
 	targetDuration time.Duration
@@ -504,7 +509,7 @@ func (s *Service) handleHint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "film_time_ms must not be negative")
 		return
 	}
-	_, cfg := s.analysisPolicy(r.Context())
+	_, cfg, _, _ := s.analysisPolicy(r.Context())
 	// Two-sided comparison, never |shift|: negating math.MinInt64 would leave
 	// it negative and slip past an absolute-value bound.
 	if max := int64(cfg.MaxOffsetSec) * 1000; max > 0 && (req.DonorShiftMS > max || req.DonorShiftMS < -max) {

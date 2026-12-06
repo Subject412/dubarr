@@ -61,6 +61,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 	syncengine "github.com/Subject412/dubarr/backend/internal/sync"
+	"github.com/Subject412/dubarr/backend/internal/syncband"
 	"github.com/Subject412/dubarr/backend/internal/workdir"
 )
 
@@ -574,9 +575,9 @@ func measureDir(t *testing.T, dir string) dirUsage {
 	return u
 }
 
-func analysisFilter(method reflang.Method) string {
+func analysisFilter(method reflang.Method, lowpassExpr string) string {
 	if method == reflang.LowpassFallback {
-		return "highpass=f=30,lowpass=f=200"
+		return lowpassExpr
 	}
 	return "highpass=f=80,lowpass=f=3500"
 }
@@ -801,6 +802,11 @@ func TestMeasureSyncResources(t *testing.T) {
 		}
 	}
 	cfg := analyze.DefaultConfig()
+	// The band is resolved from the same row the config comes from, through the
+	// one allowlist the job uses. This harness runs analyze.Analyze directly, so
+	// it must name the band on the report itself; otherwise a non-default
+	// lowpass_filter would measure the wrong band and leave no trace of it.
+	lowpassName := syncband.Default
 	if raw, ok, err := h.ss.Get(ctx, settings.KeySyncDefaults); err == nil && ok {
 		var sd settings.SyncDefaults
 		if json.Unmarshal(raw, &sd) == nil {
@@ -813,7 +819,15 @@ func TestMeasureSyncResources(t *testing.T) {
 			if sd.MaxOffsetSec > 0 {
 				cfg.MaxOffsetSec = sd.MaxOffsetSec
 			}
+			if sd.LowpassFilter != "" {
+				lowpassName = sd.LowpassFilter
+			}
 		}
+	}
+	lowpassExpr, found := syncband.Expr(lowpassName)
+	if !found {
+		lowpassName = syncband.Default
+		lowpassExpr, _ = syncband.Expr(lowpassName)
 	}
 	vaultTracks := []probe.AudioTrack{trackAudioTrack(store.VaultTrackRecord{
 		ID: pol.ID, LangISO2: pol.LangISO2, ChannelCount: 2,
@@ -846,7 +860,7 @@ func TestMeasureSyncResources(t *testing.T) {
 	}
 	targetWAV := filepath.Join(jobDir, "target.wav")
 	donorWAV := filepath.Join(jobDir, "donor.wav")
-	filter := analysisFilter(pair.Method)
+	filter := analysisFilter(pair.Method, lowpassExpr)
 	stream := pair.Target.Index
 	if err := rec.decodeAudio(ctx, "ffmpeg_decode_target", ffmpeg, target, stream, filter, targetWAV); err != nil {
 		t.Fatalf("decode target: %v", err)
@@ -875,6 +889,9 @@ func TestMeasureSyncResources(t *testing.T) {
 	report, err := analyze.Analyze(ctx, budgetEngine{inner: measured}, cfg, req)
 	if err != nil {
 		t.Fatalf("Analyze: %v", err)
+	}
+	if report.SyncMethod == reflang.LowpassFallback {
+		report.LowpassFilter = lowpassName
 	}
 	rec.record("analyze_total", time.Since(analyzeStart), 0, 0, 0, true,
 		fmt.Sprintf("offsets_ms=%v", report.OffsetsMS))

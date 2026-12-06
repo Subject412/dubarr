@@ -656,11 +656,18 @@ type Report struct {
 	Checkpoints    []Checkpoint   `json:"checkpoints"`
 	SyncMethod     reflang.Method `json:"sync_method"`
 	Reason         string         `json:"reason,omitempty"`
-	MatchZ         []float64      `json:"match_z"`
-	PrecisionMS    float64        `json:"precision_ms"`
-	Thresholds     Thresholds     `json:"thresholds"`
-	Fit            *LineFit       `json:"fit,omitempty"`
-	Application    *Application   `json:"application,omitempty"`
+	// LowpassFilter names the syncband entry the cross-language fallback
+	// decoded with (`current`, `bandreject_speech`, ...). It is absent on a
+	// same-language report, on a fallback report written before #255, and on a
+	// report built outside syncjob (the acceptance measure harness sets its own
+	// copy); read SyncMethod to tell a fallback from a same-language pair, never
+	// the presence of this key.
+	LowpassFilter string       `json:"lowpass_filter,omitempty"`
+	MatchZ        []float64    `json:"match_z"`
+	PrecisionMS   float64      `json:"precision_ms"`
+	Thresholds    Thresholds   `json:"thresholds"`
+	Fit           *LineFit     `json:"fit,omitempty"`
+	Application   *Application `json:"application,omitempty"`
 	// Strategy is what this job was asked to run, so a report is
 	// self-describing: two reports are comparable only when the same
 	// techniques produced them.

@@ -16,9 +16,10 @@
 //     in lexical order. The reserved tokens org/all expand here through
 //     internal/langtoken.
 //  3. Priority 3 (lowpass_fallback): no shared reference language exists, so
-//     the incoming (target-language) vault track is compared low-pass 30-200
-//     Hz against the target's original, English or first non-commentary
-//     stream.
+//     the incoming (target-language) vault track is compared through the
+//     configured low-pass band (sync.defaults.lowpass_filter) against the
+//     target's original, English or first non-commentary stream. The band is
+//     named by the report, not by the reason text.
 //
 // Tracks tagged "und" or with no usable language are never selected as a
 // language reference (settled: und never policy, see
@@ -64,7 +65,8 @@ type Method string
 const (
 	// SameLangReference correlates tracks that share a language.
 	SameLangReference Method = "same_lang_reference"
-	// LowpassFallback correlates across languages in the 30-200 Hz band.
+	// LowpassFallback correlates across languages through the configured
+	// low-pass band.
 	LowpassFallback Method = "lowpass_fallback"
 )
 
@@ -165,7 +167,8 @@ func Resolve(targetTracks []probe.AudioTrack, vaultTracks []probe.AudioTrack, po
 
 	// Priority 3: no shared reference exists. Correlate the incoming
 	// target-language track against the target's original/English/first
-	// non-commentary stream using the 30-200 Hz low-pass band.
+	// non-commentary stream through the configured low-pass band. The band is
+	// a setting, so the reason names none: the report carries it by name.
 	vaultRef, ok := targetLanguageTrack(vaultTracks, policy.Targets)
 	if !ok {
 		res.Reason = fmt.Sprintf(
@@ -178,9 +181,9 @@ func Resolve(targetTracks []probe.AudioTrack, vaultTracks []probe.AudioTrack, po
 		res.Reason = "reference resolver: target has no non-commentary audio track usable for low-pass fallback"
 		return res
 	}
-	reason := fmt.Sprintf("priority 3 (lowpass_fallback): no shared reference language; low-pass 30-200 Hz against target language %q", normLang(targetRef))
+	reason := fmt.Sprintf("priority 3 (lowpass_fallback): no shared reference language; low-pass fallback against target language %q", normLang(targetRef))
 	if normLang(targetRef) == "" {
-		reason = "priority 3 (lowpass_fallback): no shared reference language; low-pass 30-200 Hz against target's first non-commentary stream"
+		reason = "priority 3 (lowpass_fallback): no shared reference language; low-pass fallback against target's first non-commentary stream"
 	}
 	res.Pairs = append(res.Pairs, Pair{Method: LowpassFallback, Vault: vaultRef, Target: targetRef, Reason: reason})
 	return res
@@ -199,7 +202,7 @@ func SameLang(targetTracks []probe.AudioTrack, vaultLang string) bool {
 }
 
 // Lowpass reports the low-pass report case: no target track shares the vault
-// track's language, so the cross-language fallback with the 30-200 Hz band
+// track's language, so the cross-language fallback with the configured band
 // is mandated.
 func Lowpass(targetTracks []probe.AudioTrack, vaultLang string) bool {
 	return !SameLang(targetTracks, vaultLang)

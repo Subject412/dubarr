@@ -70,6 +70,20 @@ type Series struct {
 	Tags []int `json:"tags"`
 }
 
+// LookupResult is one arr lookup hit, normalised across products. ID is arr's
+// own internal id (Radarr movieId, Sonarr seriesId); the zero value means "arr
+// knows the title but does not hold it", so a caller must ignore it rather than
+// read it as an identity. TmdbID/TvdbID/ImdbID are the identifiers arr echoed
+// for the hit, 0 / "" when it reported none.
+type LookupResult struct {
+	ID     int64
+	Title  string
+	Year   int
+	TmdbID int64
+	TvdbID int64
+	ImdbID string
+}
+
 // QualityProfile is a named quality profile from {apiBase}/qualityprofile.
 type QualityProfile struct {
 	ID   int    `json:"id"`

@@ -41,13 +41,16 @@ type identitySeed struct {
 	instanceID int64
 	mediaType  string
 	externalID int64
-	title      string
-	year       int
-	tmdbID     int64
-	tvdbID     int64
-	imdbID     string
-	season     sql.NullInt64
-	episode    sql.NullInt64
+	// seriesID is the Sonarr series id an episode row was synced under: the
+	// lookup names the series, so the coordinate is resolved against it.
+	seriesID int64
+	title    string
+	year     int
+	tmdbID   int64
+	tvdbID   int64
+	imdbID   string
+	season   sql.NullInt64
+	episode  sql.NullInt64
 }
 
 // identityCache inserts one seeded cache row and returns its id.
@@ -55,11 +58,11 @@ func identityCache(t *testing.T, s *Store, ctx context.Context, seed identitySee
 	t.Helper()
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO arr_library_cache
-		 (arr_instance_id, media_type, external_item_id, title, original_language_iso2, year,
+		 (arr_instance_id, media_type, external_item_id, series_id, title, original_language_iso2, year,
 		  tmdb_id, tvdb_id, imdb_id, season_number, episode_number,
 		  target_file_path, audio_languages_json, eligibility_status)
-		 VALUES (?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
-		seed.instanceID, seed.mediaType, seed.externalID, seed.title, seed.year,
+		 VALUES (?, ?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
+		seed.instanceID, seed.mediaType, seed.externalID, nullableID(seed.seriesID), seed.title, seed.year,
 		nullableID(seed.tmdbID), nullableID(seed.tvdbID), nullableText(seed.imdbID),
 		nullableCoordinate(seed.season), nullableCoordinate(seed.episode))
 	if err != nil {

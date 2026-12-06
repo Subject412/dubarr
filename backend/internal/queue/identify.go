@@ -47,11 +47,15 @@ type Decrypter interface {
 	DecryptString(blob []byte) (string, error)
 }
 
-// parser is the slice of the arr clients identify needs. Both *arr.RadarrClient
-// and *arr.SonarrClient satisfy it, so the route builds one client per kind and
-// never a third construction path.
+// parser is the slice of the arr clients identify and auto-match need: the
+// release parser and — for the match fallback only — the arr's own title
+// search. Both *arr.RadarrClient and *arr.SonarrClient satisfy it, so the route
+// builds one client per kind and never a third construction path. The
+// interactive identify route never calls Lookup; that stays the operator's
+// ranked-candidate path.
 type parser interface {
 	Parse(ctx context.Context, title string) (arr.ParseResult, error)
+	Lookup(ctx context.Context, term string) ([]arr.LookupResult, error)
 }
 
 // identifyPoolFunc is the one store read identify searches the synced library
@@ -267,7 +271,7 @@ func (s *Service) handleIdentify(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "no arr instance is configured for this release", "not_configured", "")
 		return
 	}
-	client, reason, err := s.identifyParser(ctx, kind)
+	client, _, reason, err := s.identifyParser(ctx, kind, row.InstanceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the arr instance")
 		return
@@ -570,46 +574,69 @@ func (s *Service) identifyMediaType(row store.IdentifyCandidate, kind string) st
 }
 
 // identifyParser builds the arr client for one kind from the instance the sync
-// pass already stored. A non-empty reason means the row cannot be identified as
-// configured (the caller answers 409 not_configured); a returned error is a
-// store fault. The decrypted key is only ever handed to the arr client.
-func (s *Service) identifyParser(ctx context.Context, kind string) (parser, string, error) {
+// pass already stored. instanceID is the queue row's resolved instance (0 when
+// it has none): when it exists and still serves kind it wins, so a row linked
+// to a second Sonarr asks that instance's base URL. The resolved instance id is
+// returned with the client, so a lookup's mirror read uses the instance that
+// actually answered and an id cannot collide across instances.
+//
+// A non-empty reason means the row cannot be identified as configured (the
+// caller answers 409 not_configured); a returned error is a store fault. The
+// decrypted key is only ever handed to the arr client.
+func (s *Service) identifyParser(ctx context.Context, kind string, instanceID int64) (parser, int64, string, error) {
 	if s.secrets == nil {
-		return nil, "no arr secret store is configured", nil
+		return nil, 0, "no arr secret store is configured", nil
 	}
-	instance, ok, err := s.store.ArrInstanceByKind(ctx, kind)
+	instance, ok, err := s.arrInstanceFor(ctx, kind, instanceID)
 	if err != nil {
-		return nil, "", err
+		return nil, 0, "", err
 	}
 	if !ok {
-		return nil, "the " + kind + " instance is not configured", nil
+		return nil, 0, "the " + kind + " instance is not configured", nil
 	}
 	if !instance.Enabled {
-		return nil, "the " + kind + " instance is disabled", nil
+		return nil, 0, "the " + kind + " instance is disabled", nil
 	}
 	if len(instance.APIKeyEnc) == 0 {
-		return nil, "the " + kind + " instance has no API key", nil
+		return nil, 0, "the " + kind + " instance has no API key", nil
 	}
 	apiKey, err := s.secrets.DecryptString(instance.APIKeyEnc)
 	if err != nil {
-		return nil, "the " + kind + " API key could not be read", nil
+		return nil, 0, "the " + kind + " API key could not be read", nil
 	}
 	switch kind {
 	case string(arr.KindRadarr):
 		client, err := arr.NewRadarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
 		if err != nil {
-			return nil, "the " + kind + " connection is not usable", nil
+			return nil, 0, "the " + kind + " connection is not usable", nil
 		}
-		return client, "", nil
+		return client, instance.ID, "", nil
 	case string(arr.KindSonarr):
 		client, err := arr.NewSonarrClient(instance.BaseURL, apiKey, arr.DefaultTimeout)
 		if err != nil {
-			return nil, "the " + kind + " connection is not usable", nil
+			return nil, 0, "the " + kind + " connection is not usable", nil
 		}
-		return client, "", nil
+		return client, instance.ID, "", nil
 	default:
-		return nil, "the " + kind + " instance is not an arr this appliance serves", nil
+		return nil, 0, "the " + kind + " instance is not an arr this appliance serves", nil
 	}
+}
+
+// arrInstanceFor resolves the instance a kind's client is built from. The queue
+// row's own instance wins when it exists and still serves the kind; a stale
+// link (deleted instance, or one repointed at another product) falls back to
+// the first instance of the kind rather than refusing the row.
+func (s *Service) arrInstanceFor(ctx context.Context, kind string, instanceID int64) (store.ArrInstanceSyncRow, bool, error) {
+	if instanceID > 0 {
+		instance, ok, err := s.store.ArrInstanceByID(ctx, instanceID)
+		if err != nil {
+			return store.ArrInstanceSyncRow{}, false, err
+		}
+		if ok && instance.Kind == kind {
+			return instance, true, nil
+		}
+	}
+	return s.store.ArrInstanceByKind(ctx, kind)
 }
 
 // identifyDeadline is the parse budget: the configured timeout when one was

@@ -340,6 +340,15 @@ const legacyExactFile = {
   candidate: { ...readyCandidate, id: 32, matched_by: undefined },
 }
 
+/** A row whose identity came from the arr's own title lookup (#305). */
+const lookupMatchFile = {
+  path: '/watch/Lookup Match 2026.mkv',
+  filename: 'Lookup Match 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:21:30Z',
+  candidate: { ...readyCandidate, id: 35, matched_by: 'lookup' },
+}
+
 /** An auto-accepted extraction: the gate approved it without the operator. */
 const autoAcceptedFile = {
   path: '/watch/Auto Accepted 2026.mkv',
@@ -1477,6 +1486,16 @@ describe('donor match evidence and multi-episode', () => {
 
     const row = await screen.findByTestId('donor-item-32')
     expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Match evidence: —')
+  })
+
+  it('names the arr title lookup as the match source', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [lookupMatchFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-35')
+    expect(within(row).getByTestId('donor-match-source')).toHaveTextContent(
+      'Matched automatically by arr title lookup.',
+    )
   })
 
   it('shows a multi-episode donor parked with every parsed number and Reject only', async () => {

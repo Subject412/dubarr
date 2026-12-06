@@ -586,6 +586,88 @@ func (s *Store) MatchesByExternalID(ctx context.Context, instanceID int64, media
 	}
 }
 
+// LibraryLookupIDCap bounds how many arr lookup ids one mirror read may carry.
+// A real lookup is a handful of rows; a response past the cap cannot be proven
+// unique, so the caller refuses it instead of truncating it into a false
+// "exactly one".
+const LibraryLookupIDCap = 50
+
+// LookupIDs reduces an arr lookup response to the ids worth asking the mirror:
+// an id of 0 means "arr knows the title but does not hold it", so it is not an
+// identity; duplicates name one row; order is kept so a diagnostic reads like
+// the response. ok is false when the distinct set exceeds LibraryLookupIDCap.
+func LookupIDs(ids []int64) ([]int64, bool) {
+	out := positiveUniqueIDs(ids)
+	return out, len(out) <= LibraryLookupIDCap
+}
+
+// positiveUniqueIDs drops the ids arr cannot hold and collapses duplicates,
+// preserving order.
+func positiveUniqueIDs(ids []int64) []int64 {
+	positive := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			positive = append(positive, id)
+		}
+	}
+	return uniqueIDs(positive)
+}
+
+// LibraryMatchesByArrIDs returns the mirror rows named by arr lookup ids: a
+// movie by external_item_id, an episode by series_id plus the parsed
+// coordinate. It is the acceptance read for the automatic title-lookup
+// fallback, so it keeps the shared projection and the same instance narrowing
+// as every other library read, and it does not cap the result: the caller
+// counts rows to prove uniqueness.
+//
+// Zero or more than one row is not an identity. A lookup result whose id is
+// absent from the mirror contributes nothing; only the mirrored rows are
+// counted.
+func (s *Store) LibraryMatchesByArrIDs(ctx context.Context, instanceID int64, mediaType string, ids []int64, season, episode int) ([]LibraryCandidate, error) {
+	unique := positiveUniqueIDs(ids)
+	if len(unique) == 0 {
+		return []LibraryCandidate{}, nil
+	}
+	args := make([]any, 0, len(unique)+4)
+	for _, id := range unique {
+		args = append(args, id)
+	}
+	var predicate string
+	switch mediaType {
+	case "movie":
+		predicate = "external_item_id IN (" + placeholders(len(unique)) + ")"
+	case "episode":
+		predicate = "series_id IN (" + placeholders(len(unique)) + ") AND season_number = ? AND episode_number = ?"
+		args = append(args, season, episode)
+	default:
+		return []LibraryCandidate{}, nil
+	}
+	args = append(args, instanceID, instanceID)
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT `+libraryCandidateColumns+`
+		FROM arr_library_cache
+		WHERE media_type = ? AND `+predicate+`
+		  AND (? = 0 OR arr_instance_id = ?)
+		ORDER BY id`, append([]any{mediaType}, args...)...)
+	if err != nil {
+		return nil, fmt.Errorf("store: match library by arr lookup ids: %w", err)
+	}
+	defer rows.Close()
+
+	out := []LibraryCandidate{}
+	for rows.Next() {
+		item, err := scanLibraryCandidate(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan arr lookup match: %w", err)
+		}
+		out = append(out, item.LibraryCandidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate arr lookup matches: %w", err)
+	}
+	return out, nil
+}
+
 // libraryCandidatesMatching runs one fixed identity predicate over the shared
 // projection: the media kind, the caller's instance narrowing and a stable id
 // order. predicate is a fragment written in this file, never operator input.
@@ -623,8 +705,9 @@ func (s *Store) libraryCandidatesMatching(ctx context.Context, instanceID int64,
 // UPDATE only applies while the row is still pending_approval and still
 // unmatched, so it can never overwrite an operator's manual pick and can never
 // move a row that already left the queue. Confidence is written as "exact" —
-// the reserved value for a parse-verified identity — while a human pick stays
-// "manual" (SetImportCandidateLibraryMatch) and a non-exact ladder outcome stays
+// the reserved value for an identity-verified match (a parse or an arr lookup
+// that resolved exactly one mirrored row) — while a human pick stays "manual"
+// (SetImportCandidateLibraryMatch) and a non-exact ladder outcome stays
 // "unmatched" (RecordImportIdentity). applied is false when the guard no
 // longer holds, which is the idempotent no-op case rather than an error.
 //

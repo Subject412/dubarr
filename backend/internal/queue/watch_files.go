@@ -78,7 +78,7 @@ type WatchFileCandidate struct {
 	ParsedTitle string `json:"parsed_title"`
 	ParsedYear  int    `json:"parsed_year"`
 	// MatchedBy is the persisted evidence of an automatic match ("tmdb" |
-	// "imdb" | "tvdb" | "title_year"); it is only meaningful while
+	// "imdb" | "tvdb" | "title_year" | "lookup"); it is only meaningful while
 	// ParseConfidence is exact. A manual pick leaves it empty.
 	MatchedBy string `json:"matched_by,omitempty"`
 	// ParsedSeasonNumbers/ParsedEpisodeNumbers/MultiEpisode are the persisted

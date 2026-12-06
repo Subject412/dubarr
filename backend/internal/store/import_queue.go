@@ -435,7 +435,7 @@ type ImportIdentity struct {
 	Year      int    `json:"year,omitempty"`
 	MediaType string `json:"media_type,omitempty"`
 	// MatchedBy is the evidence that produced the automatic match:
-	// "tmdb" | "imdb" | "tvdb" | "title_year". Empty when no match was written
+	// "tmdb" | "imdb" | "tvdb" | "title_year" | "lookup". Empty when no match was written
 	// (not_in_library / ambiguous / unparsed) and on a manual pick. The
 	// vocabulary is owned by internal/queue; this package only stores it.
 	MatchedBy string `json:"matched_by,omitempty"`
@@ -580,7 +580,7 @@ type ImportCandidateSummary struct {
 	ParsedYear      int
 	ParsedMediaType string
 	// MatchedBy is the persisted match evidence ("tmdb" | "imdb" | "tvdb" |
-	// "title_year"). It is only meaningful when ParseConfidence is exact; a
+	// "title_year" | "lookup"). It is only meaningful when ParseConfidence is exact; a
 	// manual pick leaves it empty and a legacy exact row may have none, in which
 	// case the card shows "—" rather than guessing.
 	MatchedBy string

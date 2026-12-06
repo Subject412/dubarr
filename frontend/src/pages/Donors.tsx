@@ -689,6 +689,7 @@ const matchEvidenceLabel: Record<string, string> = {
   imdb: 'IMDB id',
   tvdb: 'TVDB id',
   title_year: 'title + year',
+  lookup: 'arr title lookup',
 }
 
 /**

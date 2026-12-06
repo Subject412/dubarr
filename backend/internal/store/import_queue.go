@@ -130,6 +130,11 @@ type ImportTrackSelection struct {
 	ProbedLangISO2    string `json:"probed_lang_iso2"`
 	LanguageConfirmed bool   `json:"language_confirmed"`
 	Mux               bool   `json:"mux"`
+	// TrackRole is the archived track's role decided at approval (ADR-0031):
+	// "reference" is timing-only and may be compressed at ingest, "archival"
+	// keeps the byte copy. It is JSON-only, like the fields above; an empty
+	// value is a legacy approval and reads as archival through Effective().
+	TrackRole TrackRole `json:"track_role"`
 	// ReuseVaultTrackID is the audio_tracks.id the worker reuses when the
 	// vault already holds this language; 0 means extract it.
 	ReuseVaultTrackID int64 `json:"reuse_vault_track_id"`
@@ -307,6 +312,12 @@ func validateImportTrackSelection(tracks []ImportTrackSelection, replaceSetID in
 			return fmt.Errorf("stream index %d is selected twice", track.StreamIndex)
 		}
 		seen[track.StreamIndex] = struct{}{}
+		// The role travels in the approval JSON, so it is validated here
+		// before it can reach extraction. An empty role is a legacy approval
+		// and means archival; only the two persisted values are legal.
+		if track.TrackRole != "" && !track.TrackRole.Valid() {
+			return fmt.Errorf("track %d has an unknown track role %q", track.StreamIndex, track.TrackRole)
+		}
 		// Extraction skips a reuse entry but the vault hook replaces only what
 		// was extracted, so an entry naming both would silently write nothing
 		// and still birth a job from a track it never touched.

@@ -567,6 +567,51 @@ func TestUpgradeApplyArchivesOnlyWhenTargetHasLanguage(t *testing.T) {
 	}
 }
 
+// TestSetUpgradeSelectionCarriesRole pins that a whole-set upgrade stores the
+// donor policy's role for every proposed member: the target-language
+// replacement is archival, and a reference-only language the donor adds is
+// reference.
+func TestSetUpgradeSelectionCarriesRole(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	// Original French makes en reference-only: target_languages is {pl, org=fr}.
+	if _, err := u.db.Exec(
+		`UPDATE arr_library_cache SET original_language_iso2 = 'fr' WHERE id = ?`,
+		u.cacheIDOf(t, id)); err != nil {
+		t.Fatalf("set original language: %v", err)
+	}
+	oldID := u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+	preview := u.preview(t, id, "1")
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	status, selection := u.statusOf(t, id)
+	if status != "extracting" {
+		t.Fatalf("status = %q, want extracting", status)
+	}
+	byLang := map[string]store.ImportTrackSelection{}
+	for _, entry := range selection {
+		byLang[entry.LangISO2] = entry
+	}
+	pl, ok := byLang["pl"]
+	if !ok {
+		t.Fatalf("selection = %+v, want a pl replacement", selection)
+	}
+	if pl.ReplaceVaultTrackID != oldID || pl.TrackRole != store.TrackRoleArchival {
+		t.Errorf("pl = %+v, want replace=%d archival", pl, oldID)
+	}
+	en, ok := byLang["en"]
+	if !ok {
+		t.Fatalf("selection = %+v, want the new en member", selection)
+	}
+	if en.ReplaceVaultTrackID != 0 || en.TrackRole != store.TrackRoleReference {
+		t.Errorf("en = %+v, want new (replace=0) reference", en)
+	}
+}
+
 // TestUpgradeApplyMuxesWhenTargetLacksLanguage pins the mux rule: the target
 // lacks the language and the language is in target_languages, so the approval
 // muxes the replaced track.

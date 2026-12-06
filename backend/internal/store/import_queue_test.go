@@ -774,6 +774,64 @@ func TestImportTrackSelectionCarriesReplaceVaultTrackID(t *testing.T) {
 	}
 }
 
+// TestApproveJSONWithoutTrackRoleDecodesArchival pins the legacy contract: an
+// approval written before the role field existed decodes to the zero role, and
+// Effective() is what every consumer reads, so it can never become reference.
+func TestApproveJSONWithoutTrackRoleDecodesArchival(t *testing.T) {
+	const legacy = `[{"stream_index":1,"lang_iso2":"pl","probed_lang_iso2":"pl",` +
+		`"language_confirmed":false,"mux":true,"reuse_vault_track_id":0,` +
+		`"replace_vault_track_id":0}]`
+	tracks := decodeImportTrackSelection(legacy)
+	if len(tracks) != 1 {
+		t.Fatalf("decoded %d tracks, want 1", len(tracks))
+	}
+	if tracks[0].TrackRole != "" {
+		t.Errorf("TrackRole = %q, want the zero value for a legacy selection", tracks[0].TrackRole)
+	}
+	if got := tracks[0].TrackRole.Effective(); got != TrackRoleArchival {
+		t.Errorf("Effective() = %q, want %q", got, TrackRoleArchival)
+	}
+}
+
+// TestApproveRejectsUnknownTrackRole pins that a non-empty role outside the two
+// known values is refused before any write, and the refusal names the stream.
+func TestApproveRejectsUnknownTrackRole(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+
+	err = s.ApproveImportCandidate(ctx, 1, ImportApproval{Tracks: []ImportTrackSelection{{
+		StreamIndex: 3,
+		LangISO2:    "pl",
+		TrackRole:   TrackRole("bogus"),
+	}}})
+	if err == nil {
+		t.Fatal("ApproveImportCandidate = nil, want an unknown track role refusal")
+	}
+	if !strings.Contains(err.Error(), "3") {
+		t.Errorf("error = %v, want it to name stream index 3", err)
+	}
+
+	var (
+		status string
+		raw    string
+	)
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT status, COALESCE(selected_exports_json, '') FROM import_queue WHERE id = 1`).
+		Scan(&status, &raw); err != nil {
+		t.Fatalf("read queue row: %v", err)
+	}
+	if status != string(ImportPendingApproval) || (raw != "" && raw != "[]") {
+		t.Errorf("after refusal: status=%q selection=%q, want pending_approval and no selection", status, raw)
+	}
+}
+
 // TestApproveImportCandidateRefusesBothReuseAndReplace pins the one impossible
 // selection: extraction skips a reuse entry while the vault hook replaces only
 // what was extracted, so naming both would approve an intent that writes

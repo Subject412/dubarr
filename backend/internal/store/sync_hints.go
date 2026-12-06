@@ -59,7 +59,9 @@ func scanSyncHint(scanner interface{ Scan(...any) error }) (SyncHint, error) {
 }
 
 // RecordSyncHintAndQueue moves needs_review -> queued and inserts the hint in
-// one transaction, clearing any previous error_message. The guarded move runs
+// one transaction, clearing any previous error_message and setting the run
+// request marker. A hint is durable start intent (ADR-0030), so the seeded
+// re-analysis runs in Manual mode without a second click. The guarded move runs
 // first, so an unknown row or a job that already left review returns
 // submitted=false with nothing written — including no read snapshot to upgrade,
 // which is what keeps a raced submission a clean refusal under WAL. If the
@@ -79,7 +81,8 @@ func (s *Store) RecordSyncHintAndQueue(ctx context.Context, jobID int64, h SyncH
 	// transaction in WAL can hit SQLITE_BUSY_SNAPSHOT on a concurrent commit,
 	// surfacing as a 500 instead of a refused move.
 	moved, err := s.transitionSyncJobWhere(ctx, tx, jobID,
-		[]SyncJobStatus{SyncJobNeedsReview}, SyncJobQueued, "error_message = NULL", "")
+		[]SyncJobStatus{SyncJobNeedsReview}, SyncJobQueued,
+		"error_message = NULL, mux_requested_at = CURRENT_TIMESTAMP", "")
 	if err != nil {
 		return SyncHint{}, false, err
 	}

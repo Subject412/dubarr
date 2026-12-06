@@ -7,9 +7,10 @@
 // muxes, and notifies Radarr/Sonarr (internal/arrrescan, M5-4).
 //
 // The pause between the two steps is the Mux Queue's Manual mode (the shipped
-// default): a row starts its mux when the operator requests it
-// (mux_requested_at) or when mux.options.process_mode is automatic. A crash
-// between the steps loses only the work directory, never the report.
+// default): a queued row waits for the operator's Start before its analysis, and
+// a parked row starts its mux when the operator requests it (mux_requested_at)
+// or when mux.options.process_mode is automatic. A crash between the steps loses
+// only the work directory, never the report.
 //
 // The worker never analyses, muxes or rescans itself. It sequences the
 // existing seams: [syncjob.Service.Execute] writes the DriftReport, internal/mux
@@ -454,22 +455,24 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 }
 
 // nextUnit picks the one job a pass runs next, in the drain order: a mux a
-// marker or hint admitted, then the lowest-id queued analysis, then (Automatic
-// only) the oldest parked job. muxRequested reports whether the selected row
-// carried the operator's request marker, so the start can require the marker
-// that selection relied on.
+// marker or hint admitted, then the lowest-id startable queued analysis, then
+// (Automatic only) the oldest parked job. In Manual a queued row is work only
+// when the operator (or a hint) requested the run. muxRequested reports whether
+// the selected row carried the operator's request marker, so the start can
+// require the marker that selection relied on.
 func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int64, kind unitKind, muxRequested, ok bool, err error) {
+	automatic := w.automaticMux(ctx)
 	if id, requested, ok, err := w.nextReadyForMux(ctx, false, visited); err != nil {
 		return 0, unitAnalyze, false, false, err
 	} else if ok {
 		return id, unitMux, requested, true, nil
 	}
-	if id, ok, err := w.nextQueued(ctx, visited); err != nil {
+	if id, ok, err := w.nextQueued(ctx, visited, !automatic); err != nil {
 		return 0, unitAnalyze, false, false, err
 	} else if ok {
 		return id, unitAnalyze, false, true, nil
 	}
-	if w.automaticMux(ctx) {
+	if automatic {
 		if id, _, ok, err := w.nextReadyForMux(ctx, true, visited); err != nil {
 			return 0, unitAnalyze, false, false, err
 		} else if ok {
@@ -1249,12 +1252,18 @@ func tempoEligible(report analyze.Report) bool {
 }
 
 // nextQueued returns the lowest-id queued job that this pass has not visited
-// yet. The exclusion is the whole point: a requeued row keeps its id and would
-// otherwise be selected first on every iteration, starving everything behind
-// it for the rest of the pass.
-func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool) (int64, bool, error) {
-	rows, err := w.store.DB.QueryContext(ctx,
-		`SELECT id FROM sync_mux_jobs WHERE status = 'queued' ORDER BY id ASC`)
+// yet. In Manual mode (requireRequest) a queued row is not work until the
+// operator or a hint requested it, so only rows carrying the run-request marker
+// are selected; in Automatic mode every queued row is work. The visited
+// exclusion is the whole point: a requeued row keeps its id and would otherwise
+// be selected first on every iteration, starving everything behind it for the
+// rest of the pass.
+func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool, requireRequest bool) (int64, bool, error) {
+	query := `SELECT id FROM sync_mux_jobs WHERE status = 'queued' ORDER BY id ASC`
+	if requireRequest {
+		query = `SELECT id FROM sync_mux_jobs WHERE status = 'queued' AND mux_requested_at IS NOT NULL ORDER BY id ASC`
+	}
+	rows, err := w.store.DB.QueryContext(ctx, query)
 	if err != nil {
 		return 0, false, fmt.Errorf("syncworker: read queued jobs: %w", err)
 	}
@@ -1310,9 +1319,10 @@ func (w *Worker) nextReadyForMux(ctx context.Context, automatic bool, visited ma
 	return 0, false, false, nil
 }
 
-// automaticMux reports whether mux.options.process_mode lets the worker start
-// a parked job without an operator request. An absent or unreadable section is
-// the shipped Manual default.
+// automaticMux reports whether mux.options.process_mode lets the worker run a
+// queued job's analysis and start a parked job's mux without an operator
+// request. An absent or unreadable section is the shipped Manual default, so
+// jobs wait rather than run unattended.
 func (w *Worker) automaticMux(ctx context.Context) bool {
 	opts, ok := w.muxOptions(ctx)
 	if !ok {

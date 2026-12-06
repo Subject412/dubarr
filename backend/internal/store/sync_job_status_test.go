@@ -89,6 +89,33 @@ func TestSyncJobTerminalStatusesDeriveFromTable(t *testing.T) {
 	}
 }
 
+// TestSyncJobStartStatuses pins the derived start-marker set: exactly the two
+// statuses a start request means something on, in declaration order, each one
+// declared by the transition table. It is a derivation, not a new state: the
+// start marker adds no move, so the table tests above still own legality.
+func TestSyncJobStartStatuses(t *testing.T) {
+	got := syncJobStartStatuses()
+	want := []SyncJobStatus{SyncJobQueued, SyncJobReadyForReview}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("syncJobStartStatuses() = %v, want %v", got, want)
+	}
+	for _, status := range got {
+		declared := false
+		for _, known := range syncJobStatusOrder {
+			if known == status {
+				declared = true
+				break
+			}
+		}
+		if !declared {
+			t.Errorf("start status %q is not declared in syncJobStatusOrder", status)
+		}
+		if len(syncJobTransitions[status]) == 0 {
+			t.Errorf("start status %q has no declared move", status)
+		}
+	}
+}
+
 // TestSyncJobTransitionTable asserts every declared move is true and every other
 // pair of declared statuses is false, including self-moves and any move out of a
 // terminal state.
@@ -113,6 +140,8 @@ func TestSyncJobTransitionTableRefusesNamedIllegalMoves(t *testing.T) {
 		to   SyncJobStatus
 	}{
 		{"skipped step queued to completed", SyncJobQueued, SyncJobCompleted},
+		{"queued cannot start the mux directly", SyncJobQueued, SyncJobMuxing},
+		{"held cannot start analysis directly", SyncJobHeld, SyncJobAnalyzing},
 		{"revive completed", SyncJobCompleted, SyncJobAnalyzing},
 		{"revive failed", SyncJobFailed, SyncJobQueued},
 		{"revive failed into review", SyncJobFailed, SyncJobNeedsReview},

@@ -156,10 +156,14 @@ func TestShrekEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("syncworker.New: %v", err)
 	}
-	// Manual mode (mux.options.process_mode's default): the analysis pass parks
-	// the job at ready_for_review with the recorded report; the mux is a second
-	// pass the operator requests. Both steps run here so the parity and publish
-	// assertions below still describe what the mux executed.
+	// Manual mode (mux.options.process_mode's default) holds the whole run: one
+	// operator Start requests it, the analysis pass parks the job at
+	// ready_for_review with the recorded report, and the marker survives the
+	// park so the second pass muxes. Both steps run here so the parity and
+	// publish assertions below still describe what the mux executed.
+	if err := h.st.RequestSyncJobMux(ctx, rec.ID); err != nil {
+		t.Fatalf("RequestSyncJobMux(%d): %v", rec.ID, err)
+	}
 	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
 		t.Fatalf("syncworker.ProcessOnce (analysis) = %v/%v, want true/nil", processed, err)
 	}
@@ -176,9 +180,6 @@ func TestShrekEndToEnd(t *testing.T) {
 	}
 	if parkedReport.SyncMethod != reflang.SameLangReference {
 		t.Fatalf("parked report sync_method = %q, want %q (the analysis report was not persisted)", parkedReport.SyncMethod, reflang.SameLangReference)
-	}
-	if err := h.st.RequestSyncJobMux(ctx, rec.ID); err != nil {
-		t.Fatalf("RequestSyncJobMux(%d): %v", rec.ID, err)
 	}
 	if processed, err := worker.ProcessOnce(ctx); err != nil || !processed {
 		t.Fatalf("syncworker.ProcessOnce (mux) = %v/%v, want true/nil", processed, err)

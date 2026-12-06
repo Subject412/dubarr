@@ -179,23 +179,31 @@ type VaultReplacementDetail struct {
 // guards the same way for the set membership; zero skips that guard for legacy
 // rows. NewSetID/NewGroupUUID move the row into a whole-set replacement's
 // target; zero preserves the current membership.
+//
+// TrackRole, SourceCodec and SourceChannelCount carry the new donor's role and
+// provenance (migration 0019). An empty TrackRole preserves the row's current
+// role and source columns, which is the pre-0019 caller shape; a supplied role
+// overwrites all three (a new donor, a new ingest).
 type VaultTrackUpdate struct {
-	TrackID           int64
-	OldSHA256         string
-	SHA256            string
-	Codec             string
-	Channels          string
-	ChannelCount      int
-	BitrateBPS        int
-	SampleRate        int
-	SourceFPS         float64
-	DurationMS        int64
-	SourceReleaseName string
-	Notes             string
-	ImportQueueID     int64
-	OldSetID          int64
-	NewSetID          int64
-	NewGroupUUID      string
+	TrackID            int64
+	OldSHA256          string
+	SHA256             string
+	Codec              string
+	Channels           string
+	ChannelCount       int
+	BitrateBPS         int
+	SampleRate         int
+	SourceFPS          float64
+	DurationMS         int64
+	SourceReleaseName  string
+	Notes              string
+	ImportQueueID      int64
+	OldSetID           int64
+	NewSetID           int64
+	NewGroupUUID       string
+	TrackRole          TrackRole
+	SourceCodec        string
+	SourceChannelCount int
 }
 
 // CreateVaultReplacement inserts a prepared audit row and returns its id. The
@@ -396,6 +404,10 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 	if update.TrackID <= 0 {
 		return errors.New("store: complete vault replacement needs a track id")
 	}
+	if update.TrackRole != "" && !update.TrackRole.Valid() {
+		return fmt.Errorf("store: vault track role %q is not %q or %q",
+			update.TrackRole, TrackRoleArchival, TrackRoleReference)
+	}
 	if finishedAt.IsZero() {
 		finishedAt = time.Now().UTC()
 	}
@@ -466,18 +478,30 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 		whereArgs = append(whereArgs, writableArgs...)
 	}
 
+	// A supplied role overwrites the stored role and provenance; an unset role
+	// (the legacy caller shape) leaves all three columns untouched rather than
+	// silently resetting a reference row to archival.
+	roleClause := ""
+	var roleArgs []any
+	if update.TrackRole != "" {
+		roleClause = ", track_role = ?, source_codec = ?, source_channel_count = ?"
+		roleArgs = []any{string(update.TrackRole),
+			nullableText(update.SourceCodec), nullableInt(update.SourceChannelCount)}
+	}
+
 	args := append([]any{
 		update.SHA256, update.Codec, update.Channels, update.ChannelCount,
 		nullableInt(update.BitrateBPS), nullableInt(update.SampleRate), update.SourceFPS,
 		update.DurationMS, nullableText(update.SourceReleaseName), nullableText(update.Notes),
 		nullableID(update.ImportQueueID),
-	}, setArgs...)
+	}, roleArgs...)
+	args = append(args, setArgs...)
 	args = append(args, whereArgs...)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE audio_tracks SET
 		    sha256 = ?, codec = ?, channels = ?, channel_count = ?, bitrate_bps = ?,
 		    sample_rate = ?, source_fps = ?, duration_ms = ?, source_release_name = ?,
-		    notes = ?, import_queue_id = ?`+setClause+`
+		    notes = ?, import_queue_id = ?`+roleClause+setClause+`
 		 WHERE `+where, args...)
 	if err != nil {
 		// A concurrent RecordVaultTrack can claim the member key between the

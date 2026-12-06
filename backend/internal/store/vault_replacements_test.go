@@ -370,3 +370,80 @@ func TestCountPreparedVaultReplacementsForQueueIsScoped(t *testing.T) {
 		t.Errorf("prepared rows for queue 0 = %d (err %v), want 0", got, err)
 	}
 }
+
+// TestVaultReplacementKeepsOrUpdatesRole pins the upgrade path: a supplied role
+// and its provenance overwrite the row, an unset role leaves the stored role and
+// provenance alone rather than silently resetting them to archival.
+func TestVaultReplacementKeepsOrUpdatesRole(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	trackID := seedReplacementTrack(t, s)
+	now := time.Now().UTC()
+
+	complete := func(name, oldSHA, newSHA string, update VaultTrackUpdate) {
+		t.Helper()
+		id, err := s.CreateVaultReplacement(ctx, VaultReplacementRecord{
+			TrackID:      trackID,
+			VaultMediaID: 1,
+			LangISO2:     "pl",
+			FinalPath:    name + ".pl.mka",
+			TrashPath:    ".trash/" + name + ".pl.mka",
+			OldSHA256:    oldSHA,
+			NewSHA256:    newSHA,
+			StartedAt:    now,
+		})
+		if err != nil {
+			t.Fatalf("%s: CreateVaultReplacement: %v", name, err)
+		}
+		update.TrackID = trackID
+		update.OldSHA256 = oldSHA
+		update.SHA256 = newSHA
+		if err := s.CompleteVaultReplacement(ctx, id, update, now.Add(time.Minute)); err != nil {
+			t.Fatalf("%s: CompleteVaultReplacement: %v", name, err)
+		}
+	}
+	read := func(name string) VaultTrackRecord {
+		t.Helper()
+		rec, found, err := s.VaultTrackByID(ctx, trackID)
+		if err != nil || !found {
+			t.Fatalf("%s: VaultTrackByID = (found=%v, err=%v)", name, found, err)
+		}
+		return rec
+	}
+
+	// A supplied role overwrites the archival row, with its provenance.
+	complete("reference", "old-sha", "sha-reference", VaultTrackUpdate{
+		Codec: "opus", Channels: "2.0", ChannelCount: 2,
+		TrackRole: TrackRoleReference, SourceCodec: "pcm_s16le", SourceChannelCount: 6,
+	})
+	if got := read("reference"); got.TrackRole != TrackRoleReference ||
+		got.SourceCodec != "pcm_s16le" || got.SourceChannelCount != 6 {
+		t.Fatalf("after a supplied reference role = %q/%q/%d, want reference/pcm_s16le/6",
+			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
+	}
+
+	// An unset role (the legacy caller shape) preserves the stored role and
+	// provenance.
+	complete("unset", "sha-reference", "sha-unset", VaultTrackUpdate{
+		Codec: "opus", Channels: "2.0", ChannelCount: 2,
+	})
+	if got := read("unset"); got.TrackRole != TrackRoleReference ||
+		got.SourceCodec != "pcm_s16le" || got.SourceChannelCount != 6 {
+		t.Fatalf("after an unset role = %q/%q/%d, want the row preserved as reference/pcm_s16le/6",
+			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
+	}
+
+	// A supplied archival role overwrites it back; empty source is SQL NULL.
+	complete("archival", "sha-unset", "sha-archival", VaultTrackUpdate{
+		Codec: "eac3", Channels: "5.1", ChannelCount: 6, TrackRole: TrackRoleArchival,
+	})
+	if got := read("archival"); got.TrackRole != TrackRoleArchival ||
+		got.SourceCodec != "" || got.SourceChannelCount != 0 {
+		t.Fatalf("after a supplied archival role = %q/%q/%d, want archival/empty",
+			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
+	}
+}

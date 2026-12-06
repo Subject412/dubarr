@@ -143,6 +143,12 @@ func runTrimCase(t *testing.T, tc trimCase) {
 			"then":{"codec":"opus","bitrate_bps":96000,"channels":2}}]}`)
 	}
 	jobID := r.newJob(t)
+	// Manual holds the whole run: one Start request drives the analysis pass.
+	// The marker survives the park, so the same request starts the mux's second
+	// pass.
+	if err := base.store.RequestSyncJobMux(ctx, jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
 
 	counting := &countingTranscoder{Transcoder: transcode.New(transcode.Dependencies{})}
 	w, err := New(Dependencies{
@@ -184,9 +190,6 @@ func runTrimCase(t *testing.T, tc trimCase) {
 		t.Fatalf("parked report already carries trimmed_ms: %s", rec.CheckpointsJSON)
 	}
 
-	if err := base.store.RequestSyncJobMux(ctx, jobID); err != nil {
-		t.Fatalf("RequestSyncJobMux: %v", err)
-	}
 	processed, err = w.ProcessOnce(ctx)
 	if err != nil {
 		t.Fatalf("mux ProcessOnce: %v", err)

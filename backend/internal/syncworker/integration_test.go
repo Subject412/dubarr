@@ -610,6 +610,12 @@ func TestHintLoopParksSeedsAndMuxesInManualMode(t *testing.T) {
 	}
 	r := newHintLoopRig(t)
 	jobID := r.newJob(t)
+	// Manual mode: one Start owns the run. This first report is unreliable, so
+	// the start parks the job at needs_review; each hint then carries its own
+	// run request for the seeded re-analysis.
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
 
 	engine := &loopEngine{}
 	engine.set(1000, 300, 0.05, 1) // low quality + dissenting z: unreliable
@@ -719,6 +725,12 @@ func TestHintRoundStillUnmuxableReturnsToReview(t *testing.T) {
 	}
 	r := newHintLoopRig(t)
 	jobID := r.newJob(t)
+	// Manual mode: one Start owns the run. This first report is unreliable, so
+	// the start parks the job at needs_review; each hint then carries its own
+	// run request for the seeded re-analysis.
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
 
 	engine := &loopEngine{}
 	engine.set(1000, 300, 0.05, 1) // unreliable on every run

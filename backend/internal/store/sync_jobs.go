@@ -120,9 +120,11 @@ type SyncJobRecord struct {
 	// OriginQueueID is the import_queue row approval created this job for; 0
 	// for a manual Studio job.
 	OriginQueueID int64
-	// MuxRequestedAt records the operator's durable start request (migration
-	// 0013). It means something only on a ready_for_review row: StartSyncJobMux
-	// clears it when the job moves to muxing. Empty means no request.
+	// MuxRequestedAt records the operator's durable run request (migration
+	// 0013), the start marker. It means something on a startable row: queued
+	// (start the whole sync) and ready_for_review (start the mux). Empty means
+	// no request. The worker clears it when it claims the mux, and the store
+	// clears it on a hold, a failure and a review park.
 	MuxRequestedAt string
 	// DismissedAt records the operator's acknowledgement of a failed row
 	// (migration 0013). It is written only on a failed row and never cleared;
@@ -458,12 +460,14 @@ func (s *Store) ReleaseHeldJobs(ctx context.Context, nowEligible func(HeldJob) b
 // HoldSyncJob demotes a claimed job back to held. The guard derives from
 // syncJobTransitions (analyzing or muxing may enter held), so a completed job
 // can never be re-held and the claim-time re-check is one-way per attempt.
+// The request marker is cleared with the demotion: a job re-released to queued
+// in Manual waits for Start again (the owner's decision for held promotions).
 // reported=false means the guard refused the transition.
 func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validHoldReason(reason) {
 		return false, fmt.Errorf("store: hold sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobHeld, "held_reason = ?", reason)
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobHeld, "held_reason = ?, mux_requested_at = NULL", reason)
 }
 
 // CancelSyncJob cancels a job by id; the table admits queued, held and
@@ -541,20 +545,24 @@ func (s *Store) DismissFailedSyncJob(ctx context.Context, id int64) error {
 	return s.syncJobMarkerMiss(ctx, id, syncJobDismissedColumn)
 }
 
-// RequestSyncJobMux records the operator's durable request to mux a job parked
-// at ready_for_review. The request is a marker, not a status: the job stays
-// ready until the worker starts it (or Automatic mode does), and the marker
-// makes the click survive a restart.
+// RequestSyncJobMux records the operator's durable start request. The marker
+// (mux_requested_at) is the run request, not a mux-only one: on queued it starts
+// the whole sync, on ready_for_review it starts only the mux. It is a marker,
+// not a status: the job stays in its startable status until the worker claims
+// it, and the marker makes the click survive a restart.
 //
-// The UPDATE is guarded on ready_for_review and on an unset marker, so a second
-// click is ErrSyncJobState, never a duplicate request; an unknown id is
-// ErrSyncJobNotFound.
+// The UPDATE is guarded on the table-derived start statuses and on an unset
+// marker, so a second click is ErrSyncJobState, never a duplicate request; an
+// unknown id is ErrSyncJobNotFound. Automatic mode may take the same call even
+// though its UI never offers it.
 func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
+	clause, guardArgs := syncJobMoveClause("status", syncJobStartStatuses())
+	args := []any{id}
+	args = append(args, guardArgs...)
 	res, err := s.DB.ExecContext(ctx, `
 		UPDATE sync_mux_jobs
 		SET mux_requested_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ? AND status = ? AND mux_requested_at IS NULL`,
-		id, SyncJobReadyForReview)
+		WHERE id = ? AND `+clause+` AND mux_requested_at IS NULL`, args...)
 	if err != nil {
 		return fmt.Errorf("store: request sync job %d mux: %w", id, err)
 	}
@@ -787,13 +795,13 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 	}
 	defer tx.Rollback()
 
-	// A request marker means something only on ready_for_review. Entering review
-	// starts a new analysis round, so a request must not survive into
-	// needs_review, where it would make the queue show requested:true and an
-	// un-hinted manual ready_for_review auto-mux. Clearing here (rather than in
-	// RequeueSyncJob) covers every path into the review state.
+	// A request marker means something only on a startable row (queued or
+	// ready_for_review). Entering review starts a new analysis round, and a
+	// failure is terminal: in both cases a stale marker would make the queue
+	// show requested:true for a row that is not waiting for Start. Clearing here
+	// (rather than in RequeueSyncJob) covers every path into those states.
 	clearRequest := ""
-	if to == SyncJobNeedsReview {
+	if to == SyncJobNeedsReview || to == SyncJobFailed {
 		clearRequest = ", mux_requested_at = NULL"
 	}
 
@@ -845,18 +853,22 @@ func (s *Store) CompleteSyncJob(ctx context.Context, id int64) (bool, error) {
 }
 
 // FailSyncJob records a terminal failure from the analysis or the mux
-// (analyzing|muxing -> failed) together with the message the UI shows.
+// (analyzing|muxing -> failed) together with the message the UI shows. It clears
+// the run request so a terminal row never carries a misleading "Requested".
 func (s *Store) FailSyncJob(ctx context.Context, id int64, errMessage string) (bool, error) {
 	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobFailed,
-		"error_message = NULLIF(?, '')", errMessage)
+		"error_message = NULLIF(?, ''), mux_requested_at = NULL", errMessage)
 }
 
 // RequeueSyncJob returns a mux whose target the media manager replaced to the
 // analysis queue (muxing -> queued, ADR-0018). It clears the stored error: the
-// row is work again, not a failure. Its source is muxing alone: the other way
-// into queued is the eligibility projection, which owns held rows.
+// row is work again, not a failure. It sets the run-request marker, so the
+// operator's durable intent survives the re-run: Manual re-analyses the new file
+// without a second Start. Its source is muxing alone: the other way into queued
+// is the eligibility projection, which owns held rows.
 func (s *Store) RequeueSyncJob(ctx context.Context, id int64) (bool, error) {
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobQueued, "error_message = NULL")
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobQueued,
+		"error_message = NULL, mux_requested_at = CURRENT_TIMESTAMP")
 }
 
 // transitionSyncJob performs one table-guarded move into to from the statuses

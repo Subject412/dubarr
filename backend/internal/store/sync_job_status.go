@@ -14,8 +14,10 @@ import "strings"
 type SyncJobStatus string
 
 const (
-	// SyncJobQueued is the analysis queue. The worker claims it
-	// (-> analyzing) and an operator may cancel it (-> cancelled).
+	// SyncJobQueued is the analysis queue. In Automatic mode the worker claims
+	// it immediately (-> analyzing); in Manual it waits for a start request
+	// (mux_requested_at) before it is work. An operator may cancel it
+	// (-> cancelled).
 	SyncJobQueued SyncJobStatus = "queued"
 	// SyncJobHeld waits for the eligibility projection: ReleaseHeldJobs is the
 	// only writer of held -> queued, and a rejected approval withdraws it
@@ -99,6 +101,24 @@ func SyncJobTerminalStatuses() []SyncJobStatus {
 	for _, status := range syncJobStatusOrder {
 		if len(syncJobTransitions[status]) == 0 {
 			out = append(out, status)
+		}
+	}
+	return out
+}
+
+// syncJobStartStatuses are the statuses where a start request is meaningful:
+// a declared move into analyzing (queued starts the whole sync) or into muxing
+// (ready_for_review starts only the mux). Derived, never retyped: the
+// transition table stays the only authority for status legality, and this is a
+// marker guard, not a status move.
+func syncJobStartStatuses() []SyncJobStatus {
+	var out []SyncJobStatus
+	for _, status := range syncJobStatusOrder {
+		for _, to := range syncJobTransitions[status] {
+			if to == SyncJobAnalyzing || to == SyncJobMuxing {
+				out = append(out, status)
+				break
+			}
 		}
 	}
 	return out

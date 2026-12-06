@@ -1272,7 +1272,9 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 }
 
 // TestMuxQueueAdvertisesOnlyServableActions is test group 3: can_start exactly
-// on ready_for_review and can_dismiss exactly on an undismissed failed row.
+// on ready_for_review, plus queued in Manual (the shipped default), and
+// can_dismiss exactly on an undismissed failed row. In Automatic a queued row
+// is analysed without a click, so it must not advertise Start.
 func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 	q := newQueueFixture(t)
 	for _, status := range []store.SyncJobStatus{
@@ -1283,13 +1285,33 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 	}
 
 	for _, item := range getQueue(t, q.mux).Items {
-		wantStart := item.State == string(store.SyncJobReadyForReview)
+		wantStart := item.State == string(store.SyncJobReadyForReview) ||
+			item.State == string(store.SyncJobQueued)
 		wantDismiss := item.State == string(store.SyncJobFailed)
 		if item.CanStart != wantStart {
-			t.Errorf("%s can_start = %v, want %v", item.State, item.CanStart, wantStart)
+			t.Errorf("Manual %s can_start = %v, want %v", item.State, item.CanStart, wantStart)
 		}
 		if item.CanDismiss != wantDismiss {
 			t.Errorf("%s can_dismiss = %v, want %v", item.State, item.CanDismiss, wantDismiss)
+		}
+	}
+
+	// Automatic claims queued rows itself: no Start is offered there, while a
+	// parked ready row still starts.
+	raw, err := json.Marshal(settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+	if err != nil {
+		t.Fatalf("marshal mux options: %v", err)
+	}
+	if err := q.settings.Set(context.Background(), settings.KeyMuxOptions, raw); err != nil {
+		t.Fatalf("set mux options: %v", err)
+	}
+	for _, item := range getQueue(t, q.mux).Items {
+		wantStart := item.State == string(store.SyncJobReadyForReview)
+		if item.CanStart != wantStart {
+			t.Errorf("Automatic %s can_start = %v, want %v", item.State, item.CanStart, wantStart)
 		}
 	}
 }
@@ -1390,13 +1412,13 @@ func TestQueueStateReasonReviewSentence(t *testing.T) {
 	const base = "The engine is not confident (unreliable). Align the donor by ear and submit a hint."
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview, Verdict: "unreliable",
-	}); got != base {
+	}, true); got != base {
 		t.Errorf("review sentence = %q, want %q", got, base)
 	}
 	reasoned := "No tempo was measured."
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview, Verdict: "drifting", ReviewReason: "  " + reasoned + " ",
-	}); got != "The engine is not confident (drifting). Align the donor by ear and submit a hint. "+reasoned {
+	}, true); got != "The engine is not confident (drifting). Align the donor by ear and submit a hint. "+reasoned {
 		t.Errorf("review sentence with reason = %q, want the reason appended", got)
 	}
 
@@ -1404,25 +1426,29 @@ func TestQueueStateReasonReviewSentence(t *testing.T) {
 	// sentence, and empty parentheses would read like a bug to the operator.
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview,
-	}); got != "The engine is not confident. Align the donor by ear and submit a hint." {
+	}, true); got != "The engine is not confident. Align the donor by ear and submit a hint." {
 		t.Errorf("verdictless review sentence = %q, want no empty parentheses", got)
 	}
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview, ReviewReason: reasoned,
-	}); got != "The engine is not confident. Align the donor by ear and submit a hint. "+reasoned {
+	}, true); got != "The engine is not confident. Align the donor by ear and submit a hint. "+reasoned {
 		t.Errorf("verdictless review sentence with reason = %q, want the reason appended", got)
 	}
 
 	for _, tc := range []struct {
-		job  store.MuxQueueJob
-		want string
+		job    store.MuxQueueJob
+		manual bool
+		want   string
 	}{
-		{store.MuxQueueJob{Status: store.SyncJobQueued}, "Waiting to be analysed."},
-		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, "Analysis is ready; start the mux when you want it."},
-		{store.MuxQueueJob{Status: store.SyncJobHeld}, "Waiting for the target to become eligible."},
+		{store.MuxQueueJob{Status: store.SyncJobQueued}, true,
+			"Not started. Start the sync when you are ready."},
+		{store.MuxQueueJob{Status: store.SyncJobQueued}, false, "Waiting to be analysed."},
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, true,
+			"Analysis is ready; start the mux when you want it."},
+		{store.MuxQueueJob{Status: store.SyncJobHeld}, true, "Waiting for the target to become eligible."},
 	} {
-		if got := queueStateReason(tc.job); got != tc.want {
-			t.Errorf("%s state_reason = %q, want %q", tc.job.Status, got, tc.want)
+		if got := queueStateReason(tc.job, tc.manual); got != tc.want {
+			t.Errorf("%s state_reason (manual %v) = %q, want %q", tc.job.Status, tc.manual, got, tc.want)
 		}
 	}
 }
@@ -1489,45 +1515,59 @@ func TestJobListPublicNeedsReview(t *testing.T) {
 	}
 }
 
-// TestMuxQueueRequestedMarker is the reload proof: a parked job the operator
-// asked the mux for carries requested=true, and one nobody asked for stays
-// false, so a page reloaded after the click still knows which is which.
+// TestMuxQueueRequestedMarker is the reload proof: a job the operator asked to
+// start carries requested=true — on ready it means the mux, on queued the whole
+// run — and a job nobody asked for stays false, so a page reloaded after the
+// click still knows which is which.
 func TestMuxQueueRequestedMarker(t *testing.T) {
 	q := newQueueFixture(t)
 	asked := q.seed(t, store.SyncJobReadyForReview)
 	unasked := q.seed(t, store.SyncJobReadyForReview)
+	queuedAsked := q.seed(t, store.SyncJobQueued)
+	queuedUnasked := q.seed(t, store.SyncJobQueued)
 	q.wireWorker(t)
 
-	rec := httptest.NewRecorder()
-	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
-		"/api/sync/jobs/"+strconv.FormatInt(asked, 10)+"/mux", nil))
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("mux request = %d %s", rec.Code, rec.Body)
+	for _, id := range []int64{asked, queuedAsked} {
+		rec := httptest.NewRecorder()
+		q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(id, 10)+"/mux", nil))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("mux request on job %d = %d %s", id, rec.Code, rec.Body)
+		}
 	}
 
 	flags := map[int64]bool{}
 	for _, item := range getQueue(t, q.mux).Items {
 		flags[item.ID] = item.Requested
 	}
-	if !flags[asked] {
-		t.Error("the operator-requested job is not marked requested")
+	for _, id := range []int64{asked, queuedAsked} {
+		if !flags[id] {
+			t.Errorf("the operator-requested job %d is not marked requested", id)
+		}
 	}
-	if got, ok := flags[unasked]; !ok || got {
-		t.Errorf("the parked job nobody requested: requested = %v (present %v), want false", got, ok)
+	for _, id := range []int64{unasked, queuedUnasked} {
+		if got, ok := flags[id]; !ok || got {
+			t.Errorf("the job %d nobody requested: requested = %v (present %v), want false", id, got, ok)
+		}
 	}
 }
 
-// TestRequestMuxRoute is test group 4: 202 on ready_for_review, 409 on every
-// other state, and 503 when the worker is not wired.
+// TestRequestMuxRoute is test group 4: 202 on queued and ready_for_review, 409
+// on every other state (including a second request on the same row), and 503
+// when the worker is not wired.
 func TestRequestMuxRoute(t *testing.T) {
 	q := newQueueFixture(t)
 	ready := q.seed(t, store.SyncJobReadyForReview)
+	queued := q.seed(t, store.SyncJobQueued)
 	ids := map[store.SyncJobStatus]int64{
-		store.SyncJobQueued:         q.seed(t, store.SyncJobQueued),
+		store.SyncJobQueued:         queued,
+		store.SyncJobHeld:           q.seed(t, store.SyncJobHeld),
 		store.SyncJobAnalyzing:      q.seed(t, store.SyncJobAnalyzing),
+		store.SyncJobNeedsReview:    q.seed(t, store.SyncJobNeedsReview),
 		store.SyncJobMuxing:         q.seed(t, store.SyncJobMuxing),
 		store.SyncJobFailed:         q.seed(t, store.SyncJobFailed),
 		store.SyncJobCompleted:      q.seed(t, store.SyncJobCompleted),
+		store.SyncJobCancelled:      q.seed(t, store.SyncJobCancelled),
 		store.SyncJobReadyForReview: ready,
 	}
 
@@ -1555,7 +1595,7 @@ func TestRequestMuxRoute(t *testing.T) {
 	for status, id := range ids {
 		rec := post("/api/sync/jobs/" + strconv.FormatInt(id, 10) + "/mux")
 		want := http.StatusConflict
-		if status == store.SyncJobReadyForReview {
+		if status == store.SyncJobReadyForReview || status == store.SyncJobQueued {
 			want = http.StatusAccepted
 		}
 		if rec.Code != want {
@@ -1563,13 +1603,39 @@ func TestRequestMuxRoute(t *testing.T) {
 		}
 	}
 
-	// The click is durable and only once: the second request is a conflict.
-	if rec := post("/api/sync/jobs/" + strconv.FormatInt(ready, 10) + "/mux"); rec.Code != http.StatusConflict {
-		t.Errorf("second mux request = %d, want 409", rec.Code)
+	// The click is durable and only once: a second request on either startable
+	// row is a conflict.
+	for _, id := range []int64{ready, queued} {
+		if rec := post("/api/sync/jobs/" + strconv.FormatInt(id, 10) + "/mux"); rec.Code != http.StatusConflict {
+			t.Errorf("second mux request on job %d = %d, want 409", id, rec.Code)
+		}
 	}
 	if rec := post("/api/sync/jobs/999999/mux"); rec.Code != http.StatusNotFound {
 		t.Errorf("mux unknown job = %d, want 404", rec.Code)
 	}
+
+	// The queued request is the whole run: the row is still queued (not moved
+	// to muxing) and now carries the marker the worker selects it by.
+	rec := jobRecByID(q, queued)
+	if rec.Status != store.SyncJobQueued {
+		t.Errorf("queued job status after start = %q, want queued", rec.Status)
+	}
+	if rec.MuxRequestedAt == "" {
+		t.Error("queued job has no run request after the accepted start")
+	}
+	if rec := jobRecByID(q, ready); rec.MuxRequestedAt == "" {
+		t.Error("ready job has no mux request after the accepted start")
+	}
+}
+
+// jobRecByID reads one job through the store, for assertions on a route's
+// persisted effect.
+func jobRecByID(q *queueFixture, id int64) store.SyncJobRecord {
+	rec, ok, err := q.db.SyncJobByID(context.Background(), id)
+	if err != nil || !ok {
+		return store.SyncJobRecord{}
+	}
+	return rec
 }
 
 // TestDismissSyncJobRoute is test group 5: 200 on a failed row, 409 otherwise.

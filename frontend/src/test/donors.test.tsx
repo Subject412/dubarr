@@ -671,6 +671,12 @@ type DonorsFetchOptions = {
   filesAfterRequeue?: unknown[]
   /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
   assignedFiles?: unknown[]
+  /** The listing served on every read after the first, so a refetch visibly changes rows. */
+  filesAfterRefresh?: unknown[]
+  /** While unresolved, watch-file reads after the first wait, so a test owns the landing moment. */
+  filesGate?: Promise<void>
+  /** A non-200 status for watch-file reads after the first, modelling a failed refetch. */
+  filesRefreshStatus?: number
   /** The approve route's answer; a 409 is the server's language refusal. */
   approve?: { body: unknown; status?: number }
   settings?: Record<string, unknown>
@@ -708,12 +714,22 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   // A successful requeue returns the row to the pending listing.
   let requeued = false
   let upgradeGets = 0
+  // The watch-file reads after the first are refetches: #307's subject.
+  let fileGets = 0
   // A successful dismissal records the acknowledgement, so the next listing
   // omits the failed row exactly as the server's visibility rule does.
   let dismissed = false
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/watch/files') && isMethod(init, 'GET')) {
+      fileGets += 1
+      if (fileGets > 1 && options.filesGate) await options.filesGate
+      if (fileGets > 1 && options.filesRefreshStatus && options.filesRefreshStatus !== 200) {
+        return jsonResponse(
+          { error: 'the watch folder is unreadable' },
+          options.filesRefreshStatus,
+        )
+      }
       if (url.includes('assign=')) {
         return jsonResponse({
           watch_dir: '/watch',
@@ -729,17 +745,20 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
               (file as { candidate?: { status?: string } | null }).candidate?.status !== 'failed',
           )
         : files
+      const refreshed =
+        fileGets > 1 && options.filesAfterRefresh ? options.filesAfterRefresh : null
       return jsonResponse({
         watch_dir: '/watch',
         configured: true,
         scan_error: options.scanError ?? '',
         policy_error: options.policyError ?? '',
         items:
-          matched && options.filesAfterMatch
+          refreshed ??
+          (matched && options.filesAfterMatch
             ? options.filesAfterMatch
             : requeued && options.filesAfterRequeue
               ? options.filesAfterRequeue
-              : listed,
+              : listed),
       })
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
@@ -2092,5 +2111,87 @@ describe('empty donor states', () => {
       'href',
       '/settings?section=storage.paths',
     )
+  })
+})
+
+/** A deferred promise the test resolves, so it owns when a refetch settles. */
+function deferredGate(): { gate: Promise<void>; release: () => void } {
+  let release = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { gate, release }
+}
+
+describe('donor refresh is user-initiated (#307)', () => {
+  it('keeps the button enabled and reads Refresh while a background invalidation refetches', async () => {
+    const { gate, release } = deferredGate()
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      filesGate: gate,
+      filesAfterRefresh: [readyFile, shrekFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { client } = renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    expect(screen.getByText('1 waiting')).toBeInTheDocument()
+    const button = screen.getByRole('button', { name: 'Refresh' })
+
+    // A mutation invalidates the listing behind the operator's back.
+    const invalidated = client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    await waitFor(() => expect(calls(fetchMock, '/api/watch/files', 'GET')).toHaveLength(2))
+    // The second read is in flight; only the listing may react to it.
+    expect(button).toBeEnabled()
+    expect(button).toHaveTextContent('Refresh')
+
+    release()
+    await invalidated
+    // The listing itself still updates from the invisible refetch.
+    await waitFor(() => expect(screen.getByText('2 waiting')).toBeInTheDocument())
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled()
+  })
+
+  it('shows Refreshing… only for the click and restores Refresh when it settles', async () => {
+    const { gate, release } = deferredGate()
+    const fetchMock = donorsFetch({ files: [readyFile], filesGate: gate })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(calls(fetchMock, '/api/watch/files', 'GET')).toHaveLength(2))
+
+    const busy = screen.getByRole('button', { name: 'Refreshing…' })
+    expect(busy).toBeDisabled()
+    // The click owns the label for exactly its own refetch.
+    release()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled(),
+    )
+  })
+
+  it('restores Refresh after a failed refetch and leaves the error surface intact', async () => {
+    const { gate, release } = deferredGate()
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      filesGate: gate,
+      filesRefreshStatus: 500,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(calls(fetchMock, '/api/watch/files', 'GET')).toHaveLength(2))
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled()
+
+    release()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled(),
+    )
+    expect(await screen.findByText(/Could not load the donor queue/)).toBeInTheDocument()
   })
 })

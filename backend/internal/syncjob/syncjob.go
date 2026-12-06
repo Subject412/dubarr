@@ -451,8 +451,10 @@ type MuxQueueItem struct {
 	// the recorded error, or what the state means. It is never a raw code.
 	StateReason  string `json:"state_reason"`
 	ErrorMessage string `json:"error_message,omitempty"`
-	CanStart     bool   `json:"can_start"`
-	CanDismiss   bool   `json:"can_dismiss"`
+	// CanStart is true on ready_for_review and, in Manual mode, on queued: a
+	// queued job in Automatic is claimed by the worker without a click.
+	CanStart   bool `json:"can_start"`
+	CanDismiss bool `json:"can_dismiss"`
 	// CanHint and CanCancel are the review hand-off: both true exactly on
 	// needs_review, where Start is not offered and Dismiss does not apply.
 	CanHint   bool `json:"can_hint"`
@@ -466,9 +468,10 @@ type MuxQueueItem struct {
 	// ReviewReason is the report's own explanation, absent when the verdict
 	// alone explains the pause.
 	ReviewReason string `json:"review_reason,omitempty"`
-	// Requested is the operator's durable start request: true exactly for a
-	// job a click asked the mux for, false for one an Automatic pass picked up.
-	// It survives a page reload, unlike the page's own optimistic marker.
+	// Requested is the operator's durable run request: true exactly for a job a
+	// click asked to start. On queued it means the whole sync was requested; on
+	// ready_for_review it means the mux was. It survives a page reload, unlike
+	// the page's own optimistic marker.
 	Requested bool `json:"requested"`
 	// PreviewState is the cache-derived state of a review row's bench samples
 	// (none/generating/ready/failed); empty for every other state, and "none"
@@ -496,14 +499,34 @@ func (s *Service) handleQueue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read the mux queue")
 		return
 	}
+	manual := s.manualMux(r.Context())
 	items := make([]MuxQueueItem, 0, len(jobs))
 	for _, job := range jobs {
-		items = append(items, s.muxQueueItem(job))
+		items = append(items, s.muxQueueItem(job, manual))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Service) muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
+// manualMux reports whether mux.options.process_mode is Manual (the shipped
+// default). A missing, unreadable or non-automatic section reads as Manual, the
+// same safe default as settings.MuxOptions and the worker: jobs wait rather than
+// start unattended.
+func (s *Service) manualMux(ctx context.Context) bool {
+	if s.settings == nil {
+		return true
+	}
+	raw, ok, err := s.settings.Get(ctx, settings.KeyMuxOptions)
+	if err != nil || !ok {
+		return true
+	}
+	var opts settings.MuxOptions
+	if json.Unmarshal(raw, &opts) != nil {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSpace(opts.ProcessMode), settings.MuxProcessAutomatic)
+}
+
+func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem {
 	item := MuxQueueItem{
 		ID:                 job.ID,
 		State:              string(job.Status),
@@ -518,9 +541,9 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
 		CalculatedOffsetMS: job.CalculatedOffsetMS,
 		Verdict:            job.Verdict,
 		PrecisionMS:        job.PrecisionMS,
-		StateReason:        queueStateReason(job),
+		StateReason:        queueStateReason(job, manual),
 		ErrorMessage:       job.ErrorMessage,
-		CanStart:           job.Status == store.SyncJobReadyForReview,
+		CanStart:           job.Status == store.SyncJobReadyForReview || (manual && job.Status == store.SyncJobQueued),
 		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
 		CanHint:            job.Status == store.SyncJobNeedsReview,
 		CanCancel:          job.Status == store.SyncJobNeedsReview,
@@ -539,9 +562,9 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob) MuxQueueItem {
 
 // queueStateReason is the sentence a queue row carries. A held row speaks its
 // hold reason, a failed row its recorded error, a review row the verdict it
-// could not confirm; the live states say what they are doing. A held row with
-// no known code gets a neutral sentence, never the code itself.
-func queueStateReason(job store.MuxQueueJob) string {
+// could not confirm; the live states say what they are doing. A queued row is
+// mode-dependent: in Manual it is not started until the operator asks.
+func queueStateReason(job store.MuxQueueJob, manual bool) string {
 	switch job.Status {
 	case store.SyncJobHeld:
 		if sentence, ok := heldReasonSentences[job.HeldReason]; ok {
@@ -554,6 +577,9 @@ func queueStateReason(job store.MuxQueueJob) string {
 		}
 		return "The job failed before it could finish."
 	case store.SyncJobQueued:
+		if manual {
+			return "Not started. Start the sync when you are ready."
+		}
 		return "Waiting to be analysed."
 	case store.SyncJobAnalyzing:
 		return "Analysing the track."
@@ -580,10 +606,12 @@ func queueStateReason(job store.MuxQueueJob) string {
 	return ""
 }
 
-// handleRequestMux records the operator's durable start request on a parked
-// job. The worker picks the marker up on its next pass, so the click survives a
-// restart; the row stays ready_for_review until then.
-// A second click (or any other status) is a 409, an unknown id a 404.
+// handleRequestMux records the operator's durable start request. The marker is
+// the run request: on a queued job it starts the whole sync (analysis, then the
+// mux a muxable report earns), on a ready job it starts only the mux. The worker
+// picks the marker up on its next pass, so the click survives a restart; the row
+// stays in its startable status until then.
+// A second click (or a non-startable status) is a 409, an unknown id a 404.
 func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
@@ -600,7 +628,7 @@ func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.RequestSyncJobMux(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, store.ErrSyncJobState):
-			writeError(w, http.StatusConflict, "only a job waiting for its mux can be started")
+			writeError(w, http.StatusConflict, "only a queued or ready job can be started")
 		case errors.Is(err, store.ErrSyncJobNotFound):
 			writeError(w, http.StatusNotFound, "sync job not found")
 		default:

@@ -319,8 +319,9 @@ func processPassCtx(t *testing.T, w *Worker, ctx context.Context) {
 	w.drain(ctx)
 }
 
-// setManualMux puts a rig back on the shipped Manual default: analysis runs,
-// but only a request marker (or a later switch to Automatic) starts the mux.
+// setManualMux puts a rig back on the shipped Manual default: neither the
+// analysis nor the mux runs until an operator start request (or a later switch
+// to Automatic).
 func setManualMux(t *testing.T, r *rig) {
 	t.Helper()
 	setMuxOptions(t, r.settings, settings.MuxOptions{
@@ -1304,7 +1305,7 @@ func TestDrainSkipsRequeuedJobAndRunsTheJobsBehindIt(t *testing.T) {
 }
 
 // TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass covers the case the
-// head-of-line test cannot: the row was analysed and parked in an earlier pass,
+// head-of-line test cannot: the row was parked with a report in an earlier pass,
 // so the pass that muxes it has only the mux step in visited. A target-changed
 // requeue must spend its analysis too; otherwise the same drain re-analyses the
 // job it just muxed.
@@ -1312,28 +1313,23 @@ func TestDrainDoesNotReanalyseAJobRequeuedFromAPreviousPass(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	jobID := r.newJob(t)
-
-	ex := &fakeExecutor{report: stableReport()}
-	w := newWorker(t, r, ex, &fakeMuxer{}, &fakeRescanner{})
-	processPass(t, w)
+	parkForMux(t, r, jobID, stableReport())
 	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobReadyForReview {
 		t.Fatalf("status after the parking pass = %q, want ready_for_review", rec.Status)
-	}
-	if len(ex.calls) != 1 {
-		t.Fatalf("executor calls after the parking pass = %v, want one analysis", ex.calls)
 	}
 
 	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
+	ex := &fakeExecutor{report: stableReport()}
 	mx := &scriptedMuxer{errs: map[int64]error{
 		jobID: fmt.Errorf("%w: %s", mux.ErrTargetChanged, r.target),
 	}}
-	w = newWorker(t, r, ex, mx, &fakeRescanner{})
+	w := newWorker(t, r, ex, mx, &fakeRescanner{})
 	w.drain(context.Background())
 
-	if len(ex.calls) != 1 {
-		t.Fatalf("executor calls = %v, want the earlier analysis only (no re-analysis in the mux pass)", ex.calls)
+	if len(ex.calls) != 0 {
+		t.Fatalf("executor calls = %v, want none in the mux pass", ex.calls)
 	}
 	if got := mx.count(jobID); got != 1 {
 		t.Fatalf("requeued job muxed %d times in one pass, want 1", got)
@@ -1512,21 +1508,19 @@ func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
 	setManualMux(t, r)
 
 	hintedID := r.newJob(t)
-	audio := r.stage(t, hintedID)
 	waitingID := r.newJob(t)
-	r.stage(t, waitingID)
 
 	report := stableReport()
 	report.OffsetsMS = []float64{1234}
-	w := newWorker(t, r, &fakeExecutor{report: report}, &fakeMuxer{}, &fakeRescanner{})
-
-	// Both jobs analyse and park; Manual mode starts neither mux.
-	processPass(t, w)
-	for _, id := range []int64{hintedID, waitingID} {
-		rec, _, _ := r.store.SyncJobByID(context.Background(), id)
-		if rec.Status != store.SyncJobReadyForReview {
-			t.Fatalf("job %d status = %q, want ready_for_review", id, rec.Status)
-		}
+	// Both jobs carry a recorded, muxable report; Manual mode starts neither
+	// mux without a marker or a hint.
+	parkForMux(t, r, hintedID, report)
+	parkForMux(t, r, waitingID, report)
+	// parkForMux records its own probe offset; this test pins the report's
+	// median instead, so put it on the row the mux reads.
+	if _, err := r.store.DB.Exec(
+		`UPDATE sync_mux_jobs SET calculated_offset_ms = 1234 WHERE id = ?`, hintedID); err != nil {
+		t.Fatalf("set calculated offset: %v", err)
 	}
 
 	// The hint is durable intent: +9999 ms here, never the published offset.
@@ -1537,7 +1531,7 @@ func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
 	}
 
 	mx := &fakeMuxer{}
-	w = newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
 	processPass(t, w)
 
 	if len(mx.jobs) != 1 || mx.jobs[0].ID != hintedID {
@@ -1560,7 +1554,7 @@ func TestHintedJobMuxesInManualModeAtTheReportedOffset(t *testing.T) {
 	if donorShift != 9999 {
 		t.Fatalf("hint donor_shift_ms = %d, want 9999 (unchanged)", donorShift)
 	}
-	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(r.workDir, "jobs", strconv.FormatInt(hintedID, 10))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging should be cleaned after the mux, stat err = %v", err)
 	}
 	if rec, _, _ := r.store.SyncJobByID(context.Background(), waitingID); rec.Status != store.SyncJobReadyForReview {
@@ -2906,12 +2900,15 @@ func TestProcessOnceSeparateModeMuxesTheTrimmedAudio(t *testing.T) {
 }
 
 // TestProcessOncePersistsReportConfidenceScore pins the worker's hand-off: the
-// analysed report's confidence scalar is persisted with the report, so a parked
-// job exposes 100 × the median checkpoint quality.
+// analysed report's confidence scalar is persisted with the report, so a job
+// that run to completion exposes 100 × the median checkpoint quality.
 func TestProcessOncePersistsReportConfidenceScore(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	jobID := r.newJob(t)
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
 
 	report := stableReport()
 	report.Qualities = []float64{0.9, 0.7, 0.5}
@@ -2920,8 +2917,8 @@ func TestProcessOncePersistsReportConfidenceScore(t *testing.T) {
 	processPass(t, w)
 
 	rec := jobRec(t, r, jobID)
-	if rec.Status != store.SyncJobReadyForReview {
-		t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 	if rec.ConfidenceScore != 70 {
 		t.Errorf("confidence_score = %v, want 70 (100 × median quality)", rec.ConfidenceScore)
@@ -3242,20 +3239,26 @@ func TestAppliedOffsetUnconfirmedRampIsZero(t *testing.T) {
 }
 
 // TestRecordSpeedAfterParkAndAfterFailure pins the diagnostic columns the
-// worker writes after each report: 1.0/none for an ordinary park and for a
-// failed unconfirmed ramp, and the tempo values after a successful tempo park.
+// worker writes after each report: 1.0/none for an ordinary run and for a
+// failed unconfirmed ramp, and the tempo values after a successful tempo run.
+// In Manual mode one Start owns the whole sync (#311), so the successful cases
+// end completed rather than parked — the columns are written at the park and
+// again at the finish, and the row carries what the encode applied.
 func TestRecordSpeedAfterParkAndAfterFailure(t *testing.T) {
 	t.Run("normal park", func(t *testing.T) {
 		r := newRig(t)
 		setManualMux(t, r)
 		jobID := r.newJob(t)
 		r.stage(t, jobID)
+		if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+			t.Fatalf("RequestSyncJobMux: %v", err)
+		}
 
 		w := newWorker(t, r, &fakeExecutor{report: stableReport()}, &fakeMuxer{}, &fakeRescanner{})
 		processPass(t, w)
 		rec := jobRec(t, r, jobID)
-		if rec.Status != store.SyncJobReadyForReview {
-			t.Fatalf("status = %q, want ready_for_review", rec.Status)
+		if rec.Status != store.SyncJobCompleted {
+			t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 		}
 		if rec.DetectedFPSRatio != 1.0 || rec.SpeedMode != store.SpeedModeNone {
 			t.Fatalf("speed columns = %v/%q, want 1.0/none", rec.DetectedFPSRatio, rec.SpeedMode)
@@ -3268,14 +3271,17 @@ func TestRecordSpeedAfterParkAndAfterFailure(t *testing.T) {
 		setTrackSourceFPS(t, r, 25)
 		jobID := r.newJob(t)
 		r.stage(t, jobID)
+		if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+			t.Fatalf("RequestSyncJobMux: %v", err)
+		}
 
 		mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
 		w := newWorker(t, r, &fakeExecutor{report: palRateReport()}, mx, &fakeRescanner{})
 		w.transcoder = &fakeTranscoder{}
 		processPass(t, w)
 		rec := jobRec(t, r, jobID)
-		if rec.Status != store.SyncJobReadyForReview {
-			t.Fatalf("status = %q, want ready_for_review", rec.Status)
+		if rec.Status != store.SyncJobCompleted {
+			t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 		}
 		if math.Abs(rec.DetectedFPSRatio-24000.0/1001.0/25) > 1e-9 {
 			t.Fatalf("detected_fps_ratio = %.9f, want the snapped factor", rec.DetectedFPSRatio)
@@ -3365,28 +3371,42 @@ func TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves(t *testing.T) {
 	setManualMux(t, r)
 	setTrackSourceFPS(t, r, 25)
 	jobID := r.newJob(t)
-	r.stage(t, jobID)
+	ctx := context.Background()
 
+	// Park the row exactly as the analysis pass would: the factor snapped to
+	// the 25 -> 23.976 container ratio, the offset that factor implies.
 	const palRatio = 24000.0 / 1001.0 / 25
-	mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
-	w := newWorker(t, r, &fakeExecutor{report: palRateReport()}, mx, &fakeRescanner{})
-	w.transcoder = &fakeTranscoder{}
-	processPass(t, w)
-
-	rec := jobRec(t, r, jobID)
-	if rec.Status != store.SyncJobReadyForReview {
+	report := palRateReport()
+	report.Fit.TempoFactor = palRatio
+	report.Fit.SlopeMSPerSec = (1 - palRatio) * 1000
+	report.Fit.TempoApplied = true
+	report.Fit.SpeedMode = store.SpeedModePALPitchRestore
+	staleOffset := int64(math.Round(report.Fit.InterceptMS / palRatio))
+	if ok, err := r.store.ClaimSyncJob(ctx, jobID); err != nil || !ok {
+		t.Fatalf("ClaimSyncJob(%d) = %v/%v", jobID, ok, err)
+	}
+	if err := r.store.RecordSyncJobReport(ctx, jobID, string(report.SyncMethod), staleOffset,
+		report.ConfidenceScore(), report, "", "", ""); err != nil {
+		t.Fatalf("RecordSyncJobReport: %v", err)
+	}
+	if ok, err := r.store.ParkSyncJobForReview(ctx, jobID); err != nil || !ok {
+		t.Fatalf("ParkSyncJobForReview(%d) = %v/%v", jobID, ok, err)
+	}
+	if err := r.store.RecordSyncJobSpeed(ctx, jobID, palRatio, store.SpeedModePALPitchRestore); err != nil {
+		t.Fatalf("RecordSyncJobSpeed: %v", err)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobReadyForReview {
 		t.Fatalf("status before the mux = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
 	}
-	if math.Abs(rec.DetectedFPSRatio-palRatio) > 1e-9 {
-		t.Fatalf("detected_fps_ratio = %.9f, want the analysis snap %.9f", rec.DetectedFPSRatio, palRatio)
-	}
-	staleOffset := rec.CalculatedOffsetMS
 
 	// The container now reports 24 fps. That is within 0.2 % of the stored
-	// 0.95904, so the mux path snaps to 0.96 instead of refusing.
+	// 0.95904, so the mux path snaps to 0.96 instead of refusing. #311: the
+	// marker on a parked row is what starts its mux in Manual mode.
 	const newRatio = 24.0 / 25
-	mx.frameRate = 24
-	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+	mx := &fakeMuxer{frameRate: 24}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = &fakeTranscoder{}
+	if err := r.store.RequestSyncJobMux(ctx, jobID); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
 	processPass(t, w)
@@ -3399,7 +3419,7 @@ func TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves(t *testing.T) {
 		t.Fatalf("mux offset = %d, want %d for the re-snapped factor %.5f (stale offset was %d)",
 			got, wantOffset, newRatio, staleOffset)
 	}
-	rec = jobRec(t, r, jobID)
+	rec := jobRec(t, r, jobID)
 	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}

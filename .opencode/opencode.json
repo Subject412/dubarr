@@ -89,7 +89,7 @@
     "keep": {
       "tokens": 30000
     },
-    "buffer": "15%"
+    "buffer": "35%"
   },
   "experimental": {
     "subagent_depth": 2

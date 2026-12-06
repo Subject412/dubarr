@@ -7,7 +7,7 @@ Use these; do not assume anything else is installed.
 - Git/GitHub: `git` 2.47, `gh` 2.106 (authenticated as Subject412, HTTPS credential helper wired).
 - Build: `go` 1.27.4, `node` 26.14.0, `npm` 12.2.3, `docker` 26 + compose 5.8. `frontend/node_modules` is installed and `cd frontend && npm ci && npm run build && npm run lint` works; `npm run build` writes the SPA to `backend/web`. CI still builds the SPA and fails if the committed bundle differs, so regenerate and commit it rather than hand-editing it.
 - Media: `ffmpeg` n9.1, `ffprobe`, `mkvmerge` 104, all on PATH. DB: `sqlite3` 3.54.
-- Lab: `dubarr-lab` (wraps `/root/lab/dubarr/testenv`; compose project lives in `/root/lab/dubarr`).
+- Lab: `dubarr-lab` (wraps `/root/lab/dubarr/testenv`; compose project lives in `/root/lab/dubarr`). Run `dubarr-lab down` after tests when the next stage does not need the stack — keeps state, frees RAM.
 - MCP: `playwright` (headless Chromium, navigate/click/fill/screenshot/console) and `context7` (library docs) are configured in OpenCode.
 - Also: `bat`, `eza`, `sd`, `make`, `duf`, `tree`, `yq` 3.4 (Python jq wrapper), `delta`, `shellcheck`, `shfmt`, `tokei`.
 
@@ -20,7 +20,7 @@ Shell is bash-compatible and broadly allowed: `cd`, `echo`, `find`, `ls`, `head`
 Only these are hard-denied. If one is refused, do not retry a variant:
 
 - `sudo` (and anything that needs it).
-- `docker`, `podman`, `nerdctl` — use `dubarr-lab` (`status`, `logs`, `api`, `arr`, `reset`, `up`, `build`).
+- `docker`, `podman`, `nerdctl` — use `dubarr-lab` (`status`, `down`, `logs`, `api`, `arr`, `reset`, `up`, `build`).
 - force-push (`git push --force`/`-f`).
 - pushing directly to `main` (`git push origin main`, `git push … HEAD:main`). Open a PR instead.
 

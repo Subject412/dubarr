@@ -43,5 +43,6 @@ Run what the plan requires, from a scratch copy; the working tree stays as you f
 `dubarr-lab` reaches the stack: `build` (local image), `reset`, `reset --fresh`,
 `up`, `down`, `status`, `logs`, `api METHOD PATH`, `arr KIND METHOD PATH`.
 `reset` restores the frozen baseline; `reset --fresh` walks the first-run path.
+When the checks finish and no later stage needs the stack, run `dubarr-lab down` — it keeps state and frees the stack's RAM.
 
 Report per command: pass/fail, the exact command, and the first actionable cause with only the failure lines that identify it — ≤15 lines in total. Source, tests and protected files stay as you found them. An ambiguous result, or a defect outside the brief, comes back as a line starting `QUESTION:`. Structured report only, back to the orchestrator. Tools are your `permissions:` block and `.opencode/TOOLBOX.md`.

@@ -391,8 +391,8 @@ export type WatchFileCandidate = {
   parse_confidence?: string
   /**
    * The evidence an automatic match used ("tmdb" | "imdb" | "tvdb" |
-   * "title_year"); empty on a manual pick and on rows matched before it was
-   * persisted. Only meaningful while `parse_confidence` is `exact`.
+   * "title_year" | "lookup"); empty on a manual pick and on rows matched before
+   * it was persisted. Only meaningful while `parse_confidence` is `exact`.
    */
   matched_by?: string
   /** The persisted parse coordinates, so a multi-episode donor can show every number. */

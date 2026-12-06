@@ -924,9 +924,10 @@ function ExecutePanel({ onCreated }: { onCreated: (job: SyncJob) => void }) {
   const vault = useVault()
   const [vaultTrackId, setVaultTrackId] = useState<number | null>(null)
   const [libraryQuery, setLibraryQuery] = useState('')
+  const [includeSpecials, setIncludeSpecials] = useState(false)
   const [libraryTarget, setLibraryTarget] = useState<LibrarySearchItem | null>(null)
   const debounced = useDebouncedValue(libraryQuery, 300)
-  const search = useLibrarySearch(debounced)
+  const search = useLibrarySearch(debounced, includeSpecials)
   const create = useCreateSyncJob()
   const tooShort = debounced.trim().length < 2
 
@@ -966,6 +967,17 @@ function ExecutePanel({ onCreated }: { onCreated: (job: SyncJob) => void }) {
 
         <div className="space-y-1.5">
           <span className="block text-sm font-medium text-zinc-200">Library target</span>
+          <label className="flex items-center gap-2 text-xs text-zinc-400">
+            <input
+              type="checkbox"
+              data-testid="include-specials"
+              aria-label="Include specials"
+              checked={includeSpecials}
+              onChange={(event) => setIncludeSpecials(event.target.checked)}
+              className="h-4 w-4 rounded border-ink-600 bg-ink-950 text-accent-500 focus:ring-accent-500"
+            />
+            Include specials
+          </label>
           <Input
             aria-label="Library target search"
             placeholder="Search the arr library…"

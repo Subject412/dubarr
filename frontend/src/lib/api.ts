@@ -1401,6 +1401,12 @@ export type SyncReport = {
   classification: string
   checkpoints: SyncCheckpoint[]
   sync_method: string
+  /**
+   * The named low-pass band a cross-language fallback decoded with (#255).
+   * Absent on a same-language report and on any report written before #255;
+   * `sync_method` is what tells the cases apart.
+   */
+  lowpass_filter?: string
   /** Checkpoint-ordered, like `offsets_ms`; absent on a 0.4.0 report. */
   match_z?: number[]
   /** Coarsest precision among the checkpoints; absent on a 0.4.0 report. */

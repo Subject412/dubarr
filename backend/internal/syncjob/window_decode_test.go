@@ -290,7 +290,7 @@ func TestWindowStartTimeCorrection(t *testing.T) {
 			// The reference WAV is already band-filtered, so re-cutting it must
 			// not filter it again; the fixture is decoded with the production
 			// filter, exactly as a real job would.
-			if err := decodeWindow(ctx, "ffmpeg", fixture, fixtureAudioStream, analysisFilter(reflang.SameLangReference), arm.w, SideTarget, WindowPrerollSec, target); err != nil {
+			if err := decodeWindow(ctx, "ffmpeg", fixture, fixtureAudioStream, analysisFilter(reflang.SameLangReference, ""), arm.w, SideTarget, WindowPrerollSec, target); err != nil {
 				t.Fatalf("decode target window: %v", err)
 			}
 			if err := decodeWindow(ctx, "ffmpeg", reference, 0, "anull", arm.w, SideDonor, WindowPrerollSec, donor); err != nil {
@@ -498,7 +498,7 @@ func writeStartTimeFixture(t *testing.T, dir string) (fixture, reference string)
 		"-i", fixture,
 		"-map", fmt.Sprintf("0:%d", fixtureAudioStream),
 		"-ac", "1", "-ar", "8000",
-		"-af", analysisFilter(reflang.SameLangReference),
+		"-af", analysisFilter(reflang.SameLangReference, ""),
 		"-c:a", "pcm_f32le", reference)
 	if _, err := os.Stat(reference); err != nil {
 		t.Fatalf("reference decode: %v", err)

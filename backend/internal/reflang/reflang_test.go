@@ -1,11 +1,17 @@
 package reflang
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/Subject412/dubarr/backend/internal/probe"
 )
+
+// numericBand matches a hardcoded frequency range such as "30-200 Hz". The
+// low-pass band is a setting, so no reason string may name one: the report
+// carries the selected band by name instead.
+var numericBand = regexp.MustCompile(`\d+\s*-\s*\d+\s*Hz`)
 
 // track is a compact AudioTrack builder for table tests. lang is given in any
 // spelling probe.ISO639_1 understands (eng, jpn, und, ...).
@@ -212,6 +218,14 @@ func TestResolveLowpassMethodAndTargetPreference(t *testing.T) {
 		}
 		if p.Target.LanguageISO1 != "ja" {
 			t.Errorf("target = %q, want ja", p.Target.LanguageISO1)
+		}
+		// The band is the setting's, not the resolver's: the reason must not pin
+		// a numeric band that the decode no longer necessarily runs.
+		if numericBand.MatchString(p.Reason) {
+			t.Errorf("reason still names a numeric band: %q", p.Reason)
+		}
+		if !strings.Contains(p.Reason, "low-pass fallback") {
+			t.Errorf("reason does not name the fallback: %q", p.Reason)
 		}
 	})
 

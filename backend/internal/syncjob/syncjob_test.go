@@ -720,7 +720,7 @@ func TestAnalysisPolicyDefaultsLegacyPreferOriginal(t *testing.T) {
 		settings.KeyLanguagesPolicy, legacy); err != nil {
 		t.Fatalf("insert legacy languages.policy: %v", err)
 	}
-	policy, _ := f.svc.analysisPolicy(ctx)
+	policy, _, _, _ := f.svc.analysisPolicy(ctx)
 	if !policy.PreferOriginalLanguage {
 		t.Error("analysisPolicy: PreferOriginalLanguage = false for a legacy row, want true")
 	}
@@ -733,7 +733,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
-	if _, cfg := f.svc.analysisPolicy(ctx); cfg.ParallelCheckpoints != 1 {
+	if _, cfg, _, _ := f.svc.analysisPolicy(ctx); cfg.ParallelCheckpoints != 1 {
 		t.Fatalf("seeded parallel_checkpoints = %d, want 1", cfg.ParallelCheckpoints)
 	}
 
@@ -744,7 +744,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 		settings.KeySyncDefaults, legacy); err != nil {
 		t.Fatalf("insert legacy sync.defaults: %v", err)
 	}
-	_, cfg := f.svc.analysisPolicy(ctx)
+	_, cfg, _, _ := f.svc.analysisPolicy(ctx)
 	if cfg.ParallelCheckpoints != 1 {
 		t.Errorf("legacy row parallel_checkpoints = %d, want 1", cfg.ParallelCheckpoints)
 	}
@@ -760,7 +760,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 		settings.KeySyncDefaults, stored); err != nil {
 		t.Fatalf("insert stored sync.defaults: %v", err)
 	}
-	_, cfg = f.svc.analysisPolicy(ctx)
+	_, cfg, _, _ = f.svc.analysisPolicy(ctx)
 	if cfg.ParallelCheckpoints != 5 {
 		t.Errorf("stored parallel_checkpoints = %d, want 5", cfg.ParallelCheckpoints)
 	}
@@ -775,7 +775,7 @@ func TestAnalysisPolicyAnalysisSource(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
-	if _, cfg := f.svc.analysisPolicy(ctx); cfg.AnalysisSource != settings.DefaultAnalysisSource {
+	if _, cfg, _, _ := f.svc.analysisPolicy(ctx); cfg.AnalysisSource != settings.DefaultAnalysisSource {
 		t.Fatalf("seeded analysis_source = %q, want %q", cfg.AnalysisSource, settings.DefaultAnalysisSource)
 	}
 
@@ -796,7 +796,7 @@ func TestAnalysisPolicyAnalysisSource(t *testing.T) {
 				settings.KeySyncDefaults, tc.row); err != nil {
 				t.Fatalf("insert sync.defaults %s: %v", tc.row, err)
 			}
-			_, cfg := f.svc.analysisPolicy(ctx)
+			_, cfg, _, _ := f.svc.analysisPolicy(ctx)
 			if cfg.AnalysisSource != tc.want {
 				t.Errorf("cfg.AnalysisSource = %q, want %q for row %s", cfg.AnalysisSource, tc.want, tc.row)
 			}
@@ -820,7 +820,7 @@ func TestAnalysisPolicyReadsStrategy(t *testing.T) {
 		t.Fatalf("insert sync.strategy: %v", err)
 	}
 
-	_, cfg := f.svc.analysisPolicy(ctx)
+	_, cfg, _, _ := f.svc.analysisPolicy(ctx)
 	want := []analyze.Technique{
 		{ID: analyze.TechniqueWaveform, Enabled: true, When: analyze.WhenAlways, MinConfidence: 0.1, MinMatchZ: 5},
 		{ID: analyze.TechniqueMFCC, Enabled: true, When: analyze.WhenBelowConfidence, MinConfidence: 0.2, MinMatchZ: 8},
@@ -854,7 +854,7 @@ func TestAnalysisPolicyFallsBackToDefaultOnGarbage(t *testing.T) {
 				settings.KeySyncStrategy, tc.row); err != nil {
 				t.Fatalf("insert sync.strategy %s: %v", tc.row, err)
 			}
-			_, cfg := f.svc.analysisPolicy(ctx)
+			_, cfg, _, _ := f.svc.analysisPolicy(ctx)
 			if !reflect.DeepEqual(cfg.Strategy, analyze.DefaultStrategy()) {
 				t.Fatalf("cfg.Strategy = %+v for row %s, want the shipped default", cfg.Strategy, tc.row)
 			}
@@ -875,7 +875,7 @@ func TestAnalysisPolicyDropsAnUnknownTechniqueOnly(t *testing.T) {
 		settings.KeySyncStrategy, row); err != nil {
 		t.Fatalf("insert sync.strategy: %v", err)
 	}
-	_, cfg := f.svc.analysisPolicy(ctx)
+	_, cfg, _, _ := f.svc.analysisPolicy(ctx)
 	if len(cfg.Strategy.Techniques) != 1 {
 		t.Fatalf("cfg.Strategy.Techniques = %+v, want only the known entry", cfg.Strategy.Techniques)
 	}
@@ -889,7 +889,7 @@ func TestAnalysisPolicyDropsAnUnknownTechniqueOnly(t *testing.T) {
 // identical to 0.4.0's.
 func TestAnalysisPolicySeededStrategyIsTheDefault(t *testing.T) {
 	f := newFixture(t)
-	_, cfg := f.svc.analysisPolicy(context.Background())
+	_, cfg, _, _ := f.svc.analysisPolicy(context.Background())
 	if !reflect.DeepEqual(cfg.Strategy, analyze.DefaultStrategy()) {
 		t.Fatalf("seeded cfg.Strategy = %+v, want %+v", cfg.Strategy, analyze.DefaultStrategy())
 	}

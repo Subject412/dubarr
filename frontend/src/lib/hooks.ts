@@ -43,6 +43,7 @@ import {
   type QueueMatchResponse,
   type QueueTransition,
   type SettingsEnvelope,
+  type SyncHint,
   type SyncJob,
   type SyncJobStatus,
   type SyncJobsResponse,
@@ -91,6 +92,8 @@ export const queryKeys = {
   /** One review row's bench manifest; keyed by job and scene (#253). */
   preview: (id: number, scene: number) =>
     ['sync', 'jobs', id, 'preview', scene] as const,
+  /** One review row's hint audit trail, newest first (#253, P4). */
+  syncHints: (id: number) => ['sync', 'jobs', id, 'hints'] as const,
   /**
    * The history reads. The bare `history` key is the invalidation prefix; each
    * tab is keyed by its per-file filters (none on the global History page).
@@ -477,6 +480,42 @@ export function usePreview(
 }
 
 /**
+ * Queues another candidate window for a review row (#253, P4). The bench polls
+ * that scene's manifest itself; dropping a previous answer for the same key
+ * keeps a scene that once failed from replaying its old sentence before the
+ * fresh read lands.
+ */
+export function usePreviewScene(): UseMutationResult<
+  { state: string; scene: number },
+  Error,
+  { jobId: number; index: number }
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ jobId, index }) => api.previewScene(jobId, index),
+    onSuccess: (_data, { jobId, index }) => {
+      client.removeQueries({ queryKey: queryKeys.preview(jobId, index), exact: true })
+    },
+  })
+}
+
+/**
+ * A review row's stored hints, newest first as the server orders them. It is
+ * audit: the bench only reads it, and a submission is made from the player.
+ */
+export function useSyncHints(
+  jobId: number,
+  enabled = true,
+): UseQueryResult<{ items: SyncHint[] }> {
+  return useQuery({
+    queryKey: queryKeys.syncHints(jobId),
+    queryFn: () => api.syncHints(jobId),
+    enabled: enabled && jobId > 0,
+    retry: false,
+  })
+}
+
+/**
  * One history request from the current filters and keyset cursor. `beforeId`
  * is 0 on the first page — the API omits a non-positive cursor rather than
  * sending one the server rejects.
@@ -579,6 +618,7 @@ export function useSubmitHint(): UseMutationResult<
   const refresh = (jobId: number) => {
     void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
     void client.invalidateQueries({ queryKey: queryKeys.syncJob(jobId) })
+    void client.invalidateQueries({ queryKey: queryKeys.syncHints(jobId) })
   }
   return useMutation({
     mutationFn: ({ jobId, filmTimeMs, donorShiftMs }) =>

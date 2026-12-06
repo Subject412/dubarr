@@ -885,6 +885,20 @@ describe('sync studio', () => {
     expect(await screen.findByTestId('sync-status')).toHaveTextContent('Needs a hand')
   })
 
+  it('opens the job named by ?job in the existing list and detail', async () => {
+    // #253 P4: a bench marker deep-links to /sync?job=<id>; the Studio selects
+    // that job in the list it already has rather than adding a second view.
+    const newest = makeJob({ id: 41, status: 'done' })
+    const linked = makeJob({ id: 42, status: 'needs_review', report: undefined })
+    stubJobList([newest, linked])
+    renderWithProviders(<SyncPage />, { route: '/sync?job=42' })
+
+    const row = await screen.findByTestId('sync-job-row-42')
+    expect(row).toHaveAttribute('aria-current', 'true')
+    expect(screen.getByTestId('sync-job-row-41')).not.toHaveAttribute('aria-current')
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Needs a hand')
+  })
+
   it('keeps the checkpoint chart, the report and both actions on the Studio', async () => {
     // The copy change removes nothing: a failed job still offers Re-run, the
     // report still draws its chart and checkpoints, and Execute stays.

@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { ApiError } from '../lib/api'
 import type {
   HintLocal,
   MuxQueueItem,
+  PreviewCheckpoint,
   PreviewDonorTrack,
   PreviewManifest,
   PreviewTargetTrack,
+  SyncHint,
 } from '../lib/api'
-import { usePreview, useSubmitHint } from '../lib/hooks'
+import { usePreview, usePreviewScene, useSubmitHint, useSyncHints } from '../lib/hooks'
 import { donorTimeSec } from './sync-bench-time'
 import { Alert, Button, Spinner } from './ui'
 
@@ -64,6 +67,19 @@ function trackLabel(language: string, index: number): string {
 }
 
 /**
+ * One stored hint's local refine as audit (#253, P4). An error is the clamp or
+ * weak peak that was recorded; absent fields are not invented.
+ */
+function hintLocalLabel(hint: SyncHint): string {
+  if (hint.local_error) return `local error: ${hint.local_error}`
+  const parts: string[] = []
+  if (hint.local_offset_ms != null) parts.push(signedMs(hint.local_offset_ms))
+  if (hint.local_quality != null) parts.push(`q ${hint.local_quality.toFixed(2)}`)
+  if (hint.local_match_z != null) parts.push(`z ${hint.local_match_z.toFixed(1)}`)
+  return parts.length > 0 ? `local ${parts.join(' · ')}` : 'local —'
+}
+
+/**
  * One review row's player: the video is the master clock and every target and
  * donor track is a separate audio element. The shift is prefilled from the
  * engine's guess and moves the whole donor set; submitting sends the playhead
@@ -104,6 +120,11 @@ function BenchPlayer({
   const [solo, setSolo] = useState<string | null>(null)
   const [mediaError, setMediaError] = useState<string | null>(null)
   const [playbackError, setPlaybackError] = useState<string | null>(null)
+  // The anchor applies once, to the scene the bench opened with. A scene
+  // switch (including a cycle back to that scene) always starts at its own
+  // window start (#253, P4).
+  const anchorPending = useRef(true)
+  const lastScene = useRef(manifest.scene)
 
   const defaultKey = manifest.target_tracks[0]
     ? targetKey(manifest.target_tracks[0])
@@ -167,9 +188,25 @@ function BenchPlayer({
     }
   }, [])
 
+  // A scene switch keeps the selected shift but rewinds the master clock to
+  // the new window's first frame; the audio follows through the same mapping.
+  // oxlint-disable react/set-state-in-effect
+  useEffect(() => {
+    if (lastScene.current === manifest.scene) return
+    lastScene.current = manifest.scene
+    anchorPending.current = false
+    const video = videoRef.current
+    if (video) seekElement(video, 0)
+    for (const [key, audio] of audioRefs.current) {
+      seekElement(audio, audioTimeSec(key, 0, manifest, shiftMs))
+    }
+    setPlayheadSec(0)
+  }, [manifest, shiftMs])
+  // oxlint-enable react/set-state-in-effect
+
   const windowLenSec = manifest.window_len_ms / 1000
   // A row's anchor checkpoint opens the bench at that film time, clamped into
-  // this six-minute sample. No anchor (0) leaves the playhead at the window start.
+  // the initial sample. `onLoadedMetadata` consumes it once.
   const startAtSec =
     startAtFilmMs != null && startAtFilmMs > 0
       ? Math.min(
@@ -177,6 +214,24 @@ function BenchPlayer({
           windowLenSec,
         )
       : null
+
+  // Only checkpoints inside this six-minute sample have a place on its
+  // timeline; the rest are on the Studio chart (#253, P4).
+  const markerViews = manifest.checkpoints
+    .map((checkpoint: PreviewCheckpoint, index: number) => ({ checkpoint, index }))
+    .filter(({ checkpoint }) => {
+      const fraction =
+        manifest.window_len_ms > 0
+          ? (checkpoint.film_time_ms - manifest.window_start_ms) / manifest.window_len_ms
+          : -1
+      return fraction >= 0 && fraction <= 1
+    })
+    .map(({ checkpoint, index }) => ({
+      checkpoint,
+      index,
+      fraction:
+        (checkpoint.film_time_ms - manifest.window_start_ms) / manifest.window_len_ms,
+    }))
 
   const seekTo = (sec: number) => {
     const next = Math.min(Math.max(sec, 0), windowLenSec)
@@ -337,6 +392,41 @@ function BenchPlayer({
         </span>
       </div>
 
+      {markerViews.length > 0 && (
+        <div
+          data-testid={`sync-bench-markers-${job.id}`}
+          className="relative h-5"
+          aria-label="Checkpoints in this sample"
+        >
+          {markerViews.map(({ checkpoint, index, fraction }) => (
+            <div
+              key={`${checkpoint.position_pct}-${index}`}
+              className="absolute top-0 -translate-x-1/2 text-center"
+              style={{ left: `${fraction * 100}%` }}
+            >
+              <button
+                type="button"
+                data-testid={`sync-bench-marker-${index}`}
+                aria-label={`Seek to checkpoint ${signedMs(checkpoint.offset_ms)}, quality ${checkpoint.quality.toFixed(2)}`}
+                title={`${signedMs(checkpoint.offset_ms)} · quality ${checkpoint.quality.toFixed(2)} · film ${checkpoint.film_time_ms} ms`}
+                onClick={() => seekTo(fraction * windowLenSec)}
+                className="whitespace-nowrap rounded-sm border border-accent-500/40 bg-ink-950/80 px-1 font-mono text-[9px] text-accent-300 hover:border-accent-400 hover:text-accent-200"
+              >
+                {signedMs(checkpoint.offset_ms)}
+              </button>
+              <Link
+                to={`/sync?job=${job.id}`}
+                data-testid={`sync-bench-marker-link-${index}`}
+                aria-label={`Open checkpoint at ${checkpoint.film_time_ms} ms in Sync Studio`}
+                className="block text-[9px] leading-tight text-accent-400 hover:underline"
+              >
+                Studio
+              </Link>
+            </div>
+          ))}
+        </div>
+      )}
+
       <video
         ref={videoRef}
         data-testid={`sync-bench-video-${job.id}`}
@@ -345,6 +435,8 @@ function BenchPlayer({
         playsInline
         onLoadedMetadata={() => {
           setVideoReady(true)
+          if (!anchorPending.current) return
+          anchorPending.current = false
           if (startAtSec != null) seekTo(startAtSec)
         }}
         onTimeUpdate={(event) => setPlayheadSec(event.currentTarget.currentTime)}
@@ -593,11 +685,73 @@ export function SyncBench({
   /** Told when a manifest lands, so a stale page notice can be cleared. */
   onPreviewRecovered?: () => void
 }) {
-  const preview = usePreview(job.id, 0, true)
+  const [activeScene, setActiveScene] = useState(0)
+  const [candidateScene, setCandidateScene] = useState<number | null>(null)
+  const [sceneError, setSceneError] = useState<string | null>(null)
+  const switchScene = usePreviewScene()
+  const preview = usePreview(job.id, activeScene, true)
   const manifest = preview.data?.state === 'ready' ? preview.data.manifest : null
+  // The candidate is polled beside the playing scene, so a slow or failed
+  // encode never takes the current sample away from the operator (#253, P4).
+  const candidate = usePreview(job.id, candidateScene ?? 0, candidateScene !== null)
+  const hints = useSyncHints(job.id)
   const retryPreview = () => {
     void preview.refetch()
   }
+  // The candidate effect must not re-run on every render just because the
+  // query result object changed identity; the latest refetch lives in a ref.
+  const refetchPreview = useRef(preview.refetch)
+  useEffect(() => {
+    refetchPreview.current = preview.refetch
+  })
+
+  // Adopting the polled candidate is a reaction to external data, not a
+  // derived render value; the guard below is the state machine.
+  // oxlint-disable react/set-state-in-effect
+  useEffect(() => {
+    if (candidateScene === null) return
+    if (candidate.error) {
+      // A stale index was bounded by an old scene list (404). Re-read the
+      // manifest so the next click uses the current list instead of repeating
+      // a window this job no longer offers.
+      if (candidate.error instanceof ApiError && candidate.error.status === 404) {
+        void refetchPreview.current()
+      }
+      setSceneError(`Could not switch scene: ${candidate.error.message}`)
+      setCandidateScene(null)
+      return
+    }
+    if (candidate.data?.state === 'ready') {
+      setActiveScene(candidateScene)
+      setCandidateScene(null)
+      setSceneError(null)
+    } else if (candidate.data?.state === 'failed') {
+      setSceneError(candidate.data.error)
+      setCandidateScene(null)
+    }
+  }, [candidateScene, candidate.data, candidate.error])
+  // oxlint-enable react/set-state-in-effect
+
+  const requestScene = (index: number) => {
+    setSceneError(null)
+    switchScene.mutate(
+      { jobId: job.id, index },
+      {
+        onSuccess: () => setCandidateScene(index),
+        onError: (error) =>
+          setSceneError(`Could not switch scene: ${error.message}`),
+      },
+    )
+  }
+
+  // A legacy/null manifest has no scene list; the control is hidden then.
+  const sceneList = manifest?.scenes ?? []
+  const nextSceneIndex =
+    manifest && sceneList.length > 0
+      ? (manifest.scene + 1) % sceneList.length
+      : 0
+  const sceneSwitching = switchScene.isPending || candidateScene !== null
+  const hintItems = [...(hints.data?.items ?? [])].sort((a, b) => b.id - a.id)
 
   // A fetch error or a failed generation is the same dead end: the row must
   // reopen the numeric form. The callbacks live in a ref so the effect does not
@@ -629,10 +783,36 @@ export function SyncBench({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-amber-200">Bench</span>
-        <Link to="/sync" className="text-[11px] text-accent-400 hover:underline">
-          Open in Sync Studio
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {manifest && sceneList.length > 1 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={sceneSwitching}
+              onClick={() => requestScene(nextSceneIndex)}
+            >
+              {sceneSwitching ? 'Switching scene…' : 'Try another scene'}
+            </Button>
+          )}
+          <Link
+            to={`/sync?job=${job.id}`}
+            className="text-[11px] text-accent-400 hover:underline"
+          >
+            Open in Sync Studio
+          </Link>
+        </div>
       </div>
+
+      {sceneError && (
+        <Alert tone="warning">
+          <span data-testid={`sync-bench-scene-error-${job.id}`}>{sceneError}</span>
+        </Alert>
+      )}
+      {candidateScene !== null && (
+        <div data-testid={`sync-bench-scene-preparing-${job.id}`}>
+          <Spinner label="Preparing scene…" />
+        </div>
+      )}
 
       {preview.isLoading && <Spinner label="Loading bench preview" />}
       {preview.error && (
@@ -676,6 +856,46 @@ export function SyncBench({
           onPreviewUnavailable={onPreviewUnavailable}
         />
       )}
+
+      <section
+        data-testid={`sync-bench-history-${job.id}`}
+        className="space-y-1 border-t border-amber-500/20 pt-2"
+      >
+        <p className="text-[11px] font-medium text-zinc-400">Hint history</p>
+        {hints.isLoading && <p className="text-[11px] text-zinc-500">Loading hints…</p>}
+        {hints.error && (
+          <p
+            data-testid={`sync-bench-history-error-${job.id}`}
+            className="text-[11px] text-red-300"
+          >
+            Could not load hint history: {hints.error.message}
+          </p>
+        )}
+        {hints.data && hintItems.length === 0 && (
+          <p
+            data-testid={`sync-bench-history-empty-${job.id}`}
+            className="text-[11px] text-zinc-500"
+          >
+            No hints submitted for this job yet.
+          </p>
+        )}
+        {hintItems.length > 0 && (
+          <ul className="space-y-1">
+            {hintItems.map((hint) => (
+              <li
+                key={hint.id}
+                data-testid={`sync-bench-hint-${hint.id}`}
+                className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11px] text-zinc-300"
+              >
+                <span className="font-mono">film {hint.film_time_ms} ms</span>
+                <span className="font-mono">shift {signedMs(hint.donor_shift_ms)}</span>
+                <span className="font-mono text-zinc-400">{hintLocalLabel(hint)}</span>
+                <span className="text-zinc-500">{hint.created_at ?? '—'}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </section>
   )
 }

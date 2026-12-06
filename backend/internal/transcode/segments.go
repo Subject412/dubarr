@@ -167,6 +167,10 @@ func BuildSegmentedArgs(req Request) ([]string, error) {
 	srcDur := float64(req.SourceDurationMS) / 1000
 	branches := make([]string, 0, len(req.Segments))
 	labels := make([]string, 0, len(req.Segments))
+	// prevSrcEnd is the last source position already emitted. concat stacks the
+	// branches, so a second branch that reads that span again would play the
+	// dub twice (#313).
+	prevSrcEnd := 0.0
 	for i, seg := range req.Segments {
 		length := seg.lengthSec()
 		if math.IsNaN(length) || math.IsInf(length, 0) || length <= 0 {
@@ -199,6 +203,21 @@ func BuildSegmentedArgs(req Request) ([]string, error) {
 		if srcEnd < srcStart {
 			srcEnd = srcStart
 		}
+		// A deletion raises the offset after the join, so this run's window
+		// begins before the previous run's ended: those samples were already
+		// emitted once. Start where the previous run stopped and let adelay
+		// turn the skipped span into lead silence — the film is never heard
+		// twice (ADR-0020, #313). An insertion lowers the offset, so the window
+		// starts after prevSrcEnd and the donor span in between is simply not
+		// emitted.
+		if srcStart < prevSrcEnd {
+			leadMS += int64(math.Round((prevSrcEnd - srcStart) * 1000))
+			srcStart = prevSrcEnd
+			if srcEnd < srcStart {
+				srcEnd = srcStart
+			}
+		}
+		prevSrcEnd = srcEnd
 
 		filters := []string{
 			"atrim=start=" + seconds(srcStart) + ":end=" + seconds(srcEnd),

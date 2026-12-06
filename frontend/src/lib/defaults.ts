@@ -11,6 +11,7 @@ import type {
   SyncStrategy,
   TargetTagFilter,
   VaultNaming,
+  VaultOptions,
   WatchOptions,
 } from './api'
 
@@ -115,6 +116,9 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
     episode_template:
       '{Title} - S{Season:00}E{Episode:00} - {Episode Title} [{Variant} {Codec} {Channels}]',
   },
+  // Opt-in (#261): an unset row means reference-only tracks are archived
+  // losslessly, exactly like dub tracks. Mirrors settings.VaultOptions.
+  'vault.options': { compress_references: false },
 }
 
 export type {
@@ -129,6 +133,7 @@ export type {
   SyncStrategy,
   TargetTagFilter,
   VaultNaming,
+  VaultOptions,
   WatchOptions,
 }
 

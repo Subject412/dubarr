@@ -287,6 +287,15 @@ export type VaultNaming = {
   episode_template: string
 }
 
+/**
+ * `vault.options`: reference-only tracks (a language kept only for sync
+ * timing, never a mux source) can be encoded once, at import, to Opus.
+ * Defaults to false; existing vault tracks are never rewritten.
+ */
+export type VaultOptions = {
+  compress_references: boolean
+}
+
 export type DubarrSettings = {
   'storage.paths': StoragePaths
   'languages.policy': LanguagesPolicy
@@ -302,6 +311,7 @@ export type DubarrSettings = {
   'arr.radarr.options': ArrRadarrOptions
   'arr.sonarr.options': ArrSonarrOptions
   'vault.naming': VaultNaming
+  'vault.options': VaultOptions
 }
 
 export type SettingsKey = keyof DubarrSettings

@@ -316,16 +316,16 @@ describe('separate Radarr and Sonarr sections (#194)', () => {
     })
   })
 
-  it('renders 12 cards and no *arr options category', async () => {
+  it('renders 13 cards and no *arr options category', async () => {
     mockFetch()
     renderShell('/settings')
     expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
 
     // 0.9 retires the shared card: its fields moved into the two product cards.
-    expect(SETTINGS_SECTIONS).toHaveLength(12)
+    expect(SETTINGS_SECTIONS).toHaveLength(13)
     expect(within(submenu()).queryByRole('link', { name: '*arr options' })).toBeNull()
     expect(document.getElementById('settings-arr-options')).toBeNull()
-    expect(document.querySelectorAll('section[id^="settings-"]')).toHaveLength(12)
+    expect(document.querySelectorAll('section[id^="settings-"]')).toHaveLength(13)
   })
 
   // A 0.9 upgrade keeps the retired deep link alive: it lands on Radarr, whose

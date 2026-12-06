@@ -13,8 +13,8 @@ import {
  * alias map has to absorb the old link and both options forms' keys.
  */
 describe('settings sections (0.9)', () => {
-  it('renders 12 cards and no shared *arr options card', () => {
-    expect(SETTINGS_SECTIONS).toHaveLength(12)
+  it('renders 13 cards and no shared *arr options card', () => {
+    expect(SETTINGS_SECTIONS).toHaveLength(13)
     expect(SETTINGS_SECTIONS.map((section) => section.key)).not.toContain('arr.options')
     expect(SETTINGS_SECTIONS.map((section) => section.title)).not.toContain('*arr options')
   })

@@ -27,6 +27,10 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
     preview:
       'A live example rendered with the sample the server validates patterns with. It updates as you type, runs entirely in this page, and changes nothing on disk. The folder comes from your Radarr or Sonarr library, not from these patterns.',
   },
+  'vault.options': {
+    compress_references:
+      'Encode reference-only tracks (languages kept only for sync timing) to Opus 96 kbps at import. Dub tracks stay untouched. Existing vault tracks are never rewritten; this is irreversible for new imports.',
+  },
   'languages.policy': {
     donor_languages:
       'Donor languages: what Dubarr may ever take from a donor file. A track whose language is outside this set is never extracted, whatever the filename says. `org` is the arr-reported Original Language. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code. Target and Reference languages must be a subset of this list.',

@@ -1,9 +1,9 @@
 # Lab sync bench — one resumable harness (`synctest.sh`)
 
-Status: implemented (U1–U4); harness lives in `~/lab/dubarr/tests`, not in the repo.
+Status: implemented (U1–U4); harness lives in `/mnt/labshare/dubarr/tests`, not in the repo.
 The listening-sheet amendment (`listen/results.md`, U3/U4) is pending: the
 harness is changed after the re-run in flight, which must not be disturbed.
-Scope: `~/lab/dubarr/tests` only. The harness is lab equipment and is **not**
+Scope: `/mnt/labshare/dubarr/tests` only. The harness is lab equipment and is **not**
 committed to the repo; this plan doc is the only repo artefact.
 Related, separate, **out of scope**: `docs/plans/extract-duration-truth.md`
 (product fix for the ADTS/`format.duration` estimate) and the 8-channel/24-bit
@@ -427,7 +427,7 @@ space and reports it in the summary; it never writes an A/B file itself.
 
 ## Files to touch
 
-All paths under `~/lab/dubarr/tests` unless stated.
+All paths under `/mnt/labshare/dubarr/tests` unless stated.
 
 **New**
 - `synctest.sh` — the harness (U2/U3).
@@ -688,7 +688,7 @@ aggregate consistency, lab on baseline.
 ## Test plan (exact commands, SHORT acceptance — no 153-case run)
 
 ```bash
-cd ~/lab/dubarr/tests
+cd /mnt/labshare/dubarr/tests
 
 # 0. preflight only: fixtures, plan checksum, tools, token, lab, disk
 ./synctest.sh --preflight
@@ -761,7 +761,7 @@ dubarr-lab status | head -4
 ### Listening sheet (`listen/results.md`)
 
 ```bash
-cd ~/lab/dubarr/tests
+cd /mnt/labshare/dubarr/tests
 
 # 6. structure: one row per produced file, header + columns, no extras
 ./synctest.sh --index

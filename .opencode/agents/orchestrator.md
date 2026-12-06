@@ -60,7 +60,7 @@ You route dubarr work to subagents, keep the delivery moving, and own the GitHub
 
 ## Live environment
 
-A real Dubarr + Sonarr + Radarr stack runs in `~/lab/dubarr`, reached only through `dubarr-lab`: `build`, `reset`, `up`, `status`, `logs`, `api METHOD PATH`, `arr KIND METHOD PATH`. `reset` restores the frozen baseline. Shell `docker` is refused, so the wrapper is the way in.
+A real Dubarr + Sonarr + Radarr stack runs in `/mnt/labshare/dubarr`, reached only through `dubarr-lab`: `build`, `reset`, `up`, `status`, `logs`, `api METHOD PATH`, `arr KIND METHOD PATH`. `reset` restores the frozen baseline. Shell `docker` is refused, so the wrapper is the way in.
 
 ## Classify the request
 

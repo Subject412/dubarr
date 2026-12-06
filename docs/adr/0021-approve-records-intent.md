@@ -83,3 +83,19 @@ tag-gated, contradicting ADR-0005); a retry timer (re-derives the same verdict o
 a schedule nobody can reason about, and fires while nothing changed); a nullable
 eligibility column on the queue row (a cached verdict that goes stale silently,
 which is the bug being fixed).
+
+## Amendment — Manual holds the whole sync (issue #311)
+
+Approval records the operator's intent to have the dub, not the intent to spend
+CPU on it. In Manual mode the job is still born `queued` (or `held`), but a
+queued job is not claimed until the operator presses **Start sync**, which sets
+`mux_requested_at`. The marker is a run request, not a mux-only flag: one Start
+analyses the job and, when the report is muxable, muxes it in the same drain
+pass. A bad report parks at `needs_review` with the hint surface, as today.
+
+A hint and a target-changed requeue are durable run intent and preserve the
+marker; a re-hold clears it, so a promoted job waits for Start again. Automatic
+mode is unchanged: every queued job is claimed immediately. No new status, no
+new transition and no migration — `queued → analyzing` already exists in the
+lifecycle table. The existing `mux_requested_at` column keeps its name and gains
+this wider meaning; a queued row with no marker reads **Not started** in Manual.

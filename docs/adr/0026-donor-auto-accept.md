@@ -70,6 +70,8 @@ identical can be told apart. A legacy exact row without evidence renders `—`.
   audited, and always manual.
 - It never adds a `movie/lookup` or `series/lookup` call. The arr parse and the
   local filename token are the identity sources; the mirror is the authority.
+  (Superseded for the match path by the amendment below; the auto-accept gate
+  still makes no lookup call.)
 - It never approves a second target-needed track from one donor; one approval
   carries one mux slot, so a donor with more than one wanted track queues.
 
@@ -111,3 +113,31 @@ This does not widen the gate: auto-accept still never replaces vault audio, and
 every replacement — one track or a whole set — stays operator-initiated,
 previewed, confirmed and audited (ADR-0015). The gates above are unchanged, and
 a partial donor waits for the operator's decision.
+
+## Amendment — one lookup may establish an exact match (issue #305)
+
+The no-lookup rule above was written when the arr parse and the local filename
+token were the only identity sources. A donor whose filename carries a localised
+title can parse to a title the arr knows only under another language: Sonarr
+returns `series: null` for the Polish title of `The New Adventures of Winnie the
+Pooh`, yet its own `/series/lookup` resolves that title to the series. Every
+ladder rung misses while the arr can answer, so the donor waits for a human even
+though the identity is not actually ambiguous.
+
+The **match path** may therefore make one `series/lookup` or `movie/lookup` call
+after the existing exact ladder misses. It accepts only when exactly one
+returned result carries a non-null arr id that exists in the mirror and the
+parsed coordinates exist; it records `matched_by = lookup` and
+`parse_confidence = exact`. Zero results, several mirrored results, an id absent
+from the mirror, a multi-episode donor, or a lookup failure leave the row
+unmatched — never a tie, never a title guess.
+
+The auto-accept gate above is unchanged and makes no lookup call of its own: it
+still re-reads the persisted exact row and its existing clauses. A lookup that
+matches a series still waits for manual approval; a lookup that matches a movie
+passes through the same gate as any other exact match. No fuzzy ranking,
+`movie/lookup` or `series/lookup` result ever becomes a title match.
+
+The sentence under **What this deliberately does not do** that forbids a lookup
+call is superseded for this match path only; the gate's no-lookup property
+stands.

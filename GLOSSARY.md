@@ -125,7 +125,7 @@ The Mux Queue surface that plays a Preview Sample with every target and donor tr
 _Avoid_: Sync Studio (that is the chart experiment surface), player
 
 **Drift**:
-A speed/FPS mismatch between donor and target: the checkpoint offsets form a straight, sloped line (high R², slope above the floor), so the whole track is corrected in one ffmpeg pass by a tempo factor, `atempo = 1 − slope/1000`. Sync Studio badges the fit shape as `drift`.
+A speed/FPS mismatch between donor and target: the checkpoint offsets form a straight, sloped line (high R², slope above the floor), so the whole track is corrected in one ffmpeg pass by a tempo factor, `atempo = 1 − slope/1000`. Sync Studio badges the fit shape as `drift`. The measured ratio is cross-checked against the donor and target container frame rates; a ramp that cannot be confirmed fails the job rather than publishing a constant offset.
 _Avoid_: speedup, desync
 
 **Cut**:
@@ -239,7 +239,7 @@ An identify candidate found by the identifier the arr returned, recorded as `mat
 _Avoid_: tmdb match, id match
 
 **Automatic Match**:
-A match written without the operator. When the arr returned an identifier it pairs by it — movie `tmdbId` then `imdbId`, episode `tvdbId` plus season/episode — and only falls back to movie title and year or episode title and season/episode when no identifier is present. It requires exactly one candidate, never overwrites a manual match, never picks a tie, and an operator pick may replace it. Approval stays explicit in `manual` mode; in `automatic` mode an exact match that passes the auto-accept gate is approved without the operator (ADR-0026).
+A match written without the operator. When the arr returned an identifier it pairs by it — movie `tmdbId` then `imdbId`, episode `tvdbId` plus season/episode — and only falls back to movie title and year or episode title and season/episode when no identifier is present. When the arr returned a title but no identifier, one arr title lookup may supply the identity: it is accepted only when exactly one mirrored result matches the parsed coordinate, and it is recorded as `lookup` evidence. It requires exactly one candidate, never overwrites a manual match, never picks a tie, and an operator pick may replace it. Approval stays explicit in `manual` mode; in `automatic` mode an exact match that passes the auto-accept gate is approved without the operator (ADR-0026).
 _Avoid_: auto-identify, fuzzy match
 
 **Mirror Match**:
@@ -247,11 +247,11 @@ An identify candidate found in dubarr's own mirrored library instead of derived 
 _Avoid_: fallback, fuzzy match
 
 **Parse Confidence**:
-How a queue row's library match was established: `manual` (an operator chose the item by hand) or `exact` (the Automatic Match found exactly one exact candidate). The schema also reserves `ambiguous` and `unmatched`; no code path writes them yet.
+How a queue row's library match was established: `manual` (an operator chose the item by hand) or `exact` (the Automatic Match found exactly one exact candidate). `unmatched` is written when the ladder and the lookup find nothing; `ambiguous` stays reserved.
 _Avoid_: score, match percent
 
 **Match Evidence**:
-The persisted `matched_by` on an exact automatic match: `tmdb`, `imdb`, `tvdb` or `title_year`. It records which proof produced the match, because two identical-looking queue rows may have been matched on different evidence. A manual pick records none, and a legacy row without it renders `—`.
+The persisted `matched_by` on an exact automatic match: `tmdb`, `imdb`, `tvdb`, `title_year` or `lookup`. It records which proof produced the match, because two identical-looking queue rows may have been matched on different evidence. `lookup` means one arr title lookup returned exactly one mirrored result at the parsed coordinate. A manual pick records none, and a legacy row without it renders `—`.
 _Avoid_: confidence, score
 
 **Auto-accept**:

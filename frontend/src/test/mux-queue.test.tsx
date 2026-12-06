@@ -1,8 +1,8 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import type { MuxQueueItem } from '../lib/api'
+import type { MuxQueueItem, PreviewManifest } from '../lib/api'
 import { MuxQueuePage } from '../pages/MuxQueue'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
@@ -101,7 +101,40 @@ const reviewItem = queueItem({
   can_cancel: true,
   anchor_film_time_ms: 1_842_000,
   hint_count: 2,
+  preview_state: 'ready',
 })
+
+/** One scene's manifest, enough for the bench to mount its media elements. */
+const previewManifest: PreviewManifest = {
+  schema_version: 1,
+  job_id: 13,
+  scene: 0,
+  window_start_ms: 1_842_000,
+  window_len_ms: 360_000,
+  film_duration_ms: 5_400_000,
+  scenes: [],
+  video: { url: '/api/sync/jobs/13/preview/0/video.mp4' },
+  target_tracks: [
+    {
+      stream_index: 1,
+      language: 'pl',
+      url: '/api/sync/jobs/13/preview/0/target-1.m4a',
+      offset_ms: 0,
+    },
+  ],
+  donor_tracks: [
+    {
+      track_id: 501,
+      language: 'pl',
+      url: '/api/sync/jobs/13/preview/0/donor-501.m4a',
+      len_ms: 740_000,
+    },
+  ],
+  donor_lead_ms: 190_000,
+  donor_len_ms: 740_000,
+  engine_offset_ms: 1200,
+  checkpoints: [],
+}
 
 const emptySettings = { settings: { 'mux.options': { output_mode: 'replace' } } }
 
@@ -116,6 +149,8 @@ type MuxFetchOptions = {
   onHint?: (body: HintRequestBody) => { status?: number; body: unknown }
   /** The cancel answer; a 409 is how a competing tab's move surfaces here. */
   onCancel?: () => { status?: number; body: unknown }
+  /** The preview answer; absent means the bench route was not reached. */
+  onPreview?: () => { status?: number; body: unknown }
 }
 
 /**
@@ -129,11 +164,17 @@ function muxFetch(options: MuxFetchOptions = {}) {
   const putBodies: Record<string, unknown>[] = []
   const postBodies: Array<{ url: string; body: unknown }> = []
   let queueReads = 0
+  let previewReads = 0
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/sync/queue') && isMethod(init, 'GET')) {
       queueReads += 1
       return jsonResponse({ items })
+    }
+    if (url.includes('/preview') && isMethod(init, 'GET')) {
+      previewReads += 1
+      const answer = options.onPreview?.() ?? { status: 404, body: { error: 'not found' } }
+      return jsonResponse(answer.body, answer.status)
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
       return jsonResponse(options.settings ?? emptySettings)
@@ -163,7 +204,14 @@ function muxFetch(options: MuxFetchOptions = {}) {
     }
     return jsonResponse({ error: 'not found' }, 404)
   })
-  return { fetchMock, calls, putBodies, postBodies, queueReads: () => queueReads }
+  return {
+    fetchMock,
+    calls,
+    putBodies,
+    postBodies,
+    queueReads: () => queueReads,
+    previewReads: () => previewReads,
+  }
 }
 
 /** The full shell's probes plus the two pages a route test can land on. */
@@ -362,9 +410,181 @@ describe('Mux Queue review rows (#253)', () => {
     expect(within(row).getByText(/The engine is not confident/)).toBeInTheDocument()
     expect(within(row).getByTestId('mux-hints-13')).toHaveTextContent('2 hints so far')
     expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
-    expect(within(row).getByRole('button', { name: 'Submit hint' })).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Submit hint at engine anchor' })).toBeInTheDocument()
     expect(within(row).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Start mux' })).toBeNull()
+  })
+
+  it('opens the bench lazily and collapses the numeric form behind a disclosure', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, previewReads } = muxFetch({
+      items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    // Nothing is fetched until the operator asks for the bench.
+    expect(screen.queryByTestId('sync-bench-13')).toBeNull()
+    expect(previewReads()).toBe(0)
+
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+
+    expect(await screen.findByTestId('sync-bench-13')).toBeInTheDocument()
+    expect(previewReads()).toBeGreaterThan(0)
+    expect(within(row).getByRole('button', { name: 'Hide bench' })).toBeInTheDocument()
+    // A ready sample hides the numeric fallback but never removes it.
+    expect(within(row).queryByLabelText('Donor shift (ms) for job 13')).toBeNull()
+    await user.click(within(row).getByRole('button', { name: 'Use a number instead' }))
+    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
+    // Both the bench and the restored numeric form can submit, under distinct labels.
+    expect(
+      within(row).getByRole('button', { name: 'Submit hint at playhead' }),
+    ).toBeInTheDocument()
+    expect(
+      within(row).getByRole('button', { name: 'Submit hint at engine anchor' }),
+    ).toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: 'Hide bench' }))
+    expect(screen.queryByTestId('sync-bench-13')).toBeNull()
+  })
+
+  it('shows the preparing state while the sample generates and keeps the number usable', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = muxFetch({
+      items: [{ ...reviewItem, preview_state: 'generating' }],
+      onPreview: () => ({ status: 202, body: { state: 'generating' } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    expect(within(row).getByTestId('mux-preparing-13')).toHaveTextContent('Preparing sample…')
+    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const preparing = await screen.findByTestId('sync-bench-preparing-13')
+    expect(preparing).toHaveTextContent('Preparing sample…')
+  })
+
+  it('keeps the numeric form when the sample failed and shows the sentence', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = muxFetch({
+      items: [{ ...reviewItem, preview_state: 'failed' }],
+      onPreview: () => ({ status: 409, body: { error: 'ffmpeg exploded' } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    expect(within(row).getByTestId('mux-preview-failed-13')).toHaveTextContent(
+      'could not be prepared',
+    )
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    expect(await screen.findByTestId('sync-bench-failed-13')).toHaveTextContent(
+      'ffmpeg exploded',
+    )
+    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
+    expect(within(row).getByRole('button', { name: 'Submit hint at engine anchor' })).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: 'Use a number instead' })).toBeNull()
+  })
+
+  it('reopens the number when a ready row manifest fails and clears the notice on recovery', async () => {
+    const user = userEvent.setup()
+    let reads = 0
+    const { fetchMock } = muxFetch({
+      items: [reviewItem],
+      onPreview: () => {
+        reads += 1
+        return reads === 1
+          ? { status: 503, body: { error: 'preview samples are not configured' } }
+          : { body: previewManifest }
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+
+    expect(await screen.findByTestId('mux-preview-notice-13')).toHaveTextContent(
+      'preview samples are not configured',
+    )
+    // The ready-state row had hidden the number; the failure brings it back.
+    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Retry preview' }))
+    expect(await screen.findByTestId('sync-bench-video-13')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByTestId('mux-preview-notice-13')).toBeNull())
+  })
+
+  it('sends a bench submit through the page feedback path and queues the row', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, postBodies } = muxFetch({
+      items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
+      onMutation: (url, items) =>
+        url.endsWith('/hint')
+          ? items.map((item) =>
+              item.id === 13
+                ? { ...item, state: 'queued', can_hint: false, can_cancel: false }
+                : item,
+            )
+          : items,
+      onHint: () => ({
+        body: {
+          hint_id: 41,
+          state: 'queued',
+          local: { offset_ms: 1271, quality: 0.62, match_z: 12.3, precision_ms: 0.5, locked: true },
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const video = (await screen.findByTestId('sync-bench-video-13')) as HTMLVideoElement
+    fireEvent.loadedMetadata(video)
+    await user.click(screen.getByRole('button', { name: 'Submit hint at playhead' }))
+
+    expect(await screen.findByTestId('mux-local-13')).toHaveTextContent(
+      'Local lock +1271 ms · z 12.3 · q 0.62',
+    )
+    // One feedback line only: the bench does not render its own copy.
+    expect(screen.queryByTestId('sync-bench-local-13')).toBeNull()
+    await waitFor(() =>
+      expect(within(screen.getByTestId('mux-row-13')).getByText('Queued')).toBeInTheDocument(),
+    )
+    expect(postBodies).toEqual([
+      { url: '/api/sync/jobs/13/hint', body: { film_time_ms: 1_842_000, donor_shift_ms: 1200 } },
+    ])
+  })
+
+  it('shows a page notice and restores the number when the sample cannot play', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = muxFetch({
+      items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    fireEvent.loadedMetadata(await screen.findByTestId('sync-bench-video-13'))
+    fireEvent.error(screen.getByTestId('sync-bench-donor-501'))
+
+    expect(await screen.findByTestId('mux-preview-notice-13')).toHaveTextContent(
+      'could not be played',
+    )
+    // The dead sample must not strand the operator: the number is back.
+    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
+
+    // A successful Retry clears the stale page notice.
+    await user.click(screen.getByRole('button', { name: 'Retry preview' }))
+    await waitFor(() => expect(screen.queryByTestId('mux-preview-notice-13')).toBeNull())
   })
 
   it('submits the anchor film time and the shift, and keeps the local lock after the row queues', async () => {
@@ -396,7 +616,7 @@ describe('Mux Queue review rows (#253)', () => {
     const input = within(row).getByLabelText('Donor shift (ms) for job 13')
     await user.clear(input)
     await user.type(input, '1270')
-    await user.click(within(row).getByRole('button', { name: 'Submit hint' }))
+    await user.click(within(row).getByRole('button', { name: 'Submit hint at engine anchor' }))
 
     expect(await screen.findByTestId('mux-local-13')).toHaveTextContent(
       'Local lock +1271 ms · z 12.3 · q 0.62',
@@ -434,14 +654,14 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    await user.click(within(row).getByRole('button', { name: 'Submit hint' }))
+    await user.click(within(row).getByRole('button', { name: 'Submit hint at engine anchor' }))
 
     expect(await screen.findByTestId('mux-review-error-13')).toHaveTextContent(message)
     await waitFor(() =>
       expect(within(screen.getByTestId('mux-row-13')).getByText('Queued')).toBeInTheDocument(),
     )
     expect(screen.getByTestId('mux-review-error-13')).toHaveTextContent(message)
-    expect(screen.queryByRole('button', { name: 'Submit hint' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Submit hint/ })).toBeNull()
     await waitFor(() => expect(queueReads()).toBeGreaterThan(1))
   })
 
@@ -492,7 +712,7 @@ describe('Mux Queue review rows (#253)', () => {
       within(await screen.findByTestId('mux-row-13')).getByText('Queued'),
     ).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Submit hint' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Submit hint/ })).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/13/cancel'])
   })
 

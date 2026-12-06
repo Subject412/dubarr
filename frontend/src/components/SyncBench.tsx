@@ -63,12 +63,6 @@ function trackLabel(language: string, index: number): string {
   return language.trim() || `Track ${index}`
 }
 
-/** The local refine as the operator reads it (mirrors the queue row's line). */
-function localLine(local: HintLocal): string {
-  if (local.error) return `No local lock: ${local.error}`
-  return `Local lock ${signedMs(local.offset_ms)} · z ${local.match_z.toFixed(1)} · q ${local.quality.toFixed(2)}`
-}
-
 /**
  * One review row's player: the video is the master clock and every target and
  * donor track is a separate audio element. The shift is prefilled from the
@@ -82,14 +76,20 @@ function localLine(local: HintLocal): string {
 function BenchPlayer({
   job,
   manifest,
+  startAtFilmMs,
   onRetry,
+  onFeedback,
   onPreviewUnavailable,
 }: {
   job: MuxQueueItem
   manifest: PreviewManifest
+  /** Open the master clock here once the video's metadata is ready. */
+  startAtFilmMs?: number
   /** Re-reads the manifest; the bench also reloads its media elements. */
   onRetry: () => void
-  /** Told when the sample itself cannot be played, so P3b can restore the form. */
+  /** Hands the submit answer to the page, which owns the one feedback line. */
+  onFeedback?: (feedback: { local?: HintLocal; error?: string }) => void
+  /** Told when the sample itself cannot be played, so the page can restore the form. */
   onPreviewUnavailable?: (message: string) => void
 }) {
   const submitHint = useSubmitHint()
@@ -102,8 +102,6 @@ function BenchPlayer({
   const [enabled, setEnabled] = useState<Record<string, boolean>>({})
   const [muted, setMuted] = useState<ReadonlySet<string>>(() => new Set())
   const [solo, setSolo] = useState<string | null>(null)
-  const [local, setLocal] = useState<HintLocal | null>(null)
-  const [submitError, setSubmitError] = useState<string | null>(null)
   const [mediaError, setMediaError] = useState<string | null>(null)
   const [playbackError, setPlaybackError] = useState<string | null>(null)
 
@@ -169,8 +167,18 @@ function BenchPlayer({
     }
   }, [])
 
+  const windowLenSec = manifest.window_len_ms / 1000
+  // A row's anchor checkpoint opens the bench at that film time, clamped into
+  // this six-minute sample. No anchor (0) leaves the playhead at the window start.
+  const startAtSec =
+    startAtFilmMs != null && startAtFilmMs > 0
+      ? Math.min(
+          Math.max((startAtFilmMs - manifest.window_start_ms) / 1000, 0),
+          windowLenSec,
+        )
+      : null
+
   const seekTo = (sec: number) => {
-    const windowLenSec = manifest.window_len_ms / 1000
     const next = Math.min(Math.max(sec, 0), windowLenSec)
     const video = videoRef.current
     if (video) seekElement(video, next)
@@ -241,8 +249,13 @@ function BenchPlayer({
     const audio = audioRefs.current.get(key)
     if (!audio) return
     const video = videoRef.current
-    if (!shouldPlay(key)) {
+    // The next value decides the play set, not the stale render's `enabled`:
+    // enabling a donor while playing must start it, disabling must stop it
+    // before the drift loop can seek it back in.
+    const playNow = solo !== null ? solo === key : next
+    if (!playNow) {
       audio.pause()
+      setPlaybackRate(audio, 1)
       return
     }
     if (playing && video) {
@@ -287,19 +300,12 @@ function BenchPlayer({
         donorShiftMs: shiftMs,
       },
       {
-        onSuccess: (data) => {
-          setLocal(data.local)
-          setSubmitError(null)
-        },
-        onError: (error) => {
-          setLocal(null)
-          setSubmitError(error.message)
-        },
+        onSuccess: (data) => onFeedback?.({ local: data.local }),
+        onError: (error) => onFeedback?.({ error: error.message }),
       },
     )
   }
 
-  const windowLenSec = manifest.window_len_ms / 1000
   const filmTimeMs = Math.round(manifest.window_start_ms + playheadSec * 1000)
 
   return (
@@ -337,7 +343,10 @@ function BenchPlayer({
         src={manifest.video.url}
         muted
         playsInline
-        onLoadedMetadata={() => setVideoReady(true)}
+        onLoadedMetadata={() => {
+          setVideoReady(true)
+          if (startAtSec != null) seekTo(startAtSec)
+        }}
         onTimeUpdate={(event) => setPlayheadSec(event.currentTarget.currentTime)}
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
@@ -548,27 +557,12 @@ function BenchPlayer({
           disabled={!videoReady || submitHint.isPending || mediaError !== null}
           onClick={submit}
         >
-          {submitHint.isPending ? 'Submitting…' : 'Submit hint'}
+          {submitHint.isPending ? 'Submitting…' : 'Submit hint at playhead'}
         </Button>
         <span className="text-[11px] text-zinc-500">
           Film {filmTimeMs} ms · shift {signedMs(shiftMs)}
         </span>
       </div>
-      {local && (
-        <p
-          data-testid={`sync-bench-local-${job.id}`}
-          className={
-            local.error ? 'text-[11px] text-red-300' : 'text-[11px] text-emerald-300'
-          }
-        >
-          {localLine(local)}
-        </p>
-      )}
-      {submitError && (
-        <p data-testid={`sync-bench-error-${job.id}`} className="text-[11px] text-red-300">
-          {submitError}
-        </p>
-      )}
     </>
   )
 }
@@ -579,22 +573,54 @@ function BenchPlayer({
  * spinner and polls; a failure shows the server's sentence and leaves the P1
  * numeric form as the fallback. Nothing autoplays.
  *
- * `onPreviewUnavailable` lets P3b reopen the numeric form when the media itself
- * cannot be played. Submit feedback stays the P1 page path: the bench does not
- * own a second copy of it.
+ * `onPreviewUnavailable` lets the page reopen the numeric form when the media
+ * itself cannot be played. Submit feedback stays the P1 page path: the bench
+ * hands its answer to `onFeedback` and does not own a second copy of it.
  */
 export function SyncBench({
   job,
+  startAtFilmMs,
+  onFeedback,
   onPreviewUnavailable,
+  onPreviewRecovered,
 }: {
   job: MuxQueueItem
+  /** The row's anchor checkpoint, opened once the video metadata is ready. */
+  startAtFilmMs?: number
+  /** The one submit feedback path; the page keeps it after the row unmounts. */
+  onFeedback?: (feedback: { local?: HintLocal; error?: string }) => void
   onPreviewUnavailable?: (message: string) => void
+  /** Told when a manifest lands, so a stale page notice can be cleared. */
+  onPreviewRecovered?: () => void
 }) {
   const preview = usePreview(job.id, 0, true)
   const manifest = preview.data?.state === 'ready' ? preview.data.manifest : null
   const retryPreview = () => {
     void preview.refetch()
   }
+
+  // A fetch error or a failed generation is the same dead end: the row must
+  // reopen the numeric form. The callbacks live in a ref so the effect does not
+  // re-fire just because the parent passed a fresh inline function.
+  const previewProblem =
+    preview.error != null
+      ? `Could not load the bench preview: ${preview.error.message}`
+      : preview.data?.state === 'failed'
+        ? `Could not prepare the bench preview: ${preview.data.error}`
+        : null
+  const callbacks = useRef({ onPreviewUnavailable, onPreviewRecovered })
+  useEffect(() => {
+    callbacks.current = { onPreviewUnavailable, onPreviewRecovered }
+  })
+  useEffect(() => {
+    if (previewProblem) callbacks.current.onPreviewUnavailable?.(previewProblem)
+  }, [previewProblem])
+  const manifestReady = manifest !== null
+  useEffect(() => {
+    // dataUpdatedAt also changes on a successful Retry that returns the same
+    // manifest, which is how a media-error notice is cleared.
+    if (manifestReady) callbacks.current.onPreviewRecovered?.()
+  }, [manifestReady, preview.dataUpdatedAt])
 
   return (
     <section
@@ -621,7 +647,11 @@ export function SyncBench({
           </div>
         </Alert>
       )}
-      {preview.data?.state === 'generating' && <Spinner label="Generating bench preview" />}
+      {preview.data?.state === 'generating' && (
+        <div data-testid={`sync-bench-preparing-${job.id}`}>
+          <Spinner label="Preparing sample…" />
+        </div>
+      )}
       {preview.data?.state === 'failed' && (
         <Alert tone="warning">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -640,7 +670,9 @@ export function SyncBench({
           key={`${job.id}:${job.hint_count}:${Math.round(job.calculated_offset_ms)}`}
           job={job}
           manifest={manifest}
+          startAtFilmMs={startAtFilmMs}
           onRetry={retryPreview}
+          onFeedback={onFeedback}
           onPreviewUnavailable={onPreviewUnavailable}
         />
       )}

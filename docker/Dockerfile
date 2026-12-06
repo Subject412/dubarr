@@ -60,12 +60,21 @@ RUN cd backend && go build -trimpath \
 # --------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
-# mkvtoolnix comes from the maintainer's signed repository, not Debian's 74.0:
-# v103 parses the identification JSON for the donor in #243, and the pin makes
-# the provenance explicit. Keep ffmpeg on bookworm (5.1). The key fingerprint
-# check is deliberate — this is the appliance's only third-party apt source, so
-# a swapped key or a dropped version fails the build loudly; bump the pin after
-# a lab check, never unpin silently.
+# The slim base sets no locale, and that is the root cause of #308: under a C
+# locale `mkvmerge -J` is truncated at the first non-ASCII tag (the Polish
+# container title cut the ~2.5 KB identification JSON short), even on v104.
+# This ENV is the fix, not cosmetic, so it is hoisted above the install: the
+# mkvtoolnix install and its build-time version check below run under it, and
+# the RUN proves C.UTF-8 resolves instead of silently falling back to C.
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+# mkvtoolnix comes from the maintainer's signed repository, not Debian's 74.0.
+# The 104.0 pin is the owner's appliance version and stays as version
+# provenance, not as the fix — the locale ENV above is what keeps the
+# identification JSON complete. Keep ffmpeg on bookworm (5.1). The key
+# fingerprint check is deliberate: this is the appliance's only third-party apt
+# source, so a swapped key or a dropped version fails the build loudly; bump
+# the pin after a lab check, never unpin silently.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
  && install -d -m 0755 /etc/apt/keyrings \
@@ -79,12 +88,13 @@ RUN apt-get update \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
         ffmpeg \
-        mkvtoolnix=103.0-0~debian12bunkus01 \
+        mkvtoolnix=104.0-0~debian12bunkus01 \
         gosu \
         tzdata \
  && apt-get purge -y --auto-remove curl gnupg \
  && rm -rf /var/lib/apt/lists/* \
- && mkvmerge --version
+ && mkvmerge --version \
+ && LC_ALL=C.UTF-8 locale charmap | grep -qx UTF-8
 
 # Fixed baseline ids; the entrypoint remaps them to PUID/PGID at start.
 RUN groupadd -g 1000 dubarr \

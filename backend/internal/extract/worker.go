@@ -54,15 +54,23 @@ type SettingsReader interface {
 // token (ISO 639-1 when known), and Codec/Channels describe the staged file that
 // was just re-probed.
 type StagedTrack struct {
-	StreamIndex  int
-	Path         string
-	Language     string
-	Variant      string
-	Codec        string
-	Channels     string
-	ChannelCount int
-	BitrateBPS   int
-	SampleRate   int
+	StreamIndex int
+	Path        string
+	Language    string
+	Variant     string
+	// Role is the role the approval recorded (ADR-0031), normalised by
+	// extraction: "archival" keeps the byte copy, "reference" is timing-only.
+	Role store.TrackRole
+	// SourceCodec and SourceChannelCount describe the lossless staged track a
+	// reference-only track was encoded from. They stay zero for a byte-copied
+	// archival track and until reference compression exists (P3).
+	SourceCodec        string
+	SourceChannelCount int
+	Codec              string
+	Channels           string
+	ChannelCount       int
+	BitrateBPS         int
+	SampleRate         int
 	// Duration is the measured packet span when available, else the probe
 	// estimate.
 	Duration time.Duration

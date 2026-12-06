@@ -162,15 +162,18 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d bitrate=%d probed duration=%v measured=%v from %s",
 			job.ID, out, got.Codec, got.Channels, bitrate, info.Duration, length, source)
 		staged = append(staged, StagedTrack{
-			StreamIndex:  tracks[i].Track.Index,
-			Path:         out,
-			Language:     tracks[i].Language,
-			Codec:        got.Codec,
-			Channels:     ChannelLayout(got),
-			ChannelCount: got.Channels,
-			BitrateBPS:   bitrate,
-			SampleRate:   got.SampleRate,
-			Duration:     stagedTrackDuration(length, source, info),
+			StreamIndex:        tracks[i].Track.Index,
+			Path:               out,
+			Language:           tracks[i].Language,
+			Role:               tracks[i].Role,
+			SourceCodec:        tracks[i].SourceCodec,
+			SourceChannelCount: tracks[i].SourceChannelCount,
+			Codec:              got.Codec,
+			Channels:           ChannelLayout(got),
+			ChannelCount:       got.Channels,
+			BitrateBPS:         bitrate,
+			SampleRate:         got.SampleRate,
+			Duration:           stagedTrackDuration(length, source, info),
 		})
 	}
 	return staged, nil
@@ -371,6 +374,15 @@ func ChannelLayout(track probe.AudioTrack) string {
 type selectedTrack struct {
 	Track    probe.AudioTrack
 	Language string
+	// Role is the archived role the approval recorded (ADR-0031). A legacy
+	// approval without the JSON field reads as archival here, so nothing
+	// downstream has to guess.
+	Role store.TrackRole
+	// SourceCodec and SourceChannelCount describe the pre-encode staged track a
+	// reference-only track is compressed from. Both stay zero until the encode
+	// exists (P3); a byte-copied archival track keeps them zero forever.
+	SourceCodec        string
+	SourceChannelCount int
 }
 
 // selectTracks resolves the recorded stream indexes against a fresh probe and
@@ -435,7 +447,11 @@ func selectTracks(job store.ImportExtractionJob, selections []store.ImportTrackS
 					job.ID, selection.StreamIndex, live, selection.LangISO2)
 			}
 		}
-		selected = append(selected, selectedTrack{Track: *track, Language: recorded})
+		selected = append(selected, selectedTrack{
+			Track:    *track,
+			Language: recorded,
+			Role:     selection.TrackRole.Effective(),
+		})
 	}
 	return selected, nil
 }

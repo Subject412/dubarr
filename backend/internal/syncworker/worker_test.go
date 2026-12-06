@@ -2885,3 +2885,26 @@ func TestProcessOnceSeparateModeMuxesTheTrimmedAudio(t *testing.T) {
 		t.Fatalf("stored application = %+v, want trimmed_ms 62500", stored.Application)
 	}
 }
+
+// TestProcessOncePersistsReportConfidenceScore pins the worker's hand-off: the
+// analysed report's confidence scalar is persisted with the report, so a parked
+// job exposes 100 × the median checkpoint quality.
+func TestProcessOncePersistsReportConfidenceScore(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := r.newJob(t)
+
+	report := stableReport()
+	report.Qualities = []float64{0.9, 0.7, 0.5}
+	ex := &fakeExecutor{report: report}
+	w := newWorker(t, r, ex, &fakeMuxer{}, &fakeRescanner{})
+	processPass(t, w)
+
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+	}
+	if rec.ConfidenceScore != 70 {
+		t.Errorf("confidence_score = %v, want 70 (100 × median quality)", rec.ConfidenceScore)
+	}
+}

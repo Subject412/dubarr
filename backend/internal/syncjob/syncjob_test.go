@@ -645,7 +645,7 @@ func TestExecuteEndToEnd(t *testing.T) {
 		t.Fatalf("medianOffset: %v", err)
 	}
 	parked, err := f.db.RecordSyncJobReportAndPark(ctx, job.ID, string(report.SyncMethod), offset,
-		report, "", source, fallback)
+		report.ConfidenceScore(), report, "", source, fallback)
 	if err != nil || !parked {
 		t.Fatalf("RecordSyncJobReportAndPark = %v/%v", parked, err)
 	}

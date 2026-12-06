@@ -624,7 +624,8 @@ func (s *Store) libraryCandidatesMatching(ctx context.Context, instanceID int64,
 // unmatched, so it can never overwrite an operator's manual pick and can never
 // move a row that already left the queue. Confidence is written as "exact" —
 // the reserved value for a parse-verified identity — while a human pick stays
-// "manual" (SetImportCandidateLibraryMatch). applied is false when the guard no
+// "manual" (SetImportCandidateLibraryMatch) and a non-exact ladder outcome stays
+// "unmatched" (RecordImportIdentity). applied is false when the guard no
 // longer holds, which is the idempotent no-op case rather than an error.
 //
 // The row stays pending_approval: approval remains the gate, so matching a row

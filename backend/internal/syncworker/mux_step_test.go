@@ -31,7 +31,7 @@ func parkForMux(t *testing.T, r *rig, jobID int64, report analyze.Report) {
 		t.Fatalf("ClaimSyncJob(%d) = %v/%v", jobID, ok, err)
 	}
 	offset := int64(1205)
-	if err := r.store.RecordSyncJobReport(ctx, jobID, string(report.SyncMethod), offset, report, "", "", ""); err != nil {
+	if err := r.store.RecordSyncJobReport(ctx, jobID, string(report.SyncMethod), offset, report.ConfidenceScore(), report, "", "", ""); err != nil {
 		t.Fatalf("RecordSyncJobReport(%d): %v", jobID, err)
 	}
 	if ok, err := r.store.ParkSyncJobForReview(ctx, jobID); err != nil || !ok {

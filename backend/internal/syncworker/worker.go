@@ -565,7 +565,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	}
 
 	offset := appliedOffset(report, segments)
-	parked, err := w.store.RecordSyncJobReportAndPark(ctx, id, string(report.SyncMethod), offset, report,
+	parked, err := w.store.RecordSyncJobReportAndPark(ctx, id, string(report.SyncMethod), offset, report.ConfidenceScore(), report,
 		"", source, fallback)
 	if err != nil {
 		return atStage("record", err)
@@ -586,7 +586,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 func (w *Worker) failAnalyzedJob(ctx context.Context, id int64, report analyze.Report, source, fallback string, segments []transcode.Segment, err error) error {
 	offset := appliedOffset(report, segments)
 	if _, ferr := w.store.RecordSyncJobReportAndFail(context.WithoutCancel(ctx), id,
-		string(report.SyncMethod), offset, report, errorSummary(err), source, fallback); ferr != nil {
+		string(report.SyncMethod), offset, report.ConfidenceScore(), report, errorSummary(err), source, fallback); ferr != nil {
 		w.errorf("syncworker: job %d report+failed not recorded: %v", id, ferr)
 	}
 	return err
@@ -601,7 +601,7 @@ func (w *Worker) failAnalyzedJob(ctx context.Context, id int64, report analyze.R
 func (w *Worker) parkForHand(ctx context.Context, id int64, report analyze.Report, source, fallback string, segments []transcode.Segment) error {
 	offset := appliedOffset(report, segments)
 	parked, err := w.store.RecordSyncJobReportAndNeedsReview(context.WithoutCancel(ctx), id,
-		string(report.SyncMethod), offset, report, source, fallback)
+		string(report.SyncMethod), offset, report.ConfidenceScore(), report, source, fallback)
 	if err != nil {
 		return atStage("record", err)
 	}
@@ -1105,7 +1105,7 @@ func appliedOffset(report analyze.Report, segments []transcode.Segment) int64 {
 // row in muxing would strand it. They are separate moves because the report is
 // status-preserving and completed is a terminal transition.
 func (w *Worker) finish(ctx context.Context, id int64, offset int64, report analyze.Report, rec store.SyncJobRecord) error {
-	if err := w.store.RecordSyncJobReport(ctx, id, string(report.SyncMethod), offset, report, "",
+	if err := w.store.RecordSyncJobReport(ctx, id, string(report.SyncMethod), offset, report.ConfidenceScore(), report, "",
 		rec.AnalysisSource, rec.AnalysisFallback); err != nil {
 		return err
 	}

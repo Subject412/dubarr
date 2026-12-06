@@ -353,7 +353,7 @@ func (h *harness) runParityJob(t *testing.T, ctx context.Context, svc *syncjob.S
 		t.Fatalf("%s analysis of job %d: %v; logs:\n%s", source, rec.ID, err, h.logs.String())
 	}
 	if parked, err := h.st.RecordSyncJobReportAndPark(ctx, rec.ID, string(analyzed.SyncMethod), 0,
-		analyzed, "", ranSource, ranFallback); err != nil || !parked {
+		analyzed.ConfidenceScore(), analyzed, "", ranSource, ranFallback); err != nil || !parked {
 		t.Fatalf("RecordSyncJobReportAndPark(%s, %d) = %v/%v", source, rec.ID, parked, err)
 	}
 	elapsed := time.Since(start)

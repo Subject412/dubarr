@@ -89,6 +89,14 @@ const StableSpreadThresholdMS = 40.0
 // yields [VerdictUnreliable].
 const LowQualityThreshold = 0.10
 
+// DriftQualityFloor is the correlation_quality a checkpoint must reach before
+// it may define a drift. On real low-pass dub material the weak checkpoints sit
+// at 0.11..0.15 and their wide spread is noise, not evidence: only a confident
+// checkpoint's disagreement may move a job from ok to drifting. It is stricter
+// than [LowQualityThreshold] because a measurement and an inference about drift
+// are different claims. The applied offset still uses every point's median.
+const DriftQualityFloor = 0.20
+
 // Thresholds is the one table every verdict limit comes from. Re-tuning the
 // engine is an edit here, not a hunt through [classify].
 //
@@ -106,6 +114,10 @@ type Thresholds struct {
 	// LowQuality is the correlation_quality floor below which a checkpoint is
 	// not trusted: the 0.4.0 gate.
 	LowQuality float64 `json:"low_quality"`
+	// DriftQuality is the correlation_quality floor a checkpoint must reach
+	// to count as drift evidence. Weaker points are excluded from the drift
+	// set; the applied median still uses them.
+	DriftQuality float64 `json:"drift_quality"`
 	// MatchZMaybe is the z below which a weak checkpoint "needs a human look".
 	MatchZMaybe float64 `json:"match_z_maybe"`
 	// MatchZGood is the z at or above which a match is "likely correct".
@@ -135,6 +147,7 @@ type Thresholds struct {
 var DefaultThresholds = Thresholds{
 	StableSpreadMS: StableSpreadThresholdMS,
 	LowQuality:     LowQualityThreshold,
+	DriftQuality:   DriftQualityFloor,
 	MatchZMaybe:    5.0,
 	MatchZGood:     10.0,
 
@@ -1248,21 +1261,51 @@ func classify(offsets, qualities, matchZ []float64, piecewise *Piecewise, maxOff
 			return VerdictUnreliable, ClassificationUnreliable, maxDrift
 		}
 	}
+	// A drift is an inference from the timeline, so it may only rest on
+	// checkpoints confident enough to testify (>= th.DriftQuality). Weak
+	// points on real material scatter by more than the stable band on their
+	// own; letting them define the spread refused correct constant offsets.
+	// Three confident points are the minimum for a claim about a trend, and
+	// an empty set simply has no drift evidence. The median applied by
+	// [appliedOffset] still reads every point.
+	driftIdx := make([]int, 0, len(offsets))
+	for i := range offsets {
+		if i < len(qualities) && qualities[i] >= th.DriftQuality {
+			driftIdx = append(driftIdx, i)
+		}
+	}
+	maxDrift = 0
+	if len(driftIdx) > 0 {
+		low, high := offsets[driftIdx[0]], offsets[driftIdx[0]]
+		for _, i := range driftIdx[1:] {
+			if offsets[i] < low {
+				low = offsets[i]
+			}
+			if offsets[i] > high {
+				high = offsets[i]
+			}
+		}
+		maxDrift = high - low
+	}
+	if len(driftIdx) < 3 {
+		return VerdictOK, ClassificationStable, maxDrift
+	}
 	if maxDrift >= th.StableSpreadMS {
 		// A still-accepted one-segment plan is the ordinary constant-offset
 		// copy: it applies one number, the median of these offsets rounded to
 		// the millisecond — exactly the value `appliedOffset` in the sync
-		// worker muxes. Judge each checkpoint by its distance from that number,
-		// not by the sample extremes, so dense sampling cannot turn a clean
-		// film into a refusal. Rounding first matters: an unrounded centre can
-		// sit half a millisecond away from what is applied and cross the band.
-		// Strictly below the band: a point exactly on the bound is drift, the
-		// same strictness the raw spread applies above.
+		// worker muxes. Judge each confident checkpoint by its distance from
+		// that number, not by the sample extremes, so dense sampling cannot
+		// turn a clean film into a refusal. Rounding first matters: an
+		// unrounded centre can sit half a millisecond away from what is
+		// applied and cross the band. Strictly below the band: a point exactly
+		// on the bound is drift, the same strictness the raw spread applies
+		// above.
 		if piecewise.oneSegment() {
 			centre := math.Round(medianOf(offsets))
 			distance := 0.0
-			for _, off := range offsets {
-				distance = math.Max(distance, math.Abs(off-centre))
+			for _, i := range driftIdx {
+				distance = math.Max(distance, math.Abs(offsets[i]-centre))
 			}
 			if distance < th.StableSpreadMS {
 				return VerdictOK, ClassificationStable, distance

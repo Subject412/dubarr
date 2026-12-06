@@ -352,3 +352,91 @@ func TestFitLineIsUnchangedByTheMove(t *testing.T) {
 		t.Fatalf("fitLine(two points) = %v/%v, want 100/0", slope, intercept)
 	}
 }
+
+// TestFitTimelineDriftSurvivesAWeakR2 is the case a plain least-squares R² gets
+// wrong: five confident checkpoints on a 2 ms/s ramp plus one confident 3 s
+// spike. The all-point line's R² falls below th.FitR2Min, so a fit judged on it
+// would refuse the ramp; the correction gate reads only inliers, keeps the
+// Theil–Sen slope at 2 ms/s, trims the spike and emits its factor.
+func TestFitTimelineDriftSurvivesAWeakR2(t *testing.T) {
+	windows := fitWindows(t, 5400)
+	offsets := rampOffsets(windows, 2, -340)
+	offsets[2] += 3000
+	qualities := fillQualities(len(offsets), 0.9)
+
+	all := pointsAt(windows, offsets, []int{0, 1, 2, 3, 4, 5})
+	slope, intercept := fitLine(all)
+	if _, _, r2 := fitStats(all, slope, intercept); r2 >= DefaultThresholds.FitR2Min {
+		t.Fatalf("all-point R2 = %v, want below %v: the fixture must not be a clean line",
+			r2, DefaultThresholds.FitR2Min)
+	}
+
+	fit := FitTimeline(windows, offsets, qualities, nil, DefaultThresholds)
+	if fit.Shape != ShapeDrift {
+		t.Fatalf("shape = %q (slope %v, R2 %v), want %q: the ramp survives one confident spike",
+			fit.Shape, fit.SlopeMSPerSec, fit.R2, ShapeDrift)
+	}
+	if math.Abs(fit.SlopeMSPerSec-2) >= 0.05 {
+		t.Fatalf("slope = %v ms/s, want the ramp's 2", fit.SlopeMSPerSec)
+	}
+	if fit.Points != len(offsets)-1 {
+		t.Fatalf("points = %d, want %d: the spike must be trimmed from the inlier line",
+			fit.Points, len(offsets)-1)
+	}
+	if fit.MaxResidualMS > DefaultThresholds.DriftInlierResidualMS {
+		t.Fatalf("max residual = %v ms, want within the inlier band %v",
+			fit.MaxResidualMS, DefaultThresholds.DriftInlierResidualMS)
+	}
+	if math.Abs(fit.TempoFactor-0.998) >= 1e-9 {
+		t.Fatalf("tempo factor = %v, want 1 - 2/1000 = 0.998", fit.TempoFactor)
+	}
+}
+
+// TestFitTimelinePALRampRequiresFourInliers pins the correction gate's point
+// floor: the clean 40.96 ms/s PAL ramp is a drift when four checkpoints are
+// confident, and a 2.5 s/checkpoint ramp with only three confident ones must not
+// authorise an encode. Three points can always be read as a cut, so the test
+// asserts no factor and not ShapeDrift rather than a particular other shape.
+func TestFitTimelinePALRampRequiresFourInliers(t *testing.T) {
+	windows := fitWindows(t, 5400)
+
+	four := windows[:4]
+	fourFit := FitTimeline(four, rampOffsets(four, 40.96, -340), fillQualities(4, 0.9), nil, DefaultThresholds)
+	if fourFit.Shape != ShapeDrift {
+		t.Fatalf("four confident points: shape = %q (slope %v, R2 %v), want %q",
+			fourFit.Shape, fourFit.SlopeMSPerSec, fourFit.R2, ShapeDrift)
+	}
+	if math.Abs(fourFit.TempoFactor-0.95904) >= 2e-4 {
+		t.Fatalf("four confident points: tempo factor = %v, want 0.95904", fourFit.TempoFactor)
+	}
+
+	three := windows[:3]
+	threeFit := FitTimeline(three, rampOffsets(three, 40.96, -340), fillQualities(3, 0.9), nil, DefaultThresholds)
+	if threeFit.Shape == ShapeDrift {
+		t.Fatalf("three confident points: shape = %q (slope %v), want anything but %q",
+			threeFit.Shape, threeFit.SlopeMSPerSec, ShapeDrift)
+	}
+	if threeFit.TempoFactor != 0 {
+		t.Fatalf("three confident points: tempo factor = %v, want 0: three points cannot authorise an encode",
+			threeFit.TempoFactor)
+	}
+}
+
+// TestFitTimelineLowQualityRampIsNotDrift: four checkpoints at quality 0.15 sit
+// above the low-quality floor but below the drift floor, so they are trusted
+// evidence for the reported line and no evidence at all for a rate. The ramp
+// must not become a factor. RateSuspect is not asserted here; the live six-point
+// test covers the veto.
+func TestFitTimelineLowQualityRampIsNotDrift(t *testing.T) {
+	windows := fitWindows(t, 5400)[:4]
+	offsets := rampOffsets(windows, 40.96, -340)
+
+	fit := FitTimeline(windows, offsets, fillQualities(len(offsets), 0.15), nil, DefaultThresholds)
+	if fit.Shape == ShapeDrift {
+		t.Fatalf("shape = %q (slope %v), want anything but %q: quality 0.15 is below the drift floor",
+			fit.Shape, fit.SlopeMSPerSec, ShapeDrift)
+	}
+	if fit.TempoFactor != 0 {
+		t.Fatalf("tempo factor = %v, want 0: low-quality checkpoints cannot authorise a tempo", fit.TempoFactor)
+	}
+}

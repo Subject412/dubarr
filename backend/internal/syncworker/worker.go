@@ -991,7 +991,17 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 	if targetPath == "" {
 		targetPath = lib.TargetFilePath
 	}
-	offset := rec.CalculatedOffsetMS
+	// #312: the offset travels with the factor the encode actually applies.
+	// applyReportPlan re-confirms the rate against the live container, so a
+	// target whose frame rate changed while the job waited re-snaps the factor
+	// (inside the 0.2 % band) — and the stored offset would then belong to the
+	// old factor. Recompute it from the re-confirmed report; a disagreement
+	// past the band already failed the job in confirmRate.
+	offset := appliedOffset(report, segments)
+	if offset != rec.CalculatedOffsetMS {
+		w.logf("syncworker: job %d offset moved from %d to %d ms after re-confirming its rate",
+			id, rec.CalculatedOffsetMS, offset)
+	}
 
 	// ADR-0027: cut a dub that runs past the film's end before the mux. A
 	// segmented render already tiles the film, so it skips the probe and the
@@ -1389,11 +1399,17 @@ func reviewableReport(report analyze.Report) bool {
 }
 
 // unconfirmedRate reports whether the report names a clock difference the
-// engine cannot stand behind. Fit.RateSuspect is the veto flag; a ShapeDrift
-// with no TempoApplied is a drift the worker refused to encode (an out-of-range
-// factor does not reach the tempo arm at all). Both are terminal: a hint cannot
-// remove a clock difference, and the median of a ramped set is the bug #312
-// fixes.
+// engine cannot stand behind. Fit.RateSuspect is the veto flag and is
+// unconditional; a ShapeDrift with no TempoApplied is a drift the worker
+// refused to encode (an out-of-range factor does not reach the tempo arm at
+// all). Both are terminal: a hint cannot remove a clock difference, and the
+// median of a ramped set is the bug #312 fixes.
+//
+// The drift arm only fires on a verdict that would otherwise publish. An
+// unreliable or out_of_range report publishes nothing, so ADR-0030 parks it
+// for a hint; the confirmed fit beside that verdict describes the same
+// timeline, not a second, harsher refusal. Refusing it here would turn the
+// review park into a terminal failure with a message the evidence contradicts.
 //
 // A cut is not a rate: an accepted piecewise render is corrected by its
 // per-segment offsets, and a rejected plan is already parked by D5 and
@@ -1405,7 +1421,14 @@ func unconfirmedRate(report analyze.Report) bool {
 	if report.Fit == nil {
 		return false
 	}
-	return report.Fit.RateSuspect || (report.Fit.Shape == analyze.ShapeDrift && !report.Fit.TempoApplied)
+	if report.Fit.RateSuspect {
+		return true
+	}
+	if report.Fit.Shape != analyze.ShapeDrift || report.Fit.TempoApplied {
+		return false
+	}
+	return muxableVerdict(report.Verdict) ||
+		strings.EqualFold(strings.TrimSpace(report.Verdict), analyze.VerdictDrifting)
 }
 
 // piecewiseCut reports whether the report carries a segmentation the job could

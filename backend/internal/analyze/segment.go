@@ -756,8 +756,12 @@ func ResidualDrift(checkpoints []Checkpoint, p *Piecewise, th Thresholds) (slope
 	// A hand-built or pre-echo report may carry no table at all. With a literal
 	// zero table every non-zero R² and a zero slope clear the drift rule, and
 	// the residual gate would reject every run before that; the shipped limits
-	// are the honest fallback.
-	if th.FitR2Min <= 0 || th.DriftSlopeFloorMSPerSec <= 0 || th.AboveDriftResidualMS <= 0 {
+	// are the honest fallback. The three #312 fields are part of the same test:
+	// a report persisted before they existed unmarshals them as zero, and a zero
+	// inlier band with a zero point floor would let two points authorise a
+	// drift.
+	if th.FitR2Min <= 0 || th.DriftSlopeFloorMSPerSec <= 0 || th.AboveDriftResidualMS <= 0 ||
+		th.DriftQuality <= 0 || th.DriftMinPoints <= 0 || th.DriftInlierResidualMS <= 0 {
 		th = DefaultThresholds
 	}
 

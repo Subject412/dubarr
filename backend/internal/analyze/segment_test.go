@@ -1436,3 +1436,34 @@ func TestPiecewisePolicyValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestResidualDriftPre312ThresholdsRefuseATwoPointLine reproduces a report
+// persisted before #312: its thresholds JSON carries no drift_quality,
+// drift_min_points or drift_inlier_residual_ms, so decoding it leaves all three
+// zero. With a zero inlier band and a zero point floor the gate would accept the
+// two checkpoints the robust line happens to pass through; ResidualDrift must
+// fall back to the shipped table and refuse a two-point line.
+func TestResidualDriftPre312ThresholdsRefuseATwoPointLine(t *testing.T) {
+	pre312 := DefaultThresholds
+	pre312.DriftQuality, pre312.DriftMinPoints, pre312.DriftInlierResidualMS = 0, 0, 0
+
+	plan := cutPlan(
+		Segment{StartSec: 0, EndSec: 1500},
+		Segment{StartSec: 1500, EndSec: 3000},
+	)
+	// Four checkpoints in the first run: the fitted line passes exactly through
+	// the first two (centres 30 and 60 s, a 2 ms/s line) and misses the pair
+	// at 90 s. A zero band therefore leaves exactly those two inliers; the
+	// shipped 40 ms band and four-point floor leave the run without a drift.
+	cps := []Checkpoint{
+		{SliceStartSec: 0, SliceLenSec: 60, OffsetMS: 0, Quality: 0.9},
+		{SliceStartSec: 30, SliceLenSec: 60, OffsetMS: 60, Quality: 0.9},
+		{SliceStartSec: 60, SliceLenSec: 60, OffsetMS: 100, Quality: 0.9},
+		{SliceStartSec: 60, SliceLenSec: 60, OffsetMS: 200, Quality: 0.9},
+	}
+
+	if slope, segment, ok := ResidualDrift(cps, plan, pre312); ok {
+		t.Fatalf("ResidualDrift() = (%v, %d, true), want false: two points cannot define a drift",
+			slope, segment)
+	}
+}

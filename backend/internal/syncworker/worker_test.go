@@ -3305,3 +3305,108 @@ func TestRecordSpeedAfterParkAndAfterFailure(t *testing.T) {
 		}
 	})
 }
+
+// TestProcessOnceUnreliableConfirmedDriftParks pins the boundary of the rate
+// refusal: a confirmed drift fit beside an unreliable verdict is not a clock
+// difference the worker may fail on. The verdict publishes nothing, so ADR-0030
+// parks it for a hint; a terminal failure would sit outside ADR-0032's
+// exception and contradict the fit's own residuals.
+func TestProcessOnceUnreliableConfirmedDriftParks(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	// One weak checkpoint among five confident inliers: the verdict is
+	// unreliable, the rate gate could confirm the line.
+	report := analyze.Report{
+		Verdict:        analyze.VerdictUnreliable,
+		Classification: analyze.ClassificationUnreliable,
+		SyncMethod:     "same_lang_reference",
+		OffsetsMS:      []float64{-23680, -21100, -18640, -16180, -13620, -11100},
+		Qualities:      []float64{0.04, 0.9, 0.9, 0.9, 0.9, 0.9},
+		Fit: &analyze.LineFit{
+			SlopeMSPerSec: 40.96,
+			InterceptMS:   -23680,
+			MaxResidualMS: 12,
+			Points:        5,
+			Shape:         analyze.ShapeDrift,
+			TempoFactor:   0.95904,
+		},
+	}
+	mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(tr.requests) != 0 || len(mx.jobs) != 0 {
+		t.Fatalf("transcodes = %d, muxes = %d; want none for a parked unreliable report",
+			len(tr.requests), len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobNeedsReview {
+		t.Fatalf("status = %q (%s), want needs_review: a reviewable verdict parks",
+			rec.Status, rec.ErrorMessage)
+	}
+	if rec.ErrorMessage != "" {
+		t.Fatalf("error_message = %q, want empty on a review park", rec.ErrorMessage)
+	}
+}
+
+// TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves pins #312's mux
+// hand-off: the analysis re-snaps a factor to the container rate it measured,
+// and the mux re-confirms against the live container. When the target's rate
+// moved inside the 0.2 % band while the job waited, the factor snaps to the new
+// ratio and the offset must travel with it — never the stored offset computed
+// for the old factor.
+func TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	setTrackSourceFPS(t, r, 25)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	const palRatio = 24000.0 / 1001.0 / 25
+	mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
+	w := newWorker(t, r, &fakeExecutor{report: palRateReport()}, mx, &fakeRescanner{})
+	w.transcoder = &fakeTranscoder{}
+	processPass(t, w)
+
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status before the mux = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+	}
+	if math.Abs(rec.DetectedFPSRatio-palRatio) > 1e-9 {
+		t.Fatalf("detected_fps_ratio = %.9f, want the analysis snap %.9f", rec.DetectedFPSRatio, palRatio)
+	}
+	staleOffset := rec.CalculatedOffsetMS
+
+	// The container now reports 24 fps. That is within 0.2 % of the stored
+	// 0.95904, so the mux path snaps to 0.96 instead of refusing.
+	const newRatio = 24.0 / 25
+	mx.frameRate = 24
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	wantOffset := int64(math.Round(palRateReport().Fit.InterceptMS / newRatio))
+	if got := mx.jobs[0].SyncOffsetMS; got != wantOffset {
+		t.Fatalf("mux offset = %d, want %d for the re-snapped factor %.5f (stale offset was %d)",
+			got, wantOffset, newRatio, staleOffset)
+	}
+	rec = jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if rec.CalculatedOffsetMS != wantOffset {
+		t.Errorf("calculated_offset_ms = %d, want the mux's %d", rec.CalculatedOffsetMS, wantOffset)
+	}
+	if math.Abs(rec.DetectedFPSRatio-newRatio) > 1e-9 {
+		t.Errorf("detected_fps_ratio = %.9f, want the re-snapped %.9f", rec.DetectedFPSRatio, newRatio)
+	}
+}

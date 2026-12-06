@@ -54,30 +54,43 @@ type LineFit struct {
 	CutUncertaintySec float64 `json:"cut_uncertainty_sec,omitempty"`
 	TempoFactor       float64 `json:"tempo_factor,omitempty"`
 	TempoApplied      bool    `json:"tempo_applied"`
+	// RateSuspect says the trusted line looks like a clock difference but the
+	// correction gate could not confirm one. It is a refusal, not a factor:
+	// weak evidence may stop a publication but may not authorise an encode.
+	RateSuspect bool `json:"rate_suspect,omitempty"`
+	// SpeedMode names how a confirmed rate was applied. analyze never sets it;
+	// the worker, which knows the encoder path, owns the value.
+	SpeedMode string `json:"speed_mode,omitempty"`
 }
 
 // FitTimeline fits the robust line through (film position, offset) and
 // classifies it.
 //
-// It uses every checkpoint whose confidence clears the table when at least
-// three do, and every checkpoint otherwise, so a genuinely unreadable
-// checkpoint cannot bend the trend it is supposed to be measured against. The
-// confidence test is [classify]'s unreliable rule, inverted — the same
-// numbers, read the same way, so a checkpoint the verdict distrusts is never
-// one the trend leans on.
+// The correction gate and the reported line are deliberately different claims.
+// A tempo factor needs evidence: at least [Thresholds.DriftMinPoints]
+// checkpoints with quality >= [Thresholds.DriftQuality], a Theil–Sen line
+// through them, at most [Thresholds.DriftInlierResidualMS] of residual after
+// trimming the points that miss it, at least as many inliers as it started
+// with, and a slope above [Thresholds.DriftSlopeFloorMSPerSec]. Only then is
+// the shape [ShapeDrift] and the factor the encoder would apply.
 //
-// Classification order, first match wins, every limit from th:
+// Everything else reports the trusted line — quality >= [Thresholds.LowQuality]
+// that no dissenting z overrules — so a genuinely unreadable checkpoint cannot
+// bend the trend it is supposed to be measured against. That line may still
+// look like a clock difference while carrying residuals of seconds; it is then
+// flagged [LineFit.RateSuspect] instead of producing a factor. A refusal is a
+// lower bar than a correction on purpose: weak evidence may stop a
+// publication, but it may not authorise an encode.
 //
-//	insufficient  Points < 3 (slope and intercept are still reported)
-//	drift         R2 >= th.FitR2Min and |slope| >= th.DriftSlopeFloorMSPerSec
+// Classification of the reported line, first match wins, every limit from th:
+//
+//	insufficient  fewer than three points, or fewer than DriftMinPoints confident
 //	cut           oneStep: one step, both sides flat
-//	constant      R2 >= th.FitR2Min
+//	constant      R2 >= th.FitR2Min with the slope below the drift floor
 //	mixed         anything else
 //
-// The drift rule comes before the cut rule on purpose: a drift has a high R²
-// *and* a slope above the floor, while a step's robust line has a low R² (and,
-// for the settled six-point plans, a slope below the floor) — the two are
-// never the same timeline.
+// A cut is evaluated before RateSuspect, so a real re-cut is never called a
+// rate difference. A confirmed drift never sets RateSuspect.
 func FitTimeline(windows []Window, offsetsMS, qualities, matchZ []float64, th Thresholds) LineFit {
 	n := len(windows)
 	if len(offsetsMS) < n {
@@ -89,10 +102,21 @@ func FitTimeline(windows []Window, offsetsMS, qualities, matchZ []float64, th Th
 		return fit
 	}
 
-	// The points the trend may lean on. Fewer than three trusted checkpoints
-	// is no sample at all, so every checkpoint is used then: an unusable fit
+	// The correction gate reads only confident checkpoints. Four is the
+	// smallest set that can tell a clock ramp from a cut, and every surviving
+	// point must sit on the refitted line before a factor is emitted.
+	confident := confidentCheckpoints(n, qualities, th)
+	if len(confident) >= th.DriftMinPoints {
+		if rate, ok := confirmedRate(pointsAt(windows, offsetsMS, confident), th); ok {
+			return rate
+		}
+	}
+
+	// The line the report publishes. Fewer than three trusted checkpoints is
+	// no sample at all, so every checkpoint is used then: an unusable fit
 	// reported with all the evidence beats one built from a single window.
-	keep := trustedCheckpoints(n, qualities, matchZ, th)
+	trusted := trustedCheckpoints(n, qualities, matchZ, th)
+	keep := trusted
 	if len(keep) < 3 {
 		keep = make([]int, n)
 		for i := range keep {
@@ -101,47 +125,148 @@ func FitTimeline(windows []Window, offsetsMS, qualities, matchZ []float64, th Th
 	}
 	fit.Points = len(keep)
 
-	points := make([]timelinePoint, len(keep))
+	points := pointsAt(windows, offsetsMS, keep)
 	offsets := make([]float64, len(keep))
 	for k, i := range keep {
-		points[k] = timelinePoint{x: windows[i].FilmStartSec, y: offsetsMS[i]}
 		offsets[k] = offsetsMS[i]
 	}
 
 	slope, intercept := fitLine(points)
 	fit.SlopeMSPerSec = slope
 	fit.InterceptMS = intercept
-
-	// Residuals against the line, plus the two sums the coefficient of
-	// determination needs. The residual sums of squares are taken about the
-	// fitted line; the total is taken about zero — see rSquared.
-	var ssRes, ssTot float64
-	for _, p := range points {
-		r := p.y - (slope*p.x + intercept)
-		fit.MaxResidualMS = math.Max(fit.MaxResidualMS, abs(r))
-		ssRes += r * r
-		ssTot += p.y * p.y
-	}
-	fit.ResidualRMSMS = math.Sqrt(ssRes / float64(len(points)))
-	fit.R2 = rSquared(ssRes, ssTot)
+	fit.ResidualRMSMS, fit.MaxResidualMS, fit.R2 = fitStats(points, slope, intercept)
 
 	switch {
 	case fit.Points < 3:
 		fit.Shape = ShapeInsufficient
-	case fit.R2 >= th.FitR2Min && abs(slope) >= th.DriftSlopeFloorMSPerSec:
-		fit.Shape = ShapeDrift
-		if factor, ok := tempoFactorFor(slope); ok {
-			fit.TempoFactor = factor
-		}
 	case oneStep(offsets):
 		fit.Shape = ShapeCut
 		fit.CutAtSec, fit.CutUncertaintySec = cutBoundary(points, offsets)
-	case fit.R2 >= th.FitR2Min:
+	case len(confident) < th.DriftMinPoints:
+		fit.Shape = ShapeInsufficient
+	case fit.R2 >= th.FitR2Min && abs(slope) < th.DriftSlopeFloorMSPerSec:
 		fit.Shape = ShapeConstant
 	default:
 		fit.Shape = ShapeMixed
 	}
+
+	// The veto. Only a trusted, monotonic line above the floor that no cut
+	// explains can be a clock difference the gate failed to confirm; an
+	// arbitrary mix of offsets must park for review instead.
+	if fit.Shape != ShapeDrift && len(trusted) >= 3 && rateSuspectLine(offsets, slope, th) {
+		fit.RateSuspect = true
+	}
 	return fit
+}
+
+// pointsAt builds the (film position, offset) pairs for the given checkpoint
+// indices. The indices arrive in timeline order, which is what the step and
+// monotonicity scans rely on.
+func pointsAt(windows []Window, offsetsMS []float64, indices []int) []timelinePoint {
+	points := make([]timelinePoint, len(indices))
+	for k, i := range indices {
+		points[k] = timelinePoint{x: windows[i].FilmStartSec, y: offsetsMS[i]}
+	}
+	return points
+}
+
+// confidentCheckpoints returns the indices whose quality clears the drift
+// floor. A missing quality is no evidence of confidence and is excluded.
+func confidentCheckpoints(n int, qualities []float64, th Thresholds) []int {
+	keep := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		if i < len(qualities) && qualities[i] >= th.DriftQuality {
+			keep = append(keep, i)
+		}
+	}
+	return keep
+}
+
+// confirmedRate is the correction gate. It fits the confident points, drops
+// those outside the inlier band, refits once, and reports a drift only when the
+// remaining line still has at least DriftMinPoints points, none of them off by
+// more than the band, a slope above the floor, and a factor the encoder
+// honours.
+func confirmedRate(points []timelinePoint, th Thresholds) (LineFit, bool) {
+	slope, intercept := fitLine(points)
+	inliers := inliersWithin(points, slope, intercept, th.DriftInlierResidualMS)
+	if len(inliers) < th.DriftMinPoints {
+		return LineFit{}, false
+	}
+	slope, intercept = fitLine(inliers)
+	rms, maxResidual, r2 := fitStats(inliers, slope, intercept)
+	if maxResidual > th.DriftInlierResidualMS || abs(slope) < th.DriftSlopeFloorMSPerSec {
+		return LineFit{}, false
+	}
+	factor, ok := tempoFactorFor(slope)
+	if !ok {
+		return LineFit{}, false
+	}
+	return LineFit{
+		SlopeMSPerSec: slope,
+		InterceptMS:   intercept,
+		ResidualRMSMS: rms,
+		MaxResidualMS: maxResidual,
+		R2:            r2,
+		Points:        len(inliers),
+		Shape:         ShapeDrift,
+		TempoFactor:   factor,
+	}, true
+}
+
+// inliersWithin keeps the points whose residual against the line is inside
+// bound, preserving timeline order.
+func inliersWithin(points []timelinePoint, slope, intercept, bound float64) []timelinePoint {
+	keep := make([]timelinePoint, 0, len(points))
+	for _, p := range points {
+		if abs(p.y-(slope*p.x+intercept)) <= bound {
+			keep = append(keep, p)
+		}
+	}
+	return keep
+}
+
+// fitStats reports the residual RMS, the largest absolute residual and the
+// coefficient of determination for a line through points. See rSquared for why
+// the total sum of squares is taken about zero.
+func fitStats(points []timelinePoint, slope, intercept float64) (rms, maxResidual, r2 float64) {
+	var ssRes, ssTot float64
+	for _, p := range points {
+		r := p.y - (slope*p.x + intercept)
+		maxResidual = math.Max(maxResidual, abs(r))
+		ssRes += r * r
+		ssTot += p.y * p.y
+	}
+	if len(points) > 0 {
+		rms = math.Sqrt(ssRes / float64(len(points)))
+	}
+	return rms, maxResidual, rSquared(ssRes, ssTot)
+}
+
+// rateSuspectLine is the veto rule: a line above the drift floor whose
+// checkpoints move in one direction is a clock difference, whether or not the
+// gate could confirm one. A step is a cut, not a rate.
+func rateSuspectLine(offsets []float64, slope float64, th Thresholds) bool {
+	if len(offsets) < 3 || abs(slope) < th.DriftSlopeFloorMSPerSec {
+		return false
+	}
+	return !oneStep(offsets) && monotonic(offsets)
+}
+
+// monotonic reports whether offsets never reverse direction. Equal neighbours
+// are allowed: a clock difference stalls where both files share a frame rate,
+// and a flat pair is not evidence against the trend.
+func monotonic(offsets []float64) bool {
+	rising, falling := true, true
+	for i := 1; i < len(offsets); i++ {
+		if offsets[i] < offsets[i-1] {
+			rising = false
+		}
+		if offsets[i] > offsets[i-1] {
+			falling = false
+		}
+	}
+	return rising || falling
 }
 
 // trustedCheckpoints returns the indices of the checkpoints [classify] would

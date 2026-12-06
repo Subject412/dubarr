@@ -120,6 +120,9 @@ func TestFitTimelineCutAtTheSplit(t *testing.T) {
 	if math.Abs(fit.CutUncertaintySec-(high-low)/2) > 1e-9 {
 		t.Fatalf("cut uncertainty = %v s, want half the gap %v s", fit.CutUncertaintySec, (high-low)/2)
 	}
+	if fit.RateSuspect {
+		t.Fatal("RateSuspect = true for a real cut: a re-cut is never a rate difference")
+	}
 }
 
 // TestFitTimelineMixedWhenTheLineDoesNotHold: offsets with neither a line nor a
@@ -135,6 +138,44 @@ func TestFitTimelineMixedWhenTheLineDoesNotHold(t *testing.T) {
 	}
 	if fit.TempoFactor != 0 {
 		t.Fatalf("tempo factor = %v, want 0 for a timeline no line explains", fit.TempoFactor)
+	}
+	if fit.RateSuspect {
+		t.Fatal("RateSuspect = true for a non-monotonic mix: it must park for review, not be failed as a rate difference")
+	}
+}
+
+// TestFitTimelineLivePALReport pins the stored shrek2/pal row that published a
+// constant offset from a ramped timeline. Only three of its six checkpoints
+// clear the 0.20 drift floor, so the correction gate cannot confirm a rate;
+// the trusted six-point line is still monotonic and above the slope floor, so
+// the fit must refuse with RateSuspect rather than report a drift or a factor.
+// MaxResidualMS mirrors the live report's seconds-wide miss (2885.69 ms).
+func TestFitTimelineLivePALReport(t *testing.T) {
+	starts := []float64{0, 48.8575, 135.172, 221.486375, 307.800875, 385.429875}
+	offsets := []float64{-23680, -19100, -12860, -11100, -7720, -7720}
+	qualities := []float64{0.342, 0.206, 0.191, 0.203, 0.121, 0.132}
+	matchZ := []float64{5.238, 4.053, 3.910, 3.671, 5.996, 5.072}
+
+	windows := make([]Window, len(starts))
+	for i, start := range starts {
+		windows[i] = Window{FilmStartSec: start}
+	}
+
+	fit := FitTimeline(windows, offsets, qualities, matchZ, DefaultThresholds)
+	if fit.Shape == ShapeDrift {
+		t.Fatalf("shape = %q (slope %v, R2 %v), want anything but %q: the line misses its own checkpoints",
+			fit.Shape, fit.SlopeMSPerSec, fit.R2, ShapeDrift)
+	}
+	if fit.TempoFactor != 0 {
+		t.Fatalf("tempo factor = %v, want 0: an unconfirmed rate must not authorise an encode", fit.TempoFactor)
+	}
+	if !fit.RateSuspect {
+		t.Fatalf("RateSuspect = false for the live PAL ramp (slope %v, max residual %v ms); want a refusal",
+			fit.SlopeMSPerSec, fit.MaxResidualMS)
+	}
+	if fit.MaxResidualMS <= 2000 {
+		t.Fatalf("max residual = %v ms, want > 2000: the live fit misses its checkpoints by seconds",
+			fit.MaxResidualMS)
 	}
 }
 
@@ -309,5 +350,93 @@ func TestFitLineIsUnchangedByTheMove(t *testing.T) {
 	two := []timelinePoint{{10, 1000}, {20, 2000}}
 	if slope, intercept := fitLine(two); math.Abs(slope-100) > 1e-12 || math.Abs(intercept) > 1e-12 {
 		t.Fatalf("fitLine(two points) = %v/%v, want 100/0", slope, intercept)
+	}
+}
+
+// TestFitTimelineDriftSurvivesAWeakR2 is the case a plain least-squares R² gets
+// wrong: five confident checkpoints on a 2 ms/s ramp plus one confident 3 s
+// spike. The all-point line's R² falls below th.FitR2Min, so a fit judged on it
+// would refuse the ramp; the correction gate reads only inliers, keeps the
+// Theil–Sen slope at 2 ms/s, trims the spike and emits its factor.
+func TestFitTimelineDriftSurvivesAWeakR2(t *testing.T) {
+	windows := fitWindows(t, 5400)
+	offsets := rampOffsets(windows, 2, -340)
+	offsets[2] += 3000
+	qualities := fillQualities(len(offsets), 0.9)
+
+	all := pointsAt(windows, offsets, []int{0, 1, 2, 3, 4, 5})
+	slope, intercept := fitLine(all)
+	if _, _, r2 := fitStats(all, slope, intercept); r2 >= DefaultThresholds.FitR2Min {
+		t.Fatalf("all-point R2 = %v, want below %v: the fixture must not be a clean line",
+			r2, DefaultThresholds.FitR2Min)
+	}
+
+	fit := FitTimeline(windows, offsets, qualities, nil, DefaultThresholds)
+	if fit.Shape != ShapeDrift {
+		t.Fatalf("shape = %q (slope %v, R2 %v), want %q: the ramp survives one confident spike",
+			fit.Shape, fit.SlopeMSPerSec, fit.R2, ShapeDrift)
+	}
+	if math.Abs(fit.SlopeMSPerSec-2) >= 0.05 {
+		t.Fatalf("slope = %v ms/s, want the ramp's 2", fit.SlopeMSPerSec)
+	}
+	if fit.Points != len(offsets)-1 {
+		t.Fatalf("points = %d, want %d: the spike must be trimmed from the inlier line",
+			fit.Points, len(offsets)-1)
+	}
+	if fit.MaxResidualMS > DefaultThresholds.DriftInlierResidualMS {
+		t.Fatalf("max residual = %v ms, want within the inlier band %v",
+			fit.MaxResidualMS, DefaultThresholds.DriftInlierResidualMS)
+	}
+	if math.Abs(fit.TempoFactor-0.998) >= 1e-9 {
+		t.Fatalf("tempo factor = %v, want 1 - 2/1000 = 0.998", fit.TempoFactor)
+	}
+}
+
+// TestFitTimelinePALRampRequiresFourInliers pins the correction gate's point
+// floor: the clean 40.96 ms/s PAL ramp is a drift when four checkpoints are
+// confident, and a 2.5 s/checkpoint ramp with only three confident ones must not
+// authorise an encode. Three points can always be read as a cut, so the test
+// asserts no factor and not ShapeDrift rather than a particular other shape.
+func TestFitTimelinePALRampRequiresFourInliers(t *testing.T) {
+	windows := fitWindows(t, 5400)
+
+	four := windows[:4]
+	fourFit := FitTimeline(four, rampOffsets(four, 40.96, -340), fillQualities(4, 0.9), nil, DefaultThresholds)
+	if fourFit.Shape != ShapeDrift {
+		t.Fatalf("four confident points: shape = %q (slope %v, R2 %v), want %q",
+			fourFit.Shape, fourFit.SlopeMSPerSec, fourFit.R2, ShapeDrift)
+	}
+	if math.Abs(fourFit.TempoFactor-0.95904) >= 2e-4 {
+		t.Fatalf("four confident points: tempo factor = %v, want 0.95904", fourFit.TempoFactor)
+	}
+
+	three := windows[:3]
+	threeFit := FitTimeline(three, rampOffsets(three, 40.96, -340), fillQualities(3, 0.9), nil, DefaultThresholds)
+	if threeFit.Shape == ShapeDrift {
+		t.Fatalf("three confident points: shape = %q (slope %v), want anything but %q",
+			threeFit.Shape, threeFit.SlopeMSPerSec, ShapeDrift)
+	}
+	if threeFit.TempoFactor != 0 {
+		t.Fatalf("three confident points: tempo factor = %v, want 0: three points cannot authorise an encode",
+			threeFit.TempoFactor)
+	}
+}
+
+// TestFitTimelineLowQualityRampIsNotDrift: four checkpoints at quality 0.15 sit
+// above the low-quality floor but below the drift floor, so they are trusted
+// evidence for the reported line and no evidence at all for a rate. The ramp
+// must not become a factor. RateSuspect is not asserted here; the live six-point
+// test covers the veto.
+func TestFitTimelineLowQualityRampIsNotDrift(t *testing.T) {
+	windows := fitWindows(t, 5400)[:4]
+	offsets := rampOffsets(windows, 40.96, -340)
+
+	fit := FitTimeline(windows, offsets, fillQualities(len(offsets), 0.15), nil, DefaultThresholds)
+	if fit.Shape == ShapeDrift {
+		t.Fatalf("shape = %q (slope %v), want anything but %q: quality 0.15 is below the drift floor",
+			fit.Shape, fit.SlopeMSPerSec, ShapeDrift)
+	}
+	if fit.TempoFactor != 0 {
+		t.Fatalf("tempo factor = %v, want 0: low-quality checkpoints cannot authorise a tempo", fit.TempoFactor)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2075,4 +2076,105 @@ func TestSeparateModeSkipsTheGrowthGuard(t *testing.T) {
 		t.Errorf("no pl/Polish track in %+v", audioStreams(probeFile(t, dest)))
 	}
 	noTempsLeft(t, dest)
+}
+
+// frameRateProbe answers VideoFrameRate's single ffprobe call with one JSON
+// document, and records the argv so a test can prove the stream selector and the
+// two rational fields were asked for.
+type frameRateProbe struct {
+	payload string
+	err     error
+	args    []string
+}
+
+func (p *frameRateProbe) run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	p.args = args
+	if p.err != nil {
+		return []byte("probe exploded"), p.err
+	}
+	return []byte(p.payload), nil
+}
+
+// TestVideoFrameRatePrefersAverage pins the target frame-rate read: avg_frame_rate
+// is the clock the container states, parsed as a rational (24000/1001), and the
+// packet pass FilmDurationMS may need is not invoked.
+func TestVideoFrameRatePrefersAverage(t *testing.T) {
+	p := &frameRateProbe{payload: `{"streams":[{"avg_frame_rate":"24000/1001","r_frame_rate":"30/1"}]}`}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.VideoFrameRate(context.Background(), "film.mkv")
+	if err != nil {
+		t.Fatalf("VideoFrameRate: %v", err)
+	}
+	if want := 24000.0 / 1001.0; math.Abs(got-want) > 1e-9 {
+		t.Errorf("VideoFrameRate = %v, want %v (avg_frame_rate)", got, want)
+	}
+	joined := strings.Join(p.args, " ")
+	if !strings.Contains(joined, "-select_streams v:0") ||
+		!strings.Contains(joined, "avg_frame_rate,r_frame_rate") {
+		t.Errorf("ffprobe argv = %v, want the v:0 stream and both rational fields", p.args)
+	}
+}
+
+// TestVideoFrameRateFallsBackToRaw pins the second choice: an unstated average
+// rate falls back to r_frame_rate rather than reading as no video.
+func TestVideoFrameRateFallsBackToRaw(t *testing.T) {
+	p := &frameRateProbe{payload: `{"streams":[{"avg_frame_rate":"0/0","r_frame_rate":"25/1"}]}`}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.VideoFrameRate(context.Background(), "film.mkv")
+	if err != nil {
+		t.Fatalf("VideoFrameRate: %v", err)
+	}
+	if got != 25 {
+		t.Errorf("VideoFrameRate = %v, want 25 (r_frame_rate)", got)
+	}
+}
+
+// TestVideoFrameRateNoVideoIsZero: an audio-only file, or a file that states no
+// rate at all, is 0 with no error — the caller then skips the cross-check.
+func TestVideoFrameRateNoVideoIsZero(t *testing.T) {
+	for name, payload := range map[string]string{
+		"no video stream": `{"streams":[]}`,
+		"unstated rate":   `{"streams":[{"avg_frame_rate":"N/A","r_frame_rate":"0/0"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &frameRateProbe{payload: payload}
+			m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+			got, err := m.VideoFrameRate(context.Background(), "film.mkv")
+			if err != nil {
+				t.Fatalf("VideoFrameRate: %v", err)
+			}
+			if got != 0 {
+				t.Errorf("VideoFrameRate = %v, want 0", got)
+			}
+		})
+	}
+}
+
+// TestVideoFrameRateWrapsProbeFailure pins the error classification the worker
+// relies on: an invocation or decode failure wraps ErrTool and keeps the path.
+func TestVideoFrameRateWrapsProbeFailure(t *testing.T) {
+	t.Run("invocation failure", func(t *testing.T) {
+		p := &frameRateProbe{err: errors.New("exit status 1")}
+		m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+		_, err := m.VideoFrameRate(context.Background(), "film.mkv")
+		if !errors.Is(err, ErrTool) {
+			t.Fatalf("VideoFrameRate error = %v, want ErrTool", err)
+		}
+		if !strings.Contains(err.Error(), "film.mkv") {
+			t.Errorf("error %q should keep the path detail", err)
+		}
+	})
+	t.Run("decode failure", func(t *testing.T) {
+		p := &frameRateProbe{payload: "not json at all"}
+		m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+		_, err := m.VideoFrameRate(context.Background(), "film.mkv")
+		if !errors.Is(err, ErrTool) {
+			t.Fatalf("VideoFrameRate error = %v, want ErrTool", err)
+		}
+		if !strings.Contains(err.Error(), "film.mkv") {
+			t.Errorf("error %q should keep the path detail", err)
+		}
+	})
 }

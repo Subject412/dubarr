@@ -93,6 +93,13 @@ var (
 	// ffmpeg encoder this host does not provide (ADR-0010). The job fails
 	// before any analysis, staging or mux work starts.
 	ErrEncoderUnavailable = errors.New("syncworker: required audio encoder is unavailable")
+	// ErrRateUnconfirmed reports a frame-rate difference the engine suspects
+	// but cannot confirm: the measured tempo disagrees with the container's
+	// frame-rate ratio, the factor is outside the single encoder's range, or
+	// the trusted line does not hold within the inlier band. It is terminal,
+	// not reviewable — a hint cannot remove a clock difference, and publishing
+	// the median of a ramped checkpoint set is the bug #312 fixes.
+	ErrRateUnconfirmed = errors.New("syncworker: rate difference could not be confirmed")
 	// errRequeued is an internal signal, never surfaced to a caller: the job
 	// was put back on the queue (a target that changed mid-mux, ADR-0018)
 	// instead of failing. The drain pass records the id as visited and moves on
@@ -118,6 +125,10 @@ type Muxer interface {
 	// states no length, which disables the trim for that job rather than
 	// failing it.
 	FilmDurationMS(ctx context.Context, path string) (int64, error)
+	// VideoFrameRate reports the first video stream's frame rate, preferring
+	// avg_frame_rate over r_frame_rate. 0 with a nil error means no video
+	// stream or no stated rate, which skips the rate cross-check (#312).
+	VideoFrameRate(ctx context.Context, path string) (float64, error)
 }
 
 // Rescanner is the M5-4 rescan seam. *arrrescan.Rescanner satisfies it.
@@ -576,6 +587,7 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 	if !parked {
 		return atStage("park", fmt.Errorf("syncworker: job %d is no longer analyzing", id))
 	}
+	w.recordSpeed(ctx, id, report)
 	w.logf("syncworker: job %d analysis recorded; waiting for its mux (ready_for_review)", id)
 	return nil
 }
@@ -591,6 +603,8 @@ func (w *Worker) failAnalyzedJob(ctx context.Context, id int64, report analyze.R
 	if _, ferr := w.store.RecordSyncJobReportAndFail(context.WithoutCancel(ctx), id,
 		string(report.SyncMethod), offset, report.ConfidenceScore(), report, errorSummary(err), source, fallback); ferr != nil {
 		w.errorf("syncworker: job %d report+failed not recorded: %v", id, ferr)
+	} else {
+		w.recordSpeed(context.WithoutCancel(ctx), id, report)
 	}
 	return err
 }
@@ -611,6 +625,7 @@ func (w *Worker) parkForHand(ctx context.Context, id int64, report analyze.Repor
 	if !parked {
 		return atStage("park", fmt.Errorf("syncworker: job %d is no longer analyzing", id))
 	}
+	w.recordSpeed(ctx, id, report)
 	w.logf("syncworker: job %d analysis recorded; needs a hint (needs_review)", id)
 	// The review row is what the samples are for, so generation starts now
 	// (ADR-0030). Ensure is asynchronous; the analysis path never waits for a
@@ -717,6 +732,12 @@ func (w *Worker) applyReportPlan(ctx context.Context, rec store.SyncJobRecord, t
 		// dominant single offset, and the gate refuses the job so the operator
 		// sees report.review_reason (D5).
 	case tempoEligible(report):
+		// #312: the fit's factor is a measurement, not a licence to encode.
+		// Cross-check it against the container's frame-rate ratio before
+		// folding it into the plan; a disagreement is terminal.
+		if err := w.confirmRate(ctx, rec, track, report.Fit); err != nil {
+			return report, plan, segments, err
+		}
 		report.Fit.TempoApplied = true
 		plan = plan.WithTempo(report.Fit.TempoFactor)
 		if !plan.Encode() {
@@ -741,7 +762,159 @@ func (w *Worker) applyReportPlan(ctx context.Context, rec store.SyncJobRecord, t
 			Note: fmt.Sprintf("re-encoded (tempo %.5f)", report.Fit.TempoFactor),
 		}
 	}
+	// #312: a rate the engine suspected but could not confirm never reaches
+	// the mux. The refusal comes after the switch so a real cut keeps its
+	// piecewise handling, and it is terminal: no constant offset is published.
+	if unconfirmedRate(report) {
+		return report, plan, segments, w.rateUnconfirmedFailure(ctx, rec, track, report)
+	}
 	return report, plan, segments, nil
+}
+
+// The relative bands the rate cross-check uses. They are deliberately tighter
+// than the 0.5 % drift a listener can hear: inside 0.2 % the measured factor is
+// the same standard ratio with noise on it, so the container value is the more
+// exact one; past 0.5 % the two sources are describing different rates and one
+// of them is wrong.
+const (
+	rateSnapTolerance         = 0.002
+	rateDisagreementTolerance = 0.005
+)
+
+// confirmRate cross-checks a fit's tempo factor against the target's container
+// frame rate relative to the donor's and rewrites the fit with the value the
+// encode will actually use (#312). A tempo factor is a measurement, so it must
+// survive an independent source before it authorises an encode:
+//
+//   - within 0.2 % of targetFPS/donorFPS, snap to that exact ratio;
+//   - between 0.2 % and 0.5 %, keep the measured factor;
+//   - beyond 0.5 %, return ErrRateUnconfirmed naming both.
+//
+// A missing rate on either side skips the cross-check: the measured factor
+// stands, and [speedModeFor] recognises the standard PAL ratios from the factor
+// alone. The rewritten SlopeMSPerSec is (1-final)*1000, so the report continues
+// to describe the correction the encode applied.
+func (w *Worker) confirmRate(ctx context.Context, rec store.SyncJobRecord, track store.VaultTrackRecord, fit *analyze.LineFit) error {
+	measured := fit.TempoFactor
+	final := measured
+	donorFPS := track.SourceFPS
+	targetFPS := float64(0)
+
+	if path, err := w.targetVideoPath(ctx, rec); err != nil {
+		return err
+	} else if path != "" {
+		if fps, ferr := w.muxer.VideoFrameRate(ctx, path); ferr != nil {
+			w.logf("syncworker: job %d frame-rate probe failed (%v); using the measured tempo %.5f", rec.ID, ferr, measured)
+		} else {
+			targetFPS = fps
+		}
+	}
+
+	if targetFPS > 0 && donorFPS > 0 {
+		container := targetFPS / donorFPS
+		rel := math.Abs(measured-container) / container
+		switch {
+		case rel > rateDisagreementTolerance:
+			return fmt.Errorf("%w: measured %.5f (%.2f ms/s) disagrees with the container ratio %.5f (target %.3f fps / donor %.3f fps) by %.2f%%; refusing to correct",
+				ErrRateUnconfirmed, measured, fit.SlopeMSPerSec, container, targetFPS, donorFPS, rel*100)
+		case rel <= rateSnapTolerance:
+			final = container
+		}
+	}
+
+	if err := transcode.ValidateTempo(final); err != nil {
+		return fmt.Errorf("%w: tempo %.5f is outside the single encoder's 0.5..2.0 range",
+			ErrRateUnconfirmed, final)
+	}
+
+	fit.TempoFactor = final
+	fit.SlopeMSPerSec = (1 - final) * 1000
+	fit.SpeedMode = speedModeFor(donorFPS, targetFPS, final)
+	return nil
+}
+
+// speedModeFor names how a confirmed factor was applied. The PAL 25 -> 23.976
+// (or 24) transfer is the one case where the pitch moved with the rate, so it
+// is restored rather than preserved; every other correction keeps the pitch.
+// When either rate is unknown the standard PAL factors are recognised within
+// 0.2 %.
+func speedModeFor(donorFPS, targetFPS, factor float64) string {
+	const tolerance = 0.001
+	near := func(a, b float64) bool { return math.Abs(a-b) <= tolerance*b }
+	if donorFPS > 0 && targetFPS > 0 {
+		if near(donorFPS, 25) && (near(targetFPS, 24000.0/1001.0) || near(targetFPS, 24)) {
+			return store.SpeedModePALPitchRestore
+		}
+		return store.SpeedModePreservePitch
+	}
+	for _, pal := range []float64{0.95904, 0.96} {
+		if math.Abs(factor-pal) <= rateSnapTolerance*pal {
+			return store.SpeedModePALPitchRestore
+		}
+	}
+	return store.SpeedModePreservePitch
+}
+
+// targetVideoPath resolves the job's live target: the recorded path, else the
+// library-cache row the job was created against. Empty means the probe is
+// skipped, never a failure.
+func (w *Worker) targetVideoPath(ctx context.Context, rec store.SyncJobRecord) (string, error) {
+	if path := strings.TrimSpace(rec.TargetVideoPath); path != "" {
+		return path, nil
+	}
+	if rec.TargetLibraryCacheID <= 0 {
+		return "", nil
+	}
+	lib, ok, err := w.store.LibraryCacheJobTargetByID(ctx, rec.TargetLibraryCacheID)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", nil
+	}
+	return strings.TrimSpace(lib.TargetFilePath), nil
+}
+
+// rateUnconfirmedFailure is the terminal error for a report whose rate the
+// engine could not confirm. A factor the encoder's range refuses is named as
+// such; otherwise the trusted line, the factor it implies and the residual it
+// leaves are the reason, with the container cross-check when both rates are
+// known. It always wraps ErrRateUnconfirmed.
+func (w *Worker) rateUnconfirmedFailure(ctx context.Context, rec store.SyncJobRecord, track store.VaultTrackRecord, report analyze.Report) error {
+	fit := report.Fit
+	if fit == nil {
+		return ErrRateUnconfirmed
+	}
+	factor := fit.TempoFactor
+	if factor == 0 && fit.SlopeMSPerSec != 0 {
+		factor = 1 - fit.SlopeMSPerSec/1000
+	}
+	if factor != 0 && transcode.ValidateTempo(factor) != nil {
+		return fmt.Errorf("%w: tempo %.5f is outside the single encoder's 0.5..2.0 range",
+			ErrRateUnconfirmed, factor)
+	}
+
+	detail := fmt.Sprintf("measured %.2f ms/s (tempo %.5f) does not hold within %.0f ms (max residual %.0f ms)",
+		fit.SlopeMSPerSec, factor, analyze.DriftInlierResidualMS, fit.MaxResidualMS)
+	if targetFPS, donorFPS := w.rateEvidence(ctx, rec, track); targetFPS > 0 && donorFPS > 0 {
+		detail += fmt.Sprintf("; container ratio %.5f (target %.3f fps / donor %.3f fps)",
+			targetFPS/donorFPS, targetFPS, donorFPS)
+	}
+	return fmt.Errorf("%w: %s; refusing to publish a constant offset", ErrRateUnconfirmed, detail)
+}
+
+// rateEvidence probes the target's frame rate and reads the donor's, for the
+// refusal message only. Any failure yields 0s and the message omits the
+// cross-check: the refusal already stands on the fit alone.
+func (w *Worker) rateEvidence(ctx context.Context, rec store.SyncJobRecord, track store.VaultTrackRecord) (targetFPS, donorFPS float64) {
+	path, err := w.targetVideoPath(ctx, rec)
+	if err != nil || path == "" {
+		return 0, track.SourceFPS
+	}
+	if fps, ferr := w.muxer.VideoFrameRate(ctx, path); ferr == nil {
+		targetFPS = fps
+	}
+	return targetFPS, track.SourceFPS
 }
 
 // muxJob runs the mux step for one job parked at ready_for_review: claim it,
@@ -821,7 +994,17 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 	if targetPath == "" {
 		targetPath = lib.TargetFilePath
 	}
-	offset := rec.CalculatedOffsetMS
+	// #312: the offset travels with the factor the encode actually applies.
+	// applyReportPlan re-confirms the rate against the live container, so a
+	// target whose frame rate changed while the job waited re-snaps the factor
+	// (inside the 0.2 % band) — and the stored offset would then belong to the
+	// old factor. Recompute it from the re-confirmed report; a disagreement
+	// past the band already failed the job in confirmRate.
+	offset := appliedOffset(report, segments)
+	if offset != rec.CalculatedOffsetMS {
+		w.logf("syncworker: job %d offset moved from %d to %d ms after re-confirming its rate",
+			id, rec.CalculatedOffsetMS, offset)
+	}
 
 	// ADR-0027: cut a dub that runs past the film's end before the mux. A
 	// segmented render already tiles the film, so it skips the probe and the
@@ -1091,6 +1274,9 @@ func unmuxableFailure(report analyze.Report) error {
 // A rejected segmentation keeps the median, and uses the plan's dominant offset
 // when analyze reported one: that is the 0.4.0 fallback D5 promises.
 func appliedOffset(report analyze.Report, segments []transcode.Segment) int64 {
+	if unconfirmedRate(report) {
+		return 0
+	}
 	offset := medianOffsetMS(report.OffsetsMS)
 	switch {
 	case len(segments) > 0:
@@ -1103,6 +1289,25 @@ func appliedOffset(report analyze.Report, segments []transcode.Segment) int64 {
 	return offset
 }
 
+// recordSpeed writes the rate-correction diagnostic columns after a report has
+// been persisted: the factor the encode applied and the mode that names it, or
+// 1.0/none for everything else, including a refused ramp. The report JSON
+// already carries the same evidence, so a failed column write is logged and
+// never undoes a good park, mux or failure.
+func (w *Worker) recordSpeed(ctx context.Context, id int64, report analyze.Report) {
+	ratio, mode := 1.0, store.SpeedModeNone
+	if report.Fit != nil && report.Fit.TempoApplied && report.Fit.TempoFactor > 0 {
+		ratio = report.Fit.TempoFactor
+		mode = report.Fit.SpeedMode
+		if mode == "" {
+			mode = store.SpeedModePreservePitch
+		}
+	}
+	if err := w.store.RecordSyncJobSpeed(ctx, id, ratio, mode); err != nil {
+		w.logf("syncworker: job %d speed columns not recorded: %v", id, err)
+	}
+}
+
 // finish records the final report and completes the job. Both writes must
 // outlive a shutdown cancellation: the mux already published, so leaving the
 // row in muxing would strand it. They are separate moves because the report is
@@ -1112,6 +1317,7 @@ func (w *Worker) finish(ctx context.Context, id int64, offset int64, report anal
 		rec.AnalysisSource, rec.AnalysisFallback); err != nil {
 		return err
 	}
+	w.recordSpeed(ctx, id, report)
 	completed, err := w.store.CompleteSyncJob(ctx, id)
 	if err != nil {
 		return err
@@ -1155,6 +1361,9 @@ func muxableVerdict(verdict string) bool {
 // dominant offset as if the timeline were flat is exactly the guess D5 says
 // must not happen. The operator sees review_reason instead.
 func muxableReport(report analyze.Report) bool {
+	if unconfirmedRate(report) {
+		return false
+	}
 	if piecewiseRejected(report) {
 		return false
 	}
@@ -1178,6 +1387,9 @@ func muxableReport(report analyze.Report) bool {
 // terminal failed. A report with no offsets is a hard error (Execute refuses
 // it) and also stays failed.
 func reviewableReport(report analyze.Report) bool {
+	if unconfirmedRate(report) {
+		return false
+	}
 	if piecewiseRejected(report) {
 		return false
 	}
@@ -1187,6 +1399,39 @@ func reviewableReport(report analyze.Report) bool {
 	default:
 		return false
 	}
+}
+
+// unconfirmedRate reports whether the report names a clock difference the
+// engine cannot stand behind. Fit.RateSuspect is the veto flag and is
+// unconditional; a ShapeDrift with no TempoApplied is a drift the worker
+// refused to encode (an out-of-range factor does not reach the tempo arm at
+// all). Both are terminal: a hint cannot remove a clock difference, and the
+// median of a ramped set is the bug #312 fixes.
+//
+// The drift arm only fires on a verdict that would otherwise publish. An
+// unreliable or out_of_range report publishes nothing, so ADR-0030 parks it
+// for a hint; the confirmed fit beside that verdict describes the same
+// timeline, not a second, harsher refusal. Refusing it here would turn the
+// review park into a terminal failure with a message the evidence contradicts.
+//
+// A cut is not a rate: an accepted piecewise render is corrected by its
+// per-segment offsets, and a rejected plan is already parked by D5 and
+// publishes nothing. Neither may turn into a rate refusal.
+func unconfirmedRate(report analyze.Report) bool {
+	if piecewiseRender(report) || piecewiseRejected(report) {
+		return false
+	}
+	if report.Fit == nil {
+		return false
+	}
+	if report.Fit.RateSuspect {
+		return true
+	}
+	if report.Fit.Shape != analyze.ShapeDrift || report.Fit.TempoApplied {
+		return false
+	}
+	return muxableVerdict(report.Verdict) ||
+		strings.EqualFold(strings.TrimSpace(report.Verdict), analyze.VerdictDrifting)
 }
 
 // piecewiseCut reports whether the report carries a segmentation the job could

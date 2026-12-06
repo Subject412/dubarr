@@ -831,6 +831,71 @@ func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) 
 	return 0, nil
 }
 
+// VideoFrameRate reports the target's picture rate from one ffprobe call:
+// avg_frame_rate first (the rate the container states it played at), then
+// r_frame_rate (the nominal rate). 0 with a nil error means the file has no
+// video stream or states no rate; the worker then skips its container
+// cross-check rather than failing a correction it measured itself. A probe or
+// decode failure wraps [ErrTool], the same classification as
+// [Muxer.FilmDurationMS].
+func (m *Muxer) VideoFrameRate(ctx context.Context, path string) (float64, error) {
+	bin := m.ffprobePath
+	if bin == "" {
+		var err error
+		if bin, err = m.lookPath("ffprobe"); err != nil {
+			return 0, fmt.Errorf("%w: ffprobe not found on PATH: %v", ErrTool, err)
+		}
+	}
+
+	out, err := m.probe(ctx, bin, "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "json", path)
+	if err != nil {
+		return 0, fmt.Errorf("%w: frame rate of %s: %v", ErrTool, path, err)
+	}
+	var meta struct {
+		Streams []struct {
+			AvgFrameRate string `json:"avg_frame_rate"`
+			RFrameRate   string `json:"r_frame_rate"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &meta); err != nil {
+		return 0, fmt.Errorf("%w: decode frame rate of %s: %v", ErrTool, path, err)
+	}
+	if len(meta.Streams) == 0 {
+		return 0, nil
+	}
+	if fps, ok := parseRational(meta.Streams[0].AvgFrameRate); ok && fps > 0 {
+		return fps, nil
+	}
+	if fps, ok := parseRational(meta.Streams[0].RFrameRate); ok && fps > 0 {
+		return fps, nil
+	}
+	return 0, nil
+}
+
+// parseRational reads an ffprobe rational such as "24000/1001". A plain number
+// is accepted too, and "N/A", empty, a zero denominator and non-finite values
+// are unknown rather than a rate.
+func parseRational(raw string) (float64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "N/A") {
+		return 0, false
+	}
+	num, den, ok := strings.Cut(raw, "/")
+	if !ok {
+		return parseFFprobeFloat(raw)
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	d, err := strconv.ParseFloat(strings.TrimSpace(den), 64)
+	if err != nil || d == 0 || math.IsNaN(d) || math.IsInf(d, 0) {
+		return 0, false
+	}
+	return n / d, true
+}
+
 // probe runs one ffprobe invocation under the mux hang guard. A non-zero exit
 // is an error with the output tail; unlike mkvmerge there is no warning exit
 // worth accepting.

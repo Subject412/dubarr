@@ -265,6 +265,11 @@ type JobInfo struct {
 	OriginQueueID int64  `json:"origin_queue_id,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
+	// DetectedFPSRatio and SpeedMode are the stored rate-correction
+	// diagnostics (#312): the atempo factor applied (1.0 for none) and how it
+	// was applied. Additive; the report already carries fit.tempo_factor.
+	DetectedFPSRatio float64 `json:"detected_fps_ratio"`
+	SpeedMode        string  `json:"speed_mode"`
 }
 
 func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -719,6 +724,8 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 		OriginQueueID:        rec.OriginQueueID,
 		CreatedAt:            rec.CreatedAt,
 		UpdatedAt:            rec.UpdatedAt,
+		DetectedFPSRatio:     rec.DetectedFPSRatio,
+		SpeedMode:            rec.SpeedMode,
 	}
 	if strings.TrimSpace(rec.CheckpointsJSON) != "" && rec.CheckpointsJSON != "[]" {
 		var report analyze.Report

@@ -618,7 +618,7 @@ func TestHintLoopParksSeedsAndMuxesInManualMode(t *testing.T) {
 	}
 
 	engine := &loopEngine{}
-	engine.set(1000, 300, 0.1, 1) // low quality + no z: unreliable
+	engine.set(1000, 300, 0.05, 1) // low quality + dissenting z: unreliable
 	svc := r.newService(t, engine)
 	mx := &fakeMuxer{}
 	w := r.newWorker(t, svc, mx)
@@ -733,7 +733,7 @@ func TestHintRoundStillUnmuxableReturnsToReview(t *testing.T) {
 	}
 
 	engine := &loopEngine{}
-	engine.set(1000, 300, 0.1, 1) // unreliable on every run
+	engine.set(1000, 300, 0.05, 1) // unreliable on every run
 	svc := r.newService(t, engine)
 	mx := &fakeMuxer{}
 	w := r.newWorker(t, svc, mx)

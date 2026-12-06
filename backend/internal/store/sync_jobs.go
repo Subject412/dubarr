@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // Errors reported by guarded sync-job writes. A marker write (dismiss, mux
@@ -48,6 +49,30 @@ func validHoldReason(reason string) bool {
 // validCancelReason reports whether reason may be recorded by a cancellation.
 func validCancelReason(reason string) bool {
 	return reason == CancelReasonRejection || reason == HeldReasonTargetChanged
+}
+
+// The speed vocabulary mirrors sync_mux_jobs.speed_mode's CHECK (migration
+// 0018): the report says how a confirmed rate difference was applied, and a
+// free-text value must never reach the column.
+const (
+	// SpeedModeNone is no rate correction: the dub was copied or re-encoded
+	// for another reason.
+	SpeedModeNone = "none"
+	// SpeedModePreservePitch slows or speeds the dub and lets atempo keep the
+	// pitch it already had.
+	SpeedModePreservePitch = "preserve_pitch"
+	// SpeedModePALPitchRestore is the PAL 25 -> 23.976/24 correction, where the
+	// pitch changes with the rate as the original PAL transfer did.
+	SpeedModePALPitchRestore = "pal_pitch_restore"
+)
+
+// validSpeedMode reports whether mode is in the schema's closed vocabulary.
+func validSpeedMode(mode string) bool {
+	switch mode {
+	case SpeedModeNone, SpeedModePreservePitch, SpeedModePALPitchRestore:
+		return true
+	}
+	return false
 }
 
 // SyncJobRecord is one row of sync_mux_jobs (schema.sql) as the sync
@@ -105,6 +130,13 @@ type SyncJobRecord struct {
 	// (migration 0013). It is written only on a failed row and never cleared;
 	// empty means undismissed.
 	DismissedAt string
+	// DetectedFPSRatio is the atempo factor a confirmed rate correction
+	// applied, or 1.0 for no correction (migration 0018). It is a diagnostic
+	// copy of report.fit.tempo_factor, written after the report.
+	DetectedFPSRatio float64
+	// SpeedMode is how that correction was applied (SpeedModeNone,
+	// SpeedModePreservePitch or SpeedModePALPitchRestore).
+	SpeedMode string
 }
 
 // HeldJob is one held row plus everything the eligibility projection needs,
@@ -233,7 +265,8 @@ const syncJobColumns = `
 	       COALESCE(analysis_source, ''), COALESCE(analysis_fallback, ''),
 	       COALESCE(force_ignore_tag_filter, 0), COALESCE(held_reason, ''),
 	       COALESCE(origin_queue_id, 0),
-	       COALESCE(mux_requested_at, ''), COALESCE(dismissed_at, '')
+	       COALESCE(mux_requested_at, ''), COALESCE(dismissed_at, ''),
+	       COALESCE(detected_fps_ratio, 1.0), COALESCE(speed_mode, 'none')
 	FROM sync_mux_jobs`
 
 func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error) {
@@ -244,7 +277,8 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.WorkDirPath, &rec.OutputPath,
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
-		&rec.MuxRequestedAt, &rec.DismissedAt)
+		&rec.MuxRequestedAt, &rec.DismissedAt,
+		&rec.DetectedFPSRatio, &rec.SpeedMode)
 	return rec, err
 }
 
@@ -647,6 +681,40 @@ func (s *Store) RecordSyncJobReport(ctx context.Context, id int64, syncMethod st
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("store: record sync job %d report rows: %w", id, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("store: sync job %d not found", id)
+	}
+	return nil
+}
+
+// RecordSyncJobSpeed writes the rate-correction diagnostic columns: the atempo
+// factor applied and the speed mode that describes it. It is not part of the
+// status guard — the report JSON already carries the same evidence — so a
+// failed write must be logged and must never undo a good mux. The mode is
+// validated here, before SQL, so a typo reads as a vocabulary error rather than
+// a raw CHECK violation; a tempo mode also requires a finite factor inside the
+// single encoder's 0.5..2.0 range. An unknown id is an error.
+func (s *Store) RecordSyncJobSpeed(ctx context.Context, id int64, ratio float64, mode string) error {
+	if !validSpeedMode(mode) {
+		return fmt.Errorf("store: sync job speed mode %q is not in the vocabulary", mode)
+	}
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return fmt.Errorf("store: sync job speed ratio is not finite")
+	}
+	if mode != SpeedModeNone && (ratio < 0.5 || ratio > 2.0) {
+		return fmt.Errorf("store: sync job tempo ratio %.6f outside 0.5..2.0", ratio)
+	}
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET detected_fps_ratio = ?, speed_mode = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?`, ratio, mode, id)
+	if err != nil {
+		return fmt.Errorf("store: record sync job %d speed: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: record sync job %d speed rows: %w", id, err)
 	}
 	if n == 0 {
 		return fmt.Errorf("store: sync job %d not found", id)

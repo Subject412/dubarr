@@ -287,7 +287,10 @@ func TestAnalyzeVerdictPrecedence(t *testing.T) {
 			offsets:     stable,
 			qualities:   []float64{hi, hi, LowQualityThreshold, hi, hi, hi},
 			wantVerdict: VerdictOK, wantClass: ClassificationStable,
-			wantMaxDriftMS: 15,
+			// #306: the 0.10 point is below DriftQualityFloor, so it is
+			// trusted (not unreliable) but does not define the drift set:
+			// the reported spread is the five confident points' 12 ms.
+			wantMaxDriftMS: 12,
 		},
 		{
 			name:        "quality just below threshold is unreliable",
@@ -498,8 +501,12 @@ func TestVerdictCannotReclassifyA04OKCheckpoint(t *testing.T) {
 		{name: "at the floor, no z", quality: 0.10, z: 0, offsets: stable, want: VerdictOK},
 		{name: "just above the floor, z 1", quality: 0.11, z: 1, offsets: stable, want: VerdictOK},
 		{name: "healthy quality, z just under the floor", quality: 0.5, z: 4.9, offsets: stable, want: VerdictOK},
-		{name: "at the floor, drifting spread", quality: 0.10, z: 0, offsets: drifting, want: VerdictDrifting},
-		{name: "just above the floor, z 1, drifting spread", quality: 0.11, z: 1, offsets: drifting, want: VerdictDrifting},
+		// #306: 0.10 and 0.11 sit below DriftQualityFloor, so this spread is
+		// not drift evidence and the job stays the ordinary copy. The point
+		// still may never become unreliable, which the first assertion below
+		// keeps pinning.
+		{name: "at the floor, drifting spread", quality: 0.10, z: 0, offsets: drifting, want: VerdictOK},
+		{name: "just above the floor, z 1, drifting spread", quality: 0.11, z: 1, offsets: drifting, want: VerdictOK},
 		{name: "healthy quality, z just under the floor, drifting spread", quality: 0.5, z: 4.9, offsets: drifting, want: VerdictDrifting},
 	}
 	for _, tc := range cases {
@@ -522,7 +529,112 @@ func TestVerdictCannotReclassifyA04OKCheckpoint(t *testing.T) {
 	}
 }
 
-// TestThresholdsTableIsTheOnlySource proves classify reads its limits from the
+// TestClassifyLiveLowpassCheckpoints is #306's live shape: four weak
+// checkpoints disagree wildly, but only two clear the drift quality floor and
+// they agree. The verdict must be the ordinary copy, the reported drift reads
+// the confident set alone, and the applied offset stays the median of every
+// point (663 ms, not the low-quality spread).
+func TestClassifyLiveLowpassCheckpoints(t *testing.T) {
+	offsets := []float64{645.6, 645.6, 685.6, 700.5, 679.8, 564.8}
+	qualities := []float64{0.735, 0.505, 0.145, 0.141, 0.144, 0.116}
+
+	verdict, classification, drift := classify(offsets, qualities, nil, nil, testAcceptBoundMS, DefaultThresholds)
+	if verdict != VerdictOK || classification != ClassificationStable {
+		t.Fatalf("verdict/classification = %q/%q, want %q/%q: two agreeing confident points are not drift",
+			verdict, classification, VerdictOK, ClassificationStable)
+	}
+	if drift != 0 {
+		t.Fatalf("max drift = %v, want 0: only the two 645.6 ms points are confident", drift)
+	}
+	if got := math.Round(medianOf(offsets)); got != 663 {
+		t.Fatalf("round(median(all offsets)) = %v, want 663: the applied median is unchanged", got)
+	}
+}
+
+// TestClassifyDriftQualityFloor pins the confident-set rule: only checkpoints
+// with quality >= th.DriftQuality may define a drift, and three of them are
+// needed. The existing unreliable rule keeps its precedence.
+func TestClassifyDriftQualityFloor(t *testing.T) {
+	cases := []struct {
+		name     string
+		offsets  []float64
+		qual     []float64
+		matchZ   []float64
+		want     string
+		wantClas string
+	}{
+		{
+			name:     "two confident, four low-quality far apart",
+			offsets:  []float64{0, 0, 5000, 5000, 5000, 5000},
+			qual:     []float64{0.9, 0.9, 0.15, 0.15, 0.15, 0.15},
+			want:     VerdictOK,
+			wantClas: ClassificationStable,
+		},
+		{
+			name:     "three confident, three low-quality far apart",
+			offsets:  []float64{0, 0, 5000, 5000, 5000, 5000},
+			qual:     []float64{0.9, 0.9, 0.9, 0.15, 0.15, 0.15},
+			want:     VerdictDrifting,
+			wantClas: ClassificationDrifting,
+		},
+		{
+			name:     "four low-quality only, far apart",
+			offsets:  []float64{0, 5000, 0, 5000},
+			qual:     []float64{0.15, 0.15, 0.15, 0.15},
+			want:     VerdictOK,
+			wantClas: ClassificationStable,
+		},
+		{
+			name:     "two confident plus one 0.04 with no z",
+			offsets:  []float64{0, 0, 100},
+			qual:     []float64{0.9, 0.9, 0.04},
+			matchZ:   nil,
+			want:     VerdictUnreliable,
+			wantClas: ClassificationUnreliable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict, classification, _ := classify(tc.offsets, tc.qual, tc.matchZ, nil, testAcceptBoundMS, DefaultThresholds)
+			if verdict != tc.want || classification != tc.wantClas {
+				t.Fatalf("verdict/classification = %q/%q, want %q/%q",
+					verdict, classification, tc.want, tc.wantClas)
+			}
+		})
+	}
+}
+
+// TestAnalyzeLowpassWithPiecewiseOff drives the whole pipeline on the live
+// low-pass report with the default (piecewise-off) config: the job publishes
+// the ordinary copy and must not carry a "cut not confident" review reason for
+// a plan that never ran.
+func TestAnalyzeLowpassWithPiecewiseOff(t *testing.T) {
+	eng := &scriptedEngine{
+		offsets:   []float64{645.6, 645.6, 685.6, 700.5, 679.8, 564.8},
+		qualities: []float64{0.735, 0.505, 0.145, 0.141, 0.144, 0.116},
+	}
+	req := request(t.TempDir())
+	req.TargetTracks, req.VaultTracks, req.Policy, req.OriginalLanguage = lowpassRefs()
+	cfg := DefaultConfig()
+	rep, err := Analyze(context.Background(), eng, cfg, req)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if rep.Verdict != VerdictOK || rep.Classification != ClassificationStable {
+		t.Fatalf("verdict/classification = %q/%q, want %q/%q",
+			rep.Verdict, rep.Classification, VerdictOK, ClassificationStable)
+	}
+	if rep.ReviewReason != "" {
+		t.Fatalf("review reason = %q, want empty: piecewise is off, so no cut was judged", rep.ReviewReason)
+	}
+	if rep.Piecewise != nil {
+		t.Fatalf("piecewise = %+v, want nil with piecewise off", rep.Piecewise)
+	}
+	if got := math.Round(medianOf(rep.OffsetsMS)); got != 663 {
+		t.Fatalf("round(median(offsets)) = %v, want 663", got)
+	}
+}
+
 // table and from nowhere else: a hand-built table with an absurd band and a
 // zero floor must change the answer, which no surviving literal could do.
 func TestThresholdsTableIsTheOnlySource(t *testing.T) {
@@ -533,6 +645,10 @@ func TestThresholdsTableIsTheOnlySource(t *testing.T) {
 	if DefaultThresholds.LowQuality != LowQualityThreshold {
 		t.Fatalf("DefaultThresholds.LowQuality = %v, want the existing constant %v",
 			DefaultThresholds.LowQuality, LowQualityThreshold)
+	}
+	if DefaultThresholds.DriftQuality != DriftQualityFloor {
+		t.Fatalf("DefaultThresholds.DriftQuality = %v, want the existing constant %v",
+			DefaultThresholds.DriftQuality, DriftQualityFloor)
 	}
 	if DefaultThresholds.MatchZMaybe != 5.0 || DefaultThresholds.MatchZGood != 10.0 {
 		t.Fatalf("DefaultThresholds z bands = %v/%v, want 5/10",
@@ -558,6 +674,20 @@ func TestThresholdsTableIsTheOnlySource(t *testing.T) {
 	weak.LowQuality = 0
 	if verdict, _, _ := classify(spread, []float64{0.01, 0.01, 0.01}, nil, nil, testAcceptBoundMS, weak); verdict == VerdictUnreliable {
 		t.Fatalf("verdict = %q with LowQuality 0, want anything but unreliable", verdict)
+	}
+
+	// The drift quality floor is the table's number too: three confident points
+	// spread 100 ms apart stay ok while only they count, and become drifting
+	// when the hand-built floor admits the weak points as well.
+	mixed := []float64{0, 0, 0, 100, 100, 100}
+	mixedQualities := []float64{0.9, 0.9, 0.9, 0.15, 0.15, 0.15}
+	if verdict, _, _ := classify(mixed, mixedQualities, nil, nil, testAcceptBoundMS, DefaultThresholds); verdict != VerdictOK {
+		t.Fatalf("verdict = %q with the default DriftQuality, want ok (the weak points are not evidence)", verdict)
+	}
+	allAdmitted := DefaultThresholds
+	allAdmitted.DriftQuality = 0
+	if verdict, _, _ := classify(mixed, mixedQualities, nil, nil, testAcceptBoundMS, allAdmitted); verdict != VerdictDrifting {
+		t.Fatalf("verdict = %q with DriftQuality 0, want drifting (the table's floor decides)", verdict)
 	}
 }
 

@@ -1502,6 +1502,9 @@ export function DonorsPage() {
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
   const items = files.data?.items ?? []
+  // The Refresh button is the operator's: a background invalidation refetches
+  // the listing behind it, but only a click owns its disabled state and label.
+  const [refreshing, setRefreshing] = useState(false)
   // A refused approval is the row's own sentence, shown beside it verbatim; the
   // page alert keeps the other actions' failures so nothing is said twice.
   const approveRefusal =
@@ -1516,6 +1519,17 @@ export function DonorsPage() {
     }))
   }
 
+  // A failed refetch still restores the button: the query's own error/alert
+  // path reports the failure, so the finally block only owns the label.
+  const refreshFiles = async () => {
+    setRefreshing(true)
+    try {
+      await files.refetch()
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -1527,10 +1541,10 @@ export function DonorsPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void files.refetch()}
-              disabled={files.isFetching}
+              onClick={() => void refreshFiles()}
+              disabled={refreshing}
             >
-              {files.isFetching ? 'Refreshing…' : 'Refresh'}
+              {refreshing ? 'Refreshing…' : 'Refresh'}
             </Button>
           </>
         }

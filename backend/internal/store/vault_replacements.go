@@ -153,16 +153,24 @@ type VaultReplacementRecord struct {
 // audio_tracks update if the process dies after the rename, since the audit
 // table itself carries only the digest.
 type VaultReplacementDetail struct {
-	Codec             string  `json:"codec"`
-	Channels          string  `json:"channels"`
-	ChannelCount      int     `json:"channel_count"`
-	BitrateBPS        int     `json:"bitrate_bps,omitempty"`
-	SampleRate        int     `json:"sample_rate,omitempty"`
-	SourceFPS         float64 `json:"source_fps,omitempty"`
-	DurationMS        int64   `json:"duration_ms,omitempty"`
-	SourceReleaseName string  `json:"source_release_name,omitempty"`
-	Notes             string  `json:"notes,omitempty"`
-	ImportQueueID     int64   `json:"import_queue_id,omitempty"`
+	Codec        string `json:"codec"`
+	Channels     string `json:"channels"`
+	ChannelCount int    `json:"channel_count"`
+	BitrateBPS   int    `json:"bitrate_bps,omitempty"`
+	SampleRate   int    `json:"sample_rate,omitempty"`
+	// SourceCodec/SourceChannelCount are the lossless values the new donor's
+	// reference track was encoded from (migration 0019), so reconciliation
+	// writes the provenance the writer recorded before the swap.
+	SourceCodec        string  `json:"source_codec,omitempty"`
+	SourceChannelCount int     `json:"source_channel_count,omitempty"`
+	SourceFPS          float64 `json:"source_fps,omitempty"`
+	DurationMS         int64   `json:"duration_ms,omitempty"`
+	SourceReleaseName  string  `json:"source_release_name,omitempty"`
+	Notes              string  `json:"notes,omitempty"`
+	ImportQueueID      int64   `json:"import_queue_id,omitempty"`
+	// TrackRole is the new donor's role (migration 0019). An absent field is a
+	// pre-0019 prepared row and preserves the row's current role.
+	TrackRole TrackRole `json:"track_role,omitempty"`
 	// OldSetID is the set the member belonged to when the replacement was
 	// prepared. It is the old-set guard completion re-proves.
 	OldSetID int64 `json:"old_set_id,omitempty"`

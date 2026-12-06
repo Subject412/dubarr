@@ -259,6 +259,62 @@ func TestWriteArchivesAtomicallyAndRecords(t *testing.T) {
 	assertNoTemps(t, h.vault)
 }
 
+// TestVaultRequestWithoutRoleArchivesAsArchival pins the pre-0031 request
+// shape: an unset TrackRole can never look reference, and the source provenance
+// is stored as NULL rather than zero-looking data.
+func TestVaultRequestWithoutRoleArchivesAsArchival(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "legacy-donor.pl.1.mka", []byte("legacy archive payload"))
+	req := baseRequest(staged)
+	req.SetID = h.newArchiveSet(req.Media)
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	track, found, err := h.db.VaultTrackByID(h.ctx, entry.ID)
+	if err != nil || !found {
+		t.Fatalf("VaultTrackByID = (%+v, %v, %v)", track, found, err)
+	}
+	if track.TrackRole != store.TrackRoleArchival {
+		t.Errorf("track_role = %q, want %q", track.TrackRole, store.TrackRoleArchival)
+	}
+	if track.SourceCodec != "" || track.SourceChannelCount != 0 {
+		t.Errorf("source provenance = (%q, %d), want the NULL zero values",
+			track.SourceCodec, track.SourceChannelCount)
+	}
+}
+
+// TestVaultRequestPersistsRoleAndProvenance proves writeNew forwards the role
+// and source provenance the hook passes: the row the vault records is the
+// reference-only ingest, not just its bytes.
+func TestVaultRequestPersistsRoleAndProvenance(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "reference-donor.en.1.mka", []byte("opus reference payload"))
+	req := baseRequest(staged)
+	req.SetID = h.newArchiveSet(req.Media)
+	req.Language = "eng"
+	req.TrackRole = store.TrackRoleReference
+	req.SourceCodec = "flac"
+	req.SourceChannelCount = 8
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	track, found, err := h.db.VaultTrackByID(h.ctx, entry.ID)
+	if err != nil || !found {
+		t.Fatalf("VaultTrackByID = (%+v, %v, %v)", track, found, err)
+	}
+	if track.TrackRole != store.TrackRoleReference {
+		t.Errorf("track_role = %q, want %q", track.TrackRole, store.TrackRoleReference)
+	}
+	if track.SourceCodec != "flac" || track.SourceChannelCount != 8 {
+		t.Errorf("source provenance = (%q, %d), want (flac, 8)",
+			track.SourceCodec, track.SourceChannelCount)
+	}
+}
+
 func TestWriteRefusesOverwrite(t *testing.T) {
 	h := newHarness(t)
 	original := []byte("original vault payload")

@@ -440,6 +440,7 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 	// reference, so the vault holds one file per selected track.
 	rows, err := rig.store.DB.Query(`
 		SELECT t.file_path, t.lang_iso2, t.variant, t.codec, t.channels, t.sha256,
+		       t.track_role, t.source_codec, t.source_channel_count,
 		       m.vault_folder_path
 		  FROM audio_tracks t JOIN vault_media m ON m.id = t.vault_media_id
 		 ORDER BY t.id`)
@@ -454,11 +455,28 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 	seen := map[string]bool{}
 	count := 0
 	for rows.Next() {
-		var filePath, lang, variant, codec, channels, recorded, mediaFolder string
-		if err := rows.Scan(&filePath, &lang, &variant, &codec, &channels, &recorded, &mediaFolder); err != nil {
+		var (
+			filePath, lang, variant, codec, channels, recorded, role, mediaFolder string
+			sourceCodec                                                           sql.NullString
+			sourceChannels                                                        sql.NullInt64
+		)
+		if err := rows.Scan(&filePath, &lang, &variant, &codec, &channels, &recorded,
+			&role, &sourceCodec, &sourceChannels, &mediaFolder); err != nil {
 			t.Fatalf("scan archived track: %v", err)
 		}
 		count++
+		// The hook forwards the staged role. This fixture's arr original is
+		// English, so `org` makes English a shared target language and the
+		// stronger archival role wins even though reference_languages names it.
+		// Source provenance stays NULL until ingest compression exists (P3);
+		// TestHookArchivesReferenceRowWithRole covers the reference-only row.
+		if role != string(store.TrackRoleArchival) {
+			t.Errorf("%s track_role = %q, want %q", lang, role, store.TrackRoleArchival)
+		}
+		if sourceCodec.Valid || sourceChannels.Valid {
+			t.Errorf("%s source provenance = (%v, %v), want NULL before reference compression",
+				lang, sourceCodec, sourceChannels)
+		}
 		if filepath.IsAbs(filePath) {
 			t.Errorf("file_path = %q, want a vault-relative path", filePath)
 		}
@@ -1828,6 +1846,52 @@ func TestVaultHookArchivesOneVaultSetPerExtraction(t *testing.T) {
 	}
 	if members != len(tracks) {
 		t.Errorf("archived members = %d, want %d", members, len(tracks))
+	}
+}
+
+// TestHookArchivesReferenceRowWithRole is P2d at the composition root: the hook
+// forwards the staged role and lossless source provenance, so the archived row
+// names the reference-only track and what it was encoded from. An archive-only
+// approval (Mux=false) births no sync job.
+func TestHookArchivesReferenceRowWithRole(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL+EN.mkv")
+	job := r.job(store.ImportTrackSelection{
+		StreamIndex: 0, LangISO2: "eng", TrackRole: store.TrackRoleReference,
+	})
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 0, Language: "eng", Variant: "standard",
+		Path:               r.stage(t, "donor.en.mka", "english reference"),
+		Role:               store.TrackRoleReference,
+		SourceCodec:        "flac",
+		SourceChannelCount: 8,
+		Codec:              "opus", Channels: "2.0", ChannelCount: 2,
+		SampleRate: 48000, Duration: time.Second,
+	}}
+	if err := r.hook(r.ctx, job, tracks); err != nil {
+		t.Fatalf("vault hook: %v", err)
+	}
+
+	var (
+		role, sourceCodec string
+		sourceChannels    int
+	)
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT track_role, source_codec, source_channel_count FROM audio_tracks`).
+		Scan(&role, &sourceCodec, &sourceChannels); err != nil {
+		t.Fatalf("read the archived reference row: %v", err)
+	}
+	if role != string(store.TrackRoleReference) {
+		t.Errorf("track_role = %q, want %q", role, store.TrackRoleReference)
+	}
+	if sourceCodec != "flac" || sourceChannels != 8 {
+		t.Errorf("source provenance = (%q, %d), want (flac, 8)", sourceCodec, sourceChannels)
+	}
+	var jobs int
+	if err := r.st.DB.QueryRowContext(r.ctx, `SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want none for an archive-only approval", jobs)
 	}
 }
 

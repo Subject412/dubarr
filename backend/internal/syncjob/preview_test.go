@@ -44,21 +44,37 @@ func (previewTestStore) LibraryCacheJobTargetByID(context.Context, int64) (store
 }
 
 // fakePreviewer drives the route state while delegating Open to the real
-// manager, so path confinement is exercised rather than reimplemented.
+// manager, so path confinement is exercised rather than reimplemented. The
+// scene maps override the job-level fallbacks per scene.
 type fakePreviewer struct {
 	manager     *preview.Manager
 	state       preview.PreviewState
 	manifest    *preview.Manifest
 	failure     string
 	ensureCalls []int64
+	sceneCalls  []sceneCall
+
+	sceneStates    map[int]preview.PreviewState
+	sceneFailures  map[int]string
+	sceneManifests map[int]*preview.Manifest
 
 	mu          sync.Mutex
 	deleteCalls []int64
 	deleted     chan int64
 }
 
+// sceneCall is one POST .../preview/scene the fake was asked to queue.
+type sceneCall struct {
+	jobID int64
+	scene int
+}
+
 func (f *fakePreviewer) Ensure(_ context.Context, jobID int64) {
 	f.ensureCalls = append(f.ensureCalls, jobID)
+}
+
+func (f *fakePreviewer) EnsureScene(_ context.Context, jobID int64, scene int) {
+	f.sceneCalls = append(f.sceneCalls, sceneCall{jobID: jobID, scene: scene})
 }
 
 // Delete is called off the HTTP path, so the channel is how a test waits for it
@@ -89,7 +105,20 @@ func (f *fakePreviewer) waitDeleted(t *testing.T) int64 {
 
 func (f *fakePreviewer) State(int64) preview.PreviewState { return f.state }
 
+func (f *fakePreviewer) SceneState(_ int64, scene int) preview.PreviewState {
+	if state, ok := f.sceneStates[scene]; ok {
+		return state
+	}
+	return f.state
+}
+
 func (f *fakePreviewer) Manifest(jobID int64, scene int) (*preview.Manifest, error) {
+	if f.sceneManifests != nil {
+		if manifest, ok := f.sceneManifests[scene]; ok {
+			return manifest, nil
+		}
+		return nil, fmt.Errorf("%w: job %d scene %d", fs.ErrNotExist, jobID, scene)
+	}
 	if f.manifest == nil {
 		return nil, fmt.Errorf("%w: job %d scene %d", fs.ErrNotExist, jobID, scene)
 	}
@@ -100,7 +129,12 @@ func (f *fakePreviewer) Open(jobID int64, scene int, name string) (*os.File, str
 	return f.manager.Open(jobID, scene, name)
 }
 
-func (f *fakePreviewer) Failure(int64) string { return f.failure }
+func (f *fakePreviewer) SceneFailure(_ int64, scene int) string {
+	if sentence, ok := f.sceneFailures[scene]; ok {
+		return sentence
+	}
+	return f.failure
+}
 
 type previewFixture struct {
 	*queueFixture
@@ -149,6 +183,16 @@ func previewGet(t *testing.T, mux *http.ServeMux, path string) *httptest.Respons
 	return rec
 }
 
+func previewPost(t *testing.T, mux *http.ServeMux, jobID int64, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost,
+		fmt.Sprintf("/api/sync/jobs/%d/preview/scene", jobID), strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
 // TestPreviewManifestFollowsTheCacheState pins the 200/202/409 contract and
 // that Ensure is only asked for when there is nothing in the cache.
 func TestPreviewManifestFollowsTheCacheState(t *testing.T) {
@@ -175,6 +219,7 @@ func TestPreviewManifestFollowsTheCacheState(t *testing.T) {
 
 	empty := f.seed(t, store.SyncJobNeedsReview)
 	f.previewer.state = preview.StateNone
+	f.previewer.manifest = nil
 	rec = previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview", empty))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("none preview = %d, want 202", rec.Code)
@@ -222,6 +267,168 @@ func TestPreviewManifestFollowsTheCacheState(t *testing.T) {
 	rec = previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=3", review))
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("preview of an ungenerated scene = %d, want 404", rec.Code)
+	}
+}
+
+// TestPreviewSceneStateIsSceneAware pins the scene-aware read: while scene 1
+// encodes, scene 0 still answers 200 and the queue row still reports ready; a
+// queued-but-not-started scene answers 202; a failed scene answers 409 with its
+// own sentence and leaves scene 0 servable.
+func TestPreviewSceneStateIsSceneAware(t *testing.T) {
+	f := newPreviewFixture(t)
+	review := f.seed(t, store.SyncJobNeedsReview)
+	f.previewer.sceneManifests = map[int]*preview.Manifest{
+		0: {
+			SchemaVersion: preview.SchemaVersion,
+			JobID:         review,
+			Scene:         0,
+			Scenes:        []preview.Scene{{StartMS: 0}, {StartMS: 300_000}},
+		},
+	}
+	f.previewer.state = preview.StateReady
+	f.previewer.sceneStates = map[int]preview.PreviewState{
+		0: preview.StateReady,
+		1: preview.StateGenerating,
+	}
+
+	rec := previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=0", review))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scene 0 while scene 1 generates = %d, body %s, want 200", rec.Code, rec.Body.String())
+	}
+	var served preview.Manifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &served); err != nil || served.Scene != 0 {
+		t.Errorf("served scene = %+v (%v), want scene 0", served, err)
+	}
+	if len(f.previewer.sceneCalls) != 0 {
+		t.Errorf("a published scene queued another generation: %+v", f.previewer.sceneCalls)
+	}
+
+	payload := getQueue(t, f.mux)
+	for _, item := range payload.Items {
+		if item.ID == review && item.PreviewState != string(preview.StateReady) {
+			t.Errorf("queue preview_state = %q, want job-level ready", item.PreviewState)
+		}
+	}
+
+	// Queued but not started: still generating, and not requested again.
+	rec = previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=1", review))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queued scene 1 = %d, body %s, want 202", rec.Code, rec.Body.String())
+	}
+	if len(f.previewer.sceneCalls) != 0 {
+		t.Errorf("a queued scene was requested again: %+v", f.previewer.sceneCalls)
+	}
+
+	// Absent: the route asks for the scene the bench has not requested yet.
+	f.previewer.sceneStates[1] = preview.StateNone
+	rec = previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=1", review))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("absent scene 1 = %d, want 202", rec.Code)
+	}
+	if len(f.previewer.sceneCalls) != 1 ||
+		f.previewer.sceneCalls[0] != (sceneCall{jobID: review, scene: 1}) {
+		t.Errorf("EnsureScene calls = %+v, want [{job %d scene 1}]", f.previewer.sceneCalls, review)
+	}
+
+	// Failed: its own sentence, with scene 0 still servable.
+	f.previewer.sceneStates[1] = preview.StateFailed
+	f.previewer.sceneFailures = map[int]string{1: "scene 1: encoder missing"}
+	rec = previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=1", review))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "encoder missing") {
+		t.Errorf("failed scene 1 = %d, body %s, want 409 with its sentence", rec.Code, rec.Body.String())
+	}
+	rec = previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=0", review))
+	if rec.Code != http.StatusOK {
+		t.Errorf("scene 0 after a scene-1 failure = %d, want 200", rec.Code)
+	}
+}
+
+// TestPreviewSceneRouteGuards pins POST .../preview/scene: the index is bounded
+// by the published scene list, the job must be in review, the answer is an
+// asynchronous 202, and a refused request queues nothing.
+func TestPreviewSceneRouteGuards(t *testing.T) {
+	f := newPreviewFixture(t)
+	review := f.seed(t, store.SyncJobNeedsReview)
+	f.previewer.state = preview.StateReady
+	f.previewer.manifest = &preview.Manifest{
+		SchemaVersion: preview.SchemaVersion,
+		JobID:         review,
+		Scenes:        []preview.Scene{{StartMS: 0}, {StartMS: 300_000}},
+	}
+
+	rec := previewPost(t, f.mux, review, `{"index":1}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("scene request = %d, body %s, want 202", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		State string `json:"state"`
+		Scene int    `json:"scene"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode scene response: %v", err)
+	}
+	if body.State != string(preview.StateGenerating) || body.Scene != 1 {
+		t.Errorf("scene response = %+v, want generating scene 1", body)
+	}
+	if len(f.previewer.sceneCalls) != 1 ||
+		f.previewer.sceneCalls[0] != (sceneCall{jobID: review, scene: 1}) {
+		t.Errorf("EnsureScene calls = %+v, want [{job %d scene 1}]", f.previewer.sceneCalls, review)
+	}
+
+	rec = previewPost(t, f.mux, 999999, `{"index":0}`)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("unknown job scene = %d, want 404", rec.Code)
+	}
+
+	queued := f.seed(t, store.SyncJobQueued)
+	rec = previewPost(t, f.mux, queued, `{"index":0}`)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("scene of a queued job = %d, want 409", rec.Code)
+	}
+
+	rec = previewPost(t, f.mux, review, `{"index":2}`)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("scene outside the manifest = %d, want 404", rec.Code)
+	}
+
+	for _, bad := range []string{`{"index":-1}`, `{"index":"one"}`, `not json`, `{}`} {
+		rec = previewPost(t, f.mux, review, bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("body %q = %d, want 400", bad, rec.Code)
+		}
+	}
+
+	f.previewer.manifest = nil
+	rec = previewPost(t, f.mux, review, `{"index":0}`)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("scene without a published manifest = %d, want 404", rec.Code)
+	}
+
+	if len(f.previewer.sceneCalls) != 1 {
+		t.Errorf("refused requests queued generations: %+v", f.previewer.sceneCalls)
+	}
+
+	// The bench's scene read is the existing route; a generated preview-1.json
+	// must reach it unchanged while scene 0's ranking names it.
+	f.previewer.sceneManifests = map[int]*preview.Manifest{
+		0: {
+			SchemaVersion: preview.SchemaVersion,
+			JobID:         review,
+			Scene:         0,
+			Scenes:        []preview.Scene{{StartMS: 0}, {StartMS: 300_000}},
+		},
+		1: {SchemaVersion: preview.SchemaVersion, JobID: review, Scene: 1},
+	}
+	got := previewGet(t, f.mux, fmt.Sprintf("/api/sync/jobs/%d/preview?scene=1", review))
+	if got.Code != http.StatusOK {
+		t.Fatalf("scene 1 preview = %d, body %s, want 200", got.Code, got.Body.String())
+	}
+	var manifest preview.Manifest
+	if err := json.Unmarshal(got.Body.Bytes(), &manifest); err != nil {
+		t.Fatalf("decode scene 1 manifest: %v", err)
+	}
+	if manifest.Scene != 1 {
+		t.Errorf("served scene = %d, want 1", manifest.Scene)
 	}
 }
 
@@ -338,6 +545,9 @@ func TestPreviewRoutesNeedAPreviewer(t *testing.T) {
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Errorf("GET %s without a previewer = %d, want 503", path, rec.Code)
 		}
+	}
+	if rec := previewPost(t, f.mux, 1, `{"index":0}`); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("scene POST without a previewer = %d, want 503", rec.Code)
 	}
 }
 

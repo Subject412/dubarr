@@ -161,7 +161,8 @@ func TestSweepEvictsOldestJobDirsOverCap(t *testing.T) {
 func TestSweepKeepsLiveGenerationLock(t *testing.T) {
 	cache := t.TempDir()
 	locked := writePreviewDir(t, cache, 1, 8*time.Hour, 64)
-	if err := os.WriteFile(filepath.Join(locked, lockFile), []byte("1234"), 0o600); err != nil {
+	// A live lock naming scene 1, while scene 0's manifest stays published.
+	if err := os.WriteFile(filepath.Join(locked, lockFile), []byte(lockPayload(1)), 0o600); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
 	// The owner is missing, the manifest is stale and the cap is tiny: every
@@ -170,8 +171,11 @@ func TestSweepKeepsLiveGenerationLock(t *testing.T) {
 		d.MaxTotalBytes = 1
 	})
 	other := writePreviewDir(t, cache, 2, time.Minute, 64)
-	if got := m.State(1); got != StateGenerating {
-		t.Fatalf("State(1) = %q, want %q", got, StateGenerating)
+	if got := m.SceneState(1, 1); got != StateGenerating {
+		t.Fatalf("SceneState(1, 1) = %q, want %q", got, StateGenerating)
+	}
+	if got := m.State(1); got != StateReady {
+		t.Fatalf("State(1) = %q, want %q: a scene-1 lock must not hide scene 0", got, StateReady)
 	}
 
 	if err := m.Sweep(context.Background()); err != nil {

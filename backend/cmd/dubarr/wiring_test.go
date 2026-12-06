@@ -468,13 +468,13 @@ func TestWireExtractPipelineArchivesApprovedDonor(t *testing.T) {
 		// The hook forwards the staged role. This fixture's arr original is
 		// English, so `org` makes English a shared target language and the
 		// stronger archival role wins even though reference_languages names it.
-		// Source provenance stays NULL until ingest compression exists (P3);
+		// Compression is off here, so the source provenance columns stay NULL;
 		// TestHookArchivesReferenceRowWithRole covers the reference-only row.
 		if role != string(store.TrackRoleArchival) {
 			t.Errorf("%s track_role = %q, want %q", lang, role, store.TrackRoleArchival)
 		}
 		if sourceCodec.Valid || sourceChannels.Valid {
-			t.Errorf("%s source provenance = (%v, %v), want NULL before reference compression",
+			t.Errorf("%s source provenance = (%v, %v), want NULL with reference compression off",
 				lang, sourceCodec, sourceChannels)
 		}
 		if filepath.IsAbs(filePath) {

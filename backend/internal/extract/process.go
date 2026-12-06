@@ -487,11 +487,6 @@ type selectedTrack struct {
 	// approval without the JSON field reads as archival here, so nothing
 	// downstream has to guess.
 	Role store.TrackRole
-	// SourceCodec and SourceChannelCount describe the pre-encode staged track a
-	// reference-only track is compressed from. Both stay zero until the encode;
-	// a byte-copied archival track keeps them zero forever.
-	SourceCodec        string
-	SourceChannelCount int
 }
 
 // selectTracks resolves the recorded stream indexes against a fresh probe and

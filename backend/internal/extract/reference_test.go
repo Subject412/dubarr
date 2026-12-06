@@ -61,11 +61,11 @@ func (h *harness) setCompressReferences(t *testing.T) {
 	}
 }
 
-func (h *harness) workerWithTranscoder(t *testing.T, fake *fakeTranscoder, hook VaultHook) *Worker {
+func (h *harness) workerWithSettings(t *testing.T, reader SettingsReader, fake *fakeTranscoder, hook VaultHook) *Worker {
 	t.Helper()
 	w, err := New(Dependencies{
 		Store:      h.db,
-		Settings:   h.worker.settings,
+		Settings:   reader,
 		DataDir:    h.data,
 		Prober:     h.worker.prober,
 		VaultHook:  hook,
@@ -73,9 +73,200 @@ func (h *harness) workerWithTranscoder(t *testing.T, fake *fakeTranscoder, hook 
 		Logf:       func(string, ...any) {},
 	})
 	if err != nil {
-		t.Fatalf("extract.New with transcoder: %v", err)
+		t.Fatalf("extract.New: %v", err)
 	}
 	return w
+}
+
+func (h *harness) workerWithTranscoder(t *testing.T, fake *fakeTranscoder, hook VaultHook) *Worker {
+	t.Helper()
+	return h.workerWithSettings(t, h.worker.settings, fake, hook)
+}
+
+// countingSettings wraps the real settings store so a test can inject a
+// vault.options failure and count how often extraction reads the key. Every
+// other key (storage.paths) passes through unchanged: the worker resolves its
+// staging directory before it ever looks at the compression setting.
+type countingSettings struct {
+	inner      SettingsReader
+	vaultRaw   json.RawMessage
+	vaultOK    bool
+	vaultErr   error
+	vaultReads int
+}
+
+func (s *countingSettings) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
+	if key != settings.KeyVaultOptions {
+		return s.inner.Get(ctx, key)
+	}
+	s.vaultReads++
+	if s.vaultErr != nil {
+		return nil, false, s.vaultErr
+	}
+	return s.vaultRaw, s.vaultOK, nil
+}
+
+// failRun makes any external extraction command a test failure; the two
+// vault.options failure tests use it to prove the job stopped before extraction.
+func (w *Worker) failRun(t *testing.T) {
+	t.Helper()
+	w.run = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		t.Errorf("%s ran before the vault.options read settled", name)
+		return nil, errors.New("unexpected external command")
+	}
+}
+
+// TestVaultOptionsReadErrorFailsBeforeExtraction pins the fail-loud contract: a
+// settings read failure fails the row before extraction and the vault hook, and
+// the job reads vault.options exactly once.
+func TestVaultOptionsReadErrorFailsBeforeExtraction(t *testing.T) {
+	h := newHarness(t)
+	readErr := errors.New("settings store is locked")
+	reader := &countingSettings{inner: h.settings, vaultErr: readErr}
+	fake := &fakeTranscoder{available: true}
+	hookCalled := false
+	w := h.workerWithSettings(t, reader, fake, func(context.Context, store.ImportExtractionJob, []StagedTrack) error {
+		hookCalled = true
+		return nil
+	})
+	w.failRun(t)
+
+	donor := buildAudioDonor(t, t.TempDir(), "Movie Settings Read.mkv",
+		testDonorTrack{lang: "pol", seconds: 0.1, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 0.1, channels: 1})
+	id := h.seedApproved(donor, referenceSelections())
+	job, ok, err := h.db.NextImportExtraction(h.ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (%v, %v)", ok, err)
+	}
+
+	jobErr := w.processJob(h.ctx, job)
+	if !errors.Is(jobErr, readErr) {
+		t.Fatalf("processJob error = %v, want the settings read failure", jobErr)
+	}
+	if !strings.Contains(jobErr.Error(), settings.KeyVaultOptions) {
+		t.Errorf("error %q does not name %s", jobErr, settings.KeyVaultOptions)
+	}
+	if reader.vaultReads != 1 {
+		t.Errorf("%s reads = %d, want exactly 1", settings.KeyVaultOptions, reader.vaultReads)
+	}
+	if fake.encoderCalls != 0 || len(fake.transcodes) != 0 {
+		t.Errorf("transcoder touched after a settings read failure: %d availability, %d encodes",
+			fake.encoderCalls, len(fake.transcodes))
+	}
+	if hookCalled {
+		t.Error("vault hook ran after a settings read failure")
+	}
+	if _, err := os.Stat(h.stagingDir(id)); !os.IsNotExist(err) {
+		t.Errorf("staging dir present after the settings read failure (stat err = %v)", err)
+	}
+}
+
+// TestVaultOptionsInvalidJSONFailsBeforeExtraction is the decode half of the
+// same contract: a stored value that is not JSON fails the row rather than
+// guessing a mode, with the same single read and no extraction.
+func TestVaultOptionsInvalidJSONFailsBeforeExtraction(t *testing.T) {
+	h := newHarness(t)
+	reader := &countingSettings{
+		inner:    h.settings,
+		vaultOK:  true,
+		vaultRaw: json.RawMessage(`{"compress_references":`),
+	}
+	fake := &fakeTranscoder{available: true}
+	hookCalled := false
+	w := h.workerWithSettings(t, reader, fake, func(context.Context, store.ImportExtractionJob, []StagedTrack) error {
+		hookCalled = true
+		return nil
+	})
+	w.failRun(t)
+
+	donor := buildAudioDonor(t, t.TempDir(), "Movie Settings Decode.mkv",
+		testDonorTrack{lang: "pol", seconds: 0.1, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 0.1, channels: 1})
+	id := h.seedApproved(donor, referenceSelections())
+	job, ok, err := h.db.NextImportExtraction(h.ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (%v, %v)", ok, err)
+	}
+
+	jobErr := w.processJob(h.ctx, job)
+	if jobErr == nil {
+		t.Fatal("processJob succeeded on an undecodable vault.options")
+	}
+	if msg := jobErr.Error(); !strings.Contains(msg, "decode") || !strings.Contains(msg, settings.KeyVaultOptions) {
+		t.Errorf("error %q must name the decode failure and %s", msg, settings.KeyVaultOptions)
+	}
+	if reader.vaultReads != 1 {
+		t.Errorf("%s reads = %d, want exactly 1", settings.KeyVaultOptions, reader.vaultReads)
+	}
+	if fake.encoderCalls != 0 || len(fake.transcodes) != 0 {
+		t.Errorf("transcoder touched after an undecodable setting: %d availability, %d encodes",
+			fake.encoderCalls, len(fake.transcodes))
+	}
+	if hookCalled {
+		t.Error("vault hook ran after an undecodable setting")
+	}
+	if _, err := os.Stat(h.stagingDir(id)); !os.IsNotExist(err) {
+		t.Errorf("staging dir present after the decode failure (stat err = %v)", err)
+	}
+}
+
+// TestNilSettingsKeepsReferenceLossless proves the nil-Settings default is off:
+// the reference is archived as the unchanged lossless extraction, no provenance
+// is recorded, and the transcoder is never consulted.
+func TestNilSettingsKeepsReferenceLossless(t *testing.T) {
+	h := newHarness(t)
+	// Even with the setting seeded on, a worker without a settings reader must
+	// read the shipped default (off) rather than fall through to compression.
+	h.setCompressReferences(t)
+	fake := &fakeTranscoder{available: true}
+	vaultDir := t.TempDir()
+	var captured []StagedTrack
+	w := h.workerWithSettings(t, nil, fake, func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+		for _, track := range tracks {
+			data, err := os.ReadFile(track.Path)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(vaultDir, filepath.Base(track.Path)), data, 0o600); err != nil {
+				return err
+			}
+		}
+		captured = tracks
+		return nil
+	})
+
+	donor := buildAudioDonor(t, t.TempDir(), "Movie Nil Settings.mkv",
+		testDonorTrack{lang: "pol", seconds: 0.1, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 0.1, channels: 1})
+	id := h.seedApproved(donor, referenceSelections())
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+
+	byLang := stagedByLang(t, captured)
+	ref, ok := byLang["en"]
+	if !ok {
+		t.Fatalf("no staged reference track (got %v)", captured)
+	}
+	if ref.Codec != "pcm_s16le" {
+		t.Errorf("reference codec = %q, want the lossless pcm_s16le extraction", ref.Codec)
+	}
+	if ref.SourceCodec != "" || ref.SourceChannelCount != 0 {
+		t.Errorf("reference provenance = %q/%d, want zero with a nil settings reader",
+			ref.SourceCodec, ref.SourceChannelCount)
+	}
+	if fake.encoderCalls != 0 || len(fake.transcodes) != 0 {
+		t.Errorf("transcoder consulted with a nil settings reader: %d availability, %d encodes",
+			fake.encoderCalls, len(fake.transcodes))
+	}
+	vaultRef := filepath.Join(vaultDir, filepath.Base(ref.Path))
+	if fileSHA256(t, vaultRef) != fileSHA256(t, ref.Path) {
+		t.Error("archived reference is not the byte-identical staged extraction")
+	}
 }
 
 func fileSHA256(t *testing.T, path string) [32]byte {

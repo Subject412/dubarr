@@ -523,7 +523,10 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		w.logf("syncworker: debug: job %d is %q, skipping", id, rec.Status)
 		return nil
 	}
-	claimed, err := w.store.ClaimSyncJob(ctx, id)
+	// In Manual mode the claim must re-prove the admission the selection relied
+	// on, in the same UPDATE: the marker, or a hint (ADR-0030). Automatic admits
+	// every queued row.
+	claimed, err := w.store.ClaimSyncJob(ctx, id, !w.automaticMux(ctx))
 	if err != nil {
 		return atStage("claim", err)
 	}
@@ -1285,6 +1288,16 @@ func appliedOffset(report analyze.Report, segments []transcode.Segment) int64 {
 		offset = int64(math.Round(report.Fit.InterceptMS / report.Fit.TempoFactor))
 	case piecewiseRejected(report):
 		offset = int64(math.Round(report.Piecewise.DominantOffsetMS))
+	case report.Fit != nil && report.Fit.Shape == analyze.ShapeDrift && !report.Fit.TempoApplied:
+		// A parked drift the worker refused to encode (an unreliable or
+		// out_of_range verdict) still has a fit, and the median of a ramped set
+		// is half the drift — the number #312 exists to reject. The fit's line
+		// is the measured ramp itself, and its intercept is where that line
+		// crosses t = 0: the one constant consistent with the evidence, stored
+		// as the review row's best-effort label rather than a published shift.
+		// No encode ran (TempoApplied is false), so the raw intercept needs no
+		// factor scaling.
+		offset = int64(math.Round(report.Fit.InterceptMS))
 	}
 	return offset
 }
@@ -1506,7 +1519,12 @@ func tempoEligible(report analyze.Report) bool {
 func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool, requireRequest bool) (int64, bool, error) {
 	query := `SELECT id FROM sync_mux_jobs WHERE status = 'queued' ORDER BY id ASC`
 	if requireRequest {
-		query = `SELECT id FROM sync_mux_jobs WHERE status = 'queued' AND mux_requested_at IS NOT NULL ORDER BY id ASC`
+		// Same admission the claim enforces atomically: the operator's marker,
+		// or the hint row that is ADR-0030's durable start intent. The hint is
+		// what keeps a re-held, re-released job startable after HoldSyncJob
+		// clears the marker.
+		query = `SELECT id FROM sync_mux_jobs WHERE status = 'queued' AND (mux_requested_at IS NOT NULL
+			OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id)) ORDER BY id ASC`
 	}
 	rows, err := w.store.DB.QueryContext(ctx, query)
 	if err != nil {

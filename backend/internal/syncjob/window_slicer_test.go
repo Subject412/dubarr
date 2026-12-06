@@ -703,7 +703,7 @@ func (h *harness) execute(t *testing.T, jobID int64) (analyze.Report, string, st
 	defer cancel()
 	// The job must be analyzing before the analysis runs, exactly as in
 	// production.
-	if _, err := h.f.db.ClaimSyncJob(ctx, jobID); err != nil {
+	if _, err := h.f.db.ClaimSyncJob(ctx, jobID, false); err != nil {
 		t.Fatalf("ClaimSyncJob(%d): %v", jobID, err)
 	}
 	return h.f.svc.Execute(ctx, jobID)

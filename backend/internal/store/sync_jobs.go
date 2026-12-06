@@ -729,11 +729,26 @@ func (s *Store) RecordSyncJobSpeed(ctx context.Context, id int64, ratio float64,
 // source statuses the table declares. found=false means the row is unknown or
 // not in a declared source; the row is left untouched.
 
+// syncJobRunRequestedWhere is the Manual start admission: the operator's run
+// marker, or a hint row, which ADR-0030 makes durable start intent. It is a
+// package-internal predicate, never caller input. ClaimSyncJob ANDs it into the
+// guarded UPDATE so the claim proves the same thing the worker's selection read,
+// closing the #48 select/claim race; that selection mirrors this predicate.
+const syncJobRunRequestedWhere = `(mux_requested_at IS NOT NULL
+	OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id))`
+
 // ClaimSyncJob is the worker's queued -> analyzing claim. It clears any
 // recorded error so a reclaimed row does not carry the previous attempt's
-// message.
-func (s *Store) ClaimSyncJob(ctx context.Context, id int64) (bool, error) {
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued}, SyncJobAnalyzing, "error_message = NULL")
+// message. requireRequest enforces the Manual admission atomically: a queued
+// row without the run marker or a hint cannot be claimed, even if selection saw
+// it before a concurrent clear. Automatic callers pass false.
+func (s *Store) ClaimSyncJob(ctx context.Context, id int64, requireRequest bool) (bool, error) {
+	extraWhere := ""
+	if requireRequest {
+		extraWhere = syncJobRunRequestedWhere
+	}
+	return s.transitionSyncJobWhere(ctx, s.DB, id,
+		[]SyncJobStatus{SyncJobQueued}, SyncJobAnalyzing, "error_message = NULL", extraWhere)
 }
 
 // RecordSyncJobReportAndPark records the analysis report and moves

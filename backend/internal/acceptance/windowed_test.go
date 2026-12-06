@@ -345,7 +345,7 @@ func (h *harness) runParityJob(t *testing.T, ctx context.Context, svc *syncjob.S
 	// afterwards. The harness performs those two moves so the job under test
 	// ends where a real analysis pass leaves it (ready_for_review); this proof
 	// never runs the mux, so the shift the mux would apply is not recorded.
-	if claimed, err := h.st.ClaimSyncJob(ctx, rec.ID); err != nil || !claimed {
+	if claimed, err := h.st.ClaimSyncJob(ctx, rec.ID, false); err != nil || !claimed {
 		t.Fatalf("ClaimSyncJob(%s, %d) = %v/%v", source, rec.ID, claimed, err)
 	}
 	analyzed, ranSource, ranFallback, err := svc.Execute(ctx, rec.ID)

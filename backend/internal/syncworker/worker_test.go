@@ -3358,6 +3358,13 @@ func TestProcessOnceUnreliableConfirmedDriftParks(t *testing.T) {
 	if rec.ErrorMessage != "" {
 		t.Fatalf("error_message = %q, want empty on a review park", rec.ErrorMessage)
 	}
+	// The parked row labels the fit's own line, not the ramp median: the median
+	// of this set is -17410, which is half the drift, while the fitted intercept
+	// is where the measured line crosses t = 0.
+	if want := int64(math.Round(report.Fit.InterceptMS)); rec.CalculatedOffsetMS != want {
+		t.Fatalf("calculated_offset_ms = %d, want the fit intercept %d (not the median %d)",
+			rec.CalculatedOffsetMS, want, medianOffsetMS(report.OffsetsMS))
+	}
 }
 
 // TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves pins #312's mux
@@ -3382,7 +3389,7 @@ func TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves(t *testing.T) {
 	report.Fit.TempoApplied = true
 	report.Fit.SpeedMode = store.SpeedModePALPitchRestore
 	staleOffset := int64(math.Round(report.Fit.InterceptMS / palRatio))
-	if ok, err := r.store.ClaimSyncJob(ctx, jobID); err != nil || !ok {
+	if ok, err := r.store.ClaimSyncJob(ctx, jobID, false); err != nil || !ok {
 		t.Fatalf("ClaimSyncJob(%d) = %v/%v", jobID, ok, err)
 	}
 	if err := r.store.RecordSyncJobReport(ctx, jobID, string(report.SyncMethod), staleOffset,

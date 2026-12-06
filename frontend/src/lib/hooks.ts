@@ -37,6 +37,7 @@ import {
   type LogsResponse,
   type MuxQueueResponse,
   type MuxHistoryItem,
+  type PreviewResult,
   type QueueApproveResponse,
   type QueueIdentifyResponse,
   type QueueMatchResponse,
@@ -87,6 +88,9 @@ export const queryKeys = {
   syncJob: (id: number) => ['sync', 'jobs', id] as const,
   /** The Mux Queue read; every start or dismiss invalidates it as one key. */
   muxQueue: ['sync', 'queue'] as const,
+  /** One review row's bench manifest; keyed by job and scene (#253). */
+  preview: (id: number, scene: number) =>
+    ['sync', 'jobs', id, 'preview', scene] as const,
   /**
    * The history reads. The bare `history` key is the invalidation prefix; each
    * tab is keyed by its per-file filters (none on the global History page).
@@ -426,6 +430,49 @@ export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
     queryFn: api.muxQueue,
     staleTime: 5_000,
     refetchInterval: (query) => muxQueuePollInterval(query.state.data),
+  })
+}
+
+/** How often a bench polls while its samples are still being generated. */
+export const previewPollMs = 1_000
+
+/**
+ * The preview poll policy: `generating` keeps polling, and so does a transient
+ * first-read failure (a 500, a dropped connection) when no result has landed
+ * yet — the cache may still be building, and giving up would strand the bench
+ * until a manual Retry. An auth failure is terminal: signing in again is the
+ * only fix, and 1/s requests cannot supply it. `ready` and `failed` are stable
+ * until the row changes.
+ */
+export function previewPollInterval(
+  data?: PreviewResult,
+  error?: unknown,
+): number | false {
+  if (data?.state === 'generating') return previewPollMs
+  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+    return false
+  }
+  if (data === undefined && error != null) return previewPollMs
+  return false
+}
+
+/**
+ * One review row's bench manifest (#253). Disabled until the caller asks for
+ * it, so the numeric P1 form costs no preview request. While the cache is
+ * being built the server answers `generating` and the hook polls.
+ */
+export function usePreview(
+  jobId: number,
+  scene = 0,
+  enabled = true,
+): UseQueryResult<PreviewResult> {
+  return useQuery({
+    queryKey: queryKeys.preview(jobId, scene),
+    queryFn: () => api.previewManifest(jobId, scene),
+    enabled: enabled && jobId > 0,
+    retry: false,
+    refetchInterval: (query) =>
+      previewPollInterval(query.state.data, query.state.error),
   })
 }
 

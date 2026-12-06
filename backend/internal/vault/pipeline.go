@@ -131,16 +131,25 @@ type Request struct {
 	// means standard.
 	Variant        string
 	IsOriginalLang bool
+	// TrackRole is the role the approval recorded (migration 0019, ADR-0031).
+	// The zero value archives as archival; only an explicit reference can be
+	// timing-only. Entry is unchanged: the role is stored, not returned.
+	TrackRole store.TrackRole
 
-	Codec             string
-	Channels          string
-	ChannelCount      int
-	BitrateBPS        int
-	SampleRate        int
-	SourceFPS         float64
-	DurationMS        int64
-	SourceReleaseName string
-	Notes             string
+	Codec        string
+	Channels     string
+	ChannelCount int
+	BitrateBPS   int
+	SampleRate   int
+	// SourceCodec/SourceChannelCount describe the lossless staged track a
+	// reference-only track was encoded from. Empty/0 are stored NULL; they stay
+	// zero for an archival track and until ingest compression exists (P3).
+	SourceCodec        string
+	SourceChannelCount int
+	SourceFPS          float64
+	DurationMS         int64
+	SourceReleaseName  string
+	Notes              string
 
 	// ReplaceTrackID is the audio_tracks row this write replaces in place
 	// (ADR-0015). 0 preserves the write-once archive path. When set, the
@@ -370,27 +379,30 @@ func (w *Writer) writeNew(ctx context.Context, req Request, vaultDir, staged str
 		}
 	}
 	id, err := w.store.RecordVaultTrack(ctx, store.VaultTrackRecord{
-		VaultMediaID:      mediaID,
-		SeasonNumber:      req.SeasonNumber,
-		EpisodeNumber:     req.EpisodeNumber,
-		GroupUUID:         groupUUID,
-		LangISO2:          iso2,
-		LangISO3:          iso3,
-		Variant:           variantOrDefault(req.Variant),
-		IsOriginalLang:    req.IsOriginalLang,
-		FilePath:          storedPath,
-		SHA256:            digest,
-		Codec:             req.Codec,
-		Channels:          req.Channels,
-		ChannelCount:      req.ChannelCount,
-		BitrateBPS:        req.BitrateBPS,
-		SampleRate:        req.SampleRate,
-		SourceFPS:         req.SourceFPS,
-		DurationMS:        req.DurationMS,
-		SourceReleaseName: req.SourceReleaseName,
-		Notes:             req.Notes,
-		ImportQueueID:     req.ImportQueueID,
-		SetID:             req.SetID,
+		VaultMediaID:       mediaID,
+		SeasonNumber:       req.SeasonNumber,
+		EpisodeNumber:      req.EpisodeNumber,
+		GroupUUID:          groupUUID,
+		LangISO2:           iso2,
+		LangISO3:           iso3,
+		Variant:            variantOrDefault(req.Variant),
+		IsOriginalLang:     req.IsOriginalLang,
+		TrackRole:          req.TrackRole,
+		FilePath:           storedPath,
+		SHA256:             digest,
+		Codec:              req.Codec,
+		Channels:           req.Channels,
+		ChannelCount:       req.ChannelCount,
+		BitrateBPS:         req.BitrateBPS,
+		SampleRate:         req.SampleRate,
+		SourceCodec:        req.SourceCodec,
+		SourceChannelCount: req.SourceChannelCount,
+		SourceFPS:          req.SourceFPS,
+		DurationMS:         req.DurationMS,
+		SourceReleaseName:  req.SourceReleaseName,
+		Notes:              req.Notes,
+		ImportQueueID:      req.ImportQueueID,
+		SetID:              req.SetID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: record track %s (file durable, sha256 %s): %w",
@@ -606,19 +618,22 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		targetSetFound = true
 	}
 	detailRaw, err := json.Marshal(store.VaultReplacementDetail{
-		Codec:             req.Codec,
-		Channels:          req.Channels,
-		ChannelCount:      req.ChannelCount,
-		BitrateBPS:        req.BitrateBPS,
-		SampleRate:        req.SampleRate,
-		SourceFPS:         req.SourceFPS,
-		DurationMS:        req.DurationMS,
-		SourceReleaseName: req.SourceReleaseName,
-		Notes:             req.Notes,
-		ImportQueueID:     req.ImportQueueID,
-		OldSetID:          oldSetID,
-		NewSetID:          newSetID,
-		NewGroupUUID:      newGroupUUID,
+		Codec:              req.Codec,
+		Channels:           req.Channels,
+		ChannelCount:       req.ChannelCount,
+		BitrateBPS:         req.BitrateBPS,
+		SampleRate:         req.SampleRate,
+		SourceCodec:        req.SourceCodec,
+		SourceChannelCount: req.SourceChannelCount,
+		SourceFPS:          req.SourceFPS,
+		DurationMS:         req.DurationMS,
+		SourceReleaseName:  req.SourceReleaseName,
+		Notes:              req.Notes,
+		ImportQueueID:      req.ImportQueueID,
+		TrackRole:          req.TrackRole,
+		OldSetID:           oldSetID,
+		NewSetID:           newSetID,
+		NewGroupUUID:       newGroupUUID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: encode replacement detail: %w", err)
@@ -707,22 +722,25 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	}
 
 	if err := w.store.CompleteVaultReplacement(ctx, replacementID, store.VaultTrackUpdate{
-		TrackID:           old.ID,
-		OldSHA256:         old.SHA256,
-		SHA256:            digest,
-		Codec:             req.Codec,
-		Channels:          req.Channels,
-		ChannelCount:      req.ChannelCount,
-		BitrateBPS:        req.BitrateBPS,
-		SampleRate:        req.SampleRate,
-		SourceFPS:         req.SourceFPS,
-		DurationMS:        req.DurationMS,
-		SourceReleaseName: req.SourceReleaseName,
-		Notes:             req.Notes,
-		ImportQueueID:     req.ImportQueueID,
-		OldSetID:          oldSetID,
-		NewSetID:          newSetID,
-		NewGroupUUID:      newGroupUUID,
+		TrackID:            old.ID,
+		OldSHA256:          old.SHA256,
+		SHA256:             digest,
+		Codec:              req.Codec,
+		Channels:           req.Channels,
+		ChannelCount:       req.ChannelCount,
+		BitrateBPS:         req.BitrateBPS,
+		SampleRate:         req.SampleRate,
+		SourceFPS:          req.SourceFPS,
+		DurationMS:         req.DurationMS,
+		SourceReleaseName:  req.SourceReleaseName,
+		Notes:              req.Notes,
+		ImportQueueID:      req.ImportQueueID,
+		OldSetID:           oldSetID,
+		NewSetID:           newSetID,
+		NewGroupUUID:       newGroupUUID,
+		TrackRole:          req.TrackRole,
+		SourceCodec:        req.SourceCodec,
+		SourceChannelCount: req.SourceChannelCount,
 	}, w.nowUTC()); err != nil {
 		return nil, fmt.Errorf("vault: complete replacement %s (new bytes durable, sha256 %s; reconciliation will finish it): %w",
 			finalPath, digest, err)

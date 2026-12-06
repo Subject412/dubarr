@@ -101,6 +101,11 @@ func insertLibrary(t *testing.T, db *sql.DB, targetPath, eligibility, originalLa
 
 func insertTrack(t *testing.T, db *sql.DB, mediaID int64, group, lang, path string) int64 {
 	t.Helper()
+	return insertTrackWithRole(t, db, mediaID, group, lang, path, "")
+}
+
+func insertTrackWithRole(t *testing.T, db *sql.DB, mediaID int64, group, lang, path string, role store.TrackRole) int64 {
+	t.Helper()
 	// P6 (#262): a sync reference is staged only from the target's own active
 	// set, so the fixture archives each group_uuid as one active set.
 	var setID int64
@@ -125,9 +130,9 @@ func insertTrack(t *testing.T, db *sql.DB, mediaID int64, group, lang, path stri
 	sum := sha256.Sum256(data)
 	res, err := db.Exec(`INSERT INTO audio_tracks
 		(vault_media_id, group_uuid, lang_iso2, lang_iso3, variant, file_path, sha256,
-		 codec, channels, channel_count, set_id)
-		VALUES (?, ?, ?, ?, 'dubbing', ?, ?, 'pcm_s16le', '2.0', 2, ?)`,
-		mediaID, group, lang, lang, path, hex.EncodeToString(sum[:]), setID)
+		 codec, channels, channel_count, set_id, track_role)
+		VALUES (?, ?, ?, ?, 'dubbing', ?, ?, 'pcm_s16le', '2.0', 2, ?, ?)`,
+		mediaID, group, lang, lang, path, hex.EncodeToString(sum[:]), setID, string(role.Effective()))
 	if err != nil {
 		t.Fatalf("insert track: %v", err)
 	}
@@ -204,6 +209,39 @@ func TestCreateJobEligibilityGate(t *testing.T) {
 	rec = postJob(t, f.mux, body)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "target file is missing") {
 		t.Fatalf("force on missing target = %d %s, want 409 target file is missing", rec.Code, rec.Body)
+	}
+}
+
+// TestCreateJobRefusesReferenceVaultTrack is P4 at job creation: a
+// reference-only row is legal as a timing reference but never as a mux source.
+// The manual Studio path and every approval reuse reach creation here, so the
+// refusal is the boundary (no role filter is added to the vault listing).
+func TestCreateJobRefusesReferenceVaultTrack(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "en.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrackWithRole(t, f.db.DB, mediaID, "group-1", "en", trackPath, store.TrackRoleReference)
+	library := insertLibrary(t, f.db.DB, filepath.Join(dir, "target.mkv"), "eligible", "eng")
+
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, library)
+	rec := postJob(t, f.mux, body)
+	const want = "vault track is reference-only and cannot be a mux source; re-extract the donor audio to dub it"
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("reference create = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("reference create body = %s, want %q", rec.Body, want)
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
 	}
 }
 

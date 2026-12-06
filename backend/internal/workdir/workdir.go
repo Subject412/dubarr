@@ -76,6 +76,9 @@ var (
 	ErrInvalidJob = errors.New("workdir: invalid job")
 	// ErrTrackNotFound reports that a job references an unknown vault track.
 	ErrTrackNotFound = errors.New("workdir: vault track not found")
+	// ErrReferenceTrack reports a reference-only vault track used as the mux
+	// target. Such a row is a legal timing reference but never a mux source.
+	ErrReferenceTrack = errors.New("workdir: reference-only track cannot be the mux source")
 	// ErrVaultFileMissing reports that the vault file recorded in the
 	// database is absent from disk.
 	ErrVaultFileMissing = errors.New("workdir: vault file is missing")
@@ -260,6 +263,12 @@ func (s *Stager) stageOne(ctx context.Context, kind string, id int64, dir, vault
 	}
 	if !found {
 		return StagedTrack{}, fmt.Errorf("%w: %d", ErrTrackNotFound, id)
+	}
+	// A reference-only row is kept for timing correlation only (ADR-0031). It
+	// stages as a ref like any other sibling, but never as the mux target.
+	if kind == "target" && rec.TrackRole.Effective() == store.TrackRoleReference {
+		return StagedTrack{}, fmt.Errorf("%w: track %d (%s) is reference-only and cannot be staged as the mux source",
+			ErrReferenceTrack, id, rec.LangISO2)
 	}
 	if strings.TrimSpace(rec.FilePath) == "" {
 		return StagedTrack{}, fmt.Errorf("%w: track %d has no file path", ErrTrackNotFound, id)

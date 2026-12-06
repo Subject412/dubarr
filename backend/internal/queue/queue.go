@@ -487,6 +487,7 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 			ProbedLangISO2:    probedDecision.Language,
 			LanguageConfirmed: want.LanguageConfirmed || probedDecision.Language == "",
 			Mux:               hasMux && decision.Track.Index == muxIndex,
+			TrackRole:         decision.Role,
 			ReuseVaultTrackID: decision.ReuseVaultTrackID,
 		})
 	}
@@ -789,10 +790,13 @@ type upgradeProposedTrack struct {
 	Variant        string `json:"variant"`
 	ReplaceTrackID int64  `json:"replace_track_id"`
 	Mux            bool   `json:"mux"`
-	Codec          string `json:"codec"`
-	Channels       string `json:"channels"`
-	ChannelCount   int    `json:"channel_count"`
-	BitrateBPS     int    `json:"bitrate_bps"`
+	// TrackRole is the role the donor policy assigned to this proposed member
+	// (ADR-0031). The apply copies it into the approval's selection.
+	TrackRole    store.TrackRole `json:"track_role"`
+	Codec        string          `json:"codec"`
+	Channels     string          `json:"channels"`
+	ChannelCount int             `json:"channel_count"`
+	BitrateBPS   int             `json:"bitrate_bps"`
 }
 
 // upgradeMissingTrack is a current member the donor does not supply. It is only
@@ -946,6 +950,7 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 			ProbedLangISO2:      proposed.ProbedLanguage,
 			LanguageConfirmed:   proposed.ProbedLanguage == "",
 			Mux:                 proposed.Mux,
+			TrackRole:           proposed.TrackRole,
 			ReuseVaultTrackID:   0,
 			ReplaceVaultTrackID: proposed.ReplaceTrackID,
 		})
@@ -1222,6 +1227,7 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 			ProbedLanguage: probedLanguageOf(d.Track),
 			Variant:        donorTrackVariant,
 			ReplaceTrackID: replaceTrackID,
+			TrackRole:      d.Role,
 			Codec:          d.Track.Codec,
 			Channels:       extract.ChannelLayout(d.Track),
 			ChannelCount:   d.Track.Channels,

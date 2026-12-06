@@ -6,6 +6,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
+	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
 // policy is the shipped three-group policy; individual cases override the parts
@@ -388,6 +389,133 @@ func TestDecideWithAssignment(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := DecideWithAssignment(tt.tracks, tt.assigned, tt.policy, tt.original, tt.targetLangs, tt.targetKnown, tt.vault)
 			checkDecisions(t, got, tt.want)
+		})
+	}
+}
+
+// TestDecideAssignsTrackRole pins the ingest role (ADR-0031): a language in
+// target_languages is archival and keeps the byte copy; a language reachable
+// only as a reference language is reference. A shared language is archival (the
+// stronger role wins), `org` expands to the arr original and `all` means every
+// admitted non-target donor language. A decision outside the set difference
+// keeps the zero role, which Effective maps to archival, and a Mux decision is
+// always archival.
+func TestDecideAssignsTrackRole(t *testing.T) {
+	tests := []struct {
+		name        string
+		tracks      []probe.AudioTrack
+		policy      settings.LanguagesPolicy
+		original    string
+		targetLangs []string
+		targetKnown bool
+		vault       map[string]int64
+		want        []store.TrackRole
+	}{
+		{
+			name:        "target language is archival",
+			tracks:      []probe.AudioTrack{track(1, "pl", 6, 640_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"pl"}, TargetLanguages: []string{"pl"}, ReferenceLanguages: []string{"en"}},
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleArchival},
+		},
+		{
+			name:        "reference-only language is reference",
+			tracks:      []probe.AudioTrack{track(1, "en", 2, 192_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"pl", "en"}, TargetLanguages: []string{"pl"}, ReferenceLanguages: []string{"en"}},
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleReference},
+		},
+		{
+			name:        "shared language is archival",
+			tracks:      []probe.AudioTrack{track(1, "en", 2, 192_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"en"}, TargetLanguages: []string{"en"}, ReferenceLanguages: []string{"en"}},
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleArchival},
+		},
+		{
+			name:        "org in references only is reference",
+			tracks:      []probe.AudioTrack{track(1, "ja", 6, 640_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"org"}, ReferenceLanguages: []string{"org"}},
+			original:    "ja",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleReference},
+		},
+		{
+			name:        "org in targets is archival",
+			tracks:      []probe.AudioTrack{track(1, "pl", 6, 640_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"org"}, TargetLanguages: []string{"org"}, ReferenceLanguages: []string{"en"}},
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleArchival},
+		},
+		{
+			name:        "all makes every non-target donor language a reference",
+			tracks:      []probe.AudioTrack{track(1, "en", 2, 192_000), track(2, "fr", 2, 192_000), track(3, "pl", 6, 640_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"en", "fr", "pl"}, TargetLanguages: []string{"pl"}, ReferenceLanguages: []string{"all"}},
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleReference, store.TrackRoleReference, store.TrackRoleArchival},
+		},
+		{
+			name:        "empty reference list archives every wanted track",
+			tracks:      []probe.AudioTrack{track(1, "en", 2, 192_000), track(2, "pl", 6, 640_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"en", "pl"}, TargetLanguages: []string{"pl"}},
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleArchival, store.TrackRoleArchival},
+		},
+		{
+			name:        "donor-only language in neither list is archival",
+			tracks:      []probe.AudioTrack{track(1, "fr", 2, 192_000)},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"fr"}, TargetLanguages: []string{"pl"}, ReferenceLanguages: []string{"en"}},
+			original:    "pl",
+			targetLangs: []string{"pl"},
+			targetKnown: true,
+			want:        []store.TrackRole{store.TrackRoleArchival},
+		},
+		{
+			name: "commentary and untagged keep the zero role",
+			tracks: []probe.AudioTrack{
+				{Index: 1, Language: "pol", LanguageISO1: "pl", Channels: 2, Title: "Director's commentary"},
+				track(2, "", 2, 192_000),
+			},
+			policy:      settings.LanguagesPolicy{DonorLanguages: []string{"pl"}, TargetLanguages: []string{"pl"}, ReferenceLanguages: []string{"pl"}},
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want:        []store.TrackRole{"", ""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Decide(tt.tracks, tt.policy, tt.original, tt.targetLangs, tt.targetKnown, tt.vault)
+			if len(got) != len(tt.want) {
+				t.Fatalf("decisions = %d, want %d", len(got), len(tt.want))
+			}
+			for i := range tt.want {
+				if got[i].Role != tt.want[i] {
+					t.Errorf("decision %d (stream %d, %q) role = %q, want %q",
+						i, got[i].Track.Index, got[i].Language, got[i].Role, tt.want[i])
+				}
+				if got[i].Role == "" && got[i].Role.Effective() != store.TrackRoleArchival {
+					t.Errorf("decision %d zero role effectively = %q, want archival", i, got[i].Role.Effective())
+				}
+				if got[i].Mux && got[i].Role != store.TrackRoleArchival {
+					t.Errorf("decision %d (stream %d) is a mux with role %q, want archival",
+						i, got[i].Track.Index, got[i].Role)
+				}
+			}
 		})
 	}
 }

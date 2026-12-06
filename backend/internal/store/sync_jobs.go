@@ -928,7 +928,9 @@ func (s *Store) SiblingVaultTracks(ctx context.Context, setID, excludeID int64) 
 		       t.file_path, t.sha256, t.codec, t.channels, t.channel_count,
 		       COALESCE(t.bitrate_bps, 0), COALESCE(t.sample_rate, 0),
 		       COALESCE(t.source_fps, 0), COALESCE(t.duration_ms, 0),
-		       COALESCE(t.source_release_name, ''), COALESCE(t.notes, '')
+		       COALESCE(t.source_release_name, ''), COALESCE(t.notes, ''),
+		       COALESCE(t.track_role, 'archival'), COALESCE(t.source_codec, ''),
+		       COALESCE(t.source_channel_count, 0)
 		FROM audio_tracks t
 		JOIN vault_sets s ON s.id = t.set_id
 		WHERE t.set_id = ? AND s.state = ? AND t.id <> ?
@@ -947,7 +949,8 @@ func (s *Store) SiblingVaultTracks(ctx context.Context, setID, excludeID int64) 
 			&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
 			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
 			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
-			&rec.SourceReleaseName, &rec.Notes); err != nil {
+			&rec.SourceReleaseName, &rec.Notes, &rec.TrackRole, &rec.SourceCodec,
+			&rec.SourceChannelCount); err != nil {
 			return nil, fmt.Errorf("store: scan sibling vault track: %w", err)
 		}
 		if season.Valid {

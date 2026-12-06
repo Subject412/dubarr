@@ -14,7 +14,9 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/mkvident"
 	"github.com/Subject412/dubarr/backend/internal/probe"
+	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/transcode"
 )
 
 // processJob extracts and validates the approved donor tracks into a staging
@@ -117,6 +119,37 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 // name: an MP4 named .mkv (or the reverse) is exactly the misclassification a
 // filename check would make.
 func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtractionJob, donor, jobDir string, media *probe.MediaInfo, tracks []selectedTrack) ([]StagedTrack, error) {
+	// The mode is an ingest-time decision, read once for the whole job. A
+	// failed read must fail the row: silently choosing a mode could archive
+	// the wrong shape (ADR-0031).
+	options, err := w.vaultOptions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	compress := options.CompressReferences
+	if compress {
+		for _, track := range tracks {
+			if track.Role != store.TrackRoleReference {
+				continue
+			}
+			// Pre-flight the encoder before the first extraction, so a missing
+			// libopus fails loudly instead of half-way through a job.
+			available := false
+			detail := "no transcoder is configured"
+			if w.transcoder != nil {
+				available, detail = w.transcoder.EncoderAvailable(ctx, "libopus")
+			}
+			if !available {
+				if detail == "" {
+					detail = "encoder unavailable"
+				}
+				return nil, fmt.Errorf("%w for reference track %d (%s): %s",
+					ErrReferenceEncoder, track.Track.Index, track.Language, detail)
+			}
+			break
+		}
+	}
+
 	// Measure the selected streams' own packet timelines before any extraction
 	// argv so the reference is the track, not the container. A failed pass is a
 	// degraded measurement, never a row failure: the metadata tiers take over.
@@ -156,24 +189,103 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		if !isMatroskaFormat(info.Format) {
 			return nil, fmt.Errorf("extract: staged output %s is %q, not a Matroska container", out, info.Format)
 		}
+		// The lossless extraction validated above is the pre-encode track: its
+		// codec and channel count are the provenance a compressed reference
+		// records.
+		pre := info.Tracks[0]
+		sourceCodec, sourceChannels := "", 0
+		if compress && tracks[i].Role == store.TrackRoleReference {
+			sourceCodec, sourceChannels = pre.Codec, pre.Channels
+			if err := w.encodeReference(ctx, out, pre, tracks[i].Language); err != nil {
+				return nil, err
+			}
+			w.prober.Invalidate(out)
+			info, err = w.prober.Probe(ctx, out)
+			if err != nil {
+				return nil, fmt.Errorf("extract: probe encoded reference %s: %w", out, err)
+			}
+			if !isMatroskaFormat(info.Format) {
+				return nil, fmt.Errorf("extract: encoded reference %s is %q, not a Matroska container", out, info.Format)
+			}
+		}
 		got := info.Tracks[0]
 		length, source := w.extractionLength(ctx, out, info)
 		bitrate := stagedTrackBitrate(info, got.BitrateBPS, length)
 		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d bitrate=%d probed duration=%v measured=%v from %s",
 			job.ID, out, got.Codec, got.Channels, bitrate, info.Duration, length, source)
 		staged = append(staged, StagedTrack{
-			StreamIndex:  tracks[i].Track.Index,
-			Path:         out,
-			Language:     tracks[i].Language,
-			Codec:        got.Codec,
-			Channels:     ChannelLayout(got),
-			ChannelCount: got.Channels,
-			BitrateBPS:   bitrate,
-			SampleRate:   got.SampleRate,
-			Duration:     stagedTrackDuration(length, source, info),
+			StreamIndex:        tracks[i].Track.Index,
+			Path:               out,
+			Language:           tracks[i].Language,
+			Role:               tracks[i].Role,
+			SourceCodec:        sourceCodec,
+			SourceChannelCount: sourceChannels,
+			Codec:              got.Codec,
+			Channels:           ChannelLayout(got),
+			ChannelCount:       got.Channels,
+			BitrateBPS:         bitrate,
+			SampleRate:         got.SampleRate,
+			Duration:           stagedTrackDuration(length, source, info),
 		})
 	}
 	return staged, nil
+}
+
+// vaultOptions reads vault.options once per extraction job. A nil settings
+// reader or an absent row means the shipped default (compression off); a read
+// or decode failure fails the job rather than guessing a mode.
+func (w *Worker) vaultOptions(ctx context.Context) (settings.VaultOptions, error) {
+	var options settings.VaultOptions
+	if w.settings == nil {
+		return options, nil
+	}
+	raw, ok, err := w.settings.Get(ctx, settings.KeyVaultOptions)
+	if err != nil {
+		return options, fmt.Errorf("extract: read %s: %w", settings.KeyVaultOptions, err)
+	}
+	if !ok {
+		return options, nil
+	}
+	if err := json.Unmarshal(raw, &options); err != nil {
+		return options, fmt.Errorf("extract: decode %s: %w", settings.KeyVaultOptions, err)
+	}
+	return options, nil
+}
+
+// encodeReference encodes the staged lossless file once to Opus and renames it
+// over the staged name. The temp file lives beside it in the job staging dir
+// and is removed on failure, so the two representations never coexist.
+func (w *Worker) encodeReference(ctx context.Context, staged string, pre probe.AudioTrack, lang string) error {
+	plan := transcode.Plan{
+		Codec:         transcode.CodecOpus,
+		BitrateBPS:    96000,
+		Channels:      2,
+		ChannelLayout: "stereo",
+		SampleRate:    48000,
+	}
+	tmp := strings.TrimSuffix(staged, ".mka") + ".reference.tmp"
+	req := transcode.Request{
+		Input:          staged,
+		Output:         tmp,
+		Plan:           plan,
+		SourceChannels: pre.Channels,
+		LangISO2:       lang,
+	}
+	if _, err := w.transcoder.Transcode(ctx, req); err != nil {
+		w.removeReferenceTemp(tmp)
+		return fmt.Errorf("extract: encode reference track %s: %w", staged, err)
+	}
+	if err := os.Rename(tmp, staged); err != nil {
+		w.removeReferenceTemp(tmp)
+		return fmt.Errorf("extract: publish reference track %s: %w", staged, err)
+	}
+	return nil
+}
+
+func (w *Worker) removeReferenceTemp(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		w.debugf("extract: remove reference temp %s: %v", path, err)
+	}
 }
 
 // isMatroskaFormat reports whether ffprobe's format_name names the Matroska
@@ -371,6 +483,10 @@ func ChannelLayout(track probe.AudioTrack) string {
 type selectedTrack struct {
 	Track    probe.AudioTrack
 	Language string
+	// Role is the archived role the approval recorded (ADR-0031). A legacy
+	// approval without the JSON field reads as archival here, so nothing
+	// downstream has to guess.
+	Role store.TrackRole
 }
 
 // selectTracks resolves the recorded stream indexes against a fresh probe and
@@ -435,7 +551,11 @@ func selectTracks(job store.ImportExtractionJob, selections []store.ImportTrackS
 					job.ID, selection.StreamIndex, live, selection.LangISO2)
 			}
 		}
-		selected = append(selected, selectedTrack{Track: *track, Language: recorded})
+		selected = append(selected, selectedTrack{
+			Track:    *track,
+			Language: recorded,
+			Role:     selection.TrackRole.Effective(),
+		})
 	}
 	return selected, nil
 }

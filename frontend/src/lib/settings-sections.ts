@@ -57,6 +57,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
       'How audio files are named inside the Audio Vault. This only changes the inside of the vault: your videos and audio are never renamed, moved or re-encoded, and nothing changes until you preview and apply a plan on the Vault page.',
   },
   {
+    key: 'vault.options',
+    title: 'Vault options',
+    description:
+      'Whether reference-only tracks are compressed to Opus when they are imported. Dub tracks are untouched, and existing vault tracks are never rewritten.',
+  },
+  {
     key: 'languages.policy',
     title: 'Languages policy',
     description:

@@ -435,7 +435,9 @@ const vaultMemberColumns = `
 	COALESCE(t.channel_count, 0), COALESCE(t.bitrate_bps, 0),
 	COALESCE(t.sample_rate, 0), COALESCE(t.source_fps, 0),
 	COALESCE(t.duration_ms, 0), COALESCE(t.source_release_name, ''),
-	COALESCE(t.notes, ''), COALESCE(t.import_queue_id, 0), COALESCE(t.set_id, 0)`
+	COALESCE(t.notes, ''), COALESCE(t.import_queue_id, 0), COALESCE(t.set_id, 0),
+	COALESCE(t.track_role, 'archival'), COALESCE(t.source_codec, ''),
+	COALESCE(t.source_channel_count, 0)`
 
 // vaultMemberScanDest is the one scan destination list for vaultMemberColumns,
 // in the same order.
@@ -444,7 +446,8 @@ func vaultMemberScanDest(rec *VaultTrackRecord, season, episode *sql.NullInt64) 
 		&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
 		&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
 		&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
-		&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID}
+		&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID,
+		&rec.TrackRole, &rec.SourceCodec, &rec.SourceChannelCount}
 }
 
 // finishVaultMember converts the nullable season/episode vaultMemberScanDest

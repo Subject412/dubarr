@@ -17,6 +17,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/transcode"
 )
 
 // DefaultInterval is the idle poll cadence between extraction passes. The
@@ -32,6 +33,18 @@ const DurationTolerance = 2 * time.Second
 // ErrNoStagingRoot reports that WORK_DIR could not be resolved (no setting and
 // no DATA_DIR to fall back on).
 var ErrNoStagingRoot = errors.New("extract: work directory is not configured")
+
+// ErrReferenceEncoder reports that vault.options.compress_references asked for a
+// reference-only track to be encoded, but the libopus encoder is unavailable.
+// The row fails before extraction rather than silently archiving lossless.
+var ErrReferenceEncoder = errors.New("extract: vault.options.compress_references needs the libopus encoder")
+
+// extractTranscoder is the narrow transcode surface reference compression
+// needs. *transcode.Transcoder satisfies it.
+type extractTranscoder interface {
+	EncoderAvailable(ctx context.Context, encoder string) (bool, string)
+	Transcode(ctx context.Context, req transcode.Request) (transcode.Result, error)
+}
 
 // JobStore is the import_queue surface the worker needs. *store.Store
 // satisfies it.
@@ -54,15 +67,24 @@ type SettingsReader interface {
 // token (ISO 639-1 when known), and Codec/Channels describe the staged file that
 // was just re-probed.
 type StagedTrack struct {
-	StreamIndex  int
-	Path         string
-	Language     string
-	Variant      string
-	Codec        string
-	Channels     string
-	ChannelCount int
-	BitrateBPS   int
-	SampleRate   int
+	StreamIndex int
+	Path        string
+	Language    string
+	Variant     string
+	// Role is the role the approval recorded (ADR-0031), normalised by
+	// extraction: "archival" keeps the byte copy, "reference" is timing-only.
+	Role store.TrackRole
+	// SourceCodec and SourceChannelCount describe the lossless staged track a
+	// reference-only track was encoded from. They stay zero for a byte-copied
+	// archival track and for a reference kept lossless because compression was
+	// off.
+	SourceCodec        string
+	SourceChannelCount int
+	Codec              string
+	Channels           string
+	ChannelCount       int
+	BitrateBPS         int
+	SampleRate         int
 	// Duration is the measured packet span when available, else the probe
 	// estimate.
 	Duration time.Duration
@@ -79,8 +101,9 @@ type VaultHook func(ctx context.Context, job store.ImportExtractionJob, tracks [
 type Dependencies struct {
 	// Store persists queue transitions. Required.
 	Store JobStore
-	// Settings supplies storage.paths and languages.policy. Optional: without
-	// it, WORK_DIR falls back to DATA_DIR/temp and the default policy is used.
+	// Settings supplies storage.paths, languages.policy and vault.options.
+	// Optional: without it, WORK_DIR falls back to DATA_DIR/temp, the default
+	// policy is used, and reference compression reads as off.
 	Settings SettingsReader
 	// DataDir is the fallback base for WORK_DIR when storage.paths.work_dir is
 	// unset.
@@ -100,6 +123,9 @@ type Dependencies struct {
 	// VaultHook archives a successful extraction (M3-4). Optional: nil leaves
 	// the validated output staged under WORK_DIR for a later consumer.
 	VaultHook VaultHook
+	// Transcoder encodes reference-only tracks when
+	// vault.options.compress_references is on. Nil builds a default Transcoder.
+	Transcoder extractTranscoder
 	// Logf receives worker diagnostics at info: job claimed, job finished.
 	// Nil uses the standard logger.
 	Logf func(format string, args ...any)
@@ -120,6 +146,7 @@ type Worker struct {
 	ffmpeg     string
 	interval   time.Duration
 	vaultHook  VaultHook
+	transcoder extractTranscoder
 	logf       func(string, ...any)
 	debugf     func(string, ...any)
 
@@ -162,6 +189,10 @@ func New(deps Dependencies) (*Worker, error) {
 	if debugf == nil {
 		debugf = func(string, ...any) {}
 	}
+	transcoder := deps.Transcoder
+	if transcoder == nil {
+		transcoder = transcode.New(transcode.Dependencies{})
+	}
 	return &Worker{
 		store:      deps.Store,
 		settings:   deps.Settings,
@@ -172,6 +203,7 @@ func New(deps Dependencies) (*Worker, error) {
 		ffmpeg:     deps.FFmpegPath,
 		interval:   interval,
 		vaultHook:  deps.VaultHook,
+		transcoder: transcoder,
 		logf:       logf,
 		debugf:     debugf,
 		run:        execRun,

@@ -1056,24 +1056,27 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		staged := make(map[int]*vault.Entry, len(tracks))
 		for i, track := range tracks {
 			entry, err := writer.Write(ctx, vault.Request{
-				StagedPath:        track.Path,
-				BaseName:          stems[i],
-				Folder:            folder,
-				Language:          track.Language,
-				Media:             media,
-				SeasonNumber:      job.SeasonNumber,
-				EpisodeNumber:     job.EpisodeNumber,
-				GroupUUID:         groupUUID,
-				SetID:             setID,
-				Variant:           track.Variant,
-				Codec:             track.Codec,
-				Channels:          track.Channels,
-				ChannelCount:      track.ChannelCount,
-				BitrateBPS:        track.BitrateBPS,
-				SampleRate:        track.SampleRate,
-				DurationMS:        track.Duration.Milliseconds(),
-				SourceReleaseName: job.Filename,
-				ImportQueueID:     job.ID,
+				StagedPath:         track.Path,
+				BaseName:           stems[i],
+				Folder:             folder,
+				Language:           track.Language,
+				Media:              media,
+				SeasonNumber:       job.SeasonNumber,
+				EpisodeNumber:      job.EpisodeNumber,
+				GroupUUID:          groupUUID,
+				SetID:              setID,
+				Variant:            track.Variant,
+				TrackRole:          track.Role,
+				Codec:              track.Codec,
+				Channels:           track.Channels,
+				ChannelCount:       track.ChannelCount,
+				BitrateBPS:         track.BitrateBPS,
+				SampleRate:         track.SampleRate,
+				SourceCodec:        track.SourceCodec,
+				SourceChannelCount: track.SourceChannelCount,
+				DurationMS:         track.Duration.Milliseconds(),
+				SourceReleaseName:  job.Filename,
+				ImportQueueID:      job.ID,
 				// A manual upgrade records the row it replaces at approval; the
 				// writer swaps the bytes in place instead of archiving a second
 				// track for the same language (ADR-0015).
@@ -1129,6 +1132,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 		var (
 			vaultTrackID  int64
 			vaultLangISO2 string
+			muxRole       store.TrackRole
 		)
 		if mux.ReuseVaultTrackID != 0 {
 			mediaID, err := st.EnsureVaultMedia(ctx, media)
@@ -1150,12 +1154,28 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 					job.ID, mux.ReuseVaultTrackID, rec.LangISO2, mux.LangISO2)
 			}
 			vaultTrackID, vaultLangISO2 = rec.ID, rec.LangISO2
+			muxRole = rec.TrackRole
 		} else {
 			entry, ok := staged[mux.StreamIndex]
 			if !ok {
 				return fmt.Errorf("birth sync job for queue row %d: no staged track for stream index %d", job.ID, mux.StreamIndex)
 			}
 			vaultTrackID, vaultLangISO2 = entry.ID, entry.LanguageISO2
+			// The just-archived row is the authority on its role: the selection
+			// JSON is not re-read once the row exists (ADR-0031).
+			archived, ok, err := st.VaultTrackByID(ctx, vaultTrackID)
+			if err != nil {
+				return fmt.Errorf("birth sync job for queue row %d: read vault track %d: %w", job.ID, vaultTrackID, err)
+			}
+			if !ok {
+				return fmt.Errorf("birth sync job for queue row %d: vault track %d is gone", job.ID, vaultTrackID)
+			}
+			muxRole = archived.TrackRole
+		}
+		// A reference-only row is a legal timing reference but never a mux
+		// source: the birth fails the queue row loudly instead of muxing it.
+		if muxRole.Effective() == store.TrackRoleReference {
+			return fmt.Errorf("birth sync job for queue row %d: vault track %d is reference-only and cannot be a mux source", job.ID, vaultTrackID)
 		}
 
 		// A birth failure fails the queue row instead of leaving an archived

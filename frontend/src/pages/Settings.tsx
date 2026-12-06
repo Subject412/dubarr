@@ -14,6 +14,7 @@ import type {
   TagSourceMode,
   TargetTagFilter,
   VaultNaming,
+  VaultOptions,
   WatchOptions,
 } from '../lib/api'
 import { api } from '../lib/api'
@@ -618,6 +619,24 @@ export function SettingsPage() {
           >
             {(draft, update, error) => (
               <VaultNamingSettings value={draft} onChange={update} error={error} />
+            )}
+          </Section>
+
+          <Section<VaultOptions>
+            sectionKey="vault.options"
+            value={(data['vault.options'] as VaultOptions) ?? DEFAULTS['vault.options']}
+            save={save}
+            {...dirtyProps}
+          >
+            {(draft, update) => (
+              <>
+                <Toggle
+                  label="Compress reference-only tracks"
+                  help={settingsHelp('vault.options', 'compress_references')}
+                  checked={draft.compress_references}
+                  onChange={(compress_references) => update({ compress_references })}
+                />
+              </>
             )}
           </Section>
 

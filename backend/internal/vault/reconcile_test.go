@@ -57,15 +57,18 @@ func replacementStatus(t *testing.T, h *harness, id int64) (store.VaultReplaceme
 func newReplacementDetail(t *testing.T, importQueueID int64) string {
 	t.Helper()
 	raw, err := json.Marshal(store.VaultReplacementDetail{
-		Codec:             "eac3",
-		Channels:          "2.0",
-		ChannelCount:      2,
-		BitrateBPS:        1536000,
-		SampleRate:        48000,
-		SourceFPS:         23.976,
-		DurationMS:        11620,
-		SourceReleaseName: "Better.Release.PL.mkv",
-		ImportQueueID:     importQueueID,
+		Codec:              "eac3",
+		Channels:           "2.0",
+		ChannelCount:       2,
+		BitrateBPS:         1536000,
+		SampleRate:         48000,
+		SourceFPS:          23.976,
+		DurationMS:         11620,
+		SourceReleaseName:  "Better.Release.PL.mkv",
+		ImportQueueID:      importQueueID,
+		TrackRole:          store.TrackRoleReference,
+		SourceCodec:        "flac",
+		SourceChannelCount: 8,
 	})
 	if err != nil {
 		t.Fatalf("marshal replacement detail: %v", err)
@@ -133,6 +136,13 @@ func TestReconcileReplacementsCompletedWhenFinalHoldsNewBytes(t *testing.T) {
 		track.ChannelCount != 2 || track.BitrateBPS != 1536000 || track.DurationMS != 11620 ||
 		track.ImportQueueID != 0 {
 		t.Errorf("track after reconcile = %+v, want the recorded metadata", track)
+	}
+	// The prepared detail carries the new donor's role and provenance, so a
+	// crash-reconciled replacement does not silently reset a reference row.
+	if track.TrackRole != store.TrackRoleReference || track.SourceCodec != "flac" ||
+		track.SourceChannelCount != 8 {
+		t.Errorf("role after reconcile = (%q, %q, %d), want the recorded (reference, flac, 8)",
+			track.TrackRole, track.SourceCodec, track.SourceChannelCount)
 	}
 	// A zero-value detail is the pre-0017 prepared row: it must preserve the
 	// set and group rather than detaching the member.

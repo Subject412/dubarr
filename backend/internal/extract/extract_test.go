@@ -827,6 +827,96 @@ func TestExtractFailsWhenLanguageChanged(t *testing.T) {
 	}
 }
 
+// TestSelectTracksDefaultsMissingRoleToArchival pins the legacy approval shape:
+// a selection JSON written before track_role existed carries no field at all and
+// must select as archival, never as a compressible reference.
+func TestSelectTracksDefaultsMissingRoleToArchival(t *testing.T) {
+	var selection store.ImportTrackSelection
+	if err := json.Unmarshal([]byte(`{"stream_index":2,"lang_iso2":"en"}`), &selection); err != nil {
+		t.Fatalf("decode legacy selection: %v", err)
+	}
+	if selection.TrackRole != "" {
+		t.Fatalf("legacy TrackRole = %q, want the zero value", selection.TrackRole)
+	}
+	media := &probe.MediaInfo{Tracks: []probe.AudioTrack{{Index: 2, LanguageISO1: "en"}}}
+	got, err := selectTracks(store.ImportExtractionJob{ID: 1}, []store.ImportTrackSelection{selection}, media)
+	if err != nil {
+		t.Fatalf("selectTracks: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("selected %d tracks, want 1", len(got))
+	}
+	if got[0].Role != store.TrackRoleArchival {
+		t.Errorf("selected role = %q, want the normalised archival", got[0].Role)
+	}
+	if effective := got[0].Role.Effective(); effective != store.TrackRoleArchival {
+		t.Errorf("selected role Effective() = %q, want archival", effective)
+	}
+}
+
+// TestStagedTrackCarriesRoleFromSelection proves the role the approval recorded
+// survives extraction: the target track is staged archival, the reference-only
+// track reference, so the vault writer can persist it.
+func TestStagedTrackCarriesRoleFromSelection(t *testing.T) {
+	h := newHarness(t)
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with vault hook: %v", err)
+	}
+	donor := buildAudioDonor(t, t.TempDir(), "Movie Roles.mkv",
+		testDonorTrack{lang: "pol", seconds: 0.1, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 0.1, channels: 1})
+	id := h.seedApproved(donor, []store.ImportTrackSelection{
+		{StreamIndex: 0, LangISO2: "pl", Mux: true, TrackRole: store.TrackRoleArchival},
+		{StreamIndex: 1, LangISO2: "en", TrackRole: store.TrackRoleReference},
+	})
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("vault hook got %d tracks, want 2", len(captured))
+	}
+	byLang := make(map[string]StagedTrack, len(captured))
+	for _, track := range captured {
+		byLang[track.Language] = track
+	}
+	for _, want := range []struct {
+		lang string
+		role store.TrackRole
+	}{
+		{lang: "pl", role: store.TrackRoleArchival},
+		{lang: "en", role: store.TrackRoleReference},
+	} {
+		got, ok := byLang[want.lang]
+		if !ok {
+			t.Fatalf("no staged track for %s (got %v)", want.lang, captured)
+		}
+		if effective := got.Role.Effective(); effective != want.role {
+			t.Errorf("staged %s role = %q, want %q", want.lang, effective, want.role)
+		}
+		// P3 fills the provenance from the pre-encode probe; before that both
+		// fields are the zero value for every byte-copied track.
+		if got.SourceCodec != "" || got.SourceChannelCount != 0 {
+			t.Errorf("staged %s provenance = %q/%d, want zero before P3",
+				want.lang, got.SourceCodec, got.SourceChannelCount)
+		}
+	}
+}
+
 func TestExtractionFailsWithoutRecordedSelection(t *testing.T) {
 	h := newHarness(t)
 	donor := buildDonor(t, t.TempDir(), "Looks Like A Donor PL.DUB.mkv", "pol", "eng")

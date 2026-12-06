@@ -829,6 +829,62 @@ func TestApproveCarriesExplicitTrackIndexes(t *testing.T) {
 	}
 }
 
+// TestApproveRecordsTrackRoleForTargetReferenceAndShared pins that the role the
+// donor policy assigned at approval travels in the stored selection: a
+// target_languages entry is archival, a reference-only language is reference,
+// and a language in both lists is archival (the stronger role wins). A
+// reference track is never muxable, so it is archive-only by construction.
+func TestApproveRecordsTrackRoleForTargetReferenceAndShared(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		original   string
+		audioLangs string
+		stream     int
+		lang       string
+		wantRole   store.TrackRole
+		wantMux    bool
+	}{
+		{name: "target", original: "en", audioLangs: `["en"]`, stream: 1, lang: "pl",
+			wantRole: store.TrackRoleArchival, wantMux: true},
+		{name: "reference", original: "fr", audioLangs: `["pl"]`, stream: 2, lang: "en",
+			wantRole: store.TrackRoleReference, wantMux: false},
+		{name: "shared", original: "en", audioLangs: `["pl"]`, stream: 2, lang: "en",
+			wantRole: store.TrackRoleArchival, wantMux: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", tc.audioLangs)
+			// The seeded target is English-original; a reference-only language
+			// needs an original the policy's reference list does not share with
+			// its target list.
+			if tc.original != "en" {
+				if _, err := h.db.Exec(
+					`UPDATE arr_library_cache SET original_language_iso2 = ?
+					 WHERE id = (SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`,
+					tc.original, id); err != nil {
+					t.Fatalf("set original language: %v", err)
+				}
+			}
+			body := `{"tracks":[{"stream_index":` + itoa(int64(tc.stream)) +
+				`,"lang_iso2":"` + tc.lang + `"}]}`
+			rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve", body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("approve = %d, body %s", rec.Code, rec.Body.String())
+			}
+			got := h.selectedTracks(t, id)
+			if len(got) != 1 {
+				t.Fatalf("selection = %+v, want one entry", got)
+			}
+			if got[0].TrackRole != tc.wantRole {
+				t.Errorf("TrackRole = %q, want %q", got[0].TrackRole, tc.wantRole)
+			}
+			if got[0].Mux != tc.wantMux {
+				t.Errorf("Mux = %v, want %v", got[0].Mux, tc.wantMux)
+			}
+		})
+	}
+}
+
 // TestApproveNamesAnUntaggedTrack pins #197's first boundary: an untagged donor
 // track cannot be approved as "unknown"; the operator must name it, and naming it
 // records the probe's emptiness beside the choice and marks it confirmed.

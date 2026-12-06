@@ -306,6 +306,12 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "vault track not found")
 		return
 	}
+	// A reference-only row is a legal timing reference but never a mux source
+	// (ADR-0031): dubbing it means re-extracting the donor audio first.
+	if track.TrackRole.Effective() == store.TrackRoleReference {
+		writeError(w, http.StatusConflict, "vault track is reference-only and cannot be a mux source; re-extract the donor audio to dub it")
+		return
+	}
 	lib, ok, err := s.store.LibraryCacheJobTargetByID(r.Context(), req.TargetLibraryCacheID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the library target")

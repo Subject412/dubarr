@@ -22,6 +22,33 @@ type VaultMediaRecord struct {
 	FolderPath           string
 }
 
+// TrackRole is the one persisted role of an archived audio track (migration
+// 0019, ADR-0031). A shared language is archival (the stronger role wins);
+// reference means timing-only and is never a mux source. This package is the
+// single owner of the vocabulary: no other package re-declares the strings.
+type TrackRole string
+
+const (
+	TrackRoleArchival  TrackRole = "archival"
+	TrackRoleReference TrackRole = "reference"
+)
+
+// Effective maps the zero value to archival. Only an explicit "reference" means
+// reference: an absent JSON field or an unset request can never silently
+// compress a track, and a legacy row reads archival.
+func (r TrackRole) Effective() TrackRole {
+	if r == "" {
+		return TrackRoleArchival
+	}
+	return r
+}
+
+// Valid reports whether r is exactly one of the two persisted roles. The zero
+// value is not valid here; call Effective first to normalise it.
+func (r TrackRole) Valid() bool {
+	return r == TrackRoleArchival || r == TrackRoleReference
+}
+
 // VaultTrackRecord is one immutable archived .mka (schema table 7,
 // audio_tracks). SeasonNumber/EpisodeNumber are nil for movies. LangISO2 is the
 // filename suffix language, LangISO3 the ISO 639-2/B code when known.
@@ -57,6 +84,17 @@ type VaultTrackRecord struct {
 	// 0 means the track has no set: a pre-0017 legacy row or a detached
 	// duplicate, which is never a reference, reuse or upgrade target.
 	SetID int64
+	// TrackRole is the stored role (migration 0019). The zero value on a write
+	// means archival; the column is NOT NULL DEFAULT 'archival', so every read
+	// returns a role. A reference row is a legal timing reference and never a
+	// mux source.
+	TrackRole TrackRole
+	// SourceCodec/SourceChannelCount describe the lossless staged track a
+	// reference was encoded from. Both are empty for an archival row and for a
+	// reference kept lossless (the setting was off); source IS NULL with
+	// TrackRoleReference is the auditably "kept lossless" case.
+	SourceCodec        string
+	SourceChannelCount int
 }
 
 // EnsureVaultMedia returns the id of the vault_media row for the record,
@@ -151,6 +189,11 @@ var beforeMemberInsert func()
 // outside the index and skips the check, so old rows and tests stay insertable.
 // The archive writer always passes the set it created for the donor.
 func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64, error) {
+	role := t.TrackRole.Effective()
+	if !role.Valid() {
+		return 0, fmt.Errorf("store: vault track role %q is not %q or %q",
+			t.TrackRole, TrackRoleArchival, TrackRoleReference)
+	}
 	if t.SetID > 0 {
 		key := VaultSetMemberKey{
 			VaultMediaID:  t.VaultMediaID,
@@ -175,14 +218,15 @@ func (s *Store) RecordVaultTrack(ctx context.Context, t VaultTrackRecord) (int64
 		   (vault_media_id, season_number, episode_number, group_uuid, lang_iso2, lang_iso3,
 		    variant, is_original_lang, file_path, sha256, codec, channels, channel_count,
 		    bitrate_bps, sample_rate, source_fps, duration_ms, source_release_name, notes,
-		    import_queue_id, set_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    import_queue_id, set_id, track_role, source_codec, source_channel_count)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.VaultMediaID, t.SeasonNumber, t.EpisodeNumber, t.GroupUUID, t.LangISO2,
 		nullableText(t.LangISO3), t.Variant, t.IsOriginalLang, t.FilePath, t.SHA256,
 		t.Codec, t.Channels, t.ChannelCount, nullableInt(t.BitrateBPS),
 		nullableInt(t.SampleRate), t.SourceFPS, t.DurationMS,
 		nullableText(t.SourceReleaseName), nullableText(t.Notes),
-		nullableID(t.ImportQueueID), nullableID(t.SetID))
+		nullableID(t.ImportQueueID), nullableID(t.SetID), string(role),
+		nullableText(t.SourceCodec), nullableInt(t.SourceChannelCount))
 	if err != nil {
 		// The pre-check above lost a race: another writer claimed the key
 		// between the read and the insert. Re-read the owner so the caller
@@ -371,13 +415,16 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 		       COALESCE(bitrate_bps, 0), COALESCE(sample_rate, 0),
 		       COALESCE(source_fps, 0), COALESCE(duration_ms, 0),
 		       COALESCE(source_release_name, ''), COALESCE(notes, ''),
-		       COALESCE(import_queue_id, 0), COALESCE(set_id, 0)
+		       COALESCE(import_queue_id, 0), COALESCE(set_id, 0),
+		       COALESCE(track_role, 'archival'), COALESCE(source_codec, ''),
+		       COALESCE(source_channel_count, 0)
 		FROM audio_tracks WHERE id = ?`, id).
 		Scan(&rec.ID, &rec.VaultMediaID, &season, &episode, &rec.GroupUUID,
 			&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
 			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
 			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
-			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID)
+			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID,
+			&rec.TrackRole, &rec.SourceCodec, &rec.SourceChannelCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return VaultTrackRecord{}, false, nil
 	}

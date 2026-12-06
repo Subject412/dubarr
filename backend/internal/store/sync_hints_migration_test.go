@@ -131,13 +131,13 @@ func TestMigration0018RebuildsSyncJobsPreservingRows(t *testing.T) {
 	}
 
 	// The real runner, not the migration file by hand: 0018 is the only
-	// revision the baseline is missing.
+	// revision the baseline is missing (0019 rides along and advances the head).
 	version, err := migrate(db, embeddedMigrations)
 	if err != nil {
 		t.Fatalf("migrate 0018 onto the populated database: %v", err)
 	}
-	if version != 18 {
-		t.Fatalf("schema version = %d, want 18", version)
+	if version != 19 {
+		t.Fatalf("schema version = %d, want 19", version)
 	}
 
 	for _, status := range statuses {

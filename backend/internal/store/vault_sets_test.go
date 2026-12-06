@@ -1462,3 +1462,77 @@ func TestVaultSetConflictsAndLegacyRows(t *testing.T) {
 		t.Errorf("mixed_group conflict = %+v, want no track and no path", mixed)
 	}
 }
+
+// TestVaultSetMembersAndSiblingsCarryRole pins both shared member readers: a
+// reference member's role and provenance survive vaultMemberColumns and
+// SiblingVaultTracks. A reader that omits a column leaves the field zero and
+// silently defeats the mux guard.
+func TestVaultSetMembersAndSiblingsCarryRole(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	mediaID := newVaultMedia(t, st.DB, "Members", "/vault/Members")
+
+	set := mustCreateVaultSet(t, st, VaultSetCreate{
+		GroupUUID: "members-group", VaultMediaID: mediaID,
+	})
+	insert := func(lang, role string, sourceCodec string, sourceCount int) int64 {
+		t.Helper()
+		res, err := st.DB.Exec(`
+			INSERT INTO audio_tracks
+			    (vault_media_id, group_uuid, lang_iso2, variant, file_path, sha256,
+			     codec, channels, channel_count, set_id, track_role, source_codec,
+			     source_channel_count)
+			VALUES (?, 'members-group', ?, 'standard', ?, ?, 'opus', '2.0', 2, ?, ?, ?, ?)`,
+			mediaID, lang, "/vault/members."+lang+".mka", "sha-"+lang, set.ID,
+			role, nullableText(sourceCodec), nullableInt(sourceCount))
+		if err != nil {
+			t.Fatalf("insert %s member: %v", lang, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("member %s id: %v", lang, err)
+		}
+		return id
+	}
+	targetID := insert("pl", "archival", "", 0)
+	referenceID := insert("en", "reference", "pcm_s16le", 6)
+
+	members, err := st.VaultSetMembers(ctx, set.ID)
+	if err != nil {
+		t.Fatalf("VaultSetMembers: %v", err)
+	}
+	if len(members) != 2 {
+		t.Fatalf("members = %d, want 2", len(members))
+	}
+	byID := make(map[int64]VaultTrackRecord, len(members))
+	for _, member := range members {
+		byID[member.ID] = member
+	}
+	if got := byID[targetID]; got.TrackRole != TrackRoleArchival ||
+		got.SourceCodec != "" || got.SourceChannelCount != 0 {
+		t.Errorf("archival member = %q/%q/%d, want archival/empty",
+			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
+	}
+	if got := byID[referenceID]; got.TrackRole != TrackRoleReference ||
+		got.SourceCodec != "pcm_s16le" || got.SourceChannelCount != 6 {
+		t.Errorf("reference member = %q/%q/%d, want reference/pcm_s16le/6",
+			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
+	}
+
+	siblings, err := st.SiblingVaultTracks(ctx, set.ID, targetID)
+	if err != nil {
+		t.Fatalf("SiblingVaultTracks: %v", err)
+	}
+	if len(siblings) != 1 || siblings[0].ID != referenceID {
+		t.Fatalf("siblings = %+v, want just the reference member", siblings)
+	}
+	if got := siblings[0]; got.TrackRole != TrackRoleReference ||
+		got.SourceCodec != "pcm_s16le" || got.SourceChannelCount != 6 {
+		t.Errorf("sibling reference = %q/%q/%d, want reference/pcm_s16le/6",
+			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
+	}
+}

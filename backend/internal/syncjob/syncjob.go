@@ -182,6 +182,7 @@ type Service struct {
 //	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
 //	POST /api/sync/jobs/{id}/cancel  dismiss a job in review (200)
 //	GET  /api/sync/jobs/{id}/preview a scene manifest for a job in review
+//	POST /api/sync/jobs/{id}/preview/scene generate another candidate window
 //	GET  /api/sync/jobs/{id}/preview/{scene}/{file} a sample, byte-ranged
 //	GET  /api/history/extractions    terminal extraction rows, newest id first
 //	GET  /api/history/muxes          terminal mux rows, newest id first
@@ -216,6 +217,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/sync/jobs/{id}/hints", admin(svc.handleHints))
 	mux.Handle("POST /api/sync/jobs/{id}/cancel", admin(svc.handleCancel))
 	mux.Handle("GET /api/sync/jobs/{id}/preview", admin(svc.handlePreview))
+	mux.Handle("POST /api/sync/jobs/{id}/preview/scene", admin(svc.handlePreviewScene))
 	mux.Handle("GET /api/sync/jobs/{id}/preview/{scene}/{file}", admin(svc.handlePreviewMedia))
 	mux.Handle("GET /api/history/extractions", admin(svc.handleExtractionHistory))
 	mux.Handle("GET /api/history/muxes", admin(svc.handleMuxHistory))

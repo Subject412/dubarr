@@ -89,6 +89,7 @@ type tool struct {
 	calls     []string
 	streams   []string
 	onRun     func()
+	fail      func(args []string) error
 	pcm       []byte
 	streamErr string
 }
@@ -97,9 +98,15 @@ func (f *tool) run(_ context.Context, name string, args ...string) ([]byte, erro
 	f.mu.Lock()
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
 	hook := f.onRun
+	fail := f.fail
 	f.mu.Unlock()
 	if hook != nil {
 		hook()
+	}
+	if fail != nil {
+		if err := fail(args); err != nil {
+			return nil, err
+		}
 	}
 	if len(args) == 0 {
 		return nil, errors.New("ffmpeg called without arguments")
@@ -251,6 +258,48 @@ func (h *harness) generate() *Manifest {
 	mf, err := h.manager.Manifest(testJobID, 0)
 	if err != nil {
 		h.t.Fatalf("Manifest: %v", err)
+	}
+	return mf
+}
+
+// newSceneHarness is a film with two separated active stretches, so "try
+// another scene" has a second ranked window. The second pick starts inside the
+// first 190 s, which also exercises the donor-lead clamp.
+func newSceneHarness(t *testing.T) *harness {
+	h := newHarness(t)
+	h.seconds = 1400
+	h.tool.pcm = pcmStream(1400, ActivitySampleRate, func(s int) float64 {
+		switch {
+		case s >= 100 && s < 160, s >= 700 && s < 900:
+			return 0.3
+		default:
+			return 0.002
+		}
+	})
+	return h
+}
+
+// failSceneOutput makes encodes of one scene's video fail with message.
+func (h *harness) failSceneOutput(scene int, message string) {
+	suffix := filepath.Join("scene"+strconv.Itoa(scene), videoName)
+	h.tool.fail = func(args []string) error {
+		if len(args) > 0 && strings.HasSuffix(args[len(args)-1], suffix) {
+			return errors.New(message)
+		}
+		return nil
+	}
+}
+
+func (h *harness) generateScene(scene int) *Manifest {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := h.manager.GenerateScene(ctx, testJobID, scene); err != nil {
+		h.t.Fatalf("GenerateScene(%d): %v", scene, err)
+	}
+	mf, err := h.manager.Manifest(testJobID, scene)
+	if err != nil {
+		h.t.Fatalf("Manifest(%d): %v", scene, err)
 	}
 	return mf
 }
@@ -414,6 +463,326 @@ func TestGenerateIsIdempotent(t *testing.T) {
 	if got := strings.Count(strings.Join(calls, "\n"), "libx264"); got != 1 {
 		t.Errorf("video encodes = %d, want 1", got)
 	}
+}
+
+// TestGenerateSceneUsesTheChosenWindow is the "try another scene" contract:
+// the second ranked window is encoded under scene1/ with the same video, audio
+// and donor-lead rules, the report projection is preserved, and the activity
+// scan is not run again because scene 0 already published the ranking.
+func TestGenerateSceneUsesTheChosenWindow(t *testing.T) {
+	h := newSceneHarness(t)
+	first := h.generate()
+	if len(first.Scenes) < 2 {
+		t.Fatalf("scenes = %+v, want at least two to switch to", first.Scenes)
+	}
+	_, streamsBefore := h.tool.snapshot()
+
+	second := h.generateScene(1)
+
+	if second.Scene != 1 || second.WindowStartMS != first.Scenes[1].StartMS {
+		t.Errorf("scene = %d start = %d, want scene 1 at %d",
+			second.Scene, second.WindowStartMS, first.Scenes[1].StartMS)
+	}
+	if second.WindowLenMS != first.WindowLenMS || second.FilmDurationMS != first.FilmDurationMS {
+		t.Errorf("window/film = %d/%d, want scene 0's %d/%d",
+			second.WindowLenMS, second.FilmDurationMS, first.WindowLenMS, first.FilmDurationMS)
+	}
+	if second.EngineOffsetMS != first.EngineOffsetMS || len(second.Checkpoints) != len(first.Checkpoints) {
+		t.Errorf("offset/checkpoints = %d/%d, want scene 0's %d/%d",
+			second.EngineOffsetMS, len(second.Checkpoints), first.EngineOffsetMS, len(first.Checkpoints))
+	}
+	if len(second.Errors) != len(first.Errors) {
+		t.Errorf("errors = %v, want scene 0's %v", second.Errors, first.Errors)
+	}
+	if got, want := second.Video.URL, "/api/sync/jobs/42/preview/1/video.mp4"; got != want {
+		t.Errorf("video url = %q, want %q", got, want)
+	}
+
+	lead := second.WindowStartMS
+	if lead > 190_000 {
+		lead = 190_000
+	}
+	if second.DonorLeadMS != lead {
+		t.Errorf("donor lead = %d ms, want %d", second.DonorLeadMS, lead)
+	}
+	if second.DonorLenMS != second.WindowLenMS+lead+190_000 {
+		t.Errorf("donor extent = %d ms, want window + lead + margin", second.DonorLenMS)
+	}
+	if len(second.TargetTracks) != len(first.TargetTracks) || len(second.DonorTracks) != len(first.DonorTracks) {
+		t.Fatalf("tracks = %d/%d, want scene 0's %d/%d",
+			len(second.TargetTracks), len(second.DonorTracks), len(first.TargetTracks), len(first.DonorTracks))
+	}
+	for _, track := range second.TargetTracks {
+		if !strings.Contains(track.URL, "/preview/1/") {
+			t.Errorf("target url = %q, want a scene 1 sample", track.URL)
+		}
+	}
+	for i, donor := range second.DonorTracks {
+		if !strings.Contains(donor.URL, "/preview/1/") {
+			t.Errorf("donor url = %q, want a scene 1 sample", donor.URL)
+		}
+		if donor.LenMS != first.DonorTracks[i].LenMS {
+			t.Errorf("donor %d len = %d ms, want scene 0's %d (same file extent)", donor.TrackID, donor.LenMS, first.DonorTracks[i].LenMS)
+		}
+	}
+
+	calls, streams := h.tool.snapshot()
+	startSec := seconds(float64(second.WindowStartMS) / 1000)
+	video := findCall(calls, "scene1/video.mp4")
+	if video == "" {
+		t.Fatal("no scene1 video encode")
+	}
+	for _, want := range []string{"-ss " + startSec, "-t 360.000", "-i " + h.target, "-map 0:V:0"} {
+		if !strings.Contains(video, want) {
+			t.Errorf("scene1 video argv missing %q:\n%s", want, video)
+		}
+	}
+	donor := findCall(calls, "scene1/donor-8.m4a")
+	if donor == "" {
+		t.Fatal("no scene1 donor encode")
+	}
+	sampleStart := seconds(float64(second.WindowStartMS-second.DonorLeadMS) / 1000)
+	if !strings.Contains(donor, "-ss "+sampleStart) {
+		t.Errorf("scene1 donor argv missing the adjusted lead -ss %s:\n%s", sampleStart, donor)
+	}
+	if want := seconds(float64(second.DonorLenMS) / 1000); !strings.Contains(donor, "-t "+want) {
+		t.Errorf("scene1 donor argv missing -t %s:\n%s", want, donor)
+	}
+	if len(streams) != len(streamsBefore) {
+		t.Errorf("activity decodes = %d, want %d: the published ranking should be reused", len(streams), len(streamsBefore))
+	}
+}
+
+// TestGenerateSceneIndexBounds: an index past the published scene list is
+// refused and leaves no directory behind.
+func TestGenerateSceneIndexBounds(t *testing.T) {
+	h := newHarness(t)
+	first := h.generate()
+	beyond := len(first.Scenes)
+
+	err := h.manager.GenerateScene(context.Background(), testJobID, beyond)
+	if !errors.Is(err, ErrSceneNotFound) {
+		t.Fatalf("GenerateScene(%d) error = %v, want ErrSceneNotFound", beyond, err)
+	}
+	if _, err := h.manager.Manifest(testJobID, beyond); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Manifest(%d) error = %v, want fs.ErrNotExist", beyond, err)
+	}
+	sceneDir := filepath.Join(h.manager.jobDir(testJobID), "scene"+strconv.Itoa(beyond))
+	if _, err := os.Stat(sceneDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("scene directory exists for an out-of-range index: %v", err)
+	}
+}
+
+// TestConcurrentSceneRequestsGenerateOnce: repeated requests for the same
+// window queue one generation on Run's single worker — including a request that
+// arrives while Run is inside the scene-1 encode.
+func TestConcurrentSceneRequestsGenerateOnce(t *testing.T) {
+	h := newSceneHarness(t)
+	first := h.generate()
+	if len(first.Scenes) < 2 {
+		t.Fatalf("scenes = %+v, want at least two to switch to", first.Scenes)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	h.tool.onRun = func() {
+		startedOnce.Do(func() { close(started) })
+		<-release
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.manager.EnsureScene(ctx, testJobID, 1)
+	h.manager.EnsureScene(ctx, testJobID, 1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.manager.Run(ctx)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scene 1 never started generating")
+	}
+
+	if got := h.manager.SceneState(testJobID, 1); got != StateGenerating {
+		t.Errorf("scene 1 state while encoding = %q, want generating", got)
+	}
+	h.manager.EnsureScene(ctx, testJobID, 1)
+
+	releaseAll()
+	waitForManifest(t, h.manager, testJobID, 1)
+	calls, _ := h.tool.snapshot()
+	if got := strings.Count(strings.Join(calls, "\n"), "scene1/video.mp4"); got != 1 {
+		t.Errorf("scene1 video encodes = %d, want 1", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop on context cancellation")
+	}
+}
+
+// TestSceneStatesAreIndependentWhileGenerating: a queued scene is generating
+// before Run starts it, and while scene 1 encodes the job and scene 0 stay
+// ready with their manifest servable.
+func TestSceneStatesAreIndependentWhileGenerating(t *testing.T) {
+	h := newSceneHarness(t)
+	first := h.generate()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce, releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	h.tool.onRun = func() {
+		startedOnce.Do(func() { close(started) })
+		<-release
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.manager.EnsureScene(ctx, testJobID, 1)
+	if got := h.manager.SceneState(testJobID, 1); got != StateGenerating {
+		t.Errorf("queued scene 1 state = %q, want generating before Run", got)
+	}
+	if got := h.manager.State(testJobID); got != StateReady {
+		t.Errorf("job state with a queued scene 1 = %q, want ready", got)
+	}
+
+	go h.manager.Run(ctx)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scene 1 never started generating")
+	}
+
+	if got := h.manager.State(testJobID); got != StateReady {
+		t.Errorf("job state while scene 1 encodes = %q, want ready", got)
+	}
+	if got := h.manager.SceneState(testJobID, 0); got != StateReady {
+		t.Errorf("scene 0 state while scene 1 encodes = %q, want ready", got)
+	}
+	if got := h.manager.SceneState(testJobID, 1); got != StateGenerating {
+		t.Errorf("scene 1 state while encoding = %q, want generating", got)
+	}
+	mf, err := h.manager.Manifest(testJobID, 0)
+	if err != nil {
+		t.Fatalf("scene 0 manifest while scene 1 encodes: %v", err)
+	}
+	if mf.WindowStartMS != first.WindowStartMS {
+		t.Errorf("scene 0 start = %d ms, want %d", mf.WindowStartMS, first.WindowStartMS)
+	}
+
+	releaseAll()
+	waitForManifest(t, h.manager, testJobID, 1)
+	if got := h.manager.SceneState(testJobID, 1); got != StateReady {
+		t.Errorf("scene 1 state after publishing = %q, want ready", got)
+	}
+	if got := h.manager.State(testJobID); got != StateReady {
+		t.Errorf("job state after publishing scene 1 = %q, want ready", got)
+	}
+}
+
+// TestSceneFailureLeavesSceneZeroServable: a failed scene 1 records its own
+// sentence inside scene1/, and leaves scene 0's manifest and sample untouched.
+func TestSceneFailureLeavesSceneZeroServable(t *testing.T) {
+	h := newSceneHarness(t)
+	first := h.generate()
+	scene0Video := filepath.Join(h.manager.jobDir(testJobID), "scene0", videoName)
+	before, err := os.ReadFile(scene0Video)
+	if err != nil {
+		t.Fatalf("read scene 0 video: %v", err)
+	}
+
+	h.failSceneOutput(1, "encoder exploded")
+	err = h.manager.GenerateScene(context.Background(), testJobID, 1)
+	if err == nil || !strings.Contains(err.Error(), "encoder exploded") {
+		t.Fatalf("GenerateScene(1) error = %v, want the injected failure", err)
+	}
+
+	if got := h.manager.SceneState(testJobID, 1); got != StateFailed {
+		t.Errorf("scene 1 state = %q, want failed", got)
+	}
+	if got := h.manager.SceneFailure(testJobID, 1); !strings.Contains(got, "encoder exploded") {
+		t.Errorf("scene 1 failure = %q, want the encoder sentence", got)
+	}
+	if got := h.manager.State(testJobID); got != StateReady {
+		t.Errorf("job state after a scene-1 failure = %q, want ready", got)
+	}
+	if got := h.manager.SceneState(testJobID, 0); got != StateReady {
+		t.Errorf("scene 0 state after a scene-1 failure = %q, want ready", got)
+	}
+	mf, err := h.manager.Manifest(testJobID, 0)
+	if err != nil || mf.WindowStartMS != first.WindowStartMS {
+		t.Errorf("scene 0 manifest after a scene-1 failure = %+v (%v)", mf, err)
+	}
+	after, err := os.ReadFile(scene0Video)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Errorf("scene 0 video changed (%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.manager.jobDir(testJobID), errorFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("scene-1 failure wrote the job-level error file: %v", err)
+	}
+	if _, err := os.Stat(h.manager.errorPath(testJobID, 1)); err != nil {
+		t.Errorf("scene-1 error file missing: %v", err)
+	}
+
+	// A successful retry clears only scene 1's sentence.
+	h.tool.fail = nil
+	h.generateScene(1)
+	if got := h.manager.SceneState(testJobID, 1); got != StateReady {
+		t.Errorf("scene 1 state after retry = %q, want ready", got)
+	}
+	if got := h.manager.SceneFailure(testJobID, 1); got != "" {
+		t.Errorf("scene 1 failure after retry = %q, want empty", got)
+	}
+	if got := h.manager.SceneState(testJobID, 0); got != StateReady {
+		t.Errorf("scene 0 state after a scene-1 retry = %q, want ready", got)
+	}
+}
+
+// TestSceneSuccessKeepsAnUnrelatedSceneFailure: a scene-1 success must not clear
+// scene 0's job-level failure sentence.
+func TestSceneSuccessKeepsAnUnrelatedSceneFailure(t *testing.T) {
+	h := newSceneHarness(t)
+	h.failSceneOutput(0, "encoder exploded")
+	if err := h.manager.Generate(context.Background(), testJobID); err == nil {
+		t.Fatal("Generate succeeded, want the injected scene-0 failure")
+	}
+	if got := h.manager.SceneState(testJobID, 0); got != StateFailed {
+		t.Fatalf("scene 0 state = %q, want failed", got)
+	}
+
+	// No scene-0 manifest exists, so scene 1's ranking is measured on demand.
+	h.tool.fail = nil
+	h.generateScene(1)
+	if got := h.manager.SceneState(testJobID, 1); got != StateReady {
+		t.Errorf("scene 1 state = %q, want ready", got)
+	}
+	if got := h.manager.SceneState(testJobID, 0); got != StateFailed {
+		t.Errorf("scene 0 state = %q, want failed: a scene-1 success cleared it", got)
+	}
+	if got := h.manager.SceneFailure(testJobID, 0); !strings.Contains(got, "encoder exploded") {
+		t.Errorf("scene 0 failure = %q, want the encoder sentence", got)
+	}
+}
+
+func waitForManifest(t *testing.T, m *Manager, jobID int64, scene int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := m.Manifest(jobID, scene); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("scene %d was never published", scene)
 }
 
 // TestMissingDonorMemberIsRecorded: one unreadable set member must not stop the

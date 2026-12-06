@@ -10,9 +10,11 @@
 // shift the donor without running off the sample.
 //
 // Preview state is not a lifecycle status and is not persisted: it is derived
-// from the cache. A lock file means generating, preview-<scene>.json means
-// ready, error.txt means failed, and no directory means none. Deletion is
-// always safe; everything here is disposable.
+// from the cache, per scene. preview-<scene>.json means ready, a live lock that
+// names the scene means generating, scene<N>/error.txt (error.txt for scene 0)
+// means failed, and no trace means none. The job-level state is scene 0's, so a
+// later scene can encode without hiding the default sample. Deletion is always
+// safe; everything here is disposable.
 package preview
 
 import (
@@ -79,6 +81,9 @@ var (
 	// ErrNotReviewable reports a job that is not in needs_review. Generating
 	// samples for any other state would outlive the surface that uses them.
 	ErrNotReviewable = errors.New("preview: job is not in needs_review")
+	// ErrSceneNotFound reports a scene index outside the ranked candidate list
+	// the published manifest carries.
+	ErrSceneNotFound = errors.New("preview: scene is not in the preview")
 	// ErrNoAudio reports a target with no audio stream to sample or score.
 	ErrNoAudio = errors.New("preview: target has no audio streams")
 	// ErrNoVaultSet reports a target track whose set is absent, legacy or not
@@ -173,8 +178,8 @@ type Manager struct {
 	genMu sync.Mutex
 
 	mu      sync.Mutex
-	pending map[int64]struct{}
-	order   []int64
+	pending map[queueKey]struct{}
+	order   []queueKey
 	wake    chan struct{}
 }
 
@@ -197,7 +202,7 @@ func New(deps Dependencies) (*Manager, error) {
 		stream:   deps.Stream,
 		logger:   deps.Logger,
 		timeout:  deps.Timeout,
-		pending:  make(map[int64]struct{}),
+		pending:  make(map[queueKey]struct{}),
 		wake:     make(chan struct{}, 1),
 
 		maxTotalBytes:  deps.MaxTotalBytes,
@@ -315,19 +320,42 @@ type Manifest struct {
 	Errors []string `json:"errors,omitempty"`
 }
 
+// queueKey is one queued generation: a job and the scene of its preview. Scene
+// 0 is the activity pick; every other scene is one of the manifest's candidates.
+type queueKey struct {
+	jobID int64
+	scene int
+}
+
 // Generate produces scene 0 synchronously. It is idempotent: a ready job is a
 // no-op. A failure leaves error.txt (and no manifest) and returns the error;
 // a job that is not in needs_review gets no directory at all.
 func (m *Manager) Generate(ctx context.Context, jobID int64) error {
+	return m.generate(ctx, jobID, 0)
+}
+
+// GenerateScene produces one candidate window synchronously. Scene 0 is the
+// activity pick; any larger index is the published manifest's scenes[index],
+// re-encoded under scene<index>/ from its own start with the same video, audio
+// and donor-lead rules. Per-donor extents, the report's checkpoints and donor
+// errors are preserved. It is idempotent per (job, scene).
+func (m *Manager) GenerateScene(ctx context.Context, jobID int64, scene int) error {
+	return m.generate(ctx, jobID, scene)
+}
+
+func (m *Manager) generate(ctx context.Context, jobID int64, scene int) error {
 	if jobID <= 0 {
 		return fmt.Errorf("%w: %d", ErrJobNotFound, jobID)
 	}
-	if m.State(jobID) == StateReady {
+	if scene < 0 {
+		return fmt.Errorf("%w: job %d scene %d", ErrSceneNotFound, jobID, scene)
+	}
+	if m.sceneReady(jobID, scene) {
 		return nil
 	}
 	m.genMu.Lock()
 	defer m.genMu.Unlock()
-	if m.State(jobID) == StateReady {
+	if m.sceneReady(jobID, scene) {
 		return nil
 	}
 
@@ -344,17 +372,24 @@ func (m *Manager) Generate(ctx context.Context, jobID int64) error {
 	if rec.Status != store.SyncJobNeedsReview {
 		return fmt.Errorf("%w: job %d is %s", ErrNotReviewable, jobID, rec.Status)
 	}
+	if scene > 0 {
+		// The ranking is published by scene 0. Reusing it means the window a
+		// bench selected is exactly the one generated, at no extra decode.
+		if first, err := m.Manifest(jobID, 0); err == nil && scene >= len(first.Scenes) {
+			return fmt.Errorf("%w: job %d scene %d of %d", ErrSceneNotFound, jobID, scene, len(first.Scenes))
+		}
+	}
 
 	dir := m.jobDir(jobID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("preview: create cache directory: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, lockFile), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, lockFile), []byte(lockPayload(scene)), 0o600); err != nil {
 		return fmt.Errorf("preview: write lock: %w", err)
 	}
 	defer func() { _ = os.Remove(filepath.Join(dir, lockFile)) }()
 
-	mf, err := m.build(ctx, rec)
+	mf, err := m.build(ctx, rec, scene)
 	if err == nil {
 		// The job may have left review while the sample encoded. Its preview
 		// would be orphaned immediately, so it is not published.
@@ -369,33 +404,55 @@ func (m *Manager) Generate(ctx context.Context, jobID int64) error {
 		err = writeManifest(dir, mf)
 	}
 	if err != nil {
-		_ = os.Remove(filepath.Join(dir, m.manifestName(0)))
-		if writeErr := os.WriteFile(filepath.Join(dir, errorFile), []byte(err.Error()+"\n"), 0o600); writeErr != nil {
-			m.logf("preview: job %d: write error.txt: %v", jobID, writeErr)
+		_ = os.Remove(filepath.Join(dir, m.manifestName(scene)))
+		// The failure belongs to this scene. Scene 0's sentence is the job's
+		// own error.txt; a later scene records scene<N>/error.txt, so a retry
+		// or a success of another scene cannot clear it.
+		errorPath := m.errorPath(jobID, scene)
+		if scene > 0 {
+			_ = os.MkdirAll(filepath.Dir(errorPath), 0o700)
+		}
+		if writeErr := os.WriteFile(errorPath, []byte(err.Error()+"\n"), 0o600); writeErr != nil {
+			m.logf("preview: job %d scene %d: write error: %v", jobID, scene, writeErr)
 		}
 		return err
 	}
-	_ = os.Remove(filepath.Join(dir, errorFile))
+	_ = os.Remove(m.errorPath(jobID, scene))
 	return nil
 }
 
-// Ensure queues one asynchronous generation. It is idempotent and never
-// blocks: a ready job, a job already queued, and a job already being generated
-// are all skipped. Run drains the queue.
+// lockPayload is what a generation writes to lockFile: the pid and the scene it
+// is encoding, so a reader can attribute a live lock to a scene.
+func lockPayload(scene int) string {
+	return strconv.Itoa(os.Getpid()) + ":" + strconv.Itoa(scene)
+}
+
+// Ensure queues one asynchronous generation of scene 0. It is idempotent and
+// never blocks: a ready job, a job already queued, and a job already being
+// generated are all skipped. Run drains the queue.
 func (m *Manager) Ensure(ctx context.Context, jobID int64) {
-	if jobID <= 0 || ctx.Err() != nil {
+	m.EnsureScene(ctx, jobID, 0)
+}
+
+// EnsureScene queues one asynchronous generation of a scene on the same single
+// worker as Ensure. It is idempotent per (job, scene): a scene already
+// published, already queued, or still being generated is skipped, so the live
+// generation holds the scene's work to one pass.
+func (m *Manager) EnsureScene(ctx context.Context, jobID int64, scene int) {
+	if jobID <= 0 || scene < 0 || ctx.Err() != nil {
 		return
 	}
-	if m.State(jobID) == StateReady {
+	if m.sceneReady(jobID, scene) {
 		return
 	}
+	key := queueKey{jobID: jobID, scene: scene}
 	m.mu.Lock()
-	if _, ok := m.pending[jobID]; ok {
+	if _, ok := m.pending[key]; ok {
 		m.mu.Unlock()
 		return
 	}
-	m.pending[jobID] = struct{}{}
-	m.order = append(m.order, jobID)
+	m.pending[key] = struct{}{}
+	m.order = append(m.order, key)
 	m.mu.Unlock()
 	select {
 	case m.wake <- struct{}{}:
@@ -406,7 +463,7 @@ func (m *Manager) Ensure(ctx context.Context, jobID int64) {
 // Run is the single generation worker. It returns when ctx is done.
 func (m *Manager) Run(ctx context.Context) {
 	for {
-		id, ok := m.next()
+		key, ok := m.next()
 		if !ok {
 			select {
 			case <-ctx.Done():
@@ -418,40 +475,46 @@ func (m *Manager) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := m.Generate(ctx, id); err != nil && !errors.Is(err, ErrNotReviewable) {
-			m.logf("preview: job %d: %v", id, err)
+		if err := m.generate(ctx, key.jobID, key.scene); err != nil && !errors.Is(err, ErrNotReviewable) {
+			m.logf("preview: job %d scene %d: %v", key.jobID, key.scene, err)
 		}
 		m.mu.Lock()
-		delete(m.pending, id)
+		delete(m.pending, key)
 		m.mu.Unlock()
 	}
 }
 
-func (m *Manager) next() (int64, bool) {
+func (m *Manager) next() (queueKey, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.order) == 0 {
-		return 0, false
+		return queueKey{}, false
 	}
-	id := m.order[0]
+	key := m.order[0]
 	m.order = m.order[1:]
-	return id, true
+	return key, true
 }
 
-// Delete removes a job's cache directory. It is idempotent and also drops a
-// queued generation, so a job that left review does not regenerate itself.
+// Delete removes a job's cache directory. It is idempotent and also drops every
+// queued generation of the job, so a job that left review does not regenerate
+// itself.
 func (m *Manager) Delete(jobID int64) error {
 	if jobID <= 0 {
 		return nil
 	}
 	m.mu.Lock()
-	delete(m.pending, jobID)
-	for i, id := range m.order {
-		if id == jobID {
-			m.order = append(m.order[:i], m.order[i+1:]...)
-			break
+	for key := range m.pending {
+		if key.jobID == jobID {
+			delete(m.pending, key)
 		}
 	}
+	kept := m.order[:0]
+	for _, key := range m.order {
+		if key.jobID != jobID {
+			kept = append(kept, key)
+		}
+	}
+	m.order = kept
 	m.mu.Unlock()
 	unlock := m.lockJob(jobID)
 	defer unlock()
@@ -505,35 +568,106 @@ func (m *Manager) lockJob(jobID int64) func() {
 	}
 }
 
-// lockLive reports whether dir carries a generation lock written within the
-// lock max age. A lock is written once at the start of Generate, so an old
-// lock is a process that died mid-encode.
-func (m *Manager) lockLive(dir string, now time.Time) bool {
+// liveLock returns the scene a live generation lock names. ok is false when the
+// lock is absent or older than the max age: a lock is written once at the start
+// of generate, so an old one is a process that died mid-encode.
+func (m *Manager) liveLock(dir string, now time.Time) (int, bool) {
 	info, err := os.Stat(filepath.Join(dir, lockFile))
 	if err != nil {
-		return false
+		return 0, false
 	}
-	return now.Sub(info.ModTime()) < m.lockMaxAge
+	if now.Sub(info.ModTime()) >= m.lockMaxAge {
+		return 0, false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, lockFile))
+	if err != nil {
+		return 0, false
+	}
+	return lockScene(data), true
 }
 
-// State derives the preview state from the cache. A lock older than the max
-// age is a crash leftover, not a running generation, so the manifest or error
-// file decides and the bench may regenerate.
+// lockLive reports whether dir carries a live generation lock of any scene.
+func (m *Manager) lockLive(dir string, now time.Time) bool {
+	_, live := m.liveLock(dir, now)
+	return live
+}
+
+// lockScene reads the scene out of a lock payload. A bare pid — the payload
+// written before scenes had their own generations — was always scene 0.
+func lockScene(data []byte) int {
+	text := strings.TrimSpace(string(data))
+	if i := strings.LastIndexByte(text, ':'); i >= 0 {
+		if scene, err := strconv.Atoi(text[i+1:]); err == nil && scene >= 0 {
+			return scene
+		}
+	}
+	return 0
+}
+
+// State is the job-level preview state the queue row polls. It reports scene 0,
+// the default bench sample: once preview-0.json exists the job is ready even
+// while another scene encodes, because the default sample is still playable.
 func (m *Manager) State(jobID int64) PreviewState {
 	if jobID <= 0 {
 		return StateNone
 	}
-	dir := m.jobDir(jobID)
-	if m.lockLive(dir, time.Now()) {
-		return StateGenerating
-	}
-	if fileExists(m.manifestPath(jobID, 0)) {
+	if m.sceneReady(jobID, 0) {
 		return StateReady
 	}
-	if fileExists(filepath.Join(dir, errorFile)) {
+	if _, live := m.liveLock(m.jobDir(jobID), time.Now()); live {
+		return StateGenerating
+	}
+	if fileExists(m.errorPath(jobID, 0)) {
 		return StateFailed
 	}
 	return StateNone
+}
+
+// SceneState is one scene's cache state: ready when preview-<scene>.json
+// exists, generating when the live lock names the scene or the scene is queued,
+// failed when its own error file exists, and none otherwise. An older lock is a
+// crash leftover, so the manifest or error file decides.
+func (m *Manager) SceneState(jobID int64, scene int) PreviewState {
+	if jobID <= 0 || scene < 0 {
+		return StateNone
+	}
+	if m.sceneReady(jobID, scene) {
+		return StateReady
+	}
+	if held, live := m.liveLock(m.jobDir(jobID), time.Now()); live && held == scene {
+		return StateGenerating
+	}
+	if m.sceneQueued(jobID, scene) {
+		return StateGenerating
+	}
+	if fileExists(m.errorPath(jobID, scene)) {
+		return StateFailed
+	}
+	return StateNone
+}
+
+// sceneQueued reports whether a generation for (job, scene) is waiting on Run
+// or is inside it: Run keeps the key pending until the encode returns.
+func (m *Manager) sceneQueued(jobID int64, scene int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.pending[queueKey{jobID: jobID, scene: scene}]
+	return ok
+}
+
+// errorPath is where a scene's failure sentence is recorded. Scene 0's is the
+// job's own error.txt; a later scene owns scene<N>/error.txt, so publishing it
+// cannot clear or overwrite the default scene's failure.
+func (m *Manager) errorPath(jobID int64, scene int) string {
+	if scene <= 0 {
+		return filepath.Join(m.jobDir(jobID), errorFile)
+	}
+	return filepath.Join(m.jobDir(jobID), "scene"+strconv.Itoa(scene), errorFile)
+}
+
+// sceneReady reports whether one scene's manifest has been published.
+func (m *Manager) sceneReady(jobID int64, scene int) bool {
+	return fileExists(m.manifestPath(jobID, scene))
 }
 
 // Manifest reads one scene's manifest.
@@ -552,9 +686,48 @@ func (m *Manager) Manifest(jobID int64, scene int) (*Manifest, error) {
 	return &mf, nil
 }
 
-// build resolves the job's reference set, picks the window, encodes the
-// samples and returns the manifest. It owns every write under scene0/.
-func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord) (*Manifest, error) {
+// inputs is one job's resolved reference set: the target file, the target
+// vault track and its active set's siblings, the target's probed streams, and
+// the vault root a stored track path resolves against.
+type inputs struct {
+	targetPath string
+	lib        store.LibraryCacheJobTarget
+	track      store.VaultTrackRecord
+	siblings   []store.VaultTrackRecord
+	info       probe.MediaInfo
+	vaultDir   string
+}
+
+// windowPlan is the ranked candidate list and timeline every generation of one
+// job shares.
+type windowPlan struct {
+	scenes      []Scene
+	windowMS    int64
+	filmMS      int64
+	lowActivity bool
+}
+
+// build renders one scene: resolve the reference set, obtain the window plan,
+// and encode the requested candidate under scene<scene>/.
+func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord, scene int) (*Manifest, error) {
+	in, err := m.resolveInputs(ctx, rec)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := m.planFor(ctx, rec, in, scene)
+	if err != nil {
+		return nil, err
+	}
+	if scene >= len(plan.scenes) {
+		return nil, fmt.Errorf("%w: job %d scene %d of %d", ErrSceneNotFound, rec.ID, scene, len(plan.scenes))
+	}
+	return m.render(ctx, rec, in, plan, scene, plan.scenes[scene].StartMS)
+}
+
+// resolveInputs reads the job row's target track, its active set and members,
+// the arr target and the probed target streams. Both scene 0 and a later scene
+// need it, and it never depends on which window was chosen.
+func (m *Manager) resolveInputs(ctx context.Context, rec store.SyncJobRecord) (*inputs, error) {
 	lib, ok, err := m.store.LibraryCacheJobTargetByID(ctx, rec.TargetLibraryCacheID)
 	if err != nil {
 		return nil, fmt.Errorf("preview: read library target: %w", err)
@@ -600,8 +773,39 @@ func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord) (*Manifest
 		return nil, ErrNoAudio
 	}
 
-	activity := chooseActivityTrack(info.Tracks, lib.OriginalLanguageISO2)
-	rms, err := m.scanActivity(ctx, targetPath, activity)
+	return &inputs{
+		targetPath: targetPath,
+		lib:        lib,
+		track:      track,
+		siblings:   siblings,
+		info:       info,
+		vaultDir:   m.vaultDir(ctx),
+	}, nil
+}
+
+// planFor returns the window plan for a scene. A later scene reuses the
+// published scene 0 ranking, so the window the bench selected is exactly the
+// one generated and the activity decode runs once. Scene 0 — and a later scene
+// asked for before the first manifest exists — measures the film.
+func (m *Manager) planFor(ctx context.Context, rec store.SyncJobRecord, in *inputs, scene int) (*windowPlan, error) {
+	if scene > 0 {
+		if first, err := m.Manifest(rec.ID, 0); err == nil {
+			return &windowPlan{
+				scenes:      first.Scenes,
+				windowMS:    first.WindowLenMS,
+				filmMS:      first.FilmDurationMS,
+				lowActivity: first.LowActivity,
+			}, nil
+		}
+	}
+	return m.measurePlan(ctx, in)
+}
+
+// measurePlan scores the target's original-language audio and ranks the
+// candidate windows.
+func (m *Manager) measurePlan(ctx context.Context, in *inputs) (*windowPlan, error) {
+	activity := chooseActivityTrack(in.info.Tracks, in.lib.OriginalLanguageISO2)
+	rms, err := m.scanActivity(ctx, in.targetPath, activity)
 	if err != nil {
 		return nil, err
 	}
@@ -612,19 +816,28 @@ func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord) (*Manifest
 	if len(scenes) == 0 {
 		return nil, ErrNoAudio
 	}
-	startMS := scenes[0].StartMS
 	windowSec := WindowSec
 	if len(rms) < windowSec {
 		windowSec = len(rms)
 	}
-	windowMS := int64(windowSec) * 1000
-	filmMS := info.Duration.Milliseconds()
+	filmMS := in.info.Duration.Milliseconds()
 	if filmMS <= 0 {
 		filmMS = int64(len(rms)) * 1000
 	}
+	return &windowPlan{
+		scenes:      scenes,
+		windowMS:    int64(windowSec) * 1000,
+		filmMS:      filmMS,
+		lowActivity: lowActivity,
+	}, nil
+}
 
+// render encodes one window under scene<scene>/ and returns its manifest. It
+// owns every write under that directory; the video, every target stream and
+// every donor sample share the same start and length rules as scene 0.
+func (m *Manager) render(ctx context.Context, rec store.SyncJobRecord, in *inputs, plan *windowPlan, scene int, startMS int64) (*Manifest, error) {
 	dir := m.jobDir(rec.ID)
-	sceneDir := filepath.Join(dir, "scene"+strconv.Itoa(0))
+	sceneDir := filepath.Join(dir, "scene"+strconv.Itoa(scene))
 	if err := os.RemoveAll(sceneDir); err != nil {
 		return nil, fmt.Errorf("preview: reset scene directory: %w", err)
 	}
@@ -633,7 +846,7 @@ func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord) (*Manifest
 	}
 
 	startSec := float64(startMS) / 1000
-	lenSec := float64(windowMS) / 1000
+	lenSec := float64(plan.windowMS) / 1000
 	leadMS := startMS
 	if leadMS > int64(DonorMarginSec)*1000 {
 		leadMS = int64(DonorMarginSec) * 1000
@@ -642,49 +855,48 @@ func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord) (*Manifest
 	sampleStartSec := float64(sampleStartMS) / 1000
 	// The donor sample covers the window plus the margin on both sides.
 	sampleLenSec := lenSec + float64(leadMS)/1000 + DonorMarginSec
-	sampleLenMS := windowMS + leadMS + int64(DonorMarginSec)*1000
+	sampleLenMS := plan.windowMS + leadMS + int64(DonorMarginSec)*1000
 
 	mf := &Manifest{
 		SchemaVersion:  SchemaVersion,
 		JobID:          rec.ID,
-		Scene:          0,
+		Scene:          scene,
 		WindowStartMS:  startMS,
-		WindowLenMS:    windowMS,
-		FilmDurationMS: filmMS,
-		LowActivity:    lowActivity,
-		Scenes:         scenes,
-		Video:          Video{URL: m.sampleURL(rec.ID, 0, videoName)},
-		TargetTracks:   make([]TargetTrack, 0, len(info.Tracks)),
-		DonorTracks:    make([]DonorTrack, 0, 1+len(siblings)),
+		WindowLenMS:    plan.windowMS,
+		FilmDurationMS: plan.filmMS,
+		LowActivity:    plan.lowActivity,
+		Scenes:         plan.scenes,
+		Video:          Video{URL: m.sampleURL(rec.ID, scene, videoName)},
+		TargetTracks:   make([]TargetTrack, 0, len(in.info.Tracks)),
+		DonorTracks:    make([]DonorTrack, 0, 1+len(in.siblings)),
 		DonorLeadMS:    leadMS,
 		DonorLenMS:     sampleLenMS,
 		EngineOffsetMS: rec.CalculatedOffsetMS,
 		Checkpoints:    checkpointsFromReport(rec.CheckpointsJSON),
 	}
 
-	if err := m.runTool(ctx, videoArgs(targetPath, startSec, lenSec, filepath.Join(sceneDir, videoName))...); err != nil {
+	if err := m.runTool(ctx, videoArgs(in.targetPath, startSec, lenSec, filepath.Join(sceneDir, videoName))...); err != nil {
 		return nil, err
 	}
-	for _, t := range info.Tracks {
+	for _, t := range in.info.Tracks {
 		name := fmt.Sprintf("target-%d.m4a", t.Index)
-		if err := m.runTool(ctx, audioArgs(targetPath, t.Index, startSec, lenSec, filepath.Join(sceneDir, name))...); err != nil {
+		if err := m.runTool(ctx, audioArgs(in.targetPath, t.Index, startSec, lenSec, filepath.Join(sceneDir, name))...); err != nil {
 			return nil, err
 		}
 		mf.TargetTracks = append(mf.TargetTracks, TargetTrack{
 			StreamIndex: t.Index,
 			Language:    trackLanguage(t),
-			URL:         m.sampleURL(rec.ID, 0, name),
+			URL:         m.sampleURL(rec.ID, scene, name),
 			OffsetMS:    0,
 		})
 	}
 
-	vaultDir := m.vaultDir(ctx)
-	donors := make([]store.VaultTrackRecord, 0, 1+len(siblings))
-	donors = append(donors, track)
-	donors = append(donors, siblings...)
+	donors := make([]store.VaultTrackRecord, 0, 1+len(in.siblings))
+	donors = append(donors, in.track)
+	donors = append(donors, in.siblings...)
 	for _, donor := range donors {
 		language := donorLanguage(donor)
-		path, err := vault.ResolvePath(vaultDir, donor.FilePath)
+		path, err := vault.ResolvePath(in.vaultDir, donor.FilePath)
 		if err == nil {
 			_, err = os.Stat(path)
 		}
@@ -709,7 +921,7 @@ func (m *Manager) build(ctx context.Context, rec store.SyncJobRecord) (*Manifest
 		mf.DonorTracks = append(mf.DonorTracks, DonorTrack{
 			TrackID:  donor.ID,
 			Language: language,
-			URL:      m.sampleURL(rec.ID, 0, name),
+			URL:      m.sampleURL(rec.ID, scene, name),
 			LenMS:    donorLenMS,
 		})
 	}

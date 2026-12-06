@@ -74,13 +74,20 @@ func (m *Manager) Open(jobID int64, scene int, name string) (*os.File, string, t
 	return f, mime, info.ModTime(), nil
 }
 
-// Failure returns the sentence recorded in error.txt for a failed generation.
-// It is empty when no error was recorded.
+// Failure returns scene 0's failure sentence: the job-level error.txt. It is
+// empty when no error was recorded.
 func (m *Manager) Failure(jobID int64) string {
-	if jobID <= 0 {
+	return m.SceneFailure(jobID, 0)
+}
+
+// SceneFailure returns the sentence recorded for one scene's failed generation.
+// Scene 0 reads the job's own error.txt; a later scene reads its own file, so
+// one scene's failure never speaks for another.
+func (m *Manager) SceneFailure(jobID int64, scene int) string {
+	if jobID <= 0 || scene < 0 {
 		return ""
 	}
-	data, err := os.ReadFile(filepath.Join(m.jobDir(jobID), errorFile))
+	data, err := os.ReadFile(m.errorPath(jobID, scene))
 	if err != nil {
 		return ""
 	}

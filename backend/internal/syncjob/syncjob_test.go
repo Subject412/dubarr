@@ -1730,3 +1730,30 @@ func TestSiblingReferenceRefusesInactiveVaultSet(t *testing.T) {
 		})
 	}
 }
+
+// TestJobInfoCarriesSpeedColumns pins the #312 additive API fields: the stored
+// detected_fps_ratio and speed_mode reach the job payload, and both keys are
+// present (not omitted) so the UI can show a fresh job's 1.0/none.
+func TestJobInfoCarriesSpeedColumns(t *testing.T) {
+	info := jobInfo(store.SyncJobRecord{
+		ID: 9, Status: store.SyncJobCompleted,
+		DetectedFPSRatio: 0.959040959, SpeedMode: store.SpeedModePALPitchRestore,
+	})
+	if info.DetectedFPSRatio != 0.959040959 || info.SpeedMode != store.SpeedModePALPitchRestore {
+		t.Fatalf("speed fields = %v/%q, want 0.959040959/pal_pitch_restore",
+			info.DetectedFPSRatio, info.SpeedMode)
+	}
+	raw, err := json.Marshal(info)
+	if err != nil {
+		t.Fatalf("marshal job info: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal job info: %v", err)
+	}
+	for _, key := range []string{"detected_fps_ratio", "speed_mode"} {
+		if _, ok := doc[key]; !ok {
+			t.Errorf("job info JSON has no %q key: %s", key, raw)
+		}
+	}
+}

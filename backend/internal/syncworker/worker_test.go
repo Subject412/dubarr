@@ -52,6 +52,10 @@ type fakeMuxer struct {
 	filmMS    int64
 	filmErr   error
 	filmCalls []string
+	// frameRate/frameRateErr is the answer VideoFrameRate gives; zero (the
+	// default) means "no stated rate", which skips the #312 cross-check.
+	frameRate    float64
+	frameRateErr error
 	// check observes a job at the muxer, for assertions about what the worker
 	// staged or handed over.
 	check func(job mux.Job)
@@ -74,6 +78,10 @@ func (f *fakeMuxer) Mux(_ context.Context, job mux.Job) (mux.Result, error) {
 func (f *fakeMuxer) FilmDurationMS(_ context.Context, path string) (int64, error) {
 	f.filmCalls = append(f.filmCalls, path)
 	return f.filmMS, f.filmErr
+}
+
+func (f *fakeMuxer) VideoFrameRate(_ context.Context, _ string) (float64, error) {
+	return f.frameRate, f.frameRateErr
 }
 
 type fakeRescanner struct {
@@ -1227,6 +1235,10 @@ func (f *scriptedMuxer) FilmDurationMS(context.Context, string) (int64, error) {
 	return 0, nil
 }
 
+func (f *scriptedMuxer) VideoFrameRate(context.Context, string) (float64, error) {
+	return 0, nil
+}
+
 func (f *scriptedMuxer) count(id int64) int {
 	n := 0
 	for _, job := range f.jobs {
@@ -1386,6 +1398,13 @@ func TestMuxableReport(t *testing.T) {
 		{"drifting with an uncompensated drift", analyze.Report{
 			Verdict: analyze.VerdictDrifting,
 			Fit:     &analyze.LineFit{Shape: analyze.ShapeDrift, TempoFactor: 0.95904},
+		}, false},
+		// #312: a rate the engine suspects but could not confirm is never
+		// publishable, even when a stale report claims a tempo was applied.
+		{"drifting with a rate suspect", analyze.Report{
+			Verdict: analyze.VerdictDrifting,
+			Fit: &analyze.LineFit{Shape: analyze.ShapeDrift, TempoFactor: 0.95904,
+				TempoApplied: true, RateSuspect: true},
 		}, false},
 		{"unreliable with a compensated drift", analyze.Report{
 			Verdict: analyze.VerdictUnreliable,
@@ -2907,4 +2926,382 @@ func TestProcessOncePersistsReportConfidenceScore(t *testing.T) {
 	if rec.ConfidenceScore != 70 {
 		t.Errorf("confidence_score = %v, want 70 (100 × median quality)", rec.ConfidenceScore)
 	}
+}
+
+// setTrackSourceFPS gives the rig's vault track the frame rate the rate gate
+// cross-checks against. The column is metadata the analysis reads, not timing.
+func setTrackSourceFPS(t *testing.T, r *rig, fps float64) {
+	t.Helper()
+	if _, err := r.store.DB.Exec(`UPDATE audio_tracks SET source_fps = ? WHERE id = ?`, fps, r.trackID); err != nil {
+		t.Fatalf("set source fps: %v", err)
+	}
+}
+
+// palRateReport is the live shrek2/pal shape: a drifting report with the stored
+// fit's slope and intercept and the measured (not yet snapped) tempo factor.
+func palRateReport() analyze.Report {
+	return analyze.Report{
+		Verdict:        analyze.VerdictDrifting,
+		Classification: analyze.ClassificationDrifting,
+		SyncMethod:     "same_lang_reference",
+		OffsetsMS:      []float64{-23680, -19100, -12860, -11100, -7720, -7720},
+		Fit: &analyze.LineFit{
+			SlopeMSPerSec: 41.4083,
+			InterceptMS:   -23680,
+			MaxResidualMS: 2885.69,
+			Points:        6,
+			Shape:         analyze.ShapeDrift,
+			TempoFactor:   0.95859,
+		},
+	}
+}
+
+// livePALFit fits the six stored shrek2/pal checkpoints through the U3 gate. It
+// lands on ShapeInsufficient with RateSuspect (three confident points, six
+// monotonic trusted ones), never on a tempo factor.
+func livePALFit(t *testing.T) analyze.LineFit {
+	t.Helper()
+	positions := []float64{0, 48.8575, 135.172, 221.486375, 307.800875, 385.429875}
+	offsets := []float64{-23680, -19100, -12860, -11100, -7720, -7720}
+	qualities := []float64{0.342, 0.206, 0.191, 0.203, 0.121, 0.132}
+	windows := make([]analyze.Window, len(positions))
+	for i, p := range positions {
+		windows[i] = analyze.Window{FilmStartSec: p}
+	}
+	return analyze.FitTimeline(windows, offsets, qualities, nil, analyze.DefaultThresholds)
+}
+
+// TestConfirmRateSnapsAndFallsBack pins the target/donor cross-check: snap to
+// the container ratio within 0.2 %, keep the measured factor between 0.2 % and
+// 0.5 %, refuse anything further apart, and skip the check when a rate is
+// unknown.
+func TestConfirmRateSnapsAndFallsBack(t *testing.T) {
+	cases := []struct {
+		name      string
+		measured  float64
+		targetFPS float64
+		donorFPS  float64
+		want      float64
+		wantMode  string
+		wantErr   bool
+	}{
+		{"snaps to the container", 0.9586, 24000.0 / 1001.0, 25, 24000.0 / 1001.0 / 25, store.SpeedModePALPitchRestore, false},
+		{"keeps a measured factor between the bands", 0.9625, 24000.0 / 1001.0, 25, 0.9625, store.SpeedModePALPitchRestore, false},
+		{"refuses a disagreement above 0.5 percent", 0.99, 24000.0 / 1001.0, 25, 0, "", true},
+		{"uses the measured factor without frame rates", 0.97, 0, 0, 0.97, store.SpeedModePreservePitch, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			mx := &fakeMuxer{frameRate: tc.targetFPS}
+			w := newWorker(t, r, &fakeExecutor{}, mx, &fakeRescanner{})
+			rec := store.SyncJobRecord{ID: 1, TargetVideoPath: r.target}
+			track := store.VaultTrackRecord{SourceFPS: tc.donorFPS}
+			fit := &analyze.LineFit{Shape: analyze.ShapeDrift, TempoFactor: tc.measured,
+				SlopeMSPerSec: (1 - tc.measured) * 1000}
+
+			err := w.confirmRate(context.Background(), rec, track, fit)
+			if tc.wantErr {
+				if !errors.Is(err, ErrRateUnconfirmed) {
+					t.Fatalf("confirmRate error = %v, want ErrRateUnconfirmed", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("confirmRate: %v", err)
+			}
+			if math.Abs(fit.TempoFactor-tc.want) > 1e-9 {
+				t.Errorf("TempoFactor = %.9f, want %.9f", fit.TempoFactor, tc.want)
+			}
+			if want := (1 - tc.want) * 1000; math.Abs(fit.SlopeMSPerSec-want) > 1e-9 {
+				t.Errorf("SlopeMSPerSec = %.6f, want %.6f", fit.SlopeMSPerSec, want)
+			}
+			if fit.SpeedMode != tc.wantMode {
+				t.Errorf("SpeedMode = %q, want %q", fit.SpeedMode, tc.wantMode)
+			}
+		})
+	}
+}
+
+// TestSpeedModeFor pins the PAL distinction: 25 -> 23.976 is the PAL pitch
+// restore, a 24 -> 23.976 correction is not, and a factor-only fallback still
+// recognises the standard PAL factors.
+func TestSpeedModeFor(t *testing.T) {
+	cases := []struct {
+		name                string
+		donorFPS, targetFPS float64
+		factor              float64
+		want                string
+	}{
+		{"PAL 25 to 23.976", 25, 24000.0 / 1001.0, 24000.0 / 1001.0 / 25, store.SpeedModePALPitchRestore},
+		{"film 24 to 23.976", 24, 24000.0 / 1001.0, 24000.0 / 1001.0 / 24, store.SpeedModePreservePitch},
+		{"factor only 0.95904", 0, 0, 0.95904, store.SpeedModePALPitchRestore},
+		{"factor only 0.96", 0, 0, 0.96, store.SpeedModePALPitchRestore},
+		{"factor only 0.95", 0, 0, 0.95, store.SpeedModePreservePitch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := speedModeFor(tc.donorFPS, tc.targetFPS, tc.factor); got != tc.want {
+				t.Fatalf("speedModeFor(%v, %v, %v) = %q, want %q",
+					tc.donorFPS, tc.targetFPS, tc.factor, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestProcessOnceAppliesPALSnapInOneEncode is #312 end to end: the measured
+// 0.95859 is snapped to the container's 25 -> 23.976 ratio, one encode applies
+// it, the mux shifts by intercept/factor, and the row records the factor and
+// the PAL speed mode.
+func TestProcessOnceAppliesPALSnapInOneEncode(t *testing.T) {
+	r := newRig(t)
+	setTrackSourceFPS(t, r, 25)
+	jobID := r.newJob(t)
+	staged := r.stage(t, jobID)
+
+	mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: palRateReport()}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+	if len(tr.requests) != 1 {
+		t.Fatalf("Transcode calls = %d, want exactly 1", len(tr.requests))
+	}
+	const snapped = 24000.0 / 1001.0 / 25 // 0.95904…
+	if got := tr.requests[0].Input; got != staged {
+		t.Fatalf("transcode input = %q, want the staged copy %q", got, staged)
+	}
+	if got := tr.requests[0].Plan.TempoFactor; math.Abs(got-snapped) > 1e-9 {
+		t.Fatalf("plan tempo factor = %.9f, want the snapped container ratio %.9f", got, snapped)
+	}
+	if got := tr.requests[0].Plan.TempoFactor; math.Abs(got-0.95904) > 1e-5 {
+		t.Fatalf("plan tempo factor = %.9f, want 0.95904 within 1e-5", got)
+	}
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	wantOffset := int64(math.Round(-23680 / snapped))
+	if got := mx.jobs[0].SyncOffsetMS; got != wantOffset {
+		t.Fatalf("mux offset = %d, want round(intercept/factor) = %d", got, wantOffset)
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if math.Abs(rec.DetectedFPSRatio-snapped) > 1e-9 {
+		t.Errorf("detected_fps_ratio = %.9f, want %.9f", rec.DetectedFPSRatio, snapped)
+	}
+	if rec.SpeedMode != store.SpeedModePALPitchRestore {
+		t.Errorf("speed_mode = %q, want %q", rec.SpeedMode, store.SpeedModePALPitchRestore)
+	}
+	if rec.CalculatedOffsetMS != wantOffset {
+		t.Errorf("calculated_offset_ms = %d, want the mux offset %d", rec.CalculatedOffsetMS, wantOffset)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Fit == nil || math.Abs(stored.Fit.SlopeMSPerSec-40.9590410) > 1e-6 {
+		t.Fatalf("stored slope = %+v, want (1-0.95904)*1000 = 40.96 ms/s", stored.Fit)
+	}
+}
+
+// TestProcessOnceRateDisagreementFailsTerminally: a measured factor more than
+// 0.5 % from the container ratio is a terminal refusal before any encode or
+// mux, with no offset published.
+func TestProcessOnceRateDisagreementFailsTerminally(t *testing.T) {
+	r := newRig(t)
+	setTrackSourceFPS(t, r, 25)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	report := palRateReport()
+	report.Fit.SlopeMSPerSec = 10
+	report.Fit.TempoFactor = 0.99
+	report.Fit.MaxResidualMS = 5
+	mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobFailed {
+		t.Fatalf("status = %q, want failed (not needs_review)", rec.Status)
+	}
+	for _, want := range []string{"rate difference could not be confirmed", "0.99000", "0.95904"} {
+		if !strings.Contains(rec.ErrorMessage, want) {
+			t.Errorf("error %q missing %q", rec.ErrorMessage, want)
+		}
+	}
+	if len(tr.requests) != 0 || len(mx.jobs) != 0 {
+		t.Fatalf("transcode/mux calls = %d/%d, want 0/0", len(tr.requests), len(mx.jobs))
+	}
+	if rec.CalculatedOffsetMS != 0 {
+		t.Fatalf("calculated_offset_ms = %d, want 0 (never a ramp median)", rec.CalculatedOffsetMS)
+	}
+}
+
+// TestProcessOnceUnconfirmedRampFailsTerminally is the live PAL row: the fit
+// cannot confirm a rate (RateSuspect), so the job fails instead of publishing
+// the median of a ramped checkpoint set.
+func TestProcessOnceUnconfirmedRampFailsTerminally(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	fit := livePALFit(t)
+	if fit.RateSuspect != true || fit.TempoFactor != 0 {
+		t.Fatalf("fit = %+v, want RateSuspect true and no tempo factor", fit)
+	}
+	report := palRateReport()
+	report.Fit = &fit
+
+	mx := &fakeMuxer{}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobFailed {
+		t.Fatalf("status = %q, want failed (not needs_review)", rec.Status)
+	}
+	if !strings.Contains(rec.ErrorMessage, "rate difference could not be confirmed") {
+		t.Errorf("error = %q, want a rate refusal", rec.ErrorMessage)
+	}
+	if rec.CalculatedOffsetMS != 0 {
+		t.Fatalf("calculated_offset_ms = %d, want 0", rec.CalculatedOffsetMS)
+	}
+	if len(tr.requests) != 0 || len(mx.jobs) != 0 {
+		t.Fatalf("transcode/mux calls = %d/%d, want 0/0", len(tr.requests), len(mx.jobs))
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Fit == nil || !stored.Fit.RateSuspect {
+		t.Fatalf("stored fit = %+v, want rate_suspect true", stored.Fit)
+	}
+}
+
+// TestProcessOnceTempoFactorOutOfRangeFailsTerminally: analyze can no longer
+// emit a factor outside 0.5..2.0, so this hands the worker a stored-style
+// report to prove its own validation still refuses one, terminally.
+func TestProcessOnceTempoFactorOutOfRangeFailsTerminally(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	report := analyze.Report{
+		Verdict:   analyze.VerdictDrifting,
+		OffsetsMS: []float64{0, 100, 200, 300},
+		Fit: &analyze.LineFit{
+			Shape:         analyze.ShapeDrift,
+			SlopeMSPerSec: 600,
+			InterceptMS:   -1000,
+			TempoFactor:   0.4,
+			MaxResidualMS: 10,
+		},
+	}
+	mx := &fakeMuxer{}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobFailed {
+		t.Fatalf("status = %q, want failed", rec.Status)
+	}
+	for _, want := range []string{"rate difference could not be confirmed", "0.40000", "0.5", "2.0"} {
+		if !strings.Contains(rec.ErrorMessage, want) {
+			t.Errorf("error %q missing %q", rec.ErrorMessage, want)
+		}
+	}
+	if rec.CalculatedOffsetMS != 0 {
+		t.Fatalf("calculated_offset_ms = %d, want 0", rec.CalculatedOffsetMS)
+	}
+	if len(tr.requests) != 0 || len(mx.jobs) != 0 {
+		t.Fatalf("transcode/mux calls = %d/%d, want 0/0", len(tr.requests), len(mx.jobs))
+	}
+}
+
+// TestAppliedOffsetUnconfirmedRampIsZero pins the #312 rule that a refused ramp
+// never records its median as the applied shift.
+func TestAppliedOffsetUnconfirmedRampIsZero(t *testing.T) {
+	report := analyze.Report{
+		Verdict:   analyze.VerdictDrifting,
+		OffsetsMS: []float64{-23680, -19100, -12860, -11100, -7720, -7720},
+		Fit:       &analyze.LineFit{Shape: analyze.ShapeInsufficient, RateSuspect: true, SlopeMSPerSec: 41.4083},
+	}
+	if got := appliedOffset(report, nil); got != 0 {
+		t.Fatalf("appliedOffset = %d, want 0 for an unconfirmed ramp", got)
+	}
+}
+
+// TestRecordSpeedAfterParkAndAfterFailure pins the diagnostic columns the
+// worker writes after each report: 1.0/none for an ordinary park and for a
+// failed unconfirmed ramp, and the tempo values after a successful tempo park.
+func TestRecordSpeedAfterParkAndAfterFailure(t *testing.T) {
+	t.Run("normal park", func(t *testing.T) {
+		r := newRig(t)
+		setManualMux(t, r)
+		jobID := r.newJob(t)
+		r.stage(t, jobID)
+
+		w := newWorker(t, r, &fakeExecutor{report: stableReport()}, &fakeMuxer{}, &fakeRescanner{})
+		processPass(t, w)
+		rec := jobRec(t, r, jobID)
+		if rec.Status != store.SyncJobReadyForReview {
+			t.Fatalf("status = %q, want ready_for_review", rec.Status)
+		}
+		if rec.DetectedFPSRatio != 1.0 || rec.SpeedMode != store.SpeedModeNone {
+			t.Fatalf("speed columns = %v/%q, want 1.0/none", rec.DetectedFPSRatio, rec.SpeedMode)
+		}
+	})
+
+	t.Run("tempo park", func(t *testing.T) {
+		r := newRig(t)
+		setManualMux(t, r)
+		setTrackSourceFPS(t, r, 25)
+		jobID := r.newJob(t)
+		r.stage(t, jobID)
+
+		mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
+		w := newWorker(t, r, &fakeExecutor{report: palRateReport()}, mx, &fakeRescanner{})
+		w.transcoder = &fakeTranscoder{}
+		processPass(t, w)
+		rec := jobRec(t, r, jobID)
+		if rec.Status != store.SyncJobReadyForReview {
+			t.Fatalf("status = %q, want ready_for_review", rec.Status)
+		}
+		if math.Abs(rec.DetectedFPSRatio-24000.0/1001.0/25) > 1e-9 {
+			t.Fatalf("detected_fps_ratio = %.9f, want the snapped factor", rec.DetectedFPSRatio)
+		}
+		if rec.SpeedMode != store.SpeedModePALPitchRestore {
+			t.Fatalf("speed_mode = %q, want pal_pitch_restore", rec.SpeedMode)
+		}
+	})
+
+	t.Run("failed unconfirmed ramp", func(t *testing.T) {
+		r := newRig(t)
+		jobID := r.newJob(t)
+		r.stage(t, jobID)
+
+		fit := livePALFit(t)
+		report := palRateReport()
+		report.Fit = &fit
+		w := newWorker(t, r, &fakeExecutor{report: report}, &fakeMuxer{}, &fakeRescanner{})
+		w.transcoder = &fakeTranscoder{}
+		processPass(t, w)
+		rec := jobRec(t, r, jobID)
+		if rec.Status != store.SyncJobFailed {
+			t.Fatalf("status = %q, want failed", rec.Status)
+		}
+		if rec.DetectedFPSRatio != 1.0 || rec.SpeedMode != store.SpeedModeNone {
+			t.Fatalf("speed columns = %v/%q, want 1.0/none on a refusal", rec.DetectedFPSRatio, rec.SpeedMode)
+		}
+	})
 }

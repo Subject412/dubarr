@@ -1591,3 +1591,109 @@ func TestRecordSyncJobReportZeroWithoutAnalysis(t *testing.T) {
 		t.Errorf("confidence_score = %v, want 0 after a report with no analysis", rec.ConfidenceScore)
 	}
 }
+
+// insertSpeedJob seeds the minimum rows RecordSyncJobSpeed needs: one vault
+// media, one track and one queued job. The speed columns are an operator
+// diagnostic, so the job never has to leave queued for the write to apply.
+func insertSpeedJob(t *testing.T, st *Store) int64 {
+	t.Helper()
+	dir := t.TempDir()
+	res, err := st.DB.Exec(
+		`INSERT INTO vault_media (media_type, title, vault_folder_path) VALUES ('movie', 'M', ?)`, dir)
+	if err != nil {
+		t.Fatalf("insert vault media: %v", err)
+	}
+	mediaID, _ := res.LastInsertId()
+	res, err = st.DB.Exec(`
+		INSERT INTO audio_tracks
+			(vault_media_id, group_uuid, lang_iso2, variant, file_path, sha256,
+			 codec, channels, channel_count)
+		VALUES (?, 'group-1', 'pl', 'dubbing', ?, 'sha', 'pcm_s16le', '2.0', 2)`,
+		mediaID, filepath.Join(dir, "track.pl.mka"))
+	if err != nil {
+		t.Fatalf("insert audio track: %v", err)
+	}
+	trackID, _ := res.LastInsertId()
+	res, err = st.DB.Exec(`
+		INSERT INTO sync_mux_jobs (target_track_id, target_video_path, target_lang_iso2, status)
+		VALUES (?, ?, 'pl', 'queued')`, trackID, filepath.Join(dir, "Movie.mkv"))
+	if err != nil {
+		t.Fatalf("insert sync job: %v", err)
+	}
+	id, _ := res.LastInsertId()
+	return id
+}
+
+// TestRecordSyncJobSpeedWritesAndReadsColumns pins the #312 diagnostic columns:
+// a fresh row defaults to 1.0/none, RecordSyncJobSpeed writes the tempo factor
+// and mode, and an invalid mode is refused by the validator rather than by a
+// raw SQL CHECK error.
+func TestRecordSyncJobSpeedWritesAndReadsColumns(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	id := insertSpeedJob(t, st)
+
+	rec, ok, err := st.SyncJobByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.DetectedFPSRatio != 1.0 || rec.SpeedMode != SpeedModeNone {
+		t.Fatalf("fresh speed columns = %v/%q, want 1.0/none", rec.DetectedFPSRatio, rec.SpeedMode)
+	}
+
+	if err := st.RecordSyncJobSpeed(ctx, id, 0.959040959, SpeedModePALPitchRestore); err != nil {
+		t.Fatalf("RecordSyncJobSpeed: %v", err)
+	}
+	rec, ok, err = st.SyncJobByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID after write = %v/%v", ok, err)
+	}
+	if rec.DetectedFPSRatio != 0.959040959 || rec.SpeedMode != SpeedModePALPitchRestore {
+		t.Fatalf("speed columns = %v/%q, want 0.959040959/pal_pitch_restore",
+			rec.DetectedFPSRatio, rec.SpeedMode)
+	}
+
+	if err := st.RecordSyncJobSpeed(ctx, id, 0.99, "bogus"); err == nil {
+		t.Fatal("RecordSyncJobSpeed accepted a mode outside the vocabulary")
+	}
+	if err := st.RecordSyncJobSpeed(ctx, id, 0.4, SpeedModePreservePitch); err == nil {
+		t.Fatal("RecordSyncJobSpeed accepted a tempo ratio outside 0.5..2.0")
+	}
+	if err := st.RecordSyncJobSpeed(ctx, id+999, 1.0, SpeedModeNone); err == nil {
+		t.Fatal("RecordSyncJobSpeed accepted a missing job")
+	}
+
+	rec, _, _ = st.SyncJobByID(ctx, id)
+	if rec.DetectedFPSRatio != 0.959040959 || rec.SpeedMode != SpeedModePALPitchRestore {
+		t.Fatalf("a refused write changed the row: %v/%q", rec.DetectedFPSRatio, rec.SpeedMode)
+	}
+}
+
+// TestSyncJobByIDReadsSpeedColumns proves the select/scan pair picks up a value
+// written behind store's back, so a row migrated or edited by hand still reads.
+func TestSyncJobByIDReadsSpeedColumns(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	id := insertSpeedJob(t, st)
+
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET detected_fps_ratio = 0.96, speed_mode = ? WHERE id = ?`,
+		SpeedModePreservePitch, id); err != nil {
+		t.Fatalf("raw update: %v", err)
+	}
+	rec, ok, err := st.SyncJobByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.DetectedFPSRatio != 0.96 || rec.SpeedMode != SpeedModePreservePitch {
+		t.Fatalf("speed columns = %v/%q, want 0.96/preserve_pitch", rec.DetectedFPSRatio, rec.SpeedMode)
+	}
+}

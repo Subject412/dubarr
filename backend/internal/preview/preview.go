@@ -50,6 +50,9 @@ const (
 	DonorMarginSec = 190
 	// ActivitySampleRate is the mono rate the activity score is measured at.
 	ActivitySampleRate = 8000
+	// previewAudioBitrate is the total bitrate of a preview audio track. It is
+	// stereo, so one number keeps the target and donor builders in step.
+	previewAudioBitrate = "192k"
 	// DefaultTimeout bounds one ffmpeg invocation.
 	DefaultTimeout = 10 * time.Minute
 )
@@ -1079,7 +1082,7 @@ func audioArgs(target string, streamIndex int, startSec, lenSec float64, out str
 		"-ss", seconds(startSec), "-t", seconds(lenSec),
 		"-i", target,
 		"-map", fmt.Sprintf("0:%d", streamIndex), "-vn",
-		"-c:a", "aac", "-b:a", "128k",
+		"-c:a", "aac", "-b:a", previewAudioBitrate, "-ac", "2",
 		"-movflags", "+faststart",
 		"-y", out,
 	}
@@ -1091,7 +1094,7 @@ func donorAudioArgs(donor string, startSec, lenSec float64, out string) []string
 		"-ss", seconds(startSec), "-t", seconds(lenSec),
 		"-i", donor,
 		"-map", "0:a:0", "-vn",
-		"-c:a", "aac", "-b:a", "128k",
+		"-c:a", "aac", "-b:a", previewAudioBitrate, "-ac", "2",
 		"-movflags", "+faststart",
 		"-y", out,
 	}

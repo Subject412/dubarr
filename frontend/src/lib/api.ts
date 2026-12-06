@@ -1518,6 +1518,12 @@ export type MuxQueueItem = {
   /** The report's own `review_reason`, when it recorded one. */
   review_reason?: string
   /**
+   * The cache-derived state of the review row's bench samples: `none`,
+   * `generating`, `ready` or `failed`. It is not a lifecycle status; absent on
+   * rows outside review (#253).
+   */
+  preview_state?: string
+  /**
    * The durable start request (`mux_requested_at IS NOT NULL`), so a reload or a
    * second tab still reports a row whose mux is already asked for rather than
    * offering a Start the server would refuse with a 409.
@@ -1563,6 +1569,86 @@ export type SyncHint = {
   local_error?: string
   created_at?: string
 }
+
+// --- Preview samples (#253) --------------------------------------------------
+//
+// A review row plays a disposable six-minute window of the target (ADR-0030).
+// The manifest is `preview-<scene>.json` from `internal/preview`; its URLs are
+// authenticated routes on this API, so media elements need no token logic.
+
+/** One target audio stream over the window. Its offset is always 0. */
+export type PreviewTargetTrack = {
+  stream_index: number
+  language: string
+  url: string
+  offset_ms: number
+}
+
+/** One Vault Set member over the window plus its lead. */
+export type PreviewDonorTrack = {
+  track_id: number
+  language: string
+  url: string
+  /**
+   * The sample's own extent when known. It is shorter than `donor_len_ms`
+   * when the donor file ends early; absent/0 means the duration is unknown,
+   * not that the sample is empty.
+   */
+  len_ms?: number
+}
+
+/** One analysis checkpoint projected onto the film timeline (P4 markers). */
+export type PreviewCheckpoint = {
+  position_pct: number
+  film_time_ms: number
+  offset_ms: number
+  quality: number
+}
+
+/** One ranked candidate window; scene 0 is the one generated. */
+export type PreviewScene = {
+  start_ms: number
+  score: number
+}
+
+/** `preview-<scene>.json`: everything the bench needs to play the sample. */
+export type PreviewManifest = {
+  schema_version: number
+  job_id: number
+  scene: number
+  /** The film position of the first sample frame. */
+  window_start_ms: number
+  window_len_ms: number
+  /** The target's own duration, not the sample's. */
+  film_duration_ms: number
+  /** No usable activity: the midpoint was previewed; the bench may say so. */
+  low_activity?: boolean
+  scenes: PreviewScene[]
+  video: { url: string }
+  target_tracks: PreviewTargetTrack[]
+  donor_tracks: PreviewDonorTrack[]
+  /** How far before the window a donor sample starts. */
+  donor_lead_ms: number
+  /** The requested donor extent (window plus both margins). */
+  donor_len_ms: number
+  /** The report's best offset: the bench's initial shift. */
+  engine_offset_ms: number
+  checkpoints: PreviewCheckpoint[]
+  /** Set members that could not be sampled; the rest still play. */
+  errors?: string[]
+}
+
+/**
+ * GET /api/sync/jobs/{id}/preview. `ready` carries the manifest; `generating`
+ * means the cache is empty or an encode is running and the caller should poll;
+ * `failed` carries the server's sentence (a generation error or a job that left
+ * review) and the numeric hint form remains the fallback.
+ */
+export type PreviewResult =
+  | { state: 'ready'; manifest: PreviewManifest }
+  | { state: 'generating' }
+  | { state: 'failed'; error: string }
+
 
 // --- History (#199) ----------------------------------------------------------
 //
@@ -1936,6 +2022,36 @@ export const api = {
   /** A job's hint history, newest first; empty for a job never hinted. */
   syncHints: (jobId: number) =>
     request<{ items: SyncHint[] }>(`/api/sync/jobs/${jobId}/hints`),
+  /**
+   * Reads one scene's preview manifest (#253). A 202 is "generating"; a 409 is
+   * either a failed generation (with its recorded sentence) or a job that has
+   * left review, and a 503 means no preview manager is wired — all three mean
+   * the bench has no media, so they share the `failed` shape. Other errors
+   * stay errors and surface as a query failure.
+   */
+  previewManifest: async (jobId: number, scene = 0): Promise<PreviewResult> => {
+    const path = `/api/sync/jobs/${jobId}/preview?scene=${scene}`
+    try {
+      const body = await request<PreviewManifest | { state: string }>(path)
+      if ('state' in body) return { state: 'generating' }
+      return { state: 'ready', manifest: body }
+    } catch (error) {
+      if (error instanceof ApiError) {
+        if (error.status === 401 || error.status === 403) {
+          // The shell already bounces to /login; the bench must not poll 1/s
+          // behind it, and its fallback sentence names the only fix.
+          return {
+            state: 'failed',
+            error: 'Your session expired — sign in again to load the preview sample.',
+          }
+        }
+        if (error.status === 409 || error.status === 503) {
+          return { state: 'failed', error: error.message }
+        }
+      }
+      throw error
+    }
+  },
   createSyncJob: (body: CreateSyncJobBody) =>
     request<SyncJob>('/api/sync/jobs', {
       method: 'POST',

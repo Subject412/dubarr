@@ -129,6 +129,11 @@ export type SyncDefaults = {
   parallel_checkpoints?: number
   /** Absent in a row stored before U-WIN.6; the form falls back to 'windows'. */
   analysis_source?: 'windows' | 'full'
+  /**
+   * Named low-pass fallback band (`syncband` allowlist). Absent in a row
+   * stored before #255, which reads as the shipped 'current' band.
+   */
+  lowpass_filter?: string
 }
 
 /** A matcher the pipeline can run on a checkpoint (`analyze.TechniqueID`). */

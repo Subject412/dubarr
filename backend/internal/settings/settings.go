@@ -7,7 +7,7 @@
 //	storage.paths      watch_dir, vault_dir, work_dir, output_dir
 //	languages.policy   donor/target/reference language groups, export mode
 //	target.tag_filter  Processing Gate: filename tags + optional arr tags/roots (ADR-0005, ADR-0009)
-//	sync.defaults      max offset, checkpoint/preview sampling positions, parallel checkpoints
+//	sync.defaults      max offset, checkpoint/preview sampling positions, parallel checkpoints, low-pass band
 //	security.options   tag override
 //	mux.options        mux output destination mode, replace or separate (ADR-0011)
 //	audio.options      opt-in Transcode Rules: codec/channels/bitrate/sample rate (ADR-0010)
@@ -48,6 +48,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
+	"github.com/Subject412/dubarr/backend/internal/syncband"
 	"github.com/Subject412/dubarr/backend/internal/transcode"
 )
 
@@ -258,6 +259,11 @@ type SyncDefaults struct {
 	// in a row written before the key existed, which
 	// [SyncDefaults.UnmarshalJSON] resolves to [DefaultAnalysisSource].
 	AnalysisSource string `json:"analysis_source"`
+	// LowpassFilter selects the band the low-pass fallback decodes with, by
+	// name from the [syncband] allowlist; the setting never carries ffmpeg
+	// text. Absent in a row written before the key existed, which
+	// [SyncDefaults.UnmarshalJSON] resolves to [syncband.Default].
+	LowpassFilter string `json:"lowpass_filter"`
 }
 
 // DefaultAnalysisSource is the shipped analysis mode: each sync job analyses a
@@ -277,23 +283,25 @@ const DefaultAnalysisSource = analyze.AnalysisSourceWindows
 const DefaultParallelCheckpoints = 1
 
 // UnmarshalJSON makes an absent parallel_checkpoints mean
-// [DefaultParallelCheckpoints] and an absent analysis_source mean
-// [DefaultAnalysisSource]. Legacy rows written before the keys existed must
+// [DefaultParallelCheckpoints], an absent analysis_source mean
+// [DefaultAnalysisSource] and an absent lowpass_filter mean
+// [syncband.Default]. Legacy rows written before the keys existed must
 // keep analysing one checkpoint at a time; their absent analysis_source now
 // resolves to the shipped windowed mode, which falls back to a whole-track
 // decode when a window plan cannot be built. A plain decode would read the
 // two as 0 and "", and fail validation. A *present* 0 is kept as 0
 // so validateSync rejects it: treating it as "absent" would make an operator's
-// explicit 0 silently mean 1. A present-but-empty analysis_source is kept empty
-// for the same reason, so "" and absent stay distinguishable at the boundary
-// (validateSync accepts "" as the compiled default and normalize materialises
-// it before storing).
+// explicit 0 silently mean 1. A present-but-empty analysis_source or
+// lowpass_filter is kept empty for the same reason, so "" and absent stay
+// distinguishable at the boundary (validateSync accepts "" as the compiled
+// default and normalize materialises it before storing).
 func (s *SyncDefaults) UnmarshalJSON(data []byte) error {
 	type plain SyncDefaults
 	aux := struct {
 		*plain
 		ParallelCheckpoints *int    `json:"parallel_checkpoints"`
 		AnalysisSource      *string `json:"analysis_source"`
+		LowpassFilter       *string `json:"lowpass_filter"`
 	}{plain: (*plain)(s)}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -309,6 +317,11 @@ func (s *SyncDefaults) UnmarshalJSON(data []byte) error {
 		s.AnalysisSource = DefaultAnalysisSource
 	} else {
 		s.AnalysisSource = *aux.AnalysisSource
+	}
+	if aux.LowpassFilter == nil {
+		s.LowpassFilter = syncband.Default
+	} else {
+		s.LowpassFilter = *aux.LowpassFilter
 	}
 	return nil
 }
@@ -700,6 +713,7 @@ func Defaults(dataDir string) map[string]any {
 			PreviewWindowSec:       60,
 			ParallelCheckpoints:    DefaultParallelCheckpoints,
 			AnalysisSource:         DefaultAnalysisSource,
+			LowpassFilter:          syncband.Default,
 		},
 		KeySecurityOptions: SecurityOptions{
 			AllowForceTagOverride: false,
@@ -931,9 +945,9 @@ func (s *Store) legacyArrOptionsSeed(ctx context.Context, key string) (json.RawM
 // serveable applies load-time defaults to a stored section before it reaches a
 // caller. It exists for languages.policy, mux.options, sync.defaults,
 // target.tag_filter and watch.options: legacy rows predate prefer_original_language
-// / output_mode / parallel_checkpoints / analysis_source / source_mode /
-// process_mode, and the UI/API/export all decode the served JSON directly, so
-// absence has to be materialized as the agreed default here too.
+// / output_mode / parallel_checkpoints / analysis_source / lowpass_filter /
+// source_mode / process_mode, and the UI/API/export all decode the served JSON
+// directly, so absence has to be materialized as the agreed default here too.
 //
 // It also canonicalises sections that lost a field: storage.paths,
 // languages.policy, security.options, mux.options and vault.naming must not keep
@@ -1058,14 +1072,23 @@ func serveable(key, value string) json.RawMessage {
 		return blob
 	case KeySyncDefaults:
 		// A row written before analysis_source (and parallel_checkpoints)
-		// existed carries neither key. Decoding into the current schema
+		// existed carries neither key; one written before lowpass_filter
+		// carries none of the three. Decoding into the current schema
 		// resolves them to the compiled defaults and re-marshalling serves
 		// the complete section, so the API never hands the UI a section whose
-		// missing key it would then persist back as "". The stored row is
-		// left untouched.
+		// missing key it would then persist back as "".
+		//
+		// A hand-edited or imported unknown lowpass_filter is served as the
+		// shipped band: the SPA has no control to repair it, and every save
+		// would otherwise be refused by validateSync. The write path still
+		// rejects an unknown value, so this is a read-time repair only. The
+		// stored row is left untouched.
 		var p SyncDefaults
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes
+		}
+		if _, ok := syncband.Expr(p.LowpassFilter); !ok {
+			p.LowpassFilter = syncband.Default
 		}
 		blob, err := json.Marshal(p)
 		if err != nil {
@@ -1567,6 +1590,11 @@ func normalize(key string, raw json.RawMessage) (string, error) {
 		if err == nil && p.AnalysisSource == "" {
 			p.AnalysisSource = DefaultAnalysisSource
 		}
+		// Same contract for the named low-pass band: absent already resolved
+		// in UnmarshalJSON, and a present "" becomes the shipped name here.
+		if err == nil && p.LowpassFilter == "" {
+			p.LowpassFilter = syncband.Default
+		}
 		v = p
 	case KeySecurityOptions:
 		var p SecurityOptions
@@ -2055,10 +2083,19 @@ func validateSync(p *SyncDefaults) error {
 	// to fix, because silently lowercasing it would hide a broken client.
 	switch p.AnalysisSource {
 	case "", analyze.AnalysisSourceWindows, analyze.AnalysisSourceFull:
-		return nil
 	default:
 		return errors.New("analysis_source must be windows or full")
 	}
+	// The low-pass band has the same boundary: "" is the compiled default and
+	// normalize materialises it. Every other value must be an exact name from
+	// the syncband allowlist; raw ffmpeg text and a differently-cased name are
+	// refused with the allowed set, not passed to a decode.
+	if p.LowpassFilter != "" {
+		if _, ok := syncband.Expr(p.LowpassFilter); !ok {
+			return fmt.Errorf("lowpass_filter must be one of %s", strings.Join(syncband.Names(), ", "))
+		}
+	}
+	return nil
 }
 
 // Preset is the one place a preset's contents exist. The server never expands a

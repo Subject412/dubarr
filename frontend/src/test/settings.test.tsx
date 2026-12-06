@@ -1548,6 +1548,7 @@ describe('parallel checkpoints (U-DSP.8)', () => {
     preview_window_sec: 60,
     parallel_checkpoints: 1,
     analysis_source: 'full',
+    lowpass_filter: 'current',
   }
 
   function mockSyncFetch(): ReturnType<typeof vi.fn> {
@@ -1667,6 +1668,7 @@ describe('analysis source (U-WIN.6)', () => {
     preview_window_sec: 60,
     parallel_checkpoints: 1,
     analysis_source: 'full',
+    lowpass_filter: 'current',
   }
 
   /** The same section as stored before the key existed: no analysis_source. */
@@ -1774,6 +1776,53 @@ describe('analysis source (U-WIN.6)', () => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )
     expect(savedSync(fetchMock)).toEqual({ ...legacySync, analysis_source: 'windows' })
+  })
+})
+
+// lowpass_filter (#255) has no control and no help entry: the section is only
+// read and round-tripped. The SPA default mirrors syncband.Default, and the key
+// sits in DEFAULT_SETTINGS so a save of a served non-default name cannot drop
+// it. The exact-section tests above pin that the field survives a save.
+describe('lowpass filter default (#255)', () => {
+  it('ships the current band', () => {
+    expect(DEFAULT_SETTINGS['sync.defaults'].lowpass_filter).toBe('current')
+  })
+
+  it('round-trips a non-default band through an untouched save', async () => {
+    const user = userEvent.setup()
+    const served = {
+      max_offset_sec: 180,
+      checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
+      checkpoint_window_sec: 150,
+      preview_positions_pct: [10, 25, 50, 75, 90],
+      preview_window_sec: 60,
+      parallel_checkpoints: 1,
+      analysis_source: 'windows',
+      lowpass_filter: 'bandreject_speech',
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
+        return jsonResponse({ settings: { 'sync.defaults': served } })
+      }
+      if (url.includes('/api/settings')) {
+        return jsonResponse({ settings: { 'sync.defaults': served } })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as {
+      settings: Record<string, Record<string, unknown>>
+    }
+    expect(body.settings['sync.defaults'].lowpass_filter).toBe('bandreject_speech')
   })
 })
 

@@ -54,6 +54,11 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
     // plan cannot be built. Mirrors the backend constant and the select's own
     // fallback in Settings.tsx.
     analysis_source: 'windows',
+    // The low-pass fallback band (#255), by name from the backend syncband
+    // allowlist. Mirrors syncband.Default; there is no control, and the key is
+    // here so a settings save round-trips a non-default name instead of
+    // dropping it. 'current' is byte-for-byte the historical 30-200 Hz decode.
+    lowpass_filter: 'current',
   },
   'security.options': {
     allow_force_tag_override: false,

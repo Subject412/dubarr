@@ -100,7 +100,7 @@
       "steps": 100
     },
     "planner": {
-      "model": "opencode-go/deepseek-v4.1-flash",
+      "model": "opencode-go/deepseek-v4.1-flash#max",
       "steps": 100
     },
     "coder": {
@@ -108,7 +108,7 @@
       "steps": 100
     },
     "review": {
-      "model": "opencode-go/deepseek-v4.1-flash",
+      "model": "opencode-go/deepseek-v4.1-flash#max",
       "steps": 100
     },
     "tester": {

@@ -60,10 +60,10 @@ const SHIPPED = {
       z_gate: false,
     },
   ],
-  // Off, like every preset (#84): `settings.Preset` keeps the documented
-  // piecewise block in all three starting points, and `sameStrategy` compares
-  // it, so a section that flipped it would be stored as `custom`.
-  piecewise: PIECEWISE_DEFAULTS,
+  // On, since #329: the shipped default samples the whole film. `settings.Preset`
+  // keeps this block in the maximum-accuracy section only, and `sameStrategy`
+  // compares it, so Balanced/Fast stay off and a tuned block is `custom`.
+  piecewise: { ...PIECEWISE_DEFAULTS, enabled: true },
 }
 
 /** The shipped default is the maximum-accuracy preset. */

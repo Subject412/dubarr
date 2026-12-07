@@ -94,12 +94,13 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
         z_gate: false,
       },
     ],
-    // The segmentation block (#84) at analyze.DefaultPiecewisePolicy(): off, so
-    // a fresh install samples six points and produces the 0.4.0 report (D5).
-    // The Go SPA-parity test decodes this literal, so every number here is
-    // pinned against the server default and no preset turns it on.
+    // The segmentation block (#84) switched on since #329: this is
+    // `settings.Preset("maximum_accuracy")`, the shipped fresh-install section,
+    // so a new install samples the whole film and reports segments. The Go
+    // SPA-parity test decodes this literal, so every number here is pinned
+    // against the server default.
     piecewise: {
-      enabled: false,
+      enabled: true,
       step_sec: 45,
       window_sec: 60,
       split_penalty_ms: 250,

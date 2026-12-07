@@ -4,10 +4,12 @@ import {
   useCancelSyncJob,
   useDismissSyncJob,
   useMuxQueue,
+  useSetStartGate,
   useStartMux,
   useSubmitHint,
 } from '../lib/hooks'
-import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
+import { ConfirmDialog } from '../components/ConfirmDialog'
+import { ProcessModeSwitch, type ProcessMode } from '../components/ProcessModeSwitch'
 import { SyncBench } from '../components/SyncBench'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 
@@ -368,6 +370,7 @@ export function MuxQueuePage() {
   const queue = useMuxQueue()
   const start = useStartMux()
   const dismiss = useDismissSyncJob()
+  const gate = useSetStartGate()
   // A start is a durable request: a queued row keeps reading `queued` until the
   // worker claims it, and a parked row keeps reading `ready_for_review`, so this
   // click is remembered for the seconds before the refetch reports `requested`;
@@ -380,8 +383,25 @@ export function MuxQueuePage() {
   // A sample that will not play is also page state: the notice names the job
   // while the row's numeric form stays usable.
   const [previewNotices, setPreviewNotices] = useState<Record<number, string>>({})
+  // The pending Off -> On switch: the count the dialog names, and the save it
+  // commits once the operator picks Start or Leave. Held on the page because the
+  // switch itself lives inside the header's ProcessModeSwitch.
+  const [confirmSwitch, setConfirmSwitch] = useState<{
+    count: number
+    commit: () => void
+  } | null>(null)
   const items = queue.data?.items ?? []
   const actionError = start.error ?? dismiss.error
+  // Exactly the rows the worker would claim if the mode flipped now: startable,
+  // not already requested, and with no hint (a hinted job is assisted and the
+  // worker takes it without a second click).
+  const waitingGated = items.filter(
+    (item) =>
+      item.can_start &&
+      (item.state === 'queued' || item.state === 'ready_for_review') &&
+      !item.requested &&
+      item.hint_count === 0,
+  ).length
   const rememberFeedback = (id: number, entry: ReviewFeedback) =>
     setFeedback((current) => ({ ...current, [id]: entry }))
   const rememberPreviewNotice = (id: number, message: string) =>
@@ -394,11 +414,47 @@ export function MuxQueuePage() {
       return next
     })
 
+  // Switching Off -> On with waiting rows must not start them silently. The
+  // gate write happens before the setting is saved, so the worker cannot claim
+  // a row between the two writes; a failure aborts the switch (no commit).
+  const beforeModeChange = (next: ProcessMode, commit: () => void) => {
+    // N is derived from the queue read: before it lands (or after it failed)
+    // the waiting set is unknowable, so the switch must not happen at all.
+    if (!queue.isSuccess) return
+    if (next !== 'automatic' || waitingGated === 0) {
+      commit()
+      return
+    }
+    setConfirmSwitch({ count: waitingGated, commit })
+  }
+  const decideSwitch = (gated: boolean) => {
+    // Cancel and Escape stay live while busy; a second decision must not issue
+    // a second gate write after the first.
+    if (!confirmSwitch || gate.isPending) return
+    const { commit } = confirmSwitch
+    gate.mutate(gated, {
+      onSuccess: () => {
+        setConfirmSwitch(null)
+        commit()
+      },
+      onError: () => setConfirmSwitch(null),
+    })
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Mux Queue"
-        description="Every sync job that has not finished, plus any failed job until it is dismissed. In Manual mode a job waits for Start sync: starting a queued row analyses it and muxes a muxable report, and starting a ready row runs only the mux. The row leaves the queue when it is done."
+        description="Every sync job that has not finished, plus any failed job until it is dismissed. In Manual mode a job waits for Start sync: starting a queued row analyses it and muxes a muxable report, and starting a ready row runs only the mux. The row leaves the queue when it is done. The mode applies at approval: a job approved while Manual stays start-gated until you start it, even after you switch to Automatic."
+        mode={
+          <ProcessModeSwitch
+            section="mux.options"
+            label="Auto-mux"
+            notice="Automatic analyses and muxes each job as soon as it is approved. Manual waits for Start sync."
+            onBeforeChange={beforeModeChange}
+            pending={gate.isPending || !queue.isSuccess}
+          />
+        }
         actions={
           <>
             <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} waiting</Badge>
@@ -414,15 +470,21 @@ export function MuxQueuePage() {
         }
       />
 
-      <ProcessModeSwitch
-        section="mux.options"
-        label="Auto-mux"
-        notice="Automatic analyses and muxes each job as soon as it is approved. Manual waits for Start sync."
+      <ConfirmDialog
+        open={confirmSwitch !== null}
+        title={`Start ${confirmSwitch?.count ?? 0} waiting job(s) now?`}
+        description={`Automatic muxes each job as soon as it is approved. These ${confirmSwitch?.count ?? 0} jobs were approved while Manual was on.`}
+        confirmLabel="Start them now"
+        cancelLabel="Leave them waiting"
+        busy={gate.isPending}
+        onConfirm={() => decideSwitch(false)}
+        onCancel={() => decideSwitch(true)}
       />
 
       {queue.isLoading && <Spinner label="Loading mux queue" />}
       {queue.error && <Alert>Could not load the mux queue: {queue.error.message}</Alert>}
       {actionError && <Alert>Could not update the mux queue: {actionError.message}</Alert>}
+      {gate.error && <Alert>Could not update the start gate: {gate.error.message}</Alert>}
 
       {Object.entries(feedback).map(([id, entry]) => (
         <Alert key={id} tone={entry.error ? 'warning' : 'info'}>

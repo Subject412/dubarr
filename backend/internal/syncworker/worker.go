@@ -478,7 +478,7 @@ func (w *Worker) nextUnit(ctx context.Context, visited map[unitKey]bool) (id int
 	} else if ok {
 		return id, unitMux, requested, true, nil
 	}
-	if id, ok, err := w.nextQueued(ctx, visited, !automatic); err != nil {
+	if id, ok, err := w.nextQueued(ctx, visited, automatic); err != nil {
 		return 0, unitAnalyze, false, false, err
 	} else if ok {
 		return id, unitAnalyze, false, true, nil
@@ -523,10 +523,10 @@ func (w *Worker) processJob(ctx context.Context, id int64) error {
 		w.logf("syncworker: debug: job %d is %q, skipping", id, rec.Status)
 		return nil
 	}
-	// In Manual mode the claim must re-prove the admission the selection relied
-	// on, in the same UPDATE: the marker, or a hint (ADR-0030). Automatic admits
-	// every queued row.
-	claimed, err := w.store.ClaimSyncJob(ctx, id, !w.automaticMux(ctx))
+	// The claim must re-prove the admission the selection relied on, in the
+	// same UPDATE: in Manual the marker or a hint (ADR-0030), in Automatic also
+	// an ungated row, never a start-gated one.
+	claimed, err := w.store.ClaimSyncJob(ctx, id, w.automaticMux(ctx))
 	if err != nil {
 		return atStage("claim", err)
 	}
@@ -1510,22 +1510,15 @@ func tempoEligible(report analyze.Report) bool {
 }
 
 // nextQueued returns the lowest-id queued job that this pass has not visited
-// yet. In Manual mode (requireRequest) a queued row is not work until the
-// operator or a hint requested it, so only rows carrying the run-request marker
-// are selected; in Automatic mode every queued row is work. The visited
-// exclusion is the whole point: a requeued row keeps its id and would otherwise
-// be selected first on every iteration, starving everything behind it for the
-// rest of the pass.
-func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool, requireRequest bool) (int64, bool, error) {
-	query := `SELECT id FROM sync_mux_jobs WHERE status = 'queued' ORDER BY id ASC`
-	if requireRequest {
-		// Same admission the claim enforces atomically: the operator's marker,
-		// or the hint row that is ADR-0030's durable start intent. The hint is
-		// what keeps a re-held, re-released job startable after HoldSyncJob
-		// clears the marker.
-		query = `SELECT id FROM sync_mux_jobs WHERE status = 'queued' AND (mux_requested_at IS NOT NULL
-			OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id)) ORDER BY id ASC`
-	}
+// yet. The WHERE guard is the store's one start-admission predicate, so the
+// selection and the claim cannot drift: Manual admits only a row the operator or
+// a hint requested, Automatic also admits an ungated row. The visited exclusion
+// is the whole point: a requeued row keeps its id and would otherwise be
+// selected first on every iteration, starving everything behind it for the rest
+// of the pass.
+func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool, automatic bool) (int64, bool, error) {
+	query := `SELECT id FROM sync_mux_jobs WHERE status = 'queued' AND ` +
+		store.SyncJobStartAdmissionWhere(automatic) + ` ORDER BY id ASC`
 	rows, err := w.store.DB.QueryContext(ctx, query)
 	if err != nil {
 		return 0, false, fmt.Errorf("syncworker: read queued jobs: %w", err)
@@ -1547,21 +1540,18 @@ func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool, requi
 }
 
 // nextReadyForMux returns the oldest job parked at ready_for_review that a
-// pass has not visited. automatic admits every parked job (the switch starts
-// them unprompted); otherwise only a row the operator requested or one carrying
-// a sync hint is eligible (ADR-0030). The hint row is the durable "this job is
-// assisted" marker: a hinted job muxes in Manual mode with no second click, and
-// a normal parked job with no hint still waits.
+// pass has not visited. The WHERE guard is the store's one start-admission
+// predicate: Manual admits a row the operator requested or one carrying a sync
+// hint (ADR-0030), Automatic also admits an ungated parked job. A start-gated
+// row therefore still waits for its own marker even after the mode switches.
+// The hint row is the durable "this job is assisted" marker: a hinted job muxes
+// in Manual mode with no second click, and a normal parked job with no hint
+// still waits.
 func (w *Worker) nextReadyForMux(ctx context.Context, automatic bool, visited map[unitKey]bool) (id int64, requested, ok bool, err error) {
-	started := 0
-	if automatic {
-		started = 1
-	}
 	rows, err := w.store.DB.QueryContext(ctx, `
 		SELECT id, mux_requested_at IS NOT NULL FROM sync_mux_jobs
-		WHERE status = ? AND (mux_requested_at IS NOT NULL OR ?
-		      OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id))
-		ORDER BY id ASC`, store.SyncJobReadyForReview, started)
+		WHERE status = ? AND `+store.SyncJobStartAdmissionWhere(automatic)+`
+		ORDER BY id ASC`, store.SyncJobReadyForReview)
 	if err != nil {
 		return 0, false, false, fmt.Errorf("syncworker: read ready jobs: %w", err)
 	}

@@ -79,6 +79,9 @@ type MuxQueueJob struct {
 	// Requested is mux_requested_at IS NOT NULL: true only for a job the
 	// operator asked to mux, never for one the Automatic pass picked up.
 	Requested bool
+	// StartGated is the approval posture (start_gated): true means the job was
+	// approved while Manual was on and still waits for a start request or hint.
+	StartGated bool
 }
 
 // ListMuxQueueJobs is the one joined read behind GET /api/sync/queue. It returns
@@ -105,7 +108,8 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		       COALESCE(j.updated_at, ''), j.mux_requested_at IS NOT NULL,
 		       (SELECT count(*) FROM sync_hints h WHERE h.sync_job_id = j.id),
 		       (SELECT h.donor_shift_ms FROM sync_hints h
-		         WHERE h.sync_job_id = j.id ORDER BY h.id DESC LIMIT 1)
+		         WHERE h.sync_job_id = j.id ORDER BY h.id DESC LIMIT 1),
+		       COALESCE(j.start_gated, 0)
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
 		JOIN vault_media m ON m.id = a.vault_media_id
@@ -134,7 +138,7 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			&season, &episode, &job.LangISO2,
 			&job.CalculatedOffsetMS, &report,
 			&job.MuxRequestedAt, &job.DismissedAt, &job.UpdatedAt,
-			&job.Requested, &job.HintCount, &lastHint); err != nil {
+			&job.Requested, &job.HintCount, &lastHint, &job.StartGated); err != nil {
 			return nil, fmt.Errorf("store: scan mux queue job: %w", err)
 		}
 		job.TargetFilename = filepath.Base(job.TargetVideoPath)

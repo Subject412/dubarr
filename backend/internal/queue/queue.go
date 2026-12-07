@@ -518,6 +518,7 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		ForceIgnoreTagFilter: force,
 		AutoAccepted:         opts.AutoAccepted,
 		RequireExactMatch:    opts.RequireExactMatch,
+		StartGated:           s.manualProcessMode(ctx),
 	})
 	if err != nil && opts.RequireExactMatch && errors.Is(err, store.ErrImportCandidateState) {
 		// The gate's snapshot said exact, and the guarded write found the row
@@ -607,6 +608,26 @@ func (s *Service) forceTagOverrideAllowed(ctx context.Context) bool {
 		return false
 	}
 	return sec.AllowForceTagOverride
+}
+
+// manualProcessMode reports whether mux.options.process_mode is Manual (the
+// shipped default). An approval records this as the row's start-gated posture:
+// a missing, unreadable or non-automatic section reads as Manual, so a job is
+// never silently born automatic because the setting could not be read. It is the
+// same safe default as syncjob's manualMux and the sync worker's automaticMux.
+func (s *Service) manualProcessMode(ctx context.Context) bool {
+	if s.settings == nil {
+		return true
+	}
+	raw, ok, err := s.settings.Get(ctx, settings.KeyMuxOptions)
+	if err != nil || !ok {
+		return true
+	}
+	var opts settings.MuxOptions
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSpace(opts.ProcessMode), settings.MuxProcessAutomatic)
 }
 
 // writeQueueMutationError maps store sentinels shared by approve and the status
@@ -975,6 +996,7 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 		AutoAccepted:     false,
 		ReplaceSetID:     preview.Set.SetID,
 		RetireUnsupplied: req.RetireMissing,
+		StartGated:       s.manualProcessMode(ctx),
 	})
 	if err != nil {
 		writeUpgradeError(w, err, "could not update the queue item")

@@ -83,6 +83,7 @@ func BirthSyncJob(
 		ForceIgnoreTagFilter: job.ForceIgnoreTagFilter,
 		HeldReason:           reason,
 		OriginQueueID:        &origin,
+		StartGated:           job.StartGated,
 	})
 	if err != nil {
 		return store.SyncJobRecord{}, fmt.Errorf("extract: birth sync job for queue row %d: %w", job.ID, err)

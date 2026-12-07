@@ -27,7 +27,7 @@ import (
 func parkForMux(t *testing.T, r *rig, jobID int64, report analyze.Report) {
 	t.Helper()
 	ctx := context.Background()
-	if ok, err := r.store.ClaimSyncJob(ctx, jobID, false); err != nil || !ok {
+	if ok, err := r.store.ClaimSyncJob(ctx, jobID, true); err != nil || !ok {
 		t.Fatalf("ClaimSyncJob(%d) = %v/%v", jobID, ok, err)
 	}
 	offset := int64(1205)
@@ -168,6 +168,74 @@ func TestAutomaticModeAnalysesAndMuxesInOnePass(t *testing.T) {
 	}
 	if rec.OutputPath != out {
 		t.Fatalf("output_path = %q, want %q", rec.OutputPath, out)
+	}
+}
+
+// group 2b: a job approved while Manual was on is start-gated even after the
+// switch to Automatic. A pass does not analyse it until the operator starts it;
+// the request then carries it through in one pass.
+func TestStartGatedQueuedWaitsInAutomaticMode(t *testing.T) {
+	r := newRig(t) // the rig runs Automatic
+	jobID := r.newJob(t)
+	if _, err := r.store.SetSyncJobStartGate(context.Background(), true); err != nil {
+		t.Fatalf("SetSyncJobStartGate(true): %v", err)
+	}
+
+	ex := &fakeExecutor{report: stableReport()}
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, ex, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(ex.calls) != 0 {
+		t.Fatalf("Execute calls = %v, want none for a start-gated queued row", ex.calls)
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobQueued || !rec.StartGated {
+		t.Fatalf("row = %q gated %v, want queued and gated", rec.Status, rec.StartGated)
+	}
+
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	processPass(t, w)
+	if len(ex.calls) != 1 {
+		t.Fatalf("Execute calls = %v after the operator start, want one", ex.calls)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed after the start", rec.Status, rec.ErrorMessage)
+	}
+}
+
+// group 2c: a start-gated parked row is not muxed by an Automatic pass either;
+// only the operator's durable request starts it.
+func TestStartGatedParkedWaitsInAutomaticMode(t *testing.T) {
+	r := newRig(t) // the rig runs Automatic
+	jobID := r.newJob(t)
+	parkForMux(t, r, jobID, stableReport())
+	if _, err := r.store.SetSyncJobStartGate(context.Background(), true); err != nil {
+		t.Fatalf("SetSyncJobStartGate(true): %v", err)
+	}
+
+	out := filepath.Join(filepath.Dir(r.target), "Movie (2020) [ArcA310].gated.mkv")
+	mx := &fakeMuxer{result: mux.Result{OutputPath: out}}
+	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+	processPass(t, w)
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d, want 0 for a start-gated parked row", len(mx.jobs))
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status = %q, want ready_for_review", rec.Status)
+	}
+
+	if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	processPass(t, w)
+	if len(mx.jobs) != 1 || mx.jobs[0].ID != jobID {
+		t.Fatalf("Mux calls = %+v, want one mux of job %d after the request", mx.jobs, jobID)
+	}
+	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
 	}
 }
 

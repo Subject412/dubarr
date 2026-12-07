@@ -705,8 +705,12 @@ func (h *harness) execute(t *testing.T, jobID int64) (analyze.Report, string, st
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// The job must be analyzing before the analysis runs, exactly as in
-	// production.
-	if _, err := h.f.db.ClaimSyncJob(ctx, jobID, false); err != nil {
+	// production: the fixture approves under Manual, so the operator's start is
+	// the admission the claim re-proves.
+	if err := h.f.db.RequestSyncJobMux(ctx, jobID); err != nil {
+		t.Fatalf("RequestSyncJobMux(%d): %v", jobID, err)
+	}
+	if _, err := h.f.db.ClaimSyncJob(ctx, jobID, true); err != nil {
 		t.Fatalf("ClaimSyncJob(%d): %v", jobID, err)
 	}
 	return h.f.svc.Execute(ctx, jobID)

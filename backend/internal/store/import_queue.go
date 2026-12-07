@@ -73,6 +73,13 @@ func (s *Store) RecordImportCandidate(ctx context.Context, sourcePath, filename 
 // queue state.
 const forceJSONKey = "force_ignore_tag_filter"
 
+// startGatedJSONKey is the parsed_raw_json member holding the approval's
+// start-gated posture: true when mux.options.process_mode was Manual at
+// approval, false when it was Automatic. An approval always writes the explicit
+// boolean; a missing member is a pre-feature approval and reads as true, never
+// as a silent automatic approval.
+const startGatedJSONKey = "start_gated"
+
 // ErrImportCandidateNoTracks reports an approval that selected no donor
 // tracks. An approval is an explicit selection: there is no export-policy
 // fallback, so an empty selection is refused and the row stays pending.
@@ -182,6 +189,11 @@ type ImportApproval struct {
 	// import_queue.retire_unsupplied so the extraction hook does not have to
 	// infer the decision from JSON.
 	RetireUnsupplied bool
+	// StartGated is the mode that was on at approval: true (Manual) means the
+	// job born from this row starts only on an explicit start or a hint, false
+	// (Automatic) lets the worker claim it. It is recorded on the approval's
+	// JSON document, beside force_ignore_tag_filter and auto_accepted.
+	StartGated bool
 }
 
 // ApproveImportCandidate records an approval's explicit track selection, the
@@ -267,6 +279,13 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	}
 	if approval.AutoAccepted {
 		doc[autoAcceptedJSONKey] = json.RawMessage("true")
+	}
+	// Always explicit: a missing member is a pre-feature approval and reads as
+	// gated, so an Automatic approval must write false rather than drop the key.
+	if approval.StartGated {
+		doc[startGatedJSONKey] = json.RawMessage("true")
+	} else {
+		doc[startGatedJSONKey] = json.RawMessage("false")
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {
@@ -1178,6 +1197,11 @@ type ImportExtractionJob struct {
 	// intent, recorded on the queue row at approval. It wins over the gate where
 	// the sync job is born.
 	ForceIgnoreTagFilter bool
+	// StartGated is the mode that was on at approval, decoded from the same
+	// document. A missing member means a pre-feature approval: its posture is
+	// unknowable, so it reads as Manual (gated), never as a silent automatic
+	// approval.
+	StartGated bool
 	// ReplaceSetID is the old Vault Set a whole-set upgrade replaces (0 for an
 	// ordinary archive or a legacy per-track replacement). RetireUnsupplied
 	// records the operator's explicit choice to retire every old member the
@@ -1237,6 +1261,7 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 	job.MediaFolderPath = cacheFolder.String
 	job.IMDBID = cacheIMDB.String
 	job.MatchedLibraryCacheID = cacheID.Int64
+	job.StartGated = true // missing member = pre-feature approval: wait for a click
 	if payload := strings.TrimSpace(raw.String); raw.Valid && payload != "" && payload != "null" {
 		var doc map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
@@ -1245,6 +1270,11 @@ func (s *Store) NextImportExtraction(ctx context.Context) (ImportExtractionJob, 
 		if blob, ok := doc[forceJSONKey]; ok {
 			if err := json.Unmarshal(blob, &job.ForceIgnoreTagFilter); err != nil {
 				return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction %d: decode force override: %w", job.ID, err)
+			}
+		}
+		if blob, ok := doc[startGatedJSONKey]; ok {
+			if err := json.Unmarshal(blob, &job.StartGated); err != nil {
+				return ImportExtractionJob{}, false, fmt.Errorf("store: next import extraction %d: decode start gate: %w", job.ID, err)
 			}
 		}
 	}

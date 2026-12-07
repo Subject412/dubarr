@@ -21,7 +21,7 @@ type birthRig struct {
 	dir     string
 }
 
-func newBirthRig(t *testing.T, targetPath string, force bool) *birthRig {
+func newBirthRig(t *testing.T, targetPath string, force, startGated bool) *birthRig {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -75,6 +75,7 @@ func newBirthRig(t *testing.T, targetPath string, force bool) *birthRig {
 	if err := st.ApproveImportCandidate(ctx, queueID, store.ImportApproval{
 		Tracks:               []store.ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl", Mux: true}},
 		ForceIgnoreTagFilter: force,
+		StartGated:           startGated,
 	}); err != nil {
 		t.Fatalf("ApproveImportCandidate: %v", err)
 	}
@@ -164,7 +165,7 @@ func TestBirthSyncJobHoldsOrQueuesAtCreation(t *testing.T) {
 					t.Fatalf("write target: %v", err)
 				}
 			}
-			rig := newBirthRig(t, target, tc.force)
+			rig := newBirthRig(t, target, tc.force, false)
 			if rig.job.TargetVideoPath != target {
 				t.Fatalf("target_video_path = %q, want %q", rig.job.TargetVideoPath, target)
 			}
@@ -185,6 +186,9 @@ func TestBirthSyncJobHoldsOrQueuesAtCreation(t *testing.T) {
 			if rec.ForceIgnoreTagFilter != tc.force {
 				t.Errorf("persisted force = %v, want %v", rec.ForceIgnoreTagFilter, tc.force)
 			}
+			if rec.StartGated != rig.job.StartGated {
+				t.Errorf("persisted start_gated = %v, want %v", rec.StartGated, rig.job.StartGated)
+			}
 			if rec.OriginQueueID != rig.job.ID {
 				t.Errorf("origin_queue_id = %d, want %d", rec.OriginQueueID, rig.job.ID)
 			}
@@ -198,11 +202,44 @@ func TestBirthSyncJobHoldsOrQueuesAtCreation(t *testing.T) {
 	}
 }
 
+// TestBirthSyncJobCarriesStartGate pins the approval posture across the
+// hand-off: a Manual approval ("missing member" is the same safe default the
+// store applies) births a start-gated row; an Automatic one births an ungated
+// row the worker may claim.
+func TestBirthSyncJobCarriesStartGate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gated bool
+	}{
+		{"manual approval is start-gated", true},
+		{"automatic approval is ungated", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "Shrek (2001) [ArcA310].mkv")
+			if err := os.WriteFile(target, []byte("target"), 0o644); err != nil {
+				t.Fatalf("write target: %v", err)
+			}
+			rig := newBirthRig(t, target, false, tc.gated)
+			if rig.job.StartGated != tc.gated {
+				t.Fatalf("recorded start_gated = %v, want %v", rig.job.StartGated, tc.gated)
+			}
+			rec, err := BirthSyncJob(context.Background(), rig.store, taggedRule(), rig.job, rig.trackID, "pl")
+			if err != nil {
+				t.Fatalf("BirthSyncJob: %v", err)
+			}
+			if rec.StartGated != tc.gated {
+				t.Errorf("born start_gated = %v, want %v", rec.StartGated, tc.gated)
+			}
+		})
+	}
+}
+
 // TestBirthSyncJobRefusesWithoutALibraryTarget pins the boundary: a job cannot
 // exist without the arr identity that names its target, so the birth fails
 // loudly instead of inserting a half-keyed row.
 func TestBirthSyncJobRefusesWithoutALibraryTarget(t *testing.T) {
-	rig := newBirthRig(t, filepath.Join(t.TempDir(), "Shrek (2001) [ArcA310].mkv"), false)
+	rig := newBirthRig(t, filepath.Join(t.TempDir(), "Shrek (2001) [ArcA310].mkv"), false, false)
 	job := rig.job
 	job.MatchedLibraryCacheID = 0
 

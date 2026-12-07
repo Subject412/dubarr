@@ -146,6 +146,12 @@ func TestListMuxQueueJobs(t *testing.T) {
 		`UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, requested); err != nil {
 		t.Fatalf("request mux: %v", err)
 	}
+	// A manual-approved ready row carries the approval posture beside the
+	// identity the queue reports.
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET start_gated = 1 WHERE id = ?`, ready); err != nil {
+		t.Fatalf("gate the ready job: %v", err)
+	}
 	// The review row carries the report that parked it, a review reason and two
 	// hints; the anchor is the highest-match_z checkpoint's film midpoint.
 	if _, err := st.DB.Exec(
@@ -212,6 +218,12 @@ func TestListMuxQueueJobs(t *testing.T) {
 	}
 
 	readyJob := byID[ready]
+	if !readyJob.StartGated {
+		t.Error("ready start_gated = false, want true for a manual-approved row")
+	}
+	if byID[queued].StartGated {
+		t.Error("queued start_gated = true, want false")
+	}
 	if readyJob.Verdict != "ok" || readyJob.PrecisionMS != 1.25 {
 		t.Errorf("ready report = %q/%.2f, want ok/1.25", readyJob.Verdict, readyJob.PrecisionMS)
 	}

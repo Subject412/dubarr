@@ -137,6 +137,11 @@ type SyncJobRecord struct {
 	// SpeedMode is how that correction was applied (SpeedModeNone,
 	// SpeedModePreservePitch or SpeedModePALPitchRestore).
 	SpeedMode string
+	// StartGated is the approval posture (migration 0020): true means the job
+	// was approved while Manual was on, so it starts only on an explicit start
+	// request (or a hint), even if the mode is now Automatic. False means an
+	// Automatic pass may claim it.
+	StartGated bool
 }
 
 // HeldJob is one held row plus everything the eligibility projection needs,
@@ -178,6 +183,9 @@ type SyncJobCreate struct {
 	// OriginQueueID is the import_queue row this approval created the job for;
 	// nil for a manual Studio job.
 	OriginQueueID *int64
+	// StartGated records the mode that was on at approval: true waits for an
+	// explicit start, false lets an Automatic pass claim the row.
+	StartGated bool
 }
 
 // CreateSyncJob inserts a job and returns the persisted row. The status is
@@ -223,10 +231,11 @@ func (s *Store) CreateSyncJob(ctx context.Context, c SyncJobCreate) (SyncJobReco
 		INSERT INTO sync_mux_jobs
 		    (target_track_id, target_library_cache_id, target_video_path,
 		     target_lang_iso2, status, force_ignore_tag_filter, held_reason,
-		     origin_queue_id)
-		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?)`,
+		     origin_queue_id, start_gated)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
 		c.VaultTrackID, c.TargetLibraryCacheID, c.TargetVideoPath,
-		c.TargetLangISO2, status, boolInt(c.ForceIgnoreTagFilter), heldReason, origin)
+		c.TargetLangISO2, status, boolInt(c.ForceIgnoreTagFilter), heldReason, origin,
+		boolInt(c.StartGated))
 	if err != nil {
 		return SyncJobRecord{}, fmt.Errorf("store: insert sync job: %w", err)
 	}
@@ -266,7 +275,8 @@ const syncJobColumns = `
 	       COALESCE(force_ignore_tag_filter, 0), COALESCE(held_reason, ''),
 	       COALESCE(origin_queue_id, 0),
 	       COALESCE(mux_requested_at, ''), COALESCE(dismissed_at, ''),
-	       COALESCE(detected_fps_ratio, 1.0), COALESCE(speed_mode, 'none')
+	       COALESCE(detected_fps_ratio, 1.0), COALESCE(speed_mode, 'none'),
+	       COALESCE(start_gated, 0)
 	FROM sync_mux_jobs`
 
 func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error) {
@@ -278,7 +288,7 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
 		&rec.MuxRequestedAt, &rec.DismissedAt,
-		&rec.DetectedFPSRatio, &rec.SpeedMode)
+		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated)
 	return rec, err
 }
 
@@ -545,6 +555,36 @@ func (s *Store) DismissFailedSyncJob(ctx context.Context, id int64) error {
 	return s.syncJobMarkerMiss(ctx, id, syncJobDismissedColumn)
 }
 
+// SetSyncJobStartGate stamps the approval posture on every row that still waits
+// for a click, and returns how many it wrote. It is a status-preserving marker
+// write like dismissal, not a transition: the guard is the table-derived start
+// statuses, so only a queued or ready_for_review row is touched. A row that
+// already carries the operator's run request, or a hint, is already admitted and
+// keeps its posture.
+//
+// The UI calls this before saving the setting, so the worker cannot claim a
+// waiting row between the two writes.
+func (s *Store) SetSyncJobStartGate(ctx context.Context, gated bool) (int, error) {
+	clause, guardArgs := syncJobMoveClause("status", syncJobStartStatuses())
+	args := []any{boolInt(gated)}
+	args = append(args, guardArgs...)
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET start_gated = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE `+clause+`
+		  AND mux_requested_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id)`,
+		args...)
+	if err != nil {
+		return 0, fmt.Errorf("store: set sync job start gate: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: set sync job start gate rows: %w", err)
+	}
+	return int(n), nil
+}
+
 // RequestSyncJobMux records the operator's durable start request. The marker
 // (mux_requested_at) is the run request, not a mux-only one: on queued it starts
 // the whole sync, on ready_for_review it starts only the mux. It is a marker,
@@ -731,24 +771,35 @@ func (s *Store) RecordSyncJobSpeed(ctx context.Context, id int64, ratio float64,
 
 // syncJobRunRequestedWhere is the Manual start admission: the operator's run
 // marker, or a hint row, which ADR-0030 makes durable start intent. It is a
-// package-internal predicate, never caller input. ClaimSyncJob ANDs it into the
-// guarded UPDATE so the claim proves the same thing the worker's selection read,
-// closing the #48 select/claim race; that selection mirrors this predicate.
+// package-internal predicate, never caller input. ClaimSyncJob ANDs the same
+// admission the worker's selection read into the guarded UPDATE, closing the
+// #48 select/claim race.
 const syncJobRunRequestedWhere = `(mux_requested_at IS NOT NULL
 	OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id))`
 
+// SyncJobStartAdmissionWhere is the one start-admission predicate, shared by
+// selection (syncworker) and the claim so they cannot drift. Manual is exactly
+// today's rule: the operator's marker or a hint. Automatic also admits a row
+// approved while Automatic was on; a start-gated row still waits for the marker
+// or a hint, which is what makes a Manual approval a row fact rather than a
+// setting re-read at claim time.
+func SyncJobStartAdmissionWhere(automatic bool) string {
+	if automatic {
+		return "(start_gated = 0 OR " + syncJobRunRequestedWhere + ")"
+	}
+	return syncJobRunRequestedWhere
+}
+
 // ClaimSyncJob is the worker's queued -> analyzing claim. It clears any
 // recorded error so a reclaimed row does not carry the previous attempt's
-// message. requireRequest enforces the Manual admission atomically: a queued
-// row without the run marker or a hint cannot be claimed, even if selection saw
-// it before a concurrent clear. Automatic callers pass false.
-func (s *Store) ClaimSyncJob(ctx context.Context, id int64, requireRequest bool) (bool, error) {
-	extraWhere := ""
-	if requireRequest {
-		extraWhere = syncJobRunRequestedWhere
-	}
+// message. automatic selects the admission the claim enforces atomically: a
+// gated or unrequested row cannot be claimed by an Automatic pass, even if
+// selection saw it before a concurrent clear, and a Manual pass still requires
+// the run marker or a hint.
+func (s *Store) ClaimSyncJob(ctx context.Context, id int64, automatic bool) (bool, error) {
 	return s.transitionSyncJobWhere(ctx, s.DB, id,
-		[]SyncJobStatus{SyncJobQueued}, SyncJobAnalyzing, "error_message = NULL", extraWhere)
+		[]SyncJobStatus{SyncJobQueued}, SyncJobAnalyzing, "error_message = NULL",
+		SyncJobStartAdmissionWhere(automatic))
 }
 
 // RecordSyncJobReportAndPark records the analysis report and moves

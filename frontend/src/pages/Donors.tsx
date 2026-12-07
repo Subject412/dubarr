@@ -467,12 +467,15 @@ function LibrarySearchBox({ onSelect }: { onSelect: (entry: LibrarySearchItem) =
         aria-label="Search the arr library"
         autoComplete="off"
       />
+      <p className="mt-1 text-xs text-zinc-500">Type at least 2 characters.</p>
       {search.isFetching && <p className="mt-1 text-xs text-zinc-500">Searching…</p>}
       {search.error && (
         <p className="mt-1 text-xs text-red-400">Library search failed: {search.error.message}</p>
       )}
       {!tooShort && !search.isFetching && search.data && search.data.items.length === 0 && (
-        <p className="mt-1 text-xs text-zinc-500">No library matches.</p>
+        <p className="mt-1 text-xs text-zinc-500">
+          No library matches — check the title or refresh the Library.
+        </p>
       )}
       {!tooShort && search.data && search.data.items.length > 0 && (
         <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">

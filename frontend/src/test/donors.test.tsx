@@ -1026,6 +1026,49 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(normal.compareDocumentPosition(special) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
+  // #362: the search box names its own minimum, and a miss says what to try.
+  it('states the library-search minimum before typing and issues no one-character request', async () => {
+    const fetchMock = donorsFetch({ files: [notIdentifiedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByText('Type at least 2 characters.')).toBeInTheDocument()
+
+    const before = calls(fetchMock, '/api/imports/search-library', 'GET').length
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'k')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(calls(fetchMock, '/api/imports/search-library', 'GET')).toHaveLength(before)
+  })
+
+  it('explains a zero-result library search once the query reaches two characters', async () => {
+    const fetchMock = donorsFetch({
+      files: [notIdentifiedFile],
+      librarySearch: { default: [], specials: [] },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    const input = within(row).getByPlaceholderText(/Search the arr library/)
+    const miss = 'No library matches — check the title or refresh the Library.'
+
+    expect(within(row).queryByText(miss)).not.toBeInTheDocument()
+    await user.type(input, 'k')
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(within(row).queryByText(miss)).not.toBeInTheDocument()
+
+    await user.type(input, 'r')
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/imports/search-library', 'GET').length).toBeGreaterThan(0),
+    )
+    expect(
+      await within(row).findByText(miss, undefined, { timeout: 2000 }),
+    ).toBeInTheDocument()
+  })
+
   it('seeds the track selection from the tracks a manual match brings in', async () => {
     // The row starts not_identified with no tracks, then the manual match turns
     // it ready with two wanted tracks. The selection must follow the server's

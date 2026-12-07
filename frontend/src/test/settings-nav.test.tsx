@@ -449,6 +449,34 @@ describe('section navigation replaces history (#330)', () => {
     )
   })
 
+  // The submenu can be expanded off Settings with the chevron. Entering
+  // Settings from another page is a real move — pushing keeps Back on the page
+  // the operator came from instead of skipping it.
+  it('pushes when a category is clicked from another page', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/vault')
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /settings categories/i }))
+    const toggle = screen.getByRole('button', { name: /settings categories/i })
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+
+    expect(navigationTypes).toEqual(['POP'])
+    await user.click(within(submenu()).getByRole('link', { name: 'Mux options' }))
+
+    await waitFor(() => {
+      expect(navigationTypes).toEqual(['POP', 'PUSH'])
+    })
+    expect(await screen.findByTestId('settings-location')).toHaveTextContent(
+      '/settings?section=mux.options',
+    )
+    expect(within(submenu()).getByRole('link', { name: 'Mux options' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+  })
+
   // The `replace` is scoped to section links: leaving Settings still pushes, so
   // Back returns to the page the operator was reading.
   it('still pushes for the primary navigation', async () => {

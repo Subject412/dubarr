@@ -95,6 +95,30 @@ describe('AppShell navigation', () => {
 })
 
 describe('AppShell sidebar', () => {
+  // #330: the Settings scroll-spy watches `main`, so `main` must be the real
+  // scroll container. A viewport-height host plus `min-h-0` on the column and
+  // the main region stops the document from scrolling instead.
+  it('makes main the scrolling region under a viewport-height shell', async () => {
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+
+    const main = document.querySelector('main')
+    if (main === null) throw new Error('the shell renders no main region')
+    expect(main.className).toContain('min-h-0')
+    expect(main.className).toContain('overflow-y-auto')
+
+    const column = main.parentElement
+    expect(column).not.toBeNull()
+    expect(column?.className).toContain('min-h-0')
+
+    const host = screen.getByRole('complementary').parentElement
+    expect(host).not.toBeNull()
+    expect(host?.className).toContain('flex')
+    expect(host?.className).toContain('h-dvh')
+  })
+
   it('pins the aside with a viewport-height cap and scrolls the nav internally', async () => {
     mockAuthenticatedAdmin()
     renderWithProviders(<App />, { route: '/library' })

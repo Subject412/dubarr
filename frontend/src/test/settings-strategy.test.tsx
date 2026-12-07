@@ -8,10 +8,9 @@ import { SettingsPage } from '../pages/Settings'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
 /**
- * `analyze.DefaultPiecewisePolicy()` (#84, D5), field for field: segmentation is
- * off on a fresh install, because a piecewise job re-encodes the dub copy and
- * nobody should pay for that on a film that needed one offset. Both shipped
- * strategies below point at this object rather than copying the numbers twice.
+ * `analyze.DefaultPiecewisePolicy()` (#84), field for field: the legacy reading
+ * and what Fast and Balanced stand for. The shipped fresh-install section is
+ * `maximum_accuracy`, which switches the block on (#329) — see SHIPPED.
  */
 const PIECEWISE_DEFAULTS = {
   enabled: false,
@@ -215,8 +214,13 @@ describe('matching techniques settings (#82)', () => {
       /judged on match quality/i,
     )
 
-    // Both rows are on, so both disclosures are offered.
-    const disclosures = within(card).getAllByRole('button', { name: 'Advanced' })
+    // Both steps are on, so both step disclosures are offered. The piecewise
+    // block has its own Advanced (the shipped section switches it on since
+    // #329), so scope to the two step rows.
+    const piecewiseAdvanced = within(card).getByTestId('strategy-piecewise-advanced')
+    const disclosures = within(card)
+      .getAllByRole('button', { name: 'Advanced' })
+      .filter((button) => button !== piecewiseAdvanced)
     expect(disclosures).toHaveLength(2)
     await user.click(disclosures[0])
     await user.click(disclosures[1])
@@ -536,16 +540,16 @@ function piecewiseBlock(): HTMLElement {
 }
 
 describe('piecewise settings (#84)', () => {
-  it('ships switched off, with every knob hidden but described', async () => {
+  it('ships switched on, with every knob hidden but described', async () => {
     mockFetch()
     await openPage()
 
     const block = piecewiseBlock()
     const toggle = within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })
-    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
 
-    // Off means the knobs are not in the form at all — but each one is still
-    // described, so the operator can read what the switch would use.
+    // On still keeps the knobs out of the form until Advanced — but each one is
+    // described, so the operator can read what the switch uses.
     for (const knob of PIECEWISE_KNOBS) {
       expect(within(block).queryByLabelText(knob.label)).toBeNull()
       expect(
@@ -555,8 +559,11 @@ describe('piecewise settings (#84)', () => {
     // Exactly one help button per authored key: the switch plus five knobs.
     expect(within(block).getAllByRole('button', { name: /^About / })).toHaveLength(6)
 
-    // The SPA default is the server's documented policy, number for number.
-    expect(DEFAULT_SETTINGS['sync.strategy'].piecewise).toEqual(PIECEWISE_DEFAULTS)
+    // The SPA default is the server's shipped section, number for number.
+    expect(DEFAULT_SETTINGS['sync.strategy'].piecewise).toEqual({
+      ...PIECEWISE_DEFAULTS,
+      enabled: true,
+    })
   })
 
   it('reveals the five knobs with the documented defaults when switched on', async () => {
@@ -565,16 +572,22 @@ describe('piecewise settings (#84)', () => {
     await openPage()
 
     const block = piecewiseBlock()
-    await user.click(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE }))
-    expect(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })).toHaveAttribute(
-      'aria-checked',
-      'true',
-    )
-
-    // Still collapsed: the values are read out, with nothing to mis-set.
+    const toggle = within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })
+    // The shipped section starts switched on, knobs still collapsed.
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
     for (const knob of PIECEWISE_KNOBS) {
       expect(within(block).queryByLabelText(knob.label)).toBeNull()
     }
+
+    // The switch still works both ways: off hides the knobs, on brings them
+    // back with the documented numbers.
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+    for (const knob of PIECEWISE_KNOBS) {
+      expect(within(block).queryByLabelText(knob.label)).toBeNull()
+    }
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
 
     await user.click(within(block).getByRole('button', { name: 'Advanced' }))
     for (const knob of PIECEWISE_KNOBS) {
@@ -584,13 +597,18 @@ describe('piecewise settings (#84)', () => {
     expect(within(block).getAllByRole('button', { name: /^About / })).toHaveLength(6)
   })
 
-  it('round-trips the switch and an edited knob into the saved payload', async () => {
+  it('round-trips an edited knob into the saved payload', async () => {
     const user = userEvent.setup()
     const fetchMock = mockFetch()
     await openPage()
 
     const block = piecewiseBlock()
-    await user.click(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE }))
+    // The shipped section starts with the block on; editing a knob is the only
+    // change, and it is enough to make the section custom.
+    expect(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
     await user.click(within(block).getByRole('button', { name: 'Advanced' }))
     const cap = within(block).getByLabelText('At most how many segments')
     await user.clear(cap)
@@ -610,36 +628,46 @@ describe('piecewise settings (#84)', () => {
     expect(strategy.piecewise).toEqual({ ...PIECEWISE_DEFAULTS, enabled: true, max_segments: 8 })
   })
 
-  it('keeps the block off when a starting point is pressed, as the server preset does', async () => {
+  it('switches the block with the starting point: on for Maximum accuracy, off for Balanced', async () => {
     const user = userEvent.setup()
     const fetchMock = mockFetch({
-      strategy: { ...MAXIMUM_ACCURACY, piecewise: { ...PIECEWISE_DEFAULTS, enabled: true } },
+      strategy: { ...MAXIMUM_ACCURACY, piecewise: { ...PIECEWISE_DEFAULTS } },
     })
     await openPage()
 
     const block = piecewiseBlock()
-    expect(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })).toHaveAttribute(
-      'aria-checked',
-      'true',
-    )
+    const toggle = within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
 
-    // `settings.Preset` keeps the documented (off) block in every preset and
-    // `resolvePreset` compares it, so a press that left the switch on would be
-    // stored as `custom` while the button claims a starting point.
+    // #329: Maximum accuracy's canonical section includes the block, so the
+    // press switches it on and the stored label stays maximum_accuracy.
     await user.click(within(strategyCard()).getByRole('button', { name: 'Maximum accuracy (default)' }))
-    expect(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })).toHaveAttribute(
-      'aria-checked',
-      'false',
-    )
+    expect(toggle).toHaveAttribute('aria-checked', 'true')
 
     await user.click(screen.getByLabelText('Save Matching techniques'))
     await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(1))
-    const strategy = savedSection<{ preset: string; piecewise: unknown }>(
+    const pressed = savedSection<{ preset: string; piecewise: unknown }>(
       fetchMock,
       'sync.strategy',
     )
-    expect(strategy.preset).toBe('maximum_accuracy')
-    expect(strategy.piecewise).toEqual(PIECEWISE_DEFAULTS)
+    expect(pressed.preset).toBe('maximum_accuracy')
+    expect(pressed.piecewise).toEqual({ ...PIECEWISE_DEFAULTS, enabled: true })
+
+    // Balanced is the waveform-only section with the documented off block, so
+    // picking it stops the re-encode and its label is canonical too.
+    await user.click(within(strategyCard()).getByRole('button', { name: 'Balanced' }))
+    expect(toggle).toHaveAttribute('aria-checked', 'false')
+
+    await user.click(screen.getByLabelText('Save Matching techniques'))
+    await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(2))
+    // Balanced also stages the six checkpoint positions in the same PUT, so read
+    // the second request rather than the first matching section.
+    const balanced = putPayloads(fetchMock)[1]['sync.strategy'] as {
+      preset: string
+      piecewise: unknown
+    }
+    expect(balanced.preset).toBe('balanced')
+    expect(balanced.piecewise).toEqual(PIECEWISE_DEFAULTS)
   })
 })
 

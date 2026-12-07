@@ -116,7 +116,8 @@ export const PRESET_TECHNIQUES: Record<PresetName, () => SyncTechnique[]> = {
 /**
  * What a preset does to `sync.defaults.checkpoint_positions_pct`. Fast measures
  * three points instead of six and Balanced puts the shipped six back; Maximum
- * accuracy only changes the method list, so it has no entry here.
+ * accuracy leaves them alone and only changes the method list and the
+ * segmentation block, so it has no entry here.
  */
 export const PRESET_POSITIONS_PCT: Partial<Record<PresetName, number[]>> = {
   fast: [15, 50, 85],
@@ -124,10 +125,14 @@ export const PRESET_POSITIONS_PCT: Partial<Record<PresetName, number[]>> = {
 }
 
 /**
- * The segmentation block at its documented defaults (#84, D5): off, sampling
- * every 45 s with a 60 s window, a 250 ms split penalty, no segment shorter
- * than two minutes and at most a dozen of them — `analyze.DefaultPiecewisePolicy`,
- * field for field.
+ * The segmentation block at its documented defaults (#84): off, sampling every
+ * 45 s with a 60 s window, a 250 ms split penalty, no segment shorter than two
+ * minutes and at most a dozen of them — `analyze.DefaultPiecewisePolicy`, field
+ * for field.
+ *
+ * This is the legacy/absent-row reading and what Fast and Balanced stand for,
+ * not the shipped fresh-install section: since #329 `maximum_accuracy` turns
+ * the block on (see PRESET_PIECEWISE).
  *
  * `DEFAULT_SETTINGS['sync.strategy']` keeps its own literal because a Go test
  * brace-scans that file; this copy is what the editors seed a section written
@@ -143,11 +148,13 @@ export const DEFAULT_PIECEWISE: SyncPiecewisePolicy = {
 }
 
 /**
- * The segmentation block each starting point stands for — `settings.Preset`,
- * which keeps the documented (off) block in all three. The block is part of the
- * section that `resolvePreset` compares, so a press that left segmentation on
- * would be stored as `custom` while the button still claimed a starting point;
- * a press therefore stores the preset's own block.
+ * The segmentation block each starting point stands for — `settings.Preset`.
+ * Since #329 `maximum_accuracy` is the shipped fresh-install section and
+ * enables segmentation; `fast` and `balanced` keep the documented (off) block,
+ * so picking either stops the re-encode. The block is part of the section that
+ * `resolvePreset` compares, so a press that left it different from the preset's
+ * own block would be stored as `custom` while the button still claimed a
+ * starting point; a press therefore stores the preset's own block.
  *
  * Functions and a fresh object per call, for the same reason as the lists: the
  * editor edits the object it is handed.
@@ -155,7 +162,7 @@ export const DEFAULT_PIECEWISE: SyncPiecewisePolicy = {
 export const PRESET_PIECEWISE: Record<PresetName, () => SyncPiecewisePolicy> = {
   fast: () => ({ ...DEFAULT_PIECEWISE }),
   balanced: () => ({ ...DEFAULT_PIECEWISE }),
-  maximum_accuracy: () => ({ ...DEFAULT_PIECEWISE }),
+  maximum_accuracy: () => ({ ...DEFAULT_PIECEWISE, enabled: true }),
 }
 
 /**

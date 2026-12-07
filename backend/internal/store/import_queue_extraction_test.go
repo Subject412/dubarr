@@ -59,6 +59,17 @@ func queueRow(t *testing.T, s *Store, ctx context.Context, id int64) (status, me
 	return status, message
 }
 
+// progressRow reads the persisted stage and started_at for a queue id.
+func progressRow(t *testing.T, s *Store, ctx context.Context, id int64) (stage, startedAt string) {
+	t.Helper()
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(stage, ''), COALESCE(started_at, '') FROM import_queue WHERE id = ?`, id).
+		Scan(&stage, &startedAt); err != nil {
+		t.Fatalf("read progress for %d: %v", id, err)
+	}
+	return stage, startedAt
+}
+
 func TestApproveImportCandidateRecordsExplicitTracks(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
@@ -280,8 +291,40 @@ func TestClaimImportExtraction(t *testing.T) {
 			if status, _ := queueRow(t, s, ctx, id); status != tt.status {
 				t.Errorf("status = %q after claim, want %q (claim must not change state)", status, tt.status)
 			}
+			stage, startedAt := progressRow(t, s, ctx, id)
+			if tt.wantClaimed {
+				if stage != string(ImportStageExtracting) {
+					t.Errorf("stage = %q after claim, want %q", stage, ImportStageExtracting)
+				}
+				if startedAt == "" {
+					t.Error("started_at is empty after a claim")
+				}
+			} else if stage != "" || startedAt != "" {
+				t.Errorf("progress = %q/%q for a refused claim, want empty", stage, startedAt)
+			}
 		})
 	}
+
+	t.Run("second claim preserves started_at", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+		id := ids["/w/donor.mkv"]
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET stage = ?, started_at = '2026-01-02 03:04:05' WHERE id = ?`,
+			string(ImportStageVerifying), id); err != nil {
+			t.Fatalf("seed progress: %v", err)
+		}
+		claimed, err := s.ClaimImportExtraction(ctx, id)
+		if err != nil || !claimed {
+			t.Fatalf("claim = (%v, %v), want (true, nil)", claimed, err)
+		}
+		stage, startedAt := progressRow(t, s, ctx, id)
+		if stage != string(ImportStageExtracting) {
+			t.Errorf("stage = %q, want the claim to restart at %q", stage, ImportStageExtracting)
+		}
+		if startedAt != "2026-01-02 03:04:05" {
+			t.Errorf("started_at = %q, want the first claim preserved", startedAt)
+		}
+	})
 
 	t.Run("unknown id reports not claimed", func(t *testing.T) {
 		s, ctx, _ := extractionFixture(t, nil)
@@ -322,6 +365,110 @@ func TestClaimImportExtractionExclusivity(t *testing.T) {
 	}
 }
 
+func TestSetImportStage(t *testing.T) {
+	t.Run("extracting row records every declared stage", func(t *testing.T) {
+		for _, stage := range []ImportStage{ImportStageExtracting, ImportStageVerifying, ImportStageWritingVault} {
+			t.Run(string(stage), func(t *testing.T) {
+				s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+				id := ids["/w/donor.mkv"]
+				if err := s.SetImportStage(ctx, id, stage); err != nil {
+					t.Fatalf("SetImportStage(%q): %v", stage, err)
+				}
+				got, _ := progressRow(t, s, ctx, id)
+				if got != string(stage) {
+					t.Errorf("stage = %q, want %q", got, stage)
+				}
+				if status, _ := queueRow(t, s, ctx, id); status != string(ImportExtracting) {
+					t.Errorf("status = %q after a stage write, want extracting (stage is not a transition)", status)
+				}
+			})
+		}
+	})
+
+	for _, status := range []string{"pending_approval", "completed", "ignored", "failed"} {
+		t.Run("refused from "+status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": status})
+			id := ids["/w/donor.mkv"]
+			err := s.SetImportStage(ctx, id, ImportStageVerifying)
+			if !errors.Is(err, ErrImportExtractionState) {
+				t.Fatalf("error = %v, want ErrImportExtractionState", err)
+			}
+			if stage, _ := progressRow(t, s, ctx, id); stage != "" {
+				t.Errorf("stage = %q on a refused write, want empty", stage)
+			}
+			if got, _ := queueRow(t, s, ctx, id); got != status {
+				t.Errorf("status = %q, want %q unchanged", got, status)
+			}
+		})
+	}
+
+	t.Run("unknown id is not found", func(t *testing.T) {
+		s, ctx, _ := extractionFixture(t, nil)
+		if err := s.SetImportStage(ctx, 4242, ImportStageVerifying); !errors.Is(err, ErrImportCandidateNotFound) {
+			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+		}
+	})
+}
+
+// TestImportProgressClearsAtTheAttemptBoundaries pins that progress belongs to
+// one attempt: a new approval resets it, and both terminal outcomes clear the
+// stage. started_at survives a finish so a failed row still knows when it ran.
+func TestImportProgressClearsAtTheAttemptBoundaries(t *testing.T) {
+	t.Run("approval resets the previous attempt", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "pending_approval"})
+		id := ids["/w/donor.mkv"]
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET stage = 'writing_vault', started_at = '2026-01-02 03:04:05' WHERE id = ?`, id); err != nil {
+			t.Fatalf("seed stale progress: %v", err)
+		}
+		if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}}); err != nil {
+			t.Fatalf("ApproveImportCandidate: %v", err)
+		}
+		stage, startedAt := progressRow(t, s, ctx, id)
+		if stage != "" || startedAt != "" {
+			t.Errorf("progress = %q/%q after approval, want it cleared", stage, startedAt)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		finish func(context.Context, *Store, int64) error
+		status ImportStatus
+	}{
+		{name: "completed clears the stage", finish: func(ctx context.Context, s *Store, id int64) error {
+			return s.MarkImportCompleted(ctx, id)
+		}, status: ImportCompleted},
+		{name: "failed clears the stage", finish: func(ctx context.Context, s *Store, id int64) error {
+			return s.MarkImportFailed(ctx, id, "boom")
+		}, status: ImportFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
+			id := ids["/w/donor.mkv"]
+			if err := s.SetImportStage(ctx, id, ImportStageVerifying); err != nil {
+				t.Fatalf("SetImportStage: %v", err)
+			}
+			if _, err := s.DB.ExecContext(ctx,
+				`UPDATE import_queue SET started_at = '2026-01-02 03:04:05' WHERE id = ?`, id); err != nil {
+				t.Fatalf("seed started_at: %v", err)
+			}
+			if err := tc.finish(ctx, s, id); err != nil {
+				t.Fatalf("finish: %v", err)
+			}
+			stage, startedAt := progressRow(t, s, ctx, id)
+			if stage != "" {
+				t.Errorf("stage = %q after finish, want it cleared", stage)
+			}
+			if startedAt != "2026-01-02 03:04:05" {
+				t.Errorf("started_at = %q after finish, want the attempt's start kept", startedAt)
+			}
+			if status, _ := queueRow(t, s, ctx, id); status != string(tc.status) {
+				t.Errorf("status = %q, want %q", status, tc.status)
+			}
+		})
+	}
+}
+
 func TestRejectImportCandidate(t *testing.T) {
 	t.Run("pending approval is rejected", func(t *testing.T) {
 		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "pending_approval"})
@@ -356,14 +503,22 @@ func TestRejectImportCandidate(t *testing.T) {
 }
 
 func TestRequeueImportCandidate(t *testing.T) {
-	t.Run("extracting is requeued", func(t *testing.T) {
+	t.Run("extracting is requeued and its progress cleared", func(t *testing.T) {
 		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
 		id := ids["/w/donor.mkv"]
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET stage = ?, started_at = '2026-01-02 03:04:05' WHERE id = ?`,
+			string(ImportStageWritingVault), id); err != nil {
+			t.Fatalf("seed progress: %v", err)
+		}
 		if err := s.RequeueImportCandidate(ctx, id); err != nil {
 			t.Fatalf("RequeueImportCandidate: %v", err)
 		}
 		if status, _ := queueRow(t, s, ctx, id); status != string(ImportPendingApproval) {
 			t.Fatalf("status = %q, want %q", status, ImportPendingApproval)
+		}
+		if stage, startedAt := progressRow(t, s, ctx, id); stage != "" || startedAt != "" {
+			t.Errorf("progress = %q/%q after requeue, want both cleared", stage, startedAt)
 		}
 	})
 

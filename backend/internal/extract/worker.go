@@ -51,6 +51,7 @@ type extractTranscoder interface {
 type JobStore interface {
 	NextImportExtraction(ctx context.Context) (store.ImportExtractionJob, bool, error)
 	ClaimImportExtraction(ctx context.Context, id int64) (bool, error)
+	SetImportStage(ctx context.Context, id int64, stage store.ImportStage) error
 	MarkImportCompleted(ctx context.Context, id int64) error
 	MarkImportFailed(ctx context.Context, id int64, errorMessage string) error
 }
@@ -347,6 +348,18 @@ func (w *Worker) ProcessOnce(ctx context.Context) (processed bool, err error) {
 	}
 	w.logf("extract: job %d finished: %s", job.ID, outcome)
 	return true, nil
+}
+
+// setImportStage reports extraction progress without ever failing the job: the
+// stage is a display hint, so a write that misses (the row already finished, or
+// the store refused it) is logged and the extraction continues.
+func (w *Worker) setImportStage(ctx context.Context, id int64, stage store.ImportStage) {
+	if w.store == nil {
+		return
+	}
+	if err := w.store.SetImportStage(ctx, id, stage); err != nil {
+		w.logf("extract: job %d: record stage %s: %v", id, stage, err)
+	}
 }
 
 // errorSummary trims an error to a single storable line.

@@ -133,6 +133,56 @@ func TestSummaryIgnoresLegacyDonorGateVerdict(t *testing.T) {
 	}
 }
 
+// TestSummaryExposesImportProgress pins the read-model half of #335: the shared
+// summary carries the stage, the attempt start and the last write as stored, so
+// the donor listing can format them without a second query or a schema guess.
+func TestSummaryExposesImportProgress(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	var id int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM import_queue WHERE source_file_path = '/w/donor.mkv'`).Scan(&id); err != nil {
+		t.Fatalf("read id: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue
+		 SET status = 'extracting', stage = ?, started_at = '2026-01-02 03:04:05',
+		     updated_at = '2026-01-02 03:04:06'
+		 WHERE id = ?`, string(ImportStageVerifying), id); err != nil {
+		t.Fatalf("seed progress: %v", err)
+	}
+
+	summary, ok, err := s.ImportCandidateSummaryByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("ImportCandidateSummaryByID = (ok=%v, err=%v)", ok, err)
+	}
+	if summary.Stage != string(ImportStageVerifying) {
+		t.Errorf("Stage = %q, want %q", summary.Stage, ImportStageVerifying)
+	}
+	if summary.StartedAt != "2026-01-02 03:04:05" {
+		t.Errorf("StartedAt = %q, want the stored timestamp", summary.StartedAt)
+	}
+	if summary.UpdatedAt != "2026-01-02 03:04:06" {
+		t.Errorf("UpdatedAt = %q, want the stored timestamp", summary.UpdatedAt)
+	}
+
+	list, err := s.ListImportCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListImportCandidates: %v", err)
+	}
+	if len(list) != 1 || list[0].Stage != summary.Stage || list[0].StartedAt != summary.StartedAt || list[0].UpdatedAt != summary.UpdatedAt {
+		t.Errorf("list row = %+v, want the same progress as the single read", list)
+	}
+}
+
 // TestImportCandidateMatchTargetIgnoresLegacyDonorGateVerdict pins approve's
 // pairing source: the donor path stored on the row must never become the target.
 func TestImportCandidateMatchTargetIgnoresLegacyDonorGateVerdict(t *testing.T) {

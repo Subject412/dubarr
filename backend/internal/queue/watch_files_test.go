@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -146,9 +147,10 @@ func TestWatchFilesListsDiskAndJoinsCandidates(t *testing.T) {
 }
 
 // TestWatchFilesHidesFinishedRows is #196: the listing shows work, not history.
-// A completed, ignored or extracting row leaves its file out of the response
-// entirely; only the pending row is an item, and a hidden file is absent rather
-// than rendered as one the scanner has not picked up.
+// An ignored row leaves its file out of the response entirely, while a pending
+// row is an item; a hidden file is absent rather than rendered as one the
+// scanner has not picked up. Extracting and a fresh completed row are visible
+// now (#335); their tests follow.
 func TestWatchFilesHidesFinishedRows(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
@@ -157,16 +159,8 @@ func TestWatchFilesHidesFinishedRows(t *testing.T) {
 	pendingPath := writeWatchFile(t, watchDir, "pending.mkv", 1)
 	pendingID := h.insertCandidate(t, pendingPath, "pending_approval", 1)
 
-	var finished []string
-	for _, entry := range []struct{ name, status string }{
-		{"completed.mkv", "completed"},
-		{"ignored.mkv", "ignored"},
-		{"extracting.mkv", "extracting"},
-	} {
-		path := writeWatchFile(t, watchDir, entry.name, 1)
-		h.insertCandidate(t, path, entry.status, 1)
-		finished = append(finished, path)
-	}
+	ignoredPath := writeWatchFile(t, watchDir, "ignored.mkv", 1)
+	h.insertCandidate(t, ignoredPath, "ignored", 1)
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
 	if len(body.Items) != 1 {
@@ -179,11 +173,9 @@ func TestWatchFilesHidesFinishedRows(t *testing.T) {
 	if item.Candidate == nil || item.Candidate.ID != pendingID || item.Candidate.Status != "pending_approval" {
 		t.Errorf("item candidate = %+v, want the pending row %d", item.Candidate, pendingID)
 	}
-	for _, path := range finished {
-		for _, listed := range body.Items {
-			if listed.Path == path {
-				t.Errorf("%s was listed; a finished row is absent, not not-picked-up", filepath.Base(path))
-			}
+	for _, listed := range body.Items {
+		if listed.Path == ignoredPath {
+			t.Error("an ignored row was listed; it is absent, not not-picked-up")
 		}
 	}
 }
@@ -213,8 +205,8 @@ func TestWatchFilesKeepsUnrecordedFile(t *testing.T) {
 }
 
 // TestWatchFilesCandidateStatuses lists the statuses that are work: a pending
-// row is joined and projected, while a completed or ignored row leaves its file
-// out of the listing entirely (#196).
+// row is joined and projected, while an ignored row and a completed row past the
+// grace window leave their files out of the listing entirely (#196).
 func TestWatchFilesCandidateStatuses(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
@@ -223,8 +215,12 @@ func TestWatchFilesCandidateStatuses(t *testing.T) {
 	completedPath := writeWatchFile(t, watchDir, "completed.mkv", 1)
 	ignoredPath := writeWatchFile(t, watchDir, "ignored.mkv", 1)
 	pendingID := h.insertCandidate(t, pendingPath, "pending_approval", 1)
-	h.insertCandidate(t, completedPath, "completed", 1)
+	completedID := h.insertCandidate(t, completedPath, "completed", 1)
 	h.insertCandidate(t, ignoredPath, "ignored", 1)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET updated_at = datetime('now', '-1 hour') WHERE id = ?`, completedID); err != nil {
+		t.Fatalf("age the completed row: %v", err)
+	}
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
 	if len(body.Items) != 1 {
@@ -917,23 +913,28 @@ func TestWatchFilesReportsDonorUnreadable(t *testing.T) {
 	}
 }
 
-// TestWatchFilesReportsFailedRowProjection is #196's counterpart: of the
-// statuses after approval only failed is work. It projects to its terminal state
-// with no tracks and no action; extracting, completed and ignored leave their
-// files out of the listing.
+// TestWatchFilesReportsPostApprovalStates is #196's counterpart, extended by
+// #335: an in-flight extraction, a just-completed row and an undismissed failure
+// are all work, while ignored leaves its file out. The failed row still projects
+// to its terminal state with no tracks and no action.
 func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
 	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
 
-	var failedPath string
+	paths := map[string]string{}
 	for _, status := range []string{"extracting", "completed", "failed", "ignored"} {
 		path := writeWatchFile(t, watchDir, status+".mkv", 1)
 		id := h.insertCandidate(t, path, status, 1)
 		h.linkCandidate(t, id, cacheID)
-		if status == "failed" {
-			failedPath = path
+		paths[status] = path
+		if status == "extracting" {
+			if _, err := h.db.Exec(
+				`UPDATE import_queue SET stage = ?, started_at = CURRENT_TIMESTAMP WHERE id = ?`,
+				string(store.ImportStageVerifying), id); err != nil {
+				t.Fatalf("seed extracting stage: %v", err)
+			}
 		}
 	}
 	if _, err := h.db.Exec(
@@ -942,13 +943,39 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	}
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != 1 {
-		t.Fatalf("items = %+v, want only the failed row", body.Items)
+	if len(body.Items) != 3 {
+		t.Fatalf("items = %+v, want extracting, completed and failed", body.Items)
 	}
-	if body.Items[0].Path != failedPath {
-		t.Fatalf("item path = %q, want %q", body.Items[0].Path, failedPath)
+	byPath := map[string]WatchFileItem{}
+	for _, item := range body.Items {
+		byPath[item.Path] = item
 	}
-	candidate := oneCandidate(t, body)
+	if _, ok := byPath[paths["ignored"]]; ok {
+		t.Error("an ignored row is listed")
+	}
+	extracting, ok := byPath[paths["extracting"]]
+	if !ok || extracting.Candidate == nil {
+		t.Fatalf("extracting row = %+v, want a candidate", extracting)
+	}
+	if extracting.Candidate.State != string(donor.StateApproved) {
+		t.Errorf("extracting state = %q, want %q", extracting.Candidate.State, donor.StateApproved)
+	}
+	if extracting.Candidate.Stage != string(store.ImportStageVerifying) {
+		t.Errorf("stage = %q, want %q", extracting.Candidate.Stage, store.ImportStageVerifying)
+	}
+	if extracting.Candidate.StartedAt == "" {
+		t.Error("started_at is empty for an extracting row")
+	}
+	completed, ok := byPath[paths["completed"]]
+	if !ok || completed.Candidate == nil || completed.Candidate.State != string(donor.StateCompleted) {
+		t.Errorf("completed row = %+v, want the completed projection", completed)
+	}
+
+	item := byPath[paths["failed"]]
+	candidate := item.Candidate
+	if candidate == nil {
+		t.Fatalf("failed candidate = nil")
+	}
 	if candidate.State != string(donor.StateFailed) {
 		t.Errorf("failed projected to %q, want %q", candidate.State, donor.StateFailed)
 	}
@@ -966,12 +993,126 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	}
 }
 
+// TestVisibleImportRowGrace pins the pure visibility predicate with a fixed
+// clock: extracting is always visible, failed until dismissed, and completed
+// only inside the 30 s grace, failing closed on an empty or unparseable
+// timestamp so a legacy row can never resurrect.
+func TestVisibleImportRowGrace(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name      string
+		status    string
+		updated   string
+		dismissed string
+		want      bool
+	}{
+		{name: "pending is visible", status: "pending_approval", want: true},
+		{name: "extracting is visible", status: "extracting", want: true},
+		{name: "failed undismissed is visible", status: "failed", want: true},
+		{name: "failed dismissed is hidden", status: "failed", dismissed: "2026-01-02 03:00:00"},
+		{name: "completed 29s old is visible", status: "completed", updated: "2026-01-02 03:03:36", want: true},
+		{name: "completed exactly at the grace edge is visible", status: "completed", updated: "2026-01-02 03:03:35", want: true},
+		{name: "completed past the grace is hidden", status: "completed", updated: "2026-01-02 03:03:34"},
+		{name: "completed in the future is hidden", status: "completed", updated: "2026-01-02 03:05:00"},
+		{name: "completed with no timestamp is hidden", status: "completed"},
+		{name: "completed with an unparseable timestamp is hidden", status: "completed", updated: "not a time"},
+		{name: "ignored is hidden", status: "ignored"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			row := store.ImportCandidateSummary{
+				Status:      tt.status,
+				UpdatedAt:   tt.updated,
+				DismissedAt: tt.dismissed,
+			}
+			if got := visibleImportRow(row, now); got != tt.want {
+				t.Errorf("visibleImportRow(%q, %q) = %v, want %v", tt.status, tt.updated, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestWatchFilesSynthesisesRowsWithoutFiles is #335's visibility contract: an
+// in-flight, just-completed and undismissed-failed row whose source file is gone
+// still appears, built from the row, while an approvable pending row without a
+// file is never offered. Once the completed grace expires it disappears.
+func TestWatchFilesSynthesisesRowsWithoutFiles(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+
+	extracting := h.insertCandidate(t, filepath.Join(watchDir, "gone-extracting.mkv"), "extracting", 9)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET stage = ?, started_at = '2026-01-02 03:04:05' WHERE id = ?`,
+		string(store.ImportStageWritingVault), extracting); err != nil {
+		t.Fatalf("seed extracting progress: %v", err)
+	}
+	failed := h.insertCandidate(t, filepath.Join(watchDir, "gone-failed.mkv"), "failed", 8)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET error_message = 'mkvextract: boom' WHERE id = ?`, failed); err != nil {
+		t.Fatalf("seed failed error: %v", err)
+	}
+	completed := h.insertCandidate(t, filepath.Join(watchDir, "gone-completed.mkv"), "completed", 6)
+	h.insertCandidate(t, filepath.Join(watchDir, "gone-pending.mkv"), "pending_approval", 7)
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	if len(body.Items) != 3 {
+		t.Fatalf("items = %+v, want extracting, failed and completed", body.Items)
+	}
+	byPath := map[string]WatchFileItem{}
+	for _, item := range body.Items {
+		byPath[item.Path] = item
+	}
+	if _, ok := byPath[filepath.Join(watchDir, "gone-pending.mkv")]; ok {
+		t.Error("a pending row without a source file was synthesised; an approvable row must never be offered")
+	}
+
+	extractingItem, ok := byPath[filepath.Join(watchDir, "gone-extracting.mkv")]
+	if !ok || extractingItem.Candidate == nil {
+		t.Fatalf("extracting row = %+v, want a synthesised candidate", extractingItem)
+	}
+	if extractingItem.FileSize != 9 || extractingItem.Filename != "gone-extracting.mkv" {
+		t.Errorf("synthesised metadata = size %d name %q, want the row's", extractingItem.FileSize, extractingItem.Filename)
+	}
+	if got := extractingItem.Candidate.Stage; got != string(store.ImportStageWritingVault) {
+		t.Errorf("stage = %q, want %q", got, store.ImportStageWritingVault)
+	}
+	if got := extractingItem.Candidate.StartedAt; got != "2026-01-02T03:04:05Z" {
+		t.Errorf("started_at = %q, want RFC 3339 UTC", got)
+	}
+	if extractingItem.ModifiedAt == "" {
+		t.Error("modified_at is empty for a synthesised row")
+	}
+
+	failedItem, ok := byPath[filepath.Join(watchDir, "gone-failed.mkv")]
+	if !ok || failedItem.Candidate == nil {
+		t.Fatalf("failed row = %+v, want a synthesised candidate", failedItem)
+	}
+	if failedItem.Candidate.StateReason != "mkvextract: boom" {
+		t.Errorf("failed reason = %q, want the recorded error", failedItem.Candidate.StateReason)
+	}
+	if _, ok := byPath[filepath.Join(watchDir, "gone-completed.mkv")]; !ok {
+		t.Error("a just-completed row is not visible")
+	}
+
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET updated_at = datetime('now', '-1 hour') WHERE id = ?`, completed); err != nil {
+		t.Fatalf("age the completed row: %v", err)
+	}
+	body = decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	for _, item := range body.Items {
+		if item.Path == filepath.Join(watchDir, "gone-completed.mkv") {
+			t.Error("a completed row past the grace window is still visible")
+		}
+	}
+}
+
 // TestWatchFilesDonorStates is the one table over every state the listing can
 // project: an unrecorded file, each pending projection and the one terminal
 // status it still lists (failed). It pins the state, its sentence, the actions
 // it offers and whether the listing had to probe, so the listing and
-// donor.Derive cannot drift apart. Completed, ignored and extracting rows are
-// not here: the listing omits them (#196).
+// donor.Derive cannot drift apart. The post-approval statuses are pinned by
+// TestWatchFilesReportsPostApprovalStates, not repeated here.
 func TestWatchFilesDonorStates(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1346,9 +1487,15 @@ func TestWatchFilesSharesOneVaultReadPerTitle(t *testing.T) {
 	h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
 	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
 
-	// One finished donor of the same title: its languages are read for nobody.
+	// One finished donor of the same title, past the grace window: its
+	// languages are read for nobody.
 	hidden := writeWatchFile(t, watchDir, "finished-donor.mkv", 1)
-	h.linkCandidate(t, h.insertCandidate(t, hidden, "completed", 1), cacheID)
+	hiddenID := h.insertCandidate(t, hidden, "completed", 1)
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET updated_at = datetime('now', '-1 hour') WHERE id = ?`, hiddenID); err != nil {
+		t.Fatalf("age the completed row: %v", err)
+	}
+	h.linkCandidate(t, hiddenID, cacheID)
 
 	for _, name := range []string{"first-donor.mkv", "second-donor.mkv"} {
 		path := writeWatchFile(t, watchDir, name, 1)
@@ -1359,7 +1506,7 @@ func TestWatchFilesSharesOneVaultReadPerTitle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListImportCandidates: %v", err)
 	}
-	if got := vaultCacheIDs(rows); !slices.Equal(got, []int64{cacheID}) {
+	if got := vaultCacheIDs(rows, time.Now()); !slices.Equal(got, []int64{cacheID}) {
 		t.Fatalf("vault cache ids = %v, want one id for the shared title", got)
 	}
 

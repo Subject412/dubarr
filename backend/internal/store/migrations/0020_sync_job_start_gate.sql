@@ -1,4 +1,4 @@
--- 0020: a sync job records whether it was approved start-gated (ADR-0032, #333).
+-- 0020: a sync job records whether it was approved start-gated (#333; docs/plans/queue-ux.md U4).
 --
 -- Additive forward migration. schema.sql still mirrors 0001 and is not edited.
 --

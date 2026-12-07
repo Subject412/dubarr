@@ -1,4 +1,4 @@
--- 0021: the import queue records the in-flight extraction stage (ADR-0032, #335).
+-- 0021: the import queue records the in-flight extraction stage (#335; docs/plans/queue-ux.md U8).
 --
 -- Additive forward migration. schema.sql still mirrors 0001 and is not edited.
 --

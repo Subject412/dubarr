@@ -844,3 +844,42 @@ describe('Mux Queue empty state', () => {
     expect(screen.queryByRole('table')).toBeNull()
   })
 })
+
+describe('Mux Queue badge column (#331)', () => {
+  const longTitle =
+    'An Extremely Long Media Title Whose Name Alone Could Push The Badge Out Of Its Column'
+  const longTarget =
+    'An Extremely Long Target Filename That Would Push Every Badge Off The Row If It Could (2026) [Director Cut] [2160p] [HDR] [ArcA310].mkv'
+  const longItem = queueItem({
+    id: 31,
+    media_title: longTitle,
+    target_filename: longTarget,
+  })
+
+  it('truncates a long title and filename with the full value on hover, and keeps the badge in a fixed column', async () => {
+    const { fetchMock } = muxFetch({ items: [longItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-31')
+    const label = `${longTitle} (2026)`
+    const title = within(row).getByText(label)
+    expect(title).toHaveAttribute('title', label)
+    expect(title).toHaveClass('truncate')
+
+    const filename = within(row).getByText(longTarget)
+    expect(filename).toHaveAttribute('title', longTarget)
+    expect(filename).toHaveClass('truncate')
+
+    // The badge sits in its own shrink-0 column to the right of the flexible
+    // text block, so the filename can never move it.
+    const column = within(row).getByText('Ready to mux').closest('.shrink-0')
+    expect(column).not.toBeNull()
+    expect(column).toHaveClass('justify-end')
+
+    const outer = row.querySelector(':scope > div')
+    expect(outer).toHaveClass('items-start')
+    expect(outer).not.toHaveClass('flex-wrap')
+    expect(row.querySelector('.min-w-0.flex-1')).not.toBeNull()
+  })
+})

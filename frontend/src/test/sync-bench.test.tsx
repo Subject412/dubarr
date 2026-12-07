@@ -253,6 +253,21 @@ describe('sync bench', () => {
     expect(container.querySelectorAll('source')).toHaveLength(0)
   })
 
+  it('shows a static ms unit beside the donor shift input', async () => {
+    const { fetchMock } = benchFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncBench job={job} />)
+
+    const input = await screen.findByLabelText('Donor shift in milliseconds')
+    expect(input).toHaveAttribute('step', '10')
+    expect(input).toHaveValue(1200)
+
+    const unit = screen.getByTestId('sync-bench-shift-unit')
+    expect(unit).toHaveTextContent('ms')
+    expect(unit).toHaveAttribute('aria-hidden', 'true')
+    expect(input.nextElementSibling).toBe(unit)
+  })
+
   it('re-seeks the donor set when the shift changes', async () => {
     const user = userEvent.setup()
     const { fetchMock } = benchFetch()

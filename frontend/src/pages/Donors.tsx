@@ -30,6 +30,7 @@ import {
   useWatchFiles,
 } from '../lib/hooks'
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
+import { LanguageCombobox } from '../components/LanguageCombobox'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
 
 /** Distinct treatment per donor state, so a parked row never looks approvable. */
@@ -180,16 +181,6 @@ function languageList(codes: string[]): string {
  */
 type AssignmentMap = Record<number, Record<number, string>>
 
-/** The distinct languages the row offers as suggestions, in the order they arrived. */
-function languageSuggestions(candidate: WatchFileCandidate): string[] {
-  const seen = new Set<string>()
-  for (const code of [...candidate.target_languages, ...candidate.vault_languages]) {
-    const trimmed = code.trim()
-    if (trimmed) seen.add(trimmed)
-  }
-  return Array.from(seen)
-}
-
 /**
  * Whether the donor file itself carries a usable tag. `und` (and an empty tag)
  * is not one: the operator names it and the server archives what they chose.
@@ -210,12 +201,10 @@ function fileTagged(track: WatchFileTrack): boolean {
 function TrackLanguageCell({
   track,
   assignment,
-  listId,
   onAssign,
 }: {
   track: WatchFileTrack
   assignment?: string
-  listId: string
   onAssign: (streamIndex: number, language: string) => void
 }) {
   const [confirming, setConfirming] = useState(false)
@@ -257,20 +246,18 @@ function TrackLanguageCell({
   }
 
   return (
-    <label className="mt-1 flex flex-col gap-1" data-testid={`track-language-${track.stream_index}`}>
+    <div className="mt-1 flex flex-col gap-1" data-testid={`track-language-${track.stream_index}`}>
       <span className="text-[11px] text-amber-300/90">
         {value.trim() === '' ? 'Choose a language' : 'Language'}
       </span>
-      <input
+      <LanguageCombobox
         value={value}
-        list={listId}
-        placeholder="pl"
-        autoComplete="off"
-        aria-label={`Language for track ${track.stream_index}`}
-        onChange={(event) => onAssign(track.stream_index, event.target.value)}
-        className="w-24 rounded-md border border-ink-700 bg-ink-950 px-2 py-1 text-xs text-zinc-100 focus:border-accent-500 focus:outline-none"
+        onChange={(language) => onAssign(track.stream_index, language)}
+        ariaLabel={`Language for track ${track.stream_index}`}
+        placeholder="Search languages"
+        className="w-40"
       />
-    </label>
+    </div>
   )
 }
 
@@ -283,7 +270,6 @@ function TrackTable({
   tracks,
   selected,
   assignments,
-  suggestions,
   onToggle,
   onAssign,
   onUpgrade,
@@ -291,20 +277,13 @@ function TrackTable({
   tracks: WatchFileTrack[]
   selected: number[]
   assignments: Record<number, string>
-  suggestions: string[]
   onToggle: (track: WatchFileTrack) => void
   onAssign: (streamIndex: number, language: string) => void
   /** Offered only for a vault-held track on a row that can still be replaced. */
   onUpgrade?: (track: WatchFileTrack) => void
 }) {
-  const listId = useId()
   return (
     <div className="mt-4 overflow-x-auto">
-      <datalist id={listId}>
-        {suggestions.map((language) => (
-          <option key={language} value={language} />
-        ))}
-      </datalist>
       <table className="w-full text-left text-xs" data-testid="donor-tracks">
         <thead className="text-[11px] uppercase tracking-wider text-zinc-500">
           <tr>
@@ -330,7 +309,6 @@ function TrackTable({
                   <TrackLanguageCell
                     track={track}
                     assignment={assignments[track.stream_index]}
-                    listId={listId}
                     onAssign={onAssign}
                   />
                 </td>
@@ -1124,7 +1102,6 @@ function DonorRow({
             tracks={tracks}
             selected={selected}
             assignments={assignments}
-            suggestions={languageSuggestions(candidate)}
             onToggle={toggleTrack}
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}

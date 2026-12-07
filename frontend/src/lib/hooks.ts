@@ -32,6 +32,7 @@ import {
   type LibraryMovieResource,
   type LibraryRootsInstance,
   type LibrarySearchResponse,
+  type LanguagesResponse,
   type LogLevel,
   type LogsQuery,
   type LogsResponse,
@@ -73,6 +74,8 @@ export const queryKeys = {
   authStatus: ['auth', 'status'] as const,
   me: ['auth', 'me'] as const,
   settings: ['settings'] as const,
+  /** The language vocabulary; one request per page, cached for the session. */
+  languages: ['languages'] as const,
   health: ['health'] as const,
   watchFiles: ['watch', 'files'] as const,
   vault: ['vault'] as const,
@@ -140,6 +143,21 @@ export function useSettings(enabled = true): UseQueryResult<SettingsEnvelope> {
     queryKey: queryKeys.settings,
     queryFn: api.settings,
     enabled,
+  })
+}
+
+/**
+ * The language vocabulary the combobox offers. It is one page-level read: the
+ * query is cached for the session, so a table of untagged tracks renders one
+ * request, not one per row.
+ */
+export function useLanguages(enabled = true): UseQueryResult<LanguagesResponse> {
+  return useQuery({
+    queryKey: queryKeys.languages,
+    queryFn: api.languages,
+    enabled,
+    staleTime: Infinity,
+    retry: false,
   })
 }
 

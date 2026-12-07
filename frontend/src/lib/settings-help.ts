@@ -122,7 +122,8 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Only match tracks with this ffmpeg channel layout (stereo, 5.1, 7.1, ...). Layout names are validated so a typo is rejected on save.',
     when_sample_rate:
       'Only match tracks whose archived sample rate is exactly this value in Hz.',
-    when_lang_iso2: 'Only match tracks tagged with this two-letter language code, e.g. pl.',
+    when_lang_iso2:
+      'Only match tracks in the chosen language. Pick it from the vocabulary; the value is stored as its ISO 639-1 code (Polish → pl).',
     when_variant:
       'Only match tracks with this variant label, e.g. dubbing or commentary.',
     then_codec:

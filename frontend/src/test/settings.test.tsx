@@ -1452,9 +1452,20 @@ describe('processing filter (issue #9)', () => {
 })
 
 describe('audio transcode rules', () => {
+  /** The language vocabulary the rule's combobox reads. */
+  const AUDIO_LANGUAGES = {
+    languages: [
+      { code: 'en', name: 'English' },
+      { code: 'pl', name: 'Polish' },
+    ],
+  }
+
   function mockAudioFetch(): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url.includes('/api/languages')) {
+        return jsonResponse(AUDIO_LANGUAGES)
+      }
       if (url.includes('/api/settings') && isMethod(init, 'GET')) {
         return jsonResponse({ settings: {} })
       }
@@ -1536,6 +1547,49 @@ describe('audio transcode rules', () => {
     for (const field of ['bitrate_bps', 'channels', 'channel_layout', 'sample_rate']) {
       expect(Object.prototype.hasOwnProperty.call(rule.then, field)).toBe(false)
     }
+  })
+
+  it('stores the picked vocabulary language as its ISO 639-1 code', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockAudioFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Add rule' }))
+    await user.click(screen.getByLabelText('Rule 1 language code'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+
+    expect(screen.getByLabelText('Rule 1 language code')).toHaveValue('Polish (pl)')
+    await user.click(screen.getByLabelText('Save Audio transcoding'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    const rules = savedRules(fetchMock)
+    expect(rules[0]).toMatchObject({ when: { lang_iso2: 'pl' } })
+  })
+
+  it('clears the rule language to empty with Any language', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockAudioFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Add rule' }))
+    const language = () => screen.getByLabelText('Rule 1 language code')
+    await user.click(language())
+    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+    await user.click(language())
+    await user.click(await screen.findByRole('option', { name: 'Any language' }))
+
+    expect(language()).toHaveValue('')
+    await user.click(screen.getByLabelText('Save Audio transcoding'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    const rule = savedRules(fetchMock)[0] as { when: Record<string, unknown> }
+    expect(Object.prototype.hasOwnProperty.call(rule.when, 'lang_iso2')).toBe(false)
   })
 })
 

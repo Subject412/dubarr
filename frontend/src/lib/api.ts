@@ -14,6 +14,17 @@ export type User = {
   is_admin: boolean
 }
 
+/** One writable language: the canonical ISO 639-1 code and its display name. */
+export type LanguageOption = {
+  code: string
+  name: string
+}
+
+/** The full vocabulary `GET /api/languages` serves, sorted by display name. */
+export type LanguagesResponse = {
+  languages: LanguageOption[]
+}
+
 export type BrowseEntry = {
   name: string
   path: string
@@ -1934,6 +1945,11 @@ export const api = {
   browse: (path: string) =>
     request<BrowseResponse>(`/api/system/browse?path=${encodeURIComponent(path)}`),
   health: () => request<Health>('/api/health'),
+  /**
+   * The full language vocabulary from the one probe-owned table. The UI filters
+   * this list; it never invents a code the write boundaries would refuse.
+   */
+  languages: () => request<LanguagesResponse>('/api/languages'),
   /**
    * The donor listing. `assign` carries the operator's language assignments,
    * sent as `?assign=<queue>:<stream>:<language>`, so the server recomputes the

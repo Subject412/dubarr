@@ -336,8 +336,8 @@ func (s *SyncDefaults) UnmarshalJSON(data []byte) error {
 // runs are one schema — no translation layer to drift.
 type StrategyOptions analyze.Strategy
 
-// UnmarshalJSON materialises the shipped strategy when the section does not
-// carry a list.
+// UnmarshalJSON materialises the legacy balanced baseline when the section does
+// not carry a list.
 //
 // Three cases need it. A row written before 0.5.0 has no `techniques` key at
 // all; the SPA's generic section editor posts back exactly what it was served;
@@ -758,7 +758,8 @@ func Defaults(dataDir string) map[string]any {
 			Rules: []transcode.Rule{},
 		},
 		// Shipped default: the maximum-accuracy preset — waveform on every
-		// checkpoint, then MFCC where that answer was weak. Seed writes the
+		// checkpoint, then MFCC where that answer was weak, with the piecewise
+		// block switched on so the whole film is sampled. Seed writes the
 		// legacy balanced/off section instead on an existing install.
 		KeySyncStrategy: StrategyOptions(Preset(analyze.PresetMaximumAccuracy)),
 		KeyVaultNaming: VaultNaming{
@@ -1187,9 +1188,9 @@ func serveable(key, value string) json.RawMessage {
 	case KeySyncStrategy:
 		// A row written before 0.5.0 carries neither key, and a hand-edited
 		// one may carry only some of them. Decoding into the current schema
-		// resolves an absent list to the shipped strategy and re-marshalling
-		// serves a section that always has something to run. The stored row is
-		// left untouched.
+		// resolves an absent list to the legacy balanced baseline and
+		// re-marshalling serves a section that always has something to run. The
+		// stored row is left untouched.
 		var p StrategyOptions
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes
@@ -2135,12 +2136,17 @@ func validateSync(p *SyncDefaults) error {
 // functions is what would let a preset mean two different things in two places,
 // which is why this replaced PresetTechniques rather than sitting beside it.
 //
-// No preset switches segmentation on (#84). Piecewise is the one setting that
-// changes what a job *does* to the operator's dub copy — a re-cut file encoded
-// once, instead of a mux with an offset — so it is only ever on because someone
-// said so, never because a stored preset was redefined under them. A section
-// that enables it is therefore `custom`, which is the one label that cannot be
-// mistaken for "nothing changed" (D5).
+// Only `maximum_accuracy` switches segmentation on (#329), and it does so
+// because it is the section [Defaults] and [Store.Seed] ship on a fresh
+// install: a new database samples the whole film and reports segments instead
+// of publishing one compromise offset over a re-cut dub. Piecewise is the one
+// setting that changes what a job *does* to the operator's dub copy — a re-cut
+// file encoded once, instead of a mux with an offset — so `fast` and `balanced`
+// leave it off: picking either of them must stop the re-encode, and a section
+// that enables it while claiming one of those labels is `custom`. The canonical
+// rule is unchanged: a stored `maximum_accuracy` with the block off no longer
+// matches this preset, so it keeps running its old plan until the operator
+// saves, and that save is stored `custom` rather than redefined under them.
 //
 // `custom` has no canonical section — it is what every other section is called —
 // and returns the zero Strategy.
@@ -2152,8 +2158,8 @@ func validateSync(p *SyncDefaults) error {
 //
 // D4a: `fast` keeps the waveform matcher and spends fewer checkpoints instead
 // (3 rather than 6, a sync.defaults decision), so its list is `balanced`'s.
-// MFCC is never a preset: its hop error is only acceptable once an operator
-// opts in.
+// MFCC is never a first or only preset step: its hop error is only acceptable as
+// the second opinion `maximum_accuracy` runs where the waveform answer was weak.
 //
 // The σ gate is per technique. The waveform entry is gated by it — 5σ is the
 // shipped "a human should look" line on the sample correlator's curve. The
@@ -2176,6 +2182,11 @@ func Preset(name string) analyze.Strategy {
 		balanced.Techniques = append([]analyze.Technique(nil), balanced.Techniques...)
 		return balanced
 	case analyze.PresetMaximumAccuracy:
+		// Segmentation on: this is the shipped fresh-install section, and the
+		// canonical rule above makes the block part of the preset, not an
+		// unrelated default the operator has to discover.
+		piecewise := analyze.DefaultPiecewisePolicy()
+		piecewise.Enabled = true
 		return analyze.Strategy{
 			Preset: analyze.PresetMaximumAccuracy,
 			Techniques: []analyze.Technique{
@@ -2198,8 +2209,10 @@ func Preset(name string) analyze.Strategy {
 					ZGate:         false,
 				},
 			},
-			// Off, like every preset: see above.
-			Piecewise: analyze.DefaultPiecewisePolicy(),
+			// On, at the documented numbers: the shipped default samples the
+			// whole film and reports segments. `fast` and `balanced` keep it
+			// off (see above).
+			Piecewise: piecewise,
 		}
 	default:
 		return analyze.Strategy{}

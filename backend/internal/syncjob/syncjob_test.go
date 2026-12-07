@@ -543,6 +543,19 @@ func shifted(samples []int16, lead int) []int16 {
 	return out
 }
 
+// pinLegacyStrategy stores analyze.DefaultStrategy() — the balanced/off
+// section — for a test whose subject is not the shipped default (#329).
+func pinLegacyStrategy(t *testing.T, f *fixture) {
+	t.Helper()
+	raw, err := json.Marshal(settings.StrategyOptions(analyze.DefaultStrategy()))
+	if err != nil {
+		t.Fatalf("marshal legacy strategy: %v", err)
+	}
+	if err := f.settings.Set(context.Background(), settings.KeySyncStrategy, raw); err != nil {
+		t.Fatalf("pin legacy strategy: %v", err)
+	}
+}
+
 func TestExecuteEndToEnd(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "ffprobe", "mkvmerge"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -550,6 +563,9 @@ func TestExecuteEndToEnd(t *testing.T) {
 		}
 	}
 	f := newFixture(t)
+	// The subject is the job path and its six checkpoints, not the shipped
+	// preset: pin the balanced/off section so segmentation changes nothing here.
+	pinLegacyStrategy(t, f)
 	dir := t.TempDir()
 	const sampleRate = 8000
 	base := noise16(30*sampleRate, 21)
@@ -952,9 +968,9 @@ func engineIDs(engines map[analyze.TechniqueID]analyze.Engine) []analyze.Techniq
 	return ids
 }
 
-// TestStrategyWithoutMFCCBuildsNoMFCEEngine: the shipped strategy is one
-// waveform entry, so the map runAnalysis hands analyze holds exactly that and
-// no mfcc entry.
+// TestStrategyWithoutMFCCBuildsNoMFCEEngine: the legacy balanced baseline is
+// one waveform entry, so the map runAnalysis hands analyze holds exactly that
+// and no mfcc entry.
 //
 // The map is what the pipeline routes on, so an mfcc engine built "just in
 // case" would be a matcher the job was never configured to run — and with
@@ -971,7 +987,7 @@ func TestStrategyWithoutMFCCBuildsNoMFCEEngine(t *testing.T) {
 		t.Fatalf("engines = %v, want exactly one entry (waveform)", engineIDs(engines))
 	}
 	if _, ok := engines[analyze.TechniqueMFCC]; ok {
-		t.Fatal("the shipped strategy registered an mfcc engine: a job would consult a matcher its strategy never names")
+		t.Fatal("the legacy balanced baseline registered an mfcc engine: a job would consult a matcher its strategy never names")
 	}
 	if engines[analyze.TechniqueWaveform] == nil {
 		t.Fatalf("engines = %v, want the waveform entry: nothing could answer", engineIDs(engines))

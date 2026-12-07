@@ -706,9 +706,9 @@ type Report struct {
 	// techniques produced them.
 	Strategy Strategy `json:"strategy"`
 	// Piecewise is the segmentation result (#84) and is absent unless the
-	// feature ran: a job with the shipped strategy has no key at all, which is
-	// how a reader tells "piecewise was off" from "piecewise ran and found
-	// nothing".
+	// feature ran: a job on the legacy balanced baseline has no key at all,
+	// which is how a reader tells "piecewise was off" from "piecewise ran and
+	// found nothing".
 	Piecewise *Piecewise `json:"piecewise,omitempty"`
 	// ReviewReason says, in one operator-facing sentence, why a job needs a
 	// human look even though the verdict alone does not demand it — today only

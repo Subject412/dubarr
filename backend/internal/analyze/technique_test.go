@@ -281,19 +281,20 @@ func TestKnownTechniqueIDs(t *testing.T) {
 	}
 }
 
-// TestDefaultStrategyShipsPiecewiseOff is D5 stated as a test: the shipped
-// strategy segments nothing, at the documented numbers, so a fresh install
-// produces 0.4.0's report.
-func TestDefaultStrategyShipsPiecewiseOff(t *testing.T) {
+// TestDefaultStrategyKeepsPiecewiseOff pins the legacy balanced baseline's D5
+// reading: it segments nothing, at the documented numbers, so an absent or
+// unconfigured row still produces 0.4.0's report. The shipped fresh-install
+// section is `settings.Preset(maximum_accuracy)`, which enables it (#329).
+func TestDefaultStrategyKeepsPiecewiseOff(t *testing.T) {
 	s := DefaultStrategy()
 	if s.Piecewise.Enabled {
-		t.Fatal("DefaultStrategy() segments by default: D5 makes piecewise opt-in")
+		t.Fatal("the legacy balanced baseline segments: piecewise stays off there")
 	}
 	if want := DefaultPiecewisePolicy(); s.Piecewise != want {
 		t.Fatalf("DefaultStrategy().Piecewise = %+v, want the documented default %+v", s.Piecewise, want)
 	}
 	if !s.Piecewise.IsZero() {
-		t.Fatal("the shipped piecewise block is not its own zero value: every report would grow a key")
+		t.Fatal("the legacy piecewise block is not its own zero value: every report would grow a key")
 	}
 }
 

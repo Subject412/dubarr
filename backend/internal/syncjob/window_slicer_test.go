@@ -617,6 +617,9 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 	h.f.svc.windowDecode = h.decode.decode
 	h.f.svc.wholeDecode = h.wholeDecode
 	h.f.svc.engine = h.engine
+	// The subject is the slicer and its scripted six-point plan, not the shipped
+	// preset: pin the analyzer's balanced/off section so the plan is unchanged.
+	pinLegacyStrategy(t, h.f)
 	return h
 }
 

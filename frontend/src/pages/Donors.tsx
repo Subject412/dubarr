@@ -467,12 +467,15 @@ function LibrarySearchBox({ onSelect }: { onSelect: (entry: LibrarySearchItem) =
         aria-label="Search the arr library"
         autoComplete="off"
       />
+      <p className="mt-1 text-xs text-zinc-500">Type at least 2 characters.</p>
       {search.isFetching && <p className="mt-1 text-xs text-zinc-500">Searching…</p>}
       {search.error && (
         <p className="mt-1 text-xs text-red-400">Library search failed: {search.error.message}</p>
       )}
       {!tooShort && !search.isFetching && search.data && search.data.items.length === 0 && (
-        <p className="mt-1 text-xs text-zinc-500">No library matches.</p>
+        <p className="mt-1 text-xs text-zinc-500">
+          No library matches — check the title or refresh the Library.
+        </p>
       )}
       {!tooShort && search.data && search.data.items.length > 0 && (
         <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
@@ -1032,17 +1035,20 @@ function DonorRow({
   return (
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
       <Card className="overflow-hidden">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
             <h2
               className="truncate text-base font-semibold text-zinc-100"
               title={candidate ? mediaHeading(candidate, file.filename) : file.filename}
             >
               {candidate ? mediaHeading(candidate, file.filename) : file.filename}
             </h2>
-            <p className="mt-1 text-xs text-zinc-500">
-              watch file <span className="font-mono text-zinc-400">{file.filename}</span>
-              {episode && <span className="ml-2 text-zinc-400">{episode}</span>}
+            <p className="mt-1 flex min-w-0 items-center gap-1 text-xs text-zinc-500">
+              <span className="shrink-0">watch file</span>
+              <span className="truncate font-mono text-zinc-400" title={file.filename}>
+                {file.filename}
+              </span>
+              {episode && <span className="ml-2 shrink-0 text-zinc-400">{episode}</span>}
             </p>
             {candidate?.multi_episode && (
               <p className="mt-1 text-xs text-amber-300/90" data-testid="donor-multi-episode-hint">
@@ -1053,7 +1059,7 @@ function DonorRow({
               {formatBytes(file.file_size)} · added {new Date(file.modified_at).toLocaleString()}
             </p>
           </div>
-          <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="flex shrink-0 items-center justify-end gap-2">
             {candidate && candidate.status === 'extracting' && candidate.auto_accepted && (
               <span data-testid="donor-auto-accepted">
                 <Badge tone="accent">Approved automatically</Badge>

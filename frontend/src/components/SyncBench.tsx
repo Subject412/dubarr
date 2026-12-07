@@ -487,17 +487,26 @@ function BenchPlayer({
         >
           −10 ms
         </Button>
-        <input
-          type="number"
-          step={10}
-          aria-label="Donor shift in milliseconds"
-          value={shiftMs}
-          onChange={(event) => {
-            const next = Math.round(Number(event.target.value))
-            if (Number.isFinite(next)) setShiftMs(next)
-          }}
-          className="w-24 rounded-md border border-ink-700 bg-ink-950/70 px-2 py-1 font-mono text-sm text-zinc-100 focus:border-accent-500 focus:outline-none"
-        />
+        <div className="flex shrink-0 items-center gap-1">
+          <input
+            type="number"
+            step={10}
+            aria-label="Donor shift in milliseconds"
+            value={shiftMs}
+            onChange={(event) => {
+              const next = Math.round(Number(event.target.value))
+              if (Number.isFinite(next)) setShiftMs(next)
+            }}
+            className="w-24 rounded-md border border-ink-700 bg-ink-950/70 px-2 py-1 font-mono text-sm text-zinc-100 focus:border-accent-500 focus:outline-none"
+          />
+          <span
+            data-testid="sync-bench-shift-unit"
+            aria-hidden="true"
+            className="text-[11px] text-zinc-400"
+          >
+            ms
+          </span>
+        </div>
         <Button
           size="sm"
           variant="secondary"

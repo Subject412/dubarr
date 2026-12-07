@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import type {
   ArrRadarrOptions,
@@ -1058,9 +1058,9 @@ export function SettingsPage() {
               >
                 {group.title}
               </h2>
-              {settingsSectionsInGroup(group.key).map((section) =>
-                renderSettingsCard(section.key),
-              )}
+              {settingsSectionsInGroup(group.key).map((section) => (
+                <Fragment key={section.key}>{renderSettingsCard(section.key)}</Fragment>
+              ))}
             </section>
           ))}
         </div>

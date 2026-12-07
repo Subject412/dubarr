@@ -543,6 +543,19 @@ func shifted(samples []int16, lead int) []int16 {
 	return out
 }
 
+// pinLegacyStrategy stores analyze.DefaultStrategy() — the balanced/off
+// section — for a test whose subject is not the shipped default (#329).
+func pinLegacyStrategy(t *testing.T, f *fixture) {
+	t.Helper()
+	raw, err := json.Marshal(settings.StrategyOptions(analyze.DefaultStrategy()))
+	if err != nil {
+		t.Fatalf("marshal legacy strategy: %v", err)
+	}
+	if err := f.settings.Set(context.Background(), settings.KeySyncStrategy, raw); err != nil {
+		t.Fatalf("pin legacy strategy: %v", err)
+	}
+}
+
 func TestExecuteEndToEnd(t *testing.T) {
 	for _, tool := range []string{"ffmpeg", "ffprobe", "mkvmerge"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -550,6 +563,9 @@ func TestExecuteEndToEnd(t *testing.T) {
 		}
 	}
 	f := newFixture(t)
+	// The subject is the job path and its six checkpoints, not the shipped
+	// preset: pin the balanced/off section so segmentation changes nothing here.
+	pinLegacyStrategy(t, f)
 	dir := t.TempDir()
 	const sampleRate = 8000
 	base := noise16(30*sampleRate, 21)

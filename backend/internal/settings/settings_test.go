@@ -2965,18 +2965,28 @@ func TestSetRejectsUnknownLowpassFilter(t *testing.T) {
 //
 // A fresh install seeds the `maximum_accuracy` preset: waveform on every
 // checkpoint, then MFCC as a second opinion where the waveform answer was weak.
-// #84 keeps the `piecewise` block in the same section, still off at the
-// documented numbers (D5); those numbers are written out because the section is
+// #84 keeps the `piecewise` block in the same section; #329 switches it on at
+// the documented numbers, so a new install samples the whole film instead of
+// publishing one offset. Those numbers are written out because the section is
 // the document the operator edits — the UI has to be served the values it would
 // be editing. That is why the block is always present here and absent from a
 // report while it is off (analyze.Strategy omits it at the shipped values;
 // settings.StrategyOptions always writes it).
-const defaultStrategyJSON = `{"preset":"maximum_accuracy","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.15,"min_match_z":0,"z_gate":false}],"piecewise":{"enabled":false,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
+const defaultStrategyJSON = `{"preset":"maximum_accuracy","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.15,"min_match_z":0,"z_gate":false}],"piecewise":{"enabled":true,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
+
+// maximumAccuracyOffStrategyJSON is the canonical maximum-accuracy section from
+// before #329: the same two techniques with segmentation still off. A stored
+// copy keeps its bytes and its one-offset plan until the operator saves.
+const maximumAccuracyOffStrategyJSON = `{"preset":"maximum_accuracy","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.15,"min_match_z":0,"z_gate":false}],"piecewise":{"enabled":false,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
 
 // balancedStrategyJSON is the section a pre-change install stored: the
 // `balanced` preset with segmentation off, which was the shipped default before
 // a fresh install moved to `maximum_accuracy`.
 const balancedStrategyJSON = `{"preset":"balanced","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true}],"piecewise":{"enabled":false,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
+
+// prePiecewiseStrategyJSON is a pre-#84 row: no `piecewise` key at all. It must
+// keep reading off, never inherit the new install default.
+const prePiecewiseStrategyJSON = `{"preset":"balanced","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true}]}`
 
 func TestKnownKeysIncludesSyncStrategy(t *testing.T) {
 	if KeySyncStrategy != "sync.strategy" {
@@ -2995,8 +3005,8 @@ func TestKnownKeysIncludesSyncStrategy(t *testing.T) {
 
 // TestSyncStrategyDefaultsAreTheMaximumAccuracyList pins the shipped section:
 // the `maximum_accuracy` preset — waveform on every checkpoint, then MFCC where
-// that answer was weak. This is what a fresh database is seeded with and what
-// the SPA's DEFAULT_SETTINGS must match.
+// that answer was weak, with segmentation on. This is what a fresh database is
+// seeded with and what the SPA's DEFAULT_SETTINGS must match.
 func TestSyncStrategyDefaultsAreTheMaximumAccuracyList(t *testing.T) {
 	defaults := Defaults(t.TempDir())
 	raw, ok := defaults[KeySyncStrategy]
@@ -3034,13 +3044,16 @@ func TestSyncStrategyDefaultsAreTheMaximumAccuracyList(t *testing.T) {
 		t.Fatalf("shipped mfcc thresholds = %v/%v/%v, want 0.15/0/false",
 			second.MinConfidence, second.MinMatchZ, second.ZGate)
 	}
-	// The piecewise block is written at the documented numbers and switched off:
-	// a fresh install measures six points and writes 0.4.0's report (D5).
-	if got, want := strategy.Piecewise, analyze.DefaultPiecewisePolicy(); got != want {
-		t.Fatalf("shipped piecewise = %+v, want the documented default %+v", got, want)
+	// The piecewise block is written at the documented numbers and switched on:
+	// the shipped section samples the whole film and reports segments (#329).
+	if got, want := strategy.Piecewise, Preset(analyze.PresetMaximumAccuracy).Piecewise; got != want {
+		t.Fatalf("shipped piecewise = %+v, want the canonical section's %+v", got, want)
 	}
-	if strategy.Piecewise.Enabled {
-		t.Fatal("the shipped piecewise block is enabled: segmentation is opt-in (D5)")
+	if !strategy.Piecewise.Enabled {
+		t.Fatal("the shipped piecewise block is off: the fresh-install default enables segmentation")
+	}
+	if strategy.Piecewise.IsZero() {
+		t.Fatal("the shipped piecewise block reads as the legacy off-at-the-documented-numbers value")
 	}
 }
 
@@ -3061,6 +3074,10 @@ func TestFreshInstallSeedsMaximumAccuracy(t *testing.T) {
 	if got := decode[StrategyOptions](t, raw); got.Preset != analyze.PresetMaximumAccuracy {
 		t.Fatalf("seeded preset = %q, want %q", got.Preset, analyze.PresetMaximumAccuracy)
 	}
+	seeded := decode[StrategyOptions](t, raw)
+	if !seeded.Piecewise.Enabled {
+		t.Fatalf("seeded piecewise = %+v, want segmentation on", seeded.Piecewise)
+	}
 
 	all, err := s.All(ctx)
 	if err != nil {
@@ -3073,33 +3090,48 @@ func TestFreshInstallSeedsMaximumAccuracy(t *testing.T) {
 
 // TestSeedKeepsASavedStrategyByteForByte is the "new installs only" guarantee:
 // a stored strategy is never rewritten, and it keeps its own reading even when
-// it is a section the shipped default no longer is.
+// it is a section the shipped default no longer is — including a maximum-
+// accuracy section from before segmentation shipped, and a pre-#84 row with no
+// piecewise key at all (#329).
 func TestSeedKeepsASavedStrategyByteForByte(t *testing.T) {
-	ctx := context.Background()
-	s := openStore(t)
-	const saved = balancedStrategyJSON
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO settings (key, value) VALUES (?, ?)`, KeySyncStrategy, saved); err != nil {
-		t.Fatalf("insert saved %s: %v", KeySyncStrategy, err)
+	cases := []struct {
+		name       string
+		saved      string
+		wantPreset string
+	}{
+		{"a pre-change balanced section", balancedStrategyJSON, analyze.PresetBalanced},
+		{"a maximum-accuracy section from before segmentation shipped", maximumAccuracyOffStrategyJSON, analyze.PresetMaximumAccuracy},
+		{"a section written before piecewise existed", prePiecewiseStrategyJSON, analyze.PresetBalanced},
 	}
-	if err := s.Seed(ctx, t.TempDir()); err != nil {
-		t.Fatalf("Seed: %v", err)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := openStore(t)
+			saved := tc.saved
+			if _, err := s.db.ExecContext(ctx,
+				`INSERT INTO settings (key, value) VALUES (?, ?)`, KeySyncStrategy, saved); err != nil {
+				t.Fatalf("insert saved %s: %v", KeySyncStrategy, err)
+			}
+			if err := s.Seed(ctx, t.TempDir()); err != nil {
+				t.Fatalf("Seed: %v", err)
+			}
 
-	var stored string
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT value FROM settings WHERE key = ?`, KeySyncStrategy).Scan(&stored); err != nil {
-		t.Fatalf("read stored row: %v", err)
-	}
-	if stored != saved {
-		t.Fatalf("Seed rewrote the saved row:\n got %s\nwant %s", stored, saved)
-	}
-	served := decode[StrategyOptions](t, mustGet(t, s, ctx, KeySyncStrategy))
-	if served.Preset != analyze.PresetBalanced {
-		t.Fatalf("served preset = %q, want the saved %q", served.Preset, analyze.PresetBalanced)
-	}
-	if served.Piecewise.Enabled {
-		t.Fatal("the saved section came back with segmentation on")
+			var stored string
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT value FROM settings WHERE key = ?`, KeySyncStrategy).Scan(&stored); err != nil {
+				t.Fatalf("read stored row: %v", err)
+			}
+			if stored != saved {
+				t.Fatalf("Seed rewrote the saved row:\n got %s\nwant %s", stored, saved)
+			}
+			served := decode[StrategyOptions](t, mustGet(t, s, ctx, KeySyncStrategy))
+			if served.Preset != tc.wantPreset {
+				t.Fatalf("served preset = %q, want the saved %q", served.Preset, tc.wantPreset)
+			}
+			if served.Piecewise.Enabled {
+				t.Fatal("the saved section came back with segmentation on")
+			}
+		})
 	}
 }
 
@@ -3296,17 +3328,30 @@ func TestSyncStrategyPresetBecomesCustomWhenEdited(t *testing.T) {
 			wantPreset: analyze.PresetFast,
 		},
 		{
-			name: "maximum accuracy keeps its canonical list",
+			name: "maximum accuracy keeps its canonical section",
+			body: `{"preset":"maximum_accuracy","techniques":[` +
+				`{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},` +
+				`{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.15,"min_match_z":0,"z_gate":false}],` +
+				`"piecewise":{"enabled":true,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`,
+			wantPreset: analyze.PresetMaximumAccuracy,
+		},
+		{
+			// #329: the preset's canonical section includes segmentation on, so
+			// the section that was canonical before it (block off, or absent) is
+			// no longer maximum accuracy. It keeps running its old plan until
+			// the operator saves, and that save is custom.
+			name: "maximum accuracy with segmentation off is custom",
 			body: `{"preset":"maximum_accuracy","techniques":[` +
 				`{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},` +
 				`{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.15,"min_match_z":0,"z_gate":false}]}`,
-			wantPreset: analyze.PresetMaximumAccuracy,
+			wantPreset: analyze.PresetCustom,
 		},
 		{
 			name: "a raised confidence makes maximum accuracy custom",
 			body: `{"preset":"maximum_accuracy","techniques":[` +
 				`{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},` +
-				`{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.2,"min_match_z":0,"z_gate":false}]}`,
+				`{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.2,"min_match_z":0,"z_gate":false}],` +
+				`"piecewise":{"enabled":true,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`,
 			wantPreset: analyze.PresetCustom,
 		},
 		{
@@ -3334,13 +3379,15 @@ func TestSyncStrategyPresetBecomesCustomWhenEdited(t *testing.T) {
 
 // TestPreset pins the three canonical sections. `fast` is deliberately
 // identical to `balanced` (D4a): the paid-for saving is fewer checkpoints, not
-// a coarser matcher, and MFCC is never a preset.
+// a coarser matcher, and MFCC is never a first or only preset step.
 //
 // The preset covers the whole section — techniques *and* the piecewise block —
-// because a preset is one statement about the job. No preset switches
-// segmentation on: it is the one setting that changes what a job does to the
-// operator's dub copy, so it is only ever on because someone said so, never
-// because a stored preset was redefined under them (D5).
+// because a preset is one statement about the job. Only `maximum_accuracy`
+// segments (#329): it is the shipped fresh-install section, so a new database
+// re-cuts rather than publishing one compromise offset. Piecewise changes what
+// a job does to the operator's dub copy, so `fast` and `balanced` leave it off:
+// picking either stops the re-encode. Every other section that enables it is
+// `custom`.
 func TestPreset(t *testing.T) {
 	balanced := Preset(analyze.PresetBalanced)
 	fast := Preset(analyze.PresetFast)
@@ -3376,11 +3423,22 @@ func TestPreset(t *testing.T) {
 		t.Fatalf("maximum_accuracy thresholds = %v/%v, want 0.15/0 (quality-gated)",
 			maximum.Techniques[1].MinConfidence, maximum.Techniques[1].MinMatchZ)
 	}
-	// No preset segments: the block is off at the documented numbers in all
-	// three, so saving a preset can never start re-encoding a dub copy.
-	for _, section := range []analyze.Strategy{balanced, fast, maximum} {
+	// Only maximum_accuracy segments, at the documented numbers plus
+	// `enabled: true`: it is the shipped fresh-install section.
+	wantOn := analyze.DefaultPiecewisePolicy()
+	wantOn.Enabled = true
+	if !maximum.Piecewise.Enabled {
+		t.Fatal("maximum_accuracy does not segment: it is the shipped default (#329)")
+	}
+	if maximum.Piecewise != wantOn {
+		t.Fatalf("maximum_accuracy piecewise = %+v, want the documented numbers switched on %+v",
+			maximum.Piecewise, wantOn)
+	}
+	// Fast and Balanced stay off at the documented numbers: pressing either must
+	// stop re-encoding a dub copy.
+	for _, section := range []analyze.Strategy{balanced, fast} {
 		if section.Piecewise.Enabled {
-			t.Fatalf("preset %q segments: D5 makes segmentation opt-in", section.Preset)
+			t.Fatalf("preset %q segments: only maximum_accuracy turns it on", section.Preset)
 		}
 		if section.Piecewise != analyze.DefaultPiecewisePolicy() {
 			t.Fatalf("preset %q piecewise = %+v, want the documented default", section.Preset, section.Piecewise)
@@ -3663,9 +3721,9 @@ func isTSIdentPart(c byte) bool {
 
 // TestSyncStrategyAlwaysServesThePiecewiseBlock pins the settings-side wire
 // shape, which is deliberately the opposite of the report's: the section is the
-// document the operator edits, so the UI is served the numbers it would be
-// editing even on a fresh install, while a report omits the block for a job that
-// never ran it (analyze.Strategy's omitzero).
+// document the operator edits, so the UI is served the block (on, since #329, at
+// the documented numbers) even on a fresh install, while a report omits it for a
+// job that never ran it (analyze.Strategy's omitzero).
 func TestSyncStrategyAlwaysServesThePiecewiseBlock(t *testing.T) {
 	raw, err := json.Marshal(Defaults("")[KeySyncStrategy])
 	if err != nil {
@@ -3683,8 +3741,11 @@ func TestSyncStrategyAlwaysServesThePiecewiseBlock(t *testing.T) {
 	if err := json.Unmarshal(block, &policy); err != nil {
 		t.Fatalf("piecewise block is not a policy: %v (%s)", err, block)
 	}
-	if want := analyze.DefaultPiecewisePolicy(); policy != want {
-		t.Fatalf("served piecewise = %+v, want the documented default %+v", policy, want)
+	if want := Preset(analyze.PresetMaximumAccuracy).Piecewise; policy != want {
+		t.Fatalf("served piecewise = %+v, want the shipped section's %+v", policy, want)
+	}
+	if !policy.Enabled {
+		t.Fatal("the served block is off: the shipped fresh-install section enables it")
 	}
 }
 
@@ -3706,24 +3767,25 @@ func TestSyncStrategyPiecewiseRoundTrip(t *testing.T) {
 	if stored.Piecewise != want {
 		t.Fatalf("stored piecewise = %+v, want %+v", stored.Piecewise, want)
 	}
-	// Turning the block on is an edit like any other, so the label is `custom`:
-	// no preset segments on the operator's behalf (D5).
+	// A tuned block is an edit like any other, so the label is `custom`: no
+	// preset is silently promoted to a different one, and #329 makes
+	// maximum_accuracy's own block the documented numbers with segmentation on.
 	if stored.Preset != analyze.PresetCustom {
-		t.Fatalf("preset = %q, want %q: a section with segmentation on is not any preset",
+		t.Fatalf("preset = %q, want %q: a section with a tuned segmentation block is not any preset",
 			stored.Preset, analyze.PresetCustom)
 	}
 
-	// Switching it back off — the numbers as well, since the block was tuned —
-	// makes the section the canonical `maximum_accuracy` one, piecewise block
-	// included: [Preset] ships `piecewise` at the documented default, so a body
-	// that restores the default techniques but leaves the block on is
-	// legitimately `custom` (asserted above), and one that restores both is
-	// `maximum_accuracy`. The label is posted with it because the server never
-	// promotes a section: a body still labelled `custom` stays `custom`, which
-	// is what makes an edit visible.
+	// Restoring the preset's own block — the documented numbers, still on since
+	// #329 — makes the section the canonical `maximum_accuracy` one, piecewise
+	// block included: [Preset] ships `piecewise` switched on at those numbers,
+	// so a body that restores only the techniques is legitimately `custom`
+	// (asserted above), and one that restores both is `maximum_accuracy`. The
+	// label is posted with it because the server never promotes a section: a
+	// body still labelled `custom` stays `custom`, which is what makes an edit
+	// visible.
 	back := stored
 	back.Preset = analyze.PresetMaximumAccuracy
-	back.Piecewise = analyze.DefaultPiecewisePolicy()
+	back.Piecewise = Preset(analyze.PresetMaximumAccuracy).Piecewise
 	if err := validateStrategy(&back); err != nil {
 		t.Fatalf("validateStrategy: %v", err)
 	}
@@ -3741,8 +3803,9 @@ func TestSyncStrategyPiecewiseRoundTrip(t *testing.T) {
 // TestSyncStrategyAbsentPiecewiseMaterialises: a row written before #84 has no
 // `piecewise` key. Nothing is invented beyond the documented default, and the
 // section is stored with the numbers written out — which is what D1 means by
-// "no migration". The new install default is seeded, not materialised for old
-// rows, so the absent block still reads off.
+// "no migration". Pre-#84 rows keep the legacy reading, so the absent block
+// still reads off: the shipped default is seeded on a fresh database, never
+// materialised for an old row.
 func TestSyncStrategyAbsentPiecewiseMaterialises(t *testing.T) {
 	blob := `{"preset":"balanced","techniques":[` +
 		`{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true}]}`

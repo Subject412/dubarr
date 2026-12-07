@@ -79,6 +79,14 @@ const TAG_SOURCE_HINTS: Record<TagSourceMode, string> = {
 }
 
 /**
+ * How long the scroll-spy ignores its own entries after a programmatic
+ * `scrollIntoView`. A click-scroll passes several cards through the top of
+ * `main`; applying an entry mid-scroll would steal the highlight from the card
+ * the operator just picked. Deep links open the same window.
+ */
+const SCROLL_SPY_CLICK_SUPPRESS_MS = 500
+
+/**
  * The source selector plus the *arr criteria editors. All three sources are
  * choosable; the stored arrays are patched, never rebuilt, so switching modes
  * keeps the other mode's criteria intact.
@@ -432,7 +440,7 @@ export function SettingsPage() {
     }
     const target = document.getElementById(settingsSectionId(activeSection))
     if (!target) return
-    ignoreObserverUntil.current = Date.now() + 700
+    ignoreObserverUntil.current = Date.now() + SCROLL_SPY_CLICK_SUPPRESS_MS
     target.scrollIntoView?.({ block: 'start' })
   }, [activeSection, sectionsReady])
 
@@ -445,6 +453,11 @@ export function SettingsPage() {
     ).filter((node): node is HTMLElement => Boolean(node))
     if (nodes.length === 0) return
 
+    // The authenticated shell makes `main` the scroll container, so the spy
+    // measures against it rather than the viewport. Outside the shell (the
+    // standalone/test fallback) there is no `main`, and `null` keeps the
+    // viewport as the root.
+    const main = document.querySelector('main')
     const observer = new IntersectionObserver(
       (entries) => {
         if (Date.now() < ignoreObserverUntil.current) return
@@ -457,7 +470,10 @@ export function SettingsPage() {
         scrollFromObserver.current = key
         setSearchParams({ section: key }, { replace: true })
       },
-      { root: document.querySelector('main'), rootMargin: '0px 0px -60% 0px' },
+      {
+        root: main instanceof HTMLElement ? main : null,
+        rootMargin: '0px 0px -60% 0px',
+      },
     )
     nodes.forEach((node) => observer.observe(node))
     return () => observer.disconnect()

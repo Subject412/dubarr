@@ -20,6 +20,7 @@ describe('settings sections (0.9)', () => {
   })
 
   it.each([
+    ['storage', 'storage.paths'],
     ['arr.connections', 'arr.radarr'],
     ['arr.options', 'arr.radarr'],
     ['arr.radarr.options', 'arr.radarr'],

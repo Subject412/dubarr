@@ -102,7 +102,7 @@ export function AppShell() {
   }
 
   return (
-    <div className="flex min-h-full bg-ink-950 text-zinc-200">
+    <div className="flex h-dvh bg-ink-950 text-zinc-200">
       <aside className="hidden w-60 shrink-0 flex-col border-r border-ink-800 bg-ink-900 md:sticky md:top-0 md:h-dvh md:flex md:self-start">
         <div className="flex h-16 items-center gap-2 border-b border-ink-800 px-5">
           <img
@@ -188,7 +188,7 @@ export function AppShell() {
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex h-16 items-center justify-between gap-4 border-b border-ink-800 bg-ink-900/70 px-5 backdrop-blur">
           <div className="flex items-center gap-3">
             <img
@@ -292,7 +292,7 @@ export function AppShell() {
           </nav>
         )}
 
-        <main className="flex-1 overflow-y-auto p-5 md:p-8">
+        <main className="min-h-0 flex-1 overflow-y-auto p-5 md:p-8">
           <div className="mx-auto w-full max-w-5xl">
             <Outlet />
           </div>

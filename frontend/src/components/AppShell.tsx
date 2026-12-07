@@ -165,6 +165,7 @@ export function AppShell() {
                       <li key={child.to}>
                         <Link
                           to={child.to}
+                          replace={onSettings}
                           aria-current={activeSection === child.section ? 'page' : undefined}
                           className={cn(
                             'block rounded-md px-3 py-1.5 text-xs transition-colors',
@@ -278,6 +279,7 @@ export function AppShell() {
               <Link
                 key={section.key}
                 to={`/settings?section=${section.key}`}
+                replace={onSettings}
                 aria-current={activeSection === section.key ? 'page' : undefined}
                 className={cn(
                   'whitespace-nowrap rounded-full border px-3 py-1 text-xs',

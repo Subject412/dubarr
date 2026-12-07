@@ -57,6 +57,14 @@ type WatchFileTrack struct {
 type WatchFileCandidate struct {
 	ID     int64  `json:"id"`
 	Status string `json:"status"`
+	// Stage is the in-flight extraction stage (store.ImportStage); empty
+	// outside an extracting attempt and for a legacy row approved before the
+	// column existed. A requeued row carries the withdrawn attempt's value
+	// until the next approval resets it. It is progress only, never a state.
+	Stage string `json:"stage,omitempty"`
+	// StartedAt is when the current extraction claim started, RFC 3339 UTC;
+	// empty when unknown, so the page can show elapsed time or omit it.
+	StartedAt string `json:"started_at,omitempty"`
 	// Matched reports whether the row carries an arr library identity.
 	Matched bool `json:"matched"`
 	// State/StateReason are the donor state and its short human sentence.
@@ -131,17 +139,18 @@ type WatchFilesResponse struct {
 
 // handleWatchFiles lists the work in the configured watch folder: every file
 // with no recorded row yet, joined to its import_queue candidate when one
-// exists. Only a pending row and a failed row the operator has not dismissed
-// are listed; a completed, extracting, ignored or dismissed-failed row leaves
-// its file out of the listing entirely, because the queue has already finished
-// with it (#196).
+// exists, plus every row still in flight. A pending row is work the operator
+// must decide on; a failed row is work until dismissed; an extracting row and a
+// completed row within the grace window stay visible even after the source file
+// is gone, because the row is the truth about a job the queue already owns
+// (#196, #335).
 //
-// The listing is a read: it walks the disk once, issues one SELECT for the
-// candidate map and one batched SELECT for the vault languages, and probes only
-// a matched single-episode row whose target is a regular file. It never scans,
-// records, updates or deletes a row, so a file with no row appears as not picked
-// up and a ghost row whose file is gone is absent by construction (rendering is
-// keyed by the walk).
+// The listing walks the disk once, issues one SELECT for the candidate map and
+// one batched SELECT for the vault languages, and probes only a matched
+// single-episode row whose target is a regular file. It never scans, records,
+// updates or deletes a row. After the walk it synthesises one item for each
+// visible row the walk did not find; a pending row is never synthesised, so an
+// approvable donor whose file is gone cannot be offered.
 //
 // The optional, repeatable `assign=<queue_id>:<stream_index>:<language>` query
 // recomputes the per-track decision with the operator's language assignments,
@@ -205,16 +214,19 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	// One batched vault read for the whole page, never one per file: the
 	// selection only needs the languages the vault holds for each title.
-	vault, err := s.store.VaultTracksForLibraryIDs(r.Context(), vaultCacheIDs(rows))
+	now := time.Now()
+	vault, err := s.store.VaultTracksForLibraryIDs(r.Context(), vaultCacheIDs(rows, now))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
 		return
 	}
 
 	items := make([]WatchFileItem, 0, len(files))
+	listed := make(map[string]struct{}, len(files))
 	for _, file := range files {
+		listed[file.Path] = struct{}{}
 		row, recorded := byPath[file.Path]
-		if recorded && !visibleImportRow(row) {
+		if recorded && !visibleImportRow(row, now) {
 			// The queue has finished with this file: it is absent, not "not
 			// picked up", so a completed or dismissed donor cannot read as work
 			// the scanner has not reached yet.
@@ -231,22 +243,55 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
+	// A row whose source file is gone is still work while the queue owns it:
+	// synthesise the item from the row so an in-flight extraction, a recent
+	// completion and an undismissed failure stay visible. A pending row is
+	// never synthesised: approving a file that is no longer there is not an
+	// action the page may offer.
+	for _, row := range rows {
+		if _, walked := listed[row.SourceFilePath]; walked {
+			continue
+		}
+		if !visibleImportRow(row, now) || store.ImportStatus(row.Status) == store.ImportPendingApproval {
+			continue
+		}
+		items = append(items, WatchFileItem{
+			Path:       row.SourceFilePath,
+			Filename:   row.Filename,
+			FileSize:   row.FileSize,
+			ModifiedAt: store.FormatTimestampRFC3339(row.UpdatedAt),
+			Candidate:  s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID]),
+		})
+	}
 	resp.Items = items
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// completedImportGrace is how long a completed row stays in the donor listing
+// after its last write, so the operator sees the job land before it moves to
+// History. A named constant because the UI polling stops when it expires.
+const completedImportGrace = 30 * time.Second
+
 // visibleImportRow reports whether one queue row is work the donor listing
-// shows: a pending row the operator must decide on, or a failed row they have
-// not acknowledged yet. Every other status (extracting, completed, ignored and
-// the unused scanning) is absent from the listing, as is a failed row that
-// already carries dismissed_at. A file with no record at all is not a row and
-// is listed by its absence here.
-func visibleImportRow(row store.ImportCandidateSummary) bool {
+// shows: a pending row the operator must decide on, an in-flight extraction, a
+// failed row they have not acknowledged yet, or a completed row still inside the
+// grace window. Every other status (ignored, the unused scanning) is absent, as
+// is a failed row that already carries dismissed_at. A completed row whose
+// updated_at is empty or unparseable is not visible: the grace fails closed, so
+// a legacy row can never resurrect.
+func visibleImportRow(row store.ImportCandidateSummary, now time.Time) bool {
 	switch store.ImportStatus(row.Status) {
-	case store.ImportPendingApproval:
+	case store.ImportPendingApproval, store.ImportExtracting:
 		return true
 	case store.ImportFailed:
 		return row.DismissedAt == ""
+	case store.ImportCompleted:
+		updated, ok := store.ParseTimestamp(row.UpdatedAt)
+		if !ok {
+			return false
+		}
+		age := now.Sub(updated)
+		return age >= 0 && age <= completedImportGrace
 	default:
 		return false
 	}
@@ -277,13 +322,16 @@ func (s *Service) watchDir(r *http.Request) (string, error) {
 // read needs: one id per listed matched row, in first-seen order and without
 // duplicates. Only a visible row contributes (#196), because a finished or
 // dismissed row is not rendered and its title's languages would be read for
-// nobody. Two donors of one title share an id, and binding it twice would spend
-// a second SQL variable for an answer the map merges anyway.
-func vaultCacheIDs(rows []store.ImportCandidateSummary) []int64 {
+// nobody; an in-flight or grace row still contributes because it is rendered.
+// The same now decides visibility here and in the handler, so the two cannot
+// disagree about which rows are listed. Two donors of one title share an id,
+// and binding it twice would spend a second SQL variable for an answer the map
+// merges anyway.
+func vaultCacheIDs(rows []store.ImportCandidateSummary, now time.Time) []int64 {
 	ids := make([]int64, 0, len(rows))
 	seen := make(map[int64]struct{}, len(rows))
 	for _, row := range rows {
-		if !row.Matched || row.MatchedLibraryCacheID <= 0 || !visibleImportRow(row) {
+		if !row.Matched || row.MatchedLibraryCacheID <= 0 || !visibleImportRow(row, now) {
 			continue
 		}
 		if _, duplicate := seen[row.MatchedLibraryCacheID]; duplicate {
@@ -360,6 +408,8 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 	candidate := &WatchFileCandidate{
 		ID:                   row.ID,
 		Status:               row.Status,
+		Stage:                row.Stage,
+		StartedAt:            store.FormatTimestampRFC3339(row.StartedAt),
 		Matched:              row.Matched,
 		State:                string(view.State),
 		StateReason:          view.Reason,

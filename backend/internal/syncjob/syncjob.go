@@ -552,7 +552,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		LastHintMS:         job.LastHintMS,
 		ReviewReason:       job.ReviewReason,
 		Requested:          job.Requested,
-		UpdatedAt:          job.UpdatedAt,
+		UpdatedAt:          store.FormatTimestampRFC3339(job.UpdatedAt),
 	}
 	if job.Status == store.SyncJobNeedsReview {
 		item.PreviewState = s.previewState(job.ID)

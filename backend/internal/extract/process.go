@@ -47,6 +47,7 @@ func (w *Worker) processJob(ctx context.Context, job store.ImportExtractionJob) 
 	// extractTracks wipes the job directory, matching the extraction failure
 	// contract.
 	if w.vaultHook != nil {
+		w.setImportStage(ctx, job.ID, store.ImportStageWritingVault)
 		if err := w.vaultHook(ctx, job, staged); err != nil {
 			return fmt.Errorf("extract: vault: %w", err)
 		}
@@ -162,6 +163,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 	base := strings.TrimSuffix(job.Filename, filepath.Ext(job.Filename))
 	var outputs []string
 	var durations []time.Duration
+	w.setImportStage(ctx, job.ID, store.ImportStageExtracting)
 	if isMatroskaFormat(media.Format) {
 		outputs, durations, err = w.extractMatroska(ctx, donor, jobDir, base, media, tracks, donorPackets)
 	} else {
@@ -171,6 +173,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		return nil, err
 	}
 
+	w.setImportStage(ctx, job.ID, store.ImportStageVerifying)
 	for i, out := range outputs {
 		if err := w.validateExtraction(ctx, out, tracks[i].Track, durations[i]); err != nil {
 			return nil, err

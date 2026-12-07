@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 )
 
 // Errors reported by the approval-queue transitions.
@@ -535,6 +536,36 @@ func (s *Store) RecordImportIdentity(ctx context.Context, id int64, identity Imp
 	return true, nil
 }
 
+// sqliteTimestampLayout is how the schema's DATETIME defaults are written:
+// CURRENT_TIMESTAMP produces "YYYY-MM-DD HH:MM:SS" in UTC.
+const sqliteTimestampLayout = "2006-01-02 15:04:05"
+
+// ParseTimestamp decodes a stored DATETIME value. ok is false for an empty or
+// unrecognised value, so a caller can fail closed instead of guessing a time.
+func ParseTimestamp(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{sqliteTimestampLayout, "2006-01-02 15:04:05.999999999", time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.ParseInLocation(layout, raw, time.UTC); err == nil {
+			return parsed.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// FormatTimestampRFC3339 renders a stored DATETIME as RFC 3339 UTC, or "" when
+// it is empty or unparseable. Queue consumers compute elapsed time from it, so a
+// bad timestamp must read as absent, never as now.
+func FormatTimestampRFC3339(raw string) string {
+	parsed, ok := ParseTimestamp(raw)
+	if !ok {
+		return ""
+	}
+	return parsed.Format(time.RFC3339)
+}
+
 // ImportCandidateSummary is one pending approval-queue row joined with the
 // matched arr library target. Eligibility and TargetPath come from that target
 // (arr_library_cache), never from the donor, so a legacy donor
@@ -601,6 +632,19 @@ type ImportCandidateSummary struct {
 	// so the failed status and its error survive a dismissal; empty means the
 	// row is still undismissed.
 	DismissedAt string
+	// Stage is the in-flight extraction stage (migration 0021; the ImportStage
+	// vocabulary). Empty outside an extracting attempt, or for a row approved
+	// before the column existed. A requeued row keeps the withdrawn attempt's
+	// value until the next approval resets it.
+	Stage string
+	// StartedAt is when the current claim started, stored as the schema's
+	// DATETIME text; empty for a row that has never been claimed. It survives a
+	// retry so elapsed time is honest.
+	StartedAt string
+	// UpdatedAt is the row's last write, stored as DATETIME text. The donor
+	// listing uses it for the completed grace window and the page for elapsed
+	// time.
+	UpdatedAt string
 }
 
 // importCandidateSummarySelect is the column list and joins both summary reads
@@ -613,7 +657,8 @@ const importCandidateSummarySelect = `
 		       alc.target_file_path, alc.original_language_iso2,
 		       alc.audio_languages_json, alc.eligibility_status,
 		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, ''),
-		       COALESCE(iq.dismissed_at, '')
+		       COALESCE(iq.dismissed_at, ''), COALESCE(iq.stage, ''),
+		       COALESCE(iq.started_at, ''), COALESCE(iq.updated_at, '')
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
 
@@ -633,16 +678,22 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		parseConfidence    string
 		errorMessage       string
 		dismissedAt        string
+		stage              string
+		startedAt          string
+		updatedAt          string
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
 		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage,
-		&dismissedAt); err != nil {
+		&dismissedAt, &stage, &startedAt, &updatedAt); err != nil {
 		return ImportCandidateSummary{}, err
 	}
 	c.ParseConfidence = parseConfidence
 	c.ErrorMessage = errorMessage
 	c.DismissedAt = dismissedAt
+	c.Stage = stage
+	c.StartedAt = startedAt
+	c.UpdatedAt = updatedAt
 	c.Matched = matchedID.Valid
 	c.MatchedLibraryCacheID = matchedID.Int64
 	c.LibraryTitle = title.String
@@ -902,7 +953,7 @@ func (s *Store) MarkImportCompleted(ctx context.Context, id int64) error {
 	if err := assertImportMove(ImportExtracting, ImportCompleted); err != nil {
 		return fmt.Errorf("store: complete import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportCompleted, fixedImportStateMiss(ErrImportExtractionState), "error_message = ?", "")
+	return s.transitionImport(ctx, id, ImportCompleted, fixedImportStateMiss(ErrImportExtractionState), "error_message = ?, stage = NULL", "")
 }
 
 // MarkImportFailed dead-letters an extracting row with errorMessage:
@@ -912,7 +963,7 @@ func (s *Store) MarkImportFailed(ctx context.Context, id int64, errorMessage str
 	if err := assertImportMove(ImportExtracting, ImportFailed); err != nil {
 		return fmt.Errorf("store: fail import candidate %d: %w", id, err)
 	}
-	return s.transitionImport(ctx, id, ImportFailed, fixedImportStateMiss(ErrImportExtractionState), "error_message = ?", errorMessage)
+	return s.transitionImport(ctx, id, ImportFailed, fixedImportStateMiss(ErrImportExtractionState), "error_message = ?, stage = NULL", errorMessage)
 }
 
 // transitionImport runs one guarded status move on the pool connection.
@@ -949,7 +1000,8 @@ func markImportExtracting(ctx context.Context, tx *sql.Tx, id int64, selectionRa
 		extraWhere, extraArgs,
 		`selected_exports_json = ?, parsed_raw_json = ?,
 		     matched_library_cache_id = COALESCE(?, matched_library_cache_id),
-		     replace_set_id = ?, retire_unsupplied = ?`,
+		     replace_set_id = ?, retire_unsupplied = ?,
+		     stage = NULL, started_at = NULL`,
 		selectionRaw, document, match, nullableID(replaceSetID), retireUnsupplied)
 }
 
@@ -1240,9 +1292,11 @@ func decodeImportTrackSelection(raw string) []ImportTrackSelection {
 func (s *Store) ClaimImportExtraction(ctx context.Context, id int64) (bool, error) {
 	statusClause, statusArgs := importStatusEquals("status", ImportExtracting)
 	res, err := s.DB.ExecContext(ctx,
-		`UPDATE import_queue SET status = ?, updated_at = CURRENT_TIMESTAMP
+		`UPDATE import_queue
+		 SET stage = ?, started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND `+statusClause,
-		append([]any{string(ImportExtracting), id}, statusArgs...)...)
+		append([]any{string(ImportStageExtracting), id}, statusArgs...)...)
 	if err != nil {
 		return false, fmt.Errorf("store: claim import extraction %d: %w", id, err)
 	}
@@ -1251,4 +1305,38 @@ func (s *Store) ClaimImportExtraction(ctx context.Context, id int64) (bool, erro
 		return false, fmt.Errorf("store: claim import extraction %d rows: %w", id, err)
 	}
 	return n == 1, nil
+}
+
+// SetImportStage records the worker's progress through one extraction. It is a
+// status-preserving marker write, not a transition: the UPDATE is guarded on
+// ImportExtracting, so a stage can never land on a row the lifecycle has moved
+// on. A zero-row write is reported like every other guarded import write: an
+// unknown id is ErrImportCandidateNotFound, a row in any other status is
+// ErrImportExtractionState with the current status. Callers treat the error as
+// progress-only and never fail a job for it.
+func (s *Store) SetImportStage(ctx context.Context, id int64, stage ImportStage) error {
+	statusClause, statusArgs := importStatusEquals("status", ImportExtracting)
+	args := []any{string(stage), id}
+	args = append(args, statusArgs...)
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET stage = ? WHERE id = ? AND `+statusClause, args...)
+	if err != nil {
+		return fmt.Errorf("store: set import stage %q for %d: %w", stage, id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set import stage %q for %d rows: %w", stage, id, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	var current string
+	qerr := s.DB.QueryRowContext(ctx, `SELECT status FROM import_queue WHERE id = ?`, id).Scan(&current)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return ErrImportCandidateNotFound
+	}
+	if qerr != nil {
+		return fmt.Errorf("store: read import candidate %d: %w", id, qerr)
+	}
+	return fmt.Errorf("%w (status %q)", ErrImportExtractionState, current)
 }

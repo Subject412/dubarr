@@ -120,3 +120,20 @@ func importTransitionClause(column string, to ImportStatus) (string, []any) {
 func importStatusEquals(column string, status ImportStatus) (string, []any) {
 	return column + " = ?", []any{string(status)}
 }
+
+// ImportStage is the persisted in-flight extraction stage (import_queue.stage,
+// migration 0021). It is progress only: status stays ImportExtracting while it
+// changes and every write is guarded on that status, so a stage can never move a
+// row between lifecycle states. The migration's CHECK admits exactly these
+// values and NULL, and this declaration is their one owner.
+type ImportStage string
+
+const (
+	// ImportStageExtracting is the extraction tool copying the selected donor
+	// tracks. ClaimImportExtraction records it before the worker starts.
+	ImportStageExtracting ImportStage = "extracting"
+	// ImportStageVerifying is the per-track validation pass over the outputs.
+	ImportStageVerifying ImportStage = "verifying"
+	// ImportStageWritingVault is the hand-off to the vault pipeline.
+	ImportStageWritingVault ImportStage = "writing_vault"
+)

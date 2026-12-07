@@ -1838,3 +1838,32 @@ func TestJobInfoCarriesSpeedColumns(t *testing.T) {
 		}
 	}
 }
+
+// TestMuxQueueFormatsUpdatedAtRFC3339 pins #335's queue timestamp contract: the
+// stored SQLite DATETIME reaches the page as RFC 3339 UTC so it can compute
+// elapsed time, and an unparseable value reads as absent rather than as now.
+func TestMuxQueueFormatsUpdatedAtRFC3339(t *testing.T) {
+	q := newQueueFixture(t)
+	id := q.seed(t, store.SyncJobMuxing)
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET updated_at = '2026-01-02 03:04:05' WHERE id = ?`, id); err != nil {
+		t.Fatalf("seed updated_at: %v", err)
+	}
+
+	payload := getQueue(t, q.mux)
+	if len(payload.Items) != 1 {
+		t.Fatalf("items = %d, want one", len(payload.Items))
+	}
+	if got := payload.Items[0].UpdatedAt; got != "2026-01-02T03:04:05Z" {
+		t.Errorf("updated_at = %q, want RFC 3339 UTC", got)
+	}
+
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET updated_at = 'not a time' WHERE id = ?`, id); err != nil {
+		t.Fatalf("seed unparseable updated_at: %v", err)
+	}
+	payload = getQueue(t, q.mux)
+	if got := payload.Items[0].UpdatedAt; got != "" {
+		t.Errorf("updated_at = %q, want empty for an unparseable value", got)
+	}
+}

@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2064,5 +2066,108 @@ func assertNoStagingLeftovers(t *testing.T, root string) {
 	})
 	if err != nil {
 		t.Fatalf("walk staging root: %v", err)
+	}
+}
+
+// stageRecorder wraps the store to observe the worker's progress writes. The
+// embedded *store.Store supplies every other JobStore method; failStage makes
+// the progress write fail without touching the row, to prove best-effort.
+type stageRecorder struct {
+	*store.Store
+	stages    []store.ImportStage
+	failStage bool
+}
+
+func (r *stageRecorder) SetImportStage(ctx context.Context, id int64, stage store.ImportStage) error {
+	r.stages = append(r.stages, stage)
+	if r.failStage {
+		return errors.New("stage write refused")
+	}
+	return r.Store.SetImportStage(ctx, id, stage)
+}
+
+// TestExtractionRecordsStageBoundaries is #335's worker half: the three real
+// boundaries report extracting, verifying and writing_vault in order, and the
+// finished row has no stage left.
+func TestExtractionRecordsStageBoundaries(t *testing.T) {
+	h := newHarness(t)
+	h.useEnglishReference()
+	donor := buildDonor(t, t.TempDir(), "Movie 2021 PL.DUB.mkv", "pol", "eng")
+	id := h.seedExtracting(donor)
+
+	rec := &stageRecorder{Store: h.db}
+	w, err := New(Dependencies{
+		Store:    rec,
+		Settings: h.settings,
+		DataDir:  h.data,
+		Prober:   probe.New(probe.Dependencies{}),
+		VaultHook: func(context.Context, store.ImportExtractionJob, []StagedTrack) error {
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+
+	processed, err := w.ProcessOnce(h.ctx)
+	if err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	want := []store.ImportStage{store.ImportStageExtracting, store.ImportStageVerifying, store.ImportStageWritingVault}
+	if !slices.Equal(rec.stages, want) {
+		t.Errorf("stages = %v, want %v", rec.stages, want)
+	}
+	status, _ := h.status(id)
+	if status != "completed" {
+		t.Fatalf("status = %q, want completed", status)
+	}
+	var stage, startedAt string
+	if err := h.db.DB.QueryRowContext(h.ctx,
+		`SELECT COALESCE(stage, ''), COALESCE(started_at, '') FROM import_queue WHERE id = ?`, id).
+		Scan(&stage, &startedAt); err != nil {
+		t.Fatalf("read progress: %v", err)
+	}
+	if stage != "" {
+		t.Errorf("stage = %q after completion, want empty", stage)
+	}
+	if startedAt == "" {
+		t.Error("started_at is empty after the attempt")
+	}
+}
+
+// TestExtractionStageWriteIsBestEffort proves a refused progress write can never
+// turn a good extraction into a failed row: the job completes and the failure is
+// only logged.
+func TestExtractionStageWriteIsBestEffort(t *testing.T) {
+	h := newHarness(t)
+	h.useEnglishReference()
+	donor := buildDonor(t, t.TempDir(), "Movie 2021 PL.DUB.mkv", "pol", "eng")
+	id := h.seedExtracting(donor)
+
+	rec := &stageRecorder{Store: h.db, failStage: true}
+	w, err := New(Dependencies{
+		Store:    rec,
+		Settings: h.settings,
+		DataDir:  h.data,
+		Prober:   probe.New(probe.Dependencies{}),
+		VaultHook: func(context.Context, store.ImportExtractionJob, []StagedTrack) error {
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+
+	processed, err := w.ProcessOnce(h.ctx)
+	if err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want the job to succeed despite a refused stage write", processed, err)
+	}
+	if len(rec.stages) != 3 {
+		t.Errorf("stage writes = %d, want three attempts", len(rec.stages))
+	}
+	if status, message := h.status(id); status != "completed" || message != "" {
+		t.Errorf("row = %q/%q, want completed with no error", status, message)
 	}
 }

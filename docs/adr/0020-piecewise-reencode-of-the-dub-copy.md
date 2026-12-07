@@ -62,9 +62,11 @@ window across the join by construction, and that window's offset still says
 which side it belongs to. Otherwise the segmentation is rejected:
 no audio is re-encoded, the job keeps the dominant offset, and it surfaces for
 review with the reason in `review_reason`. A film with no cut stays an ordinary
-single-offset job, which is why piecewise is off by default and absent from every
-preset (ADR-0019): it is the one setting that changes what a job does to the
-operator's dub copy.
+single-offset job. Segmentation is part of the `maximum_accuracy` preset, which
+a fresh install ships (ADR-0019): it is the one setting that changes what a job
+does to the operator's dub copy, so `fast` and `balanced` leave it off and an
+install that has saved a strategy keeps that choice until the operator changes
+it.
 
 ## Two defects this rule exists to prevent
 
@@ -86,8 +88,9 @@ marker Δ0 ms, post-join marker Δ1 ms, video stream hash unchanged.
 ## Consequences
 
 - The cost is one encode of the dub copy per piecewise job, on the temp folder,
-  and a segmented track that is not the vault's lossless track. That is why the
-  feature is opt-in and why no preset enables it.
+  and a segmented track that is not the vault's lossless track. That is also
+  the shipped default's cost: a fresh install analyses the whole film densely
+  on every job and pays the extra encode when a cut is found.
 - Dense sampling (45 s apart, 60 s windows by default) replaces the six-point
   plan for that job only; the ordinary plan is untouched.
 - Reports from a piecewise job carry `piecewise` and `application` blocks; a job

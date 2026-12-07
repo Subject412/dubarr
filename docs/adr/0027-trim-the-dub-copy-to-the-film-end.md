@@ -53,7 +53,8 @@ unchanged.
 
 The measured cut rides in the report as `application.trimmed_ms`, absent when
 nothing was trimmed, and the job detail shows it in one sentence. A fitting dub
-says nothing. A piecewise render already tiles the film (ADR-0020) and is skipped.
+says nothing. A piecewise render (the `maximum_accuracy` default, ADR-0020)
+already tiles the film and is skipped.
 
 ## Consequences
 

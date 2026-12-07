@@ -1,6 +1,6 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { Route, Routes } from 'react-router-dom'
+import { Route, Routes, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppShell } from '../components/AppShell'
 import { SETTINGS_SECTIONS, settingsSectionId } from '../lib/settings-sections'
@@ -46,10 +46,12 @@ const SETTINGS = {
 /** jsdom has no IntersectionObserver; tests drive entries through this stub. */
 class FakeIntersectionObserver {
   static instances: FakeIntersectionObserver[] = []
+  readonly options: IntersectionObserverInit | undefined
   private callback: IntersectionObserverCallback
 
-  constructor(callback: IntersectionObserverCallback) {
+  constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
     this.callback = callback
+    this.options = options
     FakeIntersectionObserver.instances.push(this)
   }
 
@@ -97,7 +99,7 @@ function renderShell(route = '/settings') {
   return renderWithProviders(
     <Routes>
       <Route element={<AppShell />}>
-        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/settings" element={<><SettingsPage /><LocationProbe /></>} />
         <Route path="/library" element={<p>library page</p>} />
       </Route>
     </Routes>,
@@ -109,6 +111,16 @@ function submenu() {
   const element = document.getElementById('settings-submenu')
   expect(element).not.toBeNull()
   return element as HTMLElement
+}
+
+/** Mirrors the router's location so a test can prove the URL was not rewritten. */
+function LocationProbe() {
+  const location = useLocation()
+  return (
+    <div data-testid="settings-location" hidden>
+      {location.pathname + location.search}
+    </div>
+  )
 }
 
 beforeEach(() => {
@@ -201,6 +213,34 @@ describe('settings submenu (issue #13)', () => {
     )
   })
 
+  // #330: the issue's deep link is the short `?section=storage`; it must land
+  // on storage.paths and keep the operator's URL (no canonicalising redirect).
+  it('resolves the ?section=storage shorthand to the Storage paths card', async () => {
+    mockFetch()
+    renderShell('/settings?section=storage')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const storage = document.getElementById(settingsSectionId('storage.paths'))
+    expect(storage).not.toBeNull()
+    await waitFor(() => {
+      expect(
+        (Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>).mock.instances,
+      ).toContain(storage)
+    })
+    expect(within(submenu()).getByRole('link', { name: 'Storage paths' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+
+    // The card is jumped to and highlighted, but the shorthand stays in the
+    // URL: no rewrite to `storage.paths` and no extra history entry.
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-location')).toHaveTextContent(
+        '/settings?section=storage',
+      )
+    })
+  })
+
   it('keeps unsaved drafts and does not remount cards when switching category', async () => {
     const user = userEvent.setup()
     mockFetch()
@@ -247,6 +287,66 @@ describe('settings submenu (issue #13)', () => {
         'page',
       )
     })
+  })
+
+  // #330: the spy must watch the shell's real scroller, or `rootMargin` clips
+  // against the wrong box and every card looks visible at once.
+  it('observes the cards inside the shell main with the bottom-60% root margin', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const observer = FakeIntersectionObserver.instances[0]
+    expect(observer).toBeDefined()
+    const main = document.querySelector('main')
+    expect(main).not.toBeNull()
+    expect(observer.options?.root).toBe(main)
+    expect(observer.options?.rootMargin).toBe('0px 0px -60% 0px')
+  })
+
+  // #330: after a category click scrolls the card into view, the observer's
+  // own entries arrive mid-scroll. They must be ignored for ~500 ms so the
+  // click's highlight is not overwritten by a card passing through the top.
+  it('ignores observer entries for 500 ms after a category click', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const observer = FakeIntersectionObserver.instances[0]
+    expect(observer).toBeDefined()
+    const storage = document.getElementById(settingsSectionId('storage.paths'))
+    expect(storage).not.toBeNull()
+
+    // A movable clock, close enough to real time that waitFor's own timeout
+    // arithmetic keeps working.
+    let fakeNow = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+    await user.click(within(submenu()).getByRole('link', { name: 'Mux options' }))
+    await waitFor(() => {
+      expect(within(submenu()).getByRole('link', { name: 'Mux options' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      )
+    })
+
+    fakeNow += 100
+    act(() => {
+      observer.emit([{ target: storage as Element, isIntersecting: true }])
+    })
+    expect(within(submenu()).getByRole('link', { name: 'Mux options' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+
+    fakeNow += 500
+    await act(async () => {
+      observer.emit([{ target: storage as Element, isIntersecting: true }])
+    })
+    expect(within(submenu()).getByRole('link', { name: 'Storage paths' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
   })
 
   it('renders the matching-techniques card between Sync defaults and Mux options', async () => {

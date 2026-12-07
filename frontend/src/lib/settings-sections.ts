@@ -9,13 +9,14 @@ import type { SettingsKey } from './api'
 export type SettingsSectionKey = SettingsKey | 'arr.radarr' | 'arr.sonarr'
 
 /**
- * Section keys that used to exist and must still resolve to a card. The two arr
- * cards were one `arr.connections` card until 0.8; 0.9 retires the shared
- * `arr.options` card and gives each product its own options section. A
+ * Section keys that are not rendered cards but must still resolve to one.
+ * The two arr cards were one `arr.connections` card until 0.8; 0.9 retires the
+ * shared `arr.options` card and gives each product its own options section. A
  * bookmarked link to any of them lands on the card that now holds those fields,
- * never on an unknown key.
+ * never on an unknown key. `storage` is #330's shorthand for `storage.paths`.
  */
 export type LegacySettingsSectionKey =
+  | 'storage'
   | 'arr.connections'
   | 'arr.options'
   | 'arr.radarr.options'
@@ -24,6 +25,8 @@ export type LegacySettingsSectionKey =
 export const SETTINGS_SECTION_ALIASES: Readonly<
   Record<LegacySettingsSectionKey, SettingsSectionKey>
 > = {
+  // #330's deep link names the category, not the section key.
+  storage: 'storage.paths',
   'arr.connections': 'arr.radarr',
   // The retired shared card: its saved interval is seeded under both products
   // (backend, 0.9), so its deep link lands on Radarr — the first card.

@@ -437,11 +437,17 @@ func (w *Worker) wrapMatroska(ctx context.Context, src, dst string, lang probe.L
 // ISO 639-2/B language code and the language's display name as the title. The
 // caller has already resolved the language through probe.ParseLanguage, so an
 // unmapped token can never reach the container.
+//
+// A zero language still states language=und: the ffmpeg path is a stream copy,
+// so an unset tag would silently inherit the donor's own language — exactly the
+// guess the archive path forbids. "und" states the language is undetermined,
+// and no title is invented for it.
 func archiveMetadataArgs(lang probe.Language) []string {
-	var args []string
-	if lang.ISO2B != "" {
-		args = append(args, "-metadata:s:a:0", "language="+lang.ISO2B)
+	code := lang.ISO2B
+	if code == "" {
+		code = "und"
 	}
+	args := []string{"-metadata:s:a:0", "language=" + code}
 	if lang.Name != "" {
 		args = append(args, "-metadata:s:a:0", "title="+lang.Name)
 	}

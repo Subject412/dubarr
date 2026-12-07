@@ -3,6 +3,7 @@ package extract
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -91,5 +92,48 @@ func TestIngestTagsTheArchivedLanguageAndTitle(t *testing.T) {
 				t.Errorf("archived title = %q, want %q", got.Title, want.Name)
 			}
 		})
+	}
+}
+
+// TestZeroLanguageTagsUndInsteadOfTheDonorTag pins the tag writer's invariant:
+// the ffmpeg path is a stream copy, so a zero language must state "und" rather
+// than inherit the donor's English tag. The approved row cannot be und (the
+// vault writer refuses it), so the builder is driven directly rather than
+// through selectTracks.
+func TestZeroLanguageTagsUndInsteadOfTheDonorTag(t *testing.T) {
+	tool(t, "ffmpeg")
+	tool(t, "ffprobe")
+
+	h := newHarness(t)
+	donor := buildMP4Donor(t, t.TempDir(), "Movie 2021 ENGLISH 1080p.mp4", "eng", 0.5, 2)
+	media, err := h.worker.prober.Probe(h.ctx, donor)
+	if err != nil || len(media.Tracks) != 1 {
+		t.Fatalf("probe donor = (%+v, %v), want one audio track", media, err)
+	}
+	if got := media.Tracks[0]; got.LanguageISO2B != "eng" {
+		t.Fatalf("donor language = %q, want the eng tag this test must not inherit", got.LanguageISO2B)
+	}
+
+	outputs, _, err := h.worker.extractWithFFmpeg(h.ctx, donor, t.TempDir(), "Zero", media,
+		[]selectedTrack{{Track: media.Tracks[0], Language: "und"}}, map[int]time.Duration{})
+	if err != nil {
+		t.Fatalf("extractWithFFmpeg: %v", err)
+	}
+	if len(outputs) != 1 {
+		t.Fatalf("outputs = %d, want 1", len(outputs))
+	}
+	info, err := h.worker.prober.Probe(h.ctx, outputs[0])
+	if err != nil {
+		t.Fatalf("probe staged file: %v", err)
+	}
+	if len(info.Tracks) != 1 {
+		t.Fatalf("staged file has %d audio tracks, want 1", len(info.Tracks))
+	}
+	got := info.Tracks[0]
+	if got.LanguageISO2B != "und" {
+		t.Errorf("archived language tag = %q, want und (never the donor's eng)", got.LanguageISO2B)
+	}
+	if got.Title != "" {
+		t.Errorf("archived title = %q, want no invented title", got.Title)
 	}
 }

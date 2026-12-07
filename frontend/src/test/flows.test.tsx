@@ -71,9 +71,10 @@ describe('session expiry (IMP-2, MIN-2)', () => {
     const { client } = renderWithProviders(<App />, { route: '/library' })
     const clear = vi.spyOn(client, 'clear')
 
-    // Account actions moved into the username menu (issue #6).
+    // Account actions moved into the username menu (issue #6); the panel is a
+    // labelled group now that it hosts the Theme select (#357).
     await user.click(await screen.findByRole('button', { name: 'admin' }))
-    const button = await screen.findByRole('menuitem', { name: /log out/i })
+    const button = await screen.findByRole('button', { name: /log out/i })
     await user.click(button)
 
     await waitFor(() => expect(clear).toHaveBeenCalled())

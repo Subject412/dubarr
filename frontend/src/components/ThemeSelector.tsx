@@ -1,55 +1,39 @@
-import { cn } from '../lib/cn'
+import { useId } from 'react'
 import { THEME_PREFERENCES, useTheme, type ThemePreference } from '../lib/theme'
-import { Card } from './ui'
+import { Field, Select } from './ui'
 
-const labels: Record<ThemePreference, { label: string; description: string }> = {
-  light: { label: 'Light', description: 'Always use the light palette.' },
-  dark: { label: 'Dark', description: 'Always use the dark palette (default).' },
-  system: { label: 'System', description: 'Follow the operating-system setting.' },
+const labels: Record<ThemePreference, string> = {
+  light: 'Light',
+  dark: 'Dark',
+  system: 'System',
 }
 
 /**
- * Appearance section of Settings. Client-side only: the preference lives in
- * localStorage so it also covers /login and /setup.
+ * Theme for this browser, rendered in the account menu. Client-side only: the
+ * preference lives in localStorage so it also covers /login and /setup. The
+ * select itself is the current value, so there is no separate current-theme line.
  */
 export function ThemeSelector() {
-  const { preference, resolved, setPreference } = useTheme()
+  const selectId = useId()
+  const { preference, setPreference } = useTheme()
 
   return (
-    <Card
-      title="Appearance"
-      description="Theme for this browser. Applies immediately, including the sign-in and setup screens."
+    <Field
+      label="Theme"
+      htmlFor={selectId}
+      hint="System will use your OS Theme to set Light or Dark mode."
     >
-      <div role="radiogroup" aria-label="Theme" className="grid gap-2 sm:grid-cols-3">
+      <Select
+        id={selectId}
+        value={preference}
+        onChange={(event) => setPreference(event.target.value as ThemePreference)}
+      >
         {THEME_PREFERENCES.map((option) => (
-          <label
-            key={option}
-            className={cn(
-              'flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 text-sm transition-colors',
-              preference === option
-                ? 'border-accent-500 bg-accent-500/10 text-zinc-100'
-                : 'border-ink-700 bg-ink-950/40 text-zinc-300 hover:border-ink-600 hover:text-zinc-100',
-            )}
-          >
-            <input
-              type="radio"
-              name="theme"
-              value={option}
-              aria-label={labels[option].label}
-              checked={preference === option}
-              onChange={() => setPreference(option)}
-              className="mt-0.5 accent-accent-500"
-            />
-            <span>
-              <span className="block font-medium">{labels[option].label}</span>
-              <span className="block text-xs text-zinc-500">{labels[option].description}</span>
-            </span>
-          </label>
+          <option key={option} value={option}>
+            {labels[option]}
+          </option>
         ))}
-      </div>
-      <p className="mt-3 text-xs text-zinc-500">
-        Current theme: <span className="font-medium text-zinc-300">{resolved}</span>.
-      </p>
-    </Card>
+      </Select>
+    </Field>
   )
 }

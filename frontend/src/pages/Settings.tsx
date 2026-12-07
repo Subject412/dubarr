@@ -44,7 +44,6 @@ import { ArrConnectionSection } from '../components/ArrConnections'
 import { PathField } from '../components/PathPicker'
 import { NumberField, SectionForm, type SectionFormProps } from '../components/SettingsSection'
 import { StrategyEditor } from '../components/StrategyEditor'
-import { ThemeSelector } from '../components/ThemeSelector'
 import { TranscodeRulesEditor } from '../components/TranscodeRulesEditor'
 import { UnsavedChangesGuard } from '../components/UnsavedChangesGuard'
 import { VaultNamingSettings } from '../components/VaultNamingSettings'
@@ -1026,10 +1025,6 @@ export function SettingsPage() {
           </Button>
         }
       />
-
-      <div className="mb-5">
-        <ThemeSelector />
-      </div>
 
       {settings.isLoading && <Spinner label="Loading settings" />}
       {settings.error && <Alert>Could not load settings: {settings.error.message}</Alert>}

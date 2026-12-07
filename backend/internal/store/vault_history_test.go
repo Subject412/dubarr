@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -391,6 +392,23 @@ func TestVaultTrackHistoryLimitAndTruncation(t *testing.T) {
 	}
 	if two.Items[1].Kind != vaultEventOrganised {
 		t.Fatalf("second = %+v, want the next event", two.Items[1])
+	}
+}
+
+func TestVaultTrackHistoryMaxLimitClamp(t *testing.T) {
+	f := newVaultHistoryFixture(t)
+	runID := f.insertRun(t, OrganiseStatusApplied, "2026-12-02 10:00:00", "2026-12-02 10:00:00", "alice")
+	// 201 organise events plus the archived one: a caller asking for more than
+	// the maximum must still be served exactly 200.
+	for i := 0; i < 201; i++ {
+		f.insertOrganiseFile(t, runID, f.trackID, OrganiseResultRenamed,
+			fmt.Sprintf("old-%03d.mka", i), fmt.Sprintf("new-%03d.mka", i))
+	}
+
+	got := f.history(t, f.trackID, 500)
+	if len(got.Items) != vaultHistoryMaxLimit || !got.Truncated {
+		t.Fatalf("limit 500 = (%d items, truncated=%v), want (%d, true)",
+			len(got.Items), got.Truncated, vaultHistoryMaxLimit)
 	}
 }
 

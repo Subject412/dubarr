@@ -108,8 +108,8 @@ func (s *Store) VaultTrackHistory(ctx context.Context, trackID int64, limit int)
 		trackID, string(VaultReplacementCompleted), string(VaultReplacementNeedsAttention),
 		trackID,
 	)
-	for _, status := range terminal {
-		args = append(args, string(status))
+	for _, status := range syncJobStatusStrings(terminal) {
+		args = append(args, status)
 	}
 	args = append(args, limit+1)
 

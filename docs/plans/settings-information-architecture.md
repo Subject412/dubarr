@@ -39,7 +39,7 @@ Make Settings readable and safe to leave:
 
 | Unit | Issue | Branch | Commit subject | Primary files |
 |---|---|---|---|---|
-| U1 | #330 | `fix/settings-scroll-container` | `fix(shell): make main the scroll container and follow it in Settings (#330)` | `components/AppShell.tsx`, `pages/Settings.tsx`, `test/settings-nav.test.tsx`, `test/app-shell.test.tsx` |
+| U1 | #330 | `fix/settings-scroll-container` | `fix(settings): scroll Settings in main and accept the storage deep link (#330)` | `components/AppShell.tsx`, `pages/Settings.tsx`, `lib/settings-sections.ts`, `test/settings-nav.test.tsx`, `test/settings-sections.test.ts`, `test/app-shell.test.tsx` |
 | U2 | #338 | `feat/settings-groups` | `feat(settings): group cards into four registry-ordered sections (#338)` | `lib/settings-sections.ts`, `components/AppShell.tsx`, `components/ui.tsx`, `pages/Settings.tsx`, `test/settings-sections.test.ts`, `test/settings-nav.test.tsx` |
 | U3 | #357 | `feat/theme-account-menu` | `feat(shell): move theme into the account menu as a labelled select (#357)` | `components/ThemeSelector.tsx`, `components/AppShell.tsx`, `pages/Settings.tsx`, `test/theme.test.tsx`, `test/account-menu.test.tsx` |
 | U4 | #332 | `feat/settings-change-diff` | `feat(settings): report each form's changed fields for the leave dialog (#332)` | `lib/settings-diff.ts` (new), `components/SettingsSection.tsx`, `test/settings-diff.test.ts` (new) |
@@ -58,7 +58,9 @@ Land U1 → U2 → U3 → U4 → U5 → U6, each branch cut from the previous on
 |---|---|
 | `frontend/src/components/AppShell.tsx` | `<div className="flex min-h-full …">` at `:105` becomes a viewport-height flex column host (`h-dvh`; `h-full` is acceptable, `h-dvh` is preferred for mobile browser chrome). Add `min-h-0` to the content column (`:191`) and to `<main>` (`:295`), which already has `overflow-y-auto`. Keep the aside's `md:sticky md:top-0 md:h-dvh md:self-start` (`:106`) and the internal nav scroll (`:119`). |
 | `frontend/src/pages/Settings.tsx` | Observer options at `:460`: `root` is the real scroller — `document.querySelector('main')` when it is an `HTMLElement`, otherwise `null` (the standalone/test fallback). Rename the suppression constant to `SCROLL_SPY_CLICK_SUPPRESS_MS = 500` (replacing `700` at `:435`). Keep `rootMargin: '0px 0px -60% 0px'`, the topmost-visible rule (`:451-454`), `setSearchParams(..., { replace: true })` (`:458`) and `scrollIntoView({ block: 'start' })` (`:436`). |
-| `frontend/src/test/settings-nav.test.tsx` | Extend `FakeIntersectionObserver` (`:47-76`) to store the constructor's `options`; assert `options.root` is the shell's `<main>` and `rootMargin` is unchanged. Add the click-suppression test (below). |
+| `frontend/src/lib/settings-sections.ts` | Add the settled shorthand **`storage → storage.paths`** to `SETTINGS_SECTION_ALIASES`; add `'storage'` to the alias key union and rename `LegacySettingsSectionKey` → `SettingsSectionAliasKey` (it has no importers outside this file), updating the doc comment to say the set carries retired keys plus the `storage` shorthand. Do not touch the group fields or reorder the registry here; U2 owns those. |
+| `frontend/src/test/settings-nav.test.tsx` | Extend `FakeIntersectionObserver` (`:47-76`) to store the constructor's `options`; assert `options.root` is the shell's `<main>` and `rootMargin` is unchanged. Add the click-suppression test (below) and the `/settings?section=storage` deep-link case (below). |
+| `frontend/src/test/settings-sections.test.ts` | Assert `settingsSectionAlias('storage')`, `resolveSettingsSectionKey('storage')` and `settingsSection('storage')` resolve to `storage.paths`; assert the four legacy aliases are unchanged. |
 | `frontend/src/test/app-shell.test.tsx` | Assert the authenticated shell's `<main>` is the scroller: `document.querySelector('main')` has `min-h-0` and `overflow-y-auto`, and the outer flex host is viewport-height. Keep the existing aside/nav assertions (`:97-115`). |
 
 ### Contract
@@ -67,19 +69,21 @@ Land U1 → U2 → U3 → U4 → U5 → U6, each branch cut from the previous on
 - Observer options: `{ root: main | null, rootMargin: '0px 0px -60% 0px' }`.
 - Click suppression: after a programmatic `scrollIntoView` from a `?section=` change, ignore observer entries for **500 ms** (`Date.now()` based, as today). Deep links set the same window.
 - The observer still writes `?section=<card key>` with `replace: true`; no new history entries; the topmost intersecting card wins.
+- The one new `?section=` alias is **`storage → storage.paths`**, accepted for #330's `?section=storage` example. It resolves through `resolveSettingsSectionKey` before the registry lookup, so U2's later reorder cannot change it; generated links keep using the full key. It is the only new alias.
 
 ### Acceptance
 
 1. Mouse-wheel scrolling inside `main` moves the sidebar/row highlight to the card in view, in both directions, without clicking.
 2. Clicking a category jumps, highlights it, writes `?section=` with `replace: true`; browser history does not grow.
-3. A deep link (`/settings?section=vault.options`) opens with that card at the top and highlighted.
+3. A deep link (`/settings?section=vault.options`) opens with that card at the top and highlighted; `/settings?section=storage` resolves to the Storage paths card through the settled alias, exactly like `/settings?section=storage.paths`.
 4. No flicker between adjacent cards: an observer entry inside the 500 ms window after a click is ignored; one after it is applied.
 5. The layout still pins the sidebar and keeps its nav internally scrollable on short viewports.
 6. `npm test`, `npm run lint`, `npm run build` pass.
 
 ### Tests
 
-- `settings-nav.test.tsx`: store/assert observer options; add a suppression test that mocks `Date.now` (click `Mux options`; emit a `storage.paths` entry at `now + 100` → Mux stays active; emit again at `now + 600` → Storage becomes active). Keep all existing scroll/click/deep-link tests green.
+- `settings-sections.test.ts`: `settingsSectionAlias('storage')` is `'storage.paths'`; `resolveSettingsSectionKey('storage')` is `'storage.paths'`; `settingsSection('storage').key` is `'storage.paths'`; the four legacy aliases are unchanged.
+- `settings-nav.test.tsx`: store/assert observer options; add a suppression test that mocks `Date.now` (click `Mux options`; emit a `storage.paths` entry at `now + 100` → Mux stays active; emit again at `now + 600` → Storage becomes active). Add a deep-link case rendering `/settings?section=storage`, asserting `scrollIntoView` was called on `settingsSectionId('storage.paths')` and the Storage paths submenu link is `aria-current="page"`. Keep all existing scroll/click/deep-link tests green.
 - `app-shell.test.tsx`: add the `<main>` scroller class assertions.
 
 ### Risks / notes
@@ -87,6 +91,7 @@ Land U1 → U2 → U3 → U4 → U5 → U6, each branch cut from the previous on
 - This changes scrolling for **every** authenticated page, not just Settings. A quick smoke of Library, Donor Queue, Mux Queue, Sync Studio and a detail page is required in the lab. No `window.scroll*` consumers exist in `frontend/src` today (checked), so the blast radius is layout. Sticky elements inside `main` now stick to `main`, which is the intended improvement.
 - Do not change the aside's `md:sticky` classes: the existing test at `app-shell.test.tsx:105-109` pins them, and the aside still needs its own viewport cap.
 - If P1 changes the shell's outer wrapper, re-apply the same `h-dvh` / `min-h-0` boundary rather than relying on class names.
+- The alias is a small, self-contained addition to `settings-sections.ts`; U2 edits the same file next, so U1 must not reorder the registry or add group fields. The alias type rename has no importers outside that file, and all five aliases get a test.
 
 ---
 
@@ -96,12 +101,12 @@ Land U1 → U2 → U3 → U4 → U5 → U6, each branch cut from the previous on
 
 | File | Change |
 |---|---|
-| `frontend/src/lib/settings-sections.ts` | Add `SettingsGroupKey`, `SettingsGroup`, the ordered `SETTINGS_GROUPS` (exact titles below), a required `group: SettingsGroupKey` on `SettingsSection`, and `settingsSectionsInGroup(group)`. Reorder `SETTINGS_SECTIONS` (`:47-120`) so the registry is group-contiguous and matches the table. Keep every key, title, description and `settingsSectionId` unchanged. Add the settled shorthand **`storage → storage.paths`** to `SETTINGS_SECTION_ALIASES`; add `'storage'` to the alias key union and rename `LegacySettingsSectionKey` → `SettingsSectionAliasKey` (it has no importers outside `settings-sections.ts`), updating the doc comment to say the set carries retired keys plus the `storage` shorthand. |
+| `frontend/src/lib/settings-sections.ts` | Add `SettingsGroupKey`, `SettingsGroup`, the ordered `SETTINGS_GROUPS` (exact titles below), a required `group: SettingsGroupKey` on `SettingsSection`, and `settingsSectionsInGroup(group)`. Reorder `SETTINGS_SECTIONS` (`:47-120`) so the registry is group-contiguous and matches the table. Keep every key, title, description and `settingsSectionId` unchanged. U1 has already added the `storage` alias and renamed the alias key type; U2 leaves `SETTINGS_SECTION_ALIASES` alone. |
 | `frontend/src/components/AppShell.tsx` | `NavChild` (`:13-17`) gains `group`; the generated children (`:48-52`) carry it. The desktop submenu (`:158-181`) renders four group headings with their links beneath. The narrow chip row (`:272-292`) renders the same four group labels as non-link separators (settled: keep the labels). Keep `aria-current`, the toggle (`aria-expanded`/`aria-controls`), and the link order. |
 | `frontend/src/components/ui.tsx` | `Card` (`:227-259`) gains an optional `scrollMarginClassName?: string`, defaulting to today's `scroll-mt-6`, so Settings cards can clear the sticky group heading without relying on conflicting Tailwind classes. |
 | `frontend/src/pages/Settings.tsx` | Replace the flat `{data && <div className="space-y-5"> …13 cards… </div>}` (`:576-976`) with: iterate `SETTINGS_GROUPS`, render a sticky `<h2 id="settings-group-<key>">` plus the group's cards. Card bodies move **verbatim** into one `renderSettingsCard(key)` switch keyed by `SettingsSectionKey` (exhaustive `never` default), so DOM order is registry order. `Section` and `ArrConnectionSection` cards pass the new `scrollMarginClassName="scroll-mt-16"` (or a value at least the sticky heading height plus 0.5 rem). Keep the `PageHeader` and its single Export JSON action — P1's `primaryAction` after U13 (`:545-553`). Remove nothing else. |
-| `frontend/src/test/settings-sections.test.ts` | Assert the exact group table, group order, 13 unique keys, and that every key belongs to exactly one group. |
-| `frontend/src/test/settings-nav.test.tsx` | Assert the four submenu headings, links grouped beneath each, 13 links total, four content headings (sticky), and DOM card order equal to `SETTINGS_SECTIONS`. Update the mobile chip test if group labels are added. |
+| `frontend/src/test/settings-sections.test.ts` | Assert the exact group table, group order, 13 unique keys, and that every key belongs to exactly one group. U1's alias assertions stay in this file and must stay green. |
+| `frontend/src/test/settings-nav.test.tsx` | Assert the four submenu headings, links grouped beneath each, 13 links total, four content headings (sticky), and DOM card order equal to `SETTINGS_SECTIONS`. Keep U1's `?section=storage` deep-link test and assert the four labels in the mobile chip test. |
 
 ### Registry contract
 
@@ -135,8 +140,7 @@ Rules:
 
 - Every rendered card is in exactly one group; the type makes `group` mandatory, the test makes the mapping exact.
 - `SETTINGS_SECTIONS` order is the render order **and** the nav order. The page must not hardcode a second order.
-- Anchors stay `settingsSectionId(key)`; `?section=` resolution, the existing aliases and `settingsSectionKeyFromId` are unchanged, except for the one new `storage → storage.paths` shorthand.
-- `storage` resolves to the `storage.paths` card through the same alias path as `arr.connections`, so it highlights, scrolls and deep-links exactly like the full key. It is accepted for #330's `?section=storage` example; generated links keep using the full key.
+- Anchors stay `settingsSectionId(key)`; `?section=` resolution, the alias map U1 added and `settingsSectionKeyFromId` are unchanged by the reorder. `storage → storage.paths` still resolves after the registry changes because the alias lookup runs before the registry lookup.
 - The group `<section>` wrapper must **not** carry an `id` starting with `settings-`; the group heading's id is `settings-group-<key>`. This keeps the existing `section[id^="settings-"]` card queries (`settings-nav.test.tsx:259,328`) meaningful.
 - Card bodies stay as they are; only their container moves. This is the P3 boundary.
 
@@ -146,7 +150,7 @@ Rules:
 2. The narrow chip row is ordered by group and shows the same four headings as non-link separators (settled).
 3. The content shows the same four headings, styled sticky (`sticky top-0`), opaque over the cards, and every card sits under its group.
 4. `document.querySelectorAll('section[id^="settings-"]')` returns the 13 cards in `SETTINGS_SECTIONS` order.
-5. `?section=` deep links still scroll to the card and highlight it; `/settings?section=storage` resolves to the Storage paths card through the settled alias, exactly like `/settings?section=storage.paths`; the sticky heading does not cover the card's top (the `scroll-mt` offset).
+5. Full-key `?section=` deep links still scroll to the card and highlight it; the sticky heading does not cover the card's top (the `scroll-mt` offset). U1's `?section=storage` alias case stays green.
 6. Export JSON is still in the Settings header's single action slot (`primaryAction` after P1) and still downloads (`flows.test.tsx` stays green).
 7. `npm test`, `npm run lint`, `npm run build` pass.
 
@@ -156,14 +160,14 @@ Rules:
   - `SETTINGS_GROUPS.map(g => g.title)` equals the four exact strings.
   - For each group, `settingsSectionsInGroup(g.key).map(s => s.key)` equals the table above.
   - Flattened key list has length 13 and no duplicates; every `group` is one of `SETTINGS_GROUPS`.
-  - `settingsSectionAlias('storage')` is `'storage.paths'`; `resolveSettingsSectionKey('storage')` is `'storage.paths'`; `settingsSection('storage').key` is `'storage.paths'`; the other four legacy aliases are unchanged.
+  - U1's alias assertions stay green.
 - `settings-nav.test.tsx`:
   - `within(submenu()).getByText('Storage & paths')` etc.; for each group, the `li` containing the heading contains exactly that group's links, in order.
   - The submenu has 13 links and no extra links for headings.
   - Four level-2 headings in `main` with the exact names and a `sticky` class; each card id appears after its group heading.
   - Card DOM order equals `SETTINGS_SECTIONS.map(settingsSectionId)`.
-  - A new deep-link case renders `/settings?section=storage`, asserts `scrollIntoView` was called on `settingsSectionId('storage.paths')`, and asserts the Storage paths submenu link is `aria-current="page"`. The existing full-key `mux.options` case stays.
-  - Existing `?section=`/scroll/expand/mobile tests remain green; the mobile test asserts 13 links plus the four non-link group labels.
+  - The existing full-key `mux.options` deep-link case and the legacy-alias cases stay green; U1's `?section=storage` case stays green.
+  - The mobile test asserts 13 links plus the four non-link group labels.
 - Manual: at 1280×800, the sticky heading stays visible while its group scrolls and is pushed away by the next group.
 
 ### Risks / notes
@@ -490,8 +494,8 @@ Run from `/root/dubarr` unless noted. Each unit runs its targeted files first, t
 ```bash
 cd /root/dubarr && git diff --stat
 
-# U1 — scroll container / spy
-cd /root/dubarr/frontend && npx vitest run src/test/settings-nav.test.tsx src/test/app-shell.test.tsx
+# U1 — scroll container / spy / storage alias
+cd /root/dubarr/frontend && npx vitest run src/test/settings-nav.test.tsx src/test/settings-sections.test.ts src/test/app-shell.test.tsx
 
 # U2 — groups / registry / sticky headings
 cd /root/dubarr/frontend && npx vitest run src/test/settings-sections.test.ts src/test/settings-nav.test.tsx src/test/settings.test.tsx
@@ -547,5 +551,5 @@ Use the lab or `npm run dev` against a real instance:
 
 1. **Narrow chip row — keep the four group labels.** Render the same four headings as non-link separators in the horizontally scrolling chip row. The row stays group-ordered, the 13 links are unchanged, and a test asserts the labels are present but are not links.
 2. **Failed Save and leave — keep the dialog open.** The dialog stays up, names the failed section and shows its error; the offending card also shows its own error/notice. No close-to-reveal-card behaviour.
-3. **`?section=storage` — accepted alias.** Add `storage → storage.paths` to `SETTINGS_SECTION_ALIASES` (with the alias-key union/rename described in U2) and test it in `settings-sections.test.ts` and `settings-nav.test.tsx`. It resolves, scrolls and highlights exactly like `storage.paths`; generated links keep the full key. This is the only new alias.
+3. **`?section=storage` — accepted alias, owned by U1.** #330's acceptance needs the deep link, so **U1** adds `storage → storage.paths` to `SETTINGS_SECTION_ALIASES` (with the alias-key union/rename) and tests it in `settings-sections.test.ts` and `settings-nav.test.tsx`. It resolves, scrolls and highlights exactly like `storage.paths`; generated links keep the full key. U2's only registry change is the group fields and the reorder; it must leave the alias map alone. This is the only new alias.
 4. **Theme current-value line — dropped.** The account menu shows only the labelled `Theme` select and the helper sentence; the select's value is the current preference. No separate `Current theme` line anywhere.

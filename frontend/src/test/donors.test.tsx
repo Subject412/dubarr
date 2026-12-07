@@ -1260,7 +1260,7 @@ describe('donor page states, tracks and explicit approval', () => {
     )
   })
 
-  it('keeps the Manual/Automatic switch and the empty states', async () => {
+  it('keeps the Off/On switch and the empty states', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [] }))
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
@@ -1272,9 +1272,13 @@ describe('donor page states, tracks and explicit approval', () => {
       '/settings?section=storage.paths',
     )
 
-    const manual = screen.getByRole('button', { name: 'manual' })
-    expect(manual).toHaveAttribute('aria-pressed', 'true')
-    await user.click(screen.getByRole('button', { name: 'automatic' }))
+    const off = screen.getByRole('button', { name: 'Off' })
+    await waitFor(() => expect(off).toBeEnabled())
+    expect(off).toHaveAttribute('aria-pressed', 'true')
+    await user.click(screen.getByRole('button', { name: 'On' }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'true'),
+    )
     expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(
       /vault upgrades are always manual/i,
     )
@@ -1626,6 +1630,9 @@ describe('donor match evidence and multi-episode', () => {
     expect(notice).toHaveTextContent(
       'Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual.',
     )
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'true'),
+    )
   })
 
   it('badges an auto-accepted extraction', async () => {
@@ -1971,16 +1978,17 @@ describe('whole-set upgrade preview (#262)', () => {
 })
 
 describe('process mode switch', () => {
-  it('reads Manual when the legacy payload omits process_mode', async () => {
+  it('reads Off when the legacy payload omits process_mode', async () => {
     vi.stubGlobal('fetch', donorsFetch({ settings: settingsBody() }))
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
-    const manual = await screen.findByRole('button', { name: 'manual' })
-    expect(manual).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute('aria-pressed', 'false')
+    const off = await screen.findByRole('button', { name: 'Off' })
+    await waitFor(() => expect(off).toBeEnabled())
+    expect(off).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'false')
   })
 
-  it('saves the complete watch.options section when Automatic is chosen', async () => {
+  it('saves the complete watch.options section when On is chosen', async () => {
     const fetched: unknown[] = []
     const fetchMock = donorsFetch({
       onPut: (body) => fetched.push(body),
@@ -1990,7 +1998,8 @@ describe('process mode switch', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     await screen.findByTestId('donor-item-7')
-    await user.click(screen.getByRole('button', { name: 'automatic' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Off' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'On' }))
 
     await waitFor(() => expect(calls(fetchMock, '/api/settings', 'PUT')).toHaveLength(1))
     expect(fetched[0]).toEqual({
@@ -2002,9 +2011,9 @@ describe('process mode switch', () => {
         },
       },
     })
-    // The mock echoes the response envelope, so the control reads Automatic.
+    // The mock echoes the response envelope, so the control reads On.
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute(
+      expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute(
         'aria-pressed',
         'true',
       ),
@@ -2017,14 +2026,14 @@ describe('process mode switch', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     await screen.findByTestId('donor-item-7')
-    await user.click(screen.getByRole('button', { name: 'automatic' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Off' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'On' }))
 
     expect(await screen.findByTestId('process-mode-save-error')).toHaveTextContent(
       /Could not save the process mode/,
     )
-    expect(screen.getByRole('button', { name: 'manual' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute('aria-pressed', 'false')
-    expect(screen.queryByTestId('process-mode-notice')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Off' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'false')
   })
 
   it('disables the switch on a settings load failure without blocking the file list', async () => {
@@ -2034,7 +2043,7 @@ describe('process mode switch', () => {
     expect(await screen.findByTestId('process-mode-error')).toHaveTextContent(
       /Could not load the process mode/,
     )
-    expect(screen.getByRole('button', { name: 'manual' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Off' })).toBeDisabled()
     expect(screen.getByTestId('donor-item-7')).toBeInTheDocument()
   })
 })

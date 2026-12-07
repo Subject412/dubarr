@@ -52,6 +52,7 @@ type Service struct {
 //	POST /api/vault/organise/preview    plan a rename; writes nothing
 //	POST /api/vault/organise/apply      apply a previewed plan, all-or-nothing
 //	GET  /api/vault/organise/runs       audit history
+//	GET  /api/vault/tracks/{id}/history one track's recorded events, read-only
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	svc := &Service{
 		store:        &store.Store{DB: deps.DB},
@@ -73,6 +74,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/vault/organise/preview", admin(svc.handleOrganisePreview))
 	mux.Handle("POST /api/vault/organise/apply", admin(svc.handleOrganiseApply))
 	mux.Handle("GET /api/vault/organise/runs", admin(svc.handleOrganiseRuns))
+	mux.Handle("GET /api/vault/tracks/{id}/history", admin(svc.handleTrackHistory))
 	return svc
 }
 

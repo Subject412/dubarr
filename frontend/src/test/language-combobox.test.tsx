@@ -115,7 +115,8 @@ describe('LanguageCombobox (#322)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('portals the list to document.body so a clipped card cannot hide it', async () => {    vi.stubGlobal('fetch', languagesFetch())
+  it('portals the list to document.body so a clipped card cannot hide it', async () => {
+    vi.stubGlobal('fetch', languagesFetch())
     const user = userEvent.setup()
     renderWithProviders(<Harness />)
 

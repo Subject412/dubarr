@@ -119,6 +119,14 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	if err := ss.Seed(context.Background(), filepath.Join(dir, "data")); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
+	// The subject is the chain, not the shipped default: pin the balanced/off section.
+	legacy, err := json.Marshal(settings.StrategyOptions(analyze.DefaultStrategy()))
+	if err != nil {
+		t.Fatalf("marshal legacy strategy: %v", err)
+	}
+	if err := ss.Set(context.Background(), settings.KeySyncStrategy, legacy); err != nil {
+		t.Fatalf("pin legacy strategy: %v", err)
+	}
 	// One pass must carry the job from analysis through the mux, so this test
 	// runs the Automatic mode the Mux Queue switch enables.
 	muxRaw, err := json.Marshal(settings.MuxOptions{

@@ -23,48 +23,34 @@ const PIECEWISE_DEFAULTS = {
 }
 
 /**
- * The shipped strategy (#82, D4), spelled out. The server seeds exactly this
- * (`analyze.DefaultStrategy` / `settings.PresetTechniques("balanced")`), so
- * DEFAULTS['sync.strategy'] must stay equal to it — that equality is one of the
- * assertions below, because a drift there would rewrite every operator's list.
- *
- * `z_gate` is true: the waveform matcher is judged on its peak's z as well as on
- * quality. The flag is part of the section, not a UI preference, so the literal
- * carries it.
+ * The one waveform step Fast and Balanced share (D4a). `z_gate` is true: the
+ * waveform matcher is judged on its peak's z as well as on quality, and the
+ * flag is part of the section, not a UI preference.
  */
-const SHIPPED = {
-  preset: 'balanced',
-  techniques: [
-    {
-      id: 'waveform',
-      enabled: true,
-      when: 'always',
-      min_confidence: 0.1,
-      min_match_z: 5,
-      z_gate: true,
-    },
-  ],
-  // `analyze.DefaultPiecewisePolicy()` (#84, D5): segmentation is off on a
-  // fresh install, because a piecewise job re-encodes the operator's dub copy.
-  piecewise: PIECEWISE_DEFAULTS,
-}
+const BALANCED_TECHNIQUES = [
+  {
+    id: 'waveform',
+    enabled: true,
+    when: 'always',
+    min_confidence: 0.1,
+    min_match_z: 5,
+    z_gate: true,
+  },
+]
 
 /**
- * The `maximum_accuracy` list as the server serves it: a waveform step gated on
- * quality and σ, then the mel-cepstral second opinion judged on quality alone
- * (`z_gate: false`, no σ band), because its z lives on a different curve.
+ * The shipped strategy (#82, D4), spelled out: the maximum-accuracy preset —
+ * the waveform step gated on quality and σ, then the mel-cepstral second
+ * opinion judged on quality alone (`z_gate: false`, no σ band), because its z
+ * lives on a different curve. The server seeds exactly this
+ * (`settings.Preset(analyze.PresetMaximumAccuracy)`), so
+ * DEFAULTS['sync.strategy'] must stay equal to it — that equality is one of the
+ * assertions below, because a drift there would rewrite every operator's list.
  */
-const MAXIMUM_ACCURACY = {
+const SHIPPED = {
   preset: 'maximum_accuracy',
   techniques: [
-    {
-      id: 'waveform',
-      enabled: true,
-      when: 'always',
-      min_confidence: 0.1,
-      min_match_z: 5,
-      z_gate: true,
-    },
+    BALANCED_TECHNIQUES[0],
     {
       id: 'mfcc',
       enabled: true,
@@ -79,6 +65,9 @@ const MAXIMUM_ACCURACY = {
   // it, so a section that flipped it would be stored as `custom`.
   piecewise: PIECEWISE_DEFAULTS,
 }
+
+/** The shipped default is the maximum-accuracy preset. */
+const MAXIMUM_ACCURACY = SHIPPED
 
 const FAST_POSITIONS = [15, 50, 85]
 const BALANCED_POSITIONS = [10, 25, 40, 55, 70, 85]
@@ -165,7 +154,7 @@ async function openPage() {
 }
 
 describe('matching techniques settings (#82)', () => {
-  it('renders the shipped one-step strategy with Balanced marked active', async () => {
+  it('renders the shipped two-step strategy with Maximum accuracy marked active', async () => {
     const user = userEvent.setup()
     mockFetch()
     await openPage()
@@ -178,17 +167,29 @@ describe('matching techniques settings (#82)', () => {
       'aria-checked',
       'true',
     )
-    expect(within(card).queryByLabelText('Step 2 method')).toBeNull()
-    expect(within(card).getByRole('button', { name: 'Balanced (default)' })).toHaveAttribute(
+    // The second opinion is a step of the shipped section, on by default.
+    expect(within(card).getByLabelText('Step 2 method')).toHaveValue('mfcc')
+    expect(within(card).getByLabelText('Step 2 when it runs')).toHaveValue('below_confidence')
+    expect(within(card).getByRole('switch', { name: 'Step 2 enabled' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    expect(within(card).getByTestId('strategy-z-diagnostic-2')).toHaveTextContent(
+      /judged on match quality/i,
+    )
+    expect(within(card).getByRole('button', { name: 'Maximum accuracy (default)' })).toHaveAttribute(
       'aria-pressed',
       'true',
     )
-    expect(within(card).getByTestId('strategy-preset')).toHaveTextContent('Balanced (default)')
+    expect(within(card).getByTestId('strategy-preset')).toHaveTextContent(
+      'Maximum accuracy (default)',
+    )
 
     // The two thresholds stay behind the Advanced disclosure, with the shipped
-    // values, so a correct default costs the operator no decisions (D11).
+    // values, so a correct default costs the operator no decisions (D11). Two
+    // steps mean two disclosures, so scope to Step 1's row.
     expect(within(card).queryByLabelText('Step 1 confidence needed')).toBeNull()
-    await user.click(within(card).getByRole('button', { name: 'Advanced' }))
+    await user.click(within(card).getAllByRole('button', { name: 'Advanced' })[0])
     expect(within(card).getByLabelText('Step 1 confidence needed')).toHaveValue(0.1)
     expect(within(card).getByLabelText('Step 1 peak must stand out by (σ)')).toHaveValue(5)
     expect(within(card).getByRole('button', { name: 'Hide advanced' })).toHaveAttribute(
@@ -261,7 +262,7 @@ describe('matching techniques settings (#82)', () => {
       'sync.defaults',
     )
     expect(strategy.preset).toBe('fast')
-    expect(strategy.techniques).toEqual(SHIPPED.techniques)
+    expect(strategy.techniques).toEqual(BALANCED_TECHNIQUES)
     expect(defaults.checkpoint_positions_pct).toEqual(FAST_POSITIONS)
     // Only the positions change; the rest of the sync defaults came back as stored.
     expect(defaults.max_offset_sec).toBe(180)
@@ -269,10 +270,10 @@ describe('matching techniques settings (#82)', () => {
 
   it('puts the six checkpoint positions back when Balanced is picked after Fast', async () => {
     const user = userEvent.setup()
-    const fetchMock = mockFetch({ strategy: { preset: 'fast', techniques: SHIPPED.techniques }, positions: FAST_POSITIONS })
+    const fetchMock = mockFetch({ strategy: { preset: 'fast', techniques: BALANCED_TECHNIQUES }, positions: FAST_POSITIONS })
     await openPage()
 
-    await user.click(within(strategyCard()).getByRole('button', { name: 'Balanced (default)' }))
+    await user.click(within(strategyCard()).getByRole('button', { name: 'Balanced' }))
     await waitFor(() =>
       expect(within(syncCard()).getByTestId('checkpoint-positions-value')).toHaveTextContent(
         '10, 25, 40, 55, 70, 85',
@@ -319,7 +320,7 @@ describe('matching techniques settings (#82)', () => {
       max_offset_sec: number
     }
     expect(strategy.preset).toBe('fast')
-    expect(strategy.techniques).toEqual(SHIPPED.techniques)
+    expect(strategy.techniques).toEqual(BALANCED_TECHNIQUES)
     expect(defaults.checkpoint_positions_pct).toEqual(FAST_POSITIONS)
     // Only the positions move; the rest of the section goes back as stored.
     expect(defaults.max_offset_sec).toBe(180)
@@ -397,15 +398,19 @@ describe('matching techniques settings (#82)', () => {
 
   it('labels an edited list Custom and submits the custom preset', async () => {
     const user = userEvent.setup()
-    const fetchMock = mockFetch()
+    // A balanced fixture: changing its only step to MFCC must not reproduce
+    // the shipped section's second step.
+    const fetchMock = mockFetch({
+      strategy: { preset: 'balanced', techniques: BALANCED_TECHNIQUES },
+    })
     await openPage()
 
     const card = strategyCard()
-    expect(within(card).getByTestId('strategy-preset')).toHaveTextContent('Balanced (default)')
+    expect(within(card).getByTestId('strategy-preset')).toHaveTextContent('Balanced')
     await user.selectOptions(within(card).getByLabelText('Step 1 method'), 'mfcc')
 
     expect(within(card).getByTestId('strategy-preset')).toHaveTextContent('Custom')
-    expect(within(card).getByRole('button', { name: 'Balanced (default)' })).toHaveAttribute(
+    expect(within(card).getByRole('button', { name: 'Balanced' })).toHaveAttribute(
       'aria-pressed',
       'false',
     )
@@ -422,7 +427,8 @@ describe('matching techniques settings (#82)', () => {
 
   it('refuses to remove the last step and explains why', async () => {
     const user = userEvent.setup()
-    mockFetch()
+    // The shipped default has two steps; start from one so it is the last.
+    mockFetch({ strategy: { preset: 'balanced', techniques: BALANCED_TECHNIQUES } })
     await openPage()
 
     const card = strategyCard()
@@ -435,7 +441,9 @@ describe('matching techniques settings (#82)', () => {
 
   it('adds a switched-off second-opinion step when asked', async () => {
     const user = userEvent.setup()
-    mockFetch()
+    // Start from one step: both method ids are already used by the shipped
+    // two-step default, which leaves no unused method for an added step.
+    mockFetch({ strategy: { preset: 'balanced', techniques: BALANCED_TECHNIQUES } })
     await openPage()
 
     const card = strategyCard()
@@ -618,7 +626,7 @@ describe('piecewise settings (#84)', () => {
     // `settings.Preset` keeps the documented (off) block in every preset and
     // `resolvePreset` compares it, so a press that left the switch on would be
     // stored as `custom` while the button claims a starting point.
-    await user.click(within(strategyCard()).getByRole('button', { name: 'Maximum accuracy' }))
+    await user.click(within(strategyCard()).getByRole('button', { name: 'Maximum accuracy (default)' }))
     expect(within(block).getByRole('switch', { name: PIECEWISE_TOGGLE })).toHaveAttribute(
       'aria-checked',
       'false',
@@ -792,7 +800,7 @@ describe('checkpoint positions are set by presets, not typed (U09)', () => {
         .checkpoint_positions_pct,
     ).toEqual(FAST_POSITIONS)
 
-    await user.click(within(strategyCard()).getByRole('button', { name: 'Balanced (default)' }))
+    await user.click(within(strategyCard()).getByRole('button', { name: 'Balanced' }))
     await waitFor(() =>
       expect(within(syncCard()).getByTestId('checkpoint-positions-value')).toHaveTextContent(
         '10, 25, 40, 55, 70, 85',

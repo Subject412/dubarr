@@ -757,10 +757,10 @@ func Defaults(dataDir string) map[string]any {
 			// Shipped default: no rules, no transcoding (ADR-0010).
 			Rules: []transcode.Rule{},
 		},
-		// Shipped default: the D4 list — one waveform entry on every
-		// checkpoint — so a fresh install's offsets are the ones 0.4.0
-		// produced until the operator adds a technique.
-		KeySyncStrategy: StrategyOptions(analyze.DefaultStrategy()),
+		// Shipped default: the maximum-accuracy preset — waveform on every
+		// checkpoint, then MFCC where that answer was weak. Seed writes the
+		// legacy balanced/off section instead on an existing install.
+		KeySyncStrategy: StrategyOptions(Preset(analyze.PresetMaximumAccuracy)),
 		KeyVaultNaming: VaultNaming{
 			MovieTemplate:   DefaultMovieTemplate,
 			EpisodeTemplate: DefaultEpisodeTemplate,
@@ -774,11 +774,14 @@ func Defaults(dataDir string) map[string]any {
 // Seed inserts defaults with INSERT OR IGNORE, so it is safe on every startup
 // and never overwrites a value the user has edited.
 //
-// The first-run and upgrade cases differ in one seeded value: watch.options.
-// process_mode. A fresh database gets Automatic; one that already carries
+// The first-run and upgrade cases differ in two seeded values. watch.options.
+// process_mode: a fresh database gets Automatic; one that already carries
 // durable user data gets Manual, so an upgrade never starts auto-approving
-// donors. The distinction is decided inside the seed transaction, before the
-// first INSERT, by [hasExistingInstall].
+// donors. sync.strategy: a fresh database gets the shipped maximum-accuracy
+// preset; an install with no stored strategy row gets the legacy balanced/off
+// section, so an upgrade never starts re-encoding dub copies. The distinction
+// is decided inside the seed transaction, before the first INSERT, by
+// [hasExistingInstall].
 //
 // The two per-product options keys are the exception when a pre-0.9 install
 // still carries the retired arr.options row: seeding their defaults would
@@ -808,6 +811,10 @@ func (s *Store) Seed(ctx context.Context, dataDir string) error {
 		watch := defaults[KeyWatchOptions].(WatchOptions)
 		watch.ProcessMode = WatchProcessManual
 		defaults[KeyWatchOptions] = watch
+		// An install that never stored a strategy keeps the legacy reading:
+		// new installs only, so an upgrade does not start re-encoding dub
+		// copies. This is INSERT OR IGNORE, so a saved row is left untouched.
+		defaults[KeySyncStrategy] = StrategyOptions(analyze.DefaultStrategy())
 	}
 	for _, key := range knownKeys {
 		if legacyArr && isArrProductOptionsKey(key) {
@@ -2138,6 +2145,11 @@ func validateSync(p *SyncDefaults) error {
 // `custom` has no canonical section — it is what every other section is called —
 // and returns the zero Strategy.
 //
+// `balanced` is the analyzer's zero-value section and the previous release's
+// default; `maximum_accuracy` is the section [Defaults] and [Store.Seed] ship on
+// a fresh install. Neither implies the other: an old or unconfigured database
+// still reads `balanced`.
+//
 // D4a: `fast` keeps the waveform matcher and spends fewer checkpoints instead
 // (3 rather than 6, a sync.defaults decision), so its list is `balanced`'s.
 // MFCC is never a preset: its hop error is only acceptable once an operator
@@ -2157,10 +2169,12 @@ func Preset(name string) analyze.Strategy {
 		return Preset(analyze.PresetBalanced)
 	case analyze.PresetBalanced:
 		// A copy: the caller may edit the section it gets back (the editor
-		// does), and the shipped strategy must not change with it.
-		shipped := analyze.DefaultStrategy()
-		shipped.Techniques = append([]analyze.Technique(nil), shipped.Techniques...)
-		return shipped
+		// does), and the balanced section must not change with it. It stays the
+		// analyzer's zero value and the previous release's default, not the
+		// section a fresh install is seeded with.
+		balanced := analyze.DefaultStrategy()
+		balanced.Techniques = append([]analyze.Technique(nil), balanced.Techniques...)
+		return balanced
 	case analyze.PresetMaximumAccuracy:
 		return analyze.Strategy{
 			Preset: analyze.PresetMaximumAccuracy,

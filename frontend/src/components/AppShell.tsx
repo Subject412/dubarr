@@ -11,6 +11,7 @@ import {
 } from '../lib/settings-sections'
 import { Badge } from './ui'
 import { ChangePasswordDialog } from './ChangePasswordDialog'
+import { ThemeSelector } from './ThemeSelector'
 
 type NavChild = {
   to: string
@@ -225,7 +226,6 @@ export function AppShell() {
             <div className="relative" ref={menuRef}>
               <button
                 type="button"
-                aria-haspopup="menu"
                 aria-expanded={menuOpen}
                 aria-controls="account-menu"
                 onClick={() => setMenuOpen((open) => !open)}
@@ -239,13 +239,16 @@ export function AppShell() {
               {menuOpen && (
                 <div
                   id="account-menu"
-                  role="menu"
+                  role="group"
                   aria-label="Account menu"
-                  className="absolute right-0 z-40 mt-2 w-48 rounded-lg border border-ink-700 bg-ink-800 p-1 shadow-2xl"
+                  className="absolute right-0 z-40 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-ink-700 bg-ink-800 p-3 shadow-2xl"
                 >
+                  {/* A <select> is not a legal ARIA menu child, so the panel is
+                      a labelled group; Escape and outside click still close it. */}
+                  <ThemeSelector />
+                  <div className="my-2 border-t border-ink-700" />
                   <button
                     type="button"
-                    role="menuitem"
                     className="block w-full rounded-md px-3 py-2 text-left text-sm text-zinc-300 hover:bg-ink-700 hover:text-zinc-100"
                     onClick={() => {
                       setMenuOpen(false)
@@ -256,7 +259,6 @@ export function AppShell() {
                   </button>
                   <button
                     type="button"
-                    role="menuitem"
                     disabled={logout.isPending}
                     className="block w-full rounded-md px-3 py-2 text-left text-sm text-zinc-300 hover:bg-ink-700 hover:text-zinc-100 disabled:opacity-60"
                     onClick={() => {

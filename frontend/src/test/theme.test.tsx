@@ -1,4 +1,4 @@
-import { act, screen } from '@testing-library/react'
+import { act, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -6,6 +6,8 @@ import { ThemeSelector } from '../components/ThemeSelector'
 import { ThemeProvider } from '../lib/ThemeProvider'
 import { THEME_STORAGE_KEY } from '../lib/theme'
 import { jsonResponse, renderWithProviders } from '../test/helpers'
+
+const HELPER_TEXT = 'System will use your OS Theme to set Light or Dark mode.'
 
 /** Minimal matchMedia stand-in with a controllable "OS is dark" switch. */
 function stubMatchMedia(initialDark: boolean) {
@@ -58,10 +60,18 @@ beforeEach(() => {
 })
 
 describe('theme preference', () => {
-  it('defaults to dark and applies it to <html> with a matching color-scheme', () => {
+  it('renders one labelled select defaulting to dark, with the arr-style helper', () => {
     renderSelector()
 
-    expect(screen.getByRole('radio', { name: 'Dark' })).toBeChecked()
+    const select = screen.getByLabelText('Theme')
+    expect(select).toHaveValue('dark')
+    expect(screen.getByRole('option', { name: 'Light' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Dark' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'System' })).toBeInTheDocument()
+    expect(screen.getByText(HELPER_TEXT)).toBeInTheDocument()
+    // The select is the current value; no separate current-theme line.
+    expect(screen.queryByText(/current theme/i)).not.toBeInTheDocument()
+
     expect(htmlTheme()).toBe('dark')
     expect(htmlColorScheme()).toBe('dark')
   })
@@ -70,7 +80,7 @@ describe('theme preference', () => {
     const user = userEvent.setup()
     const first = renderSelector()
 
-    await user.click(screen.getByRole('radio', { name: 'Light' }))
+    await user.selectOptions(screen.getByLabelText('Theme'), 'light')
 
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
     expect(htmlTheme()).toBe('light')
@@ -79,7 +89,7 @@ describe('theme preference', () => {
     first.unmount()
     renderSelector()
 
-    expect(screen.getByRole('radio', { name: 'Light' })).toBeChecked()
+    expect(screen.getByLabelText('Theme')).toHaveValue('light')
     expect(htmlTheme()).toBe('light')
     expect(htmlColorScheme()).toBe('light')
   })
@@ -89,7 +99,7 @@ describe('theme preference', () => {
     const media = stubMatchMedia(false)
     renderSelector()
 
-    await user.click(screen.getByRole('radio', { name: 'System' }))
+    await user.selectOptions(screen.getByLabelText('Theme'), 'system')
     expect(htmlTheme()).toBe('light')
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('system')
 
@@ -101,7 +111,8 @@ describe('theme preference', () => {
     expect(htmlTheme()).toBe('light')
   })
 
-  it('applies the theme before authentication (login screen)', async () => {
+  it('applies the stored theme before authentication (login screen)', async () => {
+    localStorage.setItem(THEME_STORAGE_KEY, 'light')
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.includes('/api/auth/status')) {
@@ -114,7 +125,10 @@ describe('theme preference', () => {
     renderWithProviders(<App />, { route: '/login' })
 
     expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument()
-    expect(htmlTheme()).toBe('dark')
+    await waitFor(() => expect(htmlTheme()).toBe('light'))
+    expect(htmlColorScheme()).toBe('light')
+    // The account menu (and its Theme select) is not rendered pre-auth.
+    expect(screen.queryByLabelText('Theme')).not.toBeInTheDocument()
 
     // The logo beside the wordmark is decorative: it adds no accessible name,
     // so "Dubarr" is still exposed exactly once.
@@ -122,5 +136,27 @@ describe('theme preference', () => {
     expect(mark?.getAttribute('aria-hidden')).toBe('true')
     expect(mark?.getAttribute('alt')).toBe('')
     expect(screen.getAllByRole('heading', { name: 'Dubarr' })).toHaveLength(1)
+  })
+
+  it('applies the stored theme on the first-run setup screen', async () => {
+    localStorage.setItem(THEME_STORAGE_KEY, 'light')
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/auth/status')) {
+        return jsonResponse({ initialized: false, authenticated: false, keyring_available: true })
+      }
+      if (url.includes('/api/settings')) return jsonResponse({ settings: {} })
+      return jsonResponse({ error: 'not found' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderWithProviders(<App />, { route: '/setup' })
+
+    expect(
+      await screen.findByRole('heading', { name: 'Dubarr first-run setup' }),
+    ).toBeInTheDocument()
+    await waitFor(() => expect(htmlTheme()).toBe('light'))
+    expect(htmlColorScheme()).toBe('light')
+    expect(screen.queryByLabelText('Theme')).not.toBeInTheDocument()
   })
 })

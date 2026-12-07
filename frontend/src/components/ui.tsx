@@ -8,6 +8,7 @@ import type {
 import { cloneElement, isValidElement, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { cn } from '../lib/cn'
 import { helpIdFor } from '../lib/help-id'
+import { Menu, type MenuProps } from './Menu'
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger'
 
@@ -258,7 +259,7 @@ export function Card({
   )
 }
 
-type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
+export type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
 
 const badgeTones: Record<Tone, string> = {
   neutral: 'border-ink-600 bg-ink-800 text-zinc-300',
@@ -272,6 +273,7 @@ const badgeTones: Record<Tone, string> = {
 export function Badge({ tone = 'neutral', children }: { tone?: Tone; children: ReactNode }) {
   return (
     <span
+      data-tone={tone}
       className={cn(
         'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium',
         badgeTones[tone],
@@ -357,22 +359,55 @@ export function Alert({
   )
 }
 
+export type PageHeaderProps = {
+  title: string
+  description?: ReactNode
+  /** Count/status pill rendered next to the title. */
+  status?: { label: ReactNode; tone?: Tone }
+  /** Page-mode control rendered before the primary action, e.g. <SegmentedControl/>. */
+  mode?: ReactNode
+  /** At most one action control; pages pass one <Button> (detail pages: ArrActions). */
+  primaryAction?: ReactNode
+  /** The `…` menu. Renders nothing when items is empty. */
+  menu?: MenuProps
+  /** @deprecated transitional alias for primaryAction; removed in U14. */
+  actions?: ReactNode
+}
+
+/** A slot is present only when it actually renders something. */
+function isPresent(node: ReactNode): boolean {
+  return node != null && node !== false
+}
+
 export function PageHeader({
   title,
   description,
+  status,
+  mode,
+  primaryAction,
+  menu,
   actions,
-}: {
-  title: string
-  description?: string
-  actions?: ReactNode
-}) {
+}: PageHeaderProps) {
+  const action = isPresent(primaryAction) ? primaryAction : actions
+  const hasMenu = menu != null && menu.items.length > 0
+  const hasRightCluster = isPresent(mode) || isPresent(action) || hasMenu
+
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">{title}</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">{title}</h1>
+          {status && <Badge tone={status.tone}>{status.label}</Badge>}
+        </div>
         {description && <p className="mt-1 text-sm text-zinc-400">{description}</p>}
       </div>
-      {actions && <div className="flex items-center gap-2">{actions}</div>}
+      {hasRightCluster && (
+        <div className="flex items-center gap-2">
+          {mode}
+          {action}
+          {hasMenu && <Menu {...menu} />}
+        </div>
+      )}
     </div>
   )
 }

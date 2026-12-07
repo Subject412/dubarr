@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -647,6 +648,65 @@ func TestWriteRealMatroskaIntegration(t *testing.T) {
 	}
 	if _, err := os.Stat(entry.Path); err != nil {
 		t.Errorf("archived real .mka missing: %v", err)
+	}
+}
+
+// TestWriteArchivesTheIngestLanguageTag pins #324's join: extraction writes
+// language=pol and title=Polish into the staged .mka, the writer publishes
+// those bytes unchanged, and the row's lang_iso3 is the same code the stream
+// carries.
+func TestWriteArchivesTheIngestLanguageTag(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skipf("ffmpeg not on PATH: %v", err)
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skipf("ffprobe not on PATH: %v", err)
+	}
+	h := newHarness(t)
+	mka := filepath.Join(t.TempDir(), "ingest.mka")
+	if outp, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5",
+		"-c:a", "pcm_s16le",
+		"-metadata:s:a:0", "language=pol",
+		"-metadata:s:a:0", "title=Polish", mka).CombinedOutput(); err != nil {
+		t.Fatalf("build tagged mka: %v: %s", err, outp)
+	}
+	raw, err := os.ReadFile(mka)
+	if err != nil {
+		t.Fatalf("read tagged mka: %v", err)
+	}
+
+	staged := h.stage(5, "Donor 2021 PL.DUB.pol.1.mka", raw)
+	req := baseRequest(staged)
+	req.Codec = "pcm_s16le"
+	req.Channels = "1.0"
+	req.ChannelCount = 1
+	req.SetID = h.newArchiveSet(req.Media)
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	info, err := probe.New(probe.Dependencies{}).Probe(h.ctx, entry.Path)
+	if err != nil {
+		t.Fatalf("probe archived file: %v", err)
+	}
+	if len(info.Tracks) != 1 {
+		t.Fatalf("archived file has %d audio tracks, want 1", len(info.Tracks))
+	}
+	var langISO3 string
+	if err := h.db.DB.QueryRow(
+		`SELECT COALESCE(lang_iso3, '') FROM audio_tracks WHERE id = ?`, entry.ID,
+	).Scan(&langISO3); err != nil {
+		t.Fatalf("read audio_tracks lang_iso3: %v", err)
+	}
+	if langISO3 != "pol" {
+		t.Errorf("row lang_iso3 = %q, want pol", langISO3)
+	}
+	if got := info.Tracks[0]; got.LanguageISO2B != langISO3 || got.Title != "Polish" {
+		t.Errorf("archived tags = (language %q, title %q), want (%q, Polish)",
+			got.LanguageISO2B, got.Title, langISO3)
 	}
 }
 

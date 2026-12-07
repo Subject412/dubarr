@@ -86,6 +86,11 @@ type Request struct {
 	// audio_tracks); 0 makes Transcode probe the input itself.
 	SourceChannels   int
 	SourceDurationMS int64
+	// LangISO3 is the archived stream's ISO 639-2/B language code (pol, eng,
+	// ...) when the caller resolved one; it is preferred over LangISO2 so the
+	// archived tag states the same code the vault row stores. LangISO2 remains
+	// the fallback, which keeps the rule/mux path's argv byte-identical.
+	LangISO3 string
 	// LangISO2/Title are copied onto the encoded stream so a later mux keeps
 	// the archived language tag and a title even if the muxer ever stops
 	// writing them itself.
@@ -349,14 +354,29 @@ func BuildArgs(req Request) ([]string, error) {
 	if p.SampleRate > 0 {
 		args = append(args, "-ar", strconv.Itoa(p.SampleRate))
 	}
-	if lang := strings.ToLower(strings.TrimSpace(req.LangISO2)); lang != "" {
-		args = append(args, "-metadata:s:a:0", "language="+lang)
-	}
-	if title := strings.TrimSpace(req.Title); title != "" {
-		args = append(args, "-metadata:s:a:0", "title="+title)
-	}
+	args = streamMetadataArgs(args, req.LangISO3, req.LangISO2, req.Title)
 	args = append(args, "-f", "matroska", req.Output)
 	return args, nil
+}
+
+// streamMetadataArgs appends the per-stream language and title tags. The
+// ISO 639-2/B code (LangISO3) wins when the caller resolved one; LangISO2 is
+// the fallback, so a caller that only knows the 2-letter code produces exactly
+// the argv it did before the archived path started writing the 3-letter tag.
+func streamMetadataArgs(args []string, langISO3, langISO2, title string) []string {
+	// The arguments normalise their own copy, so an unset code never changes
+	// the argv and a caller's whitespace cannot reach ffmpeg.
+	lang := strings.ToLower(strings.TrimSpace(langISO3))
+	if lang == "" {
+		lang = strings.ToLower(strings.TrimSpace(langISO2))
+	}
+	if lang != "" {
+		args = append(args, "-metadata:s:a:0", "language="+lang)
+	}
+	if title = strings.TrimSpace(title); title != "" {
+		args = append(args, "-metadata:s:a:0", "title="+title)
+	}
+	return args
 }
 
 // StreamInfo is the subset of ffprobe output verification needs.

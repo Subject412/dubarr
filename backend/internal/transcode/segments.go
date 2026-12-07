@@ -259,12 +259,7 @@ func BuildSegmentedArgs(req Request) ([]string, error) {
 	if p.SampleRate > 0 {
 		args = append(args, "-ar", strconv.Itoa(p.SampleRate))
 	}
-	if lang := strings.ToLower(strings.TrimSpace(req.LangISO2)); lang != "" {
-		args = append(args, "-metadata:s:a:0", "language="+lang)
-	}
-	if title := strings.TrimSpace(req.Title); title != "" {
-		args = append(args, "-metadata:s:a:0", "title="+title)
-	}
+	args = streamMetadataArgs(args, req.LangISO3, req.LangISO2, req.Title)
 	args = append(args, "-f", "matroska", req.Output)
 	return args, nil
 }

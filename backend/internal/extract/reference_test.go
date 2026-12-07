@@ -446,6 +446,23 @@ func TestReferenceCompressionOnArchivesOpusAndLeavesArchivalCopy(t *testing.T) {
 	if fileSHA256(t, vaultRef) != fileSHA256(t, ref.Path) {
 		t.Errorf("reference vault file is not the encoded bytes")
 	}
+	// #324: the encode is asked for the archived language code and title, and
+	// the published reference still carries them.
+	if req := fake.transcodes[0]; req.LangISO3 != "eng" || req.LangISO2 != "en" || req.Title != "English" {
+		t.Errorf("reference encode metadata = (%q, %q, %q), want (eng, en, English)",
+			req.LangISO3, req.LangISO2, req.Title)
+	}
+	info, err := h.worker.prober.Probe(h.ctx, vaultRef)
+	if err != nil {
+		t.Fatalf("probe archived reference: %v", err)
+	}
+	if len(info.Tracks) != 1 {
+		t.Fatalf("archived reference has %d tracks, want 1", len(info.Tracks))
+	}
+	if got := info.Tracks[0]; got.LanguageISO2B != "eng" || got.Title != "English" {
+		t.Errorf("archived reference tags = (language %q, title %q), want (eng, English)",
+			got.LanguageISO2B, got.Title)
+	}
 }
 
 // TestReferenceCompressionWithoutLibopusFailsBeforeExtraction proves the

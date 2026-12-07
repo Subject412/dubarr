@@ -436,7 +436,12 @@ export function ArrConnectionSection({
   const hideLabel = radarr ? 'Hide unmonitored movies' : 'Hide unmonitored episodes'
 
   return (
-    <Card id={settingsSectionId(`arr.${kind}`)} title={title} description={description}>
+    <Card
+      id={settingsSectionId(`arr.${kind}`)}
+      title={title}
+      description={description}
+      scrollMarginClassName="scroll-mt-16"
+    >
       <div className="space-y-4">
         {connections.error && <Alert>{arrErrorMessage(connections.error)}</Alert>}
         <ArrConnectionCard

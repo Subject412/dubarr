@@ -1,10 +1,67 @@
 import { describe, expect, it } from 'vitest'
 import {
   resolveSettingsSectionKey,
+  SETTINGS_GROUPS,
   SETTINGS_SECTIONS,
   settingsSection,
   settingsSectionAlias,
+  settingsSectionsInGroup,
 } from '../lib/settings-sections'
+
+/**
+ * #338's settled table: four named groups, and the exact cards under each.
+ * `SETTINGS_SECTIONS` is group-contiguous in this order, so the flattened
+ * table is also the render and submenu order.
+ */
+const GROUP_TABLE = [
+  ['storage', 'Storage & paths', ['storage.paths']],
+  ['vault', 'Vault & languages', ['vault.naming', 'vault.options', 'languages.policy']],
+  [
+    'sync',
+    'Sync & mux',
+    [
+      'sync.defaults',
+      'sync.strategy',
+      'mux.options',
+      'audio.options',
+      'target.tag_filter',
+      'watch.options',
+    ],
+  ],
+  ['connections', 'Connections & security', ['arr.radarr', 'arr.sonarr', 'security.options']],
+] as const
+
+describe('settings groups (#338)', () => {
+  it('names the four groups in registry order', () => {
+    expect(SETTINGS_GROUPS.map((group) => group.key)).toEqual(GROUP_TABLE.map(([key]) => key))
+    expect(SETTINGS_GROUPS.map((group) => group.title)).toEqual(
+      GROUP_TABLE.map(([, title]) => title),
+    )
+    expect(SETTINGS_GROUPS.map((group) => group.title)).toEqual([
+      'Storage & paths',
+      'Vault & languages',
+      'Sync & mux',
+      'Connections & security',
+    ])
+  })
+
+  it.each(GROUP_TABLE)('puts the %s cards under %s in order', (key, _title, keys) => {
+    expect(settingsSectionsInGroup(key).map((section) => section.key)).toEqual(keys)
+  })
+
+  it('assigns each of the 13 cards to exactly one group', () => {
+    const grouped = SETTINGS_GROUPS.flatMap((group) =>
+      settingsSectionsInGroup(group.key).map((section) => section.key),
+    )
+    expect(grouped).toHaveLength(13)
+    expect(new Set(grouped).size).toBe(13)
+    // Group-contiguous: flattening the groups reproduces the registry order.
+    expect(grouped).toEqual(SETTINGS_SECTIONS.map((section) => section.key))
+    for (const section of SETTINGS_SECTIONS) {
+      expect(SETTINGS_GROUPS.map((group) => group.key)).toContain(section.group)
+    }
+  })
+})
 
 /**
  * 0.9 retires the shared `*arr options` card: the interval and each product's

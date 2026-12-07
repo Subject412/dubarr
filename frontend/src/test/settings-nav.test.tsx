@@ -4,7 +4,12 @@ import { useEffect } from 'react'
 import { Route, Routes, useLocation, useNavigationType } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppShell } from '../components/AppShell'
-import { SETTINGS_SECTIONS, settingsSectionId } from '../lib/settings-sections'
+import {
+  SETTINGS_GROUPS,
+  SETTINGS_SECTIONS,
+  settingsSectionId,
+  settingsSectionsInGroup,
+} from '../lib/settings-sections'
 import { SettingsPage } from '../pages/Settings'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
@@ -159,6 +164,55 @@ describe('settings submenu (issue #13)', () => {
     const links = within(submenu()).getAllByRole('link')
     expect(links).toHaveLength(SETTINGS_SECTIONS.length)
     expect(links.map((link) => link.textContent)).toEqual(SETTINGS_SECTIONS.map((s) => s.title))
+  })
+
+  // #338: one submenu list, four labelled blocks. The heading is a label, never
+  // a link, and each block holds exactly its own group's cards in registry
+  // order.
+  it('renders the four group headings above their submenu links', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    expect(within(submenu()).getAllByRole('link')).toHaveLength(SETTINGS_SECTIONS.length)
+    for (const group of SETTINGS_GROUPS) {
+      const heading = within(submenu()).getByText(group.title)
+      const item = heading.closest('li')
+      expect(item).not.toBeNull()
+      expect(within(item as HTMLElement).getAllByRole('link').map((link) => link.textContent)).toEqual(
+        settingsSectionsInGroup(group.key).map((section) => section.title),
+      )
+      expect(within(submenu()).queryByRole('link', { name: group.title })).toBeNull()
+    }
+  })
+
+  // #338: the content carries the same four headings as sticky labels, and the
+  // DOM order of the cards is the registry order, group by group.
+  it('renders four sticky group headings and the cards in registry order', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const levelTwo = screen.getAllByRole('heading', { level: 2 })
+    for (const group of SETTINGS_GROUPS) {
+      const heading = levelTwo.find((node) => node.id === `settings-group-${group.key}`)
+      expect(heading).toBeDefined()
+      expect(heading).toHaveTextContent(group.title)
+      expect(heading).toHaveClass('sticky')
+    }
+
+    const groupedNodes = Array.from(
+      document.querySelectorAll('main h2[id^="settings-group-"], main section[id^="settings-"]'),
+    ).map((node) => node.id)
+    expect(groupedNodes).toEqual(
+      SETTINGS_GROUPS.flatMap((group) => [
+        `settings-group-${group.key}`,
+        ...settingsSectionsInGroup(group.key).map((section) => settingsSectionId(section.key)),
+      ]),
+    )
+    expect(
+      Array.from(document.querySelectorAll('section[id^="settings-"]')).map((node) => node.id),
+    ).toEqual(SETTINGS_SECTIONS.map((section) => settingsSectionId(section.key)))
   })
 
   // U11: the donor markers are fixed in the backend, so the category is gone
@@ -398,6 +452,22 @@ describe('settings submenu (issue #13)', () => {
     const chips = screen.getByRole('navigation', { name: 'Settings categories' })
     const chipLinks = within(chips).getAllByRole('link')
     expect(chipLinks).toHaveLength(SETTINGS_SECTIONS.length)
+    expect(chipLinks.map((link) => link.textContent)).toEqual(
+      SETTINGS_SECTIONS.map((section) => section.title),
+    )
+
+    // #338: the same four group headings separate the chips, in order, as
+    // non-link labels — the row stays one scrollable line.
+    const labels = Array.from(chips.querySelectorAll('[data-settings-group]'))
+    expect(labels.map((label) => label.getAttribute('data-settings-group'))).toEqual(
+      SETTINGS_GROUPS.map((group) => group.key),
+    )
+    expect(labels.map((label) => label.textContent)).toEqual(
+      SETTINGS_GROUPS.map((group) => group.title),
+    )
+    for (const group of SETTINGS_GROUPS) {
+      expect(within(chips).queryByRole('link', { name: group.title })).toBeNull()
+    }
 
     await user.click(within(chips).getByRole('link', { name: 'Watch options' }))
     await waitFor(() => {

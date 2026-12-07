@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useLogout, useMe } from '../lib/hooks'
 import { cn } from '../lib/cn'
 import {
   resolveSettingsSectionKey,
+  SETTINGS_GROUPS,
   SETTINGS_SECTIONS,
+  settingsSectionsInGroup,
   type SettingsSection,
 } from '../lib/settings-sections'
 import { Badge } from './ui'
@@ -14,6 +16,7 @@ type NavChild = {
   to: string
   label: string
   section: SettingsSection['key']
+  group: SettingsSection['group']
 }
 
 type NavItem = {
@@ -49,6 +52,7 @@ const navItems: NavItem[] = [
       to: `/settings?section=${section.key}`,
       label: section.title,
       section: section.key,
+      group: section.group,
     })),
   },
   { to: '/system', label: 'System', icon: '♥' },
@@ -159,25 +163,42 @@ export function AppShell() {
                   <ul
                     id="settings-submenu"
                     hidden={!expanded}
-                    className="mt-1 space-y-0.5 border-l border-ink-800 pl-3"
+                    className="mt-1 space-y-1 border-l border-ink-800 pl-3"
                   >
-                    {item.children?.map((child) => (
-                      <li key={child.to}>
-                        <Link
-                          to={child.to}
-                          replace={onSettings}
-                          aria-current={activeSection === child.section ? 'page' : undefined}
-                          className={cn(
-                            'block rounded-md px-3 py-1.5 text-xs transition-colors',
-                            activeSection === child.section
-                              ? 'bg-accent-500/10 text-accent-400'
-                              : 'text-zinc-500 hover:bg-ink-800 hover:text-zinc-100',
-                          )}
-                        >
-                          {child.label}
-                        </Link>
-                      </li>
-                    ))}
+                    {/* #338: the submenu is four labelled blocks, in the same
+                        order as the content headings. A group heading is a
+                        label, never a link. */}
+                    {SETTINGS_GROUPS.map((group) => {
+                      const children =
+                        item.children?.filter((child) => child.group === group.key) ?? []
+                      if (children.length === 0) return null
+                      return (
+                        <li key={group.key}>
+                          <p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            {group.title}
+                          </p>
+                          <ul className="space-y-0.5">
+                            {children.map((child) => (
+                              <li key={child.to}>
+                                <Link
+                                  to={child.to}
+                                  replace={onSettings}
+                                  aria-current={activeSection === child.section ? 'page' : undefined}
+                                  className={cn(
+                                    'block rounded-md px-3 py-1.5 text-xs transition-colors',
+                                    activeSection === child.section
+                                      ? 'bg-accent-500/10 text-accent-400'
+                                      : 'text-zinc-500 hover:bg-ink-800 hover:text-zinc-100',
+                                  )}
+                                >
+                                  {child.label}
+                                </Link>
+                              </li>
+                            ))}
+                          </ul>
+                        </li>
+                      )
+                    })}
                   </ul>
                 )}
               </div>
@@ -275,21 +296,33 @@ export function AppShell() {
             aria-label="Settings categories"
             className="flex gap-1 overflow-x-auto border-b border-ink-800 bg-ink-900 px-3 pb-2 md:hidden"
           >
-            {SETTINGS_SECTIONS.map((section) => (
-              <Link
-                key={section.key}
-                to={`/settings?section=${section.key}`}
-                replace={onSettings}
-                aria-current={activeSection === section.key ? 'page' : undefined}
-                className={cn(
-                  'whitespace-nowrap rounded-full border px-3 py-1 text-xs',
-                  activeSection === section.key
-                    ? 'border-accent-500/40 bg-accent-500/10 text-accent-400'
-                    : 'border-ink-700 text-zinc-400',
-                )}
-              >
-                {section.title}
-              </Link>
+            {/* #338: the same four group labels separate the chips. They are
+                non-link labels — the row must stay one scrollable line. */}
+            {SETTINGS_GROUPS.map((group) => (
+              <Fragment key={group.key}>
+                <span
+                  data-settings-group={group.key}
+                  className="whitespace-nowrap px-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+                >
+                  {group.title}
+                </span>
+                {settingsSectionsInGroup(group.key).map((section) => (
+                  <Link
+                    key={section.key}
+                    to={`/settings?section=${section.key}`}
+                    replace={onSettings}
+                    aria-current={activeSection === section.key ? 'page' : undefined}
+                    className={cn(
+                      'whitespace-nowrap rounded-full border px-3 py-1 text-xs',
+                      activeSection === section.key
+                        ? 'border-accent-500/40 bg-accent-500/10 text-accent-400'
+                        : 'border-ink-700 text-zinc-400',
+                    )}
+                  >
+                    {section.title}
+                  </Link>
+                ))}
+              </Fragment>
             ))}
           </nav>
         )}

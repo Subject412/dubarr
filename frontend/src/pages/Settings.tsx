@@ -25,11 +25,13 @@ import { settingsHelp } from '../lib/settings-help'
 import { tagListHint } from '../lib/tag-filter-hint'
 import {
   resolveSettingsSectionKey,
+  SETTINGS_GROUPS,
   SETTINGS_SECTIONS,
   settingsSection,
   settingsSectionAlias,
   settingsSectionId,
   settingsSectionKeyFromId,
+  settingsSectionsInGroup,
   type SettingsSectionKey,
 } from '../lib/settings-sections'
 import {
@@ -85,6 +87,9 @@ const TAG_SOURCE_HINTS: Record<TagSourceMode, string> = {
  * the operator just picked. Deep links open the same window.
  */
 const SCROLL_SPY_CLICK_SUPPRESS_MS = 500
+
+/** A rendered card's key, derived from the registry so the render map is exhaustive. */
+type SettingsCardKey = (typeof SETTINGS_SECTIONS)[number]['key']
 
 /**
  * The source selector plus the *arr criteria editors. All three sources are
@@ -200,6 +205,7 @@ function Section<T extends object>(props: SectionFormProps<T>) {
           title={title}
           description={description}
           actions={actions}
+          scrollMarginClassName="scroll-mt-16"
         >
           {body}
         </Card>
@@ -534,63 +540,16 @@ export function SettingsPage() {
   const stagePreset = (press: PresetPress | null) =>
     setPresetPress(press?.positions ? press : null)
 
-  const downloadExport = async () => {
-    setExporting(true)
-    setExportError('')
-    try {
-      const payload = await api.exportSettings()
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      const stamp = (payload.exported_at || 'export').replace(/[:]/g, '-')
-      anchor.download = `dubarr-settings-${stamp}.json`
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-      URL.revokeObjectURL(url)
-    } catch (err) {
-      setExportError(err instanceof Error ? err.message : 'export failed')
-    } finally {
-      setExporting(false)
-    }
-  }
-
-  return (
-    <div>
-      <PageHeader
-        title="Settings"
-        description="Appliance configuration. Each card saves its own section (read-modify-write, so other sections are untouched)."
-        actions={
-          <Button variant="secondary" size="sm" onClick={() => void downloadExport()} disabled={exporting}>
-            {exporting ? 'Exporting…' : 'Export JSON'}
-          </Button>
-        }
-      />
-
-      <div className="mb-5">
-        <ThemeSelector />
-      </div>
-
-      {settings.isLoading && <Spinner label="Loading settings" />}
-      {settings.error && <Alert>Could not load settings: {settings.error.message}</Alert>}
-      {exportError && <Alert>{exportError}</Alert>}
-      {watchRestartNotice && (
-        <Alert tone="warning">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span>
-              Restart required to apply watch changes. The watch folder is read at startup; the scan
-              interval, stability window and tag filter apply without a restart.
-            </span>
-            <Button size="sm" variant="ghost" onClick={() => setWatchRestartNotice(false)}>
-              Dismiss
-            </Button>
-          </div>
-        </Alert>
-      )}
-
-      {data && (
-        <div className="space-y-5">
+  /**
+   * One card per registry key. The bodies are unchanged from the flat list this
+   * replaced: only the container moved, so the page renders in registry order
+   * and a new card cannot be added without a case here (the `never` default).
+   */
+  const renderSettingsCard = (key: SettingsCardKey) => {
+    if (!data) return null
+    switch (key) {
+      case 'storage.paths':
+        return (
           <Section<StoragePaths>
             sectionKey="storage.paths"
             value={(data['storage.paths'] as StoragePaths) ?? DEFAULTS['storage.paths']}
@@ -625,7 +584,10 @@ export function SettingsPage() {
               </>
             )}
           </Section>
+        )
 
+      case 'vault.naming':
+        return (
           <Section<VaultNaming>
             sectionKey="vault.naming"
             value={(data['vault.naming'] as VaultNaming) ?? DEFAULTS['vault.naming']}
@@ -637,7 +599,10 @@ export function SettingsPage() {
               <VaultNamingSettings value={draft} onChange={update} error={error} />
             )}
           </Section>
+        )
 
+      case 'vault.options':
+        return (
           <Section<VaultOptions>
             sectionKey="vault.options"
             value={(data['vault.options'] as VaultOptions) ?? DEFAULTS['vault.options']}
@@ -655,7 +620,10 @@ export function SettingsPage() {
               </>
             )}
           </Section>
+        )
 
+      case 'languages.policy':
+        return (
           <Section<LanguagesPolicy>
             sectionKey="languages.policy"
             value={languagesSection}
@@ -716,86 +684,10 @@ export function SettingsPage() {
               </>
             )}
           </Section>
+        )
 
-          <Section<TargetTagFilter>
-            sectionKey="target.tag_filter"
-            value={(data['target.tag_filter'] as TargetTagFilter) ?? DEFAULTS['target.tag_filter']}
-            save={save}
-            {...dirtyProps}
-          >
-            {(draft, update) => (
-              <>
-                <TagSourceFields
-                  filter={draft}
-                  onChange={(next) => update(next)}
-                />
-                <StringListEditor
-                  label="Required filename tags"
-                  inputLabel="Add required tag"
-                  values={draft.required_filename_tags ?? []}
-                  onChange={(required_filename_tags) => update({ required_filename_tags })}
-                  placeholder={tagListHint(draft.tag_match_mode).placeholder}
-                  help={settingsHelp('target.tag_filter', 'required_filename_tags')}
-                />
-                <StringListEditor
-                  label="Excluded filename tags"
-                  inputLabel="Add excluded tag"
-                  values={draft.excluded_filename_tags ?? []}
-                  onChange={(excluded_filename_tags) => update({ excluded_filename_tags })}
-                  help={settingsHelp('target.tag_filter', 'excluded_filename_tags')}
-                />
-                <div className="grid gap-4 md:grid-cols-2">
-                  <Field
-                    label="Tag match mode"
-                    htmlFor="tag-match-mode"
-                    hint={tagListHint(draft.tag_match_mode).note}
-                    help={settingsHelp('target.tag_filter', 'tag_match_mode')}
-                  >
-                    <Select
-                      id="tag-match-mode"
-                      value={draft.tag_match_mode}
-                      onChange={(event) =>
-                        update({
-                          tag_match_mode: event.target.value as TargetTagFilter['tag_match_mode'],
-                        })
-                      }
-                    >
-                      <option value="ANY">ANY — at least one tag</option>
-                      <option value="ALL">ALL — every tag</option>
-                      <option value="REGEX">REGEX — regular expression</option>
-                    </Select>
-                  </Field>
-                  <div className="space-y-1">
-                    <Toggle
-                      label="Case sensitive"
-                      help={settingsHelp('target.tag_filter', 'tag_case_sensitive')}
-                      checked={draft.tag_case_sensitive}
-                      onChange={(tag_case_sensitive) => update({ tag_case_sensitive })}
-                    />
-                  </div>
-                </div>
-              </>
-            )}
-          </Section>
-
-          <Section<SecurityOptions>
-            sectionKey="security.options"
-            value={(data['security.options'] as SecurityOptions) ?? DEFAULTS['security.options']}
-            save={save}
-            {...dirtyProps}
-          >
-            {(draft, update) => (
-              <>
-                <Toggle
-                  label="Allow force tag override"
-                  help={settingsHelp('security.options', 'allow_force_tag_override')}
-                  checked={draft.allow_force_tag_override}
-                  onChange={(allow_force_tag_override) => update({ allow_force_tag_override })}
-                />
-              </>
-            )}
-          </Section>
-
+      case 'sync.defaults':
+        return (
           <Section<SyncDefaults>
             sectionKey="sync.defaults"
             value={syncDefaults}
@@ -866,7 +758,10 @@ export function SettingsPage() {
               </>
             )}
           </Section>
+        )
 
+      case 'sync.strategy':
+        return (
           <Section<SyncStrategy>
             sectionKey="sync.strategy"
             value={(data['sync.strategy'] as SyncStrategy) ?? DEFAULTS['sync.strategy']}
@@ -885,7 +780,10 @@ export function SettingsPage() {
               />
             )}
           </Section>
+        )
 
+      case 'mux.options':
+        return (
           <Section<MuxSectionDraft>
             sectionKey="mux.options"
             value={muxSection}
@@ -936,7 +834,10 @@ export function SettingsPage() {
               </>
             )}
           </Section>
+        )
 
+      case 'audio.options':
+        return (
           <Section<AudioOptions>
             sectionKey="audio.options"
             value={(data['audio.options'] as AudioOptions) ?? DEFAULTS['audio.options']}
@@ -947,10 +848,77 @@ export function SettingsPage() {
               <TranscodeRulesEditor value={draft} onChange={(next) => update(next)} />
             )}
           </Section>
+        )
 
-          {/* The process mode is edited on the Donor Queue, not here. The
-              draft carries the whole served section, so saving the cadence
-              preserves process_mode instead of dropping it. */}
+      case 'target.tag_filter':
+        return (
+          <Section<TargetTagFilter>
+            sectionKey="target.tag_filter"
+            value={(data['target.tag_filter'] as TargetTagFilter) ?? DEFAULTS['target.tag_filter']}
+            save={save}
+            {...dirtyProps}
+          >
+            {(draft, update) => (
+              <>
+                <TagSourceFields
+                  filter={draft}
+                  onChange={(next) => update(next)}
+                />
+                <StringListEditor
+                  label="Required filename tags"
+                  inputLabel="Add required tag"
+                  values={draft.required_filename_tags ?? []}
+                  onChange={(required_filename_tags) => update({ required_filename_tags })}
+                  placeholder={tagListHint(draft.tag_match_mode).placeholder}
+                  help={settingsHelp('target.tag_filter', 'required_filename_tags')}
+                />
+                <StringListEditor
+                  label="Excluded filename tags"
+                  inputLabel="Add excluded tag"
+                  values={draft.excluded_filename_tags ?? []}
+                  onChange={(excluded_filename_tags) => update({ excluded_filename_tags })}
+                  help={settingsHelp('target.tag_filter', 'excluded_filename_tags')}
+                />
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Field
+                    label="Tag match mode"
+                    htmlFor="tag-match-mode"
+                    hint={tagListHint(draft.tag_match_mode).note}
+                    help={settingsHelp('target.tag_filter', 'tag_match_mode')}
+                  >
+                    <Select
+                      id="tag-match-mode"
+                      value={draft.tag_match_mode}
+                      onChange={(event) =>
+                        update({
+                          tag_match_mode: event.target.value as TargetTagFilter['tag_match_mode'],
+                        })
+                      }
+                    >
+                      <option value="ANY">ANY — at least one tag</option>
+                      <option value="ALL">ALL — every tag</option>
+                      <option value="REGEX">REGEX — regular expression</option>
+                    </Select>
+                  </Field>
+                  <div className="space-y-1">
+                    <Toggle
+                      label="Case sensitive"
+                      help={settingsHelp('target.tag_filter', 'tag_case_sensitive')}
+                      checked={draft.tag_case_sensitive}
+                      onChange={(tag_case_sensitive) => update({ tag_case_sensitive })}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+          </Section>
+        )
+
+      case 'watch.options':
+        return (
+          /* The process mode is edited on the Donor Queue, not here. The
+             draft carries the whole served section, so saving the cadence
+             preserves process_mode instead of dropping it. */
           <Section<WatchOptions>
             sectionKey="watch.options"
             value={(data['watch.options'] as WatchOptions) ?? DEFAULTS['watch.options']}
@@ -975,19 +943,126 @@ export function SettingsPage() {
               </div>
             )}
           </Section>
+        )
 
+      case 'arr.radarr':
+        return (
           <ArrConnectionSection
             kind="radarr"
             optionsKey="arr.radarr.options"
             optionsValue={radarrOptions}
             onDirtyChange={arrDirtyHandlers.radarr}
           />
+        )
+
+      case 'arr.sonarr':
+        return (
           <ArrConnectionSection
             kind="sonarr"
             optionsKey="arr.sonarr.options"
             optionsValue={sonarrOptions}
             onDirtyChange={arrDirtyHandlers.sonarr}
           />
+        )
+
+      case 'security.options':
+        return (
+          <Section<SecurityOptions>
+            sectionKey="security.options"
+            value={(data['security.options'] as SecurityOptions) ?? DEFAULTS['security.options']}
+            save={save}
+            {...dirtyProps}
+          >
+            {(draft, update) => (
+              <>
+                <Toggle
+                  label="Allow force tag override"
+                  help={settingsHelp('security.options', 'allow_force_tag_override')}
+                  checked={draft.allow_force_tag_override}
+                  onChange={(allow_force_tag_override) => update({ allow_force_tag_override })}
+                />
+              </>
+            )}
+          </Section>
+        )
+
+      default: {
+        const exhaustive: never = key
+        return exhaustive
+      }
+    }
+  }
+
+  const downloadExport = async () => {
+    setExporting(true)
+    setExportError('')
+    try {
+      const payload = await api.exportSettings()
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      const stamp = (payload.exported_at || 'export').replace(/[:]/g, '-')
+      anchor.download = `dubarr-settings-${stamp}.json`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'export failed')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  return (
+    <div>
+      <PageHeader
+        title="Settings"
+        description="Appliance configuration. Each card saves its own section (read-modify-write, so other sections are untouched)."
+        actions={
+          <Button variant="secondary" size="sm" onClick={() => void downloadExport()} disabled={exporting}>
+            {exporting ? 'Exporting…' : 'Export JSON'}
+          </Button>
+        }
+      />
+
+      <div className="mb-5">
+        <ThemeSelector />
+      </div>
+
+      {settings.isLoading && <Spinner label="Loading settings" />}
+      {settings.error && <Alert>Could not load settings: {settings.error.message}</Alert>}
+      {exportError && <Alert>{exportError}</Alert>}
+      {watchRestartNotice && (
+        <Alert tone="warning">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>
+              Restart required to apply watch changes. The watch folder is read at startup; the scan
+              interval, stability window and tag filter apply without a restart.
+            </span>
+            <Button size="sm" variant="ghost" onClick={() => setWatchRestartNotice(false)}>
+              Dismiss
+            </Button>
+          </div>
+        </Alert>
+      )}
+
+      {data && (
+        <div className="space-y-8">
+          {SETTINGS_GROUPS.map((group) => (
+            <section key={group.key} className="space-y-5">
+              <h2
+                id={`settings-group-${group.key}`}
+                className="sticky top-0 z-10 -mx-2 bg-ink-950/95 px-2 py-2 text-xs font-semibold uppercase tracking-wider text-zinc-400 backdrop-blur"
+              >
+                {group.title}
+              </h2>
+              {settingsSectionsInGroup(group.key).map((section) =>
+                renderSettingsCard(section.key),
+              )}
+            </section>
+          ))}
         </div>
       )}
 

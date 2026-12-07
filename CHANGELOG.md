@@ -9,6 +9,18 @@ change.
 
 ## [Unreleased]
 
+### Sync
+
+- **New installs start at Maximum accuracy, with cut handling on.** A fresh
+  install seeds `sync.strategy` with the `maximum_accuracy` preset — waveform
+  plus MFCC below confidence 0.15, and piecewise sync enabled — so a cut dub is
+  segmented instead of receiving one compromise offset. Existing installs keep
+  their stored strategy byte for byte; nothing is migrated or rewritten. Expect
+  denser analysis and more films landing in Needs a hand, which is the feature
+  working.
+- **Balanced remains the previous release's section** and is still selectable;
+  Fast and Balanced leave piecewise off.
+
 ### Extraction
 
 - **Vault files are real Matroska.** After extraction the track is wrapped into a

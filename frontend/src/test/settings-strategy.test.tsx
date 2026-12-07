@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '../lib/defaults'
 import { settingsSectionId, type SettingsSectionKey } from '../lib/settings-sections'
-import { PRESET_LABELS, PRESET_NAMES, PRESET_POSITIONS_PCT } from '../lib/strategy'
+import { PRESET_LABELS, PRESET_NAMES, PRESET_PIECEWISE, PRESET_POSITIONS_PCT } from '../lib/strategy'
 import { SettingsPage } from '../pages/Settings'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
@@ -726,6 +726,13 @@ describe('the checkpoint note names only the presets that set the positions (U09
     for (const name of LEAVES_CHECKPOINT_POSITIONS) {
       expect(note).toHaveTextContent(`${PRESET_LABELS[name]} leaves them alone`)
     }
+    // Maximum accuracy's press also switches cut handling on, and the copy must
+    // say so; tie the exact wording to the preset's own block so the two cannot
+    // drift apart again.
+    expect(PRESET_PIECEWISE.maximum_accuracy().enabled).toBe(true)
+    expect(note).toHaveTextContent(
+      `${PRESET_LABELS.maximum_accuracy} leaves them alone — it also switches cut handling on`,
+    )
   })
 
   it('TestTheEmptyListNoteOffersOnlyThePresetsThatSetThePositions', async () => {

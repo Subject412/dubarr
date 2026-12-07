@@ -336,8 +336,8 @@ func (s *SyncDefaults) UnmarshalJSON(data []byte) error {
 // runs are one schema — no translation layer to drift.
 type StrategyOptions analyze.Strategy
 
-// UnmarshalJSON materialises the shipped strategy when the section does not
-// carry a list.
+// UnmarshalJSON materialises the legacy balanced baseline when the section does
+// not carry a list.
 //
 // Three cases need it. A row written before 0.5.0 has no `techniques` key at
 // all; the SPA's generic section editor posts back exactly what it was served;
@@ -1188,9 +1188,9 @@ func serveable(key, value string) json.RawMessage {
 	case KeySyncStrategy:
 		// A row written before 0.5.0 carries neither key, and a hand-edited
 		// one may carry only some of them. Decoding into the current schema
-		// resolves an absent list to the shipped strategy and re-marshalling
-		// serves a section that always has something to run. The stored row is
-		// left untouched.
+		// resolves an absent list to the legacy balanced baseline and
+		// re-marshalling serves a section that always has something to run. The
+		// stored row is left untouched.
 		var p StrategyOptions
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes

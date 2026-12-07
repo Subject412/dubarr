@@ -1,6 +1,9 @@
 package probe
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // langEntry is one row of the built-in ISO 639 table. Dubarr only needs a
 // small, dependency-free subset: enough to recognise the
@@ -126,69 +129,122 @@ func init() {
 	}
 }
 
+// Language is one language Dubarr can accept and store. Code is the canonical
+// ISO 639-1 code ("pl"), ISO2B the bibliographic ISO 639-2/B code Matroska
+// carries ("pol"), and Name the English display name ("Polish").
+type Language struct {
+	Code  string `json:"code"`
+	ISO2B string `json:"-"`
+	Name  string `json:"name"`
+}
+
+// ParseLanguage resolves a language tag, ISO 639-2/B or /T code, or
+// human-readable name to its table entry. It is table-only: the 75 rows in
+// iso639Table are the languages Dubarr can accept, and a code the table does not
+// know is refused rather than passed through.
+//
+// It is case-insensitive, tolerates surrounding whitespace and reduces a
+// BCP-47/Matroska tag to its primary subtag ("pt-BR" -> "pt"). Absent, "und",
+// "unknown", an unmapped code ("zz", "zzz") and an invented language ("klingon",
+// "tlh") all return false. This is the only acceptance function; every write
+// boundary calls it and stores Code.
+func ParseLanguage(raw string) (Language, bool) {
+	tok := normalizeLangToken(raw)
+	if undTokens[tok] {
+		return Language{}, false
+	}
+	iso1, ok := iso1ByCode[tok]
+	if !ok {
+		iso1, ok = iso1ByName[tok]
+	}
+	if !ok {
+		return Language{}, false
+	}
+	entry := iso639Table[iso1]
+	return Language{Code: iso1, ISO2B: entry.iso2B, Name: displayName(entry.name)}, true
+}
+
+// LegacyToken reduces an already-stored language value to the raw token a
+// reader may fall back on when the table cannot resolve it. It applies the same
+// case, padding and BCP-47 primary-subtag normalisation as [ParseLanguage]
+// ("zz-ZZ" -> "zz") and refuses only the values that carry no language at all:
+// empty, "und", "undetermined" and "unknown".
+//
+// This is a read-side escape hatch for rows stored before the vocabulary was
+// strict, not an acceptance function: nothing new is ever stored from its
+// result, and [ParseLanguage] remains the only way a language enters storage.
+func LegacyToken(raw string) (string, bool) {
+	tok := normalizeLangToken(raw)
+	if undTokens[tok] {
+		return "", false
+	}
+	return tok, true
+}
+
+// Languages returns the full vocabulary sorted by display name, for the API and
+// any UI that lets an operator choose a language. It is derived from the table,
+// never from the current library or vault contents.
+func Languages() []Language {
+	out := make([]Language, 0, len(iso639Table))
+	for iso1, entry := range iso639Table {
+		out = append(out, Language{Code: iso1, ISO2B: entry.iso2B, Name: displayName(entry.name)})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Code < out[j].Code
+	})
+	return out
+}
+
 // ISO639_1 normalises a language tag, ISO 639-2/B or /T code, or
 // human-readable language name to the canonical ISO 639-1 two-letter code.
 //
 // It is case-insensitive, tolerates surrounding whitespace and BCP-47 style
 // subtags ("en-US", "pt_BR"), and returns "" for absent, "und" or unknown
 // languages — callers that need a always-present code use ISO639_2B instead.
-// Unmapped but structurally valid two-letter codes pass through so rare
-// languages are never silently dropped.
+// Only a language in the table resolves; there is no shape-based pass-through.
 func ISO639_1(raw string) string {
-	tok := normalizeLangToken(raw)
-	if undTokens[tok] {
+	lang, ok := ParseLanguage(raw)
+	if !ok {
 		return ""
 	}
-	if iso1, ok := iso1ByCode[tok]; ok {
-		return iso1
-	}
-	if iso1, ok := iso1ByName[tok]; ok {
-		return iso1
-	}
-	if len(tok) == 2 && isAlpha(tok) {
-		return tok
-	}
-	return ""
+	return lang.Code
 }
 
 // ISO639_2B normalises the same inputs as ISO639_1 to the bibliographic
 // ISO 639-2/B code (eng, pol, ger, fre, cze, chi, gre, ...). Absent or
-// unrecognised languages become "und"; unmapped three-letter codes pass
-// through lower-cased, mirroring the "fall back to ISO 639-2/3 or und" rule.
+// unrecognised languages become "und"; only a language in the table resolves.
 func ISO639_2B(raw string) string {
-	tok := normalizeLangToken(raw)
-	if undTokens[tok] {
+	lang, ok := ParseLanguage(raw)
+	if !ok {
 		return "und"
 	}
-	if iso1, ok := iso1ByCode[tok]; ok {
-		return iso639Table[iso1].iso2B
-	}
-	if iso1, ok := iso1ByName[tok]; ok {
-		return iso639Table[iso1].iso2B
-	}
-	if len(tok) == 3 && isAlpha(tok) {
-		return tok
-	}
-	return "und"
+	return lang.ISO2B
 }
 
 // LanguageName is the human-readable English name of a language ("Polish",
 // "French") with its first letter upper-cased, resolved through the same table
 // and aliases as ISO639_1 — so "pl", "pol" and "polish" all name Polish.
 //
-// It returns "" when ISO639_1 cannot resolve the token: an absent, "und" or
+// It returns "" when the table cannot resolve the token: an absent, "und" or
 // unknown language has no name to write, and the caller decides what to show
 // instead.
 func LanguageName(raw string) string {
-	iso1 := ISO639_1(raw)
-	if iso1 == "" {
+	lang, ok := ParseLanguage(raw)
+	if !ok {
 		return ""
 	}
-	entry, ok := iso639Table[iso1]
-	if !ok || entry.name == "" {
+	return lang.Name
+}
+
+// displayName title-cases the table's stored lower-case English name.
+func displayName(name string) string {
+	if name == "" {
 		return ""
 	}
-	return strings.ToUpper(entry.name[:1]) + entry.name[1:]
+	return strings.ToUpper(name[:1]) + name[1:]
 }
 
 // normalizeLangToken lower-cases a language token, trims padding and reduces
@@ -204,15 +260,6 @@ func normalizeLangToken(raw string) string {
 		}
 	}
 	return tok
-}
-
-func isAlpha(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 'a' || s[i] > 'z' {
-			return false
-		}
-	}
-	return s != ""
 }
 
 // lowerASCII lower-cases ASCII letters only; language tags are ASCII.

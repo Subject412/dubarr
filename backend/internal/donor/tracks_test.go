@@ -383,6 +383,42 @@ func TestDecideWithAssignment(t *testing.T) {
 				{lang: "", reason: ReasonUntagged},
 			},
 		},
+		{
+			name:        "an unresolvable assignment leaves the track untagged",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{1: "zz"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "", reason: ReasonUntagged},
+			},
+		},
+		{
+			name:        "an assignment by language name resolves to the canonical code",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{1: "Polish"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "pl", wanted: true, mux: true, reason: ReasonWantedTargetAndVault},
+			},
+		},
+		{
+			name:        "an assignment by ISO 639-2/B code resolves to the canonical code",
+			tracks:      []probe.AudioTrack{{Index: 1, Codec: "ac3", Language: "und", Channels: 2}},
+			assigned:    map[int]string{1: "pol"},
+			policy:      policy(),
+			original:    "pl",
+			targetLangs: []string{"en"},
+			targetKnown: true,
+			want: []trackWant{
+				{lang: "pl", wanted: true, mux: true, reason: ReasonWantedTargetAndVault},
+			},
+		},
 	}
 
 	for _, tt := range tests {

@@ -531,6 +531,7 @@ func TestLanguageCodesAreNormalised(t *testing.T) {
 		{"iso639-2/B", []string{"pol"}, []string{"pl"}},
 		{"lowercase name", []string{"polish"}, []string{"pl"}},
 		{"capitalised name", []string{"Polish"}, []string{"pl"}},
+		{"upper-case code", []string{"POL"}, []string{"pl"}},
 		{"bcp-47 region", []string{"pt-BR"}, []string{"pt"}},
 		{"ISO 639-2/T", []string{"deu"}, []string{"de"}},
 		{"ISO 639-2/B german", []string{"ger"}, []string{"de"}},
@@ -599,7 +600,7 @@ func TestExistingISO639_1LanguagesAreUntouched(t *testing.T) {
 // the accepted forms named, because "zzz" silently matched no track before.
 func TestUnknownLanguageIsRejectedWithTheForms(t *testing.T) {
 	ctx := context.Background()
-	for _, raw := range []string{"zzz", "engl", "12", ""} {
+	for _, raw := range []string{"zzz", "zz", "klingon", "tlh", "engl", "12", ""} {
 		t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
 			s := openStore(t)
 			body, err := json.Marshal(LanguagesPolicy{

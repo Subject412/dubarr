@@ -144,6 +144,29 @@ func TestProbeUnknownLanguageBecomesUnd(t *testing.T) {
 	}
 }
 
+// TestProbeUnmappedLanguageKeepsTheRawTag pins the read-side honesty rule: a
+// file tag the table cannot resolve ("zz") reads as unknown, but the raw tag is
+// preserved so the operator can see what the file actually says.
+func TestProbeUnmappedLanguageKeepsTheRawTag(t *testing.T) {
+	p := New(Dependencies{})
+	path := makeFixture(t, t.TempDir(), fixtureTrack{lang: "zz", freq: "440"})
+
+	info, err := p.Probe(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if len(info.Tracks) != 1 {
+		t.Fatalf("got %d tracks, want 1", len(info.Tracks))
+	}
+	tr := info.Tracks[0]
+	if tr.Language != "zz" {
+		t.Errorf("Language = %q, want the raw tag zz", tr.Language)
+	}
+	if tr.LanguageISO1 != "" || tr.LanguageISO2B != "und" {
+		t.Errorf("language = %q/%q, want \"\"/und", tr.LanguageISO1, tr.LanguageISO2B)
+	}
+}
+
 func TestProbeMissingFile(t *testing.T) {
 	p := New(Dependencies{})
 	if _, err := p.Probe(context.Background(), filepath.Join(t.TempDir(), "nope.mkv")); err == nil {

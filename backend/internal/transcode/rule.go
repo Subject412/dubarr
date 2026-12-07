@@ -30,6 +30,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/Subject412/dubarr/backend/internal/probe"
 )
 
 // Codec action values accepted in a rule's `then.codec`. "keep" is an explicit
@@ -256,7 +258,6 @@ var ErrInvalidRule = errors.New("transcode: invalid rule")
 
 var (
 	codecNamePattern = regexp.MustCompile(`^[a-z0-9_]+$`)
-	langPattern      = regexp.MustCompile(`^[a-z]{2,3}$`)
 	variantPattern   = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 )
 
@@ -310,9 +311,13 @@ func validateRule(r *Rule) error {
 	if w.SampleRate != nil && (*w.SampleRate < 1000 || *w.SampleRate > 768000) {
 		return fmt.Errorf("sample_rate must be 1000..768000, got %d", *w.SampleRate)
 	}
-	w.LangISO2 = strings.ToLower(strings.TrimSpace(w.LangISO2))
-	if w.LangISO2 != "" && !langPattern.MatchString(w.LangISO2) {
-		return fmt.Errorf("lang_iso2 %q must be a lowercase ISO 639-1/2 code", w.LangISO2)
+	w.LangISO2 = strings.TrimSpace(w.LangISO2)
+	if w.LangISO2 != "" {
+		lang, ok := probe.ParseLanguage(w.LangISO2)
+		if !ok {
+			return fmt.Errorf("lang_iso2 %q is not a recognised language; use a code (pl, pol) or a name (Polish)", w.LangISO2)
+		}
+		w.LangISO2 = lang.Code
 	}
 	w.Variant = strings.ToLower(strings.TrimSpace(w.Variant))
 	if w.Variant != "" && !variantPattern.MatchString(w.Variant) {

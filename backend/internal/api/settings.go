@@ -46,6 +46,7 @@ type Service struct {
 //	GET  /api/settings         read all non-secret sections
 //	PUT  /api/settings         validate + persist a partial update
 //	GET  /api/settings/export  sanitized configuration export
+//	GET  /api/languages        the language vocabulary (code + display name)
 //	GET  /api/system/browse    canonicalized directory listing
 //	GET  /api/settings/arr                     list arr connections (masked keys)
 //	PUT  /api/settings/arr/{kind}              upsert one connection
@@ -76,6 +77,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/settings", admin(svc.handleGetSettings))
 	mux.Handle("PUT /api/settings", admin(svc.handlePutSettings))
 	mux.Handle("GET /api/settings/export", admin(svc.handleExportSettings))
+	mux.Handle("GET /api/languages", admin(svc.handleLanguages))
 	mux.Handle("GET /api/system/browse", admin(svc.handleBrowse))
 	mux.Handle("GET /api/settings/arr", admin(svc.handleListArr))
 	mux.Handle("PUT /api/settings/arr/{kind}", admin(svc.handleUpsertArr))

@@ -263,12 +263,12 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 	if title == "" {
 		title = DefaultTrackTitle(lang)
 	}
-	// probe.ISO639_1 deliberately passes an unmapped but structurally valid
-	// two-letter code ("zz") through, and mkvmerge refuses exactly those with
-	// exit 2 ("'zz' is not a valid ISO 639-2 language code") — which would kill
-	// the job here, after the Copy-on-Work copy and before any publish, leaving
-	// the "ZZ DUB" title fallback above unreachable for the languages that need
-	// it. Resolve the code once, before mkvmerge, and write und when the table
+	// A legacy stored value the table cannot resolve reaches here as its raw
+	// token (see Job.normalize), and mkvmerge refuses exactly those with exit 2
+	// ("'zz' is not a valid ISO 639-2 language code") — which would kill the
+	// job here, after the Copy-on-Work copy and before any publish, leaving the
+	// "ZZ DUB" title fallback above unreachable for the languages that need it.
+	// Resolve the code once, before mkvmerge, and write und when the table
 	// cannot: an unlabelled track in a published file beats a failed job.
 	containerLang := muxLanguage(lang)
 	if containerLang != lang {
@@ -579,7 +579,16 @@ func (j Job) normalize() (target, workDir, jobDir, lang string, err error) {
 	}
 	lang = probe.ISO639_1(j.TargetLangISO2)
 	if lang == "" {
-		return "", "", "", "", fmt.Errorf("%w: target language %q has no ISO 639-1 mapping", ErrAmbiguous, j.TargetLangISO2)
+		// A value already stored before the vocabulary was strict is kept as
+		// its raw token: muxLanguage writes "und" and DefaultTrackTitle keeps
+		// the dub marker, so an unlabelled track in a published file beats
+		// failing a job over a legacy row. Absent and undetermined values have
+		// no language at all and still abort. The mux never stores a value.
+		legacy, ok := probe.LegacyToken(j.TargetLangISO2)
+		if !ok {
+			return "", "", "", "", fmt.Errorf("%w: target language %q has no ISO 639-1 mapping", ErrAmbiguous, j.TargetLangISO2)
+		}
+		lang = legacy
 	}
 	absWork, err := filepath.Abs(j.WorkDir)
 	if err != nil {
@@ -637,8 +646,17 @@ func checkAmbiguity(job Job, target, lang string) error {
 		}
 		candLang := probe.ISO639_1(c.LangISO2)
 		if candLang == "" {
-			return fmt.Errorf("%w: queued track %d has no ISO 639-1 language (%q)",
-				ErrAmbiguous, c.TrackID, c.LangISO2)
+			// Candidates are read from stored rows too, so the same legacy
+			// tolerance Job.normalize applies to the job's own language applies
+			// here: the self-candidate of a legacy "zz" target must pair with
+			// the job before muxLanguage turns it into "und". Only a value with
+			// no language at all is refused.
+			legacy, ok := probe.LegacyToken(c.LangISO2)
+			if !ok {
+				return fmt.Errorf("%w: queued track %d has no ISO 639-1 language (%q)",
+					ErrAmbiguous, c.TrackID, c.LangISO2)
+			}
+			candLang = legacy
 		}
 		if candLang != lang {
 			continue
@@ -1038,14 +1056,14 @@ func packetSpanMS(out []byte) (int64, bool) {
 // muxLanguage is the track language handed to mkvmerge as
 // `--language 0:<code>`.
 //
-// [probe.ISO639_1] deliberately lets an unmapped but structurally valid
-// two-letter code through ("zz"), and mkvmerge rejects exactly those: exit 2,
-// "'zz' is not a valid ISO 639-2 language code". Reaching the argument list
-// meant the job died after the work copy and published nothing. A language
-// [probe.ISO639_2B] cannot resolve to an ISO 639-2 code is therefore written as
-// "und", Matroska's own "undetermined" value: an unlabelled track in a
-// published file beats a failed job. A guessed language is never substituted —
-// the caller logs the unresolvable code instead.
+// [probe.ISO639_2B] resolves a table-only vocabulary, so a legacy stored code
+// the table does not know ("zz") becomes "und" rather than reaching mkvmerge,
+// which rejects it: exit 2, "'zz' is not a valid ISO 639-2 language code".
+// Reaching the argument list meant the job died after the work copy and
+// published nothing. A language [probe.ISO639_2B] cannot resolve to an ISO
+// 639-2 code is therefore written as "und", Matroska's own "undetermined"
+// value: an unlabelled track in a published file beats a failed job. A guessed
+// language is never substituted — the caller logs the unresolvable code instead.
 func muxLanguage(lang string) string {
 	if probe.ISO639_2B(lang) == "und" {
 		return "und"

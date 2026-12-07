@@ -1,6 +1,116 @@
 package probe
 
-import "testing"
+import (
+	"sort"
+	"strings"
+	"testing"
+)
+
+// TestParseLanguageAliasFamilies is the vocabulary guarantee every write
+// boundary leans on: every spelling a table row offers — ISO 639-1, /B, each
+// alias, the English name, in any case or padding, and as the primary subtag of
+// a BCP-47 tag — resolves to exactly that one language.
+func TestParseLanguageAliasFamilies(t *testing.T) {
+	for iso1, entry := range iso639Table {
+		want := Language{
+			Code:  iso1,
+			ISO2B: entry.iso2B,
+			Name:  strings.ToUpper(entry.name[:1]) + entry.name[1:],
+		}
+		spellings := append([]string{iso1, entry.iso2B, entry.name}, entry.aliases...)
+		spellings = append(spellings, iso1+"-US", iso1+"_BR", entry.iso2B+"-US")
+		for _, spelling := range spellings {
+			for _, raw := range []string{spelling, strings.ToUpper(spelling), "  " + spelling + " "} {
+				got, ok := ParseLanguage(raw)
+				if !ok {
+					t.Errorf("ParseLanguage(%q) = false, want %+v (table row %q)", raw, want, iso1)
+					continue
+				}
+				if got != want {
+					t.Errorf("ParseLanguage(%q) = %+v, want %+v (table row %q)", raw, got, want, iso1)
+				}
+			}
+		}
+	}
+}
+
+// TestParseLanguageRefuses is the product boundary: an unmapped code, an
+// undetermined token or an invented language is refused, never stored raw.
+func TestParseLanguageRefuses(t *testing.T) {
+	for _, raw := range []string{
+		"", " ", "  \t", "und", "UND", "undetermined", "unknown",
+		"zz", "ZZ", "zzz", "klingon", "Klingon", "tlh", "1", "zz-ZZ", "-", "_",
+	} {
+		if got, ok := ParseLanguage(raw); ok {
+			t.Errorf("ParseLanguage(%q) = %+v, true; want refused", raw, got)
+		}
+	}
+}
+
+// TestLanguagesVocabulary pins the API vocabulary: the whole table, sorted by
+// display name, unique, with the ISO 639-2/B code each row stores.
+func TestLanguagesVocabulary(t *testing.T) {
+	langs := Languages()
+	if len(langs) != len(iso639Table) {
+		t.Fatalf("Languages() = %d entries, want %d", len(langs), len(iso639Table))
+	}
+	if !sort.SliceIsSorted(langs, func(i, j int) bool {
+		if langs[i].Name != langs[j].Name {
+			return langs[i].Name < langs[j].Name
+		}
+		return langs[i].Code < langs[j].Code
+	}) {
+		t.Errorf("Languages() is not sorted by display name")
+	}
+	seen := make(map[string]bool, len(langs))
+	found := false
+	for _, lang := range langs {
+		if seen[lang.Code] {
+			t.Errorf("Languages() repeats %q", lang.Code)
+		}
+		seen[lang.Code] = true
+		entry, ok := iso639Table[lang.Code]
+		if !ok {
+			t.Errorf("Languages() contains %q, which is not a table row", lang.Code)
+			continue
+		}
+		if lang.ISO2B != entry.iso2B {
+			t.Errorf("Languages() %q ISO2B = %q, want %q", lang.Code, lang.ISO2B, entry.iso2B)
+		}
+		if lang.Code == "pl" {
+			found = lang.ISO2B == "pol" && lang.Name == "Polish"
+		}
+	}
+	if !found {
+		t.Error("Languages() does not carry pl/pol/Polish")
+	}
+}
+
+// TestLegacyToken pins the read-side fallback for values stored before the
+// vocabulary was strict: the same normalisation as ParseLanguage, and only a
+// token that carries no language at all is refused.
+func TestLegacyToken(t *testing.T) {
+	ok := []struct{ in, want string }{
+		{"zz", "zz"},
+		{"ZZ", "zz"},
+		{"zzz", "zzz"},
+		{"  tlh  ", "tlh"},
+		{"zz-ZZ", "zz"},
+		{"zz_ZZ", "zz"},
+		{"pol", "pol"},
+	}
+	for _, tc := range ok {
+		got, valid := LegacyToken(tc.in)
+		if !valid || got != tc.want {
+			t.Errorf("LegacyToken(%q) = (%q, %v), want (%q, true)", tc.in, got, valid, tc.want)
+		}
+	}
+	for _, raw := range []string{"", " ", "und", "UND", "undetermined", "unknown", "und-ZZ"} {
+		if got, valid := LegacyToken(raw); valid {
+			t.Errorf("LegacyToken(%q) = (%q, true), want refused", raw, got)
+		}
+	}
+}
 
 func TestISO639_1(t *testing.T) {
 	tests := []struct {
@@ -38,6 +148,8 @@ func TestISO639_1(t *testing.T) {
 		{"und", ""},
 		{"Undetermined", ""},
 		{"Klingon", ""},
+		{"tlh", ""},
+		{"zz", ""},
 		{"zzz", ""},
 		{"1", ""},
 	}
@@ -74,8 +186,9 @@ func TestISO639_2B(t *testing.T) {
 		{"UND", "und"},
 		{"", "und"},
 		{"Klingon", "und"},
-		// Unmapped but structurally valid codes pass through lower-cased.
-		{"tlh", "tlh"},
+		{"tlh", "und"},
+		{"zz", "und"},
+		{"zzz", "und"},
 	}
 	for _, tt := range tests {
 		if got := ISO639_2B(tt.in); got != tt.want {
@@ -119,6 +232,8 @@ func TestLanguageName(t *testing.T) {
 		{"und", ""},
 		{"Undetermined", ""},
 		{"zz", ""},
+		{"zzz", ""},
+		{"tlh", ""},
 		{"Klingon", ""},
 	}
 	for _, tc := range tests {

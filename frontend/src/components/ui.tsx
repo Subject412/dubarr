@@ -232,6 +232,7 @@ export function Card({
   actions,
   children,
   className,
+  scrollMarginClassName = 'scroll-mt-6',
 }: {
   id?: string
   title?: ReactNode
@@ -239,11 +240,20 @@ export function Card({
   actions?: ReactNode
   children?: ReactNode
   className?: string
+  /**
+   * The card's `scroll-mt-*` class. Settings cards clear a sticky group heading
+   * by passing a larger offset; the default keeps today's 1.5 rem.
+   */
+  scrollMarginClassName?: string
 }) {
   return (
     <section
       id={id}
-      className={cn('scroll-mt-6 rounded-xl border border-ink-800 bg-ink-900 shadow-sm', className)}
+      className={cn(
+        scrollMarginClassName,
+        'rounded-xl border border-ink-800 bg-ink-900 shadow-sm',
+        className,
+      )}
     >
       {(title || actions) && (
         <header className="flex flex-wrap items-start justify-between gap-3 border-b border-ink-800 px-5 py-4">

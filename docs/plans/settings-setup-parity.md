@@ -163,7 +163,8 @@ serialises the three `ArrConnections.tsx` slices (U4, U6, U9).
   - `Root folders` `StringListEditor`: pass
     `hint="Allowlist of *arr root folders — empty means any folder."` and keep
     the existing “Type the paths here — the local path picker browses this
-    machine, not the *arr host.” note.
+    machine, not the *arr host.” note as a second line. **Owner decision:
+    keep the two lines; do not merge them into one sentence.**
   - `Output mode` `Field`: pass
     `hint="Replace overwrites the target in place; separate writes to the mux output folder."`
   - `Mux output folder` `PathField`: pass
@@ -189,11 +190,15 @@ serialises the three `ArrConnections.tsx` slices (U4, U6, U9).
     folder);
   - assert each named `InfoTip` still opens and the three list-specific
     empty sentences appear only in their own editors;
+  - assert `Root folders` shows both the allowlist `hint` and the picker note
+    (two separate lines);
   - assert `Required filename tags` still shows `No entries yet.`.
 
 ### Acceptance
 
 - Every named control shows its one-line helper; none requires a popover.
+- `Root folders` shows the allowlist `hint` and the existing picker note as
+  two separate lines (do not merge them).
 - The InfoTips still open with the full `settings-help.ts` text.
 - The Excluded *arr list carries the negative hint and is not recoloured.
 - No key, default, validation, save or add/remove behaviour changes.
@@ -434,6 +439,10 @@ Commit the regenerated `backend/web` bundle.
 
 ## U5 — Vault-naming token help and episode example (#358)
 
+**Owner decision:** use the shared extension below — `InfoTip` with a `?`
+glyph plus a `Field.labelAction` slot. Do not build a
+`VaultNamingSettings`-local popover.
+
 ### Files
 
 - `frontend/src/components/ui.tsx`
@@ -468,7 +477,8 @@ Commit the regenerated `backend/web` bundle.
 ### Acceptance
 
 - Both fields expose the same token vocabulary already accepted by
-  validation; the movie field has a `?` affordance.
+  validation; the movie field has a `?` affordance built from the shared
+  `InfoTip` (`glyph="?"`) and `Field.labelAction`, not a local popover.
 - The episode field shows its example above the input.
 - No save or validation behaviour changes; the shared Preview block remains.
 
@@ -507,8 +517,13 @@ Commit the regenerated `backend/web` bundle.
   - `RootRow` (`:34-57`): split the current right-aligned combined readout
     into two cells and align the row as a three-column grid:
     path (flexible, `min-w-0`/`break-all`), free space (right), titles
-    (right). Keep the formatter and its `free`/`unknown` strings; only split
-    the combined cell.
+    (right).
+  - **Owner decision (settled):** change `formatFreeSpace` (`:8-20`) to
+    return `217.8 GiB`-style values without the `free` suffix, and `unknown`
+    for a zero/non-finite figure. No value may read `free` or
+    `free space unknown`; the `Free Space` header supplies the meaning.
+    `formatFreeSpace` is used only by `ArrRoots.tsx`, so no other surface
+    changes. Keep `titlesLabel` as `1 title` / `N titles`.
   - When `rootsList.length > 0`, render one compact header row above the
     `<ul>` with `Path`, `Free Space`, `Titles`, using the same grid template
     and the existing `text-xs text-zinc-500` metadata treatment.
@@ -521,8 +536,11 @@ Commit the regenerated `backend/web` bundle.
     `Polling & visibility` heading (level 4) above the `Save options` form.
   - Add a roots assertion with the default `libraryRootsResponse` (two
     configured roots): the `Path` / `Free Space` / `Titles` headers render
-    once per card, and the path/`free space unknown`/`1 title` values remain
-    in the row.
+    once per card; the free-space cell reads `unknown` (the fixture’s
+    `free_space: 0`), the titles cell reads `1 title`, and no free-space cell
+    contains `free` or `free space unknown`. Add a second fixture with
+    `free_space: 233806757888` and assert the cell reads `217.8 GiB`, with no
+    suffix.
   - Assert the header row is absent when a card has no roots.
 
 ### Acceptance
@@ -531,6 +549,8 @@ Commit the regenerated `backend/web` bundle.
   stay independently savable from the connection.
 - Both cards show the `Path` / `Free Space` / `Titles` header row when roots
   exist; values align under the headers.
+- Free-space values read `217.8 GiB`-style or `unknown`; no value carries a
+  `free` suffix and `free space unknown` no longer appears.
 - No new data, action or table component.
 - No layout break at narrow widths (the grid degrades to the existing
   wrapping behaviour or stays readable).
@@ -547,9 +567,11 @@ Commit the regenerated `backend/web` bundle.
 ### Risks
 
 - `ArrRoots` is shared by both cards; neither card may be changed alone.
-- Free-space strings still say `free`/`free space unknown` under the new
-  `Free Space` header. Keeping them is the minimal-diff choice; **open
-  question Q2** asks whether to strip the suffix.
+- Dropping the suffix changes `formatFreeSpace`’s user-facing strings; it is
+  called only by `ArrRoots.tsx`, but check
+  `rg -n "formatFreeSpace" frontend/src` before editing. No test currently
+  asserts the old strings, so add the new assertions instead of weakening
+  one.
 - The header row must not appear in the empty/error states.
 
 ---
@@ -964,19 +986,21 @@ targeted backend settings tests listed in that unit.
   grammar.
 - Windows support, media commits, secrets, protected-file edits.
 
-## Open questions
+## Settled decisions (owner)
 
-1. **#361 free-space copy.** With a `Free Space` header, the existing values
-   still read `217.8 GiB free` / `free space unknown`. Default: keep the
-   formatter and copy, splitting only the combined cell for alignment. Confirm
-   whether the redundant `free` suffix should be dropped.
-2. **#358 token affordance shape.** The plan reuses `InfoTip` with a `?`
-   glyph plus a `Field.labelAction` slot. Confirm that extending those shared
-   components is preferred over a VaultNamingSettings-local popover.
-3. **#352 root-folders helper.** The editor already has the “Type the paths
-   here…” note. Default: add the allowlist definition as the `hint` and keep
-   the picker note as a second line. Confirm if the two lines should be merged
-   into one.
+These are binding; no open questions remain for P3.
+
+1. **#361 free-space copy — drop the `free` suffix.** Under the `Free Space`
+   header, values read `217.8 GiB` / `unknown`; no `free` or
+   `free space unknown` appears anywhere in the values. `formatFreeSpace` is
+   updated as described in U6, and the tests assert the new shape.
+2. **#358 token affordance — use the shared extension.** Reuse `InfoTip` with
+   a `?` glyph plus `Field.labelAction`; do not build a
+   `VaultNamingSettings`-local popover. The `i` InfoTip stays as the
+   long-form definition.
+3. **#352 root-folders helper — keep two lines.** The allowlist definition
+   is the `hint`; the existing “Type the paths here…” picker note stays as a
+   second line. Do not merge them.
 
 ## Risks and dependencies
 

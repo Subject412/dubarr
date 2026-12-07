@@ -159,6 +159,10 @@ export type SegmentedControlProps<T extends string> = {
 export type MenuItem = {
   id: string
   label: string
+  /** Optional leading icon; decorative, rendered aria-hidden. */
+  icon?: ReactNode
+  /** Optional hover title on the item. */
+  title?: string
   onSelect: () => void
   destructive?: boolean
   disabled?: boolean
@@ -170,6 +174,12 @@ export type MenuProps = {
   items: readonly MenuItem[]
   /** Popover alignment; default “end”. */
   align?: 'start' | 'end'
+  /**
+   * Render the popover in a portal on document.body, fixed-positioned to the
+   * trigger. Use for a menu inside a scroll container (Library rows, P5) or a
+   * Drawer body (P6). Default false: inline absolute popover.
+   */
+  portal?: boolean
   className?: string
 }
 ```
@@ -177,8 +187,16 @@ export type MenuProps = {
 - Trigger: ghost square `…` button, `aria-haspopup="menu"`, `aria-expanded`,
   `aria-label={label}`. Empty `items` renders no trigger.
 - Popover: `role="menu"` with `aria-label={label}`, items `role="menuitem"`, roving
-  tabindex. Absolutely positioned inside a `relative inline-block` wrapper; no portal.
-  Put it in a non-scrolling header if the parent scrolls.
+  tabindex. Default: absolutely positioned inside a `relative inline-block` wrapper.
+  With `portal`, render into `document.body` with `position: fixed`, anchored to the
+  trigger’s `getBoundingClientRect()` using `align`, clamped to the viewport, and
+  re-measured on capture-phase scroll/resize while open so a row menu inside a scroll
+  container is never clipped. Portal layer `z-[55]`: above a Drawer (`z-50`), below
+  `ConfirmDialog` (`z-60`/`z-70`). Portal and inline modes keep the identical
+  keyboard/focus contract;
+  the outside-click check treats the trigger and the portalled menu as inside. P5’s
+  Library row menu and P6’s job-inspection menu pass `portal`; both also use `icon`
+  and `title` where the row needs a leading glyph or a hover explanation.
 - Open: click, Enter/Space; ArrowDown opens on first item, ArrowUp on last. On open,
   focus moves into the menu.
 - Keys while open: ArrowDown/Up wrap; Home/End; Escape closes and returns focus to the
@@ -360,6 +378,12 @@ runs the gates.
   Home/End; Escape closes and restores trigger focus; Tab closes without trapping;
   outside click closes; disabled skipped; empty items renders nothing; item activation
   restores the trigger **before** `onSelect` (spy asserts `document.activeElement`).
+  Additive props: `portal` renders the popover under `document.body` with fixed
+  trigger-anchored positioning, viewport clamping and scroll/resize re-measure, and the
+  same keyboard/focus behaviour as inline mode; `icon` renders a decorative leading
+  glyph; `title` sets the item hover title. Test inline and portal modes, the portal
+  parent/position, and outside-click with the portalled menu. P5’s Library row menu and
+  P6’s job-inspection menu consume `portal`, `icon` and `title`.
 - Verify: `cd frontend && npm test -- src/test/menu.test.tsx`.
 
 ### U3 — useFocusTrap
@@ -513,6 +537,11 @@ runs the gates.
   ConfirmDialog opened from it captures the trigger. Cancelling returns there.
 - **Menu inside Drawer:** Escape closes the menu first (`stopPropagation`); a second
   Escape closes the Drawer. Tab leaves the menu and continues into the drawer.
+- **Portalled row menu:** with `portal`, the popover is outside the trigger’s wrapper,
+  so outside-click detection must test both nodes; fixed positioning is re-measured on
+  capture-phase scroll/resize and clamped at viewport edges. Give the portal its own
+  layer (`z-[55]`): above a Drawer panel (`z-50`), below `ConfirmDialog` (`z-60`/`z-70`).
+  Escape and item selection still restore focus to the trigger.
 - **Nested modals:** ConfirmDialog over Drawer: only the top trap handles Escape/Tab;
   closing the dialog leaves the drawer open and focused. Scroll lock is reference
   counted.
@@ -571,7 +600,8 @@ other working-tree noise. Branch and PR per unit; the orchestrator owns pushes/m
 
 - Every page renders the shared header shape; no page-specific header markup remains:
   U6 + U8–U14 (U11 audits the two list pages; U14 removes the transitional slot).
-- The `…` menu is keyboard-operable and announces items: U2, integration U6/U12.
+- The `…` menu is keyboard-operable and announces items: U2, integration U6/U12. U2 also
+  freezes `portal`, `MenuItem.icon` and `MenuItem.title` for P5/P6.
 - Destructive items route through the confirm primitive, which never confirms on Enter
   or Escape: U5, integration U5/U10.
 - The Drawer traps focus and restores it: U3/U4.
@@ -609,6 +639,10 @@ other working-tree noise. Branch and PR per unit; the orchestrator owns pushes/m
    P2 decides the final position. The plan’s Settings unit is deliberately small.
 9. **No backend/migration.** No Go source, route, schema, or applied migration changes.
    `ORCHESTRATOR-MIGRATION: none.`
+10. **Portalled menu positioning.** Fixed coordinates must follow trigger scroll/resize,
+    outside-click must include the portalled popover, and z-order must stay above a
+    Drawer but below ConfirmDialog. jsdom has no clipping, so a browser smoke check of a
+    row menu inside a scrolled Library list is the real proof for P5.
 
 ## Decisions taken where the issue is silent
 

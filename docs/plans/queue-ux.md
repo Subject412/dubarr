@@ -1,7 +1,7 @@
 # P4 — queue UX: #331, #333, #334, #335, #344, #362, #363, #369
 
 Status: planned. Base: `main` @ `6091186`.
-One stacked unit per issue, in the order below; one branch and one commit per unit.
+One stacked unit per coherent slice, in the order below; one branch and one commit per unit.
 Nothing here edits a protected file (`AGENTS.md`, `PLAN.md`, `GLOSSARY.md`,
 `docs/adr/**`, `LICENSE`, applied migrations, `backend/schema.sql`). The two new
 migrations are **ORCHESTRATOR-MIGRATION** and are written by the orchestrator,
@@ -18,12 +18,14 @@ not the coder.
 | U7 | #344 | `feat/344-compact-mux-row-bench-drawer` off U6 | `feat(ui): compact the mux row and host the bench in a drawer (#344)` |
 | U8 | #335 (backend) | `feat/335-import-progress-backend` off U7 | `feat(queue): expose in-flight extraction progress and visibility (#335)` |
 | U9 | #335 (frontend) | `feat/335-queue-processing-rows` off U8 | `feat(ui): show processing rows and keep mux rows through a start (#335)` |
+| U10 | #344 (donor row) | `feat/344-compact-donor-row` off U9 | `feat(ui): compact the donor row and move secondary actions into the menu (#344)` |
 
 Merge order is the branch order. U4 must land before U6/U7 because it changes
 `can_start`; U8 must land before U9 because U9 consumes the new read-model. U9
-also consumes U7's row. Each unit that touches the SPA regenerates
-`backend/web/**` with `npm run build` and commits the output (CI fails on a
-stale bundle, `.github/workflows/ci.yml:77-101`).
+also consumes U7's row. U10 runs last: it reuses U1's fixed-column layout, U5's
+force checkbox and U9's Processing/Waiting/Failed groups. Each unit that touches
+the SPA regenerates `backend/web/**` with `npm run build` and commits the output
+(CI fails on a stale bundle, `.github/workflows/ci.yml:77-101`).
 
 ---
 
@@ -43,8 +45,9 @@ will do:
 4. **#335** — an approved donor stays visible above Waiting, with its stage and
    elapsed time, until it lands in the Library or fails; the donor queue polls
    at 2 s only while something is in flight; mux rows never gap on start.
-5. **#344** — one compact mux row, one primary action by state, everything else
-   in the P1 `…` menu, and the bench opens in the P1 Drawer over the queue.
+5. **#344** — one compact mux row and the same shape for the donor row: one
+   primary action by state, everything else in the P1 `…` menu, and the bench
+   opens in the P1 Drawer over the queue.
 6. **#362** — the donor library search shows the two-character minimum and a
    richer no-match sentence.
 7. **#363** — the bench donor-shift input shows a static `ms` suffix.
@@ -62,8 +65,8 @@ will do:
 - No change to the Processing Gate, the hold/requeue lifecycle, ADR-0012
   semantics, the mux state machine, or the backend `force_ignore_tag_filter`
   behaviour (it already gates on the setting, `backend/internal/queue/queue.go:506`).
-- No donor-card compaction in U7: #335 gives the donor row its Processing group
-  and stage; the full donor row rewrite is a later piece (see Open questions).
+- No donor-card compaction in U7; **U10 owns it** (one Approve primary, the same
+  fixed-column/height shape, selection behind an explicit disclosure).
 - No new DSP, no `testfiles/` requirement, no Windows work.
 - No edit to applied migrations, `backend/schema.sql`, or any ADR.
 
@@ -119,8 +122,9 @@ Card**.
   name changes; the behaviour stays.
 - **`Menu`** (`frontend/src/components/Menu.tsx`) — items `{ id, label,
   onSelect, destructive?, disabled? }`; keyboard navigation, focus returns to
-  the trigger before `onSelect`, Escape closes menu-before-drawer. Used by U7.
-  A `destructive` item must open a `ConfirmDialog` in `onSelect` (P1's rule).
+  the trigger before `onSelect`, Escape closes menu-before-drawer. Used by U7
+  and U10. A `destructive` item must open a `ConfirmDialog` in `onSelect` (P1's
+  rule).
 - **`Drawer`** (`frontend/src/components/Drawer.tsx`) — `open`, `onClose`,
   `title`, `description?`, `children`, `footer?`, `headerActions?`, `size?`,
   `closeOnBackdrop?` (default false), `initialFocusRef?`, `returnFocusRef?`,
@@ -130,7 +134,7 @@ Card**.
 - **`ConfirmDialog`** (`frontend/src/components/ConfirmDialog.tsx`) — `open`,
   `title`, `description?`, `confirmLabel`, `cancelLabel?`, `onConfirm`,
   `onCancel`, `busy?`, `tone?`, `returnFocusRef?`; Cancel is focused by default,
-  Escape cancels, Enter never confirms. Used by U4 and U7.
+  Escape cancels, Enter never confirms. Used by U4, U7 and U10.
 
 ---
 
@@ -845,6 +849,114 @@ Elapsed time uses the polled timestamp; do not add a second timer.
 
 ---
 
+## U10 — #344: donor row compaction
+
+The owner extended #344 to the Donor Queue: the donor card gets the mux row's
+shape. This is a presentation change only; the approval, selection and blocker
+rules are untouched.
+
+### Files and contracts
+
+- `frontend/src/pages/Donors.tsx` — `DonorRow` (`:731-1442`): the header
+  (`:1035-1070`), state reason (`:1072-1080`), matched target/languages
+  (`:1082-1114`), `TrackTable` (`:1116-1127`), upgrade preview (`:1128-1329`),
+  identify block (`:1330-1362`) and actions (`:1371-1438`). `selected`,
+  `untagged`, `missingLanguage`, `blockReason`, `approve` (`:779-921`) keep
+  their logic; only where they render changes.
+- P1 `Menu` and `ConfirmDialog` (dependency; see the P1 contract above).
+- `frontend/src/test/donors.test.tsx`.
+- `backend/web/**` regenerated. No Go change, no migration.
+
+### Row contract
+
+- Resting row, same layout contract as U7's mux row: outer
+  `flex items-start justify-between` (no wrap), left `min-w-0 flex-1`, right
+  `shrink-0` fixed column. Two text lines like the mux row: the title
+  (`mediaHeading`) truncates with a title; the meta line is the watch filename
+  truncated with `title={file.filename}` plus the selected count
+  (`N of M tracks`), so Approve is never blind. Matched target paths are not
+  row content; they live in the detail panel, truncated with a title.
+- Right column: state badge, the single primary action **Approve** (only when
+  `showsApprove(state)`; disabled exactly as today, with the existing blocker
+  sentence), and the P1 `…` menu. `#369`'s **Start without waiting** checkbox
+  stays beside Approve whenever `forceAllowed && showsApprove(state)`; it is
+  never moved into the menu. No other inline control.
+- The language `Select` is inline **only when it blocks approval**: the untagged
+  tracks, plus any selected track whose assigned language was cleared
+  (`missingLanguage`). That blocker line carries the existing sentence and the
+  existing `onAssign` selects; otherwise language is not row content. The full
+  per-track language editor remains in the expanded track table.
+- `…` menu (P1 item shape), state-dependent:
+  - **Choose tracks** — toggles the detail panel (matched target/languages,
+    `TrackTable`, and the existing upgrade preview); available when the
+    candidate has tracks.
+  - **Identify / search library** — for `canIdentify(state)`; toggles the
+    existing identify panel unchanged (including #362's helper and no-match
+    copy, the arr identify and `LibrarySearchBox`).
+  - **Reject** — for `actionable`, marked `destructive`; opens P1
+    `ConfirmDialog` ("Reject this donor?" / "The row leaves the queue as
+    rejected; the file stays in the Watch Folder."), then calls `onReject`. The
+    transition and outcome are unchanged; only the confirmation is new.
+  - **Dismiss** — for `showsDismiss(state)`; no confirm (failed-row
+    acknowledgement, as today).
+  - **Return to review** — for `showsRequeue(status)`; no confirm (the
+    extracting undo, as today).
+- The existing state reason/error sentence stays visible for states that carry
+  one (target missing, donor unreadable, failed, multi-episode, nothing to
+  take), exactly as the mux row keeps its held/failed reason. It is the blocker
+  explanation, not detail-panel content.
+- The detail panel is collapsed by default; an expanded row is deliberately
+  taller. The fixed-height rule applies to the resting row, exactly as it does
+  to a mux row with its reason line.
+- Selection semantics stay identical: the same `selected` seeding/clamping, the
+  same `TrackTable` checkboxes/assignments/replace action, the same
+  `selectedTracks` payload and `language_confirmed` rules. Approve still sends
+  `{ id, tracks, forceIgnoreTagFilter? }`.
+
+### Acceptance
+
+- When a row is approvable, **Approve** is its only primary action; every other
+  resting row has no primary action, and all secondary actions are in the P1
+  `…` menu.
+- The language control appears inline only on rows where it blocks approval; the
+  blocker sentence is unchanged.
+- No long path is row content; the watch filename is truncated with a hover
+  title.
+- The badge column is fixed and the resting row height matches the mux row at
+  320/480/740/1280 px, independent of filename length; a blocker/reason line is
+  the same extra line the mux row's held/failed reason has.
+- The #369 checkbox is visible when the setting is on and the row is approvable;
+  a checked approval still sends `force_ignore_tag_filter`.
+- Selection, approval and blocker behaviour is unchanged; `Choose tracks` opens
+  the same `TrackTable`, identify/search works as before, and the upgrade
+  preview is untouched.
+- A reject is confirmed; dismissing a failed row and returning an extraction to
+  review keep their one-click semantics.
+
+### Verify
+
+```sh
+cd frontend && npm install && npm run build && npm run lint
+cd frontend && npx vitest run src/test/donors.test.tsx src/test/settings.test.tsx
+```
+
+Lab: the Donor Queue at 320/480/740/1280 px; approve a normal donor; approve an
+untagged donor (language inline); reject through the menu; open `Choose tracks`
+and change the selection; turn the force setting on and check the approval
+payload.
+
+### Risk / dependency
+
+The main UX risk is a blind Approve because the track table is now behind
+`Choose tracks`; the selected count in the meta line and the unchanged default
+selection are the guard. The reject confirmation is a deliberate P1 reuse; if
+one-click reject is required, drop the `destructive` flag and the dialog (the
+transition is unchanged either way). Runs after U1 (layout), U5 (checkbox),
+U9 (groups) and P1 (Menu/ConfirmDialog); it does not touch the mux row or the
+bench drawer.
+
+---
+
 ## Edge cases (global)
 
 | Case | Behaviour |
@@ -865,6 +977,11 @@ Elapsed time uses the polled timestamp; do not add a second timer.
 | Long filename in either header | Truncate + title; no wrap; badge column fixed. |
 | `out_of_range` verdict | Label "Out of range", danger tone, tooltip; never raw. |
 | Force checkbox while the setting loads | Hidden until the settings payload says on; never default-checked. |
+| Donor row with no untagged/cleared language | No language control in the resting row; the editor is under `Choose tracks`. |
+| Donor row with an untagged track | The language select is inline in the blocker line; Approve stays disabled until it is named. |
+| Donor `Choose tracks` closed after changing selection | The selection is kept in `DonorRow` state; Approve sends the same payload. |
+| Donor reject | P1 `ConfirmDialog`; the row still moves to `rejected` with the same transition. |
+| Donor failed dismiss / extracting requeue | One click in the menu, as today; neither is destructive. |
 
 ## Acceptance criteria → evidence
 
@@ -875,7 +992,8 @@ Elapsed time uses the polled timestamp; do not add a second timer.
 | #334 labels/tooltips/table test | U6 label table test + page test |
 | #335 processing row, stage, elapsed, counts, polling | U8 store/queue tests + U9 page/poll tests + lab |
 | #335 mux row never gaps on start | U9 sequenced-response test + lab |
-| #344 one primary action, menu, drawer, heights | U7 page/drawer tests + lab at four widths |
+| #344 one primary action, menu, drawer, heights | U7 page/drawer tests + U10 donor tests + lab at four widths |
+| #344 donor row: Approve primary, menu secondaries, inline blocker language | U10 donors tests + lab at four widths |
 | #362 helper + richer sentence | U2 donors test |
 | #363 static ms unit | U3 bench test |
 | #369 checkbox wired end-to-end | U5 donors test + lab with the setting on |
@@ -911,7 +1029,8 @@ Lab checks (tester/orchestrator, not the coder):
 
 - History, a global dashboard, cancel-in-flight, and a new failed-import retry.
 - Any percent/byte progress; extraction progress beyond stage + start time.
-- Donor-row compaction (see Open questions) and the Sonarr "Add New" surface.
+- The Sonarr "Add New" surface; the donor row's TrackTable/upgrade/identify
+  *content* changes (U10 only relocates them).
 - Changing the Processing Gate, ADR-0012, ADR-0021/0026/0029/0030/0031 semantics
   or the backend force-override behaviour.
 - Removing the `security.options` key; the Settings switch stays.
@@ -919,14 +1038,8 @@ Lab checks (tester/orchestrator, not the coder):
 
 ## Open questions
 
-1. **#344 donor row.** The issue's out-of-scope says the Donor Queue row "gets
-   the same treatment when #335 lands", and #335 is in this plan. The settled
-   #344 decision describes only the mux row and the bench drawer. This plan
-   takes the narrow reading: U7 compacts the **mux** row only; U1 fixes the donor
-   header's badge column and U9 adds its Processing group, but the donor card
-   keeps its current detail. If the intent is a full donor-row compaction in
-   P4, U7 grows a second row contract (same-height rule, one primary action,
-   menu, no inline controls) and the estimate increases.
-2. **Completed grace duration.** The plan uses 30 s (a named backend constant).
+1. **Completed grace duration.** The plan uses 30 s (a named backend constant).
    #335 says "a short-lived completed grace period" without a number. 30 s is
    two to fifteen poll ticks; confirm if a different duration is wanted.
+
+The former donor-row question is resolved: U10 compacts the donor card.

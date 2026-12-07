@@ -22,7 +22,7 @@ Make Settings readable and safe to leave:
 - No new npm dependency; no charting; no new UI primitive beyond what P1 ships.
 - No change to per-card Save semantics except the small latest-envelope fixes Save and leave needs (below).
 - No global unsaved guard for other pages, no autosave, no `beforeunload` copy customisation.
-- No new `?section=` aliases (see open question Q3).
+- No new `?section=` aliases beyond the settled `storage → storage.paths` shorthand (#330).
 - Protected files (`AGENTS.md`, `PLAN.md`, `GLOSSARY.md`, `docs/adr/**`, `LICENSE`, applied migrations) are untouched. Theme stays client-only; the existing comment in `frontend/src/lib/theme.ts:3-7` cites ADR-0003, which governs appliance config, not a per-browser preference.
 
 ## Dependency: P1 (#337) and P3
@@ -96,8 +96,8 @@ Land U1 → U2 → U3 → U4 → U5 → U6, each branch cut from the previous on
 
 | File | Change |
 |---|---|
-| `frontend/src/lib/settings-sections.ts` | Add `SettingsGroupKey`, `SettingsGroup`, the ordered `SETTINGS_GROUPS` (exact titles below), a required `group: SettingsGroupKey` on `SettingsSection`, and `settingsSectionsInGroup(group)`. Reorder `SETTINGS_SECTIONS` (`:47-120`) so the registry is group-contiguous and matches the table. Keep every key, title, description and `settingsSectionId` unchanged. |
-| `frontend/src/components/AppShell.tsx` | `NavChild` (`:13-17`) gains `group`; the generated children (`:48-52`) carry it. The desktop submenu (`:158-181`) renders four group headings with their links beneath. The narrow chip row (`:272-292`) renders the same four group labels as non-link separators (see Q1). Keep `aria-current`, the toggle (`aria-expanded`/`aria-controls`), and the link order. |
+| `frontend/src/lib/settings-sections.ts` | Add `SettingsGroupKey`, `SettingsGroup`, the ordered `SETTINGS_GROUPS` (exact titles below), a required `group: SettingsGroupKey` on `SettingsSection`, and `settingsSectionsInGroup(group)`. Reorder `SETTINGS_SECTIONS` (`:47-120`) so the registry is group-contiguous and matches the table. Keep every key, title, description and `settingsSectionId` unchanged. Add the settled shorthand **`storage → storage.paths`** to `SETTINGS_SECTION_ALIASES`; add `'storage'` to the alias key union and rename `LegacySettingsSectionKey` → `SettingsSectionAliasKey` (it has no importers outside `settings-sections.ts`), updating the doc comment to say the set carries retired keys plus the `storage` shorthand. |
+| `frontend/src/components/AppShell.tsx` | `NavChild` (`:13-17`) gains `group`; the generated children (`:48-52`) carry it. The desktop submenu (`:158-181`) renders four group headings with their links beneath. The narrow chip row (`:272-292`) renders the same four group labels as non-link separators (settled: keep the labels). Keep `aria-current`, the toggle (`aria-expanded`/`aria-controls`), and the link order. |
 | `frontend/src/components/ui.tsx` | `Card` (`:227-259`) gains an optional `scrollMarginClassName?: string`, defaulting to today's `scroll-mt-6`, so Settings cards can clear the sticky group heading without relying on conflicting Tailwind classes. |
 | `frontend/src/pages/Settings.tsx` | Replace the flat `{data && <div className="space-y-5"> …13 cards… </div>}` (`:576-976`) with: iterate `SETTINGS_GROUPS`, render a sticky `<h2 id="settings-group-<key>">` plus the group's cards. Card bodies move **verbatim** into one `renderSettingsCard(key)` switch keyed by `SettingsSectionKey` (exhaustive `never` default), so DOM order is registry order. `Section` and `ArrConnectionSection` cards pass the new `scrollMarginClassName="scroll-mt-16"` (or a value at least the sticky heading height plus 0.5 rem). Keep the `PageHeader` and its single Export JSON action — P1's `primaryAction` after U13 (`:545-553`). Remove nothing else. |
 | `frontend/src/test/settings-sections.test.ts` | Assert the exact group table, group order, 13 unique keys, and that every key belongs to exactly one group. |
@@ -135,17 +135,18 @@ Rules:
 
 - Every rendered card is in exactly one group; the type makes `group` mandatory, the test makes the mapping exact.
 - `SETTINGS_SECTIONS` order is the render order **and** the nav order. The page must not hardcode a second order.
-- Anchors stay `settingsSectionId(key)`; `?section=` resolution, aliases and `settingsSectionKeyFromId` are unchanged.
+- Anchors stay `settingsSectionId(key)`; `?section=` resolution, the existing aliases and `settingsSectionKeyFromId` are unchanged, except for the one new `storage → storage.paths` shorthand.
+- `storage` resolves to the `storage.paths` card through the same alias path as `arr.connections`, so it highlights, scrolls and deep-links exactly like the full key. It is accepted for #330's `?section=storage` example; generated links keep using the full key.
 - The group `<section>` wrapper must **not** carry an `id` starting with `settings-`; the group heading's id is `settings-group-<key>`. This keeps the existing `section[id^="settings-"]` card queries (`settings-nav.test.tsx:259,328`) meaningful.
 - Card bodies stay as they are; only their container moves. This is the P3 boundary.
 
 ### Acceptance
 
 1. The desktop submenu shows the four exact headings with the correct links beneath each; 13 links; no group heading is a link.
-2. The narrow chip row is ordered by group; if Q1 is answered "labels", it shows the same four headings as non-link separators.
+2. The narrow chip row is ordered by group and shows the same four headings as non-link separators (settled).
 3. The content shows the same four headings, styled sticky (`sticky top-0`), opaque over the cards, and every card sits under its group.
 4. `document.querySelectorAll('section[id^="settings-"]')` returns the 13 cards in `SETTINGS_SECTIONS` order.
-5. `?section=` deep links still scroll to the card and highlight it; the sticky heading does not cover the card's top (the `scroll-mt` offset).
+5. `?section=` deep links still scroll to the card and highlight it; `/settings?section=storage` resolves to the Storage paths card through the settled alias, exactly like `/settings?section=storage.paths`; the sticky heading does not cover the card's top (the `scroll-mt` offset).
 6. Export JSON is still in the Settings header's single action slot (`primaryAction` after P1) and still downloads (`flows.test.tsx` stays green).
 7. `npm test`, `npm run lint`, `npm run build` pass.
 
@@ -155,12 +156,14 @@ Rules:
   - `SETTINGS_GROUPS.map(g => g.title)` equals the four exact strings.
   - For each group, `settingsSectionsInGroup(g.key).map(s => s.key)` equals the table above.
   - Flattened key list has length 13 and no duplicates; every `group` is one of `SETTINGS_GROUPS`.
+  - `settingsSectionAlias('storage')` is `'storage.paths'`; `resolveSettingsSectionKey('storage')` is `'storage.paths'`; `settingsSection('storage').key` is `'storage.paths'`; the other four legacy aliases are unchanged.
 - `settings-nav.test.tsx`:
   - `within(submenu()).getByText('Storage & paths')` etc.; for each group, the `li` containing the heading contains exactly that group's links, in order.
   - The submenu has 13 links and no extra links for headings.
   - Four level-2 headings in `main` with the exact names and a `sticky` class; each card id appears after its group heading.
   - Card DOM order equals `SETTINGS_SECTIONS.map(settingsSectionId)`.
-  - Existing `?section=`/scroll/expand/mobile tests remain green; update the chip link count only if labels change the structure.
+  - A new deep-link case renders `/settings?section=storage`, asserts `scrollIntoView` was called on `settingsSectionId('storage.paths')`, and asserts the Storage paths submenu link is `aria-current="page"`. The existing full-key `mux.options` case stays.
+  - Existing `?section=`/scroll/expand/mobile tests remain green; the mobile test asserts 13 links plus the four non-link group labels.
 - Manual: at 1280×800, the sticky heading stays visible while its group scrolls and is pushed away by the next group.
 
 ### Risks / notes
@@ -179,7 +182,7 @@ Rules:
 
 | File | Change |
 |---|---|
-| `frontend/src/components/ThemeSelector.tsx` | Drop the `Card`, the `role="radiogroup"` and the per-option prose. Render one labelled `Theme` select (`Light` / `Dark` / `System`) using `Select` from `./ui`, bound to `preference` from `useTheme()`. Exact helper: **"System will use your OS Theme to set Light or Dark mode."** Keep a compact current-value line (`Current theme: Dark`) as #357 asked. `onChange` calls `setPreference(value as ThemePreference)`. No local state. |
+| `frontend/src/components/ThemeSelector.tsx` | Drop the `Card`, the `role="radiogroup"` and the per-option prose. Render one labelled `Theme` select (`Light` / `Dark` / `System`) using `Select` from `./ui`, bound to `preference` from `useTheme()`. Exact helper: **"System will use your OS Theme to set Light or Dark mode."** No current-value line: the select itself is the current value (settled; #357's "keep the current-value line" is superseded). `onChange` calls `setPreference(value as ThemePreference)`. No local state. |
 | `frontend/src/components/AppShell.tsx` | Render `<ThemeSelector />` inside the account popover (`:217-247`), above a divider and the existing Change password / Log out buttons. Widen the popover (`w-64`/`w-72`, capped to `max-w-[calc(100vw-2rem)]`). Because the popover now hosts a form control, change it from `role="menu"`/`role="menuitem"` to a labelled panel (`role="group" aria-label="Account menu"` or equivalent) and drop `aria-haspopup="menu"` from the trigger; keep `aria-expanded`, `aria-controls="account-menu"`, outside-click close and Escape close. |
 | `frontend/src/pages/Settings.tsx` | Remove the `ThemeSelector` import (`:45`) and the `<div className="mb-5"><ThemeSelector /></div>` block (`:555-557`). Nothing else changes. |
 | `frontend/src/test/theme.test.tsx` | Replace radio assertions with the labelled combobox. Keep dark default, localStorage key, immediate apply, System live-follow. Add `/login` (stored light) and `/setup` coverage. |
@@ -194,7 +197,7 @@ Rules:
 
 ### Acceptance
 
-1. The account menu contains one labelled **Theme** dropdown with Light / Dark / System, the exact helper sentence, and the current resolved theme.
+1. The account menu contains one labelled **Theme** dropdown with Light / Dark / System and the exact helper sentence; the select's value is the current preference and there is no separate current-theme line.
 2. Choosing Light/Dark applies immediately to `<html data-theme>` and `<html style.colorScheme>`; choosing System follows `prefers-color-scheme` live.
 3. The choice persists under `dubarr.theme` and survives reload; the default remains dark; blocked localStorage still applies for the session.
 4. `/login` and `/setup` render with the stored preference.
@@ -204,8 +207,8 @@ Rules:
 
 ### Tests
 
-- `theme.test.tsx`: default dark; select Light → localStorage + html; remount restores; System live changes; stored `light` on `/login`; stored `light` on `/setup`.
-- `account-menu.test.tsx`: open menu → `within(panel).getByLabelText('Theme')`; helper text; select Light → html theme; Change password and Log out buttons still open/act; Escape/outside click.
+- `theme.test.tsx`: default dark (the select's value is `dark`); select Light → localStorage + html; remount restores; System live changes; stored `light` on `/login`; stored `light` on `/setup`; no `Current theme` text is rendered.
+- `account-menu.test.tsx`: open menu → `within(panel).getByLabelText('Theme')`; exact helper text; no `Current theme` line; select Light → html theme; Change password and Log out buttons still open/act; Escape/outside click.
 - A Settings-page test (standalone or via App) asserts `screen.queryByLabelText('Theme')` is null and no `Appearance` heading.
 
 ### Risks / notes
@@ -213,7 +216,7 @@ Rules:
 - Changing the popover role touches tests that currently query `getByRole('menu')` / `getByRole('menuitem')` (`account-menu.test.tsx:52-67,76,108`); update them deliberately.
 - The popover is inside a `relative` container with `absolute right-0`; a wider panel on a narrow screen must not overflow the viewport.
 - `ThemeSelector` used directly in tests without `ThemeProvider` still works through `useTheme`'s standalone fallback (`theme.ts:117-121`), so the existing harness can stay.
-- #357's "Style card" framing is superseded by the owner's decision; no Style card is created.
+- #357's "Style card" framing and its "keep the current-value line" are both superseded by the owner's decision; no Style card and no current-value line are created.
 
 ---
 
@@ -401,7 +404,7 @@ type UnsavedChangesGuardProps = {
 - This is the largest Settings change. Keep the card bodies untouched; the new code lives around them.
 - The report registry is a ref, not state, so typing does not re-render the page. The guard snapshots at open time; the dialog is modal, so the reports cannot change while it is open.
 - P1's `ConfirmDialog` is deliberately not reused: its frozen contract is two actions and no footer slot. Keeping the unsaved panel separate avoids a cross-plan contract change; `useFocusTrap` supplies the a11y behaviour it needs.
-- The failed-save dialog stays open by design (Q2); the card also shows its own error, so the operator can Stay and inspect it.
+- The failed-save dialog stays open by the settled decision; the card also shows its own error, so the operator can Stay and inspect it.
 
 ---
 
@@ -473,8 +476,8 @@ type UnsavedChangesGuardProps = {
 
 ## Whole-feature acceptance criteria
 
-1. Four groups with the exact headings **Storage & paths**, **Vault & languages**, **Sync & mux**, **Connections & security** appear in the desktop submenu and as sticky content headings; the narrow layout is ordered by group (labels per Q1). Every registry key is in exactly one group, asserted by `settings-sections.test.ts`. Card DOM order equals `SETTINGS_SECTIONS`.
-2. `?section=` deep links open the right card at the top and highlighted; the scroll-spy follows manual scrolling in both directions; clicks use `replace: true` and do not fight the observer for 500 ms; no boundary flicker.
+1. Four groups with the exact headings **Storage & paths**, **Vault & languages**, **Sync & mux**, **Connections & security** appear in the desktop submenu, as group labels in the narrow chip row, and as sticky content headings. Every registry key is in exactly one group, asserted by `settings-sections.test.ts`. Card DOM order equals `SETTINGS_SECTIONS`.
+2. `?section=` deep links open the right card at the top and highlighted, including the settled `?section=storage` shorthand for `storage.paths`; the scroll-spy follows manual scrolling in both directions; clicks use `replace: true` and do not fight the observer for 500 ms; no boundary flicker.
 3. Theme is one labelled Light/Dark/System dropdown in the account menu with the exact helper sentence; immediate, per-browser, dark by default, `dubarr.theme` unchanged; `/login` and `/setup` honour it; Settings has no Theme/Appearance card.
 4. Export JSON remains reachable from the Settings header's single action slot (`primaryAction` after P1).
 5. The unsaved dialog lists changed fields grouped by card, one line per field, human labels, secrets masked, arrays/long values summarised, buttons **Stay** / **Discard and leave** / **Save and leave**. Save and leave reuses the cards' own save paths, including the mux and preset pairs, stops on the first failure, stays on Settings and names the failed section; a reload after success shows the saved values.
@@ -540,9 +543,9 @@ Use the lab or `npm run dev` against a real instance:
 - New npm dependencies; charting; Windows; Docker changes.
 - Any protected-file edit (`AGENTS.md`, `PLAN.md`, `GLOSSARY.md`, `docs/adr/**`, `LICENSE`, applied migrations). No migration is authored, so no `ORCHESTRATOR-MIGRATION` marker is needed.
 
-## Open questions
+## Settled decisions (owner)
 
-1. **Q1 — narrow-screen group labels.** The owner said "in the sidebar", which is the desktop submenu; the narrow layout uses the chip row. The plan adds the four group labels there as non-link separators, matching the content headings. If the chip row should stay flat (only group-ordered), drop the labels; no structural change.
-2. **Q2 — failure presentation.** The plan keeps the dialog open with `Could not save <section>` while the card also shows its own error. The alternative is to close the dialog on failure and reveal the card. The issue says "show the error on the offending section"; keeping both is the safer reading.
-3. **Q3 — `?section=storage` wording.** #330's acceptance says `?section=storage`, but the registry key is `storage.paths`. The plan treats that as shorthand and adds no new alias, because every generated link uses the full key. If the owner wants a short alias, add `storage → storage.paths` to `SETTINGS_SECTION_ALIASES` (and a test) as a one-line follow-up.
-4. **Q4 — theme current-value line.** #357 asks to keep it; the owner's settled decision lists only the dropdown and helper text. The plan keeps a compact `Current theme: Dark` line. Drop it if the menu should be only the label, select and helper.
+1. **Narrow chip row — keep the four group labels.** Render the same four headings as non-link separators in the horizontally scrolling chip row. The row stays group-ordered, the 13 links are unchanged, and a test asserts the labels are present but are not links.
+2. **Failed Save and leave — keep the dialog open.** The dialog stays up, names the failed section and shows its error; the offending card also shows its own error/notice. No close-to-reveal-card behaviour.
+3. **`?section=storage` — accepted alias.** Add `storage → storage.paths` to `SETTINGS_SECTION_ALIASES` (with the alias-key union/rename described in U2) and test it in `settings-sections.test.ts` and `settings-nav.test.tsx`. It resolves, scrolls and highlights exactly like `storage.paths`; generated links keep the full key. This is the only new alias.
+4. **Theme current-value line — dropped.** The account menu shows only the labelled `Theme` select and the helper sentence; the select's value is the current preference. No separate `Current theme` line anywhere.

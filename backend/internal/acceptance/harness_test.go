@@ -187,6 +187,14 @@ func newHarness(t *testing.T) *harness {
 	if err := h.ss.Seed(context.Background(), h.data); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
+	// The subject is the real-material lane, not the shipped default: pin the balanced/off section.
+	legacy, err := json.Marshal(settings.StrategyOptions(analyze.DefaultStrategy()))
+	if err != nil {
+		t.Fatalf("marshal legacy strategy: %v", err)
+	}
+	if err := h.ss.Set(context.Background(), settings.KeySyncStrategy, legacy); err != nil {
+		t.Fatalf("pin legacy strategy: %v", err)
+	}
 	storageRaw, _ := json.Marshal(settings.StoragePaths{WorkDir: h.work, VaultDir: h.vault})
 	if err := h.ss.Set(context.Background(), settings.KeyStoragePaths, storageRaw); err != nil {
 		t.Fatalf("set storage paths: %v", err)

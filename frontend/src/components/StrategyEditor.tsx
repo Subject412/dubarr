@@ -235,9 +235,9 @@ export function StrategyEditor({
   /**
    * The segmentation block is part of the same section, so an edit there makes
    * the starting point `custom` exactly as a technique edit does — the server
-   * derives the preset from the whole section, and every preset keeps the block
-   * off. It also withdraws a staged preset pair: that pair describes the preset
-   * this draft no longer is.
+   * derives the preset from the whole section, and only Maximum accuracy ships
+   * the block on. It also withdraws a staged preset pair: that pair describes
+   * the preset this draft no longer is.
    */
   const writePiecewise = (patch: Partial<SyncPiecewisePolicy>) => {
     setNotice('')
@@ -282,9 +282,10 @@ export function StrategyEditor({
     setOpenAdvanced({})
     setOpenPiecewise(false)
     // The preset's whole section: its list and its segmentation block, both of
-    // which the server compares when it decides the stored name. Every preset
-    // ships the block off, so a press that left it on would be stored as
-    // `custom` while the button claimed a starting point.
+    // which the server compares when it decides the stored name. Maximum
+    // accuracy ships the block on; Fast and Balanced keep it off, so a press
+    // that left it different would be stored as `custom` while the button
+    // claimed a starting point.
     const next: SyncStrategy = {
       preset: name,
       techniques: PRESET_TECHNIQUES[name](),

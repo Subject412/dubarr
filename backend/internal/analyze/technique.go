@@ -10,10 +10,10 @@ import (
 // This file holds the sync strategy: the ordered list of techniques a job may
 // run on a checkpoint and the conditions under which each one runs (#82, D4).
 //
-// The shipped strategy is exactly one entry — waveform, on every checkpoint —
-// so a 0.5.0 job answers with the offsets 0.4.0 produced until the operator
-// adds a technique. Everything here is policy: the routing that consumes it
-// lives in pipeline.go.
+// The legacy balanced baseline is exactly one entry — waveform, on every
+// checkpoint — so a job with no configured or readable strategy answers with
+// the offsets 0.4.0 produced until the operator adds a technique. Everything
+// here is policy: the routing that consumes it lives in pipeline.go.
 
 // TechniqueID names a matcher the pipeline can run.
 type TechniqueID string
@@ -116,9 +116,11 @@ type Strategy struct {
 // changes every offset the analyser produces, so it is a release-note event and
 // is asserted by name in TestDefaultStrategyIsOneWaveformEntry.
 //
-// Its piecewise block is the documented default at `enabled: false` (D5):
-// segmentation is an opt-in that re-encodes the operator's dub copy, so a fresh
-// install samples six points and produces 0.4.0's report.
+// Its piecewise block is the documented default at `enabled: false`: this is
+// the legacy/zero-value Balanced baseline, not the shipped fresh-install
+// section. Segmentation re-encodes the operator's dub copy, so it is only on in
+// `maximum_accuracy` — the preset a fresh install seeds (#329) — and never
+// materialised for an absent or unconfigured row.
 func DefaultStrategy() Strategy {
 	return Strategy{
 		Preset: PresetBalanced,

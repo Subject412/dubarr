@@ -72,13 +72,13 @@ func stripAdditive(t *testing.T, raw []byte) map[string]json.RawMessage {
 
 // TestPipelineDefaultStrategyIsOutputNeutral is the merge gate for the slice.
 //
-// The same synthetic pair runs twice: once through the shipped strategy (the
-// engines map, one waveform entry, one always step) and once through the 0.4.0
-// path, reconstructed here by driving the engine loop directly with a single
-// engine and no routing at all. Every value the old report published must be
-// equal element for element, and the pinned literals below must not move: this
-// is the D4 promise that 0.5.0 changes nothing until the operator adds a
-// technique.
+// The same synthetic pair runs twice: once through the legacy balanced
+// baseline (the engines map, one waveform entry, one always step) and once
+// through the 0.4.0 path, reconstructed here by driving the engine loop
+// directly with a single engine and no routing at all. Every value the old
+// report published must be equal element for element, and the pinned literals
+// below must not move: this is the D4 promise that 0.5.0 changes nothing until
+// the operator adds a technique.
 //
 // The legacy half is deliberately independent of the production helpers. The
 // plan and the engine jobs are built here from the pinned literals, not by
@@ -102,8 +102,8 @@ func TestPipelineDefaultStrategyIsOutputNeutral(t *testing.T) {
 
 	req := request(t.TempDir())
 
-	// (a) the shipped strategy, through the engines map: no positional engine
-	// at all, so the map is the only way a technique can run.
+	// (a) the legacy balanced baseline, through the engines map: no positional
+	// engine at all, so the map is the only way a technique can run.
 	cfg := pipelineConfig()
 	cfg.Strategy = DefaultStrategy()
 	cfg.Engines = enginesFor(&scriptedEngine{offsets: wantOffsets, qualities: wantQualities})
@@ -222,7 +222,7 @@ func TestPipelineDefaultStrategyIsOutputNeutral(t *testing.T) {
 		t.Fatalf("marshal legacy report: %v", err)
 	}
 	if gotDoc, wantDoc := stripAdditive(t, gotRaw), stripAdditive(t, legacyRaw); !reflect.DeepEqual(gotDoc, wantDoc) {
-		t.Fatalf("the shipped strategy's report differs from the 0.4.0 path beyond the additive fields:\n got %s\nwant %s",
+		t.Fatalf("the legacy balanced baseline's report differs from the 0.4.0 path beyond the additive fields:\n got %s\nwant %s",
 			gotRaw, legacyRaw)
 	}
 }

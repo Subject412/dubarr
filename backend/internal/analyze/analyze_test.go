@@ -1770,9 +1770,9 @@ func TestContainerBytesForFourWorkers(t *testing.T) {
 // --- piecewise (#84) -------------------------------------------------------
 
 // TestPiecewiseDisabledReportIsUnchanged is invariant 1 of slice 05, pinned
-// rather than argued: with the shipped strategy the report carries no piecewise
-// key, no review reason, the same six checkpoints at the same percentages and
-// the same verdict numbers it did before the feature existed.
+// rather than argued: with the legacy balanced baseline the report carries no
+// piecewise key, no review reason, the same six checkpoints at the same
+// percentages and the same verdict numbers it did before the feature existed.
 //
 // "Byte-identical to main" is checked as "no new key and the same values": a
 // golden file of main's bytes would rot the moment an unrelated field is added,
@@ -1793,17 +1793,17 @@ func TestPiecewiseDisabledReportIsUnchanged(t *testing.T) {
 	}
 	for _, key := range []string{`"piecewise"`, `"review_reason"`} {
 		if bytes.Contains(raw, []byte(key)) {
-			t.Fatalf("report contains %s with the shipped strategy; the feature is off (D5) and must not "+
+			t.Fatalf("report contains %s with the legacy balanced baseline; the feature is off (D5) and must not "+
 				"change one byte of a report it never ran for:\n%s", key, raw)
 		}
 	}
 	if len(rep.Checkpoints) != len(DefaultCheckpointPositionsPct) {
-		t.Fatalf("checkpoints = %d, want the shipped %d: the dense plan was selected while piecewise is off",
+		t.Fatalf("checkpoints = %d, want the legacy %d: the dense plan was selected while piecewise is off",
 			len(rep.Checkpoints), len(DefaultCheckpointPositionsPct))
 	}
 	for i, pct := range DefaultCheckpointPositionsPct {
 		if got := rep.Checkpoints[i].PositionPct; got != pct {
-			t.Fatalf("checkpoint %d position = %d%%, want the shipped %d%%", i, got, pct)
+			t.Fatalf("checkpoint %d position = %d%%, want the legacy %d%%", i, got, pct)
 		}
 		if got := rep.Checkpoints[i].OffsetMS; math.Abs(got-offsets[i]) > 1e-9 {
 			t.Fatalf("checkpoint %d offset = %v, want %v", i, got, offsets[i])

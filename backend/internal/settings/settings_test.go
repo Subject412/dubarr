@@ -3817,7 +3817,7 @@ func TestSyncStrategyAbsentPiecewiseMaterialises(t *testing.T) {
 		t.Fatalf("piecewise = %+v, want the documented default %+v", stored.Piecewise, want)
 	}
 	if stored.Piecewise.Enabled {
-		t.Fatal("an absent block came back enabled: segmentation must stay opt-in (D5)")
+		t.Fatal("an absent block came back enabled: a pre-#84 row keeps the legacy off reading")
 	}
 	if stored.Preset != analyze.PresetBalanced {
 		t.Fatalf("preset = %q, want %q", stored.Preset, analyze.PresetBalanced)

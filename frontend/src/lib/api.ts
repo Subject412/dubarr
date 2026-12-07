@@ -1357,9 +1357,10 @@ export function piecewiseCut(piecewise?: SyncPiecewise): boolean {
 /**
  * The `sync.strategy.piecewise` settings block (`analyze.PiecewisePolicy`, #84):
  * the policy a job is analysed under, as opposed to [SyncPiecewise], the result
- * a report carries. Off by default (D5) — a piecewise job re-encodes the
- * operator's dub copy, which nobody should pay for a film that needed one
- * offset.
+ * a report carries. Off in the legacy/Balanced section; Maximum accuracy, the
+ * shipped fresh-install default, turns it on (#329), because a piecewise job
+ * re-encodes the operator's dub copy and that is the intended trade for not
+ * publishing one compromise offset over a re-cut film.
  *
  * Every field is optional because a section written before 0.5.0 has no block
  * at all, which reads as the documented default at `enabled: false`. The

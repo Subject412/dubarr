@@ -246,14 +246,14 @@ function CheckpointPositionsSummary({ positions }: { positions: number[] }) {
   })
   const pointWord = positions.length === 1 ? 'checkpoint' : 'checkpoints'
   // Only Fast and Balanced write the positions — PRESET_POSITIONS_PCT has no
-  // entry for Maximum accuracy, whose press changes the method list alone. The
-  // note offers exactly those two, and says what the third does instead: naming
-  // Maximum accuracy as a way to set the list sent the operator to a press that
-  // left it where it was. This is the same split the strategy card's own note
-  // draws, so the two cards never disagree.
+  // entry for Maximum accuracy, whose press changes the method list and
+  // switches cut handling on. The note offers exactly those two, and says what
+  // the third does instead: naming Maximum accuracy as a way to set the list
+  // sent the operator to a press that left it where it was. This is the same
+  // split the strategy card's own note draws, so the two cards never disagree.
   const presetsPath = 'press Fast or Balanced in Matching techniques to set them'
   const maximumAccuracyNote =
-    'Maximum accuracy leaves them alone — it only changes the methods'
+    'Maximum accuracy leaves them alone — it also switches cut handling on'
 
   if (positions.length === 0) {
     return (

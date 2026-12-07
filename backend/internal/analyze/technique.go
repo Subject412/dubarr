@@ -116,9 +116,11 @@ type Strategy struct {
 // changes every offset the analyser produces, so it is a release-note event and
 // is asserted by name in TestDefaultStrategyIsOneWaveformEntry.
 //
-// Its piecewise block is the documented default at `enabled: false` (D5):
-// segmentation is an opt-in that re-encodes the operator's dub copy, so a fresh
-// install samples six points and produces 0.4.0's report.
+// Its piecewise block is the documented default at `enabled: false`: this is
+// the legacy/zero-value Balanced baseline, not the shipped fresh-install
+// section. Segmentation re-encodes the operator's dub copy, so it is only on in
+// `maximum_accuracy` — the preset a fresh install seeds (#329) — and never
+// materialised for an absent or unconfigured row.
 func DefaultStrategy() Strategy {
 	return Strategy{
 		Preset: PresetBalanced,

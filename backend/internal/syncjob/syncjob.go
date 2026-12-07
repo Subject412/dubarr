@@ -1722,9 +1722,9 @@ func (s *Service) configuredVaultDir(ctx context.Context) string {
 // the allowlist all leave the shipped default, never an unknown expression.
 func (s *Service) analysisPolicy(ctx context.Context) (policy reflang.Languages, cfg analyze.Config, lowpassName, lowpassExpr string) {
 	cfg = analyze.DefaultConfig()
-	// The shipped strategy is the default until a row says otherwise, so a job
-	// with no settings service (or an unreadable row) still runs the 0.4.0
-	// pipeline.
+	// The analyzer's legacy balanced baseline is the fallback until a row says
+	// otherwise, so a job with no settings service (or an unreadable row) still
+	// runs the 0.4.0 pipeline rather than inheriting the shipped preset.
 	cfg.Strategy = analyze.DefaultStrategy()
 	lowpassName = syncband.Default
 	lowpassExpr, _ = syncband.Expr(lowpassName)
@@ -1830,8 +1830,8 @@ func (s *Service) enginesFor(cfg analyze.Config, waveform analyze.Engine) map[an
 //
 // The list read is [analyze.Strategy.Enabled]'s, the same one the pipeline
 // routes on, so "uses" means exactly "will be asked for". A zero strategy
-// enables nothing and therefore asks for nothing: analyze resolves that to the
-// shipped waveform-only strategy.
+// enables nothing and therefore asks for nothing: analyze resolves that to its
+// legacy balanced strategy.
 func strategyUses(s analyze.Strategy, id analyze.TechniqueID) bool {
 	for _, entry := range s.Enabled() {
 		if entry.ID == id {

@@ -456,6 +456,46 @@ func TestWriteDatabaseFailureReportsDurableFile(t *testing.T) {
 	assertNoTemps(t, h.vault)
 }
 
+// TestWriteResolvesALanguageNameToTheVocabulary pins the one acceptance policy
+// at the vault boundary: a name ("Polish") is stored as its canonical ISO 639-1
+// and /B codes, exactly like the code it names.
+func TestWriteResolvesALanguageNameToTheVocabulary(t *testing.T) {
+	h := newHarness(t)
+	staged := h.stage(1, "Donor 2021 Polish DUB 2.mka", []byte("payload"))
+	req := baseRequest(staged)
+	req.Language = "Polish"
+	req.BaseName = "Spirited Away (2001) Polish"
+	req.SetID = h.newArchiveSet(req.Media)
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write(Polish): %v", err)
+	}
+	if entry.LanguageISO2 != "pl" || entry.LanguageISO3 != "pol" {
+		t.Errorf("entry languages = (%q, %q), want (pl, pol)", entry.LanguageISO2, entry.LanguageISO3)
+	}
+}
+
+// TestWriteRefusesLanguagesOutsideTheVocabulary is the strict write boundary:
+// an unmapped or invented language is refused, never archived as a raw code.
+func TestWriteRefusesLanguagesOutsideTheVocabulary(t *testing.T) {
+	h := newHarness(t)
+	for _, raw := range []string{"zz", "zzz", "tlh", "klingon", "unknown"} {
+		staged := h.stage(1, "donor.mka", []byte("payload"))
+		req := baseRequest(staged)
+		req.Language = raw
+		req.BaseName = "Spirited Away (2001) " + raw
+		req.SetID = h.newArchiveSet(req.Media)
+		entry, err := h.writer.Write(h.ctx, req)
+		if entry != nil || !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("Write(%q) = (%+v, %v), want (nil, ErrInvalidRequest)", raw, entry, err)
+		}
+		if _, statErr := os.Stat(staged); statErr != nil {
+			t.Errorf("Write(%q) touched the staged file: %v", raw, statErr)
+		}
+	}
+}
+
 func TestWriteRejectsBadRequestsWithoutTouchingVault(t *testing.T) {
 	h := newHarness(t)
 	staged := h.stage(1, "donor.pl.1.mka", []byte("payload"))

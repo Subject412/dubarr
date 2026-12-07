@@ -620,10 +620,11 @@ func decodeLanguageList(raw string) []string {
 	}
 	seen := make(map[string]struct{}, len(codes))
 	for _, code := range codes {
-		normalised := probe.ISO639_1(code)
-		if normalised == "" {
+		lang, ok := probe.ParseLanguage(code)
+		if !ok {
 			continue
 		}
+		normalised := lang.Code
 		if _, duplicate := seen[normalised]; duplicate {
 			continue
 		}

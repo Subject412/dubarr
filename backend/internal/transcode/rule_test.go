@@ -218,7 +218,8 @@ func TestValidateOptions(t *testing.T) {
 		{"bitrate on lossless", Rule{Then: Then{Codec: CodecFLAC, BitrateBPS: intPtr(96000)}}, "lossless"},
 		{"channels contradict layout", Rule{Then: Then{Codec: CodecOpus, Channels: intPtr(2), ChannelLayout: "5.1"}}, "contradicts"},
 		{"channels out of range", Rule{Then: Then{Codec: CodecOpus, Channels: intPtr(12)}}, "then.channels"},
-		{"bad language", Rule{When: When{LangISO2: "Polish"}, Then: Then{Codec: CodecOpus}}, "lang_iso2"},
+		{"bad language", Rule{When: When{LangISO2: "zz"}, Then: Then{Codec: CodecOpus}}, "lang_iso2"},
+		{"unknown three-letter language", Rule{When: When{LangISO2: "zzz"}, Then: Then{Codec: CodecOpus}}, "lang_iso2"},
 		{"bad codec name in list", Rule{When: When{SourceCodecs: []string{"pcm s16le"}}, Then: Then{Codec: CodecOpus}}, "codec name"},
 	}
 	for _, tc := range bad {
@@ -246,6 +247,15 @@ func TestValidateOptionsCanonicalisesAndCaps(t *testing.T) {
 	if got.When.SourceCodecs[0] != "pcm_s16le" || got.When.ChannelLayout != "5.1" || got.When.LangISO2 != "pl" ||
 		got.Then.Codec != CodecOpus || got.Then.ChannelLayout != "stereo" {
 		t.Fatalf("canonical rule = %+v", got)
+	}
+	for _, raw := range []string{"pol", "Polish"} {
+		o := Options{Rules: []Rule{{When: When{LangISO2: raw}, Then: Then{Codec: CodecOpus}}}}
+		if err := ValidateOptions(&o); err != nil {
+			t.Fatalf("ValidateOptions(lang_iso2 %q): %v", raw, err)
+		}
+		if got := o.Rules[0].When.LangISO2; got != "pl" {
+			t.Errorf("lang_iso2 %q stored as %q, want pl", raw, got)
+		}
 	}
 	empty := Options{}
 	if err := ValidateOptions(&empty); err != nil || empty.Rules == nil {

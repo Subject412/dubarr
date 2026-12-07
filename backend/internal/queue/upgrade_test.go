@@ -823,6 +823,31 @@ func TestUpgradePreviewConfirmsAnUntaggedDonorStream(t *testing.T) {
 	}
 }
 
+// TestUpgradePreviewRefusesAnUnresolvableLanguage is the same strict boundary on
+// the replacement path: the input is named in the refusal, and a spelling the
+// table knows resolves to the canonical code.
+func TestUpgradePreviewRefusesAnUnresolvableLanguage(t *testing.T) {
+	u := newUpgradeFixture(t)
+	u.probeJSON = undProbeJSON
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+
+	for _, raw := range []string{"zz", "zzz", "klingon"} {
+		rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1&language="+raw)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("preview %q = %d, body %s, want 409", raw, rec.Code, rec.Body.String())
+		}
+		if msg := errorMessage(t, rec); !strings.Contains(msg, raw) {
+			t.Errorf("error = %q, want the input %q named", msg, raw)
+		}
+	}
+
+	preview := u.preview(t, id, "1&language=Polish")
+	if preview.Language != "pl" {
+		t.Errorf("preview language = %q, want pl", preview.Language)
+	}
+}
+
 // TestUpgradeApplyRefusesWhenTheRowLeftPendingApproval proves the apply is the
 // same guarded transition as approve: a row that moved on cannot be upgraded.
 func TestUpgradeApplyRefusesWhenTheRowLeftPendingApproval(t *testing.T) {

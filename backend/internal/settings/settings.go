@@ -1531,11 +1531,11 @@ func isKnownKey(key string) bool {
 // unresolvable code is the only way that typo ever surfaces: it used to pass a
 // shape check and then match no track.
 func normaliseLanguage(raw string) (string, bool) {
-	code := probe.ISO639_1(raw)
-	if code == "" {
+	lang, ok := probe.ParseLanguage(raw)
+	if !ok {
 		return "", false
 	}
-	return code, true
+	return lang.Code, true
 }
 
 // unknownLanguageError names the offending value and the accepted forms: a bare

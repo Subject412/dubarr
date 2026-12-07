@@ -997,6 +997,39 @@ func TestApproveNamesAnUntaggedTrack(t *testing.T) {
 	}
 }
 
+// TestApproveRefusesAnUnresolvableLanguage is the strict approval boundary: a
+// language the table does not know is refused with the input named, while a
+// spelling it does know ("Polish") is stored as the canonical code.
+func TestApproveRefusesAnUnresolvableLanguage(t *testing.T) {
+	h := newHarness(t)
+	h.probeJSON = undProbeJSON
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	for _, raw := range []string{"zz", "zzz", "klingon"} {
+		rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+			`{"tracks":[{"stream_index":1,"lang_iso2":"`+raw+`"}]}`)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("approve %q = %d, want 409, body %s", raw, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), raw) {
+			t.Errorf("response %s does not name the input %q", rec.Body.String(), raw)
+		}
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"Polish"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve Polish = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, id)
+	if len(got) != 1 || got[0].LangISO2 != "pl" || !got[0].LanguageConfirmed {
+		t.Fatalf("selection = %+v, want pl confirmed", got)
+	}
+}
+
 // TestApproveRequiresConfirmationToChangeAProbedLanguage pins the other half: a
 // track whose file says pl may only be archived as en when the operator confirms
 // the override; the approval records the probed tag beside the chosen one.

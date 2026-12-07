@@ -439,7 +439,15 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		if !ok {
 			return approveConflictf("donor track %d is no longer present in the file", want.StreamIndex)
 		}
-		lang := probe.ISO639_1(want.LangISO2)
+		lang := ""
+		if raw := strings.TrimSpace(want.LangISO2); raw != "" {
+			parsed, ok := probe.ParseLanguage(raw)
+			if !ok {
+				return approveConflictf("donor track %d language %q is not recognised; choose a language from the list",
+					want.StreamIndex, raw)
+			}
+			lang = parsed.Code
+		}
 		switch {
 		case decision.Language == "" && lang == "":
 			// An untagged track must be named; there is nothing to archive as
@@ -1052,11 +1060,13 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	// with the file's own tag when the file has one; on an untagged stream it
 	// is the confirmation the replacement needs.
 	if override := strings.TrimSpace(languageOverride); override != "" {
-		code := probe.ISO639_1(override)
-		switch {
-		case code == "":
-			return upgradePreview{}, "", approveConflictf("donor track %d has no usable language", streamIndex)
-		case probed != "" && probed != code:
+		parsed, ok := probe.ParseLanguage(override)
+		if !ok {
+			return upgradePreview{}, "", approveConflictf("donor track %d language %q is not recognised; choose a language from the list",
+				streamIndex, override)
+		}
+		code := parsed.Code
+		if probed != "" && probed != code {
 			return upgradePreview{}, "", approveConflictf("donor track %d is %s, not %s; preview again", streamIndex, probed, code)
 		}
 		language = code

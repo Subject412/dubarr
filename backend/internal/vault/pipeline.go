@@ -233,9 +233,11 @@ func (w *Writer) Write(ctx context.Context, req Request) (*Entry, error) {
 	if err := validateRequest(req, media); err != nil {
 		return nil, err
 	}
-	iso2, iso3, err := normalizeLanguage(req.Language)
-	if err != nil {
-		return nil, err
+	iso2, iso3 := "", ""
+	if lang, ok := probe.ParseLanguage(req.Language); ok {
+		iso2, iso3 = lang.Code, lang.ISO2B
+	} else {
+		return nil, fmt.Errorf("%w: language %q has no ISO 639 code", ErrInvalidRequest, req.Language)
 	}
 
 	vaultDir, workDir, err := w.storagePaths(ctx)
@@ -1408,36 +1410,6 @@ func validateBaseName(base string) error {
 		}
 	}
 	return nil
-}
-
-// normalizeLanguage maps an ISO 639-1/2 language token to the filename suffix
-// (2-letter when the table knows the language) and its ISO 639-2/B code.
-func normalizeLanguage(raw string) (iso2, iso3 string, err error) {
-	token := strings.ToLower(strings.TrimSpace(raw))
-	if i := strings.IndexAny(token, "-_"); i > 0 {
-		token = token[:i]
-	}
-	if token == "" || token == "und" || token == "unknown" {
-		return "", "", fmt.Errorf("%w: language %q has no ISO 639 code", ErrInvalidRequest, raw)
-	}
-	if iso1 := probe.ISO639_1(token); iso1 != "" {
-		return iso1, probe.ISO639_2B(iso1), nil
-	}
-	// Rare languages without an ISO 639-1 code keep their 639-2/3 code as
-	// a fallback.
-	if len(token) == 3 && isAlpha(token) {
-		return token, probe.ISO639_2B(token), nil
-	}
-	return "", "", fmt.Errorf("%w: language %q has no ISO 639 code", ErrInvalidRequest, raw)
-}
-
-func isAlpha(s string) bool {
-	for _, r := range s {
-		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
-			return false
-		}
-	}
-	return s != ""
 }
 
 func variantOrDefault(v string) string {

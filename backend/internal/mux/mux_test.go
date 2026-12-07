@@ -626,8 +626,11 @@ func TestUnresolvedLanguageMuxesAsUnd(t *testing.T) {
 	var warnings []string
 	job := h.job()
 	job.TargetLangISO2 = "zz"
-	// The queued candidate is Polish; a zz job has no track to pair with it.
-	job.Candidates = nil
+	// The worker always includes the job's own target track as a candidate,
+	// queued against this same target file. That self-candidate carries the
+	// same legacy "zz" value, so ambiguity resolution must tolerate it before
+	// muxLanguage rewrites the track language as und.
+	job.Candidates = []Candidate{{TrackID: 1, LangISO2: "zz", Variant: "dubbing", TargetFilename: h.target}}
 
 	res, err := New(Dependencies{Warnf: func(format string, args ...any) {
 		warnings = append(warnings, fmt.Sprintf(format, args...))

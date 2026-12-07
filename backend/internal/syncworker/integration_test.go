@@ -475,6 +475,18 @@ func newHintLoopRig(t *testing.T) *hintLoopRig {
 		OutputMode:  settings.MuxOutputReplace,
 		ProcessMode: settings.MuxProcessManual,
 	})
+	// The seeded section is now Maximum accuracy, which builds a real MFCC
+	// engine beside the injected waveform one; its second opinion would answer
+	// the low-confidence reports these tests script. Their subject is the hint
+	// loop, not the shipped default, so pin the balanced/off section the fake
+	// engine was written against (the same pin U2 gives the slicer harnesses).
+	balanced, err := json.Marshal(settings.StrategyOptions(settings.Preset(analyze.PresetBalanced)))
+	if err != nil {
+		t.Fatalf("marshal balanced strategy: %v", err)
+	}
+	if err := ss.Set(context.Background(), settings.KeySyncStrategy, balanced); err != nil {
+		t.Fatalf("set balanced strategy: %v", err)
+	}
 
 	work := filepath.Join(dir, "work")
 	media := filepath.Join(dir, "library")

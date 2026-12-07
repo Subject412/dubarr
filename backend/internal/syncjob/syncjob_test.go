@@ -923,13 +923,12 @@ func TestAnalysisPolicyDropsAnUnknownTechniqueOnly(t *testing.T) {
 }
 
 // TestAnalysisPolicySeededStrategyIsTheDefault: on a fresh install the seeded
-// section reaches the config unchanged, which is what keeps 0.5.0's offsets
-// identical to 0.4.0's.
+// shipped default reaches the config unchanged.
 func TestAnalysisPolicySeededStrategyIsTheDefault(t *testing.T) {
 	f := newFixture(t)
 	_, cfg, _, _ := f.svc.analysisPolicy(context.Background())
-	if !reflect.DeepEqual(cfg.Strategy, analyze.DefaultStrategy()) {
-		t.Fatalf("seeded cfg.Strategy = %+v, want %+v", cfg.Strategy, analyze.DefaultStrategy())
+	if want := settings.Preset(analyze.PresetMaximumAccuracy); !reflect.DeepEqual(cfg.Strategy, want) {
+		t.Fatalf("seeded cfg.Strategy = %+v, want %+v", cfg.Strategy, want)
 	}
 }
 

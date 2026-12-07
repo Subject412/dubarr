@@ -41,6 +41,30 @@ const SETTINGS = {
   'security.options': {
     allow_force_tag_override: false,
   },
+  // One technique step, so each authored `sync.strategy` key renders exactly
+  // one tip. The shipped two-step default is settings-strategy's subject; here
+  // it would duplicate those tips and make the derived count a floor.
+  'sync.strategy': {
+    preset: 'balanced',
+    techniques: [
+      {
+        id: 'waveform',
+        enabled: true,
+        when: 'always',
+        min_confidence: 0.1,
+        min_match_z: 5,
+        z_gate: true,
+      },
+    ],
+    piecewise: {
+      enabled: false,
+      step_sec: 45,
+      window_sec: 60,
+      split_penalty_ms: 250,
+      min_segment_sec: 120,
+      max_segments: 12,
+    },
+  },
   // `separate` keeps the dependent Mux output folder in the form, so every
   // authored help entry has a control to document.
   'mux.options': { output_mode: 'separate' },

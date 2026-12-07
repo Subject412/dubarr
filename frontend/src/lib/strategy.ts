@@ -41,12 +41,14 @@ export function presetLabel(preset: string): string {
 }
 
 /**
- * The label where a starting point is being *chosen*: Balanced is the shipped
- * default, so the picker says so. A report summary has no default to mark, which
- * is why the plain table stays the report's vocabulary.
+ * The label where a starting point is being *chosen*: Maximum accuracy is the
+ * shipped default, so the picker says so. A report summary has no default to
+ * mark, which is why the plain table stays the report's vocabulary.
  */
 export function presetChoiceLabel(preset: SyncPreset): string {
-  return preset === 'balanced' ? `${PRESET_LABELS[preset]} (default)` : PRESET_LABELS[preset]
+  return preset === 'maximum_accuracy'
+    ? `${PRESET_LABELS[preset]} (default)`
+    : PRESET_LABELS[preset]
 }
 
 /**

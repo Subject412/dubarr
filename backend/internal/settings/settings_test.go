@@ -2963,13 +2963,20 @@ func TestSetRejectsUnknownLowpassFilter(t *testing.T) {
 // DEFAULT_SETTINGS['sync.strategy'] must match it, and a change here is a
 // migration, not a refactor.
 //
-// #84 added the `piecewise` block to the same section, off at the documented
-// numbers: the feature is opt-in (D5), and the numbers are written out because
-// the section is the document the operator edits — the UI has to be served the
-// values it would be editing. That is why the block is always present here and
-// absent from a report while it is off (analyze.Strategy omits it at the shipped
-// values; settings.StrategyOptions always writes it).
-const defaultStrategyJSON = `{"preset":"balanced","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true}],"piecewise":{"enabled":false,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
+// A fresh install seeds the `maximum_accuracy` preset: waveform on every
+// checkpoint, then MFCC as a second opinion where the waveform answer was weak.
+// #84 keeps the `piecewise` block in the same section, still off at the
+// documented numbers (D5); those numbers are written out because the section is
+// the document the operator edits — the UI has to be served the values it would
+// be editing. That is why the block is always present here and absent from a
+// report while it is off (analyze.Strategy omits it at the shipped values;
+// settings.StrategyOptions always writes it).
+const defaultStrategyJSON = `{"preset":"maximum_accuracy","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true},{"id":"mfcc","enabled":true,"when":"below_confidence","min_confidence":0.15,"min_match_z":0,"z_gate":false}],"piecewise":{"enabled":false,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
+
+// balancedStrategyJSON is the section a pre-change install stored: the
+// `balanced` preset with segmentation off, which was the shipped default before
+// a fresh install moved to `maximum_accuracy`.
+const balancedStrategyJSON = `{"preset":"balanced","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true}],"piecewise":{"enabled":false,"step_sec":45,"window_sec":60,"split_penalty_ms":250,"min_segment_sec":120,"max_segments":12}}`
 
 func TestKnownKeysIncludesSyncStrategy(t *testing.T) {
 	if KeySyncStrategy != "sync.strategy" {
@@ -2986,9 +2993,11 @@ func TestKnownKeysIncludesSyncStrategy(t *testing.T) {
 	}
 }
 
-// TestSyncStrategyDefaultsAreTheBalancedList pins the shipped section and the
-// D4 guarantee behind it: one waveform entry, on every checkpoint.
-func TestSyncStrategyDefaultsAreTheBalancedList(t *testing.T) {
+// TestSyncStrategyDefaultsAreTheMaximumAccuracyList pins the shipped section:
+// the `maximum_accuracy` preset — waveform on every checkpoint, then MFCC where
+// that answer was weak. This is what a fresh database is seeded with and what
+// the SPA's DEFAULT_SETTINGS must match.
+func TestSyncStrategyDefaultsAreTheMaximumAccuracyList(t *testing.T) {
 	defaults := Defaults(t.TempDir())
 	raw, ok := defaults[KeySyncStrategy]
 	if !ok {
@@ -3003,18 +3012,27 @@ func TestSyncStrategyDefaultsAreTheBalancedList(t *testing.T) {
 	}
 
 	strategy := decode[StrategyOptions](t, blob)
-	if strategy.Preset != analyze.PresetBalanced {
-		t.Fatalf("preset = %q, want %q", strategy.Preset, analyze.PresetBalanced)
+	if strategy.Preset != analyze.PresetMaximumAccuracy {
+		t.Fatalf("preset = %q, want %q", strategy.Preset, analyze.PresetMaximumAccuracy)
 	}
-	if len(strategy.Techniques) != 1 {
-		t.Fatalf("techniques = %+v, want exactly one", strategy.Techniques)
+	if len(strategy.Techniques) != 2 {
+		t.Fatalf("techniques = %+v, want exactly two", strategy.Techniques)
 	}
-	entry := strategy.Techniques[0]
-	if entry.ID != analyze.TechniqueWaveform || !entry.Enabled || entry.When != analyze.WhenAlways {
-		t.Fatalf("shipped entry = %+v, want waveform/always/enabled", entry)
+	first := strategy.Techniques[0]
+	if first.ID != analyze.TechniqueWaveform || !first.Enabled || first.When != analyze.WhenAlways {
+		t.Fatalf("shipped first entry = %+v, want waveform/always/enabled", first)
 	}
-	if entry.MinConfidence != 0.10 || entry.MinMatchZ != 5.0 || !entry.ZGate {
-		t.Fatalf("shipped thresholds = %v/%v/%v, want 0.10/5.0/true", entry.MinConfidence, entry.MinMatchZ, entry.ZGate)
+	if first.MinConfidence != 0.10 || first.MinMatchZ != 5.0 || !first.ZGate {
+		t.Fatalf("shipped waveform thresholds = %v/%v/%v, want 0.10/5.0/true",
+			first.MinConfidence, first.MinMatchZ, first.ZGate)
+	}
+	second := strategy.Techniques[1]
+	if second.ID != analyze.TechniqueMFCC || !second.Enabled || second.When != analyze.WhenBelowConfidence {
+		t.Fatalf("shipped second entry = %+v, want mfcc/below_confidence/enabled", second)
+	}
+	if second.MinConfidence != 0.15 || second.MinMatchZ != 0 || second.ZGate {
+		t.Fatalf("shipped mfcc thresholds = %v/%v/%v, want 0.15/0/false",
+			second.MinConfidence, second.MinMatchZ, second.ZGate)
 	}
 	// The piecewise block is written at the documented numbers and switched off:
 	// a fresh install measures six points and writes 0.4.0's report (D5).
@@ -3026,9 +3044,105 @@ func TestSyncStrategyDefaultsAreTheBalancedList(t *testing.T) {
 	}
 }
 
+// TestFreshInstallSeedsMaximumAccuracy: an empty database is seeded with the
+// maximum-accuracy section, which is what the settings API serves and the SPA
+// shows selected.
+func TestFreshInstallSeedsMaximumAccuracy(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+
+	raw := mustGet(t, s, ctx, KeySyncStrategy)
+	if string(raw) != defaultStrategyJSON {
+		t.Fatalf("seeded %s =\n %s\nwant\n %s", KeySyncStrategy, raw, defaultStrategyJSON)
+	}
+	if got := decode[StrategyOptions](t, raw); got.Preset != analyze.PresetMaximumAccuracy {
+		t.Fatalf("seeded preset = %q, want %q", got.Preset, analyze.PresetMaximumAccuracy)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if string(all[KeySyncStrategy]) != defaultStrategyJSON {
+		t.Fatalf("All() serves %s = %s, want %s", KeySyncStrategy, all[KeySyncStrategy], defaultStrategyJSON)
+	}
+}
+
+// TestSeedKeepsASavedStrategyByteForByte is the "new installs only" guarantee:
+// a stored strategy is never rewritten, and it keeps its own reading even when
+// it is a section the shipped default no longer is.
+func TestSeedKeepsASavedStrategyByteForByte(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	const saved = balancedStrategyJSON
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value) VALUES (?, ?)`, KeySyncStrategy, saved); err != nil {
+		t.Fatalf("insert saved %s: %v", KeySyncStrategy, err)
+	}
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+
+	var stored string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key = ?`, KeySyncStrategy).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != saved {
+		t.Fatalf("Seed rewrote the saved row:\n got %s\nwant %s", stored, saved)
+	}
+	served := decode[StrategyOptions](t, mustGet(t, s, ctx, KeySyncStrategy))
+	if served.Preset != analyze.PresetBalanced {
+		t.Fatalf("served preset = %q, want the saved %q", served.Preset, analyze.PresetBalanced)
+	}
+	if served.Piecewise.Enabled {
+		t.Fatal("the saved section came back with segmentation on")
+	}
+}
+
+// TestSeedGivesAnExistingInstallTheLegacyStrategy: a database that already
+// carries operator data is not a new install, so it must not start segmenting
+// or add a second matcher. With no stored strategy row it is seeded the legacy
+// balanced/off section instead.
+func TestSeedGivesAnExistingInstallTheLegacyStrategy(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	// Any durable operator row makes hasExistingInstall true; a stored
+	// watch.options section is enough and is itself left alone.
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value) VALUES (?, ?)`, KeyWatchOptions,
+		`{"scan_interval_sec":60,"stability_check_interval_sec":4,"process_mode":"automatic"}`); err != nil {
+		t.Fatalf("insert existing section: %v", err)
+	}
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+
+	served := decode[StrategyOptions](t, mustGet(t, s, ctx, KeySyncStrategy))
+	if served.Preset != analyze.PresetBalanced {
+		t.Fatalf("seeded preset = %q, want %q for an existing install",
+			served.Preset, analyze.PresetBalanced)
+	}
+	if len(served.Techniques) != 1 || served.Techniques[0].ID != analyze.TechniqueWaveform {
+		t.Fatalf("seeded techniques = %+v, want the legacy waveform-only list", served.Techniques)
+	}
+	if got, want := served.Piecewise, analyze.DefaultPiecewisePolicy(); got != want {
+		t.Fatalf("seeded piecewise = %+v, want the documented default %+v", got, want)
+	}
+	if served.Piecewise.Enabled {
+		t.Fatal("an upgrade with no stored strategy was seeded with segmentation on")
+	}
+}
+
 // TestSyncStrategyAbsentSectionMaterialises: a row written before 0.5.0 carries
 // neither key. Reading it must serve the whole default list, never
 // `"techniques": null` — a pipeline with nothing to run is not a setting.
+//
+// The reading stays the legacy balanced/off section. The maximum-accuracy
+// default is seeded on a fresh database, never materialised for an old row.
 func TestSyncStrategyAbsentSectionMaterialises(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
@@ -3341,6 +3455,21 @@ func TestDefaultStrategyMatchesTheSPADefault(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the SPA's %s = %+v, want the Go default %+v", KeySyncStrategy, got, want)
 	}
+	// Field equality is not the whole contract: the two copies are the same
+	// document. Compacting both and comparing the bytes also pins the key order
+	// and the number spelling, so the SPA literal cannot drift formatting-wise
+	// while still decoding to the same struct.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		t.Fatalf("compact the SPA's %s: %v (%s)", KeySyncStrategy, err, raw)
+	}
+	wantJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal the Go default: %v", err)
+	}
+	if built, served := compact.String(), string(wantJSON); built != served {
+		t.Fatalf("the SPA's literal is not byte-identical to the Go default:\n SPA %s\n Go  %s", built, served)
+	}
 	if err := analyze.Strategy(got).Validate(); err != nil {
 		t.Fatalf("the SPA's %s fails the Go validation: %v", KeySyncStrategy, err)
 	}
@@ -3612,7 +3741,8 @@ func TestSyncStrategyPiecewiseRoundTrip(t *testing.T) {
 // TestSyncStrategyAbsentPiecewiseMaterialises: a row written before #84 has no
 // `piecewise` key. Nothing is invented beyond the documented default, and the
 // section is stored with the numbers written out — which is what D1 means by
-// "no migration".
+// "no migration". The new install default is seeded, not materialised for old
+// rows, so the absent block still reads off.
 func TestSyncStrategyAbsentPiecewiseMaterialises(t *testing.T) {
 	blob := `{"preset":"balanced","techniques":[` +
 		`{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5,"z_gate":true}]}`

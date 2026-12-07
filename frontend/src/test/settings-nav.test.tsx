@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { Route, Routes, useLocation } from 'react-router-dom'
+import { useEffect } from 'react'
+import { Route, Routes, useLocation, useNavigationType } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppShell } from '../components/AppShell'
 import { SETTINGS_SECTIONS, settingsSectionId } from '../lib/settings-sections'
@@ -98,8 +99,9 @@ function mockFetch(): ReturnType<typeof vi.fn> {
 function renderShell(route = '/settings') {
   return renderWithProviders(
     <Routes>
-      <Route element={<AppShell />}>
+      <Route element={<><AppShell /><NavigationTypeProbe /></>}>
         <Route path="/settings" element={<><SettingsPage /><LocationProbe /></>} />
+        <Route path="/vault" element={<p>library page</p>} />
         <Route path="/library" element={<p>library page</p>} />
       </Route>
     </Routes>,
@@ -123,8 +125,27 @@ function LocationProbe() {
   )
 }
 
+/**
+ * Every navigation type the router reports, in order. `useNavigationType` is
+ * the router's own signal ('POP' | 'PUSH' | 'REPLACE'), so a section click can
+ * be proven to replace rather than push without poking at `window.history`,
+ * which the jsdom MemoryRouter does not model.
+ */
+const navigationTypes: string[] = []
+
+function NavigationTypeProbe() {
+  const navigationType = useNavigationType()
+  useEffect(() => {
+    if (navigationTypes[navigationTypes.length - 1] !== navigationType) {
+      navigationTypes.push(navigationType)
+    }
+  }, [navigationType])
+  return null
+}
+
 beforeEach(() => {
   FakeIntersectionObserver.instances = []
+  navigationTypes.length = 0
   vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver)
   Element.prototype.scrollIntoView = vi.fn()
 })
@@ -385,6 +406,63 @@ describe('settings submenu (issue #13)', () => {
         'page',
       )
     })
+  })
+})
+
+describe('section navigation replaces history (#330)', () => {
+  // A category click is a move within one page. Pushing a history entry per
+  // click makes Back walk through every category instead of leaving Settings,
+  // which is the acceptance failure (#330 U1: "browser history does not grow").
+  it('replaces the history entry when a submenu category is clicked', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    expect(navigationTypes).toEqual(['POP'])
+
+    await user.click(within(submenu()).getByRole('link', { name: 'Mux options' }))
+
+    await waitFor(() => {
+      expect(navigationTypes).toEqual(['POP', 'REPLACE'])
+    })
+    expect(screen.getByTestId('settings-location')).toHaveTextContent(
+      '/settings?section=mux.options',
+    )
+  })
+
+  it('replaces the history entry when a mobile chip category is clicked', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const chips = screen.getByRole('navigation', { name: 'Settings categories' })
+    expect(navigationTypes).toEqual(['POP'])
+    await user.click(within(chips).getByRole('link', { name: 'Watch options' }))
+
+    await waitFor(() => {
+      expect(navigationTypes).toEqual(['POP', 'REPLACE'])
+    })
+    expect(screen.getByTestId('settings-location')).toHaveTextContent(
+      '/settings?section=watch.options',
+    )
+  })
+
+  // The `replace` is scoped to section links: leaving Settings still pushes, so
+  // Back returns to the page the operator was reading.
+  it('still pushes for the primary navigation', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    // The desktop sidebar and the narrow-screen row both render the link.
+    const [desktopLibrary] = screen.getAllByRole('link', { name: 'Library' })
+    await user.click(desktopLibrary)
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(navigationTypes).toEqual(['POP', 'PUSH'])
   })
 })
 

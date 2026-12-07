@@ -16,6 +16,7 @@ import {
 } from '../lib/hooks'
 import { createdLabel } from '../lib/vault'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
+import { ConfirmDialog } from '../components/ConfirmDialog'
 import { TrackGroups } from '../components/vault/TrackGroups'
 
 /** "1 file" / "41 files" — the count is always read out with its noun. */
@@ -382,6 +383,19 @@ export function VaultPage() {
   const [applyFailure, setApplyFailure] = useState<Failure | null>(null)
   const [confirming, setConfirming] = useState(false)
   const [done, setDone] = useState('')
+  // The Refresh button is the operator's: a background invalidation refetches
+  // the listing behind it, but only a click owns its disabled state and label.
+  const [refreshing, setRefreshing] = useState(false)
+
+  const refreshVault = async () => {
+    if (refreshing) return
+    setRefreshing(true)
+    try {
+      await vault.refetch()
+    } finally {
+      setRefreshing(false)
+    }
+  }
 
   const items = vault.data?.items ?? []
   // A failed background refetch keeps react-query's cached answer, so each read
@@ -465,37 +479,62 @@ export function VaultPage() {
   }
 
   const root = plan ? commonRoot(plan.files.map((file) => file.destination)) : ''
+  // The Apply item names the short reason while it is disabled; the long
+  // sentence stays in the card body when the card is visible.
+  const applyMenuLabel = apply.isPending
+    ? 'Moving files…'
+    : !plan
+      ? 'Apply changes (preview first)'
+      : plan.conflicts.length > 0
+        ? 'Apply changes (fix conflicts first)'
+        : planId === undefined
+          ? 'Apply changes (preview again)'
+          : plan.impact.renamed === 0 && rewrittenPaths === 0
+            ? 'Apply changes (nothing to do)'
+            : applyLabel
+  const menuItems = [
+    {
+      id: 'preview',
+      label: preview.isPending ? 'Previewing…' : 'Preview changes',
+      disabled: preview.isPending,
+      onSelect: runPreview,
+    },
+    {
+      id: 'apply',
+      label: applyMenuLabel,
+      disabled: Boolean(blockedReason) || apply.isPending,
+      onSelect: () => setConfirming(true),
+    },
+  ]
 
   return (
     <div>
       <PageHeader
         title="Library"
         description="Immutable .mka tracks archived from approved donor releases. Read-only: every track is written once and never modified here."
-        actions={
-          <>
-            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} tracks</Badge>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void vault.refetch()}
-              disabled={vault.isFetching}
-            >
-              {vault.isFetching ? 'Refreshing…' : 'Refresh'}
-            </Button>
-          </>
-        }
-      />
-
-      <Card
-        title="Reorganise the vault"
-        description="Preview the names your patterns in Settings → Vault naming would give every track, then apply the whole plan at once. A preview writes nothing; an apply either moves every file or none."
-        actions={
-          <Button size="sm" onClick={runPreview} disabled={preview.isPending}>
-            {preview.isPending ? 'Previewing…' : 'Preview changes'}
+        status={{
+          label: `${items.length} tracks`,
+          tone: items.length > 0 ? 'accent' : 'neutral',
+        }}
+        primaryAction={
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void refreshVault()}
+            disabled={refreshing}
+          >
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </Button>
         }
-      >
-        <div className="space-y-4">
+        menu={{ label: 'More vault actions', items: menuItems }}
+      />
+
+      {(plan || previewFailure || applyFailure || done || preview.isPending) && (
+        <Card
+          title="Reorganise the vault"
+          description="Preview the names your patterns in Settings → Vault naming would give every track, then apply the whole plan at once. A preview writes nothing; an apply either moves every file or none."
+        >
+          <div className="space-y-4">
           {previewFailure && <Alert>{previewFailure.message}</Alert>}
           {done && <Alert tone="success">{done}</Alert>}
 
@@ -516,12 +555,18 @@ export function VaultPage() {
             </div>
           )}
 
-          {!plan && !previewFailure && (
-            <p className="text-sm text-zinc-500">
-              Press Preview changes to see, file by file, what would move. Nothing is touched until
-              you apply that plan.
-            </p>
-          )}
+          {preview.isPending && !plan && <Spinner label="Previewing…" />}
+
+          {!plan &&
+            !previewFailure &&
+            !applyFailure &&
+            !done &&
+            !preview.isPending && (
+              <p className="text-sm text-zinc-500">
+                Open the vault menu (…) and choose Preview changes to see, file by file, what would
+                move. Nothing is touched until you apply that plan.
+              </p>
+            )}
 
           {plan && (
             <>
@@ -660,10 +705,7 @@ export function VaultPage() {
             </>
           )}
 
-          <div className="flex flex-wrap items-center gap-3 border-t border-ink-800 pt-4">
-            <Button onClick={() => setConfirming(true)} disabled={Boolean(blockedReason) || apply.isPending}>
-              {apply.isPending ? 'Moving files…' : applyLabel}
-            </Button>
+          <div className="border-t border-ink-800 pt-4">
             {blockedReason ? (
               <p className="text-xs text-zinc-500">{blockedReason}</p>
             ) : (
@@ -674,43 +716,35 @@ export function VaultPage() {
               )
             )}
           </div>
-
-          {confirming && plan && (
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="vault-apply-title"
-              className="space-y-3 rounded-lg border border-amber-700/60 bg-amber-950/30 px-4 py-3"
-            >
-              <h3 id="vault-apply-title" className="text-sm font-semibold text-zinc-100">
-                Apply{' '}
-                {plan.impact.renamed > 0
-                  ? countRenames(plan.impact.renamed)
-                  : countRewrites(rewrittenPaths)}
-                ?
-              </h3>
-              <p className="text-sm text-zinc-300">
-                {plan.impact.renamed > 0
-                  ? `${countFiles(plan.impact.renamed)} will move inside ${root}.`
-                  : `${rewrittenPaths} stored ${
-                      rewrittenPaths === 1 ? 'path' : 'paths'
-                    } will be rewritten relative to ${root || 'the vault'}.`}{' '}
-                No file contents change and nothing outside the Audio Vault is touched.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button onClick={applyPlan} disabled={apply.isPending}>
-                  {plan.impact.renamed > 0
-                    ? `Yes, move ${countFiles(plan.impact.renamed)}`
-                    : 'Yes, rewrite the stored paths'}
-                </Button>
-                <Button variant="secondary" onClick={() => setConfirming(false)}>
-                  Cancel
-                </Button>
-              </div>
-            </div>
-          )}
         </div>
       </Card>
+      )}
+
+      <ConfirmDialog
+        open={confirming && plan !== null}
+        title={`Apply ${
+          plan && plan.impact.renamed > 0
+            ? countRenames(plan.impact.renamed)
+            : countRewrites(rewrittenPaths)
+        }?`}
+        description={
+          plan
+            ? plan.impact.renamed > 0
+              ? `${countFiles(plan.impact.renamed)} will move inside ${root}. No file contents change and nothing outside the Audio Vault is touched.`
+              : `${rewrittenPaths} stored ${
+                  rewrittenPaths === 1 ? 'path' : 'paths'
+                } will be rewritten relative to ${root || 'the vault'}. No file contents change and nothing outside the Audio Vault is touched.`
+            : undefined
+        }
+        confirmLabel={
+          plan && plan.impact.renamed > 0
+            ? `Yes, move ${countFiles(plan.impact.renamed)}`
+            : 'Yes, rewrite the stored paths'
+        }
+        onConfirm={applyPlan}
+        onCancel={() => setConfirming(false)}
+        busy={apply.isPending}
+      />
 
       {(needsOrganise > 0 || noArrTarget > 0 || outsideMediaRoots > 0) && (
         <div

@@ -1191,6 +1191,33 @@ export type VaultOrganiseRunsResponse = {
 }
 
 /**
+ * One recorded event in a track's history (#325), newest first. The kind is the
+ * closed vocabulary `archived` | `organised` | `replaced` | `muxed`; the UI
+ * labels it and never renders the server's prose as the whole sentence.
+ */
+export type VaultTrackHistoryEvent = {
+  kind: string
+  id: number
+  /** Normalised `YYYY-MM-DD HH:MM:SS`; empty sorts last. */
+  at: string
+  status: string
+  path?: string
+  related_path?: string
+  actor?: string
+  reason?: string
+  donor?: string
+  old_sha256?: string
+  new_sha256?: string
+  ref_id: number
+}
+
+/** GET /api/vault/tracks/{id}/history: the events and whether more exist. */
+export type VaultTrackHistoryResponse = {
+  items: VaultTrackHistoryEvent[]
+  truncated: boolean
+}
+
+/**
  * Public status of GET /api/sync/jobs. `held` means the approval is recorded and
  * the job exists but waits for its target to become eligible (#48) — it is not
  * running, not finished and not broken. `cancelled` is a withdrawn approval; the
@@ -2025,6 +2052,14 @@ export const api = {
   /** Audit history, newest first. Reads the database only, so it survives a restart. */
   vaultOrganiseRuns: (limit = 50) =>
     request<VaultOrganiseRunsResponse>(`/api/vault/organise/runs?limit=${limit}`),
+  /**
+   * One archived track's recorded history (#325). `limit` is omitted by the
+   * modal so the server's default (100, capped at 200) applies.
+   */
+  vaultTrackHistory: (id: number, limit?: number) =>
+    request<VaultTrackHistoryResponse>(
+      `/api/vault/tracks/${id}/history${limit === undefined ? '' : `?limit=${limit}`}`,
+    ),
   syncJobs: (status?: SyncJobStatus) =>
     request<SyncJobsResponse>(
       `/api/sync/jobs${status ? `?status=${encodeURIComponent(status)}` : ''}`,

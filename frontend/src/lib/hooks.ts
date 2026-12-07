@@ -56,6 +56,7 @@ import {
   type VaultResponse,
   type VaultSetAnomaliesResponse,
   type VaultSetsResponse,
+  type VaultTrackHistoryResponse,
   type WatchFileAssignment,
   type WatchFilesResponse,
 } from './api'
@@ -83,6 +84,8 @@ export const queryKeys = {
   vaultSets: ['vault', 'sets'] as const,
   vaultSetAnomalies: ['vault', 'sets', 'anomalies'] as const,
   organiseRuns: ['vault', 'organise', 'runs'] as const,
+  /** One track's history; under `['vault']` so an apply invalidation covers it. */
+  vaultTrackHistory: (id: number) => ['vault', 'tracks', id, 'history'] as const,
   syncJobs: ['sync', 'jobs'] as const,
   /**
    * One job list, keyed by its status filter. The bare `syncJobs` key stays the
@@ -338,6 +341,22 @@ export function useVaultSetAnomalies(): UseQueryResult<VaultSetAnomaliesResponse
     queryKey: queryKeys.vaultSetAnomalies,
     queryFn: api.vaultSetAnomalies,
     staleTime: 10_000,
+  })
+}
+
+/**
+ * One archived track's recorded events (#325), newest first. Disabled while no
+ * track is selected, so one modal open is one request; a failure is the modal's
+ * own error state rather than a retried background read.
+ */
+export function useVaultTrackHistory(
+  id: number | null,
+): UseQueryResult<VaultTrackHistoryResponse> {
+  return useQuery({
+    queryKey: queryKeys.vaultTrackHistory(id ?? 0),
+    queryFn: () => api.vaultTrackHistory(id as number),
+    enabled: id !== null,
+    retry: false,
   })
 }
 

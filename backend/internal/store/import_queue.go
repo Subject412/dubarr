@@ -634,8 +634,7 @@ type ImportCandidateSummary struct {
 	DismissedAt string
 	// Stage is the in-flight extraction stage (migration 0021; the ImportStage
 	// vocabulary). Empty outside an extracting attempt, or for a row approved
-	// before the column existed. A requeued row keeps the withdrawn attempt's
-	// value until the next approval resets it.
+	// before the column existed.
 	Stage string
 	// StartedAt is when the current claim started, stored as the schema's
 	// DATETIME text; empty for a row that has never been claimed. It survives a
@@ -861,8 +860,10 @@ func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 	// A requeued row has no approval, so it also has no whole-set upgrade
 	// intent: clear both durable approval columns as well as the badge. Leaving
 	// them behind would make the next approval inherit a set and a
-	// retire_missing choice the operator never made.
-	set := "replace_set_id = NULL, retire_unsupplied = 0"
+	// retire_missing choice the operator never made. The withdrawn attempt's
+	// progress columns are cleared too: stage/started_at describe one attempt,
+	// and a pending row must never be served with an in-flight stage.
+	set := "replace_set_id = NULL, retire_unsupplied = 0, stage = NULL, started_at = NULL"
 	setArgs := []any(nil)
 	docSet, docArgs, err := encodeWithoutJSONMember(id, raw, autoAcceptedJSONKey)
 	if err != nil {

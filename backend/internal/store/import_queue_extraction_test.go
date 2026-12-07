@@ -503,14 +503,22 @@ func TestRejectImportCandidate(t *testing.T) {
 }
 
 func TestRequeueImportCandidate(t *testing.T) {
-	t.Run("extracting is requeued", func(t *testing.T) {
+	t.Run("extracting is requeued and its progress cleared", func(t *testing.T) {
 		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
 		id := ids["/w/donor.mkv"]
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET stage = ?, started_at = '2026-01-02 03:04:05' WHERE id = ?`,
+			string(ImportStageWritingVault), id); err != nil {
+			t.Fatalf("seed progress: %v", err)
+		}
 		if err := s.RequeueImportCandidate(ctx, id); err != nil {
 			t.Fatalf("RequeueImportCandidate: %v", err)
 		}
 		if status, _ := queueRow(t, s, ctx, id); status != string(ImportPendingApproval) {
 			t.Fatalf("status = %q, want %q", status, ImportPendingApproval)
+		}
+		if stage, startedAt := progressRow(t, s, ctx, id); stage != "" || startedAt != "" {
+			t.Errorf("progress = %q/%q after requeue, want both cleared", stage, startedAt)
 		}
 	})
 

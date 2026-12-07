@@ -59,8 +59,7 @@ type WatchFileCandidate struct {
 	Status string `json:"status"`
 	// Stage is the in-flight extraction stage (store.ImportStage); empty
 	// outside an extracting attempt and for a legacy row approved before the
-	// column existed. A requeued row carries the withdrawn attempt's value
-	// until the next approval resets it. It is progress only, never a state.
+	// column existed. It is progress only, never a state.
 	Stage string `json:"stage,omitempty"`
 	// StartedAt is when the current extraction claim started, RFC 3339 UTC;
 	// empty when unknown, so the page can show elapsed time or omit it.
@@ -124,9 +123,10 @@ type WatchFileItem struct {
 	Candidate  *WatchFileCandidate `json:"candidate"`
 }
 
-// WatchFilesResponse is the disk-driven donor listing. Configured is false when
-// storage.paths.watch_dir is blank; ScanError is a human sentence for a
-// configured-but-unreadable root or a per-file warning, PolicyError is a human
+// WatchFilesResponse is the donor listing: the watch folder's disk walk plus the
+// in-flight and undismissed-failed rows still owned by the queue. Configured is
+// false when storage.paths.watch_dir is blank; ScanError is a human sentence for
+// a configured-but-unreadable root or a per-file warning, PolicyError is a human
 // sentence for an unreadable languages policy (the listing falls back to the
 // shipped defaults). Neither ever makes the request fail.
 type WatchFilesResponse struct {

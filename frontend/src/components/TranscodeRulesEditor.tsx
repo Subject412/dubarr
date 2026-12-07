@@ -1,5 +1,6 @@
 import type { AudioOptions, TranscodeCodec, TranscodeRule } from '../lib/api'
 import { settingsHelp } from '../lib/settings-help'
+import { LanguageCombobox } from './LanguageCombobox'
 import {
   Badge,
   Button,
@@ -271,13 +272,20 @@ export function TranscodeRulesEditor({
                   onChange={(sample_rate) => updateWhen(index, { sample_rate })}
                   help={settingsHelp('audio.options', 'when_sample_rate')}
                 />
-                <TextField
+                <Field
                   label={`Rule ${n} language code`}
-                  value={rule.when.lang_iso2 ?? ''}
-                  onChange={(lang_iso2) => updateWhen(index, { lang_iso2 })}
-                  placeholder="pl"
                   help={settingsHelp('audio.options', 'when_lang_iso2')}
-                />
+                >
+                  <LanguageCombobox
+                    value={rule.when.lang_iso2 ?? ''}
+                    onChange={(lang_iso2) =>
+                      updateWhen(index, { lang_iso2: lang_iso2 === '' ? undefined : lang_iso2 })
+                    }
+                    ariaLabel={`Rule ${n} language code`}
+                    placeholder="Any language"
+                    allowClear
+                  />
+                </Field>
                 <TextField
                   label={`Rule ${n} variant`}
                   value={rule.when.variant ?? ''}

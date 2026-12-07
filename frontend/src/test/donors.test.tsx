@@ -651,6 +651,17 @@ const ambiguousIdentify = {
   kinds: ['radarr', 'sonarr'],
 }
 
+/** A slice of the probe vocabulary, sorted by display name as the API serves it. */
+const LANGUAGE_VOCABULARY = {
+  languages: [
+    { code: 'en', name: 'English' },
+    { code: 'fr', name: 'French' },
+    { code: 'de', name: 'German' },
+    { code: 'pl', name: 'Polish' },
+    { code: 'es', name: 'Spanish' },
+  ],
+}
+
 function settingsBody(mode?: 'manual' | 'automatic') {
   return {
     settings: {
@@ -679,6 +690,8 @@ type DonorsFetchOptions = {
   filesRefreshStatus?: number
   /** The approve route's answer; a 409 is the server's language refusal. */
   approve?: { body: unknown; status?: number }
+  /** The language vocabulary `GET /api/languages` serves; a status models a failed read. */
+  languages?: { body?: unknown; status?: number }
   settings?: Record<string, unknown>
   settingsStatus?: number
   putStatus?: number
@@ -760,6 +773,12 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
               ? options.filesAfterRequeue
               : listed),
       })
+    }
+    if (url.includes('/api/languages')) {
+      return jsonResponse(
+        options.languages?.body ?? LANGUAGE_VOCABULARY,
+        options.languages?.status ?? 200,
+      )
     }
     if (url.includes('/api/settings') && isMethod(init, 'GET')) {
       return jsonResponse(settings, options.settingsStatus ?? 200)
@@ -2021,8 +2040,9 @@ describe('process mode switch', () => {
 })
 
 describe('donor track language assignment (#197)', () => {
-  it('names an untagged track, offers the row’s languages, and shuts Approve until one is picked', async () => {
+  it('opens the vocabulary for an untagged track and keeps Approve shut until one is picked', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [untaggedFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-21')
@@ -2030,13 +2050,16 @@ describe('donor track language assignment (#197)', () => {
     expect(within(track).getByText('Choose a language')).toBeInTheDocument()
     const input = within(track).getByLabelText('Language for track 1')
     expect(input).toHaveValue('')
-    // The suggestions are the row's own target/vault languages, not a list the
-    // page invented.
-    expect(
-      Array.from(row.querySelectorAll('datalist option')).map((option) =>
-        option.getAttribute('value'),
-      ),
-    ).toEqual(['en'])
+
+    await user.click(input)
+    const list = await screen.findByRole('listbox', { name: 'Language for track 1' })
+    // The list is the full vocabulary, not the row's own target/vault languages.
+    expect(within(list).getByRole('option', { name: 'Polish (pl)' })).toBeInTheDocument()
+    expect(within(list).getByRole('option', { name: 'English (en)' })).toBeInTheDocument()
+    // The popup is portalled out of the card/table, so no overflow can clip it.
+    expect(list.parentElement).toBe(document.body)
+    expect(track.contains(list)).toBe(false)
+    expect(row.querySelector('datalist')).toBeNull()
     expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
   })
 
@@ -2047,7 +2070,9 @@ describe('donor track language assignment (#197)', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-21')
-    await user.type(within(row).getByLabelText('Language for track 1'), 'pl')
+    const track = within(row).getByTestId('donor-track-1')
+    await user.click(within(track).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
 
     await waitFor(() =>
       expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
@@ -2069,6 +2094,27 @@ describe('donor track language assignment (#197)', () => {
     })
   })
 
+  it('shows a vocabulary failure beside the language control without blocking the row', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [untaggedFile], languages: { status: 500 } }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const track = within(row).getByTestId('donor-track-1')
+    expect(await within(track).findByTestId('language-combobox-error')).toHaveTextContent(
+      'Could not load languages.',
+    )
+    // Only the language control is blocked; the listing and the row still render.
+    expect(within(track).getByRole('combobox', { name: 'Language for track 1' })).toHaveAttribute(
+      'aria-invalid',
+      'true',
+    )
+    expect(within(row).getByTestId('donor-track-1')).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+  })
+
   it('keeps a tagged track read-only until a change is confirmed, and cancels without a change', async () => {
     const fetchMock = donorsFetch({ files: [readyFile] })
     vi.stubGlobal('fetch', fetchMock)
@@ -2088,10 +2134,11 @@ describe('donor track language assignment (#197)', () => {
     await user.click(within(track).getByRole('button', { name: 'Change language' }))
     await user.click(within(track).getByRole('button', { name: 'Confirm change' }))
     const input = within(track).getByLabelText('Language for track 1')
-    expect(input).toHaveValue('pl')
+    expect(input).toHaveValue('Polish (pl)')
 
-    await user.clear(input)
-    await user.type(input, 'en')
+    // A change is a vocabulary pick, never typed text.
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'English (en)' }))
     await user.click(within(row).getByRole('button', { name: 'Approve' }))
 
     await waitFor(() => {

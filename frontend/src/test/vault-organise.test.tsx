@@ -88,9 +88,20 @@ const CONFLICTED_PLAN = {
   ],
 }
 
+/** A clean plan the server will not accept for apply: no plan_id was issued. */
+const NO_PLAN_ID = { ...CLEAN_PLAN, plan_id: undefined, expires_at: undefined }
+
+/** A valid plan whose impact is empty, so there is nothing to do. */
+const NOTHING_TO_DO = {
+  ...CLEAN_PLAN,
+  files: [],
+  titles: [],
+  impact: { ...CLEAN_PLAN.impact, renamed: 0, unchanged: 2, rewritten_paths: 0 },
+}
+
 type Handlers = {
   preview?: () => Response
-  apply?: () => Response
+  apply?: () => Response | Promise<Response>
   runs?: () => Response
 }
 
@@ -118,16 +129,22 @@ function mockOrganise(handlers: Handlers = {}) {
   return fetchMock
 }
 
+async function openVaultMenu(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole('button', { name: 'More vault actions' }))
+  return screen.findByRole('menu', { name: 'More vault actions' })
+}
+
 async function runPreview(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole('button', { name: 'Preview changes' }))
+  const menu = await openVaultMenu(user)
+  await user.click(within(menu).getByRole('menuitem', { name: 'Preview changes' }))
   // The table only exists after the preview response lands.
   await screen.findByRole('table', { name: 'Planned renames' })
 }
 
 /** Preview, open the confirmation and press the apply button inside it. */
 async function confirmApply(user: ReturnType<typeof userEvent.setup>, label: RegExp) {
-  const apply = await screen.findByRole('button', { name: /^Apply/ })
-  await user.click(apply)
+  const menu = await openVaultMenu(user)
+  await user.click(within(menu).getByRole('menuitem', { name: /^Apply/ }))
   const dialog = await screen.findByRole('dialog')
   await user.click(within(dialog).getByRole('button', { name: label }))
 }
@@ -139,7 +156,11 @@ describe('vault organise preview and apply (#47)', () => {
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
     // Apply is inert until a preview exists.
-    expect(await screen.findByRole('button', { name: 'Apply changes' })).toBeDisabled()
+    const menu = await openVaultMenu(user)
+    expect(
+      within(menu).getByRole('menuitem', { name: 'Apply changes (preview first)' }),
+    ).toBeDisabled()
+    await user.keyboard('{Escape}')
 
     await runPreview(user)
 
@@ -156,11 +177,39 @@ describe('vault organise preview and apply (#47)', () => {
     expect(screen.getByText(/Tracks 7, 8/)).toBeInTheDocument()
 
     // The spec forbids applying a conflicted plan: no plan_id is sent.
-    const apply = screen.getByRole('button', { name: /^Apply/ })
-    expect(apply).toBeDisabled()
+    const conflictMenu = await openVaultMenu(user)
+    expect(
+      within(conflictMenu).getByRole('menuitem', { name: 'Apply changes (fix conflicts first)' }),
+    ).toBeDisabled()
     expect(
       screen.getByText('Fix the conflicts above first. Nothing can be applied while a name is unusable.'),
     ).toBeInTheDocument()
+  })
+
+  it('names preview again when the preview has no plan_id', async () => {
+    const user = userEvent.setup()
+    mockOrganise({ preview: () => jsonResponse(NO_PLAN_ID) })
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    await runPreview(user)
+    const menu = await openVaultMenu(user)
+    expect(
+      within(menu).getByRole('menuitem', { name: 'Apply changes (preview again)' }),
+    ).toBeDisabled()
+  })
+
+  it('names nothing to do when the plan changes nothing', async () => {
+    const user = userEvent.setup()
+    mockOrganise({ preview: () => jsonResponse(NOTHING_TO_DO) })
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const previewMenu = await openVaultMenu(user)
+    await user.click(within(previewMenu).getByRole('menuitem', { name: 'Preview changes' }))
+    await screen.findByText(/will move and/)
+    const menu = await openVaultMenu(user)
+    expect(
+      within(menu).getByRole('menuitem', { name: 'Apply changes (nothing to do)' }),
+    ).toBeDisabled()
   })
 
   it('applies the previewed plan by plan_id after a confirmation that repeats the count', async () => {
@@ -173,7 +222,9 @@ describe('vault organise preview and apply (#47)', () => {
     // Nothing moves on a preview alone.
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/organise/apply'))).toBe(false)
 
-    const apply = await screen.findByRole('button', { name: 'Apply 1 rename' })
+    const apply = within(await openVaultMenu(user)).getByRole('menuitem', {
+      name: 'Apply 1 rename',
+    })
     expect(apply).toBeEnabled()
     await user.click(apply)
 
@@ -192,6 +243,46 @@ describe('vault organise preview and apply (#47)', () => {
     expect(await screen.findByText(/Done: 1 file moved/)).toBeInTheDocument()
   })
 
+  it('shows Moving files… while an apply is in flight and restores the apply label after it settles', async () => {
+    const user = userEvent.setup()
+    let release = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    mockOrganise({
+      apply: async () => {
+        await gate
+        return jsonResponse(
+          { code: 'jobs_running', count: 1, error: 'a sync job is analysing or muxing right now' },
+          409,
+        )
+      },
+    })
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    await runPreview(user)
+    const menu = await openVaultMenu(user)
+    await user.click(within(menu).getByRole('menuitem', { name: 'Apply 1 rename' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Yes, move 1 file' }))
+
+    // Cancel closes the dialog without cancelling the request, so the menu's
+    // progress label is observable while the apply is still in flight.
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    const busyMenu = await openVaultMenu(user)
+    const busy = within(busyMenu).getByRole('menuitem', { name: 'Moving files…' })
+    expect(busy).toBeDisabled()
+
+    release()
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('menu', { name: 'More vault actions' })).getByRole('menuitem', {
+          name: 'Apply 1 rename',
+        }),
+      ).toBeEnabled(),
+    )
+  })
+
   it('asks for a fresh preview when the vault changed since the preview', async () => {
     const user = userEvent.setup()
     mockOrganise({
@@ -207,7 +298,10 @@ describe('vault organise preview and apply (#47)', () => {
       await screen.findByText(/The vault changed since the preview\. Preview again/i),
     ).toBeInTheDocument()
     // The stale plan is dropped: applying again needs a new preview.
-    expect(screen.getByRole('button', { name: 'Apply changes' })).toBeDisabled()
+    const menu = await openVaultMenu(user)
+    expect(
+      within(menu).getByRole('menuitem', { name: 'Apply changes (preview first)' }),
+    ).toBeDisabled()
   })
 
   it('explains a muxing job instead of a bare 409', async () => {

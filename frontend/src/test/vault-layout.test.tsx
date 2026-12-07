@@ -213,7 +213,9 @@ describe('vault arr layout (P4)', () => {
     mockVault()
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    await user.click(await screen.findByRole('button', { name: 'Preview changes' }))
+    await user.click(await screen.findByRole('button', { name: 'More vault actions' }))
+    const actions = await screen.findByRole('menu', { name: 'More vault actions' })
+    await user.click(within(actions).getByRole('menuitem', { name: 'Preview changes' }))
     await screen.findByRole('table', { name: 'Planned renames' })
 
     // The folder-level move is grouped by title, with the folder line.
@@ -246,6 +248,8 @@ describe('vault arr layout (P4)', () => {
     expect(within(warnings).getByText(/11, 12/)).toBeInTheDocument()
 
     // The single move makes the plan applicable.
-    expect(screen.getByRole('button', { name: 'Apply 1 rename' })).toBeEnabled()
+    await user.click(await screen.findByRole('button', { name: 'More vault actions' }))
+    const applyMenu = await screen.findByRole('menu', { name: 'More vault actions' })
+    expect(within(applyMenu).getByRole('menuitem', { name: 'Apply 1 rename' })).toBeEnabled()
   })
 })

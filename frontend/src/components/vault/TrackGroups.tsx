@@ -4,11 +4,13 @@ import {
   attentionLabel,
   createdLabel,
   groupVaultTracks,
+  mediaHeading,
   setStateTone,
   type VaultGroup,
   type VaultSetGroup,
 } from '../../lib/vault'
-import { Badge } from '../ui'
+import { Badge, Button } from '../ui'
+import { TrackHistoryModal } from './TrackHistoryModal'
 
 /** Human bytes; an unknown size (null on the wire) is an em dash, not "0 B". */
 function formatBytes(bytes: number | null): string {
@@ -22,14 +24,6 @@ function formatBytes(bytes: number | null): string {
     unit += 1
   }
   return `${value.toFixed(1)} ${units[unit]}`
-}
-
-function mediaHeading(item: VaultItem): string {
-  if (item.season_number != null && item.episode_number != null) {
-    const pad = (n: number) => String(n).padStart(2, '0')
-    return `S${pad(item.season_number)}E${pad(item.episode_number)}`
-  }
-  return item.media_type === 'movie' ? 'Movie' : 'Episode'
 }
 
 /**
@@ -47,7 +41,15 @@ function attentionReason(state: string | undefined): string {
   return (state ? ATTENTION_REASON[state] : undefined) ?? 'This track needs attention.'
 }
 
-function TrackRow({ item, attentionColumn }: { item: VaultItem; attentionColumn: boolean }) {
+function TrackRow({
+  item,
+  attentionColumn,
+  onHistory,
+}: {
+  item: VaultItem
+  attentionColumn: boolean
+  onHistory: (item: VaultItem) => void
+}) {
   const label = attentionLabel(item.location_state)
   const storedPath = item.path ?? ''
   return (
@@ -108,6 +110,17 @@ function TrackRow({ item, attentionColumn }: { item: VaultItem; attentionColumn:
           )}
         </td>
       )}
+      <td className="whitespace-nowrap px-4 py-3 align-top">
+        <Button
+          variant="ghost"
+          size="sm"
+          data-testid={`history-${item.id}`}
+          aria-label={`History for ${item.filename}`}
+          onClick={() => onHistory(item)}
+        >
+          History
+        </Button>
+      </td>
     </tr>
   )
 }
@@ -176,7 +189,13 @@ function SetHeaderRow({
   )
 }
 
-function TrackGroup({ group }: { group: VaultGroup }) {
+function TrackGroup({
+  group,
+  onHistory,
+}: {
+  group: VaultGroup
+  onHistory: (item: VaultItem) => void
+}) {
   const [open, setOpen] = useState(false)
   const bodyID = useId()
   // The attention column exists only for a group that has something to say, so
@@ -185,7 +204,7 @@ function TrackGroup({ group }: { group: VaultGroup }) {
     (item) => attentionLabel(item.location_state) !== null,
   )
   const count = group.items.length
-  const columns = attentionColumn ? 7 : 6
+  const columns = attentionColumn ? 8 : 7
   return (
     <section
       data-testid={`vault-group-${group.folder === '' ? 'root' : group.folder}`}
@@ -256,6 +275,7 @@ function TrackGroup({ group }: { group: VaultGroup }) {
                 {attentionColumn && (
                   <th scope="col" className="px-4 py-3 font-medium">Attention</th>
                 )}
+                <th scope="col" className="px-4 py-3 font-medium">History</th>
               </tr>
             </thead>
             <tbody>
@@ -266,6 +286,7 @@ function TrackGroup({ group }: { group: VaultGroup }) {
                   folder={group.folder}
                   columns={columns}
                   attentionColumn={attentionColumn}
+                  onHistory={onHistory}
                 />
               ))}
             </tbody>
@@ -282,17 +303,24 @@ function SetTableRows({
   folder,
   columns,
   attentionColumn,
+  onHistory,
 }: {
   set: VaultSetGroup
   folder: string
   columns: number
   attentionColumn: boolean
+  onHistory: (item: VaultItem) => void
 }) {
   return (
     <>
       <SetHeaderRow group={set} folder={folder} columns={columns} />
       {set.items.map((item) => (
-        <TrackRow key={item.id} item={item} attentionColumn={attentionColumn} />
+        <TrackRow
+          key={item.id}
+          item={item}
+          attentionColumn={attentionColumn}
+          onHistory={onHistory}
+        />
       ))}
     </>
   )
@@ -307,11 +335,13 @@ function SetTableRows({
  */
 export function TrackGroups({ items, sets }: { items: VaultItem[]; sets?: VaultSetItem[] }) {
   const groups = groupVaultTracks(items, sets)
+  const [historyTrack, setHistoryTrack] = useState<VaultItem | null>(null)
   return (
     <div className="space-y-3">
       {groups.map((group) => (
-        <TrackGroup key={group.folder} group={group} />
+        <TrackGroup key={group.folder} group={group} onHistory={setHistoryTrack} />
       ))}
+      <TrackHistoryModal item={historyTrack} onClose={() => setHistoryTrack(null)} />
     </div>
   )
 }

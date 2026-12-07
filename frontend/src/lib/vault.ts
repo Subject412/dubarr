@@ -232,3 +232,12 @@ function rollUp(items: VaultItem[]): VaultGroupAttention[] {
 export function createdLabel(created: string): string {
   return created.replace('T', ' ').replace(/\.\d+Z?$/, '')
 }
+
+/** `S01E02` for an episode, the media kind otherwise. */
+export function mediaHeading(item: VaultItem): string {
+  if (item.season_number != null && item.episode_number != null) {
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `S${pad(item.season_number)}E${pad(item.episode_number)}`
+  }
+  return item.media_type === 'movie' ? 'Movie' : 'Episode'
+}

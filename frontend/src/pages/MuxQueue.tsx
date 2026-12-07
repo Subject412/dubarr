@@ -279,12 +279,15 @@ function MuxQueueRow({
 
   return (
     <li className="py-3" data-testid={`mux-row-${item.id}`}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium text-zinc-200">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <p
+            className="truncate text-sm font-medium text-zinc-200"
+            title={mediaLabel(item)}
+          >
             {mediaLabel(item)}
           </p>
-          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+          <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
             <span data-testid={`mux-language-${item.id}`}>{languageLabel(item)}</span>
             <span data-testid={`mux-offset-${item.id}`} className="font-mono">
               {signedMs(item.calculated_offset_ms)}
@@ -297,7 +300,7 @@ function MuxQueueRow({
             )}
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center justify-end gap-1.5">
           {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
           <Badge tone={state.tone}>{stateLabel}</Badge>
           {item.state === 'ready_for_review' && item.hint_count > 0 ? (

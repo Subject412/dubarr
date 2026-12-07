@@ -2195,3 +2195,36 @@ describe('donor refresh is user-initiated (#307)', () => {
     expect(await screen.findByText(/Could not load the donor queue/)).toBeInTheDocument()
   })
 })
+
+describe('donor badge column (#331)', () => {
+  const longFilename =
+    'An Extremely Long Watch Folder Filename That Would Push The Badge Off The Row If It Could 2026 2160p HDR.mkv'
+  const longFile = {
+    ...readyFile,
+    path: `/watch/${longFilename}`,
+    filename: longFilename,
+  }
+
+  it('truncates a long watch filename with the full value on hover and keeps the badge in a fixed column', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [longFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const filename = within(row).getByText(longFilename)
+    expect(filename).toHaveAttribute('title', longFilename)
+    expect(filename).toHaveClass('truncate')
+
+    const watchLine = filename.closest('p')
+    expect(watchLine).toHaveClass('flex', 'min-w-0')
+    expect(within(watchLine as HTMLElement).getByText('watch file')).toHaveClass('shrink-0')
+
+    // The state pill lives in a shrink-0 column, independent of the filename.
+    const column = within(row).getByTestId('donor-state').closest('.shrink-0')
+    expect(column).not.toBeNull()
+    expect(column).toHaveClass('justify-end')
+
+    const header = row.querySelector('.flex.items-start')
+    expect(header).not.toHaveClass('flex-wrap')
+    expect(row.querySelector('.min-w-0.flex-1')).not.toBeNull()
+  })
+})

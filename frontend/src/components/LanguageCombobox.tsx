@@ -274,10 +274,10 @@ export function LanguageCombobox({
         role="combobox"
         aria-label={ariaLabel}
         aria-describedby={describedBy}
-        aria-expanded={open}
+        aria-expanded={open && !failed}
         aria-controls={listId}
         aria-autocomplete="list"
-        aria-activedescendant={open ? optionId(boundedActive) : undefined}
+        aria-activedescendant={open && options.length > 0 ? optionId(boundedActive) : undefined}
         aria-invalid={failed || undefined}
         autoComplete="off"
         disabled={disabled}

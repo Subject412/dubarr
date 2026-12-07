@@ -69,6 +69,31 @@ function TwoControls() {
 
 const selected = () => screen.getByTestId('selected').textContent
 
+/** A DOMRect for stubbing the input's measured position. */
+function rect({
+  top,
+  bottom,
+  left = 100,
+  width = 200,
+}: {
+  top: number
+  bottom: number
+  left?: number
+  width?: number
+}): DOMRect {
+  return {
+    x: left,
+    y: top,
+    width,
+    height: bottom - top,
+    top,
+    right: left + width,
+    bottom,
+    left,
+    toJSON: () => ({}),
+  } as DOMRect
+}
+
 describe('LanguageCombobox (#322)', () => {
   it('opens the API vocabulary on click and shows each code with its display name', async () => {
     const fetchMock = languagesFetch()
@@ -90,8 +115,7 @@ describe('LanguageCombobox (#322)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('portals the list to document.body so a clipped card cannot hide it', async () => {
-    vi.stubGlobal('fetch', languagesFetch())
+  it('portals the list to document.body so a clipped card cannot hide it', async () => {    vi.stubGlobal('fetch', languagesFetch())
     const user = userEvent.setup()
     renderWithProviders(<Harness />)
 
@@ -100,6 +124,43 @@ describe('LanguageCombobox (#322)', () => {
 
     expect(list.parentElement).toBe(document.body)
     expect(screen.getByTestId('language-combobox')).not.toContainElement(list)
+  })
+
+  it('flips above a near-bottom input and re-anchors on scroll', async () => {
+    vi.stubGlobal('fetch', languagesFetch())
+    const user = userEvent.setup()
+    renderWithProviders(<Harness />)
+
+    const input = screen.getByRole('combobox', { name: 'Language' })
+    const bounds = vi
+      .spyOn(input, 'getBoundingClientRect')
+      .mockReturnValue(rect({ top: 700, bottom: 724 }))
+    await user.click(input)
+    const list = await screen.findByRole('listbox', { name: 'Language' })
+
+    // Little room below (32px) and 688px above: flip, and clamp horizontally.
+    expect(list.style.position).toBe('fixed')
+    expect(list.style.top).toBe('')
+    expect(list.style.bottom).toBe('72px')
+    expect(list.style.left).toBe('100px')
+
+    bounds.mockReturnValue(rect({ top: 650, bottom: 674 }))
+    fireEvent.scroll(window)
+    await waitFor(() => expect(list.style.bottom).toBe('122px'))
+  })
+
+  it('keeps focus on the input after choosing an option', async () => {
+    vi.stubGlobal('fetch', languagesFetch())
+    const user = userEvent.setup()
+    renderWithProviders(<Harness />)
+
+    const input = screen.getByRole('combobox', { name: 'Language' })
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+
+    expect(input).toHaveFocus()
+    expect(input).toHaveValue('Polish (pl)')
+    expect(selected()).toBe('pl')
   })
 
   it('loads the vocabulary once for two controls on the same page', async () => {
@@ -233,6 +294,7 @@ describe('LanguageCombobox (#322)', () => {
     await user.type(input, 'zz')
 
     expect(screen.getByText('No matching language')).toBeInTheDocument()
+    expect(input).not.toHaveAttribute('aria-activedescendant')
     await user.keyboard('{Enter}')
     expect(selected()).toBe('pl')
 
@@ -303,10 +365,13 @@ describe('LanguageCombobox (#322)', () => {
 
     const error = await screen.findByTestId('language-combobox-error')
     expect(error).toHaveTextContent('Could not load languages.')
-    expect(screen.getByRole('combobox', { name: 'Language' })).toHaveAttribute(
-      'aria-invalid',
-      'true',
-    )
+    const combobox = screen.getByRole('combobox', { name: 'Language' })
+    expect(combobox).toHaveAttribute('aria-invalid', 'true')
+
+    // A suppressed list must not claim to be expanded.
+    await user.click(combobox)
+    expect(combobox).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))

@@ -146,12 +146,7 @@ func (t *Transcoder) TrimCopy(ctx context.Context, req TrimRequest) (TrimResult,
 		"-map", "0:a:0", "-vn", "-sn", "-dn",
 		"-map_metadata", "0",
 	}
-	if lang := strings.ToLower(strings.TrimSpace(req.LangISO2)); lang != "" {
-		args = append(args, "-metadata:s:a:0", "language="+lang)
-	}
-	if title := strings.TrimSpace(req.Title); title != "" {
-		args = append(args, "-metadata:s:a:0", "title="+title)
-	}
+	args = streamMetadataArgs(args, "", req.LangISO2, req.Title)
 	args = append(args,
 		"-c", "copy",
 		"-t", seconds(float64(req.CutMS)/1000),

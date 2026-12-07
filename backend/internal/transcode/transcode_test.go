@@ -219,6 +219,72 @@ func TestBuildArgsUnchangedWithoutTrim(t *testing.T) {
 	}
 }
 
+// streamTagValues collects the stream metadata the argv asks ffmpeg to write,
+// so a test can assert the tag without depending on where in the argv it sits.
+func streamTagValues(args []string, key string) []string {
+	var out []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "-metadata:s:a:0" {
+			continue
+		}
+		if v, ok := strings.CutPrefix(args[i+1], key+"="); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// TestBuildArgsPrefersTheISO639TwoLetterTag pins the ingest path's tag: when
+// the caller resolved the ISO 639-2/B code it is what the stream carries, and
+// LangISO2 stays the fallback so the rule/mux argv does not change.
+func TestBuildArgsPrefersTheISO639TwoLetterTag(t *testing.T) {
+	plan := Plan{Codec: CodecOpus, BitrateBPS: 160000, Channels: 2, ChannelLayout: "stereo"}
+	args, err := BuildArgs(Request{
+		Input: "/work/in.mka", Output: "/work/out.mka", Plan: plan,
+		LangISO3: "pol", LangISO2: "pl", Title: "Polish",
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs: %v", err)
+	}
+	if got := streamTagValues(args, "language"); len(got) != 1 || got[0] != "pol" {
+		t.Fatalf("language tags = %v, want [pol] (argv %v)", got, args)
+	}
+	if got := streamTagValues(args, "title"); len(got) != 1 || got[0] != "Polish" {
+		t.Fatalf("title tags = %v, want [Polish] (argv %v)", got, args)
+	}
+
+	fallback, err := BuildArgs(Request{
+		Input: "/work/in.mka", Output: "/work/out.mka", Plan: plan,
+		LangISO2: "pl", Title: "Polish",
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs without ISO3: %v", err)
+	}
+	if got := streamTagValues(fallback, "language"); len(got) != 1 || got[0] != "pl" {
+		t.Fatalf("fallback language tags = %v, want [pl]", got)
+	}
+}
+
+// TestBuildSegmentedArgsPrefersTheISO639TwoLetterTag: the piecewise render
+// shares the metadata helper, so the archived tag is the same either way.
+func TestBuildSegmentedArgsPrefersTheISO639TwoLetterTag(t *testing.T) {
+	args, err := BuildSegmentedArgs(Request{
+		Input: "/work/dub.mka", Output: "/work/audio.transcoded.mka",
+		Plan:     Plan{Codec: CodecFLAC, ChannelLayout: "stereo", SampleRate: 48000},
+		Segments: segmentedPair(),
+		LangISO3: "pol", LangISO2: "pl", Title: "Polish",
+	})
+	if err != nil {
+		t.Fatalf("BuildSegmentedArgs: %v", err)
+	}
+	if got := streamTagValues(args, "language"); len(got) != 1 || got[0] != "pol" {
+		t.Fatalf("language tags = %v, want [pol] (argv %v)", got, args)
+	}
+	if got := streamTagValues(args, "title"); len(got) != 1 || got[0] != "Polish" {
+		t.Fatalf("title tags = %v, want [Polish] (argv %v)", got, args)
+	}
+}
+
 func TestTranscodeTrimsInOnePass(t *testing.T) {
 	requireTools(t)
 	dir := t.TempDir()

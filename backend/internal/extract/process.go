@@ -151,6 +151,17 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		}
 	}
 
+	// The language is resolved here, once per selected track, because it is
+	// what both the archived stream's tag/title and the row are written from
+	// (the donor filename is never read for it). A token outside the
+	// vocabulary writes no tag: selectTracks refuses such an approval, and the
+	// vault writer refuses the row, so nothing is guessed into the container.
+	for i := range tracks {
+		if lang, ok := probe.ParseLanguage(tracks[i].Language); ok {
+			tracks[i].Lang = lang
+		}
+	}
+
 	// Measure the selected streams' own packet timelines before any extraction
 	// argv so the reference is the track, not the container. A failed pass is a
 	// degraded measurement, never a row failure: the metadata tiers take over.
@@ -199,7 +210,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		sourceCodec, sourceChannels := "", 0
 		if compress && tracks[i].Role == store.TrackRoleReference {
 			sourceCodec, sourceChannels = pre.Codec, pre.Channels
-			if err := w.encodeReference(ctx, out, pre, tracks[i].Language); err != nil {
+			if err := w.encodeReference(ctx, out, pre, tracks[i].Lang); err != nil {
 				return nil, err
 			}
 			w.prober.Invalidate(out)
@@ -258,7 +269,7 @@ func (w *Worker) vaultOptions(ctx context.Context) (settings.VaultOptions, error
 // encodeReference encodes the staged lossless file once to Opus and renames it
 // over the staged name. The temp file lives beside it in the job staging dir
 // and is removed on failure, so the two representations never coexist.
-func (w *Worker) encodeReference(ctx context.Context, staged string, pre probe.AudioTrack, lang string) error {
+func (w *Worker) encodeReference(ctx context.Context, staged string, pre probe.AudioTrack, lang probe.Language) error {
 	plan := transcode.Plan{
 		Codec:         transcode.CodecOpus,
 		BitrateBPS:    96000,
@@ -272,7 +283,9 @@ func (w *Worker) encodeReference(ctx context.Context, staged string, pre probe.A
 		Output:         tmp,
 		Plan:           plan,
 		SourceChannels: pre.Channels,
-		LangISO2:       lang,
+		LangISO3:       lang.ISO2B,
+		LangISO2:       lang.Code,
+		Title:          lang.Name,
 	}
 	if _, err := w.transcoder.Transcode(ctx, req); err != nil {
 		w.removeReferenceTemp(tmp)
@@ -378,7 +391,7 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 		return nil, nil, fmt.Errorf("extract: mkvextract %s: %w: %s", donor, err, firstLine(outp))
 	}
 	for i := range outputs {
-		if _, err := w.wrapMatroska(ctx, raws[i], outputs[i]); err != nil {
+		if _, err := w.wrapMatroska(ctx, raws[i], outputs[i], tracks[i].Lang); err != nil {
 			return nil, nil, err
 		}
 		if err := os.Remove(raws[i]); err != nil {
@@ -391,9 +404,11 @@ func (w *Worker) extractMatroska(ctx context.Context, donor, jobDir, base string
 // wrapMatroska republishes an extracted elementary stream as a real Matroska
 // container. It is a copy operation: -c copy preserves the donor's codec,
 // channel count, sample rate and packet timeline, so no audio is re-encoded.
-// src and dst both live in the job staging directory; only dst reaches the vault
+// The language and title tags are written from the selected track's parsed
+// language, so the archived stream states what the vault row records. src and
+// dst both live in the job staging directory; only dst reaches the vault
 // writer, and the final rename makes it appear atomically (ADR-0029).
-func (w *Worker) wrapMatroska(ctx context.Context, src, dst string) (string, error) {
+func (w *Worker) wrapMatroska(ctx context.Context, src, dst string, lang probe.Language) (string, error) {
 	bin, err := w.ffmpegBinary()
 	if err != nil {
 		return "", err
@@ -402,8 +417,10 @@ func (w *Worker) wrapMatroska(ctx context.Context, src, dst string) (string, err
 	// container extension; -f matroska makes the muxer explicit for the partial
 	// name, which does not end in .mka.
 	partial := dst + ".partial"
-	outp, err := w.run(ctx, bin, "-nostdin", "-y", "-i", src,
-		"-map", "0:a:0", "-c", "copy", "-f", "matroska", partial)
+	args := []string{"-nostdin", "-y", "-i", src, "-map", "0:a:0", "-c", "copy"}
+	args = append(args, archiveMetadataArgs(lang)...)
+	args = append(args, "-f", "matroska", partial)
+	outp, err := w.run(ctx, bin, args...)
 	if err != nil {
 		if rmErr := os.Remove(partial); rmErr != nil && !os.IsNotExist(rmErr) {
 			w.debugf("extract: remove partial %s: %v", partial, rmErr)
@@ -414,6 +431,27 @@ func (w *Worker) wrapMatroska(ctx context.Context, src, dst string) (string, err
 		return "", fmt.Errorf("extract: publish wrapped track %s: %w", dst, err)
 	}
 	return dst, nil
+}
+
+// archiveMetadataArgs is the stream tag pair every archive path writes: the
+// ISO 639-2/B language code and the language's display name as the title. The
+// caller has already resolved the language through probe.ParseLanguage, so an
+// unmapped token can never reach the container.
+//
+// A zero language still states language=und: the ffmpeg path is a stream copy,
+// so an unset tag would silently inherit the donor's own language — exactly the
+// guess the archive path forbids. "und" states the language is undetermined,
+// and no title is invented for it.
+func archiveMetadataArgs(lang probe.Language) []string {
+	code := lang.ISO2B
+	if code == "" {
+		code = "und"
+	}
+	args := []string{"-metadata:s:a:0", "language=" + code}
+	if lang.Name != "" {
+		args = append(args, "-metadata:s:a:0", "title="+lang.Name)
+	}
+	return args
 }
 
 // extractWithFFmpeg copies each selected audio stream out of a non-Matroska
@@ -432,7 +470,11 @@ func (w *Worker) extractWithFFmpeg(ctx context.Context, donor, jobDir, base stri
 	durations := make([]time.Duration, 0, len(tracks))
 	for _, track := range tracks {
 		out := stagedTrackPath(jobDir, base, track)
-		args := []string{"-nostdin", "-i", donor, "-map", fmt.Sprintf("0:%d", track.Track.Index), "-c", "copy", out}
+		args := []string{"-nostdin", "-i", donor, "-map", fmt.Sprintf("0:%d", track.Track.Index), "-c", "copy"}
+		// The stream copy keeps the donor's language tag when it has one, so
+		// the archive tag is set explicitly from the selected language.
+		args = append(args, archiveMetadataArgs(track.Lang)...)
+		args = append(args, out)
 		if outp, err := w.run(ctx, bin, args...); err != nil {
 			return nil, nil, fmt.Errorf("extract: ffmpeg %s: %w: %s", donor, err, firstLine(outp))
 		}
@@ -486,6 +528,10 @@ func ChannelLayout(track probe.AudioTrack) string {
 type selectedTrack struct {
 	Track    probe.AudioTrack
 	Language string
+	// Lang is Language resolved through probe.ParseLanguage once per job. The
+	// archived stream's language tag and title and the vault row are all
+	// written from it, so they cannot disagree.
+	Lang probe.Language
 	// Role is the archived role the approval recorded (ADR-0031). A legacy
 	// approval without the JSON field reads as archival here, so nothing
 	// downstream has to guess.

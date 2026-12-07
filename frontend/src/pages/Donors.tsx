@@ -1535,7 +1535,7 @@ export function DonorsPage() {
 
       <ProcessModeSwitch
         section="watch.options"
-        ariaLabel="Process mode"
+        label="Auto-approve"
         notice="Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual."
       />
 

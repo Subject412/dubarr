@@ -799,32 +799,36 @@ describe('Mux Queue review rows (#253)', () => {
 })
 
 describe('Mux Queue process mode', () => {
-  it('defaults to Manual, saves mux.options.process_mode and explains Automatic', async () => {
+  it('defaults to Off, saves mux.options.process_mode and explains On', async () => {
     const user = userEvent.setup()
     const { fetchMock, putBodies } = muxFetch()
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<MuxQueuePage />)
 
-    const manual = await screen.findByRole('button', { name: 'manual' })
-    expect(manual).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    )
-    expect(screen.queryByTestId('process-mode-notice')).toBeNull()
-
-    await user.click(screen.getByRole('button', { name: 'automatic' }))
-
-    expect(await screen.findByTestId('process-mode-notice')).toHaveTextContent(
+    const off = await screen.findByRole('button', { name: 'Off' })
+    await waitFor(() => expect(off).toBeEnabled())
+    expect(off).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'false')
+    // The sentence is always in the accessibility tree, describing the group.
+    expect(screen.getByTestId('process-mode-notice')).toHaveTextContent(
       'Automatic analyses and muxes each job as soon as it is approved. Manual waits for Start sync.',
     )
+    expect(screen.getByRole('group', { name: 'Auto-mux' })).toHaveAttribute(
+      'aria-describedby',
+      'help-auto-mux',
+    )
+
+    await user.click(screen.getByRole('button', { name: 'On' }))
+
     expect(putBodies.at(-1)?.['mux.options']).toMatchObject({
       output_mode: 'replace',
       process_mode: 'automatic',
     })
-    expect(screen.getByRole('button', { name: 'automatic' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      ),
     )
   })
 })

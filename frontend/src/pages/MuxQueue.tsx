@@ -416,7 +416,7 @@ export function MuxQueuePage() {
 
       <ProcessModeSwitch
         section="mux.options"
-        ariaLabel="Process mode"
+        label="Auto-mux"
         notice="Automatic analyses and muxes each job as soon as it is approved. Manual waits for Start sync."
       />
 

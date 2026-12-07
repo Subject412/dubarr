@@ -1,14 +1,31 @@
 import { cn } from '../lib/cn'
 import { DEFAULT_SETTINGS } from '../lib/defaults'
+import { helpIdFor } from '../lib/help-id'
 import { useSaveSettings, useSettings } from '../lib/hooks'
-import { Card } from './ui'
+import { SegmentedControl, type SegmentedOption } from './SegmentedControl'
+import { InfoTip } from './ui'
 
 /** A settings section that stores a Manual/Automatic process mode. */
 export type ProcessModeSection = 'watch.options' | 'mux.options'
 
+export type ProcessModeSwitchProps = {
+  section: ProcessModeSection
+  /** Visible label and accessible name: “Auto-approve” or “Auto-mux”. */
+  label: string
+  /** Explanation shown by the info button and wired via aria-describedby. */
+  notice: string
+  className?: string
+}
+
 type ProcessMode = 'manual' | 'automatic'
 
 type ProcessModeSectionValue = { process_mode?: ProcessMode }
+
+/** The segment labels name the effect: Off is Manual, On is Automatic. */
+const OPTIONS: readonly SegmentedOption<ProcessMode>[] = [
+  { value: 'manual', label: 'Off' },
+  { value: 'automatic', label: 'On' },
+]
 
 /** The stored section, or the shipped default when the payload omits the mode. */
 function defaultMode(section: ProcessModeSection): ProcessMode {
@@ -18,21 +35,16 @@ function defaultMode(section: ProcessModeSection): ProcessMode {
 /**
  * The Manual/Automatic posture for one settings section. Reads the stored value
  * (Manual when the legacy payload omits it), saves the complete section because
- * the settings decoder is strict, and renders the caller's `notice` when
- * Automatic is showing. `ariaLabel` names the toggle group.
+ * the settings decoder is strict, and keeps the caller's `notice` in the
+ * accessibility tree as the control's description. `label` names the control
+ * and the info button.
  */
 export function ProcessModeSwitch({
   section,
-  ariaLabel,
+  label,
   notice,
-}: {
-  /** The settings key to write, e.g. `watch.options`. */
-  section: ProcessModeSection
-  /** The toggle group's accessible name. */
-  ariaLabel: string
-  /** The sentence under the switch while Automatic is showing. */
-  notice: string
-}) {
+  className,
+}: ProcessModeSwitchProps) {
   const settings = useSettings()
   const save = useSaveSettings()
   const loaded = settings.data?.settings[section] as ProcessModeSectionValue | undefined
@@ -58,58 +70,37 @@ export function ProcessModeSwitch({
     })
   }
 
+  const helpId = helpIdFor(label)
+  // A distinct id: InfoTip owns its tooltip id, so the always-present
+  // description never collides with it.
+  const tipId = `${helpId}-tip`
+
   return (
-    <Card>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <p className="text-sm font-medium text-zinc-200">Process mode</p>
-          <p className="mt-1 text-xs text-zinc-500">
-            Manual means nothing is processed without an operator approval.
-          </p>
-        </div>
-        <div
-          role="group"
-          aria-label={ariaLabel}
-          data-testid="process-mode-switch"
-          className="flex rounded-lg border border-ink-700 p-0.5"
-        >
-          {(['manual', 'automatic'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              aria-pressed={displayedMode === mode}
-              disabled={disabled}
-              onClick={() => choose(mode)}
-              className={cn(
-                'rounded-md px-3 py-1 text-xs capitalize transition-colors disabled:opacity-60',
-                displayedMode === mode
-                  ? 'bg-accent-500/15 text-accent-300'
-                  : 'text-zinc-400 hover:bg-ink-800 hover:text-zinc-100',
-              )}
-            >
-              {mode}
-            </button>
-          ))}
-        </div>
+    <div className={cn('space-y-3', className)}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <SegmentedControl
+          label={label}
+          value={displayedMode}
+          options={OPTIONS}
+          onChange={choose}
+          disabled={disabled}
+          describedBy={helpId}
+        />
+        <InfoTip id={tipId} label={label} text={notice} />
       </div>
+      <span id={helpId} data-testid="process-mode-notice" className="sr-only">
+        {notice}
+      </span>
       {settings.isError && (
-        <p className="mt-3 text-xs text-red-400" data-testid="process-mode-error">
+        <p className="text-xs text-red-400" data-testid="process-mode-error">
           Could not load the process mode: {settings.error.message}
         </p>
       )}
       {save.error && (
-        <p className="mt-3 text-xs text-red-400" data-testid="process-mode-save-error">
+        <p className="text-xs text-red-400" data-testid="process-mode-save-error">
           Could not save the process mode: {save.error.message}
         </p>
       )}
-      {displayedMode === 'automatic' && (
-        <p
-          className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-300/90"
-          data-testid="process-mode-notice"
-        >
-          {notice}
-        </p>
-      )}
-    </Card>
+    </div>
   )
 }

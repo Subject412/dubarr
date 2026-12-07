@@ -133,7 +133,7 @@ The other shape a line fit tells apart: the offset steps once and is flat on bot
 _Avoid_: jump, splice, edit (when meaning the shape)
 
 **Piecewise Sync**:
-The opt-in path for a cut dub: the analysis samples the whole film densely, a split-penalty dynamic program locates the joins, and each part of the dub is shifted on its own, in one re-encode of the dub copy. A join is only accepted where both neighbouring runs are confident and the step clears the floor; otherwise the plan is refused and the job surfaces for review. Off in every preset; the settings toggle is **Handle films with a cut or an inserted scene**.
+The path for a cut dub: the analysis samples the whole film densely, a split-penalty dynamic program locates the joins, and each part of the dub is shifted on its own, in one re-encode of the dub copy. A join is only accepted where both neighbouring runs are confident and the step clears the floor; otherwise the plan is refused and the job surfaces for review. On in the **Maximum accuracy** preset, which a fresh install ships; Fast and Balanced leave it off, and an install that has saved a strategy keeps that choice. The settings toggle is **Handle films with a cut or an inserted scene**.
 _Avoid_: segmented sync, chunked mux
 
 **Segment**:

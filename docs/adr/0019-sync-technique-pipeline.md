@@ -40,17 +40,19 @@ already has an answer for, so its errors are recorded and never fail the job.
 
 `settings.Preset` is the only definition of `balanced`, `fast` and
 `maximum_accuracy`; the server and the SPA both read it, and a test pins the
-SPA's default object to it so the two cannot drift. `balanced` is the shipped
-section: one enabled waveform entry, `always`, gated at the 0.4.0 quality floor
-and 5σ. `fast` is that same list with fewer checkpoints — it measures fewer
-points rather than measuring them worse, which is a `sync.defaults` decision,
-not a technique one. `maximum_accuracy` adds MFCC as `below_confidence` at 0.15,
-so the second matcher pays for a decode only where the waveform answer was weak.
+SPA's default object to it so the two cannot drift. `maximum_accuracy` is the
+shipped section for a fresh install: a waveform entry, `always`, gated at the
+0.4.0 quality floor and 5σ, then MFCC as `below_confidence` at 0.15, so the
+second matcher pays for a decode only where the waveform answer was weak. It
+also switches on piecewise sync (ADR-0020). `balanced` is the previous
+release's section: the waveform entry alone, with piecewise off. `fast` is that
+same list with fewer checkpoints — it measures fewer points rather than
+measuring them worse, which is a `sync.defaults` decision, not a technique one.
 
 Anything else is `custom`. A label is believed only where the section is that
 label's own canonical section: an edited `balanced` is stored as `custom`, never
-silently promoted back. MFCC is never part of a preset on its own terms — its
-hop-limited precision is an opt-in, not a default.
+silently promoted back. MFCC is never a preset on its own: it is the second
+opinion inside `maximum_accuracy`, never a first or only step.
 
 ## One preset press is one save
 
@@ -74,17 +76,19 @@ alone, with its z still recorded as a diagnostic.
 
 ## Consequences
 
-- The shipped strategy is one waveform entry, so a 0.5.0 job produces the
-  offsets 0.4.0 produced; the pipeline had to be provably output-neutral before
-  a second matcher could ride on it.
+- `balanced` is one waveform entry and is output-neutral with 0.4.0, which is
+  why it remains the compatibility section; a fresh install now ships
+  `maximum_accuracy` (waveform, then MFCC below confidence), and the offsets
+  that follow from it are the release-note change.
 - `notes` explains a configured technique this build cannot run, so a strategy
   naming an unknown matcher says why it was skipped instead of quietly doing
   less.
 - A report echoes the `strategy` that produced it: two reports are comparable
   only when the same list ran.
-- No preset enables piecewise sync (ADR-0020). Segmentation changes what a job
-  does to the operator's dub copy, so a stored preset must never be redefined
-  into switching it on; a section that does is `custom`.
+- Only `maximum_accuracy` enables piecewise sync (ADR-0020), and it does so as
+  part of one statement about the job: a fresh install samples densely and
+  re-encodes the dub copy once, while `fast` and `balanced` leave it off. A
+  section whose list and block do not match a preset's own section is `custom`.
 
 Status: accepted and implemented in `internal/analyze` (`technique.go`,
 `pipeline.go`) and `internal/settings` (`Preset`, `Apply`).

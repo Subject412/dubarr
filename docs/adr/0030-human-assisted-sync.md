@@ -68,6 +68,10 @@ the mux unauditable.
   surface.
 - A hinted job muxes without a click in Manual mode; a parked job without a hint
   still waits.
+- The shipped `maximum_accuracy` default turns piecewise on (ADR-0019,
+  ADR-0020), so a rejected cut plan reaches this review inbox without the
+  operator having opted in. That is the inbox working as designed: the job keeps
+  its best offset and asks for a hint instead of publishing a compromise.
 - The preview cache is a new disposable artifact under `DATA_DIR` with a sweeper
   and a cap.
 - Multi-anchor hints, a published manual offset and piecewise recovery from a

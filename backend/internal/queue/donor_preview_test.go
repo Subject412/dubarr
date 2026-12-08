@@ -1,12 +1,14 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -657,6 +659,44 @@ func TestDonorPreviewFFmpegFailure(t *testing.T) {
 		}
 		if !strings.Contains(rec.Body.String(), "the preview could not be transcoded") {
 			t.Errorf("failure body = %s", rec.Body.String())
+		}
+	})
+
+	t.Run("stderr does not leak the donor path", func(t *testing.T) {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(previous) })
+
+		h := newPreviewHarness(t, nil)
+		watchDir := t.TempDir()
+		h.setWatchDir(t, watchDir)
+		path, id := h.seedWatchCandidate(t, watchDir, "donor.mkv", 1)
+		donor, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatalf("EvalSymlinks %s: %v", path, err)
+		}
+		// Real ffmpeg prefixes its errors with the input filename, so the fake
+		// writes the resolved donor path to stderr and exits before any audio.
+		fake := newFakeFFmpeg(t, fmt.Sprintf("echo %q >&2\nexit 1", "boom: "+donor))
+		h.svc.ffmpegPath = fake.path
+
+		rec := doPreview(h, http.MethodGet, previewURL(id, 1), nil, nil)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("failure = %d: %s", rec.Code, rec.Body.String())
+		}
+		logged := logs.String()
+		if !strings.Contains(logged, "donor preview failed before the first byte") || !strings.Contains(logged, "boom") {
+			t.Fatalf("logs = %q, want the failure with its scrubbed stderr", logged)
+		}
+		if strings.Contains(logged, donor) {
+			t.Errorf("logs leaked the donor path: %q", logged)
+		}
+		if root := filepath.Dir(donor); strings.Contains(logged, root) {
+			t.Errorf("logs leaked the canonical root %q: %q", root, logged)
+		}
+		if !strings.Contains(logged, "<donor>") {
+			t.Errorf("logs = %q, want the path elided as <donor>", logged)
 		}
 	})
 

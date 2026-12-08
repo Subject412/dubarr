@@ -30,11 +30,28 @@ var ErrOutsideRoot = errors.New("watch: path is outside the root")
 // the expected "the file went away" case.
 var ErrRootUnavailable = errors.New("watch: watch root is unavailable")
 
+// resolveEntry canonicalises path and returns it only when it stays inside the
+// already-canonical root. It is the one "read this path inside this root" rule:
+// ResolveInside, ListFiles and the Scanner all resolve through it, so the three
+// cannot drift. Callers keep their own error policy for the two failures.
+//
+// A missing path keeps the underlying fs.ErrNotExist so the caller can answer
+// 404; an escape is wrapped in ErrOutsideRoot.
+func resolveEntry(root, path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	if !confined(resolved, root) {
+		return "", fmt.Errorf("%w: %q", ErrOutsideRoot, path)
+	}
+	return resolved, nil
+}
+
 // ResolveInside canonicalises root and path with filepath.EvalSymlinks and
-// returns the resolved path only when it stays inside the canonical root. It is
-// the single "read this stored path inside this root" helper: the listing's
-// scanner and the donor preview both resolve through it, so one rule decides
-// every read.
+// returns the resolved path only when it stays inside the canonical root. The
+// path rule itself is resolveEntry's; this helper adds the root check a single
+// stored path needs before it can be read.
 //
 // The root is resolved and validated before the path is touched, so a missing
 // or unusable root is ErrRootUnavailable (or ErrWatchRootNotDir) rather than a
@@ -64,13 +81,10 @@ func ResolveInside(root, path string) (string, error) {
 	if path == "" {
 		return "", errors.New("watch: path is empty")
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(path))
+	resolved, err := resolveEntry(canonicalRoot, path)
 	if err != nil {
 		// Preserve fs.ErrNotExist: it is the caller's 404 case.
 		return "", err
-	}
-	if !confined(resolved, canonicalRoot) {
-		return "", fmt.Errorf("%w: %q", ErrOutsideRoot, path)
 	}
 	return resolved, nil
 }
@@ -148,13 +162,13 @@ func ListFiles(ctx context.Context, root string) ([]FileEntry, []error, error) {
 			return nil
 		}
 
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := resolveEntry(canonicalRoot, path)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("watch: resolve %q: %w", path, err))
-			return nil
-		}
-		if !confined(resolved, canonicalRoot) {
-			errs = append(errs, fmt.Errorf("watch: %q escapes watch root %q", path, canonicalRoot))
+			if errors.Is(err, ErrOutsideRoot) {
+				errs = append(errs, fmt.Errorf("watch: %q escapes watch root %q", path, canonicalRoot))
+			} else {
+				errs = append(errs, fmt.Errorf("watch: resolve %q: %w", path, err))
+			}
 			return nil
 		}
 		if _, duplicate := seen[resolved]; duplicate {

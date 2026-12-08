@@ -366,7 +366,7 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpeg, previewArgs(plan)...)
-	stderr := &boundedStderr{limit: previewStderrLimit}
+	stderr := &boundedStderr{limit: previewStderrLimit, redact: plan.path}
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -478,11 +478,13 @@ func previewFailure(stderr string) (int, string) {
 
 // boundedStderr keeps the first limit bytes of ffmpeg's stderr and discards the
 // rest. Discarding matters: an unread stderr pipe eventually blocks ffmpeg and
-// wedges the preview.
+// wedges the preview. String elides redact, so the resolved donor path (and
+// therefore its canonical root) never reaches a log line.
 type boundedStderr struct {
-	mu    sync.Mutex
-	buf   bytes.Buffer
-	limit int
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	limit  int
+	redact string
 }
 
 func (b *boundedStderr) Write(p []byte) (int, error) {
@@ -501,5 +503,9 @@ func (b *boundedStderr) Write(p []byte) (int, error) {
 func (b *boundedStderr) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return strings.TrimSpace(b.buf.String())
+	out := strings.TrimSpace(b.buf.String())
+	if b.redact != "" {
+		out = strings.ReplaceAll(out, b.redact, "<donor>")
+	}
+	return out
 }

@@ -1,10 +1,15 @@
 import { useHealth } from '../lib/hooks'
-import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
+import { Alert, Badge, Button, Card, InfoTip, PageHeader, Spinner } from '../components/ui'
+import { helpIdFor } from '../lib/help-id'
+import { SYSTEM_HEALTH_HELP } from '../lib/system-help'
 
-function Flag({ label, value }: { label: string; value: boolean }) {
+function Flag({ label, value, help }: { label: string; value: boolean; help?: string }) {
   return (
     <div className="flex items-center justify-between rounded-lg border border-ink-800 bg-ink-950/50 px-3 py-2">
-      <span className="text-sm text-zinc-400">{label}</span>
+      <span className="flex items-center gap-1.5 text-sm text-zinc-400">
+        {label}
+        {help && <InfoTip id={helpIdFor(label)} label={label} text={help} />}
+      </span>
       <Badge tone={value ? 'success' : 'warning'}>{value ? 'yes' : 'no'}</Badge>
     </div>
   )
@@ -63,7 +68,11 @@ export function SystemPage() {
               </Badge>
             </div>
             <div className="mt-4 grid gap-2 sm:grid-cols-3">
-              <Flag label="Keyring" value={health.data.keyring_available} />
+              <Flag
+                label="Keyring"
+                value={health.data.keyring_available}
+                help={SYSTEM_HEALTH_HELP.keyring}
+              />
               <Flag label="Secrets initialised" value={health.data.secrets_initialized} />
               <Flag label="Auth initialised" value={health.data.auth_initialized} />
             </div>

@@ -37,14 +37,15 @@ export function PathField({
           onChange={(event) => onChange(event.target.value)}
         />
         <Button type="button" variant="secondary" size="sm" onClick={() => setOpen(true)}>
-          Browse…
+          Open file browser
         </Button>
       </div>
       {open && (
         <BrowseModal
           open
           initialPath={value}
-          title={`Select ${label}`}
+          title="File Browser"
+          ariaLabel={`Select ${label}`}
           onClose={() => setOpen(false)}
           onSelect={(path) => {
             onChange(path)
@@ -113,6 +114,7 @@ export function PathListEditor({
         <BrowseModal
           open
           title={`Add ${label}`}
+          ariaLabel={`Add ${label}`}
           onClose={() => setOpen(false)}
           onSelect={(path) => {
             if (!values.includes(path)) onChange([...values, path])

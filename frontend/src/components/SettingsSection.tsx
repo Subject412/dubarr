@@ -71,6 +71,9 @@ export function SectionForm<T extends object>({
   const { title } = settingsSection(sectionKey)
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [error, setError] = useState('')
+  // Mirrors the diff against the last saved values, so the Save control can read
+  // `Save` or `No Changes` without touching a ref during render.
+  const [dirty, setDirty] = useState(false)
   // The last saved (or server-adopted) values. Dirty is derived from these, so
   // a reverted edit is clean again; the old boolean flag could not say that.
   const lastValue = useRef(value)
@@ -128,6 +131,7 @@ export function SectionForm<T extends object>({
     // Edits made while the save was in flight are still unsaved, so the flag
     // is derived from the new baseline, not just turned off.
     const remaining = computeDiff(snapshot, draftRef.current)
+    setDirty(remaining.length > 0)
     onDirtyChange?.(sectionKey, remaining.length > 0, {
       key: sectionKey,
       diff: remaining,
@@ -157,8 +161,9 @@ export function SectionForm<T extends object>({
   // page's aggregate flag back into another form's key.
   useEffect(() => {
     draftRef.current = draft
+    setDirty(computeDiff(baselineRef.current, draft).length > 0)
     report(draft)
-  }, [draft, report])
+  }, [draft, computeDiff, report])
 
   const update = (patch: Partial<T>) => {
     setDraft((current) => ({ ...current, ...patch }))
@@ -180,7 +185,7 @@ export function SectionForm<T extends object>({
         disabled={status === 'saving'}
         aria-label={saveLabel ?? `Save ${title}`}
       >
-        {status === 'saving' ? 'Saving…' : (saveLabel ?? 'Save section')}
+        {status === 'saving' ? 'Saving…' : (saveLabel ?? (dirty ? 'Save' : 'No Changes'))}
       </Button>
     </>
   )

@@ -126,7 +126,7 @@ export function SonarrDetailPage() {
           ]
             .filter(Boolean)
             .join(' · ')}
-          actions={<ArrActions kind="sonarr" rescanId={data.id} />}
+          primaryAction={<ArrActions kind="sonarr" rescanId={data.id} />}
         />
       </div>
       <Card>

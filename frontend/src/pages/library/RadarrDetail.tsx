@@ -133,7 +133,7 @@ export function RadarrDetailPage() {
           ]
             .filter(Boolean)
             .join(' · ')}
-          actions={<ArrActions kind="radarr" rescanId={data.id} />}
+          primaryAction={<ArrActions kind="radarr" rescanId={data.id} />}
         />
       </div>
       <Card>

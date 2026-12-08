@@ -177,6 +177,7 @@ type Service struct {
 //	GET  /api/sync/jobs              list jobs, newest first; ?status= narrows
 //	GET  /api/sync/jobs/{id}         one job with its DriftReport
 //	GET  /api/sync/queue             the Mux Queue: live jobs plus undismissed failed
+//	POST /api/sync/queue/start-gate  stamp the waiting rows' approval posture (200)
 //	POST /api/sync/jobs/{id}/mux     request the mux of a parked job (202)
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
 //	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
@@ -212,6 +213,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/sync/jobs", admin(svc.handleList))
 	mux.Handle("GET /api/sync/jobs/{id}", admin(svc.handleGet))
 	mux.Handle("GET /api/sync/queue", admin(svc.handleQueue))
+	mux.Handle("POST /api/sync/queue/start-gate", admin(svc.handleSetStartGate))
 	mux.Handle("POST /api/sync/jobs/{id}/mux", admin(svc.handleRequestMux))
 	mux.Handle("POST /api/sync/jobs/{id}/dismiss", admin(svc.handleDismiss))
 	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
@@ -336,6 +338,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		TargetLibraryCacheID: req.TargetLibraryCacheID,
 		TargetVideoPath:      lib.TargetFilePath,
 		TargetLangISO2:       track.LangISO2,
+		StartGated:           s.manualMux(r.Context()),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create the sync job")
@@ -451,8 +454,10 @@ type MuxQueueItem struct {
 	// the recorded error, or what the state means. It is never a raw code.
 	StateReason  string `json:"state_reason"`
 	ErrorMessage string `json:"error_message,omitempty"`
-	// CanStart is true on ready_for_review and, in Manual mode, on queued: a
-	// queued job in Automatic is claimed by the worker without a click.
+	// CanStart is true on a startable row the operator may still release: a
+	// start-gated queued or ready row, in either mode, plus a queued row in
+	// Manual. A ready row in Automatic that was approved under Automatic is
+	// claimed by the worker and offers no click.
 	CanStart   bool `json:"can_start"`
 	CanDismiss bool `json:"can_dismiss"`
 	// CanHint and CanCancel are the review hand-off: both true exactly on
@@ -507,6 +512,39 @@ func (s *Service) handleQueue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// startGateRequest is the POST /api/sync/queue/start-gate body.
+type startGateRequest struct {
+	Gated *bool `json:"gated"`
+}
+
+// handleSetStartGate stamps the approval posture the operator chose when
+// switching the process mode: gated=true keeps the waiting rows start-gated
+// (leave them waiting), gated=false releases them for the worker (start them
+// now). It is a status-preserving marker write, so no row changes state; the UI
+// calls it before saving the setting, so the worker cannot claim a row between
+// the two writes. A failure is the UI's signal to abort the switch.
+func (s *Service) handleSetStartGate(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
+		return
+	}
+	var req startGateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid start-gate request")
+		return
+	}
+	if req.Gated == nil {
+		writeError(w, http.StatusBadRequest, "start-gate request needs gated")
+		return
+	}
+	updated, err := s.store.SetSyncJobStartGate(r.Context(), *req.Gated)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update the start gate")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gated": *req.Gated, "updated": updated})
+}
+
 // manualMux reports whether mux.options.process_mode is Manual (the shipped
 // default). A missing, unreadable or non-automatic section reads as Manual, the
 // same safe default as settings.MuxOptions and the worker: jobs wait rather than
@@ -526,6 +564,16 @@ func (s *Service) manualMux(ctx context.Context) bool {
 	return !strings.EqualFold(strings.TrimSpace(opts.ProcessMode), settings.MuxProcessAutomatic)
 }
 
+// canStart is the queue's Start action, mode-independent in the flag and
+// mode-dependent only where the flag says nothing: a startable row is queued or
+// ready_for_review, and it is offerable while it is start-gated or the mode is
+// Manual. An automatic-approved ready row in Automatic is the worker's, so it
+// gets no click.
+func canStart(job store.MuxQueueJob, manual bool) bool {
+	startable := job.Status == store.SyncJobQueued || job.Status == store.SyncJobReadyForReview
+	return startable && (job.StartGated || manual)
+}
+
 func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem {
 	item := MuxQueueItem{
 		ID:                 job.ID,
@@ -543,7 +591,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		PrecisionMS:        job.PrecisionMS,
 		StateReason:        queueStateReason(job, manual),
 		ErrorMessage:       job.ErrorMessage,
-		CanStart:           job.Status == store.SyncJobReadyForReview || (manual && job.Status == store.SyncJobQueued),
+		CanStart:           canStart(job, manual),
 		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
 		CanHint:            job.Status == store.SyncJobNeedsReview,
 		CanCancel:          job.Status == store.SyncJobNeedsReview,
@@ -580,11 +628,17 @@ func queueStateReason(job store.MuxQueueJob, manual bool) string {
 		if manual {
 			return "Not started. Start the sync when you are ready."
 		}
+		if job.StartGated {
+			return "Not started. This job was approved while Manual was on; start it when you are ready."
+		}
 		return "Waiting to be analysed."
 	case store.SyncJobAnalyzing:
 		return "Analysing the track."
 	case store.SyncJobReadyForReview:
-		return "Analysis is ready; start the mux when you want it."
+		if manual || job.StartGated {
+			return "Analysis is ready; start the mux when you want it."
+		}
+		return "Analysis is ready; it will be muxed on the worker's next pass."
 	case store.SyncJobNeedsReview:
 		// Server-owned: the verdict is the engine's own word for what it could
 		// not confirm, and the operator's action is the hint. The report's

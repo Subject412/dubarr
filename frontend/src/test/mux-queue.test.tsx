@@ -162,6 +162,10 @@ type MuxFetchOptions = {
   onCancel?: () => { status?: number; body: unknown }
   /** The preview answer; absent means the bench route was not reached. */
   onPreview?: () => { status?: number; body: unknown }
+  /** Rejects the queue read, so the page never learns the waiting rows. */
+  queueFails?: boolean
+  /** Holds the start-gate write until releaseGate(), to pin the busy guard. */
+  holdGate?: boolean
 }
 
 /**
@@ -176,11 +180,27 @@ function muxFetch(options: MuxFetchOptions = {}) {
   const postBodies: Array<{ url: string; body: unknown }> = []
   let queueReads = 0
   let previewReads = 0
+  let releaseGate: (() => void) | undefined
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/sync/queue') && isMethod(init, 'GET')) {
+      if (options.queueFails) return jsonResponse({ error: 'queue unavailable' }, 500)
       queueReads += 1
       return jsonResponse({ items })
+    }
+    // The switch-time start-gate stamp is checked before the generic job POST:
+    // it is a queue route, not a per-job one.
+    if (url.includes('/api/sync/queue/start-gate') && isMethod(init, 'POST')) {
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      calls.push(`POST ${url}`)
+      postBodies.push({ url, body })
+      const response = { gated: (body as { gated?: boolean }).gated, updated: 0 }
+      if (options.holdGate) {
+        return new Promise<Response>((resolve) => {
+          releaseGate = () => resolve(jsonResponse(response))
+        })
+      }
+      return jsonResponse(response)
     }
     if (url.includes('/preview') && isMethod(init, 'GET')) {
       previewReads += 1
@@ -222,6 +242,7 @@ function muxFetch(options: MuxFetchOptions = {}) {
     postBodies,
     queueReads: () => queueReads,
     previewReads: () => previewReads,
+    releaseGate: () => releaseGate?.(),
   }
 }
 
@@ -830,6 +851,138 @@ describe('Mux Queue process mode', () => {
         'true',
       ),
     )
+  })
+  it('asks before switching if waiting rows would start, and Start them now releases them first', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls, putBodies, postBodies } = muxFetch({
+      items: [
+        manualQueuedItem,
+        readyItem,
+        // Neither of these would be claimed by the flip: one already carries the
+        // operator's request, the other is assisted by a hint.
+        queueItem({ id: 15, state: 'ready_for_review', requested: true }),
+        queueItem({ id: 16, state: 'ready_for_review', hint_count: 2 }),
+        queuedItem,
+        muxingEpisode,
+      ],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    // Wait for the queue read, because that is what the count is derived from.
+    await screen.findByTestId('mux-row-14')
+    await user.click(await screen.findByRole('button', { name: 'On' }))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Start 2 waiting job(s) now?')).toBeInTheDocument()
+    expect(dialog).toHaveTextContent(
+      'Automatic muxes each job as soon as it is approved. These 2 jobs were approved while Manual was on.',
+    )
+    // Nothing is saved and nothing is stamped until the operator decides.
+    expect(putBodies).toHaveLength(0)
+    expect(postBodies).toHaveLength(0)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Start them now' }))
+
+    await waitFor(() =>
+      expect(postBodies.at(-1)).toMatchObject({
+        url: expect.stringContaining('/api/sync/queue/start-gate'),
+        body: { gated: false },
+      }),
+    )
+    await waitFor(() =>
+      expect(putBodies.at(-1)?.['mux.options']).toMatchObject({
+        output_mode: 'replace',
+        process_mode: 'automatic',
+      }),
+    )
+    // The stamp precedes the setting save, so the worker cannot claim a row
+    // between the two writes.
+    const gateIndex = calls.findIndex((call) => call.includes('/start-gate'))
+    const saveIndex = calls.findIndex((call) => call.startsWith('PUT '))
+    expect(gateIndex).toBeGreaterThanOrEqual(0)
+    expect(saveIndex).toBeGreaterThan(gateIndex)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('Leave them waiting keeps the rows gated but still switches the mode', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, putBodies, postBodies } = muxFetch({
+      items: [manualQueuedItem, readyItem],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    await screen.findByTestId('mux-row-14')
+    await user.click(await screen.findByRole('button', { name: 'On' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Start 2 waiting job(s) now?')).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Leave them waiting' }))
+
+    await waitFor(() =>
+      expect(postBodies.at(-1)).toMatchObject({
+        url: expect.stringContaining('/api/sync/queue/start-gate'),
+        body: { gated: true },
+      }),
+    )
+    await waitFor(() =>
+      expect(putBodies.at(-1)?.['mux.options']).toMatchObject({
+        process_mode: 'automatic',
+      }),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('disables the switch until the queue is known, so a failed read cannot start rows', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, putBodies, postBodies } = muxFetch({ queueFails: true })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    expect(await screen.findByText(/Could not load the mux queue/)).toBeInTheDocument()
+    const on = await screen.findByRole('button', { name: 'On' })
+    await waitFor(() => expect(on).toBeDisabled())
+
+    await user.click(on)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(postBodies).toHaveLength(0)
+    expect(putBodies).toHaveLength(0)
+  })
+
+  it('does not issue a second gate write when Leave is repeated while busy', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, putBodies, postBodies, releaseGate } = muxFetch({
+      items: [manualQueuedItem, readyItem],
+      holdGate: true,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    await screen.findByTestId('mux-row-14')
+    await user.click(await screen.findByRole('button', { name: 'On' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Leave them waiting' }))
+    await waitFor(() => expect(postBodies).toHaveLength(1))
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Start them now' })).toHaveAttribute(
+        'aria-busy',
+        'true',
+      ),
+    )
+
+    // Cancel and Escape stay live while busy; neither may race the first write.
+    await user.click(within(dialog).getByRole('button', { name: 'Leave them waiting' }))
+    await user.keyboard('{Escape}')
+    expect(postBodies).toHaveLength(1)
+    expect(putBodies).toHaveLength(0)
+
+    releaseGate()
+    await waitFor(() =>
+      expect(putBodies.at(-1)?.['mux.options']).toMatchObject({ process_mode: 'automatic' }),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(postBodies).toHaveLength(1)
   })
 })
 

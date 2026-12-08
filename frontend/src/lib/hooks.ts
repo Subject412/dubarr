@@ -619,6 +619,25 @@ export function useStartMux(): UseMutationResult<
   })
 }
 
+/**
+ * Stamps the waiting rows' approval posture when the process mode is switched;
+ * the queue is re-read because the same rows now carry a different
+ * `can_start`/reason.
+ */
+export function useSetStartGate(): UseMutationResult<
+  { gated: boolean; updated: number },
+  Error,
+  boolean
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (gated) => api.setSyncQueueStartGate(gated),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    },
+  })
+}
+
 /** Acknowledges a failed job; the refetched queue no longer lists it. */
 export function useDismissSyncJob(): UseMutationResult<
   { id: number; dismissed: boolean },

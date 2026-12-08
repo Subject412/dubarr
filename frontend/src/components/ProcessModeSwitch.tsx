@@ -15,9 +15,17 @@ export type ProcessModeSwitchProps = {
   /** Explanation shown by the info button and wired via aria-describedby. */
   notice: string
   className?: string
+  /**
+   * Intercepts a change before the section is saved, for a caller-owned confirm
+   * flow: call `commit()` to persist the chosen value, or leave it uncalled to
+   * keep the stored mode. Without it the switch saves immediately.
+   */
+  onBeforeChange?: (next: ProcessMode, commit: () => void) => void
+  /** Disables the control while the caller's own write is in flight. */
+  pending?: boolean
 }
 
-type ProcessMode = 'manual' | 'automatic'
+export type ProcessMode = 'manual' | 'automatic'
 
 type ProcessModeSectionValue = { process_mode?: ProcessMode }
 
@@ -37,13 +45,17 @@ function defaultMode(section: ProcessModeSection): ProcessMode {
  * (Manual when the legacy payload omits it), saves the complete section because
  * the settings decoder is strict, and keeps the caller's `notice` in the
  * accessibility tree as the control's description. `label` names the control
- * and the info button.
+ * and the info button. `onBeforeChange` lets a caller confirm the switch before
+ * anything is saved; `pending` holds the control while that caller's own write
+ * runs.
  */
 export function ProcessModeSwitch({
   section,
   label,
   notice,
   className,
+  onBeforeChange,
+  pending = false,
 }: ProcessModeSwitchProps) {
   const settings = useSettings()
   const save = useSaveSettings()
@@ -57,17 +69,20 @@ export function ProcessModeSwitch({
     ? (pendingSection?.process_mode ?? loadedMode)
     : loadedMode
   const settingsReady = !settings.isLoading && !settings.isError
-  const disabled = !settingsReady || save.isPending
+  const disabled = !settingsReady || save.isPending || pending
 
   const choose = (next: ProcessMode) => {
     if (next === displayedMode || disabled) return
-    save.mutate({
-      [section]: {
-        ...(DEFAULT_SETTINGS[section] as Record<string, unknown>),
-        ...(loaded ?? {}),
-        process_mode: next,
-      },
-    })
+    const commit = () =>
+      save.mutate({
+        [section]: {
+          ...(DEFAULT_SETTINGS[section] as Record<string, unknown>),
+          ...(loaded ?? {}),
+          process_mode: next,
+        },
+      })
+    if (onBeforeChange) onBeforeChange(next, commit)
+    else commit()
   }
 
   const helpId = helpIdFor(label)

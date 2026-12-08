@@ -2067,6 +2067,16 @@ export const api = {
   syncJob: (id: number) => request<SyncJob>(`/api/sync/jobs/${id}`),
   /** The Mux Queue: the five live states plus undismissed failed rows, oldest first. */
   muxQueue: () => request<MuxQueueResponse>('/api/sync/queue'),
+  /**
+   * Stamps the waiting rows' approval posture before the process-mode setting
+   * is saved: `gated: false` releases them for the worker, `gated: true` keeps
+   * them waiting. Status-preserving; `updated` is how many rows it touched.
+   */
+  setSyncQueueStartGate: (gated: boolean) =>
+    request<{ gated: boolean; updated: number }>('/api/sync/queue/start-gate', {
+      method: 'POST',
+      body: JSON.stringify({ gated }),
+    }),
   /** Terminal donor extractions, newest id first; one keyset page at a time. */
   historyExtractions: (query: HistoryQuery = {}) =>
     request<HistoryPage<ExtractionHistoryItem>>(

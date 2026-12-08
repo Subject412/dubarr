@@ -621,8 +621,13 @@ func TestExecuteEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	// Execute is status-preserving, so the worker's claim happens first; the
-	// analysis then leaves the row exactly as it found it.
-	if _, err := f.db.ClaimSyncJob(ctx, job.ID, false); err != nil {
+	// analysis then leaves the row exactly as it found it. The job was approved
+	// under Manual (the fixture default), so the operator's start is what admits
+	// it to the claim.
+	if err := f.db.RequestSyncJobMux(ctx, job.ID); err != nil {
+		t.Fatalf("RequestSyncJobMux: %v", err)
+	}
+	if _, err := f.db.ClaimSyncJob(ctx, job.ID, true); err != nil {
 		t.Fatalf("ClaimSyncJob: %v", err)
 	}
 	report, source, fallback, err := f.svc.Execute(ctx, job.ID)
@@ -1081,12 +1086,19 @@ func newQueueFixture(t *testing.T) *queueFixture {
 // seed creates one job in status (queued at birth, then rewritten) and returns
 // its id.
 func (q *queueFixture) seed(t *testing.T, status store.SyncJobStatus) int64 {
+	return q.seedGated(t, status, false)
+}
+
+// seedGated creates one job in status with the approval posture set, so a test
+// can model a Manual approval on a row the worker is about to see.
+func (q *queueFixture) seedGated(t *testing.T, status store.SyncJobStatus, gated bool) int64 {
 	t.Helper()
 	rec, err := q.db.CreateSyncJob(context.Background(), store.SyncJobCreate{
 		VaultTrackID:         q.trackID,
 		TargetLibraryCacheID: q.libID,
 		TargetVideoPath:      filepath.Join(t.TempDir(), "Target.mkv"),
 		TargetLangISO2:       "pl",
+		StartGated:           gated,
 	})
 	if err != nil {
 		t.Fatalf("create job: %v", err)
@@ -1286,18 +1298,22 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 	}
 }
 
-// TestMuxQueueAdvertisesOnlyServableActions is test group 3: can_start exactly
-// on ready_for_review, plus queued in Manual (the shipped default), and
-// can_dismiss exactly on an undismissed failed row. In Automatic a queued row
-// is analysed without a click, so it must not advertise Start.
+// TestMuxQueueAdvertisesOnlyServableActions is test group 3: can_start is the
+// one derived admission, not a mode-only rule. In Manual every queued and ready
+// row offers Start; in Automatic an ungated queued or ready row is the worker's,
+// while a start-gated row keeps its click because the mode switch never
+// released it. can_dismiss is exactly an undismissed failed row.
 func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 	q := newQueueFixture(t)
+	ungated := map[store.SyncJobStatus]int64{}
 	for _, status := range []store.SyncJobStatus{
 		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobAnalyzing,
 		store.SyncJobReadyForReview, store.SyncJobMuxing, store.SyncJobFailed,
 	} {
-		q.seed(t, status)
+		ungated[status] = q.seed(t, status)
 	}
+	gatedQueued := q.seedGated(t, store.SyncJobQueued, true)
+	gatedReady := q.seedGated(t, store.SyncJobReadyForReview, true)
 
 	for _, item := range getQueue(t, q.mux).Items {
 		wantStart := item.State == string(store.SyncJobReadyForReview) ||
@@ -1311,8 +1327,9 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		}
 	}
 
-	// Automatic claims queued rows itself: no Start is offered there, while a
-	// parked ready row still starts.
+	// Automatic claims an ungated queued row and muxes an ungated ready row
+	// itself: neither offers Start. The start-gated rows were approved while
+	// Manual was on, so they keep Start in either mode.
 	raw, err := json.Marshal(settings.MuxOptions{
 		OutputMode:  settings.MuxOutputReplace,
 		ProcessMode: settings.MuxProcessAutomatic,
@@ -1324,10 +1341,21 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		t.Fatalf("set mux options: %v", err)
 	}
 	for _, item := range getQueue(t, q.mux).Items {
-		wantStart := item.State == string(store.SyncJobReadyForReview)
+		wantStart := item.ID == gatedQueued || item.ID == gatedReady
 		if item.CanStart != wantStart {
-			t.Errorf("Automatic %s can_start = %v, want %v", item.State, item.CanStart, wantStart)
+			t.Errorf("Automatic %s (%d) can_start = %v, want %v",
+				item.State, item.ID, item.CanStart, wantStart)
 		}
+	}
+
+	if got := queueItemByID(t, q.mux, ungated[store.SyncJobReadyForReview]); !strings.Contains(got.StateReason, "worker's next pass") {
+		t.Errorf("Automatic ungated ready reason = %q, want the automatic sentence", got.StateReason)
+	}
+	if got := queueItemByID(t, q.mux, gatedReady); !strings.Contains(got.StateReason, "start the mux") {
+		t.Errorf("Automatic gated ready reason = %q, want the start sentence", got.StateReason)
+	}
+	if got := queueItemByID(t, q.mux, gatedQueued); !strings.Contains(got.StateReason, "approved while Manual was on") {
+		t.Errorf("Automatic gated queued reason = %q, want the approval-posture sentence", got.StateReason)
 	}
 }
 
@@ -1458,8 +1486,14 @@ func TestQueueStateReasonReviewSentence(t *testing.T) {
 		{store.MuxQueueJob{Status: store.SyncJobQueued}, true,
 			"Not started. Start the sync when you are ready."},
 		{store.MuxQueueJob{Status: store.SyncJobQueued}, false, "Waiting to be analysed."},
+		{store.MuxQueueJob{Status: store.SyncJobQueued, StartGated: true}, false,
+			"Not started. This job was approved while Manual was on; start it when you are ready."},
 		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, true,
 			"Analysis is ready; start the mux when you want it."},
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview, StartGated: true}, false,
+			"Analysis is ready; start the mux when you want it."},
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, false,
+			"Analysis is ready; it will be muxed on the worker's next pass."},
 		{store.MuxQueueJob{Status: store.SyncJobHeld}, true, "Waiting for the target to become eligible."},
 	} {
 		if got := queueStateReason(tc.job, tc.manual); got != tc.want {
@@ -1640,6 +1674,84 @@ func TestRequestMuxRoute(t *testing.T) {
 	}
 	if rec := jobRecByID(q, ready); rec.MuxRequestedAt == "" {
 		t.Error("ready job has no mux request after the accepted start")
+	}
+}
+
+// TestStartGateRoute is the switch-time stamp endpoint: it writes the waiting
+// rows' approval posture without moving them, reports how many it touched, and
+// leaves a row that already carries the operator's run request alone.
+func TestStartGateRoute(t *testing.T) {
+	q := newQueueFixture(t)
+	queued := q.seed(t, store.SyncJobQueued)
+	ready := q.seed(t, store.SyncJobReadyForReview)
+	held := q.seed(t, store.SyncJobHeld)
+	requested := q.seed(t, store.SyncJobReadyForReview)
+	if err := q.db.RequestSyncJobMux(context.Background(), requested); err != nil {
+		t.Fatalf("request the ready job's mux: %v", err)
+	}
+
+	post := func(body string) (int, map[string]any) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/queue/start-gate",
+			strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		q.mux.ServeHTTP(recorder, req)
+		var payload map[string]any
+		if recorder.Code == http.StatusOK {
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode start-gate response: %v (%s)", err, recorder.Body.String())
+			}
+		}
+		return recorder.Code, payload
+	}
+
+	code, payload := post(`{"gated":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST start-gate = %d, want 200", code)
+	}
+	if payload["gated"] != true || payload["updated"] != float64(2) {
+		t.Errorf("start-gate response = %v, want gated true and updated 2", payload)
+	}
+	for _, tc := range []struct {
+		id   int64
+		name string
+		want bool
+	}{
+		{queued, "queued", true},
+		{ready, "ready_for_review", true},
+		{held, "held", false},
+		{requested, "requested ready", false},
+	} {
+		if got := jobRecByID(q, tc.id).StartGated; got != tc.want {
+			t.Errorf("%s start_gated = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if rec := jobRecByID(q, queued); rec.Status != store.SyncJobQueued {
+		t.Errorf("queued status = %q after the stamp, want queued", rec.Status)
+	}
+	if rec := jobRecByID(q, ready); rec.Status != store.SyncJobReadyForReview {
+		t.Errorf("ready status = %q after the stamp, want ready_for_review", rec.Status)
+	}
+
+	code, payload = post(`{"gated":false}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST start-gate release = %d, want 200", code)
+	}
+	if payload["gated"] != false || payload["updated"] != float64(2) {
+		t.Errorf("release response = %v, want gated false and updated 2", payload)
+	}
+	for _, id := range []int64{queued, ready} {
+		if jobRecByID(q, id).StartGated {
+			t.Errorf("job %d start_gated = true after release", id)
+		}
+	}
+
+	if code, _ := post(`not json`); code != http.StatusBadRequest {
+		t.Errorf("malformed start-gate body = %d, want 400", code)
+	}
+	if code, _ := post(`{}`); code != http.StatusBadRequest {
+		t.Errorf("start-gate body without gated = %d, want 400", code)
 	}
 }
 

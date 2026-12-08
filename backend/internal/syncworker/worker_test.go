@@ -3389,7 +3389,7 @@ func TestMuxJobReconfirmsTheOffsetWhenTheContainerRateMoves(t *testing.T) {
 	report.Fit.TempoApplied = true
 	report.Fit.SpeedMode = store.SpeedModePALPitchRestore
 	staleOffset := int64(math.Round(report.Fit.InterceptMS / palRatio))
-	if ok, err := r.store.ClaimSyncJob(ctx, jobID, false); err != nil || !ok {
+	if ok, err := r.store.ClaimSyncJob(ctx, jobID, true); err != nil || !ok {
 		t.Fatalf("ClaimSyncJob(%d) = %v/%v", jobID, ok, err)
 	}
 	if err := r.store.RecordSyncJobReport(ctx, jobID, string(report.SyncMethod), staleOffset,

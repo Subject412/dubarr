@@ -881,6 +881,63 @@ func (h *harness) seedMultiEpisodeIdentity(t *testing.T, queueID int64) {
 	}
 }
 
+// startGated reads the approval posture the store recorded: the value and
+// whether the member is present at all.
+func (h *harness) startGated(t *testing.T, id int64) (gated, present bool) {
+	t.Helper()
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("decode parsed_raw_json: %v (%s)", err, raw)
+	}
+	blob, ok := doc["start_gated"]
+	if !ok {
+		return false, false
+	}
+	if err := json.Unmarshal(blob, &gated); err != nil {
+		t.Fatalf("decode start_gated: %v", err)
+	}
+	return gated, true
+}
+
+// TestApproveRecordsStartGate pins the approval posture: the shipped Manual
+// default records true, Automatic records an explicit false (a missing member
+// reads as true, so false must be written), and the whole-set upgrade records
+// the same posture.
+func TestApproveRecordsStartGate(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	manual := h.seedCandidate(t, "Manual [ArcA310].mkv", "eligible", `["en"]`)
+	if rec := h.postJSON(t, "/api/queue/"+itoa(manual)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("manual approve = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if gated, present := h.startGated(t, manual); !present || !gated {
+		t.Errorf("manual approval start_gated = %v (present %v), want true", gated, present)
+	}
+
+	raw, err := json.Marshal(settings.MuxOptions{ProcessMode: settings.MuxProcessAutomatic})
+	if err != nil {
+		t.Fatalf("marshal mux options: %v", err)
+	}
+	if err := h.settings.Set(ctx, settings.KeyMuxOptions, raw); err != nil {
+		t.Fatalf("set mux options: %v", err)
+	}
+	automatic := h.seedCandidate(t, "Automatic [ArcA310].mkv", "eligible", `["en"]`)
+	if rec := h.postJSON(t, "/api/queue/"+itoa(automatic)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("automatic approve = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if gated, present := h.startGated(t, automatic); !present || gated {
+		t.Errorf("automatic approval start_gated = %v (present %v), want explicit false", gated, present)
+	}
+}
+
 func TestApproveCarriesExplicitTrackIndexes(t *testing.T) {
 	h := newHarness(t)
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)

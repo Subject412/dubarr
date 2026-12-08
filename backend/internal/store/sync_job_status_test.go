@@ -246,7 +246,7 @@ func TestNamedTransitions(t *testing.T) {
 	}{
 		{
 			name: "ClaimSyncJob", sources: []SyncJobStatus{SyncJobQueued},
-			move: func(s *Store, id int64) (bool, error) { return s.ClaimSyncJob(ctx, id, false) },
+			move: func(s *Store, id int64) (bool, error) { return s.ClaimSyncJob(ctx, id, true) },
 			to:   SyncJobAnalyzing,
 		},
 		{

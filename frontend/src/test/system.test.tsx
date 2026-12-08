@@ -3,26 +3,62 @@ import { describe, expect, it, vi } from 'vitest'
 import { SystemPage } from '../pages/System'
 import { jsonResponse, renderWithProviders } from '../test/helpers'
 
+function stubHealth(overrides: Record<string, unknown> = {}) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      jsonResponse({
+        status: 'ok',
+        version: '0.1.0-test',
+        db_ok: true,
+        keyring_available: true,
+        secrets_initialized: true,
+        auth_initialized: true,
+        tools: {
+          ffmpeg: { available: true, version: '9.0', path: '/usr/bin/ffmpeg' },
+          ffprobe: { available: true, version: '9.0', path: '/usr/bin/ffprobe' },
+          mkvmerge: { available: true, version: '104', path: '/usr/bin/mkvmerge' },
+        },
+        ...overrides,
+      }),
+    ),
+  )
+}
+
 describe('system health page', () => {
+  it('states a healthy configuration in words', async () => {
+    stubHealth()
+
+    renderWithProviders(<SystemPage />, { route: '/system' })
+
+    expect(await screen.findByText('ok')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Health' })).toBeInTheDocument()
+    expect(screen.getByText('No issues with your configuration')).toBeInTheDocument()
+    expect(screen.queryByText(/Configuration needs attention/)).not.toBeInTheDocument()
+  })
+
+  it('warns with the existing db state when the configuration needs attention', async () => {
+    stubHealth({ status: 'degraded', keyring_available: false })
+
+    renderWithProviders(<SystemPage />, { route: '/system' })
+
+    expect(await screen.findByText('degraded')).toBeInTheDocument()
+    const attention = screen.getByText('Configuration needs attention — db ok.')
+    expect(attention).toHaveAttribute('data-tone', 'warning')
+    expect(attention).toHaveClass('text-amber-300')
+    expect(screen.queryByText('No issues with your configuration')).not.toBeInTheDocument()
+  })
+
   it('renders tool availability and flags a missing mkvmerge', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () =>
-        jsonResponse({
-          status: 'degraded',
-          version: '0.1.0-test',
-          db_ok: true,
-          keyring_available: false,
-          secrets_initialized: true,
-          auth_initialized: true,
-          tools: {
-            ffmpeg: { available: true, version: '9.0', path: '/usr/bin/ffmpeg' },
-            ffprobe: { available: true, version: '9.0', path: '/usr/bin/ffprobe' },
-            mkvmerge: { available: false },
-          },
-        }),
-      ),
-    )
+    stubHealth({
+      status: 'degraded',
+      keyring_available: false,
+      tools: {
+        ffmpeg: { available: true, version: '9.0', path: '/usr/bin/ffmpeg' },
+        ffprobe: { available: true, version: '9.0', path: '/usr/bin/ffprobe' },
+        mkvmerge: { available: false },
+      },
+    })
 
     renderWithProviders(<SystemPage />, { route: '/system' })
 

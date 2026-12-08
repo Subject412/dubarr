@@ -36,7 +36,22 @@ export function SystemPage() {
       {health.data && (
         <div className="space-y-6">
           <Card>
-            <div className="flex flex-wrap items-center gap-3">
+            <div role="group" aria-labelledby="system-health-heading">
+              <h2
+                id="system-health-heading"
+                className="text-sm font-semibold uppercase tracking-wider text-zinc-500"
+              >
+                Health
+              </h2>
+              {health.data.status === 'ok' ? (
+                <p className="mt-1 text-sm text-emerald-300">No issues with your configuration</p>
+              ) : (
+                <p data-tone="warning" className="mt-1 text-sm text-amber-300">
+                  Configuration needs attention — db {health.data.db_ok ? 'ok' : 'unreachable'}.
+                </p>
+              )}
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
               <Badge tone={health.data.status === 'ok' ? 'success' : 'warning'}>
                 {health.data.status}
               </Badge>

@@ -237,6 +237,11 @@ type createRequest struct {
 	// Start records the operator's start request in the insert, so a
 	// Manual-mode worker claims the new job with no second call.
 	Start bool `json:"start"`
+	// ConfigOverride is this session's override map: only sync.strategy and
+	// sync.defaults are accepted. Each section is validated and diffed against
+	// the automatic one; an equal section is dropped, so a job with no real
+	// difference stores no override at all.
+	ConfigOverride map[string]json.RawMessage `json:"config_override"`
 }
 
 // JobInfo is the API shape of one sync job.
@@ -288,8 +293,14 @@ type JobInfo struct {
 	// PublishRequestedAt is the durable Publish request on a manual-origin job;
 	// empty when none was made. A manual row muxes only with this set.
 	PublishRequestedAt string `json:"publish_requested_at,omitempty"`
-	CreatedAt          string `json:"created_at,omitempty"`
-	UpdatedAt          string `json:"updated_at,omitempty"`
+	// ConfigOverride is the stored session override wrapper
+	// ({"sections":{…},"fields":[…]}). It is absent when the job ran with the
+	// saved settings; the fields list names every leaf that differed from
+	// automatic at create time, so the report renders it after a settings
+	// change.
+	ConfigOverride json.RawMessage `json:"config_override,omitempty"`
+	CreatedAt      string          `json:"created_at,omitempty"`
+	UpdatedAt      string          `json:"updated_at,omitempty"`
 	// DetectedFPSRatio and SpeedMode are the stored rate-correction
 	// diagnostics (#312): the atempo factor applied (1.0 for none) and how it
 	// was applied. Additive; the report already carries fit.tempo_factor.
@@ -324,6 +335,14 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	// so asking for it fails loudly instead of silently proceeding untagged.
 	if req.ForceIgnoreTagFilter && !s.forceOverrideAllowed(r.Context()) {
 		writeError(w, http.StatusConflict, "force override disabled")
+		return
+	}
+
+	// Validate the session override before any row work: an unknown or invalid
+	// section is a 400 naming it, and nothing is queued.
+	overrideJSON, err := s.buildConfigOverride(r.Context(), req.ConfigOverride)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -366,6 +385,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		TargetLangISO2:       track.LangISO2,
 		StartGated:           s.manualMux(r.Context()),
 		Requested:            req.Start,
+		ConfigOverrideJSON:   overrideJSON,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create the sync job")
@@ -913,6 +933,7 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 		OriginQueueID:        rec.OriginQueueID,
 		Requested:            rec.MuxRequestedAt != "",
 		PublishRequestedAt:   rec.PublishRequestedAt,
+		ConfigOverride:       rawOverride(rec.ConfigOverrideJSON),
 		CreatedAt:            rec.CreatedAt,
 		UpdatedAt:            rec.UpdatedAt,
 		DetectedFPSRatio:     rec.DetectedFPSRatio,
@@ -1905,13 +1926,141 @@ func (s *Service) configuredVaultDir(ctx context.Context) string {
 	return s.storagePaths(ctx).VaultDir
 }
 
+// configOverrideWrapper is the stored shape of a job's session override: whole
+// validated sections plus the leaf fields that differed from the automatic
+// section when the job was created. The fields freeze what the operator saw,
+// so the report can name them after the settings change.
+type configOverrideWrapper struct {
+	Sections map[string]json.RawMessage `json:"sections"`
+	Fields   []string                   `json:"fields"`
+}
+
+// overridableKey is the closed set of sections a session may override. Every
+// other section is either mux-time policy or global install state.
+func overridableKey(key string) bool {
+	return key == settings.KeySyncStrategy || key == settings.KeySyncDefaults
+}
+
+// buildConfigOverride validates each requested section through the settings
+// validator, drops one equal to the automatic section, and returns the stored
+// wrapper. Empty means the job has no override and the column stores NULL.
+func (s *Service) buildConfigOverride(ctx context.Context, in map[string]json.RawMessage) (string, error) {
+	if len(in) == 0 {
+		return "", nil
+	}
+	for key := range in {
+		if !overridableKey(key) {
+			return "", fmt.Errorf("config_override: %q is not overridable; only %s and %s",
+				key, settings.KeySyncStrategy, settings.KeySyncDefaults)
+		}
+	}
+	wrapper := configOverrideWrapper{Sections: map[string]json.RawMessage{}, Fields: []string{}}
+	for _, key := range []string{settings.KeySyncStrategy, settings.KeySyncDefaults} {
+		raw, ok := in[key]
+		if !ok {
+			continue
+		}
+		normalized, err := settings.NormalizeSection(key, raw)
+		if err != nil {
+			return "", fmt.Errorf("config_override: %w", err)
+		}
+		automatic, err := s.automaticSection(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		fields, err := settings.DiffSection(key, json.RawMessage(normalized), automatic)
+		if err != nil {
+			return "", fmt.Errorf("config_override: %w", err)
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		wrapper.Sections[key] = json.RawMessage(normalized)
+		wrapper.Fields = append(wrapper.Fields, fields...)
+	}
+	if len(wrapper.Sections) == 0 {
+		return "", nil
+	}
+	sort.Strings(wrapper.Fields)
+	blob, err := json.Marshal(wrapper)
+	if err != nil {
+		return "", fmt.Errorf("config_override: %w", err)
+	}
+	return string(blob), nil
+}
+
+// automaticSection is the section the job would use with no override: the
+// saved row when there is one, otherwise the shipped default. It is the same
+// value analysisPolicy reads, so "equal to automatic" means equal to what the
+// job would have run with.
+func (s *Service) automaticSection(ctx context.Context, key string) (json.RawMessage, error) {
+	if s.settings != nil {
+		if raw, ok, err := s.settings.Get(ctx, key); err == nil && ok {
+			return raw, nil
+		}
+	}
+	def, ok := settings.Defaults("")[key]
+	if !ok {
+		return nil, fmt.Errorf("config_override: no automatic section for %s", key)
+	}
+	blob, err := json.Marshal(def)
+	if err != nil {
+		return nil, fmt.Errorf("config_override: %s: %w", key, err)
+	}
+	return blob, nil
+}
+
+// parseConfigOverride returns the stored sections of a job's session override.
+// An empty column is the automatic path and returns nil, byte-identical to a
+// job created before overrides existed. A stored value that does not decode, or
+// that names a section this build cannot apply, is a clear error rather than a
+// silent fallback: the row claims the job ran with something the analysis
+// cannot honour.
+func parseConfigOverride(stored string) (map[string]json.RawMessage, error) {
+	if strings.TrimSpace(stored) == "" {
+		return nil, nil
+	}
+	var w configOverrideWrapper
+	dec := json.NewDecoder(strings.NewReader(stored))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil {
+		return nil, fmt.Errorf("syncjob: stored config_override is malformed: %w", err)
+	}
+	for key, raw := range w.Sections {
+		if !overridableKey(key) {
+			return nil, fmt.Errorf("syncjob: stored config_override names section %q, which is not overridable", key)
+		}
+		// A stored section is read as a whole section by the analysis, so it
+		// must still be a valid one: a value that no longer decodes is a clear
+		// failure rather than an automatic fallback the row contradicts.
+		if _, err := settings.NormalizeSection(key, raw); err != nil {
+			return nil, fmt.Errorf("syncjob: stored config_override section %s is invalid: %w", key, err)
+		}
+	}
+	return w.Sections, nil
+}
+
+// rawOverride is the JobInfo form of a stored override: absent when empty, so
+// the JSON carries no null wrapper.
+func rawOverride(stored string) json.RawMessage {
+	if strings.TrimSpace(stored) == "" {
+		return nil
+	}
+	return json.RawMessage(stored)
+}
+
 // analysisPolicy is the one settings snapshot a job's analysis needs: the
 // reference-language policy, the analyzer config, and the cross-language
 // low-pass band as its syncband name and ffmpeg expression. The band is
 // resolved from the same sync.defaults read as cfg, so the two cannot describe
 // different rows; a nil settings service, an unreadable row or a name outside
 // the allowlist all leave the shipped default, never an unknown expression.
-func (s *Service) analysisPolicy(ctx context.Context) (policy reflang.Languages, cfg analyze.Config, lowpassName, lowpassExpr string) {
+//
+// A job's stored session override replaces the saved row for sync.strategy and
+// sync.defaults whole: those sections were validated and frozen at creation.
+// An empty override reads exactly the saved rows, so the automatic path is
+// unchanged.
+func (s *Service) analysisPolicy(ctx context.Context, rec store.SyncJobRecord) (policy reflang.Languages, cfg analyze.Config, lowpassName, lowpassExpr string, err error) {
 	cfg = analyze.DefaultConfig()
 	// The analyzer's legacy balanced baseline is the fallback until a row says
 	// otherwise, so a job with no settings service (or an unreadable row) still
@@ -1919,10 +2068,29 @@ func (s *Service) analysisPolicy(ctx context.Context) (policy reflang.Languages,
 	cfg.Strategy = analyze.DefaultStrategy()
 	lowpassName = syncband.Default
 	lowpassExpr, _ = syncband.Expr(lowpassName)
-	if s.settings == nil {
-		return policy, cfg, lowpassName, lowpassExpr
+
+	overrides, err := parseConfigOverride(rec.ConfigOverrideJSON)
+	if err != nil {
+		return policy, cfg, lowpassName, lowpassExpr, err
 	}
-	if raw, ok, err := s.settings.Get(ctx, settings.KeyLanguagesPolicy); err == nil && ok {
+	// section returns the override for key when the job carries one, otherwise
+	// the saved row. A settings read that fails is treated as absent, as it
+	// always was.
+	section := func(key string) (json.RawMessage, bool) {
+		if raw, ok := overrides[key]; ok {
+			return raw, true
+		}
+		if s.settings == nil {
+			return nil, false
+		}
+		raw, ok, getErr := s.settings.Get(ctx, key)
+		if getErr != nil {
+			return nil, false
+		}
+		return raw, ok
+	}
+
+	if raw, ok := section(settings.KeyLanguagesPolicy); ok {
 		var lp settings.LanguagesPolicy
 		if json.Unmarshal(raw, &lp) == nil {
 			policy = reflang.Languages{
@@ -1933,7 +2101,7 @@ func (s *Service) analysisPolicy(ctx context.Context) (policy reflang.Languages,
 			}
 		}
 	}
-	if raw, ok, err := s.settings.Get(ctx, settings.KeySyncDefaults); err == nil && ok {
+	if raw, ok := section(settings.KeySyncDefaults); ok {
 		var sd settings.SyncDefaults
 		if json.Unmarshal(raw, &sd) == nil {
 			if len(sd.CheckpointPositionsPct) > 0 {
@@ -1979,13 +2147,13 @@ func (s *Service) analysisPolicy(ctx context.Context) (policy reflang.Languages,
 		lowpassName = syncband.Default
 		lowpassExpr, _ = syncband.Expr(lowpassName)
 	}
-	if raw, ok, err := s.settings.Get(ctx, settings.KeySyncStrategy); err == nil && ok {
+	if raw, ok := section(settings.KeySyncStrategy); ok {
 		var so settings.StrategyOptions
 		if json.Unmarshal(raw, &so) == nil {
 			cfg.Strategy = sanitizeStrategy(analyze.Strategy(so))
 		}
 	}
-	return policy, cfg, lowpassName, lowpassExpr
+	return policy, cfg, lowpassName, lowpassExpr, nil
 }
 
 // enginesFor registers every technique this build can actually run, by id: the

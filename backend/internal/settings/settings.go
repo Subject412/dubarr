@@ -38,6 +38,7 @@ import (
 	"log/slog"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -1701,6 +1702,72 @@ func normalize(key string, raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("%w: %s: %v", ErrInvalidValue, key, err)
 	}
 	return string(blob), nil
+}
+
+// NormalizeSection validates one overridable section and returns its canonical
+// JSON, exactly as a stored settings row would carry it. A job's session
+// override is validated by the same code path as a saved setting, so a section
+// accepted here is one the analysis can read back without a second schema.
+func NormalizeSection(key string, raw json.RawMessage) (string, error) {
+	return normalize(key, raw)
+}
+
+// DiffSection returns the leaf field paths (prefix key included) where override
+// differs from automatic. Objects recurse so a piecewise block names its own
+// field; arrays are leaves, because a checkpoint list is one decision. Equal
+// sections return no paths, which is what drops a no-op override at creation.
+func DiffSection(key string, override, automatic json.RawMessage) ([]string, error) {
+	var have, want any
+	if err := json.Unmarshal(override, &have); err != nil {
+		return nil, fmt.Errorf("%s: override is not valid JSON: %w", key, err)
+	}
+	if err := json.Unmarshal(automatic, &want); err != nil {
+		return nil, fmt.Errorf("%s: automatic section is not valid JSON: %w", key, err)
+	}
+	haveObj, ok := have.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s: override must be a JSON object", key)
+	}
+	wantObj, ok := want.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s: automatic section must be a JSON object", key)
+	}
+	var out []string
+	diffFields(key, haveObj, wantObj, &out)
+	return out, nil
+}
+
+// diffFields appends the differing leaf paths below prefix. Keys are visited in
+// sorted order so the stored fields list is stable across runs.
+func diffFields(prefix string, have, want map[string]any, out *[]string) {
+	keys := make([]string, 0, len(have)+len(want))
+	for k := range have {
+		keys = append(keys, k)
+	}
+	for k := range want {
+		if _, ok := have[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		h, haveOK := have[k]
+		w, wantOK := want[k]
+		path := prefix + "." + k
+		if !haveOK || !wantOK {
+			*out = append(*out, path)
+			continue
+		}
+		hm, haveMap := h.(map[string]any)
+		wm, wantMap := w.(map[string]any)
+		if haveMap && wantMap {
+			diffFields(path, hm, wm, out)
+			continue
+		}
+		if !reflect.DeepEqual(h, w) {
+			*out = append(*out, path)
+		}
+	}
 }
 
 func strict(raw json.RawMessage, dst any) error {

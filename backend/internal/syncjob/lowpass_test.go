@@ -49,14 +49,14 @@ func TestAnalysisPolicyLowpassBand(t *testing.T) {
 	wantExpr := currentExpr(t)
 
 	t.Run("nil settings", func(t *testing.T) {
-		_, _, name, expr := (&Service{}).analysisPolicy(ctx)
+		_, _, name, expr, _ := (&Service{}).analysisPolicy(ctx, store.SyncJobRecord{})
 		if name != syncband.Default || expr != wantExpr {
 			t.Errorf("nil settings = %q/%q, want %q/%q", name, expr, syncband.Default, wantExpr)
 		}
 	})
 
 	f := newFixture(t)
-	if _, _, name, expr := f.svc.analysisPolicy(ctx); name != syncband.Default || expr != wantExpr {
+	if _, _, name, expr, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{}); name != syncband.Default || expr != wantExpr {
 		t.Errorf("seeded row = %q/%q, want %q/%q", name, expr, syncband.Default, wantExpr)
 	}
 
@@ -69,7 +69,7 @@ func TestAnalysisPolicyLowpassBand(t *testing.T) {
 			settings.KeySyncDefaults, row); err != nil {
 			t.Fatalf("insert sync.defaults %s: %v", row, err)
 		}
-		_, cfg, name, got := f.svc.analysisPolicy(ctx)
+		_, cfg, name, got, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 		if name != "bandreject_speech" || got != expr {
 			t.Errorf("stored row = %q/%q, want bandreject_speech/%q", name, got, expr)
 		}
@@ -81,14 +81,14 @@ func TestAnalysisPolicyLowpassBand(t *testing.T) {
 	// A direct row can name anything; the job must run the shipped band rather
 	// than hand ffmpeg an unknown expression or fail the decode.
 	storeBand(t, f, "nope")
-	if _, _, name, expr := f.svc.analysisPolicy(ctx); name != syncband.Default || expr != wantExpr {
+	if _, _, name, expr, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{}); name != syncband.Default || expr != wantExpr {
 		t.Errorf("unknown row = %q/%q, want %q/%q", name, expr, syncband.Default, wantExpr)
 	}
 
 	// A present empty value is accepted by the settings API as the compiled
 	// default; this path must agree.
 	storeBand(t, f, "")
-	if _, _, name, expr := f.svc.analysisPolicy(ctx); name != syncband.Default || expr != wantExpr {
+	if _, _, name, expr, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{}); name != syncband.Default || expr != wantExpr {
 		t.Errorf("empty row = %q/%q, want %q/%q", name, expr, syncband.Default, wantExpr)
 	}
 }
@@ -317,5 +317,59 @@ func TestRetryKeepsTheLowpassName(t *testing.T) {
 	sameLang := retry(analyze.Report{SyncMethod: reflang.SameLangReference})
 	if sameLang.LowpassFilter != "" {
 		t.Errorf("retried same-language label = %q, want empty", sameLang.LowpassFilter)
+	}
+}
+
+// TestAnalysisInputsOverrideBandReachesTheHintSeam: the band a job carries is
+// the one its hint re-run decodes with. The override is read back from the row
+// the hint handler reads, and the saved setting stays untouched.
+func TestAnalysisInputsOverrideBandReachesTheHintSeam(t *testing.T) {
+	f, rec := fallbackFixture(t)
+	ctx := context.Background()
+	storeBand(t, f, syncband.Default)
+
+	section := syncDefaultsBody(t, func(m map[string]any) {
+		m["lowpass_filter"] = "bandreject_speech"
+	})
+	wrapper := overrideWrapperBody(t, map[string]json.RawMessage{
+		settings.KeySyncDefaults: json.RawMessage(section),
+	})
+	if _, err := f.db.DB.ExecContext(ctx,
+		`UPDATE sync_mux_jobs SET config_override_json = ? WHERE id = ?`, wrapper, rec.ID); err != nil {
+		t.Fatalf("store override: %v", err)
+	}
+	reread, ok, err := f.db.SyncJobByID(ctx, rec.ID)
+	if err != nil || !ok {
+		t.Fatalf("re-read job = ok=%v err=%v", ok, err)
+	}
+	if reread.ConfigOverrideJSON != wrapper {
+		t.Fatalf("override survived read = %q, want %q", reread.ConfigOverrideJSON, wrapper)
+	}
+
+	in, err := f.svc.analysisInputs(ctx, reread, false)
+	if err != nil {
+		t.Fatalf("analysisInputs: %v", err)
+	}
+	if in.pair.Method != reflang.LowpassFallback {
+		t.Fatalf("pair method = %q, want %q", in.pair.Method, reflang.LowpassFallback)
+	}
+	if in.filterName != "bandreject_speech" {
+		t.Errorf("filter name = %q, want the job's override", in.filterName)
+	}
+	if want, _ := syncband.Expr("bandreject_speech"); in.filter != want {
+		t.Errorf("filter = %q, want %q", in.filter, want)
+	}
+
+	// The saved row is unchanged: the override is job-scoped.
+	raw, ok, err := f.settings.Get(ctx, settings.KeySyncDefaults)
+	if err != nil || !ok {
+		t.Fatalf("re-read sync.defaults = ok=%v err=%v", ok, err)
+	}
+	var saved settings.SyncDefaults
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("decode saved sync.defaults: %v", err)
+	}
+	if saved.LowpassFilter != syncband.Default {
+		t.Errorf("saved lowpass_filter = %q, want %q", saved.LowpassFilter, syncband.Default)
 	}
 }

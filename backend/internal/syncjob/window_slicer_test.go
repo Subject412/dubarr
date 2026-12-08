@@ -740,7 +740,7 @@ func (h *harness) modeDuration() float64 {
 // It is the byte-identical reference the retry must not disturb.
 func (h *harness) referenceReport(t *testing.T, durationSec float64) analyze.Report {
 	t.Helper()
-	policy, cfg, _, _ := h.f.svc.analysisPolicy(context.Background())
+	policy, cfg, _, _, _ := h.f.svc.analysisPolicy(context.Background(), store.SyncJobRecord{})
 	cfg.Slicer = nil
 	report, err := analyze.Analyze(context.Background(), h.engine, cfg, analyze.Request{
 		TargetPath:  "/reference/target.wav",

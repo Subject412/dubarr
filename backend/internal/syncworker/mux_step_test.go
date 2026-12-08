@@ -836,6 +836,54 @@ func TestManualPublishFailureReturnsToReadyAndLeavesTarget(t *testing.T) {
 	}
 }
 
+// TestPublishedJobNeverReturnsToReadyAfterFinishPanic pins the abort gate to
+// "the mux returned success", not to the stage name. A panic after the publish
+// is recovered and retagged "panic", so the old stage-string check re-opened
+// the row and let a second Publish write the file again. The panic is injected
+// at the first log line after Mux returns nil, the point where the finish
+// path's own panic would surface with the file already written.
+func TestPublishedJobNeverReturnsToReadyAfterFinishPanic(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := readyManualJob(t, r)
+	if err := r.store.RequestSyncJobPublish(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobPublish: %v", err)
+	}
+
+	mx := &fakeMuxer{result: mux.Result{OutputPath: r.target}}
+	logf := func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "mux published") {
+			panic("finish boom")
+		}
+	}
+	w := newWorkerLogging(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{}, logf)
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want the publish to run once", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	// The design floor: the file is written, so ready_for_review — the only
+	// state Publish admits — is forbidden. The terminal write was lost, so
+	// completed is unreachable; failed is the state this design intends: the
+	// row is terminal, dismissable and refuses another Publish.
+	if rec.Status != store.SyncJobFailed {
+		t.Fatalf("status = %q (%s), want failed: a published row must not be re-publishable",
+			rec.Status, rec.ErrorMessage)
+	}
+	if rec.PublishRequestedAt != "" || rec.MuxRequestedAt != "" {
+		t.Errorf("markers after the panic = publish %q / mux %q, want both cleared",
+			rec.PublishRequestedAt, rec.MuxRequestedAt)
+	}
+	if err := r.store.RequestSyncJobPublish(context.Background(), jobID); err == nil {
+		t.Errorf("a second Publish was accepted on a published job, want ErrSyncJobState")
+	}
+	processPass(t, w)
+	if len(mx.jobs) != 1 {
+		t.Errorf("Mux calls = %d after a second pass, want no second publish", len(mx.jobs))
+	}
+}
+
 // TestManualPublishGateChangeHolds: the target stopped passing the gate while
 // the job waited, so the publishing mux re-holds it before writing anything and
 // clears the publish request. The operator gets the reason, not a failed job.

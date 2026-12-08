@@ -122,7 +122,7 @@ func TestFailedJobLogsErrorLineWithStageAndKeepsSentinel(t *testing.T) {
 	if err := w.processJob(context.Background(), muxID); err != nil {
 		t.Fatalf("processJob(job %d): %v", muxID, err)
 	}
-	jobErr := w.muxJob(context.Background(), muxID, false)
+	jobErr := w.muxJob(context.Background(), muxID, false, new(bool))
 	if jobErr == nil {
 		t.Fatal("processJob returned nil for a mux that failed")
 	}

@@ -17,13 +17,16 @@ export type User = {
 /**
  * One writable language: the canonical ISO 639-1 code (the only value Dubarr
  * stores), the ISO 639-3 code the combobox displays, the ISO 639-2/B code its
- * search also accepts, and the display name.
+ * search also accepts, the display name, and the other spellings the table
+ * accepts (alias codes and names) the donor-policy normaliser reads.
  */
 export type LanguageOption = {
   code: string
   iso3: string
   iso2b: string
   name: string
+  /** Alternate codes (ISO 639-3/T) and names the same row accepts ("bod", "deutsch"). */
+  aliases?: string[]
 }
 
 /** The full vocabulary `GET /api/languages` serves, sorted by display name. */

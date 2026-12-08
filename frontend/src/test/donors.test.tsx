@@ -177,15 +177,40 @@ const assignedCandidate = {
 
 const assignedFile = { ...untaggedFile, candidate: assignedCandidate }
 
-/** The server's answer after an assignment the donor policy refuses. */
-const invalidLanguageCandidate = {
-  ...untaggedCandidate,
-  state: 'nothing_wanted',
-  state_reason: 'Nothing to take: Albanian is not in donor languages.',
+/**
+ * A ready row whose Approve is live: two wanted tracks, so reassigning one
+ * outside the donor policy visibly shuts Approve while the other stays valid.
+ * This is the fixture that proves the #468 reason, unlike a nothing-wanted row
+ * where Approve is disabled by the state alone.
+ */
+const reassignableCandidate = {
+  ...readyCandidate,
+  id: 23,
+  state_reason: '2 of 2 donor tracks are wanted.',
   tracks: [
+    { ...readyCandidate.tracks[0] },
+    { ...readyCandidate.tracks[1], wanted: true, mux: true, reason: 'wanted_target_and_vault' },
+  ],
+}
+
+const reassignableFile = {
+  path: '/watch/Reassignable 2026.mkv',
+  filename: 'Reassignable 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:20:00Z',
+  candidate: reassignableCandidate,
+}
+
+/** The server's verdict after track 2 is assigned Albanian (out of policy). */
+const refusedAssignmentCandidate = {
+  ...reassignableCandidate,
+  state_reason: '1 of 2 donor tracks is wanted.',
+  tracks: [
+    reassignableCandidate.tracks[0],
     {
-      ...untaggedCandidate.tracks[0],
+      ...reassignableCandidate.tracks[1],
       language: 'sq',
+      language_raw: 'alb',
       wanted: false,
       mux: false,
       reason: 'not_in_donor_languages',
@@ -193,7 +218,7 @@ const invalidLanguageCandidate = {
   ],
 }
 
-const invalidLanguageFile = { ...untaggedFile, candidate: invalidLanguageCandidate }
+const refusedAssignmentFile = { ...reassignableFile, candidate: refusedAssignmentCandidate }
 
 const nothingWantedCandidate = {
   ...readyCandidate,
@@ -766,6 +791,8 @@ type DonorsFetchOptions = {
   filesAfterRequeue?: unknown[]
   /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
   assignedFiles?: unknown[]
+  /** A per-language `?assign=` listing, so one test can refuse one pick and accept the next. */
+  assignedByLanguage?: Record<string, unknown[]>
   /** The listing served on every read after the first, so a refetch visibly changes rows. */
   filesAfterRefresh?: unknown[]
   /** While unresolved, watch-file reads after the first wait, so a test owns the landing moment. */
@@ -830,12 +857,15 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         )
       }
       if (url.includes('assign=')) {
+        const assign = new URL(url, 'http://localhost').searchParams.get('assign') ?? ''
+        const language = assign.split(':').pop() ?? ''
         return jsonResponse({
           watch_dir: '/watch',
           configured: true,
           scan_error: '',
           policy_error: '',
-          items: options.assignedFiles ?? files,
+          items:
+            options.assignedByLanguage?.[language] ?? options.assignedFiles ?? files,
         })
       }
       const listed = dismissed
@@ -2524,32 +2554,57 @@ describe('donor track language assignment (#197)', () => {
     expect(screen.queryByText(/Could not update the donor/)).not.toBeInTheDocument()
   })
 
-  it('keeps the picker and shows an inline error when the policy refuses a pick (#468)', async () => {
+  it('disables Approve for a refused assignment on a ready row and clears it on a valid pick (#468)', async () => {
     const fetchMock = donorsFetch({
-      files: [untaggedFile],
-      assignedFiles: [invalidLanguageFile],
+      files: [reassignableFile],
+      assignedByLanguage: { sq: [refusedAssignmentFile], pl: [reassignableFile] },
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
-    const row = await screen.findByTestId('donor-item-21')
-    await user.click(within(row).getByLabelText('Language for track 1'))
+    const row = await screen.findByTestId('donor-item-23')
+    // The fixture is approvable before the pick, so a later disabled Approve is
+    // the assignment's doing, not the row's state.
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled()
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('2 of 2 tracks')
+
+    await openTracks(user, row)
+    const cell = within(row).getByTestId('donor-track-2')
+    await user.click(within(cell).getByRole('button', { name: 'Change language' }))
+    await user.click(within(cell).getByRole('button', { name: 'Confirm change' }))
+    await user.click(within(cell).getByLabelText('Language for track 2'))
     await user.click(await screen.findByRole('option', { name: 'Albanian (sqi)' }))
 
     await waitFor(() =>
-      expect(calls(fetchMock, '/api/watch/files?assign=21:1:sq', 'GET')).toHaveLength(1),
+      expect(calls(fetchMock, '/api/watch/files?assign=23:2:sq', 'GET')).toHaveLength(1),
     )
-    const input = within(row).getByLabelText('Language for track 1')
+    const input = within(cell).getByLabelText('Language for track 2')
     await waitFor(() => expect(input).toHaveValue('Albanian (sqi)'))
     expect(input).toHaveAttribute('aria-invalid', 'true')
-    const error = within(row).getByTestId('track-language-error-1')
+    const error = within(cell).getByTestId('track-language-error-2')
     expect(error).toHaveTextContent('Albanian is not in Donor languages')
     expect(within(error).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
       'href',
       '/settings?section=languages.policy',
     )
     expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+    // Track 1 is still wanted and valid: the blocker is the refused assignment.
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('1 of 1 track')
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    // The stale server reason is not allowed to outlive the pick: only the
+    // value the server actually judged (`sq`) can carry that verdict.
+    expect(within(cell).queryByTestId('track-language-error-2')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=23:2:pl', 'GET')).toHaveLength(1),
+    )
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+    expect(within(cell).queryByTestId('track-language-error-2')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
+    )
   })
 
   it('clears the refusal on a valid pick and leaves the picker editable', async () => {
@@ -2571,6 +2626,46 @@ describe('donor track language assignment (#197)', () => {
     await waitFor(() =>
       expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
     )
+  })
+
+  it('normalises stored donor-policy spellings to the vocabulary codes (#468)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [untaggedFile],
+        settings: settingsBody('manual', false, ['pol', 'Polish', 'pt-BR']),
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    // `pol` (ISO 639-2/B), `Polish` (name) and `pt-BR` (BCP-47) all resolve
+    // through the same table the server uses, so the picker is not narrowed to
+    // spellings the operator never typed.
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Portuguese (por)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'English (eng)' })).not.toBeInTheDocument()
+  })
+
+  it('offers the Donor languages settings link when the policy admits nothing (#468)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [untaggedFile], settings: settingsBody('manual', false, []) }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const hint = within(row).getByTestId('track-language-policy-1')
+    expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    expect(await screen.findByRole('option', { name: 'Any language' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Polish (pol)' })).not.toBeInTheDocument()
   })
 
   it('changes a valid pick without a reload', async () => {

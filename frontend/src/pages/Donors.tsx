@@ -6,6 +6,7 @@ import {
   api,
   type ApproveQueueTrack,
   type DonorState,
+  type LanguageOption,
   type LibrarySearchItem,
   type QueueIdentifyCandidate,
   type QueueIdentifyParse,
@@ -154,28 +155,55 @@ function arrSettingsHref(candidate: WatchFileCandidate | null): string {
 }
 
 /**
+ * Reduces one language spelling to the canonical ISO 639-1 code the server
+ * stores. It mirrors `probe.ISO639_1` using the vocabulary `GET /api/languages`
+ * already ships: case/whitespace folded, a BCP-47 primary subtag ("pt-BR" →
+ * "pt"), and a lookup over the canonical code, its ISO 639-2/B code, its
+ * ISO 639-3/T aliases and its display name. An unrecognised token is returned
+ * low-cased so equal spellings still compare; it is never invented into a code.
+ */
+function canonicalLanguage(raw: string, vocabulary: LanguageOption[]): string {
+  const token = raw.trim().toLowerCase()
+  if (token === '' || token === 'und' || token === 'unknown') return ''
+  const primary = token.split(/[-_]/)[0]
+  for (const option of vocabulary) {
+    const code = option.code.toLowerCase()
+    const codes = [code, option.iso2b?.toLowerCase() ?? '', ...(option.aliases ?? [])]
+      .filter((entry) => entry !== '')
+      .map((entry) => entry.toLowerCase())
+    if (codes.includes(primary) || option.name.toLowerCase() === token) return code
+    // Aliases may be display names rather than codes ("deutsch", "farsi").
+    if ((option.aliases ?? []).some((alias) => alias.toLowerCase() === token)) return code
+  }
+  return primary
+}
+
+/**
  * The concrete languages a `donor_languages` policy admits, expanded the way the
- * server's `expandLanguages` does: lower-case/trim, `all` contributes nothing
- * (it is only meaningful in reference languages), and `org` expands to the
- * matched title's original language when arr reported one. `null` means the
- * policy list is not available yet, so the picker is not filtered and the
- * server's reason remains the only refusal signal.
+ * server's `expandLanguages` does: every spelling is normalised to its ISO 639-1
+ * code, `all` contributes nothing (it is only meaningful in reference
+ * languages), and `org` expands to the matched title's original language when
+ * arr reported one. `null` means the policy list is not available yet, so the
+ * picker is not filtered and the server's reason remains the only refusal
+ * signal.
  */
 function admittedDonorLanguages(
   donorLanguages: string[] | undefined,
   originalLanguage: string | undefined,
+  vocabulary: LanguageOption[],
 ): Set<string> | null {
   if (!donorLanguages) return null
   const admitted = new Set<string>()
   for (const raw of donorLanguages) {
-    const code = raw.trim().toLowerCase()
-    if (code === '' || code === 'all') continue
-    if (code === 'org') {
-      const original = originalLanguage?.trim().toLowerCase()
+    const token = raw.trim().toLowerCase()
+    if (token === '' || token === 'all') continue
+    if (token === 'org') {
+      const original = canonicalLanguage(originalLanguage ?? '', vocabulary)
       if (original) admitted.add(original)
       continue
     }
-    admitted.add(code)
+    const code = canonicalLanguage(raw, vocabulary)
+    if (code) admitted.add(code)
   }
   return admitted
 }
@@ -304,13 +332,20 @@ function TrackLanguageCell({
 }) {
   const [confirming, setConfirming] = useState(false)
   const languages = useLanguages()
+  const vocabulary = languages.data?.languages ?? []
   const editable = !fileTagged(track) || assignment !== undefined || invalidLanguage !== undefined
-  const value = assignment ?? track.language
+  const rawValue = assignment ?? track.language
+  const value = canonicalLanguage(rawValue, vocabulary) || rawValue
   const errorId = `track-language-error-${track.stream_index}`
-  const invalidName = invalidLanguage
-    ? (languages.data?.languages.find((option) => option.code === invalidLanguage)?.name ??
-      invalidLanguage)
+  const invalidCode = invalidLanguage
+    ? canonicalLanguage(invalidLanguage, vocabulary) || invalidLanguage
     : null
+  const invalidName = invalidCode
+    ? (vocabulary.find((option) => option.code === invalidCode)?.name ?? invalidCode)
+    : null
+  // A policy that admits nothing has no concrete option to offer: the settings
+  // link beside the picker is the only way out of the row.
+  const policyEmpty = allowedCodes !== undefined && allowedCodes.length === 0
 
   if (!editable) {
     return confirming ? (
@@ -326,7 +361,7 @@ function TrackLanguageCell({
             onClick={() => {
               // Recording the current language as the operator's choice is what
               // makes the approval a confirmed one; the field then unlocks.
-              onAssign(track.stream_index, track.language)
+              onAssign(track.stream_index, value || track.language)
               setConfirming(false)
             }}
           >
@@ -373,6 +408,20 @@ function TrackLanguageCell({
           <Link
             to="/settings?section=languages.policy"
             className="underline underline-offset-2 hover:text-red-300"
+          >
+            Settings → Donor languages
+          </Link>
+        </p>
+      )}
+      {policyEmpty && (
+        <p
+          data-testid={`track-language-policy-${track.stream_index}`}
+          className="max-w-48 text-[11px] text-zinc-400"
+        >
+          No donor languages are configured.{' '}
+          <Link
+            to="/settings?section=languages.policy"
+            className="underline underline-offset-2 hover:text-zinc-300"
           >
             Settings → Donor languages
           </Link>
@@ -886,6 +935,7 @@ function DonorRow({
   const candidate = file.candidate
   const episode = candidate ? episodeLabel(candidate) : null
   const tracks = candidate?.tracks ?? []
+  const vocabulary = useLanguages().data?.languages ?? []
   const currentWantedKey = wantedKey(tracks)
   // The selection starts from the server's wanted tracks and is re-seeded from
   // them whenever that selectable set changes: a manual match or a refresh can
@@ -952,10 +1002,17 @@ function DonorRow({
   // the policy is a policy fact, not a language gap, so it does not newly block
   // approval of the row's other tracks. `editing` keeps the picker mounted for
   // a refused pick, which is what stops the row soft-locking until a reload.
-  const admitted = admittedDonorLanguages(donorLanguages, candidate?.original_language)
+  // Both sides go through `canonicalLanguage`, so a stored/legacy `pol`,
+  // `Polish` or `pt-BR` compares as the server's `pl`/`pt`.
+  const admitted = admittedDonorLanguages(
+    donorLanguages,
+    candidate?.original_language,
+    vocabulary,
+  )
   const languageInfo = tracks.map((track) => {
     const assignment = assignments[track.stream_index]
     const value = (assignment ?? track.language).trim()
+    const canonical = canonicalLanguage(value, vocabulary)
     const explicit = assignment !== undefined
     // Commentary and duplicate tracks cannot be fixed by naming: never a gap.
     const fixable = track.reason !== 'commentary' && track.reason !== 'duplicate_language'
@@ -964,10 +1021,15 @@ function DonorRow({
       fixable &&
       explicit &&
       value !== '' &&
-      (admitted ? !admitted.has(value) : track.reason === 'not_in_donor_languages')
+      (admitted
+        ? !admitted.has(canonical)
+        : // Until settings load, the server reason is the signal — but only for
+          // the value the server actually judged. A newer pick is not stale.
+          track.reason === 'not_in_donor_languages' && track.language === value)
     return {
       track,
       value,
+      canonical,
       empty,
       invalid,
       gap: fixable && (empty || invalid),
@@ -980,7 +1042,7 @@ function DonorRow({
   const emptyLanguageTracks = languageInfo.filter((info) => info.gap && info.empty)
   const invalidLanguages: Record<number, string> = {}
   for (const info of languageInfo) {
-    if (info.invalid) invalidLanguages[info.track.stream_index] = info.value
+    if (info.invalid) invalidLanguages[info.track.stream_index] = info.canonical || info.value
   }
   const missingLanguage = languageInfo.some((info) => info.gap)
   const allowedCodes = admitted ? Array.from(admitted) : undefined

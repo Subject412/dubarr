@@ -54,12 +54,12 @@ func (s *Service) arrAvailability(ctx context.Context) arrAvailability {
 	if err != nil {
 		slog.Default().Debug("queue: could not read the arr instance health for a diagnosis",
 			"component", "queue", "error", err)
-		// The configuration alone still answers the one case that needs no
-		// health: nothing is set up. Anything else is genuinely unknown.
-		if avail := classifyArrAvailability(conns, nil); avail.Readiness == arrNotConfigured {
-			return avail
-		}
-		return arrAvailability{Readiness: arrUnknown}
+		// A configuration we can read still answers the question the row needs:
+		// with nothing enabled it is not_configured, and an enabled instance we
+		// could not check is unchecked, not unknown. The health row is a cache of
+		// the last pass; failing to read it must not hide Identify while an
+		// enabled connection may still answer.
+		return classifyArrAvailability(conns, nil)
 	}
 	return classifyArrAvailability(conns, rows)
 }

@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -54,6 +55,8 @@ func TestClassifyArrAvailability(t *testing.T) {
 			wantKinds: []string{"radarr"},
 		},
 		{
+			// This is also the input the unreadable-health fallback feeds the
+			// classifier: an enabled instance with no verdict is askable.
 			name:      "enabled with no attempt yet",
 			conns:     []settings.ArrConnection{arrConnection("radarr", "http://radarr:7878", true)},
 			want:      arrUnchecked,
@@ -168,6 +171,26 @@ func TestClassifyArrAvailability(t *testing.T) {
 				t.Error("a diagnosis has no sentence")
 			}
 		})
+	}
+}
+
+// TestArrAvailabilityKeepsAnUnreadableHealthAskable is the read path the table
+// cannot model: settings says an instance is enabled but the arr_instances read
+// fails. The row must stay askable, so Identify is not hidden while a working
+// connection may still answer.
+func TestArrAvailabilityKeepsAnUnreadableHealthAskable(t *testing.T) {
+	h := newHarness(t)
+	h.setArrConnections(t, arrConnection("radarr", "http://radarr:7878", true))
+	if _, err := h.db.Exec(`DROP TABLE arr_instances`); err != nil {
+		t.Fatalf("drop arr_instances: %v", err)
+	}
+
+	got := h.svc.arrAvailability(context.Background())
+	if got.Readiness != arrUnchecked {
+		t.Fatalf("readiness = %q, want unchecked", got.Readiness)
+	}
+	if strings.Join(got.Kinds, ",") != "radarr" {
+		t.Fatalf("kinds = %v, want [radarr]", got.Kinds)
 	}
 }
 

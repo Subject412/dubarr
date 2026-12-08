@@ -148,17 +148,20 @@ func init() {
 // Language is one language Dubarr can accept and store. Code is the canonical
 // ISO 639-1 code ("pl"), ISO2B the bibliographic ISO 639-2/B code Matroska
 // carries ("pol"), ISO3 the terminological ISO 639-3 code the UI displays
-// ("pol", or "deu" where it differs from /B), and Name the English display
-// name ("Polish").
+// ("pol", or "deu" where it differs from /B), Name the English display name
+// ("Polish"), and Aliases the other spellings the table accepts (ISO 639-3/T
+// codes such as "bod" and names such as "deutsch").
 //
 // ISO3 is display/search metadata only: ISO2B remains the code muxing and MKV
-// tagging write, and both are omitted from JSON because the API DTO is the
-// wire shape.
+// tagging write. The API DTO carries ISO3 and ISO2B on the wire, so ISO3 stays
+// omitted here and ISO2B/Aliases leave with the vocabulary the UI normalises
+// stored policy values through.
 type Language struct {
-	Code  string `json:"code"`
-	ISO2B string `json:"-"`
-	ISO3  string `json:"-"`
-	Name  string `json:"name"`
+	Code    string   `json:"code"`
+	ISO2B   string   `json:"iso2b"`
+	ISO3    string   `json:"-"`
+	Name    string   `json:"name"`
+	Aliases []string `json:"aliases,omitempty"`
 }
 
 // ParseLanguage resolves a language tag, ISO 639-2/B or /T code, or
@@ -210,7 +213,13 @@ func LegacyToken(raw string) (string, bool) {
 func Languages() []Language {
 	out := make([]Language, 0, len(iso639Table))
 	for iso1, entry := range iso639Table {
-		out = append(out, Language{Code: iso1, ISO2B: entry.iso2B, ISO3: entry.iso3Code(), Name: displayName(entry.name)})
+		out = append(out, Language{
+			Code:    iso1,
+			ISO2B:   entry.iso2B,
+			ISO3:    entry.iso3Code(),
+			Name:    displayName(entry.name),
+			Aliases: append([]string(nil), entry.aliases...),
+		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {

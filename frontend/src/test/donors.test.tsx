@@ -6,6 +6,29 @@ import { DonorsPage } from '../pages/Donors'
 import { queryKeys } from '../lib/hooks'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
+type User = ReturnType<typeof userEvent.setup>
+
+/** Opens one row's `…` menu (U10: secondaries live behind it). */
+async function openRowMenu(user: User, row: HTMLElement) {
+  await user.click(within(row).getByRole('button', { name: /^Actions for/ }))
+  return screen.findByRole('menu')
+}
+
+async function chooseRowAction(user: User, row: HTMLElement, name: string) {
+  await openRowMenu(user, row)
+  await user.click(await screen.findByRole('menuitem', { name }))
+}
+
+/** Opens the collapsed detail panel that holds match details and the track table. */
+async function openTracks(user: User, row: HTMLElement) {
+  await chooseRowAction(user, row, 'Choose tracks')
+}
+
+/** Opens the collapsed identify/library-search panel. */
+async function openIdentify(user: User, row: HTMLElement) {
+  await chooseRowAction(user, row, 'Identify / search library')
+}
+
 const readyCandidate = {
   id: 7,
   status: 'pending_approval',
@@ -935,7 +958,12 @@ describe('donor page states, tracks and explicit approval', () => {
 
     const row = await screen.findByTestId('donor-item-7')
     expect(within(row).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
-    expect(within(row).getByText('Minions and Monsters (2026) [ArcA310].mkv')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('1 of 1 track')
+
+    await openTracks(user, row)
+    expect(within(row).getByTestId('donor-target')).toHaveTextContent(
+      'Minions and Monsters (2026) [ArcA310].mkv',
+    )
     expect(within(row).getByTestId('donor-target-languages')).toHaveTextContent('pl, en')
     expect(within(row).getByTestId('donor-vault-languages')).toHaveTextContent('pl')
     expect(within(row).getByTestId('donor-tracks')).toBeInTheDocument()
@@ -1033,7 +1061,7 @@ describe('donor page states, tracks and explicit approval', () => {
 
     // The approval moves the row on; returning it to review brings the approve
     // controls back on the very same row, with no tick carried over.
-    await user.click(await within(row).findByRole('button', { name: 'Return to review' }))
+    await chooseRowAction(user, row, 'Return to review')
     const force = await within(row).findByRole('checkbox', { name: 'Start without waiting' })
     expect(force).not.toBeChecked()
 
@@ -1054,6 +1082,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     const polish = within(row).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })
     const approve = within(row).getByRole('button', { name: 'Approve' })
     expect(approve).toBeEnabled()
@@ -1071,22 +1100,26 @@ describe('donor page states, tracks and explicit approval', () => {
 
   it('explains a nothing-wanted row per track and disables Approve but keeps Reject', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [nothingWantedFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-8')
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
       /Nothing to take: the target and the vault already have Polish/,
     )
+    await openTracks(user, row)
     expect(within(row).getByTestId('donor-track-2')).toHaveTextContent(
       /Already in the target and the vault/,
     )
     expect(within(row).getByTestId('donor-track-3')).toHaveTextContent(/Commentary/)
     expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
-    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
   })
 
   it('shows a not-in-library row with its parsed title, the arr note and the match path but no Approve', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [notInLibraryFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-3')
@@ -1094,12 +1127,14 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
       /No mirrored title matches this release/,
     )
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    await openIdentify(user, row)
     expect(within(row).getByRole('button', { name: /Identify with arr/ })).toBeInTheDocument()
     expect(
       within(row).getByPlaceholderText('Search the arr library… (title, or title S01E02)'),
     ).toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
   })
 
   it('keeps identify and manual match for a not-identified row and offers no Approve', async () => {
@@ -1112,6 +1147,7 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     const before = calls(fetchMock, '/api/watch/files', 'GET').length
 
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
     await user.click(within(result).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
@@ -1153,6 +1189,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     const toggle = within(row).getByTestId('include-specials')
     expect(toggle).not.toBeChecked()
     expect(toggle).toHaveAttribute('aria-label', 'Include specials')
@@ -1189,6 +1226,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     expect(within(row).getByText('Type at least 2 characters.')).toBeInTheDocument()
 
     const before = calls(fetchMock, '/api/imports/search-library', 'GET').length
@@ -1207,6 +1245,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     const input = within(row).getByPlaceholderText(/Search the arr library/)
     const miss = 'No library matches — check the title or refresh the Library.'
 
@@ -1254,12 +1293,14 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
     await user.click(within(result).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
     await waitFor(() => expect(calls(fetchMock, '/api/queue/4/match', 'POST')).toHaveLength(1))
 
     const readyRow = await screen.findByTestId('donor-item-4')
+    await openTracks(user, readyRow)
     const polish = within(readyRow).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })
     const english = within(readyRow).getByRole('checkbox', { name: /Select track 2 \(en\)/ })
     await waitFor(() => expect(polish).toBeChecked())
@@ -1292,6 +1333,7 @@ describe('donor page states, tracks and explicit approval', () => {
       /1 of 3 donor tracks is wanted/,
     )
     expect(within(row).getByText('S01E02')).toBeInTheDocument()
+    await openTracks(user, row)
     expect(within(row).getByTestId('donor-tracks')).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
     const approve = within(row).getByRole('button', { name: 'Approve' })
@@ -1329,11 +1371,14 @@ describe('donor page states, tracks and explicit approval', () => {
       'fetch',
       donorsFetch({ files: [approvedFile, completedFile, failedFile, rejectedFile] }),
     )
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const approved = await screen.findByTestId('donor-item-13')
     expect(within(approved).getByTestId('donor-state')).toHaveTextContent('Approved')
-    expect(within(approved).getByRole('button', { name: 'Return to review' })).toBeEnabled()
+    const requeueMenu = await openRowMenu(user, approved)
+    expect(within(requeueMenu).getByRole('menuitem', { name: 'Return to review' })).toBeEnabled()
+    await user.keyboard('{Escape}')
 
     for (const [id, label] of [
       [9, 'Completed'],
@@ -1347,10 +1392,13 @@ describe('donor page states, tracks and explicit approval', () => {
     const failed = await screen.findByTestId('donor-item-14')
     expect(within(failed).getByTestId('donor-state')).toHaveTextContent('Failed')
     expect(failed).toHaveTextContent('no donor tracks were recorded for this approval')
-    expect(within(failed).getByRole('button', { name: 'Dismiss' })).toBeEnabled()
     expect(within(failed).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(within(failed).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
-    expect(within(failed).queryByRole('button', { name: 'Return to review' })).not.toBeInTheDocument()
+    const failMenu = await openRowMenu(user, failed)
+    expect(within(failMenu).getByRole('menuitem', { name: 'Dismiss' })).toBeEnabled()
+    expect(within(failMenu).queryByRole('menuitem', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(
+      within(failMenu).queryByRole('menuitem', { name: 'Return to review' }),
+    ).not.toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -1432,7 +1480,8 @@ describe('donor page states, tracks and explicit approval', () => {
     await user.click(within(row).getByRole('button', { name: 'Approve' }))
     await waitFor(() => expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before))
 
-    await user.click(within(row).getByRole('button', { name: 'Reject' }))
+    await chooseRowAction(user, row, 'Reject')
+    await user.click(await screen.findByRole('button', { name: 'Reject donor' }))
     await waitFor(() =>
       expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before + 1),
     )
@@ -1467,7 +1516,7 @@ describe('donor queue shows only waiting work (#196)', () => {
     expect(row).toHaveTextContent('no donor tracks were recorded for this approval')
     const before = calls(fetchMock, '/api/watch/files', 'GET').length
 
-    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+    await chooseRowAction(user, row, 'Dismiss')
 
     await waitFor(() => expect(calls(fetchMock, '/api/queue/14/dismiss', 'POST')).toHaveLength(1))
     await waitFor(() =>
@@ -1519,6 +1568,7 @@ describe('donor identify evidence', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
     // The parse and the mirror disagree on the title; the evidence says why the
@@ -1545,6 +1595,7 @@ describe('donor identify evidence', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
     expect(result).toHaveTextContent(/tmdb 1315772/)
@@ -1561,6 +1612,7 @@ describe('donor identify evidence', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
     const evidence = within(result).getAllByTestId('candidate-evidence')
@@ -1581,6 +1633,7 @@ describe('donor identify evidence', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
 
@@ -1601,6 +1654,7 @@ describe('donor identify evidence', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
 
@@ -1620,6 +1674,7 @@ describe('donor identify evidence', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, row)
     await user.click(within(row).getByRole('button', { name: /Identify with arr/ }))
     const result = await within(row).findByTestId('identify-result')
 
@@ -1642,6 +1697,7 @@ describe('donor identify evidence', () => {
     expect(within(libraryRow).getByTestId('donor-state-reason')).toHaveTextContent(
       /Add it in Radarr\/Sonarr and refresh the library/,
     )
+    await openIdentify(user, libraryRow)
     await user.click(within(libraryRow).getByRole('button', { name: /Identify with arr/ }))
     const panel = await within(libraryRow).findByTestId('identify-ambiguous')
     expect(panel).toHaveTextContent(/choose one/)
@@ -1660,6 +1716,7 @@ describe('donor identify evidence', () => {
     expect(within(pickRow).getByTestId('donor-state-reason')).toHaveTextContent(
       /identify it or match it manually/,
     )
+    await openIdentify(user, pickRow)
     await user.click(within(pickRow).getByRole('button', { name: /Identify with arr/ }))
     const pickResult = await within(pickRow).findByTestId('identify-result')
     await user.click(within(pickResult).getByRole('button', { name: /Kraina Lodu \(2013\)/ }))
@@ -1674,6 +1731,7 @@ describe('donor identify evidence', () => {
     vi.stubGlobal('fetch', unparsableFetch)
     const unparsableRender = renderWithProviders(<DonorsPage />, { route: '/donors' })
     const unparsableRow = await screen.findByTestId('donor-item-4')
+    await openIdentify(user, unparsableRow)
     await user.click(within(unparsableRow).getByRole('button', { name: /Identify with arr/ }))
     expect(await within(unparsableRow).findByTestId('identify-unparsable')).toHaveTextContent(
       /arr could not parse this release name/,
@@ -1685,9 +1743,11 @@ describe('donor identify evidence', () => {
 describe('donor match evidence and multi-episode', () => {
   it('shows the persisted match evidence', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     expect(within(row).getByTestId('donor-match-source')).toHaveTextContent(
       'Matched automatically by TMDB id.',
     )
@@ -1695,25 +1755,31 @@ describe('donor match evidence and multi-episode', () => {
 
   it('shows matched by hand for a manual pick', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [manualMatchFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-31')
+    await openTracks(user, row)
     expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Matched by hand.')
   })
 
   it('shows — for a legacy exact match', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [legacyExactFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-32')
+    await openTracks(user, row)
     expect(within(row).getByTestId('donor-match-source')).toHaveTextContent('Match evidence: —')
   })
 
   it('names the arr title lookup as the match source', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [lookupMatchFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-35')
+    await openTracks(user, row)
     expect(within(row).getByTestId('donor-match-source')).toHaveTextContent(
       'Matched automatically by arr title lookup.',
     )
@@ -1721,6 +1787,7 @@ describe('donor match evidence and multi-episode', () => {
 
   it('shows a multi-episode donor parked with every parsed number and Reject only', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
+    const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-34')
@@ -1732,9 +1799,10 @@ describe('donor match evidence and multi-episode', () => {
     expect(within(row).getByTestId('donor-multi-episode-hint')).toHaveTextContent(
       'Multi-episode files are never auto-matched.',
     )
-    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Reject' })).toBeEnabled()
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getAllByRole('menuitem')).toHaveLength(1)
+    expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
   })
 
   it('separates seasons for a multi-season donor', async () => {
@@ -1807,7 +1875,7 @@ describe('donor match evidence and multi-episode', () => {
     )
     const before = calls(fetchMock, '/api/watch/files', 'GET').length
 
-    await user.click(within(row).getByRole('button', { name: 'Return to review' }))
+    await chooseRowAction(user, row, 'Return to review')
 
     await waitFor(() =>
       expect(calls(fetchMock, '/api/queue/33/requeue', 'POST')).toHaveLength(1),
@@ -1835,6 +1903,7 @@ describe('vault audio upgrade', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     await user.click(
       within(within(row).getByTestId('donor-track-1')).getByRole('button', {
         name: /Replace vault audio/,
@@ -1871,6 +1940,7 @@ describe('vault audio upgrade', () => {
 
     const row = await screen.findByTestId('donor-item-7')
     const before = calls(fetchMock, '/api/watch/files', 'GET').length
+    await openTracks(user, row)
     await user.click(
       within(within(row).getByTestId('donor-track-1')).getByRole('button', {
         name: /Replace vault audio/,
@@ -1907,6 +1977,7 @@ describe('vault audio upgrade', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     await user.click(
       within(within(row).getByTestId('donor-track-1')).getByRole('button', {
         name: /Replace vault audio/,
@@ -1936,6 +2007,7 @@ describe('vault audio upgrade', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     await user.click(
       within(within(row).getByTestId('donor-track-1')).getByRole('button', {
         name: /Replace vault audio/,
@@ -1986,6 +2058,7 @@ describe('vault audio upgrade', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     await user.click(
       within(within(row).getByTestId('donor-track-1')).getByRole('button', {
         name: /Replace vault audio/,
@@ -2014,6 +2087,7 @@ describe('whole-set upgrade preview (#262)', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     await user.click(
       within(within(row).getByTestId('donor-track-1')).getByRole('button', {
         name: /Replace vault audio/,
@@ -2191,9 +2265,8 @@ describe('donor track language assignment (#197)', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-21')
-    const track = within(row).getByTestId('donor-track-1')
-    expect(within(track).getByText('Choose a language')).toBeInTheDocument()
-    const input = within(track).getByLabelText('Language for track 1')
+    expect(within(row).getByText('Choose a language')).toBeInTheDocument()
+    const input = within(row).getByLabelText('Language for track 1')
     expect(input).toHaveValue('')
 
     await user.click(input)
@@ -2203,7 +2276,9 @@ describe('donor track language assignment (#197)', () => {
     expect(within(list).getByRole('option', { name: 'English (en)' })).toBeInTheDocument()
     // The popup is portalled out of the card/table, so no overflow can clip it.
     expect(list.parentElement).toBe(document.body)
-    expect(track.contains(list)).toBe(false)
+    expect(within(row).getByTestId('donor-approve-blocked')).toHaveTextContent(
+      /Choose a language for track 1 before approval/,
+    )
     expect(row.querySelector('datalist')).toBeNull()
     expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
   })
@@ -2215,14 +2290,14 @@ describe('donor track language assignment (#197)', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-21')
-    const track = within(row).getByTestId('donor-track-1')
-    await user.click(within(track).getByLabelText('Language for track 1'))
+    await user.click(within(row).getByLabelText('Language for track 1'))
     await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
 
     await waitFor(() =>
       expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
     )
     // The server's recomputed answer is the one that makes the track wanted.
+    await openTracks(user, row)
     await waitFor(() =>
       expect(within(row).getByText('Wanted · archive only')).toBeInTheDocument(),
     )
@@ -2247,16 +2322,17 @@ describe('donor track language assignment (#197)', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-21')
-    const track = within(row).getByTestId('donor-track-1')
-    expect(await within(track).findByTestId('language-combobox-error')).toHaveTextContent(
+    expect(await within(row).findByTestId('language-combobox-error')).toHaveTextContent(
       'Could not load languages.',
     )
     // Only the language control is blocked; the listing and the row still render.
-    expect(within(track).getByRole('combobox', { name: 'Language for track 1' })).toHaveAttribute(
+    expect(within(row).getByRole('combobox', { name: 'Language for track 1' })).toHaveAttribute(
       'aria-invalid',
       'true',
     )
-    expect(within(row).getByTestId('donor-track-1')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-approve-blocked')).toHaveTextContent(
+      /Choose a language for track 1 before approval/,
+    )
     expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
   })
 
@@ -2267,6 +2343,7 @@ describe('donor track language assignment (#197)', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
     const track = within(row).getByTestId('donor-track-1')
     expect(within(track).queryByLabelText('Language for track 1')).not.toBeInTheDocument()
 
@@ -2449,9 +2526,11 @@ describe('donor badge column (#331)', () => {
     expect(filename).toHaveAttribute('title', longFilename)
     expect(filename).toHaveClass('truncate')
 
-    const watchLine = filename.closest('p')
-    expect(watchLine).toHaveClass('flex', 'min-w-0')
-    expect(within(watchLine as HTMLElement).getByText('watch file')).toHaveClass('shrink-0')
+    const metaLine = filename.closest('div')
+    expect(metaLine).toHaveClass('flex', 'min-w-0')
+    expect(
+      within(metaLine as HTMLElement).getByTestId('donor-selected-count'),
+    ).toBeInTheDocument()
 
     // The state pill lives in a shrink-0 column, independent of the filename.
     const column = within(row).getByTestId('donor-state').closest('.shrink-0')
@@ -2461,5 +2540,172 @@ describe('donor badge column (#331)', () => {
     const header = row.querySelector('.flex.items-start')
     expect(header).not.toHaveClass('flex-wrap')
     expect(row.querySelector('.min-w-0.flex-1')).not.toBeNull()
+  })
+})
+
+describe('compact donor row (#344)', () => {
+  it('offers Approve as the only primary action and hides the rest in the menu', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(within(row).getAllByRole('button', { name: 'Approve' })).toHaveLength(1)
+    expect(within(row).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    expect(within(row).queryByTestId('donor-detail')).not.toBeInTheDocument()
+    expect(within(row).queryByTestId('donor-tracks')).not.toBeInTheDocument()
+    // Language is not row content unless it blocks approval.
+    expect(
+      within(row).queryByRole('combobox', { name: 'Language for track 1' }),
+    ).not.toBeInTheDocument()
+
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Choose tracks',
+      'Reject',
+    ])
+  })
+
+  it('has no primary action on a parked row; identify/search lives in the menu', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [notIdentifiedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Identify / search library',
+      'Reject',
+    ])
+  })
+
+  it('confirms a reject before moving the row', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await chooseRowAction(user, row, 'Reject')
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Reject this donor?')).toBeInTheDocument()
+    expect(within(dialog).getByText(/the file stays in the Watch Folder/)).toBeInTheDocument()
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(calls(fetchMock, '/api/queue/7/reject', 'POST')).toHaveLength(0)
+
+    await chooseRowAction(user, row, 'Reject')
+    await user.click(await screen.findByRole('button', { name: 'Reject donor' }))
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/7/reject', 'POST')).toHaveLength(1))
+  })
+
+  it('dismisses a failed row and returns an extraction in one click, with no dialog', async () => {
+    const fetchMock = donorsFetch({ files: [failedFile, approvedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const failed = await screen.findByTestId('donor-item-14')
+    await chooseRowAction(user, failed, 'Dismiss')
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/14/dismiss', 'POST')).toHaveLength(1))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    const approved = await screen.findByTestId('donor-item-13')
+    await chooseRowAction(user, approved, 'Return to review')
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/13/requeue', 'POST')).toHaveLength(1))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('keeps the changed selection when the track panel is collapsed', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('checkbox', { name: /Select track 1 \(pl\)/ }))
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('0 of 1 track')
+
+    await chooseRowAction(user, row, 'Hide tracks')
+    expect(within(row).queryByTestId('donor-tracks')).not.toBeInTheDocument()
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('0 of 1 track')
+
+    await openTracks(user, row)
+    expect(within(row).getByRole('checkbox', { name: /Select track 1 \(pl\)/ })).not.toBeChecked()
+    await user.click(within(row).getByRole('checkbox', { name: /Select track 1 \(pl\)/ }))
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
+      })
+    })
+  })
+
+  it('keeps the force checkbox explanation as its accessible description', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], settings: settingsBody('manual', true) }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const force = within(row).getByRole('checkbox', { name: 'Start without waiting' })
+    const helpId = force.getAttribute('aria-describedby')
+    expect(helpId).toBeTruthy()
+    expect(document.getElementById(helpId as string)).toHaveTextContent(
+      'Bypass the tag filter for this one job; it queues now and is never re-held.',
+    )
+    // Below `sm` the words collapse to the checkbox, so the fixed column fits
+    // a 320 px viewport; the accessible name and description survive.
+    expect(within(row).getByText('Start without waiting')).toHaveClass(
+      'sr-only',
+      'sm:not-sr-only',
+    )
+  })
+
+  it('renders one language control for an untagged track, whether the detail is open or closed', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [untaggedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    expect(within(row).getAllByRole('combobox', { name: 'Language for track 1' })).toHaveLength(1)
+
+    await openTracks(user, row)
+    // The open detail table owns the control; the inline blocker would otherwise
+    // duplicate the same accessible name and testid.
+    expect(within(row).getAllByRole('combobox', { name: 'Language for track 1' })).toHaveLength(1)
+    expect(within(row).getAllByTestId('track-language-1')).toHaveLength(1)
+
+    await chooseRowAction(user, row, 'Hide tracks')
+    expect(within(row).getAllByRole('combobox', { name: 'Language for track 1' })).toHaveLength(1)
+  })
+
+  it('counts only selectable tracks in the meta line and matches the mux row padding', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], settings: settingsBody('manual', true) }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    // One of the three donor tracks is selectable, so M is that one, not 3.
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('1 of 1 track')
+
+    // The card body uses the mux row's 12 px rhythm instead of Card's p-5.
+    const card = row.querySelector('section')
+    expect(card).toHaveClass('[&>div]:p-3')
+
+    const header = row.querySelector('.flex.items-start')
+    expect(header).toHaveClass('justify-between')
+    expect(header).not.toHaveClass('flex-wrap')
+    expect(header?.lastElementChild).toHaveClass('shrink-0')
   })
 })

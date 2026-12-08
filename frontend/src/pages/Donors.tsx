@@ -33,6 +33,8 @@ import {
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
 import { LanguageCombobox } from '../components/LanguageCombobox'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
+import { Menu, type MenuItem } from '../components/Menu'
+import { ConfirmDialog } from '../components/ConfirmDialog'
 
 /** Distinct treatment per donor state, so a parked row never looks approvable. */
 const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | 'neutral'; label: string }> = {
@@ -694,19 +696,19 @@ function matchEvidence(candidate: WatchFileCandidate): string | null {
   }
 }
 
-/** The panel tint for the state sentence. */
-function statePanelClass(state: DonorState): string {
+/** The text tint for the state sentence, matching the badge family. */
+function stateTextClass(state: DonorState): string {
   switch (state) {
     case 'ready':
     case 'completed':
-      return 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300/90'
+      return 'text-emerald-300/90'
     case 'failed':
     case 'donor_unreadable':
-      return 'border-red-500/30 bg-red-500/5 text-red-300/90'
+      return 'text-red-300/90'
     case 'rejected':
-      return 'border-ink-700 bg-ink-950/60 text-zinc-400'
+      return 'text-zinc-400'
     default:
-      return 'border-amber-500/30 bg-amber-500/5 text-amber-300/90'
+      return 'text-amber-300/90'
   }
 }
 
@@ -788,6 +790,11 @@ function DonorRow({
   const upgradeHeadingRef = useRef<HTMLHeadingElement>(null)
   const [requeueError, setRequeueError] = useState<string | null>(null)
   const [requeueing, setRequeueing] = useState(false)
+  // The resting row is compact: the detail panel, the identify panel and the
+  // reject confirm are explicit opens, never row content.
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [identifyOpen, setIdentifyOpen] = useState(false)
+  const [confirmReject, setConfirmReject] = useState(false)
   // Defaults unchecked and lives on the row, so each Approve starts from "no
   // override" unless the operator asks for it on this row.
   const [forceIgnoreTagFilter, setForceIgnoreTagFilter] = useState(false)
@@ -812,24 +819,35 @@ function DonorRow({
   const untagged = tracks.filter(
     (track) => track.reason === 'untagged' && (assignments[track.stream_index] ?? '').trim() === '',
   )
+  const selectableTracks = tracks.filter(trackSelectable)
+  const selectedTracks = selectableTracks.filter((track) => selected.includes(track.stream_index))
+  // A selected track whose language the operator cleared is not approvable: the
+  // archive would get no tag. Both cases keep their language control inline,
+  // because each one blocks Approve until it is answered.
+  const clearedSelected = selectedTracks.filter(
+    (track) => (assignments[track.stream_index] ?? track.language).trim() === '',
+  )
+  const languageGaps = [...untagged, ...clearedSelected]
+  const missingLanguage = languageGaps.length > 0
   const blockReason =
     candidate === null
       ? null
-      : untagged.length > 0
-        ? `Choose a language for track ${untagged.map((track) => track.stream_index).join(', ')} before approval.`
+      : languageGaps.length > 0
+        ? `Choose a language for track ${languageGaps
+            .map((track) => track.stream_index)
+            .join(', ')} before approval.`
         : state === 'nothing_wanted'
           ? candidate.state_reason || 'The donor has no track to take.'
           : state === 'ready' && selected.length === 0
             ? 'Select at least one donor track to approve.'
             : null
-  const selectedTracks = tracks.filter(
-    (track) => trackSelectable(track) && selected.includes(track.stream_index),
-  )
-  // A selected track whose language the operator cleared is not approvable: the
-  // archive would get no tag.
-  const missingLanguage =
-    untagged.length > 0 ||
-    selectedTracks.some((track) => (assignments[track.stream_index] ?? track.language).trim() === '')
+  // The state sentence already says a nothing-wanted row has nothing to take;
+  // only a blocker the sentence does not cover earns its own line.
+  const blockLine =
+    showsApprove(state) && blockReason && blockReason !== candidate?.state_reason
+      ? blockReason
+      : null
+  const heading = candidate ? mediaHeading(candidate, file.filename) : file.filename
   const provenance = candidate ? matchEvidence(candidate) : null
   const targetLanguageText =
     candidate && !candidate.target_languages_known
@@ -1022,34 +1040,75 @@ function DonorRow({
   const addedProposals =
     upgradeSet?.proposed.filter((proposal) => proposal.replace_track_id === 0) ?? []
 
+  // One primary action by state; everything secondary lives behind the menu.
+  const menuItems: MenuItem[] = []
+  if (candidate && tracks.length > 0) {
+    menuItems.push({
+      id: 'tracks',
+      label: detailOpen ? 'Hide tracks' : 'Choose tracks',
+      title: 'Match details, the donor track table and vault replacement.',
+      onSelect: () => setDetailOpen((open) => !open),
+    })
+  }
+  if (candidate && canIdentify(state)) {
+    menuItems.push({
+      id: 'identify',
+      label: identifyOpen ? 'Hide library search' : 'Identify / search library',
+      title: 'Look the release up in the arr, or pick the library item by hand.',
+      onSelect: () => setIdentifyOpen((open) => !open),
+    })
+  }
+  if (candidate && actionable) {
+    menuItems.push({
+      id: 'reject',
+      label: 'Reject',
+      destructive: true,
+      disabled: busy,
+      title: 'Reject this donor; the file stays in the Watch Folder.',
+      onSelect: () => setConfirmReject(true),
+    })
+  }
+  if (candidate && showsDismiss(state)) {
+    menuItems.push({
+      id: 'dismiss',
+      label: dismissing ? 'Dismissing…' : 'Dismiss',
+      disabled: busy,
+      title: 'Acknowledge this failed row.',
+      onSelect: () => onDismiss(candidate.id),
+    })
+  }
+  if (candidate && showsRequeue(candidate.status)) {
+    menuItems.push({
+      id: 'requeue',
+      label: requeueing ? 'Returning…' : 'Return to review',
+      disabled: busy,
+      title: 'Withdraw this automatic approval and review it again.',
+      onSelect: requeue,
+    })
+  }
+
   return (
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
-      <Card className="overflow-hidden">
+      <Card className="overflow-hidden [&>div]:p-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <h2
-              className="truncate text-base font-semibold text-zinc-100"
-              title={candidate ? mediaHeading(candidate, file.filename) : file.filename}
-            >
-              {candidate ? mediaHeading(candidate, file.filename) : file.filename}
-            </h2>
-            <p className="mt-1 flex min-w-0 items-center gap-1 text-xs text-zinc-500">
-              <span className="shrink-0">watch file</span>
-              <span className="truncate font-mono text-zinc-400" title={file.filename}>
+            <p className="truncate text-sm font-medium text-zinc-200" title={heading}>
+              {heading}
+            </p>
+            <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
+              <span className="min-w-0 truncate font-mono text-zinc-400" title={file.filename}>
                 {file.filename}
               </span>
-              {episode && <span className="ml-2 shrink-0 text-zinc-400">{episode}</span>}
-            </p>
-            {candidate?.multi_episode && (
-              <p className="mt-1 text-xs text-amber-300/90" data-testid="donor-multi-episode-hint">
-                Multi-episode files are never auto-matched.
-              </p>
-            )}
-            <p className="mt-1 text-xs text-zinc-500">
-              {formatBytes(file.file_size)} · added {new Date(file.modified_at).toLocaleString()}
-            </p>
+              {selectableTracks.length > 0 && (
+                <span className="shrink-0" data-testid="donor-selected-count">
+                  {selectedTracks.length} of {selectableTracks.length}{' '}
+                  {selectableTracks.length === 1 ? 'track' : 'tracks'}
+                </span>
+              )}
+              {episode && <span className="shrink-0 text-zinc-400">{episode}</span>}
+            </div>
           </div>
-          <div className="flex shrink-0 items-center justify-end gap-2">
+          <div className="flex shrink-0 items-center justify-end gap-1.5">
             {candidate && candidate.status === 'extracting' && candidate.auto_accepted && (
               <span data-testid="donor-auto-accepted">
                 <Badge tone="accent">Approved automatically</Badge>
@@ -1062,21 +1121,70 @@ function DonorRow({
             ) : (
               <Badge tone="warning">not picked up yet</Badge>
             )}
+            {showsApprove(state) && forceAllowed && (
+              <>
+                <label
+                  className="flex items-center gap-1.5 text-[11px] text-zinc-300"
+                  title="Bypass the tag filter for this one job; it queues now and is never re-held."
+                >
+                  <input
+                    id={forceId}
+                    type="checkbox"
+                    className="h-4 w-4 shrink-0 accent-accent-500"
+                    aria-label="Start without waiting"
+                    aria-describedby={`${forceId}-help`}
+                    checked={forceIgnoreTagFilter}
+                    onChange={(event) => setForceIgnoreTagFilter(event.target.checked)}
+                  />
+                  {/* The words are hidden below `sm` so the fixed column fits a
+                      320 px viewport; the input keeps its accessible name and
+                      the help text stays associated through `aria-describedby`. */}
+                  <span className="sr-only sm:not-sr-only sm:whitespace-nowrap">
+                    Start without waiting
+                  </span>
+                </label>
+                <p id={`${forceId}-help`} className="sr-only">
+                  Bypass the tag filter for this one job; it queues now and is never re-held.
+                </p>
+              </>
+            )}
+            {showsApprove(state) && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={
+                  busy || state !== 'ready' || selectedTracks.length === 0 || missingLanguage
+                }
+                aria-describedby={blockLine ? blockHintId : undefined}
+                onClick={approve}
+              >
+                {approving ? 'Approving…' : 'Approve'}
+              </Button>
+            )}
+            <Menu label={`Actions for ${heading}`} portal items={menuItems} />
           </div>
         </div>
 
         {candidate && candidate.state_reason && (
-          <div
+          <p
             data-testid="donor-state-reason"
-            className={cn('mt-3 rounded-lg border p-3 text-xs', statePanelClass(state))}
+            className={cn('mt-1 text-[11px]', stateTextClass(state))}
           >
             {candidate.state_reason}
-            {hint && <p className="mt-1 text-zinc-400">{hint}</p>}
-          </div>
+            {hint && <span className="text-zinc-400"> {hint}</span>}
+          </p>
         )}
 
-        {candidate && candidate.matched && (
-          <dl className="mt-4 grid gap-3 sm:grid-cols-2">
+        {candidate?.multi_episode && (
+          <p className="mt-1 text-[11px] text-amber-300/90" data-testid="donor-multi-episode-hint">
+            Multi-episode files are never auto-matched.
+          </p>
+        )}
+
+        {candidate && detailOpen && (
+          <div className="mt-3" data-testid="donor-detail">
+            {candidate.matched && (
+              <dl className="grid gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Matched target file</dt>
               <dd
@@ -1321,9 +1429,11 @@ function DonorRow({
               </p>
             )}
           </div>
+            )}
+          </div>
         )}
 
-        {candidate && canIdentify(state) && (
+        {candidate && identifyOpen && canIdentify(state) && (
           <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
@@ -1363,93 +1473,56 @@ function DonorRow({
           </p>
         )}
 
-        {candidate &&
-          (actionable ||
-            showsApprove(state) ||
-            showsDismiss(state) ||
-            showsRequeue(candidate.status)) && (
-          <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-ink-800 pt-4">
-            {approveError && (
-              <p
-                data-testid="donor-approve-error"
-                className="mr-auto text-xs text-red-400"
-              >
-                {approveError.message}
-              </p>
-            )}
-            {requeueError && (
-              <p data-testid="donor-requeue-error" className="mr-auto text-xs text-red-400">
-                {requeueError}
-              </p>
-            )}
-            {blockReason && showsApprove(state) && (
+        {approveError && (
+          <p data-testid="donor-approve-error" className="mt-2 text-[11px] text-red-400">
+            {approveError.message}
+          </p>
+        )}
+        {requeueError && (
+          <p data-testid="donor-requeue-error" className="mt-2 text-[11px] text-red-400">
+            {requeueError}
+          </p>
+        )}
+
+        {candidate && showsApprove(state) && (blockLine || languageGaps.length > 0) && (
+          <div className="mt-2 flex flex-wrap items-center gap-3" data-testid="donor-blocker">
+            {blockLine && (
               <p
                 id={blockHintId}
                 data-testid="donor-approve-blocked"
-                className="mr-auto text-xs text-amber-300/90"
+                className="text-[11px] text-amber-300/90"
               >
-                Approve unavailable: {blockReason}
+                {blockLine}
               </p>
             )}
-            {actionable && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy}
-                onClick={() => candidate && onReject(candidate.id)}
-              >
-                {rejecting ? 'Rejecting…' : 'Reject'}
-              </Button>
-            )}
-            {showsApprove(state) && forceAllowed && (
-              <div className="flex max-w-sm items-start gap-2 text-left text-xs">
-                <input
-                  id={forceId}
-                  type="checkbox"
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-accent-500"
-                  checked={forceIgnoreTagFilter}
-                  onChange={(event) => setForceIgnoreTagFilter(event.target.checked)}
-                  aria-describedby={`${forceId}-help`}
-                />
-                <div>
-                  <label htmlFor={forceId} className="font-medium text-zinc-300">
-                    Start without waiting
-                  </label>
-                  <p id={`${forceId}-help`} className="mt-0.5 text-zinc-500">
-                    Bypass the tag filter for this one job; it queues now and is never re-held.
-                  </p>
-                </div>
+            {languageGaps.length > 0 && !detailOpen && (
+              <div className="flex flex-wrap items-start gap-3">
+                {languageGaps.map((track) => (
+                  <TrackLanguageCell
+                    key={track.stream_index}
+                    track={track}
+                    assignment={assignments[track.stream_index]}
+                    onAssign={onAssign}
+                  />
+                ))}
               </div>
             )}
-            {showsApprove(state) && (
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={
-                  busy || state !== 'ready' || selectedTracks.length === 0 || missingLanguage
-                }
-                aria-describedby={blockReason ? blockHintId : undefined}
-                onClick={approve}
-              >
-                {approving ? 'Approving…' : 'Approve'}
-              </Button>
-            )}
-            {showsDismiss(state) && (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy}
-                onClick={() => candidate && onDismiss(candidate.id)}
-              >
-                {dismissing ? 'Dismissing…' : 'Dismiss'}
-              </Button>
-            )}
-            {showsRequeue(candidate.status) && (
-              <Button variant="secondary" size="sm" disabled={busy} onClick={requeue}>
-                {requeueing ? 'Returning…' : 'Return to review'}
-              </Button>
-            )}
           </div>
+        )}
+
+        {candidate && (
+          <ConfirmDialog
+            open={confirmReject}
+            title="Reject this donor?"
+            description="The row leaves the queue as rejected; the file stays in the Watch Folder."
+            confirmLabel="Reject donor"
+            busy={rejecting}
+            onCancel={() => setConfirmReject(false)}
+            onConfirm={() => {
+              setConfirmReject(false)
+              onReject(candidate.id)
+            }}
+          />
         )}
       </Card>
     </div>

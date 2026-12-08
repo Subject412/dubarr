@@ -359,6 +359,85 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 }
 
+// TestProcessOnceShortFilmRunsTheOrdinaryPlan is #391's acceptance path: a
+// 30 s clip on the seeded Maximum-accuracy section (piecewise on) runs the
+// ordinary six-checkpoint plan, records the dense-plan-short fallback and
+// completes through the real worker and mux step. Before the fix the dense
+// planner's refusal propagated as a failed job.
+//
+// The waveform engine is the rig's stub: the fixture's donor is 1.2 s shorter
+// than its target, so a real correlation would trip the short-window tripwire
+// and test the window fallback instead of this one. The planner, the window
+// slicer with real ffmpeg decodes, syncjob and the worker are the production
+// ones; the subject here is the plan fallback, not correlation quality.
+func TestProcessOnceShortFilmRunsTheOrdinaryPlan(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not on PATH")
+	}
+
+	r := newHintLoopRig(t)
+	// The rig pins balanced/off for its own subjects; this one is the shipped
+	// Maximum-accuracy section, whose piecewise block is on.
+	maxRaw, err := json.Marshal(settings.StrategyOptions(settings.Preset(analyze.PresetMaximumAccuracy)))
+	if err != nil {
+		t.Fatalf("marshal maximum-accuracy strategy: %v", err)
+	}
+	if err := r.settings.Set(context.Background(), settings.KeySyncStrategy, maxRaw); err != nil {
+		t.Fatalf("set maximum-accuracy strategy: %v", err)
+	}
+	// One pass must carry the job from analysis through the mux.
+	setMuxOptions(t, r.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputReplace,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+
+	jobID := r.newJob(t)
+	engine := &loopEngine{}
+	engine.set(1200, 0, 0.9, 20)
+	svc := r.newServiceWithProbe(t, engine, shortFilmProbeJSON)
+	mx := &fakeMuxer{}
+	w := r.newWorker(t, svc, mx)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	w.drain(ctx)
+
+	rec, ok, err := r.store.SyncJobByID(ctx, jobID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("job status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if rec.AnalysisSource != analyze.AnalysisSourceWindows {
+		t.Fatalf("analysis_source = %q, want %q", rec.AnalysisSource, analyze.AnalysisSourceWindows)
+	}
+	if rec.AnalysisFallback != analyze.PiecewiseFallbackDensePlanShort {
+		t.Fatalf("analysis_fallback = %q, want %q", rec.AnalysisFallback, analyze.PiecewiseFallbackDensePlanShort)
+	}
+	if len(mx.jobs) != 1 {
+		t.Fatalf("muxed %d jobs, want 1", len(mx.jobs))
+	}
+
+	var report analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &report); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if report.Piecewise != nil {
+		t.Fatalf("report.Piecewise = %+v, want nil: the dense plan was never placed", report.Piecewise)
+	}
+	if report.PiecewiseFallback != analyze.PiecewiseFallbackDensePlanShort {
+		t.Fatalf("report.piecewise_fallback = %q, want %q",
+			report.PiecewiseFallback, analyze.PiecewiseFallbackDensePlanShort)
+	}
+	if got, want := len(report.Checkpoints), len(analyze.DefaultCheckpointPositionsPct); got != want {
+		t.Fatalf("checkpoints = %d, want the ordinary %d", got, want)
+	}
+	if report.Verdict != analyze.VerdictOK {
+		t.Fatalf("verdict = %q, want %q", report.Verdict, analyze.VerdictOK)
+	}
+}
+
 func copyFileForTest(t *testing.T, src, dst string) {
 	t.Helper()
 	data, err := os.ReadFile(src)
@@ -462,6 +541,20 @@ const loopProbeJSON = `{
      "tags": {"language": "eng"}}
   ],
   "format": {"format_name": "wav"}
+}`
+
+// shortFilmProbeJSON is a duration-reporting fake answer: a 30 s clip whose
+// stream and container both state their origin, so the window planner can size
+// a plan from it. loopProbeJSON states neither, so every run takes the
+// full-file path.
+const shortFilmProbeJSON = `{
+  "streams": [
+    {"index": 0, "codec_type": "audio", "codec_name": "pcm_s16le",
+     "channels": 1, "channel_layout": "mono", "sample_rate": "8000",
+     "start_time": "0.000000", "duration": "30.000000",
+     "tags": {"language": "eng"}}
+  ],
+  "format": {"format_name": "wav", "duration": "30.000000", "start_time": "0.000000"}
 }`
 
 // hintLoopRig is the smallest real job fixture the loop needs: a vault track
@@ -620,10 +713,17 @@ func (r *hintLoopRig) newJob(t *testing.T) int64 {
 
 func (r *hintLoopRig) newService(t *testing.T, engine analyze.Engine) *syncjob.Service {
 	t.Helper()
+	return r.newServiceWithProbe(t, engine, loopProbeJSON)
+}
+
+// newServiceWithProbe builds the same service with a chosen fake ffprobe
+// answer, so a test can state durations and origins the window planner needs.
+func (r *hintLoopRig) newServiceWithProbe(t *testing.T, engine analyze.Engine, probeJSON string) *syncjob.Service {
+	t.Helper()
 	prober := probe.New(probe.Dependencies{
 		FFprobePath: "fake-ffprobe",
 		Run: func(context.Context, string, ...string) ([]byte, error) {
-			return []byte(loopProbeJSON), nil
+			return []byte(probeJSON), nil
 		},
 	})
 	return syncjob.RegisterRoutes(http.NewServeMux(), syncjob.Dependencies{

@@ -2098,6 +2098,109 @@ func TestClassifyOneSegmentPiecewiseCannotLaunderUnreliable(t *testing.T) {
 	}
 }
 
+// TestAnalyzePiecewisePlanFallsBackOnShortMedia is #391: media shorter than
+// one dense window has no dense plan to place, and must not fail the job. It
+// runs the ordinary six-checkpoint plan, records the substitution and — the
+// part that decides completed vs needs_review — never consults the segmenter
+// (which would reject six points as too few). A 600 s control proves the
+// fallback did not replace the dense path.
+func TestAnalyzePiecewisePlanFallsBackOnShortMedia(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ParallelCheckpoints = 1
+	cfg.AnalysisSource = AnalysisSourceWindows
+	cfg.Piecewise.Enabled = true
+	cfg.Piecewise.StepSec = 45
+	cfg.Piecewise.WindowSec = 60
+
+	shortReq := request(t.TempDir())
+	shortReq.DurationSec = 30
+	shortSlicer := &recordingSlicer{target: shortReq.TargetPath, donor: shortReq.DonorPath}
+	shortCfg := cfg
+	shortCfg.Slicer = shortSlicer
+
+	shortOffsets := make([]float64, len(DefaultCheckpointPositionsPct))
+	for i := range shortOffsets {
+		shortOffsets[i] = -340
+	}
+	shortEng := &scriptedEngine{offsets: shortOffsets, qualities: fillQualities(len(shortOffsets), 0.9)}
+
+	short, err := Analyze(context.Background(), shortEng, shortCfg, shortReq)
+	if err != nil {
+		t.Fatalf("30 s Analyze: %v", err)
+	}
+	if got, want := len(short.Checkpoints), len(DefaultCheckpointPositionsPct); got != want {
+		t.Fatalf("30 s checkpoints = %d, want the ordinary six-point plan's %d", got, want)
+	}
+	for i, cp := range short.Checkpoints {
+		if cp.SliceStartSec != 0 || cp.SliceLenSec != 30 {
+			t.Fatalf("30 s checkpoint %d slice = %v+%v, want 0+30 (clamped to the whole clip)",
+				i, cp.SliceStartSec, cp.SliceLenSec)
+		}
+	}
+	if short.Piecewise != nil {
+		t.Fatalf("30 s report.Piecewise = %+v, want nil: the dense plan was never placed", short.Piecewise)
+	}
+	if short.PiecewiseFallback != PiecewiseFallbackDensePlanShort {
+		t.Fatalf("30 s piecewise_fallback = %q, want %q", short.PiecewiseFallback, PiecewiseFallbackDensePlanShort)
+	}
+	if short.ReviewReason != "" {
+		t.Fatalf("30 s review_reason = %q, want empty: the fallback must complete quietly", short.ReviewReason)
+	}
+	if short.Application != nil {
+		t.Fatalf("30 s application = %+v, want nil: the fallback is a plain copy", short.Application)
+	}
+	if short.Verdict != VerdictOK {
+		t.Fatalf("30 s verdict = %q, want %q", short.Verdict, VerdictOK)
+	}
+	if slices, _ := shortSlicer.counts(); slices != len(DefaultCheckpointPositionsPct) {
+		t.Fatalf("30 s slicer calls = %d, want %d (one per ordinary checkpoint)", slices, len(DefaultCheckpointPositionsPct))
+	}
+	if len(shortEng.calls) != len(DefaultCheckpointPositionsPct) {
+		t.Fatalf("30 s engine jobs = %d, want %d", len(shortEng.calls), len(DefaultCheckpointPositionsPct))
+	}
+
+	// 600 s is long enough for a dense grid: it must still plan piecewise, and
+	// the fallback must stay empty. The dense plan is computed first so the
+	// scripted answers track the grid rather than a guessed count.
+	timing := Timing{
+		Target: SourceTiming{DurationSec: 600, OriginKnown: true},
+		Donor:  SourceTiming{DurationSec: 600, OriginKnown: true},
+	}
+	densePlan, err := PlanWindowsEvery(timing, cfg.Piecewise.StepSec, cfg.Piecewise.WindowSec)
+	if err != nil {
+		t.Fatalf("600 s PlanWindowsEvery: %v", err)
+	}
+	if len(densePlan) <= len(DefaultCheckpointPositionsPct) {
+		t.Fatalf("600 s dense plan = %d checkpoints, want more than the ordinary %d",
+			len(densePlan), len(DefaultCheckpointPositionsPct))
+	}
+
+	longReq := request(t.TempDir())
+	longReq.DurationSec = 600
+	longCfg := cfg
+	longCfg.Slicer = &recordingSlicer{target: longReq.TargetPath, donor: longReq.DonorPath}
+
+	longOffsets := make([]float64, len(densePlan))
+	for i := range longOffsets {
+		longOffsets[i] = -340
+	}
+	longEng := &scriptedEngine{offsets: longOffsets, qualities: fillQualities(len(longOffsets), 0.9)}
+
+	long, err := Analyze(context.Background(), longEng, longCfg, longReq)
+	if err != nil {
+		t.Fatalf("600 s Analyze: %v", err)
+	}
+	if len(long.Checkpoints) != len(densePlan) {
+		t.Fatalf("600 s checkpoints = %d, want the dense plan's %d", len(long.Checkpoints), len(densePlan))
+	}
+	if long.Piecewise == nil {
+		t.Fatal("600 s report.Piecewise is nil: a long-enough clip must still plan piecewise")
+	}
+	if long.PiecewiseFallback != "" {
+		t.Fatalf("600 s piecewise_fallback = %q, want empty: the requested plan ran", long.PiecewiseFallback)
+	}
+}
+
 // TestPiecewiseSingleSegmentIsAnOrdinaryConstantOffset: the dense plan found one
 // plateau, which is the answer on a clean film. That is not a rejection — the
 // job is the ordinary constant-offset copy — so the fixture asserts acceptance

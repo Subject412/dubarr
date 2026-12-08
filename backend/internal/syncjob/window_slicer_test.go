@@ -34,6 +34,72 @@ const (
 	testDonorStart  = 20 * time.Millisecond
 )
 
+// pinMaximumAccuracy stores the seeded Maximum-accuracy section — the shipped
+// fresh-install default, whose piecewise block is on — for a test whose subject
+// is the piecewise path (#391). newHarness pins the legacy balanced/off section
+// instead; call this after it to switch.
+func pinMaximumAccuracy(t *testing.T, f *fixture) {
+	t.Helper()
+	raw, err := json.Marshal(settings.StrategyOptions(settings.Preset(analyze.PresetMaximumAccuracy)))
+	if err != nil {
+		t.Fatalf("marshal maximum-accuracy strategy: %v", err)
+	}
+	if err := f.settings.Set(context.Background(), settings.KeySyncStrategy, raw); err != nil {
+		t.Fatalf("pin maximum-accuracy strategy: %v", err)
+	}
+}
+
+// TestShortMediaPiecewiseRunsTheOrdinaryPlan is #391 at the job seam: a clip
+// shorter than one dense window keeps analysis_source=windows and runs the
+// ordinary six-checkpoint plan; Execute returns the report's piecewise_fallback
+// as the row's analysis_fallback instead of failing. Segmentation never runs
+// (six points would be rejected and park the job at needs_review), and the
+// fallback does not escalate to a whole-track decode.
+func TestShortMediaPiecewiseRunsTheOrdinaryPlan(t *testing.T) {
+	h := newHarness(t, withDurations(30*time.Second, 30*time.Second))
+	pinMaximumAccuracy(t, h.f)
+	h.engine.script = flatScript(-340)
+
+	jobID := h.newJob(t, analyze.AnalysisSourceWindows)
+	report, source, fallback, err := h.execute(t, jobID)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	if source != analyze.AnalysisSourceWindows {
+		t.Fatalf("analysis_source = %q, want %q: the fallback keeps the requested mode",
+			source, analyze.AnalysisSourceWindows)
+	}
+	if fallback != analyze.PiecewiseFallbackDensePlanShort {
+		t.Fatalf("analysis_fallback = %q, want %q", fallback, analyze.PiecewiseFallbackDensePlanShort)
+	}
+	if report.PiecewiseFallback != analyze.PiecewiseFallbackDensePlanShort {
+		t.Fatalf("report.piecewise_fallback = %q, want %q",
+			report.PiecewiseFallback, analyze.PiecewiseFallbackDensePlanShort)
+	}
+	if report.Piecewise != nil {
+		t.Fatalf("report.Piecewise = %+v, want nil: the dense plan was never placed", report.Piecewise)
+	}
+	if report.ReviewReason != "" {
+		t.Fatalf("review_reason = %q, want empty: the fallback must complete quietly", report.ReviewReason)
+	}
+	if report.Verdict != analyze.VerdictOK {
+		t.Fatalf("verdict = %q, want %q", report.Verdict, analyze.VerdictOK)
+	}
+	if got, want := len(report.Checkpoints), len(analyze.DefaultCheckpointPositionsPct); got != want {
+		t.Fatalf("checkpoints = %d, want the ordinary %d", got, want)
+	}
+	for i, cp := range report.Checkpoints {
+		if cp.SliceStartSec != 0 || cp.SliceLenSec != 30 {
+			t.Fatalf("checkpoint %d slice = %v+%v, want 0+30 (clamped to the 30 s clip)",
+				i, cp.SliceStartSec, cp.SliceLenSec)
+		}
+	}
+	if got := h.wholeDecodeCount(); got != 0 {
+		t.Fatalf("whole-track decodes = %d, want 0: the fallback stays windowed", got)
+	}
+}
+
 // TestModeDecision is the whole decision table: windows only when the setting
 // asks for it, both inputs stated a duration, both stated an origin and the
 // plan validates. Everything else is full, with a reason an operator can read.

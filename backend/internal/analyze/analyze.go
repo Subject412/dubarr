@@ -663,6 +663,11 @@ type Checkpoint struct {
 	SeedFallback bool `json:"seed_fallback,omitempty"`
 }
 
+// PiecewiseFallbackDensePlanShort is the one fallback reason a report records
+// today: the media was shorter than one dense window, so the piecewise plan
+// could not be placed and the ordinary six-checkpoint plan ran instead.
+const PiecewiseFallbackDensePlanShort = "dense-plan-short"
+
 // Report is the persisted multi-point analysis (sync_jobs.checkpoints_json).
 // OffsetsMS and Qualities are flat, checkpoint-ordered views for charting; the
 // Checkpoints slice carries the window details.
@@ -708,8 +713,15 @@ type Report struct {
 	// Piecewise is the segmentation result (#84) and is absent unless the
 	// feature ran: a job on the legacy balanced baseline has no key at all,
 	// which is how a reader tells "piecewise was off" from "piecewise ran and
-	// found nothing".
+	// found nothing". A job that asked for the dense plan but could not place
+	// one (see PiecewiseFallback) is absent here too — read PiecewiseFallback
+	// to tell the two apart.
 	Piecewise *Piecewise `json:"piecewise,omitempty"`
+	// PiecewiseFallback names the plan a job actually ran when the piecewise
+	// plan it asked for could not be placed, so the fallback is not silent:
+	// today only [PiecewiseFallbackDensePlanShort], when the media is shorter
+	// than one dense window. Empty means the requested plan ran.
+	PiecewiseFallback string `json:"piecewise_fallback,omitempty"`
 	// ReviewReason says, in one operator-facing sentence, why a job needs a
 	// human look even though the verdict alone does not demand it — today only
 	// "the cut was not confident, the dominant offset was applied" (D5). It is
@@ -932,6 +944,14 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	// piecewise is on. Six checkpoints cannot locate a boundary; a grid cannot
 	// miss one by more than a step. The shipped path is untouched, so a job
 	// with piecewise off plans exactly what it planned before.
+	//
+	// Media shorter than one dense window is not a planning failure: the dense
+	// grid refuses it ([ErrNoDenseWindow]) and the ordinary six-point plan runs
+	// instead, byte for byte the plan a piecewise-off job makes. A clip that
+	// short cannot hide a 60 s-window-scale cut, so there is nothing to sample
+	// denser. densePlan then gates the segmentation below: running the
+	// segmenter on six points would reject the plan and park the job at
+	// needs_review instead of letting it complete.
 	timing := Timing{
 		Target: SourceTiming{DurationSec: targetDur, OriginKnown: true},
 		Donor:  SourceTiming{DurationSec: donorDur, OriginKnown: true},
@@ -939,9 +959,19 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	var (
 		plan []Window
 		err  error
+		// densePlan is whether the plan being run is the dense one, so
+		// segmentation follows the plan that ran rather than the setting.
+		densePlan = cfg.Piecewise.Enabled
+		// piecewiseFallback names the substitution, empty when none happened.
+		piecewiseFallback string
 	)
 	if cfg.Piecewise.Enabled {
 		plan, err = PlanWindowsEvery(timing, cfg.Piecewise.StepSec, cfg.Piecewise.WindowSec)
+		if errors.Is(err, ErrNoDenseWindow) {
+			plan, err = PlanWindows(timing, pcts, window)
+			densePlan = false
+			piecewiseFallback = PiecewiseFallbackDensePlanShort
+		}
 	} else {
 		plan, err = PlanWindows(timing, pcts, window)
 	}
@@ -950,15 +980,16 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	}
 
 	report := Report{
-		SyncMethod:  method,
-		Reason:      resolved.Pairs[0].Reason,
-		Checkpoints: make([]Checkpoint, len(plan)),
-		OffsetsMS:   make([]float64, len(plan)),
-		Qualities:   make([]float64, len(plan)),
-		MatchZ:      make([]float64, len(plan)),
-		Thresholds:  DefaultThresholds,
-		Strategy:    cfg.Strategy,
-		Seed:        cfg.Seed,
+		SyncMethod:        method,
+		Reason:            resolved.Pairs[0].Reason,
+		Checkpoints:       make([]Checkpoint, len(plan)),
+		OffsetsMS:         make([]float64, len(plan)),
+		Qualities:         make([]float64, len(plan)),
+		MatchZ:            make([]float64, len(plan)),
+		Thresholds:        DefaultThresholds,
+		Strategy:          cfg.Strategy,
+		Seed:              cfg.Seed,
+		PiecewiseFallback: piecewiseFallback,
 	}
 	for _, id := range cfg.skipped() {
 		report.Notes = append(report.Notes,
@@ -1002,9 +1033,11 @@ func Analyze(ctx context.Context, engine Engine, cfg Config, req Request) (Repor
 	// Segmentation runs after the pipeline (every checkpoint answered) and
 	// after the fit (the report keeps the shape of the raw timeline, so a
 	// reader still sees the cut even once the verdict says `ok`): the two are
-	// different statements about the same evidence.
+	// different statements about the same evidence. It is gated on the plan
+	// that actually ran, not on the setting: the short-media fallback planned
+	// six points, which the segmenter would reject as too few.
 	var piecewise *Piecewise
-	if cfg.Piecewise.Enabled {
+	if densePlan {
 		built := BuildSegments(plan, report.OffsetsMS, report.Qualities, cfg.Piecewise, DefaultThresholds)
 		// A deletion join the dense grid placed only to the midpoint of two
 		// confident windows is narrowed here, before the plan is finalised: a

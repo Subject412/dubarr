@@ -270,9 +270,11 @@ type JobInfo struct {
 	CalculatedOffsetMS int64           `json:"calculated_offset_ms"`
 	Report             *analyze.Report `json:"report,omitempty"`
 	// AnalysisSource is the analysis mode the job actually used (windows, or
-	// full after a fallback) and AnalysisFallback why a windowed request did
-	// not run as windows ("2-suspect-windows", ...). Both are omitted for a job
-	// analysed before the columns existed, which the UI renders as "—".
+	// full after a fallback) and AnalysisFallback why it did not run as asked:
+	// a windowed request that became full ("2-suspect-windows", ...), or a
+	// piecewise plan that ran the ordinary plan ("dense-plan-short"). Both are
+	// omitted for a job analysed before the columns existed, which the UI
+	// renders as "—".
 	AnalysisSource   string `json:"analysis_source,omitempty"`
 	AnalysisFallback string `json:"analysis_fallback,omitempty"`
 	ErrorMessage     string `json:"error_message,omitempty"`
@@ -1030,9 +1032,15 @@ func (s *Service) Execute(ctx context.Context, jobID int64) (report analyze.Repo
 	if _, err := medianOffset(run.Report.OffsetsMS); err != nil {
 		return analyze.Report{}, "", "", err
 	}
-	// The row records what the job did, not what the setting asked for: a
-	// windowed request that fell back is stored as full plus its reason, which
-	// is the only version an operator can check afterwards.
+	// The row records what the job did, not what the setting asked for. A
+	// windowed request that fell back is stored as full plus the reason it did;
+	// a job that kept its mode can still carry a reason, when it asked for the
+	// piecewise plan and the media was too short to place one. The window
+	// failure wins when both happened: it is the larger mode change, and the
+	// report keeps the skipped dense plan in piecewise_fallback either way.
+	if run.Fallback == "" {
+		run.Fallback = run.Report.PiecewiseFallback
+	}
 	return run.Report, run.Source, run.Fallback, nil
 }
 
@@ -1044,8 +1052,9 @@ type analysisRun struct {
 	Report analyze.Report
 	// Source is the mode actually used: windows, or full after a fallback.
 	Source string
-	// Fallback is why a windowed request did not run as windows; empty when the
-	// requested mode ran as requested.
+	// Fallback is why a windowed request did not run as windows, or why a
+	// configured piecewise plan ran the ordinary plan; empty when the requested
+	// mode and plan both ran as requested.
 	Fallback string
 	// DecodedSec is every second of audio this job decoded, both sides: the
 	// windows it cut (plus their pre-roll) and, after a fallback, both whole

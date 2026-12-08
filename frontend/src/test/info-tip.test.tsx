@@ -117,7 +117,13 @@ describe('info tooltip (issue #3)', () => {
   it('renders one help button per settings help entry across every field kind', async () => {
     await renderSettings()
 
-    expect(screen.getAllByRole('button', { name: /^About / })).toHaveLength(helpCount)
+    // #358 adds a `?` token helper beside the movie-file `i` tip. It documents
+    // the token grammar, not an authored settings entry, so the canary below
+    // counts only the tips derived from SETTINGS_HELP.
+    const helpButtons = screen
+      .getAllByRole('button', { name: /^About / })
+      .filter((button) => !/ tokens$/.test(button.getAttribute('aria-label') ?? ''))
+    expect(helpButtons).toHaveLength(helpCount)
 
     // Every control kind wires help, not just text inputs.
     expect(screen.getByLabelText('Audio Vault')).toHaveAttribute('aria-describedby')

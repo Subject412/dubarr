@@ -180,6 +180,37 @@ describe('vault naming settings (#47)', () => {
     expect(within(select).queryByRole('option', { name: 'Custom (edited)' })).toBeNull()
   })
 
+  it('TestEpisodeExampleAboveInput: shows the episode sample above the input and follows the pattern', async () => {
+    await renderSettings()
+
+    const example = screen.getByTestId('vault-naming-episode-example')
+    const input = screen.getByLabelText('Episode file name')
+    expect(example).toHaveTextContent(
+      'The Office - S02E03 - Office Olympics [Lektor EAC3 2.0].pl.mka',
+    )
+    // It sits between the label row and the control, not below the card.
+    expect(example.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    fireEvent.change(input, { target: { value: '{Title} S{Season:00}E{Episode:00}' } })
+    expect(screen.getByTestId('vault-naming-episode-example')).toHaveTextContent(
+      'The Office S02E03.pl.mka',
+    )
+  })
+
+  it('TestEpisodeExampleHiddenWhenInvalid: an invalid episode pattern shows no example line', async () => {
+    await renderSettings()
+
+    fireEvent.change(screen.getByLabelText('Episode file name'), {
+      target: { value: '{Title} {Language}' },
+    })
+
+    expect(screen.queryByTestId('vault-naming-episode-example')).toBeNull()
+    // The shared Preview block still carries the fallback.
+    expect(screen.getByTestId('vault-naming-preview-episode')).toHaveTextContent(
+      'Fix the episode pattern below to see an example.',
+    )
+  })
+
   it('TestTokenHelpListsTheIDs: the token list and help name eleven tokens and the preview renders them', async () => {
     const user = userEvent.setup()
     await renderSettings()
@@ -243,5 +274,24 @@ describe('vault naming settings (#47)', () => {
     expect(episodePreview.textContent).not.toContain('[]')
     expect(episodePreview.textContent).not.toContain('[ ')
     expect(episodePreview.textContent).not.toContain('  ')
+  })
+
+  it('TestMovieFieldTokenAffordance: a shared ? tip lists every token beside the i help', async () => {
+    const user = userEvent.setup()
+    await renderSettings()
+
+    const trigger = screen.getByRole('button', { name: 'About Movie file name tokens' })
+    expect(trigger).toHaveTextContent('?')
+    await user.hover(trigger)
+    const tooltip = await screen.findByRole('tooltip')
+    expect(tooltip).toHaveTextContent(VAULT_TOKEN_LIST)
+    for (const token of VAULT_TOKEN_LIST.split(', ')) {
+      expect(tooltip).toHaveTextContent(token)
+    }
+    await user.unhover(trigger)
+
+    // The long-form `i` help keeps its own trigger and accessible name.
+    expect(screen.getByRole('button', { name: 'About Movie file name' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Movie file name')).toHaveValue(NAMING.movie_template)
   })
 })

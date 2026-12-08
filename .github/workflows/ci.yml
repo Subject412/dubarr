@@ -36,10 +36,38 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      # apt-get against the runner's regional Ubuntu mirror occasionally
+      # degrades to ~30 s per package and holds this step for 15+ minutes
+      # (#460). Bound each attempt and retry once, visibly, instead of
+      # leaving the job hanging until someone cancels it.
       - name: Install media tools
+        timeout-minutes: 12
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg mkvtoolnix
+          set -euo pipefail
+          for attempt in 1 2; do
+            echo "Install media tools: attempt ${attempt}/2"
+            # timeout runs as root so the signal reaches apt-get, and
+            # --kill-after covers an apt that ignores the first signal.
+            if sudo env DEBIAN_FRONTEND=noninteractive \
+                 timeout --kill-after=15 60 apt-get update &&
+               sudo env DEBIAN_FRONTEND=noninteractive \
+                 timeout --kill-after=15 240 apt-get install -y --no-install-recommends \
+                   ffmpeg mkvtoolnix; then
+              break
+            fi
+            if [ "$attempt" = 2 ]; then
+              echo "::error::media tools failed to install twice; the Ubuntu archive mirror is stalled"
+              exit 1
+            fi
+            echo "::warning::media tools attempt ${attempt} failed; repairing dpkg and retrying once"
+            sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+            sleep 5
+          done
+          # The extract tests skip when a tool is missing, so assert presence
+          # here rather than let a broken install pass as a silent skip.
+          for tool in ffmpeg ffprobe mkvmerge; do
+            command -v "$tool" || { echo "::error::$tool is not on PATH after install"; exit 1; }
+          done
       - name: Vet
         working-directory: backend
         run: go vet ./...

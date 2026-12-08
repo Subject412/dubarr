@@ -17,6 +17,64 @@ import (
 // a raw filesystem error, so it is a sentinel rather than a formatted string.
 var ErrWatchRootNotDir = errors.New("watch: watch root is not a directory")
 
+// ErrOutsideRoot reports a stored path that does not resolve inside the
+// canonical watch root. It is a server invariant breach (the database and the
+// disk disagree), never a client permission problem, so callers answer 500
+// rather than 403.
+var ErrOutsideRoot = errors.New("watch: path is outside the root")
+
+// ErrRootUnavailable reports that the watch root itself could not be resolved,
+// is empty or relative, or is not a directory. It is separate from
+// fs.ErrNotExist so a missing root answers 500 while a missing donor file
+// answers 404: the first is a configuration/invariant failure, the second is
+// the expected "the file went away" case.
+var ErrRootUnavailable = errors.New("watch: watch root is unavailable")
+
+// ResolveInside canonicalises root and path with filepath.EvalSymlinks and
+// returns the resolved path only when it stays inside the canonical root. It is
+// the single "read this stored path inside this root" helper: the listing's
+// scanner and the donor preview both resolve through it, so one rule decides
+// every read.
+//
+// The root is resolved and validated before the path is touched, so a missing
+// or unusable root is ErrRootUnavailable (or ErrWatchRootNotDir) rather than a
+// misleading "file not found". A missing path keeps the underlying
+// fs.ErrNotExist so the caller can answer 404; an escape is ErrOutsideRoot.
+// The caller still stats the result to require a regular file.
+func ResolveInside(root, path string) (string, error) {
+	root = strings.TrimSpace(root)
+	path = strings.TrimSpace(path)
+	if root == "" {
+		return "", fmt.Errorf("%w: empty watch root", ErrRootUnavailable)
+	}
+	if !filepath.IsAbs(root) {
+		return "", fmt.Errorf("%w: watch root %q must be absolute", ErrRootUnavailable, root)
+	}
+	canonicalRoot, err := filepath.EvalSymlinks(filepath.Clean(root))
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve %q: %v", ErrRootUnavailable, root, err)
+	}
+	info, err := os.Stat(canonicalRoot)
+	if err != nil {
+		return "", fmt.Errorf("%w: stat %q: %v", ErrRootUnavailable, canonicalRoot, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%w: %q: %w", ErrRootUnavailable, canonicalRoot, ErrWatchRootNotDir)
+	}
+	if path == "" {
+		return "", errors.New("watch: path is empty")
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(path))
+	if err != nil {
+		// Preserve fs.ErrNotExist: it is the caller's 404 case.
+		return "", err
+	}
+	if !confined(resolved, canonicalRoot) {
+		return "", fmt.Errorf("%w: %q", ErrOutsideRoot, path)
+	}
+	return resolved, nil
+}
+
 // FileEntry is one media file currently in a watch root. Path is the canonical
 // (EvalSymlinks-resolved) path, so it can be joined to import_queue
 // .source_file_path, which the scanner records from exactly the same

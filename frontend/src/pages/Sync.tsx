@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode, RefObject } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import type {
+  HintLocal,
   LibrarySearchItem,
+  MuxQueueItem,
   SyncAttempt,
   SyncCheckpoint,
   SyncFit,
@@ -13,16 +16,21 @@ import type {
 } from '../lib/api'
 import { piecewiseCut } from '../lib/api'
 import {
+  useActiveSyncJobs,
+  useCancelSyncJob,
   useCreateSyncJob,
   useDebouncedValue,
   useLibrarySearch,
+  useMuxQueue,
+  useStartMux,
   useSyncJob,
-  useSyncJobs,
   useVault,
 } from '../lib/hooks'
 import type { MenuItem } from '../components/Menu'
 import { Alert, Badge, Button, Card, InfoTip, Input, PageHeader, Spinner } from '../components/ui'
 import { CheckpointChart } from '../components/CheckpointChart'
+import { ConfirmDialog } from '../components/ConfirmDialog'
+import { MuxBenchDrawer, type BenchFeedback } from '../components/MuxBenchDrawer'
 import { helpIdFor } from '../lib/help-id'
 import { presetLabel } from '../lib/strategy'
 
@@ -56,6 +64,18 @@ function statusBadge(status: string) {
   return isSyncJobStatus(status)
     ? statusView[status]
     : { tone: 'neutral' as Tone, label: status }
+}
+
+/**
+ * A Studio job has no queue origin (`origin_queue_id` absent): a ready manual
+ * job is not muxed by the worker, it waits for the operator's Publish (#341),
+ * so the row says what is actually next rather than pointing at the Mux Queue.
+ */
+function jobStatusBadge(job: SyncJob) {
+  if (job.status === 'ready_for_review' && !job.origin_queue_id) {
+    return { tone: 'success' as Tone, label: 'Ready to publish' }
+  }
+  return statusBadge(job.status)
 }
 
 /**
@@ -96,11 +116,6 @@ function verdictBadge(verdict: string) {
   return verdictView[verdict] ?? { tone: 'neutral' as Tone, label: verdict }
 }
 
-function createdAtLabel(created?: string): string {
-  if (!created) return '—'
-  return created.replace('T', ' ').replace(/\.\d+Z?$/, '')
-}
-
 function formatMs(value: number): string {
   return `${Math.round(value)} ms`
 }
@@ -108,6 +123,18 @@ function formatMs(value: number): string {
 /** Film seconds, for a segment edge or a join: one decimal, like the trend block. */
 function formatSec(value: number): string {
   return `${value.toFixed(1)} s`
+}
+
+/** The applied offset, signed exactly as the pipeline defines it. */
+function signedMs(value: number): string {
+  const rounded = Math.round(value)
+  return `${rounded < 0 ? '−' : '+'}${Math.abs(rounded)} ms`
+}
+
+/** The matcher's own grid beside the offset; nothing when the report has none. */
+function offsetPrecision(ms?: number): string {
+  if (!(ms != null && ms > 0)) return ''
+  return ` ± ${Number.isInteger(ms) ? ms : ms.toFixed(1)} ms`
 }
 
 /**
@@ -209,6 +236,42 @@ function attemptOutcome(attempt: SyncAttempt, step?: SyncTechnique): string {
     gates.push(`peak under the z gate (${step.min_match_z.toFixed(1)}σ)`)
   }
   return gates.length > 0 ? `rejected: ${gates.join(' · ')}` : 'rejected'
+}
+
+/**
+ * A disclosure that renders its body only while open. A closed `<details>` still
+ * keeps its content in the DOM, which would let a path or a whole checkpoint
+ * table be found (and read) without the operator ever opening it; the Studio's
+ * compact default and its "no absolute path in the row" rule are both about
+ * what is *shown*, so the body is mounted on demand. Clicking the summary is
+ * handled here instead of relying on the native toggle so the state and the
+ * attribute cannot disagree.
+ */
+function Disclosure({
+  testId,
+  summary,
+  children,
+}: {
+  testId: string
+  summary: string
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <details data-testid={testId} open={open} className="text-xs">
+      <summary
+        data-testid={`${testId}-toggle`}
+        className="cursor-pointer select-none text-[11px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300"
+        onClick={(event) => {
+          event.preventDefault()
+          setOpen((current) => !current)
+        }}
+      >
+        {summary}
+      </summary>
+      {open && <div className="mt-2">{children}</div>}
+    </details>
+  )
 }
 
 /**
@@ -336,6 +399,24 @@ function libraryLabel(entry: LibrarySearchItem): string {
   if (entry.season_number == null || entry.episode_number == null) return base
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${base} S${pad(entry.season_number)}E${pad(entry.episode_number)}`
+}
+
+/**
+ * The media the job dubs, from the fields the list and detail now carry, so a
+ * row is a title rather than a file path. A job whose media has not been
+ * mirrored yet falls back to its own id, never to a path.
+ */
+function jobMediaLabel(job: SyncJob): string {
+  const title = job.media_title?.trim()
+  if (!title) return `Job #${job.id}`
+  if (job.media_type === 'series' && job.season != null && job.episode != null) {
+    return `${title} S${String(job.season).padStart(2, '0')}E${String(job.episode).padStart(2, '0')}`
+  }
+  return job.media_year ? `${title} (${job.media_year})` : title
+}
+
+function jobLanguage(job: SyncJob): string {
+  return job.target_language_name?.trim() || job.target_lang_iso2?.trim() || 'untagged'
 }
 
 const shapeView: Record<string, { tone: Tone; label: string }> = {
@@ -584,110 +665,13 @@ function PiecewiseBlock({ report }: { report: SyncReport }) {
   )
 }
 
-function JobRow({
-  job,
-  selected,
-  onSelect,
-}: {
-  job: SyncJob
-  selected: boolean
-  onSelect: (id: number) => void
-}) {
-  const status = statusBadge(job.status)
-  const verdict = job.report ? verdictBadge(job.report.verdict) : null
-  // What was done to the dub copy before the mux (#86): a tempo re-encode is
-  // otherwise only inferable from an applied offset of ~0.
-  const applicationNote = job.report?.application?.note
-
-  return (
-    <li>
-      <button
-        type="button"
-        data-testid={`sync-job-row-${job.id}`}
-        aria-current={selected ? 'true' : undefined}
-        onClick={() => onSelect(job.id)}
-        className={
-          'flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ' +
-          (selected
-            ? 'border-accent-500/60 bg-accent-500/10'
-            : 'border-ink-800 bg-ink-950/40 hover:border-ink-600 hover:bg-ink-800/50')
-        }
-      >
-        <div className="flex min-w-0 flex-col gap-0.5 text-left">
-          <span className="font-mono text-xs text-zinc-400">#{job.id}</span>
-          {job.output_path ? (
-            <span
-              data-testid={`sync-job-output-${job.id}`}
-              className="truncate text-sm text-zinc-200"
-              title={job.output_path}
-            >
-              <span className="mr-1 text-[11px] uppercase tracking-wider text-zinc-500">
-                Published path
-              </span>{' '}
-              {job.output_path}
-            </span>
-          ) : (
-            <span className="truncate text-sm text-zinc-200" title={job.target_video_path}>
-              {job.target_video_path || 'no target file'}
-            </span>
-          )}
-          {job.output_path && job.target_video_path && job.output_path !== job.target_video_path && (
-            <span className="truncate text-[11px] text-zinc-500" title={job.target_video_path}>
-              Target: {job.target_video_path}
-            </span>
-          )}
-          {applicationNote && (
-            <span
-              data-testid={`sync-job-application-${job.id}`}
-              className="truncate text-[11px] text-accent-400"
-              title={applicationNote}
-            >
-              {applicationNote}
-            </span>
-          )}
-          {/* Why it waits, on the row itself: the badge alone would leave the
-              operator guessing, and the detail is one click away only if they
-              know to take it. */}
-          {job.status === 'held' && (
-            <span
-              data-testid={`sync-job-held-${job.id}`}
-              className="text-[11px] text-amber-300/90"
-            >
-              {heldReasonText(job.status, job.held_reason)}
-            </span>
-          )}
-          {job.status === 'cancelled' && (
-            <span
-              data-testid={`sync-job-cancelled-${job.id}`}
-              className="text-[11px] text-zinc-500"
-            >
-              {heldReasonText(job.status, job.held_reason)}
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* A job that skipped the tag gate says so: otherwise a queued job on
-              an ineligible target is indistinguishable from a lucky one. */}
-          {job.force_ignore_tag_filter && (
-            <span data-testid={`sync-job-forced-${job.id}`}>
-              <Badge tone="warning">started without waiting</Badge>
-            </span>
-          )}
-          <Badge tone={status.tone}>{status.label}</Badge>
-          {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
-          <span className="text-[11px] text-zinc-500">{createdAtLabel(job.created_at)}</span>
-        </div>
-      </button>
-    </li>
-  )
-}
-
-function ReportView({ report, calculatedOffsetMs }: { report: SyncReport; calculatedOffsetMs: number }) {
-  const verdict = verdictBadge(report.verdict)
-  const precision = reportPrecision(report)
-  // #240: the worker records a trim only when more than the 1 s floor was
-  // removed, so a listed value is a finding; absent means the dub fitted.
-  const trimmedMS = report.application?.trimmed_ms ?? 0
+/**
+ * The full report behind Advanced: classification, method, the summary numbers,
+ * the strategy and the per-checkpoint and per-segment tables. It is the record
+ * of what ran, kept one disclosure below the compact verdict so the Studio's
+ * default view stays a headline, not a report.
+ */
+function ReportAdvanced({ report }: { report: SyncReport }) {
   // A recorded method is new in 0.5.0. A report that records neither a
   // technique nor a second attempt anywhere keeps the five-column table it was
   // stored with: a column of dashes would change a 0.4.0 report's shape for no
@@ -699,32 +683,8 @@ function ReportView({ report, calculatedOffsetMs }: { report: SyncReport; calcul
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <span data-testid="verdict-badge">
-          <Badge tone={verdict.tone}>{verdict.label}</Badge>
-        </span>
         <Badge tone="neutral">classification: {report.classification}</Badge>
         <Badge tone="accent">method: {report.sync_method}</Badge>
-        <Badge tone="neutral">applied offset: {formatMs(calculatedOffsetMs)}</Badge>
-        {precision && (
-          <span data-testid="sync-precision">
-            <Badge tone="neutral">{precisionLabel(precision)}</Badge>
-          </span>
-        )}
-        {trimmedMS > 0 && (
-          <span data-testid="sync-trimmed">
-            <Badge tone="neutral">trimmed {formatSec(trimmedMS / 1000)} past the film</Badge>
-          </span>
-        )}
-        {/*
-          D5: a job the verdict alone would not have flagged still needs a human
-          when the segmentation was refused. The reason is the server's own
-          sentence, printed as given — never re-worded into a claim of ours.
-        */}
-        {report.review_reason && (
-          <span data-testid="sync-review-reason">
-            <Badge tone="warning">review: {report.review_reason}</Badge>
-          </span>
-        )}
       </div>
 
       <dl className="grid gap-3 sm:grid-cols-4">
@@ -750,22 +710,9 @@ function ReportView({ report, calculatedOffsetMs }: { report: SyncReport; calcul
         </div>
       </dl>
 
-      <TrendBlock fit={report.fit} />
-
-      {report.reason && <Alert tone="warning">{report.reason}</Alert>}
+      <StrategySummary strategy={report.strategy} notes={report.notes} />
 
       <PiecewiseBlock report={report} />
-
-      <CheckpointChart
-        checkpoints={report.checkpoints}
-        fit={report.fit}
-        // Only a join the worker recorded that it rendered is evidence: a
-        // rejected plan keeps the dominant offset and a plan the verdict gate
-        // refused was never cut, so neither draws a marker.
-        boundaries={piecewiseRendered(report) ? report.piecewise?.boundaries : undefined}
-      />
-
-      <StrategySummary strategy={report.strategy} notes={report.notes} />
 
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs">
@@ -796,85 +743,277 @@ function ReportView({ report, calculatedOffsetMs }: { report: SyncReport; calcul
   )
 }
 
-function JobDetail({
+/**
+ * One slim Studio row (#339): the media title, the language and the applied
+ * offset are the selection target; the verdict, the state and the one action
+ * that is next are separate controls beside it, so the row button is never an
+ * ancestor of a button it would swallow. The paths are one disclosure below, so
+ * a release path cannot widen the row or be read without asking.
+ */
+function JobRow({
+  job,
+  selected,
+  onSelect,
+  onStart,
+  starting,
+  requested,
+  onOpenBench,
+}: {
+  job: SyncJob
+  selected: boolean
+  onSelect: (id: number) => void
+  onStart: (id: number) => void
+  starting: boolean
+  /** This page recorded a start the server has not claimed yet. */
+  requested: boolean
+  onOpenBench: (id: number, opener: HTMLButtonElement) => void
+}) {
+  const status = jobStatusBadge(job)
+  const verdict = job.report ? verdictBadge(job.report.verdict) : null
+  const startRequested = job.requested || requested
+
+  let primary: ReactNode = null
+  if (job.status === 'queued') {
+    primary = startRequested ? (
+      <Badge tone="accent">Requested</Badge>
+    ) : (
+      <Button size="sm" disabled={starting} onClick={() => onStart(job.id)}>
+        Start
+      </Button>
+    )
+  } else if (job.status === 'needs_review') {
+    primary = (
+      <Button size="sm" onClick={(event) => onOpenBench(job.id, event.currentTarget)}>
+        Open bench
+      </Button>
+    )
+  }
+
+  return (
+    <li
+      data-testid={`sync-job-row-${job.id}`}
+      aria-current={selected ? 'true' : undefined}
+      className={
+        'rounded-lg border px-3 py-2 transition-colors ' +
+        (selected
+          ? 'border-accent-500/60 bg-accent-500/10'
+          : 'border-ink-800 bg-ink-950/40 hover:border-ink-600 hover:bg-ink-800/50')
+      }
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          data-testid={`sync-job-select-${job.id}`}
+          aria-pressed={selected}
+          onClick={() => onSelect(job.id)}
+          className="min-w-0 flex-1 text-left"
+        >
+          <span className="block truncate text-sm text-zinc-200" title={jobMediaLabel(job)}>
+            {jobMediaLabel(job)}
+          </span>
+          <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 text-[11px] text-zinc-500">
+            <span data-testid={`sync-job-language-${job.id}`} className="truncate">
+              {jobLanguage(job)}
+            </span>
+            <span data-testid={`sync-job-offset-${job.id}`} className="shrink-0 font-mono">
+              {signedMs(job.calculated_offset_ms)}
+              {offsetPrecision(job.report?.precision_ms)}
+            </span>
+          </span>
+        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {job.force_ignore_tag_filter && (
+            <span data-testid={`sync-job-forced-${job.id}`}>
+              <Badge tone="warning">started without waiting</Badge>
+            </span>
+          )}
+          {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
+          <Badge tone={status.tone}>{status.label}</Badge>
+          {primary}
+        </div>
+      </div>
+
+      {/* Why it waits, on the row itself: the badge alone would leave the
+          operator guessing, and the detail is one click away only if they
+          know to take it. */}
+      {job.status === 'held' && (
+        <p data-testid={`sync-job-held-${job.id}`} className="mt-1 text-[11px] text-amber-300/90">
+          {heldReasonText(job.status, job.held_reason)}
+        </p>
+      )}
+      {job.status === 'cancelled' && (
+        <p data-testid={`sync-job-cancelled-${job.id}`} className="mt-1 text-[11px] text-zinc-500">
+          {heldReasonText(job.status, job.held_reason)}
+        </p>
+      )}
+
+      <div className="mt-1">
+        <Disclosure testId={`sync-job-paths-${job.id}`} summary="Paths">
+          <dl className="space-y-1 text-[11px] text-zinc-400">
+            {job.output_path && (
+              <div>
+                <dt className="inline text-zinc-500">Published path </dt>
+                <dd
+                  data-testid={`sync-job-output-${job.id}`}
+                  className="inline break-all font-mono text-zinc-300"
+                >
+                  {job.output_path}
+                </dd>
+              </div>
+            )}
+            {job.target_video_path && (
+              <div>
+                <dt className="inline text-zinc-500">Target file </dt>
+                <dd
+                  data-testid={`sync-job-target-${job.id}`}
+                  className="inline break-all font-mono text-zinc-300"
+                >
+                  {job.target_video_path}
+                </dd>
+              </div>
+            )}
+            {!job.output_path && !job.target_video_path && <p>No path recorded.</p>}
+          </dl>
+        </Disclosure>
+      </div>
+    </li>
+  )
+}
+
+/**
+ * The compact inspector (#339): the verdict, the applied offset and its grid,
+ * the trend and the chart are the default view; Advanced is the report's own
+ * record. It is plain markup, not the bench drawer: the drawer belongs to a
+ * review row's bench, which is opened from here (or from the row) but hosted by
+ * the page.
+ */
+function JobInspector({
   jobId,
-  onRerun,
   rerunning,
+  onRerun,
+  starting,
+  requested,
+  onStart,
+  onOpenBench,
 }: {
   jobId: number
-  onRerun: (job: SyncJob) => void
   rerunning: boolean
+  onRerun: (job: SyncJob) => void
+  starting: boolean
+  requested: boolean
+  onStart: (id: number) => void
+  onOpenBench: (id: number, opener: HTMLButtonElement) => void
 }) {
   const job = useSyncJob(jobId)
+  const cancel = useCancelSyncJob()
+  const [confirmCancel, setConfirmCancel] = useState(false)
 
   if (job.isLoading) return <Spinner label="Loading sync job" />
   if (job.error) return <Alert>Could not load sync job #{jobId}: {job.error.message}</Alert>
   if (!job.data) return null
 
   const data = job.data
-  const status = statusBadge(data.status)
+  const status = jobStatusBadge(data)
+  const precision = data.report ? reportPrecision(data.report) : null
+  // #240: the worker records a trim only when more than the 1 s floor was
+  // removed, so a listed value is a finding; absent means the dub fitted.
+  const trimmedMS = data.report?.application?.trimmed_ms ?? 0
+  const applicationNote = data.report?.application?.note
+  const finished =
+    data.status === 'done' ||
+    data.status === 'failed' ||
+    data.status === 'cancelled' ||
+    data.status === 'completed'
   const canRerun = data.status === 'failed' && !rerunning
-  const showTargetFile = Boolean(
-    data.output_path && data.target_video_path && data.output_path !== data.target_video_path,
-  )
+  const startRequested = data.requested || requested
+
+  const actions: ReactNode[] = []
+  if (data.status === 'queued') {
+    actions.push(
+      startRequested ? (
+        <Badge key="requested" tone="accent">
+          Requested
+        </Badge>
+      ) : (
+        <Button key="start" size="sm" disabled={starting} onClick={() => onStart(data.id)}>
+          Start
+        </Button>
+      ),
+    )
+  }
+  if (data.status === 'needs_review') {
+    actions.push(
+      <Button
+        key="bench"
+        size="sm"
+        onClick={(event) => onOpenBench(data.id, event.currentTarget)}
+      >
+        Open bench
+      </Button>,
+      <Button key="cancel" size="sm" variant="secondary" onClick={() => setConfirmCancel(true)}>
+        Cancel
+      </Button>,
+    )
+  }
+  if (canRerun) {
+    actions.push(
+      <Button key="rerun" size="sm" variant="secondary" onClick={() => onRerun(data)}>
+        Re-run
+      </Button>,
+    )
+  }
+  if (finished) {
+    actions.push(
+      <Link
+        key="history"
+        to="/history?source=manual"
+        data-testid="sync-detail-history"
+        className="text-[11px] text-accent-400 hover:underline"
+      >
+        History
+      </Link>,
+    )
+  }
 
   return (
-    <Card
-      title={`Job #${data.id}`}
-      description={
-        data.output_path ? (
-          <span data-testid="sync-detail-output">
-            Published path: <span className="font-mono">{data.output_path}</span>
-          </span>
-        ) : (
-          <span data-testid="sync-detail-target">
-            {data.target_video_path || 'No target file recorded'}
-          </span>
-        )
-      }
-      actions={
-        <>
+    <Card title={`Job #${data.id}`}>
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium text-zinc-200">{jobMediaLabel(data)}</span>
+          <span className="text-[11px] text-zinc-500">{jobLanguage(data)}</span>
           <span data-testid="sync-status">
             <Badge tone={status.tone}>{status.label}</Badge>
           </span>
-          {canRerun && (
-            <Button variant="secondary" size="sm" onClick={() => onRerun(data)}>
-              Re-run
-            </Button>
+          {data.report && (
+            <span data-testid="verdict-badge">
+              <Badge tone={verdictBadge(data.report.verdict).tone}>
+                {verdictBadge(data.report.verdict).label}
+              </Badge>
+            </span>
           )}
-        </>
-      }
-    >
-      <div className="space-y-4">
-        <dl className="grid gap-3 sm:grid-cols-3">
-          <div>
-            <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Vault track</dt>
-            <dd className="mt-0.5 text-sm text-zinc-200">#{data.vault_track_id}</dd>
-          </div>
-          <div>
-            <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Library target</dt>
-            <dd className="mt-0.5 text-sm text-zinc-200">#{data.target_library_cache_id}</dd>
-          </div>
-          <div>
-            <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Target language</dt>
-            <dd className="mt-0.5 text-sm text-zinc-200">{data.target_lang_iso2 || '—'}</dd>
-          </div>
-          <div>
-            <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Analysis</dt>
-            <dd data-testid="sync-detail-analysis" className="mt-0.5 text-sm text-zinc-200">
-              {data.analysis_source || '—'}
-              {data.analysis_fallback ? ` (fallback: ${data.analysis_fallback})` : ''}
-            </dd>
-          </div>
-          {showTargetFile && (
-            <div className="sm:col-span-3">
-              <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Target file</dt>
-              <dd data-testid="sync-detail-target" className="mt-0.5 break-all font-mono text-xs text-zinc-300">
-                {data.target_video_path}
-              </dd>
-            </div>
+          <Badge tone="neutral">applied offset: {formatMs(data.calculated_offset_ms)}</Badge>
+          {precision && (
+            <span data-testid="sync-precision">
+              <Badge tone="neutral">{precisionLabel(precision)}</Badge>
+            </span>
           )}
-        </dl>
+          {trimmedMS > 0 && (
+            <span data-testid="sync-trimmed">
+              <Badge tone="neutral">trimmed {formatSec(trimmedMS / 1000)} past the film</Badge>
+            </span>
+          )}
+          {/*
+            D5: a job the verdict alone would not have flagged still needs a human
+            when the segmentation was refused. The reason is the server's own
+            sentence, printed as given — never re-worded into a claim of ours.
+          */}
+          {data.report?.review_reason && (
+            <span data-testid="sync-review-reason">
+              <Badge tone="warning">review: {data.report.review_reason}</Badge>
+            </span>
+          )}
+          {actions.length > 0 && <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>}
+        </div>
 
         {data.status === 'failed' && data.error_message && (
           <Alert>Sync failed: {data.error_message}</Alert>
@@ -906,7 +1045,28 @@ function JobDetail({
         )}
 
         {data.report ? (
-          <ReportView report={data.report} calculatedOffsetMs={data.calculated_offset_ms} />
+          <>
+            <TrendBlock fit={data.report.fit} />
+
+            {applicationNote && (
+              <p data-testid="sync-application" className="text-[11px] text-accent-400">
+                {applicationNote}
+              </p>
+            )}
+
+            {data.report.reason && <Alert tone="warning">{data.report.reason}</Alert>}
+
+            <CheckpointChart
+              checkpoints={data.report.checkpoints}
+              fit={data.report.fit}
+              // Only a join the worker recorded that it rendered is evidence: a
+              // rejected plan keeps the dominant offset and a plan the verdict gate
+              // refused was never cut, so neither draws a marker.
+              boundaries={
+                piecewiseRendered(data.report) ? data.report.piecewise?.boundaries : undefined
+              }
+            />
+          </>
         ) : (
           <p className="text-sm text-zinc-500">
             {data.status === 'done'
@@ -916,7 +1076,75 @@ function JobDetail({
                 : 'Waiting for the analysis worker to persist a report…'}
           </p>
         )}
+
+        <Disclosure testId="sync-advanced" summary="Advanced">
+          <div className="space-y-4">
+            {data.report && <ReportAdvanced report={data.report} />}
+
+            <dl className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Vault track</dt>
+                <dd className="mt-0.5 text-sm text-zinc-200">#{data.vault_track_id}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Library target</dt>
+                <dd className="mt-0.5 text-sm text-zinc-200">#{data.target_library_cache_id}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Target language</dt>
+                <dd className="mt-0.5 text-sm text-zinc-200">{jobLanguage(data)}</dd>
+              </div>
+              <div>
+                <dt className="text-[11px] uppercase tracking-wider text-zinc-500">Analysis</dt>
+                <dd data-testid="sync-detail-analysis" className="mt-0.5 text-sm text-zinc-200">
+                  {data.analysis_source || '—'}
+                  {data.analysis_fallback ? ` (fallback: ${data.analysis_fallback})` : ''}
+                </dd>
+              </div>
+              {data.output_path && (
+                <div className="sm:col-span-3">
+                  <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                    Published path
+                  </dt>
+                  <dd
+                    data-testid="sync-detail-output"
+                    className="mt-0.5 break-all font-mono text-xs text-zinc-300"
+                  >
+                    {data.output_path}
+                  </dd>
+                </div>
+              )}
+              {data.target_video_path && (
+                <div className="sm:col-span-3">
+                  <dt className="text-[11px] uppercase tracking-wider text-zinc-500">
+                    Target file
+                  </dt>
+                  <dd
+                    data-testid="sync-detail-target"
+                    className="mt-0.5 break-all font-mono text-xs text-zinc-300"
+                  >
+                    {data.target_video_path}
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </div>
+        </Disclosure>
       </div>
+
+      <ConfirmDialog
+        open={confirmCancel}
+        title={`Cancel job #${data.id}?`}
+        description="The job leaves the active list and is not muxed."
+        confirmLabel="Cancel job"
+        cancelLabel="Keep it"
+        busy={cancel.isPending}
+        onConfirm={() => {
+          setConfirmCancel(false)
+          cancel.mutate(data.id)
+        }}
+        onCancel={() => setConfirmCancel(false)}
+      />
     </Card>
   )
 }
@@ -1045,38 +1273,106 @@ function ExecutePanel({ onCreated }: { onCreated: (job: SyncJob) => void }) {
   )
 }
 
+/** The local refine as the operator reads it; an error is the clamp itself. */
+function hintLocalLine(local: HintLocal): string {
+  if (local.error) return `No local lock: ${local.error}`
+  return `Local lock ${signedMs(local.offset_ms)} · z ${local.match_z.toFixed(1)} · q ${local.quality.toFixed(2)}`
+}
+
+type PageTab = 'jobs' | 'settings'
+
 export function SyncPage() {
   const navigate = useNavigate()
-  // `waiting` is the held tab (#48): a job that exists and is approved but not
-  // eligible yet. It is asked for on the wire (`?status=held`) and applied again
-  // here, so a server that answers the filter with the full list still cannot
-  // file a finished job under "Waiting".
-  const [waitingOnly, setWaitingOnly] = useState(false)
-  const jobs = useSyncJobs(waitingOnly ? 'held' : undefined)
   // A bench marker links here as `/sync?job=<id>` (#253, P4). The query names
   // the job to open in the existing list/detail; an invalid value is ignored.
   const [searchParams] = useSearchParams()
   const linkedParam = Number(searchParams.get('job'))
   const linkedId = Number.isInteger(linkedParam) && linkedParam > 0 ? linkedParam : null
   const [selectedId, setSelectedId] = useState<number | null>(linkedId)
-  // The link means "show me this job", which a held-only filter could hide.
+  // The link means "show me this job", including a finished one the active list
+  // no longer carries: the detail is fetched by id and keeps its History link.
   // oxlint-disable react/set-state-in-effect
   useEffect(() => {
     if (linkedId === null) return
     setSelectedId(linkedId)
-    setWaitingOnly(false)
   }, [linkedId])
   // oxlint-enable react/set-state-in-effect
+  const [tab, setTab] = useState<PageTab>('jobs')
+
+  // The active list (#339): non-terminal jobs only, five on screen, and the
+  // server's own total for the header badge. There is no Held tab: a waiting
+  // job stays here with its reason.
+  const jobs = useActiveSyncJobs()
+  const items = (jobs.data?.items ?? []).slice(0, 5)
+  const total = jobs.data?.total ?? items.length
+  const more = Math.max(0, total - items.length)
+  // A selection the active list no longer carries (a job that just finished)
+  // keeps its detail: that is the deep link's contract, not a stale filter.
+  const activeId = selectedId ?? items[0]?.id ?? null
+
+  const start = useStartMux()
+  const cancel = useCancelSyncJob()
   const create = useCreateSyncJob()
-  const allItems = jobs.data?.items ?? []
-  const items = waitingOnly ? allItems.filter((job) => job.status === 'held') : allItems
-  // Land on the newest job (server order) until the operator picks another. A
-  // selection the current filter hides must not keep the detail panel alive;
-  // outside the filter, an explicit pick still wins even before the refreshed
-  // list has caught up with a job just created.
-  const selectedIsVisible =
-    selectedId !== null && (!waitingOnly || items.some((job) => job.id === selectedId))
-  const activeId = (selectedIsVisible ? selectedId : null) ?? items[0]?.id ?? null
+  // A start is a durable request: the row keeps its state until the worker
+  // claims it, so the click is remembered for the seconds before the refetch.
+  const [requested, setRequested] = useState<ReadonlySet<number>>(new Set())
+  const startJob = (id: number) => {
+    start.mutate(id, {
+      onSuccess: () => setRequested((current) => new Set(current).add(id)),
+    })
+  }
+
+  // The bench is page-level and selected by job id, so the five-second list
+  // poll never remounts it. The queue read only runs while a bench is open: it
+  // is how a Studio job's `MuxQueueItem` is resolved, not a second list.
+  const [benchId, setBenchId] = useState<number | null>(null)
+  const queue = useMuxQueue(benchId !== null)
+  const [feedback, setFeedback] = useState<Record<number, BenchFeedback>>({})
+  const [previewNotices, setPreviewNotices] = useState<Record<number, string>>({})
+  const benchReturnRef = useRef<HTMLDivElement>(null)
+  const benchOpenerRef = useRef<HTMLButtonElement | null>(null)
+  // A getter, not a snapshot: P1's trap reads `.current` at close time and
+  // lands on the opener when it is still connected, else on the Studio region.
+  const benchFocusReturn = useMemo<RefObject<HTMLElement | null>>(
+    () => ({
+      get current() {
+        const opener = benchOpenerRef.current
+        return opener?.isConnected ? opener : benchReturnRef.current
+      },
+    }),
+    [],
+  )
+
+  const queueItems = queue.data?.items ?? []
+  const benchItem: MuxQueueItem | null =
+    benchId === null ? null : (queueItems.find((item) => item.id === benchId) ?? null)
+  const benchOpen = benchItem?.state === 'needs_review'
+
+  // The drawer is the review's home: once the job leaves review, close it. The
+  // first queue read must not count as "left review", so it waits for success.
+  // oxlint-disable react/set-state-in-effect -- the transition is the point
+  useEffect(() => {
+    if (benchId === null || !queue.isSuccess) return
+    if (!benchOpen) setBenchId(null)
+  }, [benchId, benchOpen, queue.isSuccess])
+  // oxlint-enable react/set-state-in-effect
+
+  const openBench = (id: number, opener: HTMLButtonElement) => {
+    benchOpenerRef.current = opener
+    setBenchId(id)
+  }
+
+  const rememberFeedback = (id: number, entry: BenchFeedback) =>
+    setFeedback((current) => ({ ...current, [id]: entry }))
+  const rememberPreviewNotice = (id: number, message: string) =>
+    setPreviewNotices((current) => ({ ...current, [id]: message }))
+  const forgetPreviewNotice = (id: number) =>
+    setPreviewNotices((current) => {
+      if (!(id in current)) return current
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
 
   const rerun = (job: SyncJob) => {
     create.mutate(
@@ -1091,14 +1387,19 @@ export function SyncPage() {
     { id: 'mux-queue', label: 'Open Mux Queue', onSelect: () => navigate('/mux') },
   ]
 
+  const tabs: { id: PageTab; label: string }[] = [
+    { id: 'jobs', label: 'Jobs' },
+    { id: 'settings', label: 'Settings' },
+  ]
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Sync Studio"
         description="The Studio is the manual experiment surface: run one analysis against one vault track and read the checkpoints yourself. Day-to-day work lives in the Donor Queue and the Mux Queue, where a ready job is started."
         status={{
-          label: `${items.length} jobs`,
-          tone: items.length > 0 ? 'accent' : 'neutral',
+          label: `${total} active`,
+          tone: total > 0 ? 'accent' : 'neutral',
         }}
         primaryAction={
           <Button
@@ -1113,61 +1414,142 @@ export function SyncPage() {
         menu={{ label: 'More actions', items: menuItems }}
       />
 
-      <ExecutePanel onCreated={(job) => setSelectedId(job.id)} />
+      <div className="flex items-center gap-1" role="tablist" aria-label="Sync Studio views">
+        {tabs.map((entry) => (
+          <button
+            key={entry.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === entry.id}
+            data-testid={`sync-tab-${entry.id}`}
+            onClick={() => setTab(entry.id)}
+            className={
+              'rounded-md px-2.5 py-1 text-xs transition-colors ' +
+              (tab === entry.id
+                ? 'bg-accent-500/15 text-accent-400'
+                : 'text-zinc-500 hover:bg-ink-800 hover:text-zinc-300')
+            }
+          >
+            {entry.label}
+          </button>
+        ))}
+      </div>
 
-      <Card title="Jobs" description="Newest first.">
-        <div
-          className="mb-3 flex items-center gap-1"
-          role="tablist"
-          aria-label="Sync job status"
+      {tab === 'settings' ? (
+        <Card
+          title="Session settings"
+          description="Per-job overrides for the next analysis land here (#340)."
         >
-          {[
-            { key: false, label: 'All jobs' },
-            { key: true, label: 'Waiting' },
-          ].map((tab) => (
-            <button
-              key={String(tab.key)}
-              type="button"
-              role="tab"
-              aria-selected={waitingOnly === tab.key}
-              data-testid={`sync-filter-${tab.key ? 'held' : 'all'}`}
-              onClick={() => setWaitingOnly(tab.key)}
-              className={
-                'rounded-md px-2.5 py-1 text-xs transition-colors ' +
-                (waitingOnly === tab.key
-                  ? 'bg-accent-500/15 text-accent-400'
-                  : 'text-zinc-500 hover:bg-ink-800 hover:text-zinc-300')
-              }
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-        {jobs.isLoading && <Spinner label="Loading sync jobs" />}
-        {jobs.error && <Alert>Could not load sync jobs: {jobs.error.message}</Alert>}
-        {!jobs.isLoading && !jobs.error && items.length === 0 && (
-          <p className="py-6 text-center text-sm text-zinc-500">
-            {waitingOnly
-              ? 'No job is waiting. A job waits when its target does not carry the required tags yet; it starts by itself once the target is eligible.'
-              : 'No sync jobs yet. Pick a vault track and a library target above and execute.'}
+          <p className="text-sm text-zinc-500">
+            Until then the next job runs with the saved sync settings.
           </p>
-        )}
-        {items.length > 0 && (
-          <ul className="space-y-2" data-testid="sync-job-list">
-            {items.map((job) => (
-              <JobRow
-                key={job.id}
-                job={job}
-                selected={activeId === job.id}
-                onSelect={setSelectedId}
-              />
-            ))}
-          </ul>
-        )}
-      </Card>
+        </Card>
+      ) : (
+        <>
+          <ExecutePanel onCreated={(job) => setSelectedId(job.id)} />
 
-      {activeId !== null && (
-        <JobDetail jobId={activeId} onRerun={rerun} rerunning={create.isPending} />
+          {Object.entries(feedback).map(([id, entry]) => (
+            <Alert key={id} tone={entry.error ? 'warning' : 'info'}>
+              <div data-testid={`sync-feedback-${id}`} className="space-y-1">
+                <p className="text-xs">{entry.title}</p>
+                {entry.error ? (
+                  <p data-testid={`sync-review-error-${id}`} className="text-[11px] text-red-300">
+                    {entry.error}
+                  </p>
+                ) : entry.local ? (
+                  <p
+                    data-testid={`sync-local-${id}`}
+                    className={
+                      entry.local.error ? 'text-[11px] text-red-300' : 'text-[11px] text-emerald-300'
+                    }
+                  >
+                    {hintLocalLine(entry.local)}
+                  </p>
+                ) : null}
+              </div>
+            </Alert>
+          ))}
+
+          {Object.entries(previewNotices).map(([id, message]) => (
+            <Alert key={`preview-${id}`} tone="warning">
+              <p data-testid={`sync-preview-notice-${id}`} className="text-[11px]">
+                {message}
+              </p>
+            </Alert>
+          ))}
+
+          <Card title="Active jobs" description="Newest first; five at a time.">
+            {jobs.isLoading && <Spinner label="Loading sync jobs" />}
+            {jobs.error && <Alert>Could not load sync jobs: {jobs.error.message}</Alert>}
+            {(start.error ?? cancel.error) && (
+              <Alert>Could not update the job: {(start.error ?? cancel.error)?.message}</Alert>
+            )}
+            {/* The bench's focus-return target: present even when the list empties. */}
+            <div
+              ref={benchReturnRef}
+              data-testid="sync-studio-region"
+              tabIndex={-1}
+              className="outline-none"
+            >
+              {!jobs.isLoading && !jobs.error && items.length === 0 && (
+                <p className="py-6 text-center text-sm text-zinc-500">
+                  No job is active. Pick a vault track and a library target above and execute.
+                </p>
+              )}
+              {items.length > 0 && (
+                <ul className="space-y-2" data-testid="sync-job-list">
+                  {items.map((job) => (
+                    <JobRow
+                      key={job.id}
+                      job={job}
+                      selected={activeId === job.id}
+                      onSelect={setSelectedId}
+                      onStart={startJob}
+                      starting={start.isPending && start.variables === job.id}
+                      requested={requested.has(job.id)}
+                      onOpenBench={openBench}
+                    />
+                  ))}
+                </ul>
+              )}
+              {more > 0 && (
+                <p data-testid="sync-more-active" className="mt-2 text-[11px] text-zinc-500">
+                  {more} more active ·{' '}
+                  <Link to="/history?source=manual" className="text-accent-400 hover:underline">
+                    History
+                  </Link>
+                </p>
+              )}
+            </div>
+          </Card>
+
+          {activeId !== null && (
+            <JobInspector
+              jobId={activeId}
+              rerunning={create.isPending}
+              onRerun={rerun}
+              starting={start.isPending && start.variables === activeId}
+              requested={requested.has(activeId)}
+              onStart={startJob}
+              onOpenBench={openBench}
+            />
+          )}
+        </>
+      )}
+
+      {benchItem && (
+        <MuxBenchDrawer
+          key={benchItem.id}
+          item={benchItem}
+          open={benchOpen}
+          onClose={() => setBenchId(null)}
+          onDismiss={(id) => cancel.mutate(id)}
+          dismissing={cancel.isPending && cancel.variables === benchItem.id}
+          returnFocusRef={benchFocusReturn}
+          onFeedback={rememberFeedback}
+          onPreviewUnavailable={rememberPreviewNotice}
+          onPreviewRecovered={forgetPreviewNotice}
+        />
       )}
     </div>
   )

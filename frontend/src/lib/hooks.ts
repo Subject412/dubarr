@@ -100,6 +100,8 @@ export const queryKeys = {
    * invalidation prefix, so a write drops every filter and the detail at once.
    */
   syncJobsList: (status?: SyncJobStatus) => ['sync', 'jobs', 'list', status ?? 'all'] as const,
+  /** The Studio's capped active read (#339); same `syncJobs` invalidation prefix. */
+  syncJobsActive: (limit: number) => ['sync', 'jobs', 'active', limit] as const,
   syncJob: (id: number) => ['sync', 'jobs', id] as const,
   /** The Mux Queue read; every start or dismiss invalidates it as one key. */
   muxQueue: ['sync', 'queue'] as const,
@@ -499,6 +501,21 @@ export function useSyncJobs(status?: SyncJobStatus): UseQueryResult<SyncJobsResp
 }
 
 /**
+ * The Studio's active list (#339): non-terminal jobs only, five by default,
+ * with the server's own `total` beside them. It polls every five seconds while
+ * mounted so a job that starts, parks or finishes shows up without a refresh;
+ * the detail keeps its own faster poll while queued/running.
+ */
+export function useActiveSyncJobs(limit = 5): UseQueryResult<SyncJobsResponse> {
+  return useQuery({
+    queryKey: queryKeys.syncJobsActive(limit),
+    queryFn: () => api.syncJobs({ active: true, limit }),
+    staleTime: 5_000,
+    refetchInterval: 5_000,
+  })
+}
+
+/**
  * One job detail. Polls while the job is queued/running so the Sync Studio
  * flips to the report without a manual refresh; a terminal status stops it.
  */
@@ -555,10 +572,11 @@ export function muxQueuePollInterval(data?: MuxQueueResponse): number | false {
 }
 
 /** The Mux Queue read: five live states plus undismissed failed, oldest first. */
-export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
+export function useMuxQueue(enabled = true): UseQueryResult<MuxQueueResponse> {
   return useQuery({
     queryKey: queryKeys.muxQueue,
     queryFn: api.muxQueue,
+    enabled,
     staleTime: 5_000,
     // A start refetches the list; the previous rows must stay on screen while
     // that read is in flight so the row never gaps between the click and
@@ -707,8 +725,10 @@ export function useMuxHistory(
 
 /**
  * Records the durable start request for a parked job and re-reads the queue so
- * the row reflects the state the server now reports. A refused start surfaces
- * as the mutation's error; the row itself is not guessed forward.
+ * the row reflects the state the server now reports. The Studio reads the same
+ * job list and detail, so both are refreshed too: its own click must not wait
+ * for the next five-second poll (#339). A refused start surfaces as the
+ * mutation's error; the row itself is not guessed forward.
  */
 export function useStartMux(): UseMutationResult<
   { id: number; requested: boolean },
@@ -718,8 +738,10 @@ export function useStartMux(): UseMutationResult<
   const client = useQueryClient()
   return useMutation({
     mutationFn: (id) => api.startMuxJob(id),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJob(id) })
     },
   })
 }

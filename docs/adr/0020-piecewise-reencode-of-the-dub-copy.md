@@ -62,7 +62,12 @@ window across the join by construction, and that window's offset still says
 which side it belongs to. Otherwise the segmentation is rejected:
 no audio is re-encoded, the job keeps the dominant offset, and it surfaces for
 review with the reason in `review_reason`. A film with no cut stays an ordinary
-single-offset job. Segmentation is part of the `maximum_accuracy` preset, which
+single-offset job. A media file shorter than one dense window is a different
+case: there is no plan to place and no join to refuse. The job runs the ordinary
+six-checkpoint plan, records `piecewise_fallback: "dense-plan-short"` (the row's
+`analysis_fallback`), and muxes the single offset exactly as if piecewise were
+off. A clip that short cannot hide a 60 s-window-scale cut, so dense sampling
+has nothing to buy. Segmentation is part of the `maximum_accuracy` preset, which
 a fresh install ships (ADR-0019): it is the one setting that changes what a job
 does to the operator's dub copy, so `fast` and `balanced` leave it off and an
 install that has saved a strategy keeps that choice until the operator changes

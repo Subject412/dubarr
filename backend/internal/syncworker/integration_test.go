@@ -233,11 +233,21 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 	libID, _ := res.LastInsertId()
 
+	res, err = st.DB.Exec(`INSERT INTO import_queue
+		(source_file_path, filename, file_size, status)
+		VALUES (?, 'Movie (2020) [ArcA310].pl.mka', 1024, 'pending_approval')`,
+		filepath.Join(dir, "Movie (2020) [ArcA310].pl.mka"))
+	if err != nil {
+		t.Fatalf("insert import queue: %v", err)
+	}
+	queueID, _ := res.LastInsertId()
+
 	rec, err := st.CreateSyncJob(context.Background(), store.SyncJobCreate{
 		VaultTrackID:         plID,
 		TargetLibraryCacheID: libID,
 		TargetVideoPath:      target,
 		TargetLangISO2:       "pl",
+		OriginQueueID:        &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob: %v", err)
@@ -465,6 +475,7 @@ type hintLoopRig struct {
 	target   string
 	libID    int64
 	trackID  int64
+	queueID  int64
 }
 
 func newHintLoopRig(t *testing.T) *hintLoopRig {
@@ -573,19 +584,33 @@ func newHintLoopRig(t *testing.T) *hintLoopRig {
 	}
 	libID, _ := res.LastInsertId()
 
+	res, err = st.DB.Exec(`INSERT INTO import_queue
+		(source_file_path, filename, file_size, status)
+		VALUES (?, 'Movie (2020) [ArcA310].pl.mka', 1024, 'pending_approval')`,
+		filepath.Join(dir, "Movie (2020) [ArcA310].pl.mka"))
+	if err != nil {
+		t.Fatalf("insert import queue: %v", err)
+	}
+	queueID, _ := res.LastInsertId()
+
 	return &hintLoopRig{
 		store: st, settings: ss, workDir: work, mediaDir: media,
-		target: target, libID: libID, trackID: plID,
+		target: target, libID: libID, trackID: plID, queueID: queueID,
 	}
 }
 
+// newJob creates one queued job with the queue (automatic) origin: the hint
+// loop is whole-run behaviour, while a manual-origin Studio job parks after
+// analysis and waits for Publish.
 func (r *hintLoopRig) newJob(t *testing.T) int64 {
 	t.Helper()
+	queueID := r.queueID
 	rec, err := r.store.CreateSyncJob(context.Background(), store.SyncJobCreate{
 		VaultTrackID:         r.trackID,
 		TargetLibraryCacheID: r.libID,
 		TargetVideoPath:      r.target,
 		TargetLangISO2:       "pl",
+		OriginQueueID:        &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob: %v", err)

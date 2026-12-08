@@ -137,6 +137,7 @@ func runTrimCase(t *testing.T, tc trimCase) {
 	r := &rig{
 		store: base.store, settings: base.settings, workDir: base.workDir,
 		target: base.target, libID: base.libID, trackID: trackID,
+		queueID: base.queueID,
 	}
 	if rule {
 		setAudioRules(t, r, `{"rules":[{"enabled":true,"when":{"source_codecs":["flac"],"lang_iso2":"pl"},

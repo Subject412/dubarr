@@ -16,6 +16,113 @@ func setStartGate(t *testing.T, st *Store, id int64, gated bool) {
 	}
 }
 
+// markPublishRequested seeds the durable Publish request directly, the way the
+// publish endpoint does, so a test can admit a manual-origin parked row to the
+// mux.
+func markPublishRequested(t *testing.T, st *Store, id int64) {
+	t.Helper()
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET publish_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, id); err != nil {
+		t.Fatalf("seed the publish request for job %d: %v", id, err)
+	}
+}
+
+// TestSyncJobMuxAdmissionRequiresPublish pins the manual-origin mux gate. A
+// parked Studio job is never admitted by analysis intent — a run marker, a
+// Sync Hint or an ungated Automatic pass — because the mux writes the target
+// file. Only an explicit publish request admits it. A queue-origin row keeps
+// today's whole-run admission, since its approval already meant "publish".
+func TestSyncJobMuxAdmissionRequiresPublish(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	admitted := func(t *testing.T, id int64, automatic bool) bool {
+		t.Helper()
+		var n int
+		if err := st.DB.QueryRow(
+			`SELECT count(*) FROM sync_mux_jobs WHERE id = ? AND `+SyncJobMuxAdmissionWhere(automatic),
+			id).Scan(&n); err != nil {
+			t.Fatalf("read mux admission for job %d: %v", id, err)
+		}
+		return n == 1
+	}
+
+	// No hint, Manual: the selection and the claim both refuse a manual-origin
+	// parked row without a publish request, and the row stays put.
+	plain := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if admitted(t, plain, false) {
+		t.Error("a manual-origin parked row without Publish was mux-admitted by the Manual selection")
+	}
+	if started, err := st.StartSyncJobMux(ctx, plain, false); err != nil || started {
+		t.Errorf("StartSyncJobMux without Publish = %v/%v, want false/nil", started, err)
+	}
+	if got := mustJob(t, st, plain).Status; got != SyncJobReadyForReview {
+		t.Errorf("a refused start moved the row to %q, want ready_for_review", got)
+	}
+
+	// A hint is analysis intent, not library-write intent: it does not admit the
+	// hinted row in either mode.
+	hinted := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if _, err := st.DB.Exec(
+		`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms) VALUES (?, 1000, 250)`,
+		hinted); err != nil {
+		t.Fatalf("seed the hint: %v", err)
+	}
+	if admitted(t, hinted, false) || admitted(t, hinted, true) {
+		t.Error("a Sync Hint mux-admitted a manual-origin parked row")
+	}
+	if started, err := st.StartSyncJobMux(ctx, hinted, false); err != nil || started {
+		t.Errorf("StartSyncJobMux of a hinted manual row = %v/%v, want false/nil", started, err)
+	}
+
+	// An ungated Automatic pass is the same analysis intent: start_gated=0 does
+	// not open the library write.
+	ungated := insertJobInStatus(t, st, SyncJobReadyForReview)
+	setStartGate(t, st, ungated, false)
+	if admitted(t, ungated, true) {
+		t.Error("an ungated Automatic pass mux-admitted a manual-origin parked row")
+	}
+
+	// Publish is the one admission. It sets the publish request and the run
+	// marker together (the endpoint's durable write), so the same manual-origin
+	// row now muxes.
+	markPublishRequested(t, st, plain)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, plain); err != nil {
+		t.Fatalf("seed the publish run marker: %v", err)
+	}
+	if !admitted(t, plain, false) {
+		t.Error("a published manual-origin parked row was not mux-admitted")
+	}
+	if started, err := st.StartSyncJobMux(ctx, plain, true); err != nil || !started {
+		t.Fatalf("StartSyncJobMux after Publish = %v/%v, want true/nil", started, err)
+	}
+	if got := mustJob(t, st, plain).Status; got != SyncJobMuxing {
+		t.Errorf("status after the publish start = %q, want muxing", got)
+	}
+
+	// A queue-origin row keeps today's whole-run admission: its approval already
+	// meant "publish", so a run marker that survives the park muxes it with no
+	// Publish call.
+	queueID := insertApprovalQueueRow(t, st, t.TempDir(), "Queue Movie.pl.mka")
+	queueJob := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET origin_queue_id = ?, mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		queueID, queueJob); err != nil {
+		t.Fatalf("set queue origin and run marker: %v", err)
+	}
+	if !admitted(t, queueJob, false) {
+		t.Error("a queue-origin parked row was not mux-admitted without Publish")
+	}
+	if started, err := st.StartSyncJobMux(ctx, queueJob, true); err != nil || !started {
+		t.Fatalf("StartSyncJobMux of a queue-origin row = %v/%v, want true/nil", started, err)
+	}
+}
+
 // TestSyncJobStartAdmission is the admission table: every queued row fact the
 // selection and the claim read. Manual is exactly today's rule (marker or
 // hint); Automatic also admits ungated rows, but a start-gated row still waits

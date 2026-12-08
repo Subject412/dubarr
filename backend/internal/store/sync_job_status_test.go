@@ -89,6 +89,64 @@ func TestSyncJobTerminalStatusesDeriveFromTable(t *testing.T) {
 	}
 }
 
+// TestSyncJobActiveStatusesDeriveFromTable pins the Studio's active subset: the
+// complement of SyncJobTerminalStatuses(), in declaration order, and nothing
+// retyped. Each status is in exactly one of the two sets, and membership follows
+// the transition table, so a status that gains or loses its last move changes
+// both derivations here.
+func TestSyncJobActiveStatusesDeriveFromTable(t *testing.T) {
+	want := []SyncJobStatus{
+		SyncJobQueued, SyncJobHeld, SyncJobAnalyzing, SyncJobNeedsReview,
+		SyncJobReadyForReview, SyncJobMuxing,
+	}
+	if got := SyncJobActiveStatuses(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("SyncJobActiveStatuses() = %v, want %v", got, want)
+	}
+
+	terminal := SyncJobTerminalStatuses()
+	if len(terminal)+len(want) != len(allSyncJobStatuses()) {
+		t.Fatalf("active %d + terminal %d statuses, want %d", len(want), len(terminal), len(allSyncJobStatuses()))
+	}
+	for _, status := range allSyncJobStatuses() {
+		active, finished := false, false
+		for _, got := range SyncJobActiveStatuses() {
+			active = active || got == status
+		}
+		for _, got := range terminal {
+			finished = finished || got == status
+		}
+		if active == finished {
+			t.Errorf("status %q is active=%v terminal=%v, want exactly one", status, active, finished)
+		}
+		// Presence, not length: a terminal status is declared with no moves, so
+		// an empty move list must still count as declared. Only map-key presence
+		// proves syncJobStatusOrder and the transition table name the same
+		// vocabulary; len(moves) then agrees with the derived active set.
+		moves, declared := syncJobTransitions[status]
+		if !declared {
+			t.Errorf("status %q is in syncJobStatusOrder but absent from syncJobTransitions", status)
+			continue
+		}
+		if hasMove := len(moves) > 0; hasMove != active {
+			t.Errorf("status %q active=%v but the transition table declares a move=%v", status, active, hasMove)
+		}
+	}
+	// No key outside the declaration order either: a status that existed only in
+	// the map would never be walked by the derived guards.
+	if len(syncJobTransitions) != len(syncJobStatusOrder) {
+		t.Errorf("syncJobTransitions declares %d statuses, syncJobStatusOrder %d",
+			len(syncJobTransitions), len(syncJobStatusOrder))
+	}
+
+	// Deterministic: repeated calls return the same order.
+	first := SyncJobActiveStatuses()
+	for i := 0; i < 20; i++ {
+		if !reflect.DeepEqual(SyncJobActiveStatuses(), first) {
+			t.Fatalf("SyncJobActiveStatuses() is not deterministic")
+		}
+	}
+}
+
 // TestSyncJobStartStatuses pins the derived start-marker set: exactly the two
 // statuses a start request means something on, in declaration order, each one
 // declared by the transition table. It is a derivation, not a new state: the
@@ -281,6 +339,12 @@ func TestNamedTransitions(t *testing.T) {
 			for _, from := range allSyncJobStatuses() {
 				t.Run(string(from), func(t *testing.T) {
 					id := insertJobInStatus(t, st, from)
+					// The mux is a library write: a manual-origin ready row is
+					// admitted only after Publish (the transition guard itself is
+					// what this matrix pins, so seed the request here).
+					if tc.name == "StartSyncJobMux" && from == SyncJobReadyForReview {
+						markPublishRequested(t, st, id)
+					}
 					want := false
 					for _, source := range tc.sources {
 						if source == from {
@@ -329,6 +393,7 @@ func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 	ctx := context.Background()
 
 	requested := insertJobInStatus(t, st, SyncJobReadyForReview)
+	markPublishRequested(t, st, requested)
 	if err := st.RequestSyncJobMux(ctx, requested); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
@@ -353,6 +418,7 @@ func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 
 	// A requested start must not consume an unrequested (Automatic) row either.
 	unrequested := insertJobInStatus(t, st, SyncJobReadyForReview)
+	markPublishRequested(t, st, unrequested)
 	if started, err := st.StartSyncJobMux(ctx, unrequested, true); err != nil || started {
 		t.Fatalf("requested start of unrequested job = %v/%v, want false/nil", started, err)
 	}

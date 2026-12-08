@@ -124,9 +124,19 @@ func TestTranscodeRulePublishesRequestedStream(t *testing.T) {
 	}
 	libID, _ := res.LastInsertId()
 
+	res, err = st.DB.Exec(`INSERT INTO import_queue
+		(source_file_path, filename, file_size, status)
+		VALUES (?, 'Movie (2020).pl.mka', 1024, 'pending_approval')`,
+		filepath.Join(dir, "Movie (2020).pl.mka"))
+	if err != nil {
+		t.Fatalf("insert import queue: %v", err)
+	}
+	queueID, _ := res.LastInsertId()
+
 	rec, err := st.CreateSyncJob(ctx, store.SyncJobCreate{
 		VaultTrackID: trackID, TargetLibraryCacheID: libID,
 		TargetVideoPath: target, TargetLangISO2: "pl",
+		OriginQueueID: &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob: %v", err)
@@ -157,9 +167,10 @@ func TestTranscodeRulePublishesRequestedStream(t *testing.T) {
 	defer cancel()
 	// Manual mode (mux.options.process_mode's default) holds the whole run: one
 	// operator Start requests it, the analysis pass parks the job at
-	// ready_for_review with its report, and the marker survives the park so the
-	// second step muxes. Both steps run here so the published artifact is still
-	// what this test proves.
+	// ready_for_review with its report, and the marker survives the park because
+	// this is a queue-origin job, so the second step muxes. (A manual-origin
+	// Studio job parks and waits for Publish.) Both steps run here so the
+	// published artifact is still what this test proves.
 	if err := st.RequestSyncJobMux(ctx, rec.ID); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}

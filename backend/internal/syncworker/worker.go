@@ -1540,17 +1540,19 @@ func (w *Worker) nextQueued(ctx context.Context, visited map[unitKey]bool, autom
 }
 
 // nextReadyForMux returns the oldest job parked at ready_for_review that a
-// pass has not visited. The WHERE guard is the store's one start-admission
-// predicate: Manual admits a row the operator requested or one carrying a sync
-// hint (ADR-0030), Automatic also admits an ungated parked job. A start-gated
-// row therefore still waits for its own marker even after the mode switches.
-// The hint row is the durable "this job is assisted" marker: a hinted job muxes
-// in Manual mode with no second click, and a normal parked job with no hint
-// still waits.
+// pass has not visited. The WHERE guard is the store's one mux-admission
+// predicate, which is the analysis admission AND the Publish gate: Manual
+// admits a row the operator requested or one carrying a sync hint (ADR-0030),
+// Automatic also admits an ungated parked job, but neither muxes a manual
+// (Studio) row without an explicit publish request. A start-gated row therefore
+// still waits for its own marker even after the mode switches. The hint row is
+// the durable "this job is assisted" marker: a hinted queue-origin job muxes in
+// Manual mode with no second click, and a normal parked job with no hint still
+// waits.
 func (w *Worker) nextReadyForMux(ctx context.Context, automatic bool, visited map[unitKey]bool) (id int64, requested, ok bool, err error) {
 	rows, err := w.store.DB.QueryContext(ctx, `
 		SELECT id, mux_requested_at IS NOT NULL FROM sync_mux_jobs
-		WHERE status = ? AND `+store.SyncJobStartAdmissionWhere(automatic)+`
+		WHERE status = ? AND `+store.SyncJobMuxAdmissionWhere(automatic)+`
 		ORDER BY id ASC`, store.SyncJobReadyForReview)
 	if err != nil {
 		return 0, false, false, fmt.Errorf("syncworker: read ready jobs: %w", err)

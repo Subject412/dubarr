@@ -124,7 +124,8 @@ type SyncJobRecord struct {
 	// 0013), the start marker. It means something on a startable row: queued
 	// (start the whole sync) and ready_for_review (start the mux). Empty means
 	// no request. The worker clears it when it claims the mux, and the store
-	// clears it on a hold, a failure and a review park.
+	// clears it on a hold, a failure, a review park and a manual-origin analysis
+	// park (where it meant "analyse now" and the mux waits for Publish).
 	MuxRequestedAt string
 	// DismissedAt records the operator's acknowledgement of a failed row
 	// (migration 0013). It is written only on a failed row and never cleared;
@@ -142,6 +143,15 @@ type SyncJobRecord struct {
 	// request (or a hint), even if the mode is now Automatic. False means an
 	// Automatic pass may claim it.
 	StartGated bool
+	// MediaTitle, MediaYear and MediaType label the job with the vault media
+	// its track came from; Season and Episode are the track's episode identity,
+	// nil for a movie. They ride on the same read (audio_tracks -> vault_media
+	// joins) so the Studio labels a row without a second call.
+	MediaTitle string
+	MediaYear  int
+	MediaType  string
+	Season     *int
+	Episode    *int
 }
 
 // HeldJob is one held row plus everything the eligibility projection needs,
@@ -186,6 +196,12 @@ type SyncJobCreate struct {
 	// StartGated records the mode that was on at approval: true waits for an
 	// explicit start, false lets an Automatic pass claim the row.
 	StartGated bool
+	// Requested records the operator's durable start request in the insert
+	// (mux_requested_at), so a Manual-mode worker claims a freshly created job
+	// without a second call. On a manual-origin job it means "analyse now": the
+	// analysis park clears it and the mux still waits for Publish. It is
+	// meaningful on a startable row only, so a held intent refuses it.
+	Requested bool
 }
 
 // CreateSyncJob inserts a job and returns the persisted row. The status is
@@ -211,6 +227,12 @@ func (s *Store) CreateSyncJob(ctx context.Context, c SyncJobCreate) (SyncJobReco
 		if c.ForceIgnoreTagFilter {
 			return SyncJobRecord{}, errors.New("store: a forced sync job cannot be held")
 		}
+		if c.Requested {
+			// The start marker means something on a startable row only, and a
+			// held row is not startable: refuse rather than store a marker the
+			// worker can never honour.
+			return SyncJobRecord{}, errors.New("store: a held sync job cannot be started on creation")
+		}
 		if !validHoldReason(c.HeldReason) {
 			return SyncJobRecord{}, fmt.Errorf("store: sync job held reason %q is not in the vocabulary", c.HeldReason)
 		}
@@ -231,11 +253,12 @@ func (s *Store) CreateSyncJob(ctx context.Context, c SyncJobCreate) (SyncJobReco
 		INSERT INTO sync_mux_jobs
 		    (target_track_id, target_library_cache_id, target_video_path,
 		     target_lang_iso2, status, force_ignore_tag_filter, held_reason,
-		     origin_queue_id, start_gated)
-		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
+		     origin_queue_id, start_gated, mux_requested_at)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?,
+		        CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END)`,
 		c.VaultTrackID, c.TargetLibraryCacheID, c.TargetVideoPath,
 		c.TargetLangISO2, status, boolInt(c.ForceIgnoreTagFilter), heldReason, origin,
-		boolInt(c.StartGated))
+		boolInt(c.StartGated), boolInt(c.Requested))
 	if err != nil {
 		return SyncJobRecord{}, fmt.Errorf("store: insert sync job: %w", err)
 	}
@@ -261,26 +284,37 @@ func boolInt(v bool) int {
 	return 0
 }
 
+// syncJobColumns is the one job projection: the row plus its media identity,
+// joined in the same read so the list and the detail label a row without a
+// second call. Callers append a WHERE/ORDER BY on the j alias.
 const syncJobColumns = `
-	SELECT id, target_track_id, COALESCE(target_library_cache_id, 0),
-	       COALESCE(target_video_path, ''), target_lang_iso2,
-	       status, COALESCE(sync_method, ''),
-	       COALESCE(calculated_offset_ms, 0),
-	       COALESCE(confidence_score, 0),
-	       COALESCE(checkpoints_json, '[]'),
-	       COALESCE(error_message, ''),
-	       COALESCE(created_at, ''), COALESCE(updated_at, ''),
-	       COALESCE(work_dir_path, ''), COALESCE(output_path, ''),
-	       COALESCE(analysis_source, ''), COALESCE(analysis_fallback, ''),
-	       COALESCE(force_ignore_tag_filter, 0), COALESCE(held_reason, ''),
-	       COALESCE(origin_queue_id, 0),
-	       COALESCE(mux_requested_at, ''), COALESCE(dismissed_at, ''),
-	       COALESCE(detected_fps_ratio, 1.0), COALESCE(speed_mode, 'none'),
-	       COALESCE(start_gated, 0)
-	FROM sync_mux_jobs`
+	SELECT j.id, j.target_track_id, COALESCE(j.target_library_cache_id, 0),
+	       COALESCE(j.target_video_path, ''), j.target_lang_iso2,
+	       j.status, COALESCE(j.sync_method, ''),
+	       COALESCE(j.calculated_offset_ms, 0),
+	       COALESCE(j.confidence_score, 0),
+	       COALESCE(j.checkpoints_json, '[]'),
+	       COALESCE(j.error_message, ''),
+	       COALESCE(j.created_at, ''), COALESCE(j.updated_at, ''),
+	       COALESCE(j.work_dir_path, ''), COALESCE(j.output_path, ''),
+	       COALESCE(j.analysis_source, ''), COALESCE(j.analysis_fallback, ''),
+	       COALESCE(j.force_ignore_tag_filter, 0), COALESCE(j.held_reason, ''),
+	       COALESCE(j.origin_queue_id, 0),
+	       COALESCE(j.mux_requested_at, ''), COALESCE(j.dismissed_at, ''),
+	       COALESCE(j.detected_fps_ratio, 1.0), COALESCE(j.speed_mode, 'none'),
+	       COALESCE(j.start_gated, 0),
+	       m.title, COALESCE(m.year, 0), m.media_type,
+	       a.season_number, a.episode_number
+	FROM sync_mux_jobs j
+	JOIN audio_tracks a ON a.id = j.target_track_id
+	JOIN vault_media m ON m.id = a.vault_media_id`
 
 func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error) {
-	var rec SyncJobRecord
+	var (
+		rec             SyncJobRecord
+		year            sql.NullInt64
+		season, episode sql.NullInt64
+	)
 	err := scanner.Scan(&rec.ID, &rec.TargetTrackID, &rec.TargetLibraryCacheID,
 		&rec.TargetVideoPath, &rec.TargetLangISO2, &rec.Status, &rec.SyncMethod,
 		&rec.CalculatedOffsetMS, &rec.ConfidenceScore, &rec.CheckpointsJSON, &rec.ErrorMessage,
@@ -288,13 +322,27 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
 		&rec.MuxRequestedAt, &rec.DismissedAt,
-		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated)
-	return rec, err
+		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated,
+		&rec.MediaTitle, &year, &rec.MediaType,
+		&season, &episode)
+	if err != nil {
+		return SyncJobRecord{}, err
+	}
+	rec.MediaYear = int(year.Int64)
+	if season.Valid {
+		v := int(season.Int64)
+		rec.Season = &v
+	}
+	if episode.Valid {
+		v := int(episode.Int64)
+		rec.Episode = &v
+	}
+	return rec, nil
 }
 
 // SyncJobByID reads one job, reporting found=false when it does not exist.
 func (s *Store) SyncJobByID(ctx context.Context, id int64) (SyncJobRecord, bool, error) {
-	rec, err := scanSyncJob(s.DB.QueryRowContext(ctx, syncJobColumns+` WHERE id = ?`, id))
+	rec, err := scanSyncJob(s.DB.QueryRowContext(ctx, syncJobColumns+` WHERE j.id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return SyncJobRecord{}, false, nil
 	}
@@ -343,7 +391,7 @@ func (s *Store) MuxJobsForTrack(ctx context.Context, trackID int64) ([]MuxJobRec
 
 // ListSyncJobs returns every job, newest first.
 func (s *Store) ListSyncJobs(ctx context.Context) ([]SyncJobRecord, error) {
-	rows, err := s.DB.QueryContext(ctx, syncJobColumns+` ORDER BY created_at DESC, id DESC`)
+	rows, err := s.DB.QueryContext(ctx, syncJobColumns+` ORDER BY j.created_at DESC, j.id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sync jobs: %w", err)
 	}
@@ -360,6 +408,55 @@ func (s *Store) ListSyncJobs(ctx context.Context) ([]SyncJobRecord, error) {
 		return nil, fmt.Errorf("store: iterate sync jobs: %w", err)
 	}
 	return out, nil
+}
+
+// The active list's size is server-owned: the Studio asks for a handful of rows
+// and shows the rest as a count, so a client cannot page the whole table through
+// this read.
+const (
+	defaultActiveSyncJobsLimit = 20
+	maxActiveSyncJobsLimit     = 100
+)
+
+// ListActiveSyncJobs is the Studio list: the non-terminal jobs, newest first, at
+// most limit of them, plus the true active count. The status set is the
+// transition table's active derivation (SyncJobActiveStatuses), so a finished
+// row can never appear here. A limit of zero or less asks for the default; an
+// oversized one is capped.
+func (s *Store) ListActiveSyncJobs(ctx context.Context, limit int) ([]SyncJobRecord, int64, error) {
+	if limit <= 0 {
+		limit = defaultActiveSyncJobsLimit
+	}
+	if limit > maxActiveSyncJobsLimit {
+		limit = maxActiveSyncJobsLimit
+	}
+	clause, args := syncJobMoveClause("j.status", SyncJobActiveStatuses())
+
+	var total int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT count(*) FROM sync_mux_jobs j WHERE `+clause, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("store: count active sync jobs: %w", err)
+	}
+
+	rows, err := s.DB.QueryContext(ctx, syncJobColumns+
+		` WHERE `+clause+` ORDER BY j.created_at DESC, j.id DESC LIMIT ?`,
+		append(append([]any{}, args...), limit)...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: list active sync jobs: %w", err)
+	}
+	defer rows.Close()
+	out := []SyncJobRecord{}
+	for rows.Next() {
+		rec, err := scanSyncJob(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("store: scan active sync job: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("store: iterate active sync jobs: %w", err)
+	}
+	return out, total, nil
 }
 
 // syncJobQuerier is the read surface HeldJobs needs, so the projection can run
@@ -624,14 +721,16 @@ func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
 // requested names the mode the caller selected the row in and is part of the
 // guard, so an operator start and an Automatic one cannot consume each other's
 // rows: a requested start requires the operator's marker (mux_requested_at IS
-// NOT NULL), an automatic start requires its absence. Both clear it afterwards.
+// NOT NULL), an automatic start requires its absence. Both also require the
+// shared Publish gate (syncJobMuxPublishWhere): a manual-origin row is never
+// muxed, and so never writes the library, without an explicit publish request.
 func (s *Store) StartSyncJobMux(ctx context.Context, id int64, requested bool) (bool, error) {
 	marker := "mux_requested_at IS NULL"
 	if requested {
 		marker = "mux_requested_at IS NOT NULL"
 	}
 	return s.transitionSyncJobWhere(ctx, s.DB, id, []SyncJobStatus{SyncJobReadyForReview},
-		SyncJobMuxing, "mux_requested_at = NULL", marker)
+		SyncJobMuxing, "mux_requested_at = NULL", syncJobMuxPublishWhere+" AND "+marker)
 }
 
 // syncJobMarkerMiss classifies a zero-row marker write by re-reading the row on
@@ -777,17 +876,37 @@ func (s *Store) RecordSyncJobSpeed(ctx context.Context, id int64, ratio float64,
 const syncJobRunRequestedWhere = `(mux_requested_at IS NOT NULL
 	OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id))`
 
-// SyncJobStartAdmissionWhere is the one start-admission predicate, shared by
+// SyncJobStartAdmissionWhere is the one analysis-start predicate, shared by
 // selection (syncworker) and the claim so they cannot drift. Manual is exactly
 // today's rule: the operator's marker or a hint. Automatic also admits a row
 // approved while Automatic was on; a start-gated row still waits for the marker
 // or a hint, which is what makes a Manual approval a row fact rather than a
 // setting re-read at claim time.
+//
+// It admits analysis only. A ready_for_review job is a library write, so the
+// mux paths also require syncJobMuxPublishWhere (see SyncJobMuxAdmissionWhere).
 func SyncJobStartAdmissionWhere(automatic bool) string {
 	if automatic {
 		return "(start_gated = 0 OR " + syncJobRunRequestedWhere + ")"
 	}
 	return syncJobRunRequestedWhere
+}
+
+// syncJobMuxPublishWhere is the one library-write gate. The per-job intent that
+// admitted analysis (run marker, hint, or an ungated Automatic row) says
+// nothing about writing the target: a manual (Studio) job is muxed only after
+// Publish, while a queue-origin job's approval already meant "publish", so it
+// keeps its whole-run behaviour. It is a package-internal predicate, never
+// caller input, and both mux admission paths AND it in.
+const syncJobMuxPublishWhere = `(origin_queue_id IS NOT NULL OR publish_requested_at IS NOT NULL)`
+
+// SyncJobMuxAdmissionWhere is the one ready_for_review admission, shared by
+// both nextReadyForMux branches and enforced by StartSyncJobMux. It is the
+// analysis admission AND the Publish gate: a manual-origin parked row is never
+// muxed by a start marker, a hint or an ungated Automatic pass, only by an
+// explicit publish request.
+func SyncJobMuxAdmissionWhere(automatic bool) string {
+	return syncJobMuxPublishWhere + " AND " + SyncJobStartAdmissionWhere(automatic)
 }
 
 // ClaimSyncJob is the worker's queued -> analyzing claim. It clears any
@@ -838,6 +957,13 @@ func (s *Store) RecordSyncJobReportAndNeedsReview(ctx context.Context, id int64,
 		confidenceScore, checkpoints, "", analysisSource, analysisFallback)
 }
 
+// syncJobManualParkClearsRequest is the marker write for a park at
+// ready_for_review. On a manual-origin row (origin_queue_id IS NULL) the start
+// marker was the Studio's "analyse now": the mux waits for the Publish gate, so
+// the spent marker is cleared and a Manual pass cannot claim the park. A
+// queue-origin row keeps the whole-run semantics and its marker.
+const syncJobManualParkClearsRequest = "mux_requested_at = CASE WHEN origin_queue_id IS NULL THEN NULL ELSE mux_requested_at END"
+
 // recordSyncJobReportAndMove is the one report+status transaction behind the
 // worker's park, its review park and its report-bearing failure: the report
 // columns and the guarded move into to commit together, so the report is never
@@ -864,11 +990,17 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 	// A request marker means something only on a startable row (queued or
 	// ready_for_review). Entering review starts a new analysis round, and a
 	// failure is terminal: in both cases a stale marker would make the queue
-	// show requested:true for a row that is not waiting for Start. Clearing here
-	// (rather than in RequeueSyncJob) covers every path into those states.
+	// show requested:true for a row that is not waiting for Start. A park at
+	// ready_for_review clears the spent marker on a manual-origin row only: the
+	// Studio's start asked for analysis, not a library write, so the mux waits
+	// for Publish. Clearing here (rather than in RequeueSyncJob) covers every
+	// path into those states.
 	clearRequest := ""
-	if to == SyncJobNeedsReview || to == SyncJobFailed {
+	switch to {
+	case SyncJobNeedsReview, SyncJobFailed:
 		clearRequest = ", mux_requested_at = NULL"
+	case SyncJobReadyForReview:
+		clearRequest = ", " + syncJobManualParkClearsRequest
 	}
 
 	args := []any{syncMethod, offsetMS, confidenceScore, string(raw), errMessage, analysisSource, analysisFallback, id}
@@ -907,9 +1039,10 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 
 // ParkSyncJobForReview records that the analysis report is muxable and the job
 // now waits for its mux (Manual start or Automatic): analyzing ->
-// ready_for_review.
+// ready_for_review. A manual-origin row loses its spent start request with the
+// park, so the mux still waits for Publish (see syncJobManualParkClearsRequest).
 func (s *Store) ParkSyncJobForReview(ctx context.Context, id int64) (bool, error) {
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing}, SyncJobReadyForReview, "")
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing}, SyncJobReadyForReview, syncJobManualParkClearsRequest)
 }
 
 // CompleteSyncJob is the mux's publish transition: muxing -> completed. It

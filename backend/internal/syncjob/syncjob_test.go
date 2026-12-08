@@ -1986,3 +1986,209 @@ func TestMuxQueueFormatsUpdatedAtRFC3339(t *testing.T) {
 		t.Errorf("updated_at = %q, want empty for an unparseable value", got)
 	}
 }
+
+// TestCreateJobStartRequest pins start-on-create end to end: POST start:true
+// records the start marker, so a Manual pass claims the row with no second call,
+// and a plain create stays unclaimable.
+func TestCreateJobStartRequest(t *testing.T) {
+	q := newQueueFixture(t)
+	ctx := context.Background()
+
+	started := postJob(t, q.mux, fmt.Sprintf(
+		`{"vault_track_id":%d,"target_library_cache_id":%d,"start":true}`, q.trackID, q.libID))
+	if started.Code != http.StatusCreated {
+		t.Fatalf("start create = %d %s, want 201", started.Code, started.Body)
+	}
+	var info JobInfo
+	if err := json.Unmarshal(started.Body.Bytes(), &info); err != nil {
+		t.Fatalf("decode started job: %v", err)
+	}
+	if !info.Requested {
+		t.Errorf("requested = false on a start:true create, want true")
+	}
+	var marker sql.NullString
+	if err := q.db.DB.QueryRow(
+		`SELECT mux_requested_at FROM sync_mux_jobs WHERE id = ?`, info.ID).Scan(&marker); err != nil {
+		t.Fatalf("read the start marker: %v", err)
+	}
+	if !marker.Valid {
+		t.Fatal("mux_requested_at is NULL after start:true")
+	}
+	if moved, err := q.db.ClaimSyncJob(ctx, info.ID, false); err != nil || !moved {
+		t.Fatalf("manual claim after start:true = %v/%v, want true/nil", moved, err)
+	}
+
+	plain := postJob(t, q.mux, fmt.Sprintf(
+		`{"vault_track_id":%d,"target_library_cache_id":%d}`, q.trackID, q.libID))
+	if plain.Code != http.StatusCreated {
+		t.Fatalf("plain create = %d %s, want 201", plain.Code, plain.Body)
+	}
+	var plainInfo JobInfo
+	if err := json.Unmarshal(plain.Body.Bytes(), &plainInfo); err != nil {
+		t.Fatalf("decode plain job: %v", err)
+	}
+	if plainInfo.Requested {
+		t.Errorf("requested = true on a plain create, want false")
+	}
+	if moved, err := q.db.ClaimSyncJob(ctx, plainInfo.ID, false); err != nil || moved {
+		t.Fatalf("manual claim of a plain create = %v/%v, want false/nil", moved, err)
+	}
+}
+
+// TestJobListActiveOnly pins ?active=1: non-terminal rows only, newest first,
+// server-capped at limit, with the true active total. It cannot be combined with
+// ?status, and ?limit needs it.
+func TestJobListActiveOnly(t *testing.T) {
+	q := newQueueFixture(t)
+	for _, status := range []store.SyncJobStatus{
+		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobAnalyzing,
+		store.SyncJobNeedsReview, store.SyncJobReadyForReview, store.SyncJobMuxing,
+		store.SyncJobCompleted, store.SyncJobFailed, store.SyncJobCancelled,
+	} {
+		q.seed(t, status)
+	}
+
+	type jobsPayload struct {
+		Items []JobInfo `json:"items"`
+		Total *int64    `json:"total"`
+	}
+	get := func(path string) (int, jobsPayload, string) {
+		rec := httptest.NewRecorder()
+		q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var payload jobsPayload
+		_ = json.Unmarshal(rec.Body.Bytes(), &payload)
+		return rec.Code, payload, rec.Body.String()
+	}
+
+	code, active, body := get("/api/sync/jobs?active=1")
+	if code != http.StatusOK {
+		t.Fatalf("active list = %d %s, want 200", code, body)
+	}
+	if active.Total == nil || *active.Total != 6 {
+		t.Fatalf("active total = %v, want 6", active.Total)
+	}
+	if len(active.Items) != 6 {
+		t.Fatalf("active items = %d, want 6", len(active.Items))
+	}
+	for _, item := range active.Items {
+		switch item.Status {
+		case StatusDone, StatusFailed, StatusCancelled:
+			t.Fatalf("active list carries terminal public status %q", item.Status)
+		}
+	}
+
+	code, capped, body := get("/api/sync/jobs?active=1&limit=2")
+	if code != http.StatusOK {
+		t.Fatalf("capped active list = %d %s, want 200", code, body)
+	}
+	if capped.Total == nil || *capped.Total != 6 {
+		t.Errorf("capped total = %v, want the true count 6", capped.Total)
+	}
+	if len(capped.Items) != 2 || capped.Items[0].ID != active.Items[0].ID || capped.Items[1].ID != active.Items[1].ID {
+		t.Fatalf("capped items = %+v, want the first two of %+v", capped.Items, active.Items)
+	}
+
+	code, plain, body := get("/api/sync/jobs")
+	if code != http.StatusOK {
+		t.Fatalf("plain list = %d %s, want 200", code, body)
+	}
+	if plain.Total != nil {
+		t.Errorf("plain list carries total %d, want it absent", *plain.Total)
+	}
+	if len(plain.Items) != 9 {
+		t.Errorf("plain items = %d, want every row (9)", len(plain.Items))
+	}
+
+	for _, path := range []string{
+		"/api/sync/jobs?active=1&status=held", // mutually exclusive
+		"/api/sync/jobs?active=1&limit=nope",  // not a number
+		"/api/sync/jobs?active=1&limit=0",     // not a positive number
+		"/api/sync/jobs?limit=2",              // limit needs the active form
+	} {
+		if code, _, body := get(path); code != http.StatusBadRequest {
+			t.Errorf("GET %s = %d %s, want 400", path, code, body)
+		}
+	}
+}
+
+// TestJobListAndDetailCarryMediaLabel pins the Studio label: list and detail name
+// the vault media (title, year, type, season, episode) and the language the mux
+// writes, so a finished job opened by id still reads.
+func TestJobListAndDetailCarryMediaLabel(t *testing.T) {
+	q := newQueueFixture(t)
+	id := q.seed(t, store.SyncJobQueued)
+	if _, err := q.db.DB.Exec(
+		`UPDATE vault_media SET media_type = 'series'
+		  WHERE id = (SELECT vault_media_id FROM audio_tracks WHERE id = ?)`,
+		q.trackID); err != nil {
+		t.Fatalf("make the media a series: %v", err)
+	}
+	if _, err := q.db.DB.Exec(
+		`UPDATE audio_tracks SET season_number = 2, episode_number = 3 WHERE id = ?`, q.trackID); err != nil {
+		t.Fatalf("seed episode numbers: %v", err)
+	}
+
+	check := func(label string, got JobInfo) {
+		t.Helper()
+		if got.MediaTitle != "Fixture" || got.MediaYear != 2020 || got.MediaType != "series" {
+			t.Errorf("%s media = %q/%d/%q, want Fixture/2020/series",
+				label, got.MediaTitle, got.MediaYear, got.MediaType)
+		}
+		if got.Season == nil || *got.Season != 2 || got.Episode == nil || *got.Episode != 3 {
+			t.Errorf("%s season/episode = %v/%v, want 2/3", label, got.Season, got.Episode)
+		}
+		if got.TargetLanguageName != "Polish" {
+			t.Errorf("%s language name = %q, want Polish", label, got.TargetLanguageName)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sync/jobs?active=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("active list = %d %s", rec.Code, rec.Body)
+	}
+	var list struct {
+		Items []JobInfo `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode active list: %v", err)
+	}
+	var listed *JobInfo
+	for i := range list.Items {
+		if list.Items[i].ID == id {
+			listed = &list.Items[i]
+		}
+	}
+	if listed == nil {
+		t.Fatalf("active list = %+v, want job %d", list.Items, id)
+	}
+	check("list", *listed)
+
+	rec = httptest.NewRecorder()
+	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/sync/jobs/%d", id), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("job detail = %d %s", rec.Code, rec.Body)
+	}
+	var detail JobInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode job detail: %v", err)
+	}
+	check("detail", detail)
+
+	// A finished job opened by id still carries the label: the History link
+	// from the Studio lands on a completed row.
+	if _, err := q.db.DB.Exec(
+		`UPDATE sync_mux_jobs SET status = ? WHERE id = ?`, store.SyncJobCompleted, id); err != nil {
+		t.Fatalf("complete the job: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/sync/jobs/%d", id), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("completed job detail = %d %s", rec.Code, rec.Body)
+	}
+	var finished JobInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &finished); err != nil {
+		t.Fatalf("decode completed job detail: %v", err)
+	}
+	check("completed detail", finished)
+}

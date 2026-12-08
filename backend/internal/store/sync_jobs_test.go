@@ -1723,6 +1723,284 @@ func TestRecordSyncJobSpeedWritesAndReadsColumns(t *testing.T) {
 	}
 }
 
+// insertMediaJob creates one queued job whose vault media carries the given
+// identity, with the episode numbers set only when Valid, and returns the job
+// id. It is the media-join fixture: the row itself is built directly so the
+// test controls title, year, type, season and episode.
+func insertMediaJob(t *testing.T, st *Store, mediaType, title string, year int, season, episode sql.NullInt64) int64 {
+	t.Helper()
+	dir := t.TempDir()
+	res, err := st.DB.Exec(
+		`INSERT INTO vault_media (media_type, title, year, vault_folder_path) VALUES (?, ?, ?, ?)`,
+		mediaType, title, year, dir)
+	if err != nil {
+		t.Fatalf("insert vault media %q: %v", title, err)
+	}
+	mediaID, _ := res.LastInsertId()
+	res, err = st.DB.Exec(`
+		INSERT INTO audio_tracks
+		    (vault_media_id, season_number, episode_number, group_uuid, lang_iso2,
+		     variant, file_path, sha256, codec, channels, channel_count)
+		VALUES (?, ?, ?, ?, 'pl', 'dubbing', ?, 'sha', 'pcm_s16le', '2.0', 2)`,
+		mediaID, season, episode, "group-"+title, filepath.Join(dir, "track.pl.mka"))
+	if err != nil {
+		t.Fatalf("insert audio track for %q: %v", title, err)
+	}
+	trackID, _ := res.LastInsertId()
+	res, err = st.DB.Exec(`
+		INSERT INTO sync_mux_jobs (target_track_id, target_video_path, target_lang_iso2, status)
+		VALUES (?, ?, 'pl', 'queued')`, trackID, filepath.Join(dir, "target.mkv"))
+	if err != nil {
+		t.Fatalf("insert sync job for %q: %v", title, err)
+	}
+	jobID, _ := res.LastInsertId()
+	return jobID
+}
+
+// TestSyncJobReadsCarryMediaIdentity pins the media join on both reads: a job is
+// labelled with its vault media (title, year, type), and a series episode also
+// carries its season and episode. A movie's pointers stay nil.
+func TestSyncJobReadsCarryMediaIdentity(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	movieID := insertMediaJob(t, st, "movie", "Heat", 1995, sql.NullInt64{}, sql.NullInt64{})
+	episodeID := insertMediaJob(t, st, "series", "The Wire", 2002,
+		sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 5, Valid: true})
+
+	recs, err := st.ListSyncJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListSyncJobs: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("jobs = %d, want 2", len(recs))
+	}
+	byID := make(map[int64]SyncJobRecord, len(recs))
+	for _, rec := range recs {
+		byID[rec.ID] = rec
+	}
+
+	movie := byID[movieID]
+	if movie.MediaTitle != "Heat" || movie.MediaYear != 1995 || movie.MediaType != "movie" {
+		t.Errorf("movie media = %q/%d/%q, want Heat/1995/movie",
+			movie.MediaTitle, movie.MediaYear, movie.MediaType)
+	}
+	if movie.Season != nil || movie.Episode != nil {
+		t.Errorf("movie season/episode = %v/%v, want nil/nil", movie.Season, movie.Episode)
+	}
+
+	episode := byID[episodeID]
+	if episode.MediaTitle != "The Wire" || episode.MediaYear != 2002 || episode.MediaType != "series" {
+		t.Errorf("episode media = %q/%d/%q, want The Wire/2002/series",
+			episode.MediaTitle, episode.MediaYear, episode.MediaType)
+	}
+	if episode.Season == nil || *episode.Season != 2 || episode.Episode == nil || *episode.Episode != 5 {
+		t.Errorf("episode season/episode = %v/%v, want 2/5", episode.Season, episode.Episode)
+	}
+
+	detail, ok, err := st.SyncJobByID(ctx, episodeID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID = %v/%v", ok, err)
+	}
+	if detail.MediaTitle != "The Wire" || detail.MediaYear != 2002 || detail.MediaType != "series" ||
+		detail.Season == nil || *detail.Season != 2 || detail.Episode == nil || *detail.Episode != 5 {
+		t.Errorf("detail media = %q/%d/%q season=%v episode=%v, want the list's label",
+			detail.MediaTitle, detail.MediaYear, detail.MediaType, detail.Season, detail.Episode)
+	}
+}
+
+// TestListActiveSyncJobsCapsAndCounts pins the Studio read: only non-terminal
+// rows, newest first, at most limit of them, plus the true active count. The
+// excluded statuses are the transition table's terminal derivation, never a
+// retyped list.
+func TestListActiveSyncJobsCapsAndCounts(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	for _, status := range allSyncJobStatuses() {
+		insertJobInStatus(t, st, status)
+	}
+
+	terminal := SyncJobTerminalStatuses()
+	items, total, err := st.ListActiveSyncJobs(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListActiveSyncJobs: %v", err)
+	}
+	if want := int64(len(SyncJobActiveStatuses())); total != want {
+		t.Fatalf("total = %d, want %d active rows", total, want)
+	}
+	if len(items) != int(total) {
+		t.Fatalf("items = %d, want total %d (the limit is larger than the set)", len(items), total)
+	}
+	for i, rec := range items {
+		for _, finished := range terminal {
+			if rec.Status == finished {
+				t.Fatalf("active list carries terminal %q", rec.Status)
+			}
+		}
+		if i > 0 && items[i-1].ID < rec.ID {
+			t.Fatalf("active list order = ids %d then %d, want newest first", items[i-1].ID, rec.ID)
+		}
+	}
+
+	capped, total, err := st.ListActiveSyncJobs(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListActiveSyncJobs(2): %v", err)
+	}
+	if total != int64(len(items)) {
+		t.Errorf("capped total = %d, want the true count %d", total, len(items))
+	}
+	if len(capped) != 2 || capped[0].ID != items[0].ID || capped[1].ID != items[1].ID {
+		t.Fatalf("capped list = %+v, want the first two of %+v", capped, items[:2])
+	}
+
+	// A huge limit is the server's cap, not an error and not extra rows.
+	wide, total, err := st.ListActiveSyncJobs(ctx, 500)
+	if err != nil {
+		t.Fatalf("ListActiveSyncJobs(500): %v", err)
+	}
+	if total != int64(len(items)) || len(wide) != len(items) {
+		t.Fatalf("wide list = %d items/total %d, want %d/%d", len(wide), total, len(items), len(items))
+	}
+}
+
+// TestCreateSyncJobRecordsStartMarker pins start-on-create: Requested records
+// mux_requested_at in the insert, so a Manual pass claims the row with no second
+// call, and an unrequested row stays unclaimable. A held row refuses the request
+// because the marker means something on a startable row only.
+func TestCreateSyncJobRecordsStartMarker(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	instanceID := insertArrInstance(t, st)
+	targetPath := filepath.Join(dir, "Heat (1995).mkv")
+	cacheID := insertArrCacheRow(t, st, instanceID, 1, "Heat", "/media/movies", `["dub"]`, targetPath)
+	trackID := insertVaultTrack(t, st, dir, "heat")
+
+	create := func(start bool) (SyncJobRecord, error) {
+		return st.CreateSyncJob(ctx, SyncJobCreate{
+			VaultTrackID:         trackID,
+			TargetLibraryCacheID: cacheID,
+			TargetVideoPath:      targetPath,
+			TargetLangISO2:       "pl",
+			Requested:            start,
+		})
+	}
+
+	plain, err := create(false)
+	if err != nil {
+		t.Fatalf("CreateSyncJob without start: %v", err)
+	}
+	if plain.MuxRequestedAt != "" {
+		t.Fatalf("mux_requested_at = %q on an unrequested job, want empty", plain.MuxRequestedAt)
+	}
+	if moved, err := st.ClaimSyncJob(ctx, plain.ID, false); err != nil || moved {
+		t.Fatalf("manual claim of an unrequested job = %v/%v, want false/nil", moved, err)
+	}
+
+	started, err := create(true)
+	if err != nil {
+		t.Fatalf("CreateSyncJob with start: %v", err)
+	}
+	if started.MuxRequestedAt == "" {
+		t.Fatal("mux_requested_at = empty on a requested job, want the start marker")
+	}
+	if moved, err := st.ClaimSyncJob(ctx, started.ID, false); err != nil || !moved {
+		t.Fatalf("manual claim of a requested job = %v/%v, want true/nil", moved, err)
+	}
+
+	if _, err := st.CreateSyncJob(ctx, SyncJobCreate{
+		VaultTrackID: trackID, TargetLibraryCacheID: cacheID,
+		TargetVideoPath: targetPath, TargetLangISO2: "pl",
+		Status: SyncJobHeld, HeldReason: HeldReasonWaitingForTags, Requested: true,
+	}); err == nil {
+		t.Fatal("CreateSyncJob accepted a start request on a held job")
+	}
+}
+
+// TestManualAnalysisParkClearsStartRequest pins the Studio's start:true
+// semantics: the marker admits the analysis only. Once a manual-origin row
+// parks at ready_for_review the spent marker is cleared, so a Manual pass
+// cannot mux it without the Publish gate. A queue-origin row keeps the
+// whole-run marker and still claims its mux.
+func TestManualAnalysisParkClearsStartRequest(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	instanceID := insertArrInstance(t, st)
+	targetPath := filepath.Join(dir, "Heat (1995).mkv")
+	cacheID := insertArrCacheRow(t, st, instanceID, 1, "Heat", "/media/movies", `["dub"]`, targetPath)
+	trackID := insertVaultTrack(t, st, dir, "heat")
+	queueID := insertApprovalQueueRow(t, st, dir, "heat.pl.mka")
+
+	create := func(origin *int64) SyncJobRecord {
+		rec, err := st.CreateSyncJob(ctx, SyncJobCreate{
+			VaultTrackID:         trackID,
+			TargetLibraryCacheID: cacheID,
+			TargetVideoPath:      targetPath,
+			TargetLangISO2:       "pl",
+			OriginQueueID:        origin,
+			Requested:            true,
+		})
+		if err != nil {
+			t.Fatalf("CreateSyncJob: %v", err)
+		}
+		return rec
+	}
+	park := func(id int64) {
+		if moved, err := st.ClaimSyncJob(ctx, id, false); err != nil || !moved {
+			t.Fatalf("ClaimSyncJob(%d) = %v/%v, want true/nil", id, moved, err)
+		}
+		if moved, err := st.RecordSyncJobReportAndPark(ctx, id, "manual", 1205, 90, []any{}, "", "", ""); err != nil || !moved {
+			t.Fatalf("RecordSyncJobReportAndPark(%d) = %v/%v, want true/nil", id, moved, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobReadyForReview {
+			t.Fatalf("job %d status = %q, want ready_for_review", id, rec.Status)
+		}
+	}
+
+	manual := create(nil)
+	park(manual.ID)
+	if _, marker := syncJobMarkers(t, st, manual.ID); marker.Valid {
+		t.Fatalf("manual park kept mux_requested_at = %q, want NULL", marker.String)
+	}
+	// Both request-requiring claims refuse the parked row: the marker that
+	// admitted the analysis is spent, so the mux waits for Publish.
+	if moved, err := st.ClaimSyncJob(ctx, manual.ID, false); err != nil || moved {
+		t.Fatalf("ClaimSyncJob(manual parked) = %v/%v, want false/nil", moved, err)
+	}
+	if moved, err := st.StartSyncJobMux(ctx, manual.ID, true); err != nil || moved {
+		t.Fatalf("StartSyncJobMux(manual parked, requested) = %v/%v, want false/nil", moved, err)
+	}
+
+	queue := create(&queueID)
+	park(queue.ID)
+	if rec := mustJob(t, st, queue.ID); rec.MuxRequestedAt == "" {
+		t.Fatal("queue-origin park lost mux_requested_at, want the whole-run marker kept")
+	}
+	if moved, err := st.StartSyncJobMux(ctx, queue.ID, true); err != nil || !moved {
+		t.Fatalf("StartSyncJobMux(queue-origin parked) = %v/%v, want true/nil", moved, err)
+	}
+}
+
 // TestSyncJobByIDReadsSpeedColumns proves the select/scan pair picks up a value
 // written behind store's back, so a row migrated or edited by hand still reads.
 func TestSyncJobByIDReadsSpeedColumns(t *testing.T) {

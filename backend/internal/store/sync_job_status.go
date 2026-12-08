@@ -1,6 +1,9 @@
 package store
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // SyncJobStatus is the persisted lifecycle status of a sync_mux_jobs row
 // (sync_mux_jobs.status, schema.sql). It is the one owner of the sync-job
@@ -100,6 +103,22 @@ func SyncJobTerminalStatuses() []SyncJobStatus {
 	var out []SyncJobStatus
 	for _, status := range syncJobStatusOrder {
 		if len(syncJobTransitions[status]) == 0 {
+			out = append(out, status)
+		}
+	}
+	return out
+}
+
+// SyncJobActiveStatuses returns every status that still has an outgoing move in
+// syncJobTransitions, in declaration order: the complement of
+// SyncJobTerminalStatuses(). It is the one derivation of "this job is still the
+// Studio's business", so the active list's SQL cannot drift from the transition
+// table: a status that loses its last move stops being active here too.
+func SyncJobActiveStatuses() []SyncJobStatus {
+	terminal := SyncJobTerminalStatuses()
+	out := make([]SyncJobStatus, 0, len(syncJobStatusOrder)-len(terminal))
+	for _, status := range syncJobStatusOrder {
+		if !slices.Contains(terminal, status) {
 			out = append(out, status)
 		}
 	}

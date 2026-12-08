@@ -89,6 +89,49 @@ func TestSyncJobTerminalStatusesDeriveFromTable(t *testing.T) {
 	}
 }
 
+// TestSyncJobActiveStatusesDeriveFromTable pins the Studio's active subset: the
+// complement of SyncJobTerminalStatuses(), in declaration order, and nothing
+// retyped. Each status is in exactly one of the two sets, and membership follows
+// the transition table, so a status that gains or loses its last move changes
+// both derivations here.
+func TestSyncJobActiveStatusesDeriveFromTable(t *testing.T) {
+	want := []SyncJobStatus{
+		SyncJobQueued, SyncJobHeld, SyncJobAnalyzing, SyncJobNeedsReview,
+		SyncJobReadyForReview, SyncJobMuxing,
+	}
+	if got := SyncJobActiveStatuses(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("SyncJobActiveStatuses() = %v, want %v", got, want)
+	}
+
+	terminal := SyncJobTerminalStatuses()
+	if len(terminal)+len(want) != len(allSyncJobStatuses()) {
+		t.Fatalf("active %d + terminal %d statuses, want %d", len(want), len(terminal), len(allSyncJobStatuses()))
+	}
+	for _, status := range allSyncJobStatuses() {
+		active, finished := false, false
+		for _, got := range SyncJobActiveStatuses() {
+			active = active || got == status
+		}
+		for _, got := range terminal {
+			finished = finished || got == status
+		}
+		if active == finished {
+			t.Errorf("status %q is active=%v terminal=%v, want exactly one", status, active, finished)
+		}
+		if declared := len(syncJobTransitions[status]) > 0; declared != active {
+			t.Errorf("status %q active=%v but the transition table declares a move=%v", status, active, declared)
+		}
+	}
+
+	// Deterministic: repeated calls return the same order.
+	first := SyncJobActiveStatuses()
+	for i := 0; i < 20; i++ {
+		if !reflect.DeepEqual(SyncJobActiveStatuses(), first) {
+			t.Fatalf("SyncJobActiveStatuses() is not deterministic")
+		}
+	}
+}
+
 // TestSyncJobStartStatuses pins the derived start-marker set: exactly the two
 // statuses a start request means something on, in declaration order, each one
 // declared by the transition table. It is a derivation, not a new state: the

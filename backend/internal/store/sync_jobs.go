@@ -142,6 +142,15 @@ type SyncJobRecord struct {
 	// request (or a hint), even if the mode is now Automatic. False means an
 	// Automatic pass may claim it.
 	StartGated bool
+	// MediaTitle, MediaYear and MediaType label the job with the vault media
+	// its track came from; Season and Episode are the track's episode identity,
+	// nil for a movie. They ride on the same read (audio_tracks -> vault_media
+	// joins) so the Studio labels a row without a second call.
+	MediaTitle string
+	MediaYear  int
+	MediaType  string
+	Season     *int
+	Episode    *int
 }
 
 // HeldJob is one held row plus everything the eligibility projection needs,
@@ -186,6 +195,11 @@ type SyncJobCreate struct {
 	// StartGated records the mode that was on at approval: true waits for an
 	// explicit start, false lets an Automatic pass claim the row.
 	StartGated bool
+	// Requested records the operator's durable start request in the insert
+	// (mux_requested_at), so a Manual-mode worker claims a freshly created job
+	// without a second call. It is meaningful on a startable row only, so a
+	// held intent refuses it.
+	Requested bool
 }
 
 // CreateSyncJob inserts a job and returns the persisted row. The status is
@@ -211,6 +225,12 @@ func (s *Store) CreateSyncJob(ctx context.Context, c SyncJobCreate) (SyncJobReco
 		if c.ForceIgnoreTagFilter {
 			return SyncJobRecord{}, errors.New("store: a forced sync job cannot be held")
 		}
+		if c.Requested {
+			// The start marker means something on a startable row only, and a
+			// held row is not startable: refuse rather than store a marker the
+			// worker can never honour.
+			return SyncJobRecord{}, errors.New("store: a held sync job cannot be started on creation")
+		}
 		if !validHoldReason(c.HeldReason) {
 			return SyncJobRecord{}, fmt.Errorf("store: sync job held reason %q is not in the vocabulary", c.HeldReason)
 		}
@@ -231,11 +251,12 @@ func (s *Store) CreateSyncJob(ctx context.Context, c SyncJobCreate) (SyncJobReco
 		INSERT INTO sync_mux_jobs
 		    (target_track_id, target_library_cache_id, target_video_path,
 		     target_lang_iso2, status, force_ignore_tag_filter, held_reason,
-		     origin_queue_id, start_gated)
-		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)`,
+		     origin_queue_id, start_gated, mux_requested_at)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?,
+		        CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END)`,
 		c.VaultTrackID, c.TargetLibraryCacheID, c.TargetVideoPath,
 		c.TargetLangISO2, status, boolInt(c.ForceIgnoreTagFilter), heldReason, origin,
-		boolInt(c.StartGated))
+		boolInt(c.StartGated), boolInt(c.Requested))
 	if err != nil {
 		return SyncJobRecord{}, fmt.Errorf("store: insert sync job: %w", err)
 	}
@@ -261,26 +282,37 @@ func boolInt(v bool) int {
 	return 0
 }
 
+// syncJobColumns is the one job projection: the row plus its media identity,
+// joined in the same read so the list and the detail label a row without a
+// second call. Callers append a WHERE/ORDER BY on the j alias.
 const syncJobColumns = `
-	SELECT id, target_track_id, COALESCE(target_library_cache_id, 0),
-	       COALESCE(target_video_path, ''), target_lang_iso2,
-	       status, COALESCE(sync_method, ''),
-	       COALESCE(calculated_offset_ms, 0),
-	       COALESCE(confidence_score, 0),
-	       COALESCE(checkpoints_json, '[]'),
-	       COALESCE(error_message, ''),
-	       COALESCE(created_at, ''), COALESCE(updated_at, ''),
-	       COALESCE(work_dir_path, ''), COALESCE(output_path, ''),
-	       COALESCE(analysis_source, ''), COALESCE(analysis_fallback, ''),
-	       COALESCE(force_ignore_tag_filter, 0), COALESCE(held_reason, ''),
-	       COALESCE(origin_queue_id, 0),
-	       COALESCE(mux_requested_at, ''), COALESCE(dismissed_at, ''),
-	       COALESCE(detected_fps_ratio, 1.0), COALESCE(speed_mode, 'none'),
-	       COALESCE(start_gated, 0)
-	FROM sync_mux_jobs`
+	SELECT j.id, j.target_track_id, COALESCE(j.target_library_cache_id, 0),
+	       COALESCE(j.target_video_path, ''), j.target_lang_iso2,
+	       j.status, COALESCE(j.sync_method, ''),
+	       COALESCE(j.calculated_offset_ms, 0),
+	       COALESCE(j.confidence_score, 0),
+	       COALESCE(j.checkpoints_json, '[]'),
+	       COALESCE(j.error_message, ''),
+	       COALESCE(j.created_at, ''), COALESCE(j.updated_at, ''),
+	       COALESCE(j.work_dir_path, ''), COALESCE(j.output_path, ''),
+	       COALESCE(j.analysis_source, ''), COALESCE(j.analysis_fallback, ''),
+	       COALESCE(j.force_ignore_tag_filter, 0), COALESCE(j.held_reason, ''),
+	       COALESCE(j.origin_queue_id, 0),
+	       COALESCE(j.mux_requested_at, ''), COALESCE(j.dismissed_at, ''),
+	       COALESCE(j.detected_fps_ratio, 1.0), COALESCE(j.speed_mode, 'none'),
+	       COALESCE(j.start_gated, 0),
+	       m.title, COALESCE(m.year, 0), m.media_type,
+	       a.season_number, a.episode_number
+	FROM sync_mux_jobs j
+	JOIN audio_tracks a ON a.id = j.target_track_id
+	JOIN vault_media m ON m.id = a.vault_media_id`
 
 func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error) {
-	var rec SyncJobRecord
+	var (
+		rec             SyncJobRecord
+		year            sql.NullInt64
+		season, episode sql.NullInt64
+	)
 	err := scanner.Scan(&rec.ID, &rec.TargetTrackID, &rec.TargetLibraryCacheID,
 		&rec.TargetVideoPath, &rec.TargetLangISO2, &rec.Status, &rec.SyncMethod,
 		&rec.CalculatedOffsetMS, &rec.ConfidenceScore, &rec.CheckpointsJSON, &rec.ErrorMessage,
@@ -288,13 +320,27 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
 		&rec.MuxRequestedAt, &rec.DismissedAt,
-		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated)
-	return rec, err
+		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated,
+		&rec.MediaTitle, &year, &rec.MediaType,
+		&season, &episode)
+	if err != nil {
+		return SyncJobRecord{}, err
+	}
+	rec.MediaYear = int(year.Int64)
+	if season.Valid {
+		v := int(season.Int64)
+		rec.Season = &v
+	}
+	if episode.Valid {
+		v := int(episode.Int64)
+		rec.Episode = &v
+	}
+	return rec, nil
 }
 
 // SyncJobByID reads one job, reporting found=false when it does not exist.
 func (s *Store) SyncJobByID(ctx context.Context, id int64) (SyncJobRecord, bool, error) {
-	rec, err := scanSyncJob(s.DB.QueryRowContext(ctx, syncJobColumns+` WHERE id = ?`, id))
+	rec, err := scanSyncJob(s.DB.QueryRowContext(ctx, syncJobColumns+` WHERE j.id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return SyncJobRecord{}, false, nil
 	}
@@ -343,7 +389,7 @@ func (s *Store) MuxJobsForTrack(ctx context.Context, trackID int64) ([]MuxJobRec
 
 // ListSyncJobs returns every job, newest first.
 func (s *Store) ListSyncJobs(ctx context.Context) ([]SyncJobRecord, error) {
-	rows, err := s.DB.QueryContext(ctx, syncJobColumns+` ORDER BY created_at DESC, id DESC`)
+	rows, err := s.DB.QueryContext(ctx, syncJobColumns+` ORDER BY j.created_at DESC, j.id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list sync jobs: %w", err)
 	}
@@ -360,6 +406,55 @@ func (s *Store) ListSyncJobs(ctx context.Context) ([]SyncJobRecord, error) {
 		return nil, fmt.Errorf("store: iterate sync jobs: %w", err)
 	}
 	return out, nil
+}
+
+// The active list's size is server-owned: the Studio asks for a handful of rows
+// and shows the rest as a count, so a client cannot page the whole table through
+// this read.
+const (
+	defaultActiveSyncJobsLimit = 20
+	maxActiveSyncJobsLimit     = 100
+)
+
+// ListActiveSyncJobs is the Studio list: the non-terminal jobs, newest first, at
+// most limit of them, plus the true active count. The status set is the
+// transition table's active derivation (SyncJobActiveStatuses), so a finished
+// row can never appear here. A limit of zero or less asks for the default; an
+// oversized one is capped.
+func (s *Store) ListActiveSyncJobs(ctx context.Context, limit int) ([]SyncJobRecord, int64, error) {
+	if limit <= 0 {
+		limit = defaultActiveSyncJobsLimit
+	}
+	if limit > maxActiveSyncJobsLimit {
+		limit = maxActiveSyncJobsLimit
+	}
+	clause, args := syncJobMoveClause("j.status", SyncJobActiveStatuses())
+
+	var total int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT count(*) FROM sync_mux_jobs j WHERE `+clause, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("store: count active sync jobs: %w", err)
+	}
+
+	rows, err := s.DB.QueryContext(ctx, syncJobColumns+
+		` WHERE `+clause+` ORDER BY j.created_at DESC, j.id DESC LIMIT ?`,
+		append(append([]any{}, args...), limit)...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: list active sync jobs: %w", err)
+	}
+	defer rows.Close()
+	out := []SyncJobRecord{}
+	for rows.Next() {
+		rec, err := scanSyncJob(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("store: scan active sync job: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("store: iterate active sync jobs: %w", err)
+	}
+	return out, total, nil
 }
 
 // syncJobQuerier is the read surface HeldJobs needs, so the projection can run

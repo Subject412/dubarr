@@ -232,6 +232,9 @@ type createRequest struct {
 	VaultTrackID         int64 `json:"vault_track_id"`
 	TargetLibraryCacheID int64 `json:"target_library_cache_id"`
 	ForceIgnoreTagFilter bool  `json:"force_ignore_tag_filter"`
+	// Start records the operator's start request in the insert, so a
+	// Manual-mode worker claims the new job with no second call.
+	Start bool `json:"start"`
 }
 
 // JobInfo is the API shape of one sync job.
@@ -242,6 +245,17 @@ type JobInfo struct {
 	TargetLibraryCacheID int64  `json:"target_library_cache_id"`
 	TargetVideoPath      string `json:"target_video_path,omitempty"`
 	TargetLangISO2       string `json:"target_lang_iso2,omitempty"`
+	// TargetLanguageName is the name of the language the mux writes ("Polish"),
+	// derived from TargetLangISO2; empty when the tag has no name.
+	TargetLanguageName string `json:"target_language_name,omitempty"`
+	// MediaTitle, MediaYear and MediaType identify the vault media the job
+	// dubs, so the Studio labels a row without a second call. Season and
+	// Episode are absent for a movie.
+	MediaTitle string `json:"media_title,omitempty"`
+	MediaYear  int    `json:"media_year,omitempty"`
+	MediaType  string `json:"media_type,omitempty"`
+	Season     *int   `json:"season,omitempty"`
+	Episode    *int   `json:"episode,omitempty"`
 	// OutputPath is where mux published the file (the Target in replace mode,
 	// the separate-mode file inside storage.paths.output_dir).
 	OutputPath         string          `json:"output_path,omitempty"`
@@ -264,9 +278,13 @@ type JobInfo struct {
 	ForceIgnoreTagFilter bool `json:"force_ignore_tag_filter"`
 	// OriginQueueID is the import_queue row whose approval created the job;
 	// absent for a manual Studio job.
-	OriginQueueID int64  `json:"origin_queue_id,omitempty"`
-	CreatedAt     string `json:"created_at,omitempty"`
-	UpdatedAt     string `json:"updated_at,omitempty"`
+	OriginQueueID int64 `json:"origin_queue_id,omitempty"`
+	// Requested is the durable start marker (mux_requested_at): true when a
+	// click asked this job to start, whether the whole sync (queued) or the mux
+	// (ready_for_review). It survives a page reload.
+	Requested bool   `json:"requested"`
+	CreatedAt string `json:"created_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
 	// DetectedFPSRatio and SpeedMode are the stored rate-correction
 	// diagnostics (#312): the atempo factor applied (1.0 for none) and how it
 	// was applied. Additive; the report already carries fit.tempo_factor.
@@ -339,6 +357,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		TargetVideoPath:      lib.TargetFilePath,
 		TargetLangISO2:       track.LangISO2,
 		StartGated:           s.manualMux(r.Context()),
+		Requested:            req.Start,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create the sync job")
@@ -391,7 +410,50 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
 		return
 	}
-	filter, ok := statusFilter(r.URL.Query().Get("status"))
+	q := r.URL.Query()
+	rawActive, rawStatus := q.Get("active"), q.Get("status")
+	rawLimit := q.Get("limit")
+	if rawActive != "" {
+		// active=1 is the Studio's non-terminal list; status is the older
+		// narrowing of the whole list, so asking for both is ambiguous.
+		if rawStatus != "" {
+			writeError(w, http.StatusBadRequest, "active and status are mutually exclusive")
+			return
+		}
+		if rawActive != "1" {
+			writeError(w, http.StatusBadRequest, "invalid active filter")
+			return
+		}
+		limit := 0
+		if rawLimit != "" {
+			n, err := strconv.Atoi(rawLimit)
+			if err != nil || n < 1 {
+				writeError(w, http.StatusBadRequest, "invalid limit")
+				return
+			}
+			limit = n
+		}
+		recs, total, err := s.store.ListActiveSyncJobs(r.Context(), limit)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not read sync jobs")
+			return
+		}
+		items := make([]JobInfo, 0, len(recs))
+		for _, rec := range recs {
+			items = append(items, jobInfo(rec))
+		}
+		// total is the true active count, not the page size: the page shows a
+		// handful and says how many more are waiting.
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
+		return
+	}
+	if rawLimit != "" {
+		// A limit without active=1 would look like it capped the old list while
+		// changing nothing.
+		writeError(w, http.StatusBadRequest, "limit needs active=1")
+		return
+	}
+	filter, ok := statusFilter(rawStatus)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid status filter")
 		return
@@ -766,6 +828,12 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 		TargetLibraryCacheID: rec.TargetLibraryCacheID,
 		TargetVideoPath:      rec.TargetVideoPath,
 		TargetLangISO2:       rec.TargetLangISO2,
+		TargetLanguageName:   probe.LanguageName(rec.TargetLangISO2),
+		MediaTitle:           rec.MediaTitle,
+		MediaYear:            rec.MediaYear,
+		MediaType:            rec.MediaType,
+		Season:               rec.Season,
+		Episode:              rec.Episode,
 		OutputPath:           rec.OutputPath,
 		SyncMethod:           rec.SyncMethod,
 		CalculatedOffsetMS:   rec.CalculatedOffsetMS,
@@ -775,6 +843,7 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 		HeldReason:           rec.HeldReason,
 		ForceIgnoreTagFilter: rec.ForceIgnoreTagFilter,
 		OriginQueueID:        rec.OriginQueueID,
+		Requested:            rec.MuxRequestedAt != "",
 		CreatedAt:            rec.CreatedAt,
 		UpdatedAt:            rec.UpdatedAt,
 		DetectedFPSRatio:     rec.DetectedFPSRatio,

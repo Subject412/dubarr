@@ -184,12 +184,18 @@ export function Field({
   htmlFor,
   help,
   hidden = false,
+  trailing,
   children,
 }: {
   label: string
   hint?: string
   error?: string
   htmlFor?: string
+  /**
+   * A short unit or suffix (e.g. `s`) rendered as a sibling after the control
+   * rather than wrapped around it, so the control keeps its own props.
+   */
+  trailing?: ReactNode
   /** Long-form definition rendered in an info popover instead of inline text. */
   help?: string
   /**
@@ -214,7 +220,14 @@ export function Field({
   return (
     <div className="space-y-1.5">
       <FieldLabel label={label} htmlFor={htmlFor} help={help} />
-      {content}
+      {trailing ? (
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">{content}</div>
+          <span className="shrink-0">{trailing}</span>
+        </div>
+      ) : (
+        content
+      )}
       {hint && !error && <p className="text-xs text-zinc-500">{hint}</p>}
       {error && (
         <p role="alert" className="text-xs text-red-400">

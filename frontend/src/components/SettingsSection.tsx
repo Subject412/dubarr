@@ -216,6 +216,7 @@ export function NumberField({
   min,
   max,
   boundsMessage,
+  unit,
 }: {
   label: string
   value: number
@@ -227,6 +228,8 @@ export function NumberField({
   max?: number
   /** Shown when an entry is outside min..max; the draft keeps its last valid value. */
   boundsMessage?: string
+  /** Rendered after the spinner; the accessible name carries it as `label (unit)`. */
+  unit?: string
 }) {
   const bounded = min !== undefined || max !== undefined
   const low = min ?? Number.NEGATIVE_INFINITY
@@ -269,10 +272,11 @@ export function NumberField({
       help={help}
       htmlFor={undefined}
       error={bounded ? error : undefined}
+      trailing={unit ? <span className="text-sm text-zinc-400">{unit}</span> : undefined}
     >
       <Input
         type="number"
-        aria-label={label}
+        aria-label={unit ? `${label} (${unit})` : label}
         min={min}
         max={max}
         value={bounded ? text : Number.isFinite(value) ? value : 0}

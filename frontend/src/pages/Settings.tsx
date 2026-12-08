@@ -855,13 +855,23 @@ export function SettingsPage() {
               <>
                 <div className="grid gap-4 md:grid-cols-3">
                   <NumberField
-                    label="Max offset (s)"
+                    label="Max offset"
+                    unit="s"
+                    min={0}
+                    max={3600}
+                    hint="0–3600 s."
+                    boundsMessage="Max offset must be between 0 and 3600 seconds."
                     value={draft.max_offset_sec}
                     onChange={(max_offset_sec) => update({ max_offset_sec })}
                     help={settingsHelp('sync.defaults', 'max_offset_sec')}
                   />
                   <NumberField
-                    label="Checkpoint window (s)"
+                    label="Checkpoint window"
+                    unit="s"
+                    min={1}
+                    max={600}
+                    hint="1–600 s."
+                    boundsMessage="Checkpoint window must be between 1 and 600 seconds."
                     value={draft.checkpoint_window_sec}
                     onChange={(checkpoint_window_sec) => update({ checkpoint_window_sec })}
                     help={settingsHelp('sync.defaults', 'checkpoint_window_sec')}
@@ -898,10 +908,16 @@ export function SettingsPage() {
                     help={settingsHelp('sync.defaults', 'parallel_checkpoints')}
                     min={1}
                     max={8}
+                    hint="1–8 workers."
                     boundsMessage="parallel_checkpoints must be 1..8"
                   />
                   <NumberField
-                    label="Preview window (s)"
+                    label="Preview window"
+                    unit="s"
+                    min={1}
+                    max={600}
+                    hint="1–600 s."
+                    boundsMessage="Preview window must be between 1 and 600 seconds."
                     value={draft.preview_window_sec}
                     onChange={(preview_window_sec) => update({ preview_window_sec })}
                     help={settingsHelp('sync.defaults', 'preview_window_sec')}
@@ -1087,14 +1103,22 @@ export function SettingsPage() {
             {(draft, update) => (
               <div className="grid gap-4 md:grid-cols-2">
                 <NumberField
-                  label="Scan interval (s)"
+                  label="Scan interval"
+                  unit="s"
+                  min={1}
+                  max={3600}
+                  hint="1–3600 s."
+                  boundsMessage="Scan interval must be between 1 and 3600 seconds."
                   value={draft.scan_interval_sec}
                   onChange={(scan_interval_sec) => update({ scan_interval_sec })}
                   help={settingsHelp('watch.options', 'scan_interval_sec')}
                 />
                 <NumberField
-                  label="Stability check interval (s)"
+                  label="Stability check interval"
+                  unit="s"
+                  min={4}
                   hint="Minimum 4 seconds."
+                  boundsMessage="Stability check interval must be at least 4 seconds."
                   value={draft.stability_check_interval_sec}
                   onChange={(stability_check_interval_sec) => update({ stability_check_interval_sec })}
                   help={settingsHelp('watch.options', 'stability_check_interval_sec')}

@@ -2419,3 +2419,129 @@ describe('save control vocabulary (#353)', () => {
     expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
   })
 })
+
+describe('units beside numeric inputs (#354)', () => {
+  const stored = {
+    'sync.defaults': {
+      max_offset_sec: 180,
+      checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
+      checkpoint_window_sec: 150,
+      preview_positions_pct: [10, 25, 50, 75, 90],
+      preview_window_sec: 60,
+      parallel_checkpoints: 2,
+      analysis_source: 'windows',
+      lowpass_filter: 'current',
+    },
+    'watch.options': {
+      scan_interval_sec: 60,
+      stability_check_interval_sec: 6,
+      process_mode: 'manual',
+    },
+  }
+
+  function mockUnitsFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
+        return jsonResponse({ settings: stored })
+      }
+      if (url.includes('/api/settings')) {
+        return jsonResponse({ settings: stored })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  function card(section: Parameters<typeof settingsSectionId>[0]): HTMLElement {
+    const element = document.getElementById(settingsSectionId(section))
+    expect(element).not.toBeNull()
+    return element as HTMLElement
+  }
+
+  /** The flex row that holds the control and its trailing unit. */
+  function unitOf(field: HTMLElement): string | null {
+    return field.parentElement?.parentElement?.lastElementChild?.textContent ?? null
+  }
+
+  it('puts the unit after the spinner and keeps it in the accessible name', async () => {
+    mockUnitsFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+    const sync = card('sync.defaults')
+    const maxOffset = within(sync).getByLabelText('Max offset (s)')
+    expect(maxOffset).toHaveAttribute('min', '0')
+    expect(maxOffset).toHaveAttribute('max', '3600')
+    expect(unitOf(maxOffset)).toBe('s')
+    // The visible label is shortened; only the accessible name carries the unit.
+    expect(screen.getByText('Max offset', { selector: 'label' })).toBeInTheDocument()
+    expect(within(sync).getByText('0–3600 s.')).toBeInTheDocument()
+
+    const window = within(sync).getByLabelText('Checkpoint window (s)')
+    expect(window).toHaveAttribute('min', '1')
+    expect(window).toHaveAttribute('max', '600')
+    expect(unitOf(window)).toBe('s')
+
+    const preview = within(sync).getByLabelText('Preview window (s)')
+    expect(preview).toHaveAttribute('min', '1')
+    expect(preview).toHaveAttribute('max', '600')
+    expect(unitOf(preview)).toBe('s')
+
+    // Workers are a count, not seconds: no unit, and the hint states the bounds.
+    const workers = within(sync).getByLabelText('Parallel checkpoints')
+    expect(workers).toHaveAttribute('min', '1')
+    expect(workers).toHaveAttribute('max', '8')
+    // No trailing sibling row: the input still sits straight in the Field body.
+    expect(workers.parentElement?.className).toContain('space-y-1.5')
+    expect(within(sync).getByText('1–8 workers.')).toBeInTheDocument()
+
+    const watch = card('watch.options')
+    const scan = within(watch).getByLabelText('Scan interval (s)')
+    expect(scan).toHaveAttribute('min', '1')
+    expect(scan).toHaveAttribute('max', '3600')
+    expect(unitOf(scan)).toBe('s')
+    expect(within(watch).getByText('1–3600 s.')).toBeInTheDocument()
+
+    const stability = within(watch).getByLabelText('Stability check interval (s)')
+    expect(stability).toHaveAttribute('min', '4')
+    expect(stability).not.toHaveAttribute('max')
+    expect(unitOf(stability)).toBe('s')
+    expect(within(watch).getByText('Minimum 4 seconds.')).toBeInTheDocument()
+
+    // No visible label in either card repeats its unit (the arr Poll interval
+    // is out of scope for #354 and keeps its parenthesised label).
+    for (const label of Array.from(document.querySelectorAll('label'))) {
+      if (label.textContent === 'Poll interval (s)') continue
+      expect(label.textContent).not.toMatch(/\(s\)/)
+    }
+  })
+
+  it('refuses 4000 in Max offset with its own message and keeps the last valid value', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockUnitsFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+    const sync = card('sync.defaults')
+    const maxOffset = within(sync).getByLabelText('Max offset (s)')
+    await user.clear(maxOffset)
+    await user.type(maxOffset, '4000')
+
+    expect(await within(sync).findByRole('alert')).toHaveTextContent(
+      'Max offset must be between 0 and 3600 seconds.',
+    )
+    // The refused entry stays visible; the draft keeps the last value it accepted.
+    expect(maxOffset).toHaveValue(4000)
+    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as {
+      settings: Record<string, Record<string, unknown>>
+    }
+    expect(body.settings['sync.defaults'].max_offset_sec).toBe(400)
+  })
+})

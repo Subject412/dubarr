@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { Route, Routes } from 'react-router-dom'
+import { useEffect } from 'react'
+import { Route, Routes, useNavigate } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import {
   arrConnectionBaseline,
@@ -589,6 +590,61 @@ describe('first-run wizard arr step (optional)', () => {
     await act(async () => releaseTest())
     // The Radarr save already in flight may land, but the loop must stop
     // between products: Sonarr is never tested and never PUT.
+    await waitFor(() =>
+      expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1),
+    )
+    expect(postsTo(fetchMock, '/api/settings/arr/sonarr/test')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+  })
+
+  it('saves no further product when router navigation unmounts the panel mid-save', async () => {
+    let releaseTest: () => void = () => {}
+    const testGate = new Promise<void>((resolve) => {
+      releaseTest = resolve
+    })
+    const fetchMock = mockArrFetch({ testGate })
+    // No footer button is pressed here: the route changes as it would from a
+    // deep link, so the panel's own unmount cleanup is the only thing that can
+    // stop the loop. That is what keeps this test distinct from 'Set up later'.
+    const leaveRoute = { current: () => {} }
+    function RouteLeaver() {
+      const navigate = useNavigate()
+      useEffect(() => {
+        leaveRoute.current = () => navigate('/library', { replace: true })
+      }, [navigate])
+      return null
+    }
+    renderWithProviders(
+      <>
+        <RouteLeaver />
+        <Routes>
+          <Route path="/setup" element={<SetupPage />} />
+          <Route path="/library" element={<p>Library placeholder</p>} />
+        </Routes>
+      </>,
+      { route: '/setup' },
+    )
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://radarr.local:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+    const sonarr = await sonarrCard()
+    await user.type(sonarr.getByLabelText('Base URL'), 'http://sonarr.local:8989')
+    await user.type(sonarr.getByLabelText('API Key'), 'efgh5678-secret')
+
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    // Radarr's test is gated, so Continue has not reached the Sonarr card yet.
+    expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
+    expect(postsTo(fetchMock, '/api/settings/arr/sonarr/test')).toHaveLength(0)
+
+    await act(async () => leaveRoute.current())
+    expect(await screen.findByText('Library placeholder')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Radarr & Sonarr' })).toBeNull()
+
+    await act(async () => releaseTest())
+    // The gated Radarr save lands, but the unmounted panel must not test or PUT
+    // Sonarr: its liveness flag was cleared by the unmount cleanup.
     await waitFor(() =>
       expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1),
     )

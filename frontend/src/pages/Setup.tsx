@@ -549,7 +549,8 @@ export function SetupPage() {
 
         {/* Secondary escape route. Rendered only once the administrator exists
             (step 0 is mandatory) and before the Finish step, where 'Open Library'
-            is the same action. It never writes: it just leaves. */}
+            is the same action. It writes nothing itself; an arr save already in
+            flight may still land. */}
         {step >= 1 && step < STEPS.length - 1 && (
           <div className="mt-6 flex flex-col items-center gap-2 text-center text-xs">
             <p className="text-zinc-600">

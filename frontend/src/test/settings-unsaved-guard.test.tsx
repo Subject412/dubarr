@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppShell } from '../components/AppShell'
 import { settingsSectionId } from '../lib/settings-sections'
 import { SettingsPage } from '../pages/Settings'
-import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+import { isMethod, jsonResponse, renderWithProviders, sectionSaveButton } from '../test/helpers'
 
 const OUTPUT_DIR = '/deliver'
 
@@ -615,7 +615,7 @@ describe('settings unsaved-changes guard', () => {
     await user.click(libraryLink())
     await user.click(screen.getByRole('button', { name: 'Save and leave' }))
 
-    const saving = screen.getByRole('button', { name: /Saving Storage paths/ })
+    const saving = within(unsavedDialog()).getByRole('button', { name: /Saving Storage paths/ })
     expect(saving).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Stay' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Discard and leave' })).toBeDisabled()
@@ -661,7 +661,7 @@ describe('settings unsaved-changes guard', () => {
 
     await user.click(libraryLink())
     await user.click(screen.getByRole('button', { name: 'Save and leave' }))
-    expect(screen.getByRole('button', { name: /Saving Storage paths/ })).toBeDisabled()
+    expect(within(unsavedDialog()).getByRole('button', { name: /Saving Storage paths/ })).toBeDisabled()
 
     await browserBack()
     expect(unsavedDialog()).toBeInTheDocument()
@@ -700,7 +700,7 @@ describe('settings unsaved-changes guard', () => {
     await waitForSettings()
     await typeWatchFolder(user)
 
-    await user.click(screen.getByLabelText('Save Mux options'))
+    await user.click(sectionSaveButton('Mux options'))
     await waitFor(() => expect(screen.getByText('saved')).toBeInTheDocument())
 
     await user.click(libraryLink())

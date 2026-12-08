@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { SETTINGS_HELP } from '../lib/settings-help'
 import { SettingsPage } from '../pages/Settings'
-import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+import { isMethod, jsonResponse, renderWithProviders, sectionSaveButton } from '../test/helpers'
 
 const SETTINGS = {
   'storage.paths': {
@@ -285,7 +285,7 @@ describe('info tooltip (issue #3)', () => {
     const user = userEvent.setup()
     const fetchMock = await renderSettingsAndReturnMock()
 
-    await user.click(screen.getByLabelText('Save Languages policy'))
+    await user.click(sectionSaveButton('Languages policy'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })

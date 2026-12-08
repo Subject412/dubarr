@@ -8,7 +8,7 @@ import { SETTINGS_HELP } from '../lib/settings-help'
 import { TAG_FILTER_REGEX_EXAMPLE, tagListHint } from '../lib/tag-filter-hint'
 import { SettingsPage } from '../pages/Settings'
 import { SetupPage } from '../pages/Setup'
-import { jsonResponse, isMethod, renderWithProviders } from '../test/helpers'
+import { jsonResponse, isMethod, renderWithProviders, sectionSaveButton } from '../test/helpers'
 
 // Capture the props Settings hands PageHeader: the deprecated `actions` alias and
 // `primaryAction` render identically, so only the prop itself proves which is used.
@@ -206,7 +206,7 @@ describe('settings section save', () => {
     expect(screen.queryByText('Media roots')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Add folder…' })).toBeNull()
 
-    await user.click(screen.getByLabelText('Save Storage paths'))
+    await user.click(sectionSaveButton('Storage paths'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -500,7 +500,7 @@ describe('languages policy (three groups, one card)', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
 
-    await user.click(screen.getByLabelText('Save Languages policy'))
+    await user.click(sectionSaveButton('Languages policy'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -663,7 +663,7 @@ describe('mux options (retired keep_bak switch)', () => {
     expect(screen.queryByLabelText(/about keep \.bak/i)).toBeNull()
     expect(screen.queryByText(/\.bak/i)).toBeNull()
 
-    await user.click(screen.getByLabelText('Save Mux options'))
+    await user.click(sectionSaveButton('Mux options'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -694,7 +694,7 @@ describe('mux options (retired keep_bak switch)', () => {
     expect(screen.queryByRole('button', { name: /about track title/i })).toBeNull()
     expect(within(card as HTMLElement).getByText(/named after its language/i)).toBeInTheDocument()
 
-    await user.click(screen.getByLabelText('Save Mux options'))
+    await user.click(sectionSaveButton('Mux options'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -828,7 +828,7 @@ describe('tag match mode (ADR-0005)', () => {
     const select = screen.getByLabelText('Tag match mode') as HTMLSelectElement
     expect(select).toHaveValue('REGEX')
 
-    await user.click(screen.getByLabelText('Save Target selection'))
+    await user.click(sectionSaveButton('Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -1126,7 +1126,7 @@ describe('mux output destination', () => {
     expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
 
     expect(screen.queryByLabelText('Mux output folder')).toBeNull()
-    await user.click(screen.getByLabelText('Save Storage paths'))
+    await user.click(sectionSaveButton('Storage paths'))
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )
@@ -1349,7 +1349,7 @@ describe('processing filter (issue #9)', () => {
     expect(screen.queryByLabelText('Enforce tag filter')).toBeNull()
     expect(screen.queryByRole('switch', { name: /enforce/i })).toBeNull()
 
-    await user.click(screen.getByLabelText('Save Target selection'))
+    await user.click(sectionSaveButton('Target selection'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
     })
@@ -1383,7 +1383,7 @@ describe('processing filter (issue #9)', () => {
     // Filename mode shows only the filename criteria.
     expect(within(card).queryByLabelText('Add required *arr tag')).toBeNull()
 
-    const save = screen.getByLabelText('Save Target selection')
+    const save = sectionSaveButton('Target selection')
     for (const mode of ['arr', 'both', 'filename']) {
       // Let the previous save settle before touching the draft again.
       await waitFor(() => expect(save).toBeEnabled())
@@ -1753,7 +1753,7 @@ describe('parallel checkpoints (U-DSP.8)', () => {
 
     // The refused entry stays visible, but the section saves the last value the
     // engine can actually use.
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )
@@ -1884,7 +1884,7 @@ describe('analysis source (U-WIN.6)', () => {
 
     // An untouched save PATCHes the mode it displays, so the section is
     // complete from then on instead of relying on the read-time default.
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )
@@ -1927,7 +1927,7 @@ describe('lowpass filter default (#255)', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
 
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )
@@ -2406,17 +2406,31 @@ describe('save control vocabulary (#353)', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
 
-    const save = screen.getByLabelText('Save Storage paths')
+    const save = screen.getByRole('button', { name: 'No Changes — Storage paths' })
     expect(save).toHaveTextContent('No Changes')
     expect(save).toBeEnabled()
 
     await user.type(screen.getByLabelText('Watch folder'), '/new')
     expect(save).toHaveTextContent('Save')
+    expect(save).toHaveAccessibleName('Save Storage paths')
     expect(save).toBeEnabled()
 
     await user.click(save)
     await waitFor(() => expect(save).toHaveTextContent('No Changes'))
+    await waitFor(() => expect(save).toHaveAccessibleName('No Changes — Storage paths'))
     expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+  })
+
+  it('names the clean state after its visible text (#459)', async () => {
+    mockFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const save = screen.getByRole('button', { name: 'No Changes — Storage paths' })
+    expect(save.getAttribute('aria-label')).toContain('No Changes')
+    expect(save).toHaveAccessibleName('No Changes — Storage paths')
+    expect(save).toHaveTextContent('No Changes')
+    expect(save).toBeEnabled()
   })
 })
 
@@ -2534,7 +2548,7 @@ describe('units beside numeric inputs (#354)', () => {
     )
     // The refused entry stays visible; the draft keeps the last value it accepted.
     expect(maxOffset).toHaveValue(4000)
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
     )

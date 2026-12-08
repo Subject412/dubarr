@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, type RenderResult } from '@testing-library/react'
+import { render, within, type RenderResult } from '@testing-library/react'
 import type { ReactElement } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import type {
@@ -93,4 +93,15 @@ export function renderWithProviders(
 
 export function isMethod(init: RequestInit | undefined, method: string): boolean {
   return (init?.method ?? 'GET').toUpperCase() === method
+}
+
+/** The section Save control in any of its three states, by card title. */
+export function sectionSaveButton(
+  title: string,
+  scope: HTMLElement = document.body,
+): HTMLElement {
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return within(scope).getByRole('button', {
+    name: new RegExp(`^(?:Save|Saving) ${escaped}$|^No Changes — ${escaped}$`),
+  })
 }

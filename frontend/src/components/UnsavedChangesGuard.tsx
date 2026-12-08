@@ -1,8 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { Button } from './ui'
+import type { SettingsChangeGroup } from '../lib/settings-diff'
+import { useFocusTrap } from './useFocusTrap'
+import { Alert, Button } from './ui'
 
 type Pending = { kind: 'link' | 'history'; to: string }
+
+type UnsavedChangesGuardProps = {
+  dirty: boolean
+  /** Every changed field grouped by card, snapshotted when the dialog opens. */
+  getChanges: () => SettingsChangeGroup[]
+  /** Saves every dirty form in registry order; rejects naming the failed card. */
+  saveAll: (onSaving: (sectionTitle: string) => void) => Promise<void>
+}
 
 /**
  * Asked before the Settings page is left with unsaved edits. Mounted by the
@@ -15,10 +25,17 @@ type Pending = { kind: 'link' | 'history'; to: string }
  * the current location on the router, because `BrowserRouter` has already read
  * the popstate destination by the time this listener runs.
  */
-export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
+export function UnsavedChangesGuard({
+  dirty,
+  getChanges,
+  saveAll,
+}: UnsavedChangesGuardProps) {
   const location = useLocation()
   const navigate = useNavigate()
   const [pending, setPending] = useState<Pending | null>(null)
+  // The destination is read when the dialog resolves, not when it opened: a
+  // Back pressed while Save and leave is in flight takes over.
+  const pendingRef = useRef<Pending | null>(null)
 
   const hereRef = useRef('')
   const pathRef = useRef('')
@@ -60,7 +77,9 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
 
       event.preventDefault()
       event.stopPropagation()
-      setPending({ kind: 'link', to: url.pathname + url.search + url.hash })
+      const next: Pending = { kind: 'link', to: url.pathname + url.search + url.hash }
+      pendingRef.current = next
+      setPending(next)
     }
 
     const onPopState = () => {
@@ -77,11 +96,13 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
       navigate(hereRef.current, { replace: true })
       // A Back is the newer intent even when a link click opened the dialog, so
       // it replaces the link's destination instead of being swallowed by it.
-      setPending((current) =>
+      const current = pendingRef.current
+      const next: Pending =
         current?.kind === 'history' && current.to === dest
           ? current
-          : { kind: 'history', to: dest },
-      )
+          : { kind: 'history', to: dest }
+      pendingRef.current = next
+      setPending(next)
     }
 
     document.addEventListener('click', onClick, true)
@@ -102,69 +123,149 @@ export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [dirty])
 
-  const stay = () => setPending(null)
+  const stay = () => {
+    pendingRef.current = null
+    setPending(null)
+  }
   const leave = () => {
-    const next = pending
+    const next = pendingRef.current
+    pendingRef.current = null
     setPending(null)
     if (next) navigate(next.to)
   }
 
   if (!pending) return null
-  return <UnsavedChangesDialog onStay={stay} onLeave={leave} />
+  return (
+    <UnsavedChangesDialog
+      getChanges={getChanges}
+      saveAll={saveAll}
+      onStay={stay}
+      onLeave={leave}
+    />
+  )
 }
 
 /**
- * Two actions only: Stay (default) and Leave. Enter and Escape both resolve to
- * Stay on purpose — the destructive action never sits on the default key path;
- * Leave is reached by a click on the button.
+ * The bespoke unsaved panel: a scrollable list of changed fields grouped by
+ * card, with three actions. Stay is the default and owns Enter/Escape on
+ * purpose — the destructive and the saving actions are reached by a click.
+ * `ConfirmDialog` is frozen to two actions and no footer slot, so this keeps
+ * its own layout and borrows only `useFocusTrap` for focus, Escape and the
+ * scroll lock.
  */
 function UnsavedChangesDialog({
+  getChanges,
+  saveAll,
   onStay,
   onLeave,
 }: {
+  getChanges: () => SettingsChangeGroup[]
+  saveAll: (onSaving: (sectionTitle: string) => void) => Promise<void>
   onStay: () => void
   onLeave: () => void
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  // Snapshotted on open: the panel is modal, so no draft can change under it.
+  const [groups] = useState(getChanges)
+  const [busy, setBusy] = useState(false)
+  const [savingSection, setSavingSection] = useState('')
+  const [error, setError] = useState('')
 
-  // Stay is the default action, so it takes focus as the dialog opens.
-  useEffect(() => {
-    dialogRef.current?.querySelector('button')?.focus()
-  }, [])
+  useFocusTrap(true, panelRef, {
+    onEscape: () => {
+      if (!busy) onStay()
+    },
+  })
+
+  const saveLabel = savingSection === '' ? 'Saving…' : `Saving ${savingSection}…`
+
+  const saveAndLeave = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      await saveAll(setSavingSection)
+      onLeave()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'could not save the unsaved changes')
+      setBusy(false)
+      setSavingSection('')
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
       <div
-        ref={dialogRef}
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label="Unsaved changes"
+        tabIndex={-1}
         onKeyDown={(event) => {
-          if (event.key === 'Escape' || event.key === 'Enter') {
-            event.preventDefault()
-            onStay()
-          }
+          // Stay is the default action: a focused button must not make Enter
+          // save or discard. Escape comes from the focus trap.
+          if (event.key !== 'Enter') return
+          event.preventDefault()
+          if (!busy) onStay()
         }}
-        className="w-full max-w-sm rounded-xl border border-ink-700 bg-ink-900 shadow-2xl"
+        className="flex max-h-[85vh] w-full max-w-md flex-col rounded-xl border border-ink-700 bg-ink-900 shadow-2xl outline-none"
       >
-        <header className="border-b border-ink-800 px-5 py-3">
+        <header className="shrink-0 border-b border-ink-800 px-5 py-3">
           <h2 className="text-sm font-semibold text-zinc-100">Unsaved changes</h2>
         </header>
 
-        <div className="space-y-4 px-5 py-4">
-          <p className="text-sm text-zinc-300">
-            Leaving Settings discards the unsaved edits on this page.
-          </p>
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {groups.length === 0 ? (
+            <p className="text-sm text-zinc-300">
+              Leaving Settings discards the unsaved edits on this page.
+            </p>
+          ) : (
+            groups.map((group) => (
+              <section key={group.key} className="space-y-1.5">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  {group.title}
+                </h3>
+                <ul className="space-y-1">
+                  {group.rows.map((row, index) => (
+                    <li
+                      key={`${row.label}-${index}`}
+                      className="text-sm leading-relaxed text-zinc-300"
+                    >
+                      <span className="text-zinc-400">{row.label}: </span>
+                      <span>{row.before}</span>
+                      <span aria-hidden="true"> → </span>
+                      <span className="text-zinc-100">{row.after}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))
+          )}
 
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="secondary" size="sm" onClick={onStay}>
-              Stay
-            </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={onLeave}>
-              Leave
-            </Button>
-          </div>
+          {error !== '' && <Alert>{error}</Alert>}
         </div>
+
+        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-ink-800 px-5 py-3">
+          <Button type="button" variant="secondary" size="sm" onClick={onStay} disabled={busy}>
+            Stay
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={onLeave} disabled={busy}>
+            Discard and leave
+          </Button>
+          {groups.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void saveAndLeave()}
+              disabled={busy}
+              aria-busy={busy ? true : undefined}
+            >
+              {busy ? saveLabel : 'Save and leave'}
+            </Button>
+          )}
+        </footer>
+        <span className="sr-only" aria-live="polite">
+          {busy ? saveLabel : ''}
+        </span>
       </div>
     </div>
   )

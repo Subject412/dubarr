@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import type { ExtractionHistoryItem, MuxHistoryItem } from '../lib/api'
+import { api, type ExtractionHistoryItem, type MuxHistoryItem } from '../lib/api'
 import { HistoryPage } from '../pages/History'
 import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
 
@@ -382,6 +382,20 @@ describe('History source filter', () => {
     }
   })
 
+  it('strips source from the extraction read even when a caller passes one', async () => {
+    const { fetchMock, calls } = historyFetch()
+    vi.stubGlobal('fetch', fetchMock)
+
+    // The extraction route answers `source` with 400, so the client guard has
+    // to drop it before it reaches the wire.
+    await api.historyExtractions({ source: 'manual', limit: 5 })
+
+    const [call] = historyCalls(calls, '/api/history/extractions')
+    expect(call.searchParams.has('source')).toBe(false)
+    // The rest of the keyset query is untouched.
+    expect(call.searchParams.get('limit')).toBe('5')
+  })
+
   it('keeps source=manual on Load more, on a tab switch and after a reload', async () => {
     const user = userEvent.setup()
     const paged = (url: URL) =>
@@ -390,7 +404,13 @@ describe('History source filter', () => {
         : { body: pageOf([muxItem({ id: 6, manual: true })]) }
     const { fetchMock, calls } = historyFetch({ muxes: paged })
     vi.stubGlobal('fetch', fetchMock)
-    const first = renderWithProviders(<HistoryPage />, { route: '/history?source=manual' })
+    const first = renderWithProviders(
+      <>
+        <HistoryPage />
+        <LocationProbe />
+      </>,
+      { route: '/history?source=manual' },
+    )
 
     const muxes = await screen.findByRole('tabpanel', { name: 'Media muxing' })
     await within(muxes).findByTestId('mux-history-row-7')
@@ -403,8 +423,23 @@ describe('History source filter', () => {
     expect(pages[1].searchParams.get('source')).toBe('manual')
     expect(pages[1].searchParams.get('before_id')).toBe('7')
 
+    // Leaving Media muxing drops the filter: a retained `source` would derive
+    // the mux tab while the extraction panel is the visible one.
+    await user.click(screen.getByRole('tab', { name: 'Audio extraction' }))
+    expect(currentParams().get('tab')).toBe('extractions')
+    expect(currentParams().get('source')).toBeNull()
+
+    await user.click(screen.getByRole('tab', { name: 'Media muxing' }))
+    expect(currentParams().get('tab')).toBe('muxes')
+
     first.unmount()
-    renderWithProviders(<HistoryPage />, { route: '/history?source=manual' })
+    renderWithProviders(
+      <>
+        <HistoryPage />
+        <LocationProbe />
+      </>,
+      { route: '/history?source=manual' },
+    )
     const reloaded = await screen.findByRole('tabpanel', { name: 'Media muxing' })
     expect(await within(reloaded).findByTestId('mux-history-row-7')).toBeInTheDocument()
     await waitFor(() => {
@@ -424,6 +459,17 @@ describe('History source filter', () => {
             output_path: '/vault/Movies/Minions and Monsters (2026).mkv',
           }),
           muxItem({ id: 6, manual: false }),
+          // A manual job that never finished publishes nothing, so the origin
+          // badge stays while the publishing lines are suppressed — the output
+          // path is present here to prove the status, not the missing path,
+          // is what gates them.
+          muxItem({
+            id: 5,
+            manual: true,
+            status: 'failed',
+            output_path: '/vault/Movies/Minions and Monsters (2026).mkv',
+            reason: 'mkvmerge: boom',
+          }),
         ]),
       }),
     })
@@ -442,6 +488,11 @@ describe('History source filter', () => {
     expect(within(automatic).queryByText('Manual')).toBeNull()
     expect(within(automatic).queryByText(/Publishing job/)).toBeNull()
     expect(within(automatic).queryByText(/Published:/)).toBeNull()
+
+    const unfinished = within(muxes).getByTestId('mux-history-row-5')
+    expect(within(unfinished).getByText('Manual')).toBeInTheDocument()
+    expect(within(unfinished).queryByText(/Published:/)).toBeNull()
+    expect(within(unfinished).queryByText(/Publishing job/)).toBeNull()
   })
 })
 

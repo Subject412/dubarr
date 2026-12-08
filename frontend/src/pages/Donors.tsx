@@ -178,14 +178,29 @@ function canonicalLanguage(raw: string, vocabulary: LanguageOption[]): string {
   return primary
 }
 
+/** An ISO 639-1 code is exactly two letters; any other spelling needs the table. */
+function isISO6391(token: string): boolean {
+  return /^[a-z]{2}$/.test(token)
+}
+
+/** Whether one configured entry can only be resolved through the vocabulary. */
+function needsVocabulary(raw: string): boolean {
+  const token = raw.trim().toLowerCase()
+  return token !== '' && token !== 'all' && !isISO6391(token)
+}
+
 /**
  * The concrete languages a `donor_languages` policy admits, expanded the way the
  * server's `expandLanguages` does: every spelling is normalised to its ISO 639-1
  * code, `all` contributes nothing (it is only meaningful in reference
  * languages), and `org` expands to the matched title's original language when
- * arr reported one. `null` means the policy list is not available yet, so the
- * picker is not filtered and the server's reason remains the only refusal
- * signal.
+ * arr reported one.
+ *
+ * `null` means the policy is not known yet, so the picker is not filtered and
+ * the server's reason remains the only refusal signal. That covers a settings
+ * list that has not loaded, and a legacy spelling (`pol`, `Polish`, `org`)
+ * configured while `GET /api/languages` is still in flight: without the table
+ * `pol` would compare unequal to a correct `pl` and refuse a valid assignment.
  */
 function admittedDonorLanguages(
   donorLanguages: string[] | undefined,
@@ -193,6 +208,7 @@ function admittedDonorLanguages(
   vocabulary: LanguageOption[],
 ): Set<string> | null {
   if (!donorLanguages) return null
+  if (vocabulary.length === 0 && donorLanguages.some(needsVocabulary)) return null
   const admitted = new Set<string>()
   for (const raw of donorLanguages) {
     const token = raw.trim().toLowerCase()
@@ -310,6 +326,28 @@ function fileTagged(track: WatchFileTrack): boolean {
 }
 
 /**
+ * The way out of a row whose donor policy admits no concrete language: without
+ * it the picker has no option to offer, and a read-only row would show only
+ * "Change language", which cannot resolve the policy.
+ */
+function EmptyPolicyHint({ streamIndex }: { streamIndex: number }) {
+  return (
+    <p
+      data-testid={`track-language-policy-${streamIndex}`}
+      className="max-w-48 text-[11px] text-zinc-400"
+    >
+      No donor languages are configured.{' '}
+      <Link
+        to="/settings?section=languages.policy"
+        className="underline underline-offset-2 hover:text-zinc-300"
+      >
+        Settings → Donor languages
+      </Link>
+    </p>
+  )
+}
+
+/**
  * The language control in one track row. An untagged track is named here; a
  * correctly tagged one is read-only until the operator confirms a change. A
  * confirmed change is recorded as an assignment carrying the current language,
@@ -344,40 +382,47 @@ function TrackLanguageCell({
     ? (vocabulary.find((option) => option.code === invalidCode)?.name ?? invalidCode)
     : null
   // A policy that admits nothing has no concrete option to offer: the settings
-  // link beside the picker is the only way out of the row.
+  // link beside the picker is the only way out of the row. A tagged row is
+  // read-only here, so the hint is rendered below its "Change language" too,
+  // not only beside the picker.
   const policyEmpty = allowedCodes !== undefined && allowedCodes.length === 0
 
   if (!editable) {
-    return confirming ? (
-      <div className="mt-1" data-testid={`track-language-confirm-${track.stream_index}`}>
-        <p className="text-[11px] text-amber-300/90">Change this track&apos;s language?</p>
-        <div className="mt-1 flex flex-wrap gap-1">
-          <Button variant="secondary" size="sm" onClick={() => setConfirming(false)}>
-            Cancel
-          </Button>
+    return (
+      <div className="flex flex-col gap-1">
+        {confirming ? (
+          <div className="mt-1" data-testid={`track-language-confirm-${track.stream_index}`}>
+            <p className="text-[11px] text-amber-300/90">Change this track&apos;s language?</p>
+            <div className="mt-1 flex flex-wrap gap-1">
+              <Button variant="secondary" size="sm" onClick={() => setConfirming(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  // Recording the current language as the operator's choice is
+                  // what makes the approval a confirmed one; the field unlocks.
+                  onAssign(track.stream_index, value || track.language)
+                  setConfirming(false)
+                }}
+              >
+                Confirm change
+              </Button>
+            </div>
+          </div>
+        ) : (
           <Button
-            variant="primary"
+            variant="secondary"
             size="sm"
-            onClick={() => {
-              // Recording the current language as the operator's choice is what
-              // makes the approval a confirmed one; the field then unlocks.
-              onAssign(track.stream_index, value || track.language)
-              setConfirming(false)
-            }}
+            className="mt-1"
+            onClick={() => setConfirming(true)}
           >
-            Confirm change
+            Change language
           </Button>
-        </div>
+        )}
+        {policyEmpty && <EmptyPolicyHint streamIndex={track.stream_index} />}
       </div>
-    ) : (
-      <Button
-        variant="secondary"
-        size="sm"
-        className="mt-1"
-        onClick={() => setConfirming(true)}
-      >
-        Change language
-      </Button>
     )
   }
 
@@ -413,20 +458,7 @@ function TrackLanguageCell({
           </Link>
         </p>
       )}
-      {policyEmpty && (
-        <p
-          data-testid={`track-language-policy-${track.stream_index}`}
-          className="max-w-48 text-[11px] text-zinc-400"
-        >
-          No donor languages are configured.{' '}
-          <Link
-            to="/settings?section=languages.policy"
-            className="underline underline-offset-2 hover:text-zinc-300"
-          >
-            Settings → Donor languages
-          </Link>
-        </p>
-      )}
+      {policyEmpty && <EmptyPolicyHint streamIndex={track.stream_index} />}
     </div>
   )
 }

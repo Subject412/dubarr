@@ -2607,6 +2607,45 @@ describe('donor track language assignment (#197)', () => {
     )
   })
 
+  it('judges an assignment against the loaded donor policy without a server reason (#468)', async () => {
+    // No `assignedByLanguage`: every `?assign=` read answers with the listing
+    // unchanged, so nothing here carries the server's `not_in_donor_languages`.
+    // Both verdicts can only come from the client-side admitted set.
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [reassignableFile],
+        settings: settingsBody('manual', false, ['pl']),
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-23')
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled()
+
+    await openTracks(user, row)
+    const cell = within(row).getByTestId('donor-track-2')
+    await user.click(within(cell).getByRole('button', { name: 'Change language' }))
+    await user.click(within(cell).getByRole('button', { name: 'Confirm change' }))
+
+    // The track's own tag (`en`) is outside the policy, so the set refuses it.
+    expect(await within(cell).findByTestId('track-language-error-2')).toHaveTextContent(
+      'English is not in Donor languages',
+    )
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+
+    // A canonicalised pick the policy admits clears the refusal again.
+    await user.click(within(cell).getByLabelText('Language for track 2'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    await waitFor(() =>
+      expect(within(cell).queryByTestId('track-language-error-2')).not.toBeInTheDocument(),
+    )
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
+    )
+  })
+
   it('clears the refusal on a valid pick and leaves the picker editable', async () => {
     const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
     vi.stubGlobal('fetch', fetchMock)
@@ -2666,6 +2705,27 @@ describe('donor track language assignment (#197)', () => {
     await user.click(within(row).getByLabelText('Language for track 1'))
     expect(await screen.findByRole('option', { name: 'Any language' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Polish (pol)' })).not.toBeInTheDocument()
+  })
+
+  it('offers the same settings link on a read-only row when the policy admits nothing (#468)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], settings: settingsBody('manual', false, []) }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    // Every track of this row carries a file tag, so the cell is read-only: the
+    // hint must not live only beside the (absent) picker.
+    await openTracks(user, row)
+    const track = within(row).getByTestId('donor-track-1')
+    expect(within(track).queryByLabelText('Language for track 1')).not.toBeInTheDocument()
+    const hint = within(track).getByTestId('track-language-policy-1')
+    expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
   })
 
   it('changes a valid pick without a reload', async () => {

@@ -5,6 +5,10 @@ import {
   HistoryTable,
   MuxHistoryRow,
 } from '../components/history/HistoryTables'
+import {
+  EXTRACTION_HISTORY_COLUMNS,
+  MUX_HISTORY_COLUMNS,
+} from '../components/history/historyColumns'
 import { Alert, PageHeader, Spinner, badgeTones, type Tone } from '../components/ui'
 import { cn } from '../lib/cn'
 import type { HistorySource } from '../lib/api'
@@ -124,7 +128,7 @@ export function HistoryPage() {
           <HistoryTable
             label="Audio extraction history"
             testId="extraction-history-empty"
-            columns={['Donor file', 'Languages', 'Status', 'Finished']}
+            columns={EXTRACTION_HISTORY_COLUMNS}
             isEmpty={extractionItems.length === 0}
             emptyTitle="No extractions yet"
             emptyHint="A donor file appears here once its extraction finishes or fails. Live candidates stay in the Donor Queue."
@@ -176,7 +180,7 @@ export function HistoryPage() {
           <HistoryTable
             label="Media muxing history"
             testId="mux-history-empty"
-            columns={['Target file', 'Language', 'Offset', 'Verdict', 'Status', 'Finished']}
+            columns={MUX_HISTORY_COLUMNS}
             isEmpty={muxItems.length === 0}
             emptyTitle="No muxes yet"
             emptyHint="A sync job appears here once it completes, fails or is cancelled. Live jobs stay in the Mux Queue."

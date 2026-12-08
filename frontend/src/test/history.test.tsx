@@ -254,6 +254,11 @@ describe('History rows', () => {
 
     const extraction = visiblePanel()
     const finished = await within(extraction).findByTestId('extraction-row-2')
+    // The timestamp column carries arr's own label, not "Finished".
+    expect(
+      within(extraction).getByRole('columnheader', { name: 'Date' }),
+    ).toBeInTheDocument()
+    expect(within(extraction).queryByRole('columnheader', { name: 'Finished' })).toBeNull()
     expect(within(finished).getByText('Donor.Polish.mkv')).toBeInTheDocument()
     expect(within(finished).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
     expect(within(finished).getByText('pl')).toBeInTheDocument()
@@ -274,6 +279,8 @@ describe('History rows', () => {
     await user.click(screen.getByRole('tab', { name: 'Media muxing' }))
     const muxes = visiblePanel()
     const completed = within(muxes).getByTestId('mux-history-row-7')
+    expect(within(muxes).getByRole('columnheader', { name: 'Date' })).toBeInTheDocument()
+    expect(within(muxes).queryByRole('columnheader', { name: 'Finished' })).toBeNull()
     expect(
       within(completed).getByText('Minions and Monsters (2026) [ArcA310].mkv'),
     ).toBeInTheDocument()

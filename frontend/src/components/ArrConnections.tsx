@@ -317,7 +317,7 @@ function ArrConnectionCard({
         />
       </Field>
 
-      <Field label="API key" help={settingsHelp(`arr.${kind}`, 'api_key')} htmlFor={`arr-${kind}-api-key`}>
+      <Field label="API Key" help={settingsHelp(`arr.${kind}`, 'api_key')} htmlFor={`arr-${kind}-api-key`}>
         <Input
           id={`arr-${kind}-api-key`}
           type="password"
@@ -359,7 +359,7 @@ function ArrConnectionCard({
           onClick={onTest}
           disabled={test.isPending || saveStep !== 'idle' || baseUrl.trim() === ''}
         >
-          {test.isPending ? 'Testing…' : 'Test entered connection'}
+          {test.isPending ? 'Testing…' : 'Test'}
         </Button>
         {connection && (
           <Button

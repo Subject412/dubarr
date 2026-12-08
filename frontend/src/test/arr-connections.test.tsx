@@ -313,9 +313,9 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878')
-    expect(card.getByLabelText('API key')).toHaveValue('')
-    expect(card.getByLabelText('API key')).toHaveAttribute('type', 'password')
-    expect(card.getByLabelText('API key')).toHaveAttribute('autocomplete', 'off')
+    expect(card.getByLabelText('API Key')).toHaveValue('')
+    expect(card.getByLabelText('API Key')).toHaveAttribute('type', 'password')
+    expect(card.getByLabelText('API Key')).toHaveAttribute('autocomplete', 'off')
     expect(document.body.innerHTML).not.toContain('abcd1234-secret')
     expect(LS.length).toBe(0)
   })
@@ -385,7 +385,7 @@ describe('Radarr / Sonarr connections settings section', () => {
     expect(await screen.findByText('••••abcd')).toBeInTheDocument()
 
     const card = await radarrCard()
-    await user.type(card.getByLabelText('API key'), 'abcd1234-secret')
+    await user.type(card.getByLabelText('API Key'), 'abcd1234-secret')
     await user.click(card.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
@@ -399,7 +399,7 @@ describe('Radarr / Sonarr connections settings section', () => {
     // The generic settings endpoint must never see the key.
     expect(putsTo(fetchMock, '/api/settings')).toHaveLength(0)
 
-    await waitFor(() => expect(card.getByLabelText('API key')).toHaveValue(''))
+    await waitFor(() => expect(card.getByLabelText('API Key')).toHaveValue(''))
     expect(document.body.innerHTML).not.toContain('abcd1234-secret')
     expect(screen.queryByDisplayValue('abcd1234-secret')).toBeNull()
     expect(LS.length).toBe(0)
@@ -447,8 +447,8 @@ describe('Radarr / Sonarr connections settings section', () => {
     expect(await screen.findByText('••••abcd')).toBeInTheDocument()
 
     const card = await radarrCard()
-    await user.type(card.getByLabelText('API key'), '   ')
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.type(card.getByLabelText('API Key'), '   ')
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     await waitFor(() => expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(1))
     const body = JSON.parse(
@@ -479,8 +479,8 @@ describe('Radarr / Sonarr connections settings section', () => {
     await waitFor(() => expect(baseUrl).toHaveValue('http://192.168.1.5:7878'))
     await user.clear(baseUrl)
     await user.type(baseUrl, 'http://192.168.1.99:7878')
-    await user.type(card.getByLabelText('API key'), 'draft-key-1234')
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.type(card.getByLabelText('API Key'), 'draft-key-1234')
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     await waitFor(() => expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(1))
     const body = JSON.parse(
@@ -511,7 +511,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await waitFor(() => expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878'))
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     await waitFor(() => expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(1))
     const body = JSON.parse(
@@ -527,7 +527,7 @@ describe('Radarr / Sonarr connections settings section', () => {
     renderWithProviders(<SettingsPage />, { route: '/settings' })
 
     const card = await radarrCard()
-    expect(card.getByRole('button', { name: 'Test entered connection' })).toBeInTheDocument()
+    expect(card.getByRole('button', { name: 'Test' })).toBeInTheDocument()
     expect(
       card.getByText('Testing checks the values above without saving; Save tests first, then stores.'),
     ).toBeInTheDocument()
@@ -653,7 +653,7 @@ describe('Radarr / Sonarr connections settings section', () => {
     await waitFor(() =>
       expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878'),
     )
-    await user.type(card.getByLabelText('API key'), 'rotated-key-5678')
+    await user.type(card.getByLabelText('API Key'), 'rotated-key-5678')
     await user.click(card.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
@@ -680,7 +680,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await user.type(await card.findByLabelText('Base URL'), 'http://192.168.1.10:7878')
-    await user.type(card.getByLabelText('API key'), 'abcd1234-secret')
+    await user.type(card.getByLabelText('API Key'), 'abcd1234-secret')
     await user.click(card.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
@@ -714,7 +714,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await sonarrCard()
     await waitFor(() => expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.6:8989'))
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     expect(await screen.findByText('Sonarr accepted the entered connection.')).toBeInTheDocument()
   })
@@ -737,7 +737,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await waitFor(() => expect(card.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878'))
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     expect(await card.findByRole('alert')).toBeInTheDocument()
     expect(screen.queryByText(/accepted the entered connection/)).toBeNull()
@@ -768,7 +768,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await waitFor(() => expect(card.getByLabelText('Base URL')).toHaveValue('http://radarr.local:7878'))
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     // Both lines: the unchanged operator message and the compact class/host line.
     expect(
@@ -798,7 +798,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await waitFor(() => expect(card.getByLabelText('Base URL')).toHaveValue('http://radarr.local:7878'))
-    await user.click(card.getByRole('button', { name: 'Test entered connection' }))
+    await user.click(card.getByRole('button', { name: 'Test' }))
 
     const alert = await card.findByRole('alert')
     expect(alert).toHaveTextContent(/^Secrets are not initialised$/)
@@ -873,7 +873,7 @@ describe('Radarr / Sonarr connections settings section', () => {
     const card = await radarrCard()
     const baseUrl = await card.findByLabelText('Base URL')
     await user.type(baseUrl, 'radarr.local:7878')
-    await user.type(card.getByLabelText('API key'), 'abcd1234-secret')
+    await user.type(card.getByLabelText('API Key'), 'abcd1234-secret')
     await user.click(card.getByRole('button', { name: 'Save' }))
 
     expect(await card.findByText(/Base URL must start with http:\/\/ or https:\/\//)).toBeInTheDocument()
@@ -887,7 +887,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await user.type(await card.findByLabelText('Base URL'), 'http://192.168.1.10:7878')
-    await user.type(card.getByLabelText('API key'), 'abcd1234-secret')
+    await user.type(card.getByLabelText('API Key'), 'abcd1234-secret')
     await user.click(card.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))
@@ -902,7 +902,7 @@ describe('Radarr / Sonarr connections settings section', () => {
 
     const card = await radarrCard()
     await user.type(await card.findByLabelText('Base URL'), 'https://radarr.example.com')
-    await user.type(card.getByLabelText('API key'), 'abcd1234-secret')
+    await user.type(card.getByLabelText('API Key'), 'abcd1234-secret')
     await user.click(card.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1))

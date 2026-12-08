@@ -198,6 +198,10 @@ describe('per-file history on a Radarr movie', () => {
 
     const extraction = screen.getByRole('tabpanel', { name: 'Audio extraction' })
     expect(await within(extraction).findByTestId('extraction-row-3')).toBeInTheDocument()
+    // The per-file card shares the History page's column list, so arr's own
+    // "Date" label holds here too and never reads "Finished".
+    expect(within(extraction).getByRole('columnheader', { name: 'Date' })).toBeInTheDocument()
+    expect(within(extraction).queryByRole('columnheader', { name: 'Finished' })).toBeNull()
 
     await waitFor(() => {
       const urls = historyRequests(calls, '/api/history/extractions')
@@ -226,6 +230,8 @@ describe('per-file history on a Radarr movie', () => {
     await user.click(within(tablist).getByRole('tab', { name: 'Media muxing' }))
     const muxes = screen.getByRole('tabpanel', { name: 'Media muxing' })
     expect(await within(muxes).findByTestId('mux-history-row-7')).toBeInTheDocument()
+    expect(within(muxes).getByRole('columnheader', { name: 'Date' })).toBeInTheDocument()
+    expect(within(muxes).queryByRole('columnheader', { name: 'Finished' })).toBeNull()
     expect(within(muxes).getByText('Arrival.2016.mkv')).toBeInTheDocument()
   })
 })

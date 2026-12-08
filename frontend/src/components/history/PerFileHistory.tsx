@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ExtractionHistoryRow, HistoryTable, MuxHistoryRow } from './HistoryTables'
+import { EXTRACTION_HISTORY_COLUMNS, MUX_HISTORY_COLUMNS } from './historyColumns'
 import { Alert, Card, Spinner } from '../ui'
 import { useExtractionHistory, useMuxHistory, type HistoryFilters } from '../../lib/hooks'
 
@@ -102,7 +103,7 @@ function PerFileHistoryBody({ kind, id }: { kind: 'radarr' | 'sonarr'; id: numbe
           <HistoryTable
             label="Audio extraction history"
             testId="per-file-extraction-empty"
-            columns={['Donor file', 'Languages', 'Status', 'Finished']}
+            columns={EXTRACTION_HISTORY_COLUMNS}
             isEmpty={extractionItems.length === 0}
             emptyTitle="No Dubarr history for this file yet"
             emptyHint="A donor file appears here once its extraction finishes or fails."
@@ -130,7 +131,7 @@ function PerFileHistoryBody({ kind, id }: { kind: 'radarr' | 'sonarr'; id: numbe
           <HistoryTable
             label="Media muxing history"
             testId="per-file-mux-empty"
-            columns={['Target file', 'Language', 'Offset', 'Verdict', 'Status', 'Finished']}
+            columns={MUX_HISTORY_COLUMNS}
             isEmpty={muxItems.length === 0}
             emptyTitle="No Dubarr history for this file yet"
             emptyHint="A mux appears here once it completes, fails or is cancelled."

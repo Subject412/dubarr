@@ -406,14 +406,14 @@ describe('settings unsaved-changes guard', () => {
     await waitForSettings()
     const baseUrl = screen.getAllByLabelText('Base URL')[0]
     await user.type(baseUrl, 'http://radarr.local:7878')
-    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+    await user.type(screen.getAllByLabelText('API Key')[0], 'secret-draft-key')
 
     await user.click(libraryLink())
 
     const dialog = unsavedDialog()
     expect(within(dialog).getByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
     expect(dialog).toHaveTextContent('Base URL: not set → http://radarr.local:7878')
-    expect(dialog).toHaveTextContent('API key: not set → set')
+    expect(dialog).toHaveTextContent('API Key: not set → set')
     expect(dialog.textContent).not.toContain('secret-draft-key')
   })
 
@@ -423,7 +423,7 @@ describe('settings unsaved-changes guard', () => {
     renderShell('/settings')
     await waitForSettings()
     await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
-    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+    await user.type(screen.getAllByLabelText('API Key')[0], 'secret-draft-key')
 
     await user.click(libraryLink())
     const dialog = unsavedDialog()
@@ -453,7 +453,7 @@ describe('settings unsaved-changes guard', () => {
     renderShell('/settings')
     await waitForSettings()
     await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
-    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+    await user.type(screen.getAllByLabelText('API Key')[0], 'secret-draft-key')
 
     await user.click(libraryLink())
     await user.click(screen.getByRole('button', { name: 'Save and leave' }))
@@ -467,7 +467,7 @@ describe('settings unsaved-changes guard', () => {
     // The test endpoint failed, so nothing was persisted and the key draft
     // survives for a retry.
     expect(arrPutPayloads(fetchMock)).toHaveLength(0)
-    expect(screen.getAllByLabelText('API key')[0]).toHaveValue('secret-draft-key')
+    expect(screen.getAllByLabelText('API Key')[0]).toHaveValue('secret-draft-key')
     expect(screen.getByRole('button', { name: 'Save and leave' })).toBeEnabled()
   })
 
@@ -477,7 +477,7 @@ describe('settings unsaved-changes guard', () => {
     renderShell('/settings')
     await waitForSettings()
     await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
-    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+    await user.type(screen.getAllByLabelText('API Key')[0], 'secret-draft-key')
     const radarr = document.getElementById(settingsSectionId('arr.radarr')) as HTMLElement
     const interval = within(radarr).getByLabelText('Poll interval (s)')
     await user.clear(interval)
@@ -524,7 +524,7 @@ describe('settings unsaved-changes guard', () => {
     renderShell('/settings')
     await waitForSettings()
     await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878/')
-    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+    await user.type(screen.getAllByLabelText('API Key')[0], 'secret-draft-key')
 
     const radarr = screen.getByRole('group', { name: 'Radarr connection' })
     await user.click(within(radarr).getByRole('button', { name: 'Save' }))
@@ -765,7 +765,7 @@ describe('settings unsaved-changes guard', () => {
     await waitForSettings()
 
     // A typed API key is the most valuable unsaved text on the page.
-    const radarrKey = screen.getAllByLabelText('API key')[0]
+    const radarrKey = screen.getAllByLabelText('API Key')[0]
     await user.type(radarrKey, 'secret-draft-key')
 
     await user.click(libraryLink())
@@ -774,7 +774,7 @@ describe('settings unsaved-changes guard', () => {
 
     await user.click(screen.getByRole('button', { name: 'Stay' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-    expect(screen.getAllByLabelText('API key')[0]).toHaveValue('secret-draft-key')
+    expect(screen.getAllByLabelText('API Key')[0]).toHaveValue('secret-draft-key')
   })
 
   it('counts a dirty arr options form as an unsaved edit to its card', async () => {

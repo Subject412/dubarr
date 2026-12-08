@@ -240,12 +240,12 @@ export const SETTINGS_LABELS: Readonly<
   },
   'arr.radarr': {
     base_url: 'Base URL',
-    api_key: 'API key',
+    api_key: 'API Key',
     enabled: 'Enabled',
   },
   'arr.sonarr': {
     base_url: 'Base URL',
-    api_key: 'API key',
+    api_key: 'API Key',
     enabled: 'Enabled',
   },
   'arr.radarr.options': {

@@ -171,7 +171,7 @@ describe('settingsFieldLabel', () => {
   })
 
   it('registers a label for every editable field the dialog can show', () => {
-    expect(SETTINGS_LABELS['arr.radarr']?.api_key).toBe('API key')
+    expect(SETTINGS_LABELS['arr.radarr']?.api_key).toBe('API Key')
     expect(SETTINGS_LABELS['mux.options']?.['mux.output_mode']).toBe('Output mode')
     expect(SETTINGS_LABELS['mux.options']?.['paths.output_dir']).toBe('Mux output folder')
     expect(SETTINGS_LABELS['arr.sonarr.options']?.hide_unmonitored_episodes).toBe(
@@ -250,17 +250,17 @@ describe('settingsChangeGroups', () => {
         report('arr.radarr', [{ path: 'api_key', kind, before, after, secret: true }]),
       ])[0].rows[0]
     expect(rows(true, true, 'changed')).toEqual({
-      label: 'API key',
+      label: 'API Key',
       before: 'set',
       after: 'changed',
     })
     expect(rows(true, undefined, 'removed')).toEqual({
-      label: 'API key',
+      label: 'API Key',
       before: 'set',
       after: 'cleared',
     })
     expect(rows(undefined, true, 'added')).toEqual({
-      label: 'API key',
+      label: 'API Key',
       before: 'not set',
       after: 'set',
     })

@@ -104,13 +104,13 @@ export function TokensPage() {
     <div>
       <PageHeader
         title="API Tokens"
-        description="Create tokens for CLI and automation clients. Tokens authenticate with the X-Api-Key header."
+        description="Create tokens for CLI and automation clients. Tokens authenticate with the Authorization: Bearer header."
       />
 
       <div className="mb-4 rounded-lg border border-ink-800 bg-ink-900 px-4 py-3 text-xs text-zinc-400">
         Send the token on every request:{' '}
         <code className="rounded bg-ink-950 px-1.5 py-0.5 font-mono text-zinc-200">
-          X-Api-Key: dub_…
+          Authorization: Bearer dub_…
         </code>
       </div>
 

@@ -63,6 +63,17 @@ const SAMPLE: TokenRow[] = [
 ]
 
 describe('token management', () => {
+  it('shows the Authorization: Bearer header clients must send, and never X-Api-Key', async () => {
+    tokenFetch(SAMPLE)
+    renderWithProviders(<TokensPage />)
+
+    expect(
+      screen.getByText(/Tokens authenticate with the Authorization: Bearer header\./),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Authorization: Bearer dub_…')).toBeInTheDocument()
+    expect(screen.queryByText(/X-Api-Key/i)).not.toBeInTheDocument()
+  })
+
   it('renders the token list with name, prefix, created and last used', async () => {
     tokenFetch(SAMPLE)
     renderWithProviders(<TokensPage />)

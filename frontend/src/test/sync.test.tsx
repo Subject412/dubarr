@@ -2320,6 +2320,51 @@ describe('Studio session overrides (#340)', () => {
     expect(screen.getByTestId('sync-diff-strategy')).toBeInTheDocument()
   })
 
+  it('names the preset the job runs when piecewise returns to the automatic section', async () => {
+    const user = userEvent.setup()
+    const fetchMock = stubOverrides()
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+    await screen.findByTestId('sync-effective-preset')
+    const toggle = screen.getByTestId('sync-piecewise-toggle')
+    expect(toggle).toBeChecked()
+
+    // Off and back on: the section is the automatic one again, whatever the
+    // stored label says.
+    await user.click(toggle)
+    expect(screen.getByTestId('sync-effective-preset')).toHaveTextContent('Custom')
+    await user.click(toggle)
+    expect(screen.getByTestId('sync-effective-preset')).toHaveTextContent('Maximum accuracy')
+    expect(screen.getByTestId('sync-preset-maximum_accuracy')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(screen.queryByTestId('sync-diff-piecewise')).toBeNull()
+    expect(screen.getByTestId('sync-reset-all')).toBeDisabled()
+
+    // Reset piecewise is the same move, not only the toggle.
+    await user.click(toggle)
+    await user.click(screen.getByRole('button', { name: 'Reset piecewise' }))
+    expect(screen.getByTestId('sync-effective-preset')).toHaveTextContent('Maximum accuracy')
+    expect(screen.queryByTestId('sync-diff-piecewise')).toBeNull()
+    expect(screen.getByTestId('sync-reset-all')).toBeDisabled()
+
+    // Nothing differs, so Execute sends no strategy override at all.
+    await user.click(screen.getByRole('tab', { name: 'Jobs' }))
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-7'))
+    await user.click(screen.getByTestId('sync-execute'))
+
+    await waitFor(() => expect(postedBody(fetchMock)).toBeTruthy())
+    expect(postedBody(fetchMock)).toEqual({
+      vault_track_id: 11,
+      target_library_cache_id: 7,
+      start: true,
+    })
+  })
+
   it('has no override in the create body when nothing was edited', async () => {
     const user = userEvent.setup()
     const fetchMock = stubOverrides()

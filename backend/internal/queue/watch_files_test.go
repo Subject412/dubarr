@@ -44,6 +44,47 @@ func (h *harness) setLanguagesPolicy(t *testing.T, policy settings.LanguagesPoli
 	}
 }
 
+// setArrConnections writes arr.connections through the settings store, the way
+// the Radarr/Sonarr cards do, so the diagnosis reads a real section.
+func (h *harness) setArrConnections(t *testing.T, conns ...settings.ArrConnection) {
+	t.Helper()
+	raw, err := json.Marshal(settings.ArrConnections{Instances: conns})
+	if err != nil {
+		t.Fatalf("marshal arr connections: %v", err)
+	}
+	if err := h.settings.Set(context.Background(), settings.KeyArrConnections, raw); err != nil {
+		t.Fatalf("set arr connections: %v", err)
+	}
+}
+
+// insertArrInstance writes one arr_instances row directly, so a test can give
+// the read-time diagnosis a health verdict without running a sync pass. A nil
+// ok means never attempted (NULL); a nil lastError means the column stays NULL.
+func (h *harness) insertArrInstance(t *testing.T, kind string, enabled bool, ok *bool, lastError string) {
+	t.Helper()
+	var okValue any
+	if ok != nil {
+		if *ok {
+			okValue = 1
+		} else {
+			okValue = 0
+		}
+	}
+	var errorValue any
+	if lastError != "" {
+		errorValue = lastError
+	}
+	if _, err := h.db.ExecContext(context.Background(),
+		`INSERT INTO arr_instances
+		 (name, type, base_url, api_key_enc, api_key_last4, enabled, last_sync_ok, last_sync_error)
+		 VALUES (?, ?, ?, x'00', '0000', ?, ?, ?)`,
+		kind, kind, "http://"+kind+".invalid:7878", enabled, okValue, errorValue); err != nil {
+		t.Fatalf("insert arr instance %q: %v", kind, err)
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
+
 // writeWatchFile creates one media file under dir and returns its canonical
 // path, which is the key the scanner records and the listing joins on.
 func writeWatchFile(t *testing.T, dir, name string, size int) string {
@@ -1135,13 +1176,14 @@ func TestWatchFilesDonorStates(t *testing.T) {
 		targetAndVaultHaveIt bool
 		// multiEpisode persists multi_episode:true in the identity document, the
 		// way the parse records a season pack or a multi-episode release.
-		multiEpisode bool
-		wantState    donor.State
-		wantReason   string
-		wantApprove  bool
-		wantReject   bool
-		wantProbe    int
-		wantTracks   int
+		multiEpisode  bool
+		wantState     donor.State
+		wantReason    string
+		wantArrStatus string
+		wantApprove   bool
+		wantReject    bool
+		wantProbe     int
+		wantTracks    int
 	}{
 		{
 			name:      "no row",
@@ -1149,20 +1191,23 @@ func TestWatchFilesDonorStates(t *testing.T) {
 		},
 		{
 			name: "pending unmatched is not identified", status: "pending_approval",
-			wantState: donor.StateNotIdentified, wantReason: "arr has not proved a title",
-			wantReject: true,
+			wantState: donor.StateNotIdentified, wantReason: "No Radarr or Sonarr connection is set up or enabled",
+			wantArrStatus: "not_configured",
+			wantReject:    true,
 		},
 		{
 			name: "pending unmatched with an unparsed name is not identified", status: "pending_approval",
 			identity:  store.ImportIdentity{Outcome: string(donor.IdentityUnparsed)},
-			wantState: donor.StateNotIdentified, wantReason: "arr has not proved a title",
-			wantReject: true,
+			wantState: donor.StateNotIdentified, wantReason: "No Radarr or Sonarr connection is set up or enabled",
+			wantArrStatus: "not_configured",
+			wantReject:    true,
 		},
 		{
 			name: "pending unmatched with a tie is not identified", status: "pending_approval",
 			identity:  store.ImportIdentity{Outcome: string(donor.IdentityAmbiguous), Title: "Shrek", Year: 2001},
-			wantState: donor.StateNotIdentified, wantReason: "arr has not proved a title",
-			wantReject: true,
+			wantState: donor.StateNotIdentified, wantReason: "No Radarr or Sonarr connection is set up or enabled",
+			wantArrStatus: "not_configured",
+			wantReject:    true,
 		},
 		{
 			name: "pending not in the synced library", status: "pending_approval",
@@ -1323,6 +1368,9 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			if !strings.Contains(candidate.StateReason, tt.wantReason) {
 				t.Errorf("state_reason = %q, want it to contain %q", candidate.StateReason, tt.wantReason)
 			}
+			if candidate.ArrStatus != tt.wantArrStatus {
+				t.Errorf("arr_status = %q, want %q", candidate.ArrStatus, tt.wantArrStatus)
+			}
 			state := donor.State(candidate.State)
 			if state.CanApprove() != tt.wantApprove {
 				t.Errorf("%q CanApprove() = %v, want %v", candidate.State, !tt.wantApprove, tt.wantApprove)
@@ -1337,6 +1385,184 @@ func TestWatchFilesDonorStates(t *testing.T) {
 				t.Errorf("tracks = %d, want %d", len(candidate.Tracks), tt.wantTracks)
 			}
 		})
+	}
+}
+
+// TestWatchFilesNotIdentifiedArrState is #463: a not_identified row names its
+// true blocker from the server. The diagnosis is a projection of the saved
+// connections and the last arr_instances verdict, so the listing never dials
+// arr. Every subtest reads GET /api/watch/files once.
+func TestWatchFilesNotIdentifiedArrState(t *testing.T) {
+	radarrURL := "http://radarr.invalid:7878"
+	sonarrURL := "http://sonarr.invalid:8989"
+	tests := []struct {
+		name  string
+		conns []settings.ArrConnection
+		rows  []struct {
+			kind      string
+			ok        *bool
+			lastError string
+		}
+		wantStatus string
+		wantKind   string
+		wantReason string
+	}{
+		{
+			name:       "no connections",
+			wantStatus: "not_configured",
+			wantReason: "No Radarr or Sonarr connection is set up or enabled; set one up or enable it in Settings → Radarr/Sonarr.",
+		},
+		{
+			name:  "radarr saved but disabled",
+			conns: []settings.ArrConnection{arrConnection("radarr", radarrURL, false)},
+			rows: []struct {
+				kind      string
+				ok        *bool
+				lastError string
+			}{{"radarr", boolPointer(true), ""}},
+			wantStatus: "not_configured",
+			wantKind:   "radarr",
+			wantReason: "No Radarr or Sonarr connection is set up or enabled; set one up or enable it in Settings → Radarr/Sonarr.",
+		},
+		{
+			name:       "radarr enabled but never attempted",
+			conns:      []settings.ArrConnection{arrConnection("radarr", radarrURL, true)},
+			wantStatus: "unchecked",
+			wantKind:   "radarr",
+			wantReason: "The Radarr connection has not been checked yet; identify the release, or test it in Settings → Radarr/Sonarr.",
+		},
+		{
+			name:  "radarr reachable",
+			conns: []settings.ArrConnection{arrConnection("radarr", radarrURL, true)},
+			rows: []struct {
+				kind      string
+				ok        *bool
+				lastError string
+			}{{"radarr", boolPointer(true), ""}},
+			wantStatus: "reachable",
+			wantReason: "arr has not proved a title; identify it or match it manually.",
+		},
+		{
+			name:  "radarr rejected the API key",
+			conns: []settings.ArrConnection{arrConnection("radarr", radarrURL, true)},
+			rows: []struct {
+				kind      string
+				ok        *bool
+				lastError string
+			}{{"radarr", boolPointer(false), "arr: authentication failed: GET /api/v3/movie: HTTP 401"}},
+			wantStatus: "connection_failed",
+			wantKind:   "radarr",
+			wantReason: "The Radarr connection failed: the API key was rejected. Check the Radarr card in Settings → Radarr/Sonarr.",
+		},
+		{
+			name:  "radarr unreachable",
+			conns: []settings.ArrConnection{arrConnection("radarr", radarrURL, true)},
+			rows: []struct {
+				kind      string
+				ok        *bool
+				lastError string
+			}{{"radarr", boolPointer(false), "arr: network error: dial tcp: connection refused"}},
+			wantStatus: "connection_failed",
+			wantKind:   "radarr",
+			wantReason: "The Radarr connection failed: it could not be reached. Check the Radarr card in Settings → Radarr/Sonarr.",
+		},
+		{
+			name: "both enabled, one works",
+			conns: []settings.ArrConnection{
+				arrConnection("radarr", radarrURL, true),
+				arrConnection("sonarr", sonarrURL, true),
+			},
+			rows: []struct {
+				kind      string
+				ok        *bool
+				lastError string
+			}{
+				{"radarr", boolPointer(true), ""},
+				{"sonarr", boolPointer(false), "arr: network error: timeout"},
+			},
+			wantStatus: "reachable",
+			wantReason: "arr has not proved a title; identify it or match it manually.",
+		},
+		{
+			name: "both enabled, both failed",
+			conns: []settings.ArrConnection{
+				arrConnection("radarr", radarrURL, true),
+				arrConnection("sonarr", sonarrURL, true),
+			},
+			rows: []struct {
+				kind      string
+				ok        *bool
+				lastError string
+			}{
+				{"radarr", boolPointer(false), "arr: authentication failed: HTTP 401"},
+				{"sonarr", boolPointer(false), "arr: network error: timeout"},
+			},
+			wantStatus: "connection_failed",
+			wantReason: "The Radarr and Sonarr connections failed. Check them in Settings → Radarr/Sonarr.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			watchDir := t.TempDir()
+			h.setWatchDir(t, watchDir)
+			h.setArrConnections(t, tt.conns...)
+			for _, row := range tt.rows {
+				h.insertArrInstance(t, row.kind, true, row.ok, row.lastError)
+			}
+			h.seedWatchCandidate(t, watchDir, "Some.Release.2026.PL.DUB.mkv", 1)
+
+			candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+			if candidate.State != string(donor.StateNotIdentified) {
+				t.Fatalf("state = %q, want not_identified (%s)", candidate.State, candidate.StateReason)
+			}
+			if candidate.ArrStatus != tt.wantStatus {
+				t.Errorf("arr_status = %q, want %q", candidate.ArrStatus, tt.wantStatus)
+			}
+			if candidate.ArrKind != tt.wantKind {
+				t.Errorf("arr_kind = %q, want %q", candidate.ArrKind, tt.wantKind)
+			}
+			if candidate.StateReason != tt.wantReason {
+				t.Errorf("state_reason = %q, want %q", candidate.StateReason, tt.wantReason)
+			}
+			if h.probeCalls != 0 {
+				t.Errorf("probe calls = %d, want none for an unmatched row", h.probeCalls)
+			}
+		})
+	}
+}
+
+// TestWatchFilesArrStatusOnlyOnNotIdentified keeps the additive field off every
+// row the approval path reads: arr_status is a not-identified diagnostic, not a
+// donor state.
+func TestWatchFilesArrStatusOnlyOnNotIdentified(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	h.setArrConnections(t, arrConnection("radarr", "http://radarr.invalid:7878", true))
+	h.insertArrInstance(t, "radarr", true, boolPointer(true), "")
+
+	unmatchedPath, _ := h.seedWatchCandidate(t, watchDir, "Some.Release.2026.PL.DUB.mkv", 1)
+	readyPath, readyID := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, readyID, cacheID)
+
+	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
+	byPath := make(map[string]*WatchFileCandidate, len(body.Items))
+	for _, item := range body.Items {
+		byPath[item.Path] = item.Candidate
+	}
+	unmatched := byPath[unmatchedPath]
+	if unmatched == nil || unmatched.ArrStatus != "reachable" {
+		t.Fatalf("unmatched row = %+v, want arr_status reachable", unmatched)
+	}
+	ready := byPath[readyPath]
+	if ready == nil || ready.State != string(donor.StateReady) {
+		t.Fatalf("ready row = %+v, want a ready candidate", ready)
+	}
+	if ready.ArrStatus != "" || ready.ArrKind != "" {
+		t.Errorf("ready row carries arr_status/arr_kind = %q/%q, want empty", ready.ArrStatus, ready.ArrKind)
 	}
 }
 

@@ -416,7 +416,7 @@ func (s *Service) handleMatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	view := s.donorStateFor(ctx, row, s.languagesPolicy(ctx), vault)
+	view := s.donorStateFor(ctx, row, s.languagesPolicy(ctx), vault, arrAvailability{})
 	writeJSON(w, http.StatusOK, matchResponse{State: string(view.State), StateReason: view.Reason})
 }
 

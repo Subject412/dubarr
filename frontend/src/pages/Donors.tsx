@@ -122,6 +122,36 @@ function canIdentify(state: DonorState): boolean {
   return state === 'not_identified' || state === 'not_in_library'
 }
 
+/**
+ * Whether arr can actually be asked to identify this row. A not-identified row
+ * carries the server's read-time diagnosis: when nothing is configured, the
+ * connection failed, or the state could not be read, the Identify call would
+ * only fail, so the row offers the settings link instead. An absent value
+ * means "not diagnosed" and keeps today's behaviour.
+ */
+function arrCanAnswer(candidate: WatchFileCandidate | null): boolean {
+  if (!candidate) return true
+  return (
+    candidate.arr_status !== 'not_configured' &&
+    candidate.arr_status !== 'connection_failed' &&
+    candidate.arr_status !== 'unknown'
+  )
+}
+
+/** The row's primary Identify action: only when arr can be asked. */
+function identifyAvailable(candidate: WatchFileCandidate | null): boolean {
+  if (!candidate || !canIdentify(candidate.state)) return false
+  if (candidate.state === 'not_identified') return arrCanAnswer(candidate)
+  return true
+}
+
+/** The settings card the "Fix connection" link opens. */
+function arrSettingsHref(candidate: WatchFileCandidate | null): string {
+  return candidate?.arr_kind === 'sonarr'
+    ? '/settings?section=arr.sonarr'
+    : '/settings?section=arr.radarr'
+}
+
 /** The only states that show an Approve control; only `ready` can enable it. */
 function showsApprove(state: DonorState): boolean {
   return state === 'ready' || state === 'nothing_wanted'
@@ -1084,12 +1114,24 @@ function DonorRow({
     })
   }
   if (candidate && canIdentify(state)) {
-    menuItems.push({
-      id: 'identify',
-      label: identifyOpen ? 'Hide library search' : 'Identify / search library',
-      title: 'Look the release up in the arr, or pick the library item by hand.',
-      onSelect: () => setIdentifyOpen((open) => !open),
-    })
+    // A not-identified row promotes Identify to the primary slot when arr can
+    // be asked; when it cannot, the cache-only manual match stays reachable.
+    const primaryOwnsIdentify = state === 'not_identified' && arrCanAnswer(candidate)
+    if (!primaryOwnsIdentify) {
+      const manualOnly = state === 'not_identified'
+      menuItems.push({
+        id: 'identify',
+        label: identifyOpen
+          ? 'Hide library search'
+          : manualOnly
+            ? 'Match manually'
+            : 'Identify / search library',
+        title: manualOnly
+          ? 'Pick the library item by hand from the synced mirror.'
+          : 'Look the release up in the arr, or pick the library item by hand.',
+        onSelect: () => setIdentifyOpen((open) => !open),
+      })
+    }
   }
   if (candidate && actionable) {
     menuItems.push({
@@ -1164,6 +1206,25 @@ function DonorRow({
               >
                 {elapsed}
               </span>
+            )}
+            {candidate && state === 'not_identified' && (
+              identifyAvailable(candidate) ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => setIdentifyOpen((open) => !open)}
+                  aria-expanded={identifyOpen}
+                >
+                  Identify
+                </Button>
+              ) : (
+                <Link
+                  to={arrSettingsHref(candidate)}
+                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-ink-600 bg-ink-700 px-3 py-1.5 text-sm font-medium text-zinc-100 transition-colors hover:bg-ink-600"
+                >
+                  Fix connection
+                </Link>
+              )
             )}
             {showsApprove(state) && forceAllowed && (
               <>
@@ -1485,28 +1546,32 @@ function DonorRow({
 
         {candidate && identifyOpen && canIdentify(state) && (
           <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
-                {identifying ? 'Identifying…' : 'Identify with arr'}
-              </Button>
-              {matchingLabel && (
-                <span className="text-xs text-zinc-400">Matching to {matchingLabel}…</span>
-              )}
-            </div>
-            {identifyError && (
-              <IdentifyFailure
-                error={identifyError}
-                identifyingKind={identifyingKind}
-                onChooseKind={runIdentifyAs}
-              />
-            )}
-            {identified && (
-              <IdentifyResult
-                result={identified}
-                pickingId={pickingId}
-                onPick={pickCandidate}
-                pickError={pickError}
-              />
+            {(state !== 'not_identified' || arrCanAnswer(candidate)) && (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
+                    {identifying ? 'Identifying…' : 'Identify with arr'}
+                  </Button>
+                  {matchingLabel && (
+                    <span className="text-xs text-zinc-400">Matching to {matchingLabel}…</span>
+                  )}
+                </div>
+                {identifyError && (
+                  <IdentifyFailure
+                    error={identifyError}
+                    identifyingKind={identifyingKind}
+                    onChooseKind={runIdentifyAs}
+                  />
+                )}
+                {identified && (
+                  <IdentifyResult
+                    result={identified}
+                    pickingId={pickingId}
+                    onPick={pickCandidate}
+                    pickError={pickError}
+                  />
+                )}
+              </>
             )}
             <p className="mt-3 text-xs text-zinc-500">Or pick the library item by hand.</p>
             <LibrarySearchBox onSelect={pickLibraryEntry} />

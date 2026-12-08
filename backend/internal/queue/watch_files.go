@@ -69,6 +69,14 @@ type WatchFileCandidate struct {
 	// State/StateReason are the donor state and its short human sentence.
 	State       string `json:"state"`
 	StateReason string `json:"state_reason"`
+	// ArrStatus is how the media manager stood when this row was read:
+	// "reachable" | "unchecked" | "not_configured" | "connection_failed" |
+	// "unknown". It is a read-time diagnostic, not a donor state, and it gates
+	// the row's Identify control; an absent value means "not diagnosed".
+	ArrStatus string `json:"arr_status,omitempty"`
+	// ArrKind names the one instance the sentence/link is about, "" when both
+	// or neither apply.
+	ArrKind string `json:"arr_kind,omitempty"`
 
 	LibraryTitle  string `json:"library_title"`
 	Year          int    `json:"year"`
@@ -175,6 +183,11 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.Configured = true
 
+	// One diagnosis for the whole listing, never one per row: a not_identified
+	// row needs to know whether arr can even be asked, and that answer is
+	// settings plus SQLite, not a network call.
+	avail := s.arrAvailability(r.Context())
+
 	// The selection needs a policy to mean anything; an unreadable one must
 	// still render the list, so it falls back to the shipped defaults and says
 	// so beside the list.
@@ -239,7 +252,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: file.ModTime.UTC().Format(time.RFC3339),
 		}
 		if recorded {
-			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID])
+			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID], avail)
 		}
 		items = append(items, item)
 	}
@@ -260,7 +273,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			Filename:   row.Filename,
 			FileSize:   row.FileSize,
 			ModifiedAt: store.FormatTimestampRFC3339(row.UpdatedAt),
-			Candidate:  s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID]),
+			Candidate:  s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID], avail),
 		})
 	}
 	resp.Items = items
@@ -398,13 +411,17 @@ type donorView struct {
 	// The auto-accept gate reads the same projection as the listing, so the
 	// target stat travels with it instead of being taken twice.
 	TargetExists bool
+	// Arr is the read-time arr diagnosis the not_identified sentence is worded
+	// from. It is the zero value everywhere a diagnosis was not taken.
+	Arr arrAvailability
 }
 
 // watchFileCandidate projects one queue row onto the listing shape. assigned is
 // the operator's stream->language request for this row (empty when none was
-// sent); it only changes the rendered decision.
-func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string) *WatchFileCandidate {
-	view := s.donorStateForAssigned(ctx, row, policy, vault, assigned)
+// sent); it only changes the rendered decision. arr is the diagnosis the
+// listing took once for the whole page.
+func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string, arr arrAvailability) *WatchFileCandidate {
+	view := s.donorStateForAssigned(ctx, row, policy, vault, assigned, arr)
 	candidate := &WatchFileCandidate{
 		ID:                   row.ID,
 		Status:               row.Status,
@@ -436,13 +453,18 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 	if strings.TrimSpace(row.TargetPath) != "" {
 		candidate.TargetFilename = filepath.Base(row.TargetPath)
 	}
+	if view.State == donor.StateNotIdentified {
+		candidate.ArrStatus = string(view.Arr.Readiness)
+		candidate.ArrKind = view.Arr.kind()
+	}
 	return candidate
 }
 
 // donorStateFor projects the donor state of one row with no language
-// assignment, which is what identify and a plain listing ask for.
-func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64) donorView {
-	return s.donorStateForAssigned(ctx, row, policy, vault, nil)
+// assignment, which is what identify and a plain listing ask for. arr is the
+// read-time diagnosis the not_identified sentence is worded from.
+func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, arr arrAvailability) donorView {
+	return s.donorStateForAssigned(ctx, row, policy, vault, nil, arr)
 }
 
 // donorStateForAssigned projects the donor state of one row. It is the one
@@ -453,16 +475,17 @@ func (s *Service) donorStateFor(ctx context.Context, row store.ImportCandidateSu
 // It builds one donor.Observation, probes only when donor.NeedsProbe says the
 // answer depends on the probe, and calls donor.DecideWithAssignment exactly once.
 // vault is the languages the vault already holds for this row's title, keyed by
-// language; it is empty for an unmatched row.
-func (s *Service) donorStateForAssigned(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string) donorView {
+// language; it is empty for an unmatched row. arr is the diagnosis the caller
+// took once for the whole listing (the zero value when it took none).
+func (s *Service) donorStateForAssigned(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string, arr arrAvailability) donorView {
 	observation := donorObservationFor(row)
 	if !donor.NeedsProbe(observation) {
-		return projectDonor(row, observation, policy, vault, assigned, nil, nil)
+		return projectDonor(row, observation, policy, vault, assigned, arr, nil, nil)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, watchProbeTimeout)
 	defer cancel()
 	media, err := s.prober.Probe(probeCtx, row.SourceFilePath)
-	return projectDonor(row, observation, policy, vault, assigned, media, err)
+	return projectDonor(row, observation, policy, vault, assigned, arr, media, err)
 }
 
 // projectDonor is the pure half of the shared projection: the observation plus
@@ -470,12 +493,13 @@ func (s *Service) donorStateForAssigned(ctx context.Context, row store.ImportCan
 // is a failed read; a nil media with a nil err is a row the observation already
 // answered and is never read as "unreadable". The gate calls this with the probe
 // it already performed, so one auto-accept costs one ffprobe.
-func projectDonor(row store.ImportCandidateSummary, observation donor.Observation, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string, media *probe.MediaInfo, probeErr error) donorView {
+func projectDonor(row store.ImportCandidateSummary, observation donor.Observation, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string, arr arrAvailability, media *probe.MediaInfo, probeErr error) donorView {
 	view := donorView{
 		Tracks:          []WatchFileTrack{},
 		TargetLanguages: decodeLanguageList(row.AudioLanguages),
 		VaultLanguages:  sortedLanguages(vault),
 		TargetExists:    observation.TargetExists,
+		Arr:             arr,
 	}
 	view.TargetLanguagesKnown = len(view.TargetLanguages) > 0
 
@@ -496,7 +520,7 @@ func projectDonor(row store.ImportCandidateSummary, observation donor.Observatio
 	}
 
 	view.State = donor.Derive(observation)
-	view.Reason = donorReason(view.State, row, decisions)
+	view.Reason = donorReason(view.State, row, decisions, arr)
 	return view
 }
 
@@ -518,8 +542,10 @@ func donorObservationFor(row store.ImportCandidateSummary) donor.Observation {
 
 // donorReason is the one sentence for a projected donor state. Every state the
 // listing can produce is worded here, so a state can never be answered twice
-// with two different sentences.
-func donorReason(state donor.State, row store.ImportCandidateSummary, decisions []donor.TrackDecision) string {
+// with two different sentences. The not_identified sentence depends on the
+// read-time arr diagnosis: arrAvailability.notIdentifiedReason owns that closed
+// set, and the zero value keeps the neutral "arr has not proved a title".
+func donorReason(state donor.State, row store.ImportCandidateSummary, decisions []donor.TrackDecision, arr arrAvailability) string {
 	switch state {
 	case donor.StateReady:
 		wanted := 0
@@ -556,7 +582,7 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 		return "Rejected."
 	default:
 		// not_identified, and the UI-only not_picked_up a row never reaches.
-		return "arr has not proved a title; identify it or match it manually."
+		return arr.notIdentifiedReason()
 	}
 }
 

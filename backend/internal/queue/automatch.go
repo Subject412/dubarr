@@ -827,7 +827,7 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 	// between this read and the write can still approve one row; the window is
 	// the projection and the approval write, with no probe in it.
 	mode = s.watchProcessMode(ctx)
-	view := projectDonor(summary, donorObservationFor(summary), s.languagesPolicy(ctx), vault, nil, media, nil)
+	view := projectDonor(summary, donorObservationFor(summary), s.languagesPolicy(ctx), vault, nil, arrAvailability{}, media, nil)
 	identity := donor.IdentityOutcome(summary.IdentityOutcome)
 	if !perfectMatch(summary, identity, view, mode) {
 		slog.Default().Debug("queue auto-accept: not a perfect match, leaving the row pending",

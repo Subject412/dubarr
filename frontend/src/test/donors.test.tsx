@@ -26,6 +26,13 @@ async function openTracks(user: User, row: HTMLElement) {
 
 /** Opens the collapsed identify/library-search panel. */
 async function openIdentify(user: User, row: HTMLElement) {
+  // A not-identified row promotes Identify to the primary slot; every other row
+  // keeps it in the menu.
+  const primary = within(row).queryByRole('button', { name: 'Identify' })
+  if (primary) {
+    await user.click(primary)
+    return
+  }
   await chooseRowAction(user, row, 'Identify / search library')
 }
 
@@ -228,6 +235,7 @@ const notIdentifiedFile = {
     id: 4,
     state: 'not_identified',
     state_reason: 'arr has not proved a title; identify it or match it manually.',
+    arr_status: 'reachable',
     parsed_title: '',
     parsed_year: 0,
   },
@@ -2652,20 +2660,18 @@ describe('compact donor row (#344)', () => {
     ])
   })
 
-  it('has no primary action on a parked row; identify/search lives in the menu', async () => {
+  it('offers Identify as the primary action on a reachable parked row', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [notIdentifiedFile] }))
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Identify' })).toBeInTheDocument()
+    expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
 
     const menu = await openRowMenu(user, row)
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      'Identify / search library',
-      'Reject',
-    ])
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Reject'])
   })
 
   it('confirms a reject before moving the row', async () => {
@@ -2792,5 +2798,77 @@ describe('compact donor row (#344)', () => {
     expect(header).toHaveClass('justify-between')
     expect(header).not.toHaveClass('flex-wrap')
     expect(header?.lastElementChild).toHaveClass('shrink-0')
+  })
+})
+
+describe('not-identified arr diagnosis (#463)', () => {
+  it('names a missing arr connection and links to the Radarr card', async () => {
+    const file = {
+      ...notIdentifiedFile,
+      candidate: {
+        ...notIdentifiedFile.candidate,
+        state_reason:
+          'No Radarr or Sonarr connection is set up or enabled; set one up or enable it in Settings → Radarr/Sonarr.',
+        arr_status: 'not_configured',
+        arr_kind: '',
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [file] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'No Radarr or Sonarr connection is set up or enabled',
+    )
+    const fix = within(row).getByRole('link', { name: 'Fix connection' })
+    expect(fix).toHaveAttribute('href', '/settings?section=arr.radarr')
+    expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Match manually',
+      'Reject',
+    ])
+    await user.click(within(menu).getByRole('menuitem', { name: 'Match manually' }))
+    expect(within(row).getByRole('textbox', { name: 'Search the arr library' })).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+  })
+
+  it('names a failed Sonarr connection and links to the Sonarr card', async () => {
+    const file = {
+      ...notIdentifiedFile,
+      candidate: {
+        ...notIdentifiedFile.candidate,
+        state_reason:
+          'The Sonarr connection failed: the API key was rejected. Check the Sonarr card in Settings → Radarr/Sonarr.',
+        arr_status: 'connection_failed',
+        arr_kind: 'sonarr',
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [file] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'the API key was rejected',
+    )
+    const fix = within(row).getByRole('link', { name: 'Fix connection' })
+    expect(fix).toHaveAttribute('href', '/settings?section=arr.sonarr')
+    expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+  })
+
+  it('opens the identify panel from the primary action on a reachable row', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [notIdentifiedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'arr has not proved a title',
+    )
+    await user.click(within(row).getByRole('button', { name: 'Identify' }))
+    expect(within(row).getByRole('button', { name: 'Identify with arr' })).toBeInTheDocument()
+    expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
   })
 })

@@ -53,6 +53,7 @@ import { TranscodeRulesEditor } from '../components/TranscodeRulesEditor'
 import { UnsavedChangesGuard } from '../components/UnsavedChangesGuard'
 import { VaultNamingSettings } from '../components/VaultNamingSettings'
 import { LanguageTagBackfillDialog } from '../components/vault/LanguageTagBackfillDialog'
+import { ReferenceCompressionDialog } from '../components/vault/ReferenceCompressionDialog'
 import {
   Alert,
   Button,
@@ -381,6 +382,9 @@ export function SettingsPage() {
   // The language-tag backfill is an explicit vault action, not a settings
   // draft: its button lives in the Vault options card but never rides a save.
   const [backfillOpen, setBackfillOpen] = useState(false)
+  // Reference compression is the same kind of explicit action (#327): enabled
+  // whether the ingest setting is on or off, and independent of the draft.
+  const [compressOpen, setCompressOpen] = useState(false)
 
   // The analysis mode is a `sync.defaults` field, and a row stored before
   // U-WIN.6 carries no analysis_source. The card is seeded with the compiled
@@ -723,6 +727,35 @@ export function SettingsPage() {
                   checked={draft.compress_references}
                   onChange={(compress_references) => update({ compress_references })}
                 />
+                <div className="border-t border-ink-800 pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-sm font-medium text-zinc-200">
+                          Compress existing references
+                        </p>
+                        <InfoTip
+                          id={helpIdFor('Compress existing references')}
+                          label="Compress existing references"
+                          text={settingsHelp('vault.options', 'reference_compression') ?? ''}
+                        />
+                      </div>
+                      <p className="mt-0.5 max-w-xl text-xs text-zinc-500">
+                        Re-encode archived reference-only tracks to the same Opus 96 kbps stereo
+                        target new ingests use. Preview first; nothing is written until you apply
+                        the plan.
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setCompressOpen(true)}
+                    >
+                      Compress existing references
+                    </Button>
+                  </div>
+                </div>
                 <div className="border-t border-ink-800 pt-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
@@ -1195,6 +1228,7 @@ export function SettingsPage() {
       )}
 
       <LanguageTagBackfillDialog open={backfillOpen} onClose={() => setBackfillOpen(false)} />
+      <ReferenceCompressionDialog open={compressOpen} onClose={() => setCompressOpen(false)} />
 
       <UnsavedChangesGuard
         dirty={dirty}

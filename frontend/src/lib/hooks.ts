@@ -55,6 +55,8 @@ import {
   type VaultOrganiseRunsResponse,
   type VaultOrganiseScope,
   type VaultPlanResponse,
+  type VaultReferenceCompressApplyResponse,
+  type VaultReferenceCompressPreviewResponse,
   type VaultResponse,
   type VaultSetAnomaliesResponse,
   type VaultSetsResponse,
@@ -440,6 +442,40 @@ export function useLanguageTagApply(): UseMutationResult<
   const client = useQueryClient()
   return useMutation({
     mutationFn: ({ planId, planHash }) => api.vaultLanguageTagsApply(planId, planHash),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.vault })
+    },
+  })
+}
+
+/**
+ * Previews compressing the archived reference-only tracks (#327). It writes
+ * nothing, so a press is safe to repeat; the caller keeps the returned plan id
+ * for the apply.
+ */
+export function useReferenceCompressPreview(): UseMutationResult<
+  VaultReferenceCompressPreviewResponse,
+  Error,
+  void
+> {
+  return useMutation({
+    mutationFn: () => api.vaultReferenceCompressPreview(),
+  })
+}
+
+/**
+ * Applies a previewed compression. Every changed file has a new digest and a
+ * new codec, so the whole vault listing (and the set report under it) goes
+ * stale.
+ */
+export function useReferenceCompressApply(): UseMutationResult<
+  VaultReferenceCompressApplyResponse,
+  Error,
+  { planId: string; planHash: string }
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ planId, planHash }) => api.vaultReferenceCompressApply(planId, planHash),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.vault })
     },

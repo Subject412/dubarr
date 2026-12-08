@@ -29,9 +29,11 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
   },
   'vault.options': {
     compress_references:
-      'Encode reference-only tracks (languages kept only for sync timing) to Opus 96 kbps at import. Dub tracks stay untouched. Existing vault tracks are never rewritten; this is irreversible for new imports.',
+      'Encode reference-only tracks (languages kept only for sync timing) to Opus 96 kbps at import. Dub tracks stay untouched. This applies to new ingests only; existing references are never rewritten automatically — use Compress existing references. Irreversible for new imports.',
     language_backfill:
       'Writes the language tag and title into archived audio that was saved before Dubarr tagged them. The preview lists every track and why it would be skipped; nothing is written until you apply the plan. The language comes from the Vault row, never from the filename, the original bytes are kept in the Vault Trash, and each changed file gets one audit row.',
+    reference_compression:
+      'Re-encodes archived reference-only tracks to the same Opus 96 kbps stereo target new ingests use. The preview lists every reference with the estimated new size, the saving and the channel change (a 5.1 reference becomes stereo); nothing is written until you apply the plan. A file whose measured encode does not save at least 5% and 256 KiB keeps its bytes. The original is moved to the Vault Trash and each changed file gets one audit row.',
   },
   'languages.policy': {
     donor_languages:

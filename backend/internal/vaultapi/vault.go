@@ -1,8 +1,9 @@
 // Package vaultapi exposes the Audio Vault: the read-only listing consumed by
-// the /vault page, plus the operator-driven reorganisation (#47) that renames
-// archived files inside the vault after a preview. It never serves vault file
-// contents and never rewrites a file's bytes — a reorganisation changes paths
-// only, and only when an operator applies a previewed plan.
+// the /vault page, plus the operator-driven maintenance actions (#47, #324,
+// #327) that change archived files only after a previewed plan is confirmed.
+// It never serves vault file contents; a reorganisation changes paths, and the
+// language-tag and reference-compression rewrites change bytes through the
+// vault writer's write-once sequence.
 package vaultapi
 
 import (
@@ -19,6 +20,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/transcode"
 	"github.com/Subject412/dubarr/backend/internal/vault"
 	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
@@ -36,6 +38,9 @@ type Dependencies struct {
 	// Prober reads a vault file's tags and streams read-only. Nil disables the
 	// maintenance preview routes.
 	Prober *probe.Prober
+	// Transcoder runs the archived reference compression's one encode. Nil
+	// selects the default transcoder; the preview needs only the prober.
+	Transcoder *transcode.Transcoder
 }
 
 // Service holds the resolved dependencies for the registered handlers.
@@ -45,12 +50,14 @@ type Service struct {
 	requireAdmin func(http.Handler) http.Handler
 	rewriter     *vault.Writer
 	prober       *probe.Prober
+	transcoder   *transcode.Transcoder
 
 	// plans caches previewed organise plans (10 minutes, in memory only) and
 	// applyMu serialises applies: two operators cannot move files at once.
-	plans    *planCache
-	tagPlans *languageTagPlanCache
-	applyMu  sync.Mutex
+	plans         *planCache
+	tagPlans      *languageTagPlanCache
+	compressPlans *referenceCompressPlanCache
+	applyMu       sync.Mutex
 	// renameFile is os.Rename. Tests swap it to inject a mid-apply failure;
 	// production never does.
 	renameFile func(oldpath, newpath string) error
@@ -70,15 +77,23 @@ type Service struct {
 //	GET  /api/vault/tracks/{id}/history one track's recorded events, read-only
 //	POST /api/vault/language-tags/preview  preview the archived tag backfill; writes nothing
 //	POST /api/vault/language-tags/apply    apply a previewed backfill, per file
+//	POST /api/vault/references/compress/preview  preview compressing archived reference tracks; writes nothing
+//	POST /api/vault/references/compress/apply    apply a previewed compression, per file
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
+	transcoder := deps.Transcoder
+	if transcoder == nil {
+		transcoder = transcode.New(transcode.Dependencies{})
+	}
 	svc := &Service{
-		store:        &store.Store{DB: deps.DB},
-		settings:     settings.New(deps.DB),
-		requireAdmin: deps.RequireAdmin,
-		plans:        newPlanCache(),
-		tagPlans:     newLanguageTagPlanCache(),
-		rewriter:     deps.Rewriter,
-		prober:       deps.Prober,
+		store:         &store.Store{DB: deps.DB},
+		settings:      settings.New(deps.DB),
+		requireAdmin:  deps.RequireAdmin,
+		plans:         newPlanCache(),
+		tagPlans:      newLanguageTagPlanCache(),
+		compressPlans: newReferenceCompressPlanCache(),
+		rewriter:      deps.Rewriter,
+		prober:        deps.Prober,
+		transcoder:    transcoder,
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -97,6 +112,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/vault/tracks/{id}/history", admin(svc.handleTrackHistory))
 	mux.Handle("POST /api/vault/language-tags/preview", admin(svc.handleLanguageTagsPreview))
 	mux.Handle("POST /api/vault/language-tags/apply", admin(svc.handleLanguageTagsApply))
+	mux.Handle("POST /api/vault/references/compress/preview", admin(svc.handleReferenceCompressPreview))
+	mux.Handle("POST /api/vault/references/compress/apply", admin(svc.handleReferenceCompressApply))
 	return svc
 }
 

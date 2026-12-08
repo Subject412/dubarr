@@ -450,6 +450,8 @@ export function StringListEditor({
   addLabel = 'Add',
   inputLabel,
   help,
+  hint,
+  emptyText = 'No entries yet.',
   presets = [],
 }: {
   label: string
@@ -460,6 +462,10 @@ export function StringListEditor({
   inputLabel: string
   /** Long-form definition rendered in an info popover. */
   help?: string
+  /** One-line explanation under the label, always visible. */
+  hint?: string
+  /** Empty-state sentence; defaults to the shared generic copy. */
+  emptyText?: string
   /** One-click special entries (e.g. reserved language tokens). */
   presets?: readonly StringListPreset[]
 }) {
@@ -480,8 +486,9 @@ export function StringListEditor({
         <span className="block text-sm font-medium text-zinc-200">{label}</span>
         {help && <InfoTip id={helpIdFor(label)} label={label} text={help} />}
       </div>
+      {hint && <p className="text-xs text-zinc-500">{hint}</p>}
       <div className="flex flex-wrap gap-2">
-        {values.length === 0 && <span className="text-xs text-zinc-500">No entries yet.</span>}
+        {values.length === 0 && <span className="text-xs text-zinc-500">{emptyText}</span>}
         {values.map((value) => (
           <span
             key={value}

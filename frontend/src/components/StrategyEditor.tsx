@@ -654,15 +654,11 @@ export function StrategyEditor({
       >
         <Toggle
           label="Handle films with a cut or an inserted scene"
+          description="Off, one offset is applied to the whole track. On, Dubarr looks for the point where the dub stops lining up and shifts each part of the film separately; the dub copy is then cut and rejoined in one lossless pass, and your video is never touched."
           help={settingsHelp('sync.strategy', 'piecewise_enabled')}
           checked={Boolean(piecewise.enabled)}
           onChange={(enabled) => writePiecewise({ enabled })}
         />
-        <p className="text-xs text-zinc-500">
-          Off, one offset is applied to the whole track. On, Dubarr looks for the point where the dub
-          stops lining up and shifts each part of the film separately; the dub copy is then cut and
-          rejoined in one lossless pass, and your video is never touched.
-        </p>
         {piecewise.enabled ? (
           <div className="flex flex-wrap items-center gap-3">
             <Button

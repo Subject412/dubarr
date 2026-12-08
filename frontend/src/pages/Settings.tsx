@@ -170,6 +170,7 @@ function TagSourceFields({
             inputLabel="Add required *arr tag"
             values={filter.required_arr_tags ?? []}
             onChange={(required_arr_tags) => onChange({ ...filter, required_arr_tags })}
+            emptyText="No required *arr tags — any matched *arr title passes."
             help={settingsHelp('target.tag_filter', 'required_arr_tags')}
           />
           <StringListEditor
@@ -177,6 +178,8 @@ function TagSourceFields({
             inputLabel="Add excluded *arr tag"
             values={filter.excluded_arr_tags ?? []}
             onChange={(excluded_arr_tags) => onChange({ ...filter, excluded_arr_tags })}
+            hint="Must not contain — any listed tag rejects the title."
+            emptyText="No excluded *arr tags — no *arr title is rejected by this list."
             help={settingsHelp('target.tag_filter', 'excluded_arr_tags')}
           />
           <div className="space-y-1">
@@ -186,6 +189,7 @@ function TagSourceFields({
               values={filter.root_folder_paths ?? []}
               onChange={(root_folder_paths) => onChange({ ...filter, root_folder_paths })}
               placeholder="/media/movies"
+              hint="Allowlist of *arr root folders — empty means any folder."
               help={settingsHelp('target.tag_filter', 'root_folder_paths')}
             />
             {/* A plain text list: the local path picker browses this machine,
@@ -674,12 +678,14 @@ export function SettingsPage() {
                 <div className="grid gap-4 md:grid-cols-2">
                   <PathField
                     label="Watch folder"
+                    hint="Incoming donor media — picked up once its size is stable across two checks."
                     help={settingsHelp('storage.paths', 'watch_dir')}
                     value={draft.watch_dir}
                     onChange={(watch_dir) => update({ watch_dir })}
                   />
                   <PathField
                     label="Audio Vault"
+                    hint="Write-once archive of extracted tracks, kept outside your video library."
                     help={settingsHelp('storage.paths', 'vault_dir')}
                     value={draft.vault_dir}
                     onChange={(vault_dir) => update({ vault_dir })}
@@ -723,6 +729,7 @@ export function SettingsPage() {
               <>
                 <Toggle
                   label="Compress reference-only tracks"
+                  description="Opus at import only; dub tracks and existing vault files are unchanged."
                   help={settingsHelp('vault.options', 'compress_references')}
                   checked={draft.compress_references}
                   onChange={(compress_references) => update({ compress_references })}
@@ -960,6 +967,7 @@ export function SettingsPage() {
                 <Field
                   label="Output mode"
                   htmlFor="mux-output-mode"
+                  hint="Replace overwrites the target in place; separate writes to the mux output folder."
                   help={settingsHelp('mux.options', 'output_mode')}
                 >
                   <Select
@@ -985,6 +993,7 @@ export function SettingsPage() {
                     sends. */}
                 <PathField
                   label="Mux output folder"
+                  hint="Where <name>.dubarr.mkv is written in separate mode; the target is left untouched."
                   help={settingsHelp('storage.paths', 'output_dir')}
                   hidden={(draft.mux.output_mode ?? 'replace') !== 'separate'}
                   value={draft.paths.output_dir ?? ''}
@@ -1042,6 +1051,7 @@ export function SettingsPage() {
                   inputLabel="Add excluded tag"
                   values={draft.excluded_filename_tags ?? []}
                   onChange={(excluded_filename_tags) => update({ excluded_filename_tags })}
+                  emptyText="No excluded filename tags — nothing is rejected by this list."
                   help={settingsHelp('target.tag_filter', 'excluded_filename_tags')}
                 />
                 <div className="grid gap-4 md:grid-cols-2">

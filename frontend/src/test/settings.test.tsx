@@ -2223,3 +2223,164 @@ describe('Settings frame (#337)', () => {
     expect(titleCluster).not.toContainElement(exportButton)
   })
 })
+
+// #352/#355: a helper sits beside the control it explains, and the three
+// list-specific empty sentences belong to their own editor — never a popover
+// the operator has to discover, and never a shared "No entries yet." that
+// says nothing about what an empty list means.
+describe('inline settings helpers (#352, #355)', () => {
+  const helperSettings = {
+    'storage.paths': {
+      watch_dir: '/watch',
+      vault_dir: '/vault',
+      work_dir: '/work',
+      output_dir: '/deliver',
+    },
+    'mux.options': { output_mode: 'separate' },
+    'vault.options': { compress_references: false },
+    'target.tag_filter': {
+      required_filename_tags: [],
+      tag_match_mode: 'ANY',
+      tag_case_sensitive: false,
+      excluded_filename_tags: [],
+      enforce_tag_filter: true,
+      source_mode: 'arr',
+      required_arr_tags: [],
+      excluded_arr_tags: [],
+      root_folder_paths: [],
+    },
+  }
+
+  function mockHelperFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/settings')) {
+        return jsonResponse({ settings: helperSettings })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  /** One StringListEditor's own subtree, selected by its input label. */
+  function editorFor(inputLabel: string): HTMLElement {
+    const root = screen.getByLabelText(inputLabel).closest('div.space-y-2')
+    expect(root).not.toBeNull()
+    return root as HTMLElement
+  }
+
+  it('shows the field helpers without opening a popover', async () => {
+    mockHelperFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Incoming donor media — picked up once its size is stable across two checks.',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Write-once archive of extracted tracks, kept outside your video library.',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Opus at import only; dub tracks and existing vault files are unchanged.',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Replace overwrites the target in place; separate writes to the mux output folder.',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Where <name>.dubarr.mkv is written in separate mode; the target is left untouched.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('keeps the root-folder allowlist hint and the picker note as two lines', async () => {
+    mockHelperFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
+
+    const hint = screen.getByText('Allowlist of *arr root folders — empty means any folder.')
+    const note = screen.getByText(
+      'Type the paths here — the local path picker browses this machine, not the *arr host.',
+    )
+    expect(hint).not.toBe(note)
+    expect(hint.tagName).toBe('P')
+    expect(note.tagName).toBe('P')
+  })
+
+  it('gives each *arr list its own empty sentence and leaves the filename list generic', async () => {
+    mockHelperFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Target selection' })).toBeInTheDocument()
+
+    const required = editorFor('Add required *arr tag')
+    expect(
+      within(required).getByText('No required *arr tags — any matched *arr title passes.'),
+    ).toBeInTheDocument()
+    // Each sentence is local to its own editor, never copied across the card.
+    expect(
+      within(required).queryByText('No excluded *arr tags — no *arr title is rejected by this list.'),
+    ).toBeNull()
+
+    const excluded = editorFor('Add excluded *arr tag')
+    expect(
+      within(excluded).getByText('No excluded *arr tags — no *arr title is rejected by this list.'),
+    ).toBeInTheDocument()
+    expect(
+      within(excluded).getByText('Must not contain — any listed tag rejects the title.'),
+    ).toBeInTheDocument()
+
+    const excludedFilename = editorFor('Add excluded tag')
+    expect(
+      within(excludedFilename).getByText(
+        'No excluded filename tags — nothing is rejected by this list.',
+      ),
+    ).toBeInTheDocument()
+
+    const requiredFilename = editorFor('Add required tag')
+    expect(within(requiredFilename).getByText('No entries yet.')).toBeInTheDocument()
+    expect(within(requiredFilename).queryByText(/No required \*arr tags/)).toBeNull()
+  })
+
+  it('keeps the long-form InfoTips for the fields with an inline helper', async () => {
+    const user = userEvent.setup()
+    mockHelperFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'About Watch folder' }))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      SETTINGS_HELP['storage.paths'].watch_dir,
+    )
+    await user.keyboard('{Escape}')
+
+    await user.click(screen.getByRole('button', { name: 'About Excluded *arr tags' }))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      SETTINGS_HELP['target.tag_filter'].excluded_arr_tags,
+    )
+  })
+
+  it('moves the piecewise explanation into the toggle description', async () => {
+    mockHelperFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const piecewise = screen.getByTestId('strategy-piecewise')
+    const toggle = within(piecewise).getByRole('switch', {
+      name: 'Handle films with a cut or an inserted scene',
+    })
+    const block = toggle.parentElement as HTMLElement
+    expect(
+      within(block).getByText(/Off, one offset is applied to the whole track/),
+    ).toBeInTheDocument()
+    // One line, not a paragraph beside the switch.
+    expect(within(piecewise).getAllByText(/stops lining up and shifts each part/)).toHaveLength(1)
+  })
+})

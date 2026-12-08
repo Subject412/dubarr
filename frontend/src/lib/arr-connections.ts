@@ -1,4 +1,5 @@
-import { ApiError, type ArrConnectionKind } from './api'
+import { ApiError, type ArrConnection, type ArrConnectionKind } from './api'
+import type { SettingsFieldDiff } from './settings-diff'
 
 /** Human label for an arr application, used in headings, buttons and notices. */
 export function arrKindLabel(kind: ArrConnectionKind): string {
@@ -30,6 +31,71 @@ export function validateArrBaseUrl(value: string): ArrBaseUrlResult {
   }
   if (parsed.hostname === '') return { ok: false, error: BASE_URL_ERROR }
   return { ok: true }
+}
+
+/**
+ * The values a connection draft is compared against: the server's, with the
+ * stored key reduced to whether one exists. The key itself never enters the
+ * comparison, so the dialog cannot print it.
+ */
+export type ArrConnectionBaseline = {
+  base_url: string
+  enabled: boolean
+  key_set: boolean
+}
+
+export type ArrConnectionDraft = {
+  base_url: string
+  enabled: boolean
+  api_key: string
+}
+
+export function arrConnectionBaseline(connection?: ArrConnection): ArrConnectionBaseline {
+  return {
+    base_url: (connection?.base_url ?? '').trim(),
+    enabled: connection?.enabled ?? true,
+    key_set: (connection?.api_key ?? '') !== '',
+  }
+}
+
+/**
+ * The dialog rows for one connection draft (#332). Only the three fields the
+ * card owns are reported: a blank key field means "keep the stored key" and
+ * adds no row, and a typed key appears as a set-state change, never as its
+ * value.
+ */
+export function arrConnectionDiff(
+  baseline: ArrConnectionBaseline,
+  draft: ArrConnectionDraft,
+): SettingsFieldDiff[] {
+  const rows: SettingsFieldDiff[] = []
+  const baseUrl = draft.base_url.trim()
+  if (baseUrl !== baseline.base_url) {
+    const before = baseline.base_url === '' ? undefined : baseline.base_url
+    const after = baseUrl === '' ? undefined : baseUrl
+    rows.push({
+      path: 'base_url',
+      kind: before === undefined ? 'added' : after === undefined ? 'removed' : 'changed',
+      before,
+      after,
+    })
+  }
+  if (draft.enabled !== baseline.enabled) {
+    rows.push({
+      path: 'enabled',
+      kind: 'changed',
+      before: baseline.enabled,
+      after: draft.enabled,
+    })
+  }
+  if (draft.api_key.trim() !== '') {
+    rows.push(
+      baseline.key_set
+        ? { path: 'api_key', kind: 'changed', before: true, after: true, secret: true }
+        : { path: 'api_key', kind: 'added', before: undefined, after: true, secret: true },
+    )
+  }
+  return rows
 }
 
 /**

@@ -31,12 +31,42 @@ const SETTINGS = {
  * `current` is echoed back on PUT, the way the real endpoint applies the map
  * and replaces the whole envelope, so a save re-seeds every card.
  */
-function mockFetch({ failKey }: { failKey?: string } = {}): ReturnType<typeof vi.fn> {
+function mockFetch({
+  failKey,
+  arrTestStatus = 200,
+  arrNormalize = (url: string) => url,
+}: {
+  failKey?: string
+  arrTestStatus?: number
+  /** What the PUT response returns for the stored URL (the server trims it). */
+  arrNormalize?: (baseUrl: string) => string
+} = {}): ReturnType<typeof vi.fn> {
   let current: Record<string, unknown> = { ...SETTINGS }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/auth/me')) {
       return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+    }
+    const arrTest = /\/api\/settings\/arr\/(radarr|sonarr)\/test$/.exec(url)
+    if (arrTest && isMethod(init, 'POST')) {
+      if (arrTestStatus !== 200) {
+        return jsonResponse({ error: 'arr rejected the connection' }, arrTestStatus)
+      }
+      return jsonResponse({ ok: true, kind: arrTest[1] })
+    }
+    const arrSave = /\/api\/settings\/arr\/(radarr|sonarr)$/.exec(url)
+    if (arrSave && isMethod(init, 'PUT')) {
+      const body = JSON.parse(String(init?.body)) as {
+        base_url: string
+        enabled?: boolean
+        api_key?: string
+      }
+      return jsonResponse({
+        kind: arrSave[1],
+        base_url: arrNormalize(body.base_url),
+        enabled: body.enabled ?? true,
+        api_key: '********wxyz',
+      })
     }
     if (url.includes('/api/settings/arr')) {
       return jsonResponse({ instances: [] })
@@ -58,16 +88,40 @@ function mockFetch({ failKey }: { failKey?: string } = {}): ReturnType<typeof vi
   return fetchMock
 }
 
-/** Every PUT's settings map, in request order. */
+/** Every settings PUT's map, in request order. Connection writes are separate. */
 function putPayloads(fetchMock: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
   return fetchMock.mock.calls
-    .filter(([, init]) => isMethod(init as RequestInit | undefined, 'PUT'))
+    .filter(
+      ([input, init]) =>
+        isMethod(init as RequestInit | undefined, 'PUT') &&
+        !String(input).includes('/api/settings/arr/'),
+    )
     .map(
       ([, init]) =>
         (JSON.parse(String((init as RequestInit).body)) as {
           settings: Record<string, unknown>
         }).settings,
     )
+}
+
+/** The arr connection PUT bodies, in request order. */
+function arrPutPayloads(fetchMock: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
+  return fetchMock.mock.calls
+    .filter(
+      ([input, init]) =>
+        /\/api\/settings\/arr\/(radarr|sonarr)$/.test(String(input)) &&
+        isMethod(init as RequestInit | undefined, 'PUT'),
+    )
+    .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>)
+}
+
+/** The arr draft-test POSTs, in request order. */
+function arrTestCalls(fetchMock: ReturnType<typeof vi.fn>): Array<[string, RequestInit]> {
+  return fetchMock.mock.calls.filter(
+    ([input, init]) =>
+      /\/api\/settings\/arr\/(radarr|sonarr)\/test$/.test(String(input)) &&
+      isMethod(init as RequestInit | undefined, 'POST'),
+  ) as Array<[string, RequestInit]>
 }
 
 
@@ -345,25 +399,146 @@ describe('settings unsaved-changes guard', () => {
     expect(screen.getByRole('button', { name: 'Stay' })).toBeEnabled()
   })
 
-  it('refuses Save and leave while a dirty card cannot be saved from the dialog', async () => {
+  it('shows a typed API key only as a set-state row, never its value', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    const baseUrl = screen.getAllByLabelText('Base URL')[0]
+    await user.type(baseUrl, 'http://radarr.local:7878')
+    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+
+    await user.click(libraryLink())
+
+    const dialog = unsavedDialog()
+    expect(within(dialog).getByRole('heading', { name: 'Radarr' })).toBeInTheDocument()
+    expect(dialog).toHaveTextContent('Base URL: not set → http://radarr.local:7878')
+    expect(dialog).toHaveTextContent('API key: not set → set')
+    expect(dialog.textContent).not.toContain('secret-draft-key')
+  })
+
+  it('tests then saves a typed connection when saving and leaving', async () => {
     const user = userEvent.setup()
     const fetchMock = mockFetch()
     renderShell('/settings')
     await waitForSettings()
-    await typeWatchFolder(user)
-    // An arr connection draft is dirty but has no report yet (U6 adds one).
+    await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
+    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+
+    await user.click(libraryLink())
+    const dialog = unsavedDialog()
+    expect(dialog.textContent).not.toContain('secret-draft-key')
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    // The draft test ran before the write, exactly as the card's Save does.
+    const tests = arrTestCalls(fetchMock)
+    expect(tests).toHaveLength(1)
+    expect(JSON.parse(String(tests[0][1].body))).toEqual({
+      base_url: 'http://radarr.local:7878',
+      api_key: 'secret-draft-key',
+    })
+    const puts = arrPutPayloads(fetchMock)
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toEqual({
+      base_url: 'http://radarr.local:7878',
+      enabled: true,
+      api_key: 'secret-draft-key',
+    })
+  })
+
+  it('stays on Settings and names the product when the connection test fails', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch({ arrTestStatus: 500 })
+    renderShell('/settings')
+    await waitForSettings()
+    await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
     await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
 
     await user.click(libraryLink())
     await user.click(screen.getByRole('button', { name: 'Save and leave' }))
 
     const dialog = unsavedDialog()
-    expect(await within(dialog).findByText(/Could not save Radarr/)).toBeInTheDocument()
-    // The refusal runs before the loop, so the Storage save never fires and the
-    // key draft survives.
-    expect(putPayloads(fetchMock)).toHaveLength(0)
+    expect(
+      await within(dialog).findByText(
+        /Could not save Radarr: arr rejected the connection/,
+      ),
+    ).toBeInTheDocument()
+    // The test endpoint failed, so nothing was persisted and the key draft
+    // survives for a retry.
+    expect(arrPutPayloads(fetchMock)).toHaveLength(0)
     expect(screen.getAllByLabelText('API key')[0]).toHaveValue('secret-draft-key')
     expect(screen.getByRole('button', { name: 'Save and leave' })).toBeEnabled()
+  })
+
+  it('saves a connection and its options form independently in one leave', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
+    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+    const radarr = document.getElementById(settingsSectionId('arr.radarr')) as HTMLElement
+    const interval = within(radarr).getByLabelText('Poll interval (s)')
+    await user.clear(interval)
+    await user.type(interval, '60')
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    // The connection writes through its masked endpoint; the options form
+    // writes only its own section through the generic envelope.
+    expect(arrPutPayloads(fetchMock)).toHaveLength(1)
+    const payloads = putPayloads(fetchMock)
+    expect(payloads).toHaveLength(1)
+    expect(payloads[0]).toEqual({
+      'arr.radarr.options': { poll_interval_sec: 60, hide_unmonitored_movies: true },
+    })
+  })
+
+  it('keeps a connection draft when the options form on the same card saves', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878')
+    const radarr = document.getElementById(settingsSectionId('arr.radarr')) as HTMLElement
+    const interval = within(radarr).getByLabelText('Poll interval (s)')
+    await user.clear(interval)
+    await user.type(interval, '60')
+    await user.click(within(radarr).getByRole('button', { name: 'Save options' }))
+    await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(1))
+
+    await user.click(libraryLink())
+
+    const dialog = unsavedDialog()
+    const rows = within(dialog).getAllByRole('listitem')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toHaveTextContent('Base URL: not set → http://radarr.local:7878')
+  })
+
+  it('clears the dirty flag when the server normalises the saved URL', async () => {
+    const user = userEvent.setup()
+    mockFetch({ arrNormalize: (url) => url.replace(/\/$/, '') })
+    renderShell('/settings')
+    await waitForSettings()
+    await user.type(screen.getAllByLabelText('Base URL')[0], 'http://radarr.local:7878/')
+    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+
+    const radarr = screen.getByRole('group', { name: 'Radarr connection' })
+    await user.click(within(radarr).getByRole('button', { name: 'Save' }))
+
+    expect(await screen.findByText('Saved Radarr connection.')).toBeInTheDocument()
+    // The server stored the trimmed URL; the form adopts it, so the card is
+    // clean and the guard no longer intercepts.
+    await waitFor(() =>
+      expect(screen.getAllByLabelText('Base URL')[0]).toHaveValue('http://radarr.local:7878'),
+    )
+    await user.click(libraryLink())
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('saves the mux and storage sections in one PUT from Save and leave', async () => {

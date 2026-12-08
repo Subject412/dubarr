@@ -42,6 +42,9 @@ type Position = {
 const GAP = 4
 const MARGIN = 8
 
+/** The shell's content column; #464 keeps a portalled menu out of the nav. */
+export const MENU_BOUNDARY_SELECTOR = '[data-menu-boundary]'
+
 const ITEM_CLASS =
   'flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm text-zinc-300 hover:bg-ink-700 hover:text-zinc-100 focus-visible:bg-ink-700 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60'
 
@@ -126,6 +129,19 @@ export function Menu({ label, items, align = 'end', portal = false, className }:
       const height = menu?.scrollHeight ?? 0
       const viewportWidth = window.innerWidth || 1024
       const viewportHeight = window.innerHeight || 768
+      // #464: never let a row menu slide under the sticky nav. The shell marks
+      // its content column with `data-menu-boundary`; query the document (not
+      // `closest`) so a menu whose trigger lives in a portal still finds it.
+      // A zero-width rect means "not measured yet" (jsdom has no layout): fall
+      // back to the viewport, never clamp to 0.
+      const boundary = document.querySelector<HTMLElement>(MENU_BOUNDARY_SELECTOR)
+      const boundaryRect = boundary?.getBoundingClientRect()
+      const bounds =
+        boundaryRect && boundaryRect.width > 0 && boundaryRect.right > boundaryRect.left
+          ? boundaryRect
+          : null
+      const minLeft = (bounds?.left ?? 0) + MARGIN
+      const maxLeft = Math.max(minLeft, (bounds?.right ?? viewportWidth) - width - MARGIN)
       const below = viewportHeight - MARGIN - rect.bottom - GAP
       const above = rect.top - GAP - MARGIN
       const placeAbove = height > below && above > below
@@ -135,12 +151,12 @@ export function Menu({ label, items, align = 'end', portal = false, className }:
         : { top: rect.bottom + GAP }
       if (height > space) next.maxHeight = space
       if (align === 'start') {
-        next.left = clamp(rect.left, MARGIN, Math.max(MARGIN, viewportWidth - width - MARGIN))
+        next.left = clamp(rect.left, minLeft, maxLeft)
       } else {
         next.right = clamp(
           viewportWidth - rect.right,
-          MARGIN,
-          Math.max(MARGIN, viewportWidth - width - MARGIN),
+          viewportWidth - maxLeft - width,
+          viewportWidth - minLeft - width,
         )
       }
       return next
@@ -301,6 +317,9 @@ export function Menu({ label, items, align = 'end', portal = false, className }:
       }}
       className={cn(
         'w-56 rounded-lg border border-ink-700 bg-ink-800 p-1 shadow-2xl',
+        // The portal is a direct child of `document.body` (the root stacking
+        // context: `#root` has no transform/filter), so `z-[55]` reliably
+        // paints above the nav's explicit `z-30` and the drawer's 40/50.
         portal
           ? 'fixed z-[55] overflow-y-auto'
           : cn('absolute z-40 mt-1', align === 'end' ? 'right-0' : 'left-0'),

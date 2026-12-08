@@ -160,6 +160,8 @@ describe('AppShell sidebar', () => {
     const column = main.parentElement
     expect(column).not.toBeNull()
     expect(column?.className).toContain('min-h-0')
+    // #464: the portalled menu clamps to this column, not the viewport.
+    expect(column).toHaveAttribute('data-menu-boundary')
 
     const host = screen.getByRole('complementary').parentElement
     expect(host).not.toBeNull()

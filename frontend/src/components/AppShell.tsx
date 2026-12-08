@@ -139,7 +139,9 @@ export function AppShell() {
         </NavDrawer>
       )}
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {/* #464: the boundary a portalled row menu clamps to (never under the
+          z-30 nav). When the column is absent this element spans the viewport. */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-menu-boundary>
         <header className="flex h-16 items-center justify-between gap-4 border-b border-ink-800 bg-ink-900/70 px-5 backdrop-blur">
           <div className="flex items-center gap-3">
             <button

@@ -1,5 +1,7 @@
-import { screen, within } from '@testing-library/react'
+import { act, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import { SYSTEM_HEALTH_HELP } from '../lib/system-help'
 import { SystemPage } from '../pages/System'
 import { jsonResponse, renderWithProviders } from '../test/helpers'
 
@@ -73,5 +75,32 @@ describe('system health page', () => {
     expect(within(ffmpeg).getByText('available')).toBeInTheDocument()
     expect(within(ffmpeg).getByText('version 9.0')).toBeInTheDocument()
     expect(within(ffmpeg).getByText('/usr/bin/ffmpeg')).toBeInTheDocument()
+  })
+
+  it('explains the Keyring flag and closes the tooltip on Escape', async () => {
+    const user = userEvent.setup()
+    stubHealth({ keyring_available: false })
+    renderWithProviders(<SystemPage />, { route: '/system' })
+
+    const trigger = await screen.findByRole('button', { name: 'About Keyring' })
+    await user.hover(trigger)
+    const tooltip = await screen.findByRole('tooltip')
+    expect(tooltip).toHaveTextContent(SYSTEM_HEALTH_HELP.keyring)
+    expect(tooltip).toHaveTextContent(/not an error/i)
+    expect(tooltip).toHaveAttribute('id', 'help-keyring')
+    await user.unhover(trigger)
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
+    act(() => trigger.focus())
+    expect(await screen.findByRole('tooltip')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+
+    expect(
+      screen.queryByRole('button', { name: 'About Secrets initialised' }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'About Auth initialised' }),
+    ).not.toBeInTheDocument()
   })
 })

@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -25,7 +28,10 @@ type fakeTranscoder struct {
 	encoderCalls int
 	transcodes   []transcode.Request
 	transcodeErr error
-	onTranscode  func(transcode.Request)
+	// result, when set, is what a successful Transcode returns; the test's
+	// onTranscode hook writes the bytes the worker will stat.
+	result      *transcode.Result
+	onTranscode func(transcode.Request)
 }
 
 func (f *fakeTranscoder) EncoderAvailable(ctx context.Context, encoder string) (bool, string) {
@@ -43,6 +49,9 @@ func (f *fakeTranscoder) Transcode(ctx context.Context, req transcode.Request) (
 	}
 	if f.transcodeErr != nil {
 		return transcode.Result{}, f.transcodeErr
+	}
+	if f.result != nil {
+		return *f.result, nil
 	}
 	if f.real != nil {
 		return f.real.Transcode(ctx, req)
@@ -391,9 +400,12 @@ func TestReferenceCompressionOnArchivesOpusAndLeavesArchivalCopy(t *testing.T) {
 		return nil
 	})
 
+	// 16 s of stereo 8 kHz PCM is 512 KB, so the fixed 96 kbps target saves
+	// well over the 256 KiB ingest floor; a shorter fixture would now be
+	// skipped by the size guard (#327) and this test would assert nothing.
 	donor := buildAudioDonor(t, t.TempDir(), "Movie On.mkv",
 		testDonorTrack{lang: "pol", seconds: 1, channels: 2},
-		testDonorTrack{lang: "eng", seconds: 1, channels: 2})
+		testDonorTrack{lang: "eng", seconds: 16, channels: 2})
 	id := h.seedApproved(donor, referenceSelections())
 	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
 		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
@@ -546,7 +558,9 @@ func TestReferenceCompressionNeverTouchesTheVault(t *testing.T) {
 	donorDir := t.TempDir()
 	donor := buildAudioDonor(t, donorDir, "Movie Vault.mkv",
 		testDonorTrack{lang: "pol", seconds: 1, channels: 2},
-		testDonorTrack{lang: "eng", seconds: 1, channels: 2})
+		// Long enough that the ingest size guard accepts the encode, so this
+		// test still proves the vault itself is never touched.
+		testDonorTrack{lang: "eng", seconds: 16, channels: 2})
 	donorBefore := fileSHA256(t, donor)
 	id := h.seedApproved(donor, referenceSelections())
 	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
@@ -586,7 +600,9 @@ func TestReferenceCompressionFailureWipesStaging(t *testing.T) {
 
 	donor := buildAudioDonor(t, t.TempDir(), "Movie Encode Fail.mkv",
 		testDonorTrack{lang: "pol", seconds: 0.1, channels: 1},
-		testDonorTrack{lang: "eng", seconds: 0.1, channels: 1})
+		// The size guard must accept the encode so the fake failure is the
+		// thing under test.
+		testDonorTrack{lang: "eng", seconds: 16, channels: 2})
 	id := h.seedApproved(donor, referenceSelections())
 	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
 		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
@@ -630,5 +646,203 @@ func TestArchivalTrackNeverInvokesTranscoder(t *testing.T) {
 	}
 	if len(captured) != 1 || captured[0].SourceCodec != "" || captured[0].SourceChannelCount != 0 {
 		t.Errorf("archival staged provenance = %+v, want zero", captured)
+	}
+}
+
+// referenceOnlySelection selects a single reference track, so a test can prove
+// what the ingest size guard does to the staged file without an archival track
+// in the same job.
+func referenceOnlySelection() []store.ImportTrackSelection {
+	return []store.ImportTrackSelection{
+		{StreamIndex: 0, LangISO2: "en", TrackRole: store.TrackRoleReference},
+	}
+}
+
+// buildEncodedMatroskaDonor renders one audio stream of the given codec into
+// Matroska. It lets a test hand the worker a staged reference whose codec the
+// size guard must read (AAC, Opus), never a PCM WAV fixture.
+func buildEncodedMatroskaDonor(t *testing.T, name, codec, bitrate, lang string, seconds float64, channels int) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), name)
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%g", seconds),
+		"-ac", strconv.Itoa(channels),
+		"-c:a", codec,
+	}
+	if bitrate != "" {
+		args = append(args, "-b:a", bitrate)
+	}
+	args = append(args, "-metadata:s:a:0", "language="+lang, out)
+	if outp, err := exec.Command(tool(t, "ffmpeg"), args...).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg %s donor: %v: %s", codec, err, outp)
+	}
+	return out
+}
+
+// referenceTempLeft reports whether the encode temp for a staged track is still
+// beside it. A skipped or discarded encode must leave nothing behind.
+func referenceTempLeft(track StagedTrack) bool {
+	_, err := os.Stat(strings.TrimSuffix(track.Path, ".mka") + ".reference.tmp")
+	return !os.IsNotExist(err)
+}
+
+// TestReferenceCompressionLeavesAnAACReferenceAlone proves the ingest guard
+// (#327): a 64 kbps AAC reference cannot save 256 KiB against the fixed 96 kbps
+// target, so it is archived byte-identical with no provenance, no encoder call
+// and a logged reason.
+func TestReferenceCompressionLeavesAnAACReferenceAlone(t *testing.T) {
+	tool(t, "ffmpeg")
+	tool(t, "ffprobe")
+	tool(t, "mkvmerge")
+
+	h := newHarness(t)
+	h.setCompressReferences(t)
+	fake := &fakeTranscoder{available: true}
+	var debug []string
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:      h.db,
+		Settings:   h.settings,
+		DataDir:    h.data,
+		Prober:     h.worker.prober,
+		Transcoder: fake,
+		Logf:       func(string, ...any) {},
+		Debugf: func(format string, args ...any) {
+			debug = append(debug, fmt.Sprintf(format, args...))
+		},
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("extract.New: %v", err)
+	}
+
+	donor := buildEncodedMatroskaDonor(t, "Movie AAC 64.mkv", "aac", "64k", "eng", 10, 2)
+	id := h.seedApproved(donor, referenceOnlySelection())
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(fake.transcodes) != 0 {
+		t.Errorf("transcode calls = %d, want 0: a 64 kbps AAC reference cannot clear the size floor", len(fake.transcodes))
+	}
+	if fake.encoderCalls != 1 {
+		t.Errorf("encoder checks = %d, want 1: the setting was on, so the pre-flight ran", fake.encoderCalls)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("staged tracks = %d, want 1", len(captured))
+	}
+	ref := captured[0]
+	if ref.Codec != "aac" {
+		t.Errorf("reference codec = %q, want the untouched aac extraction", ref.Codec)
+	}
+	if ref.SourceCodec != "" || ref.SourceChannelCount != 0 {
+		t.Errorf("reference provenance = %q/%d, want zero for a kept-lossless reference", ref.SourceCodec, ref.SourceChannelCount)
+	}
+	if referenceTempLeft(ref) {
+		t.Error("skipped reference left its encode temp behind")
+	}
+	if logs := strings.Join(debug, "\n"); !strings.Contains(logs, "would_grow") {
+		t.Errorf("debug log does not name the skip reason:\n%s", logs)
+	}
+}
+
+// TestReferenceCompressionLeavesAnOpusReferenceAlone proves the codec half of
+// the guard: an already-Opus reference is never re-encoded, whatever its
+// bitrate, because a second generation would only add loss.
+func TestReferenceCompressionLeavesAnOpusReferenceAlone(t *testing.T) {
+	tool(t, "ffmpeg")
+	tool(t, "ffprobe")
+	tool(t, "mkvmerge")
+	real := transcode.New(transcode.Dependencies{})
+	if ok, detail := real.EncoderAvailable(context.Background(), "libopus"); !ok {
+		t.Skipf("libopus unavailable: %s", detail)
+	}
+
+	h := newHarness(t)
+	h.setCompressReferences(t)
+	fake := &fakeTranscoder{available: true}
+	var captured []StagedTrack
+	w := h.workerWithTranscoder(t, fake, func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+		captured = tracks
+		return nil
+	})
+
+	donor := buildEncodedMatroskaDonor(t, "Movie Opus Ref.mkv", "libopus", "96k", "eng", 10, 2)
+	id := h.seedApproved(donor, referenceOnlySelection())
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(fake.transcodes) != 0 {
+		t.Errorf("transcode calls = %d, want 0: an already-Opus reference is never re-encoded", len(fake.transcodes))
+	}
+	if len(captured) != 1 {
+		t.Fatalf("staged tracks = %d, want 1", len(captured))
+	}
+	ref := captured[0]
+	if ref.Codec != "opus" {
+		t.Errorf("reference codec = %q, want the untouched opus extraction", ref.Codec)
+	}
+	if ref.SourceCodec != "" || ref.SourceChannelCount != 0 {
+		t.Errorf("reference provenance = %q/%d, want zero for a kept-lossless reference", ref.SourceCodec, ref.SourceChannelCount)
+	}
+}
+
+// TestReferenceCompressionDiscardsAnEncodeThatDoesNotSave proves the
+// post-encode half of the guard: when the measured temp is not at least 5% and
+// 256 KiB smaller, it is removed, the lossless staged file is kept and the row
+// records no provenance for an encode that never happened.
+func TestReferenceCompressionDiscardsAnEncodeThatDoesNotSave(t *testing.T) {
+	h := newHarness(t)
+	h.setCompressReferences(t)
+	fake := &fakeTranscoder{
+		available: true,
+		result:    &transcode.Result{Codec: "opus", Channels: 2, BitrateBPS: 96000, DurationMS: 16000},
+	}
+	fake.onTranscode = func(req transcode.Request) {
+		// Larger than the 512 KB lossless staged file: the encode delivered no
+		// saving, so it must never be renamed over the original.
+		if err := os.WriteFile(req.Output, make([]byte, 600*1024), 0o600); err != nil {
+			t.Errorf("write fake encode: %v", err)
+		}
+	}
+	var captured []StagedTrack
+	w := h.workerWithTranscoder(t, fake, func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+		captured = tracks
+		return nil
+	})
+
+	donor := buildAudioDonor(t, t.TempDir(), "Movie Non Saving.mkv",
+		testDonorTrack{lang: "eng", seconds: 16, channels: 2})
+	id := h.seedApproved(donor, referenceOnlySelection())
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(fake.transcodes) != 1 {
+		t.Fatalf("transcode calls = %d, want 1 (the guard accepted the estimate)", len(fake.transcodes))
+	}
+	if len(captured) != 1 {
+		t.Fatalf("staged tracks = %d, want 1", len(captured))
+	}
+	ref := captured[0]
+	if ref.Codec != "pcm_s16le" {
+		t.Errorf("reference codec = %q, want the kept lossless pcm_s16le extraction", ref.Codec)
+	}
+	if ref.SourceCodec != "" || ref.SourceChannelCount != 0 {
+		t.Errorf("reference provenance = %q/%d, want zero for a kept-lossless reference", ref.SourceCodec, ref.SourceChannelCount)
+	}
+	if referenceTempLeft(ref) {
+		t.Error("non-saving encode temp was left in staging")
 	}
 }

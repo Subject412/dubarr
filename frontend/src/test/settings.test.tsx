@@ -10,6 +10,21 @@ import { SettingsPage } from '../pages/Settings'
 import { SetupPage } from '../pages/Setup'
 import { jsonResponse, isMethod, renderWithProviders } from '../test/helpers'
 
+// Capture the props Settings hands PageHeader: the deprecated `actions` alias and
+// `primaryAction` render identically, so only the prop itself proves which is used.
+const pageHeaderProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }))
+
+vi.mock('../components/ui', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../components/ui')>()
+  return {
+    ...actual,
+    PageHeader: (props: Record<string, unknown>) => {
+      pageHeaderProps.current = props
+      return actual.PageHeader(props as Parameters<typeof actual.PageHeader>[0])
+    },
+  }
+})
+
 function mockFetch(): ReturnType<typeof vi.fn> {
   let authenticated = false
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2173,5 +2188,38 @@ describe('languages policy defaults', () => {
       prefer_original_language: true,
       export_mode: 'rule_based',
     })
+  })
+})
+
+describe('Settings frame (#337)', () => {
+  it('keeps Export JSON as the header primary action, beside the title', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/api/settings/arr')) return jsonResponse({ instances: [] })
+        if (url.includes('/api/library/roots')) return jsonResponse({})
+        if (url.includes('/api/settings')) return jsonResponse({ settings: {} })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const heading = await screen.findByRole('heading', { name: 'Settings', level: 1 })
+    const exportButton = screen.getByRole('button', { name: 'Export JSON' })
+    expect(screen.getAllByRole('button', { name: 'Export JSON' })).toHaveLength(1)
+
+    // Export is handed to the new slot, not the deprecated `actions` alias.
+    expect(pageHeaderProps.current?.primaryAction).toBeTruthy()
+    expect(pageHeaderProps.current?.actions).toBeUndefined()
+
+    // First child is the title/description cluster; Export belongs to the
+    // right-hand cluster that PageHeader renders for primaryAction.
+    const header = heading.parentElement?.parentElement?.parentElement as HTMLElement
+    const titleCluster = header.children[0]
+    const actionCluster = header.children[1]
+    expect(titleCluster).toBe(heading.parentElement?.parentElement)
+    expect(actionCluster).toBe(exportButton.parentElement)
+    expect(titleCluster).not.toContainElement(exportButton)
   })
 })

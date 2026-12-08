@@ -662,7 +662,7 @@ const LANGUAGE_VOCABULARY = {
   ],
 }
 
-function settingsBody(mode?: 'manual' | 'automatic') {
+function settingsBody(mode?: 'manual' | 'automatic', forceAllowed = false) {
   return {
     settings: {
       'watch.options': {
@@ -670,6 +670,7 @@ function settingsBody(mode?: 'manual' | 'automatic') {
         stability_check_interval_sec: 5,
         ...(mode ? { process_mode: mode } : {}),
       },
+      'security.options': { allow_force_tag_override: forceAllowed },
     },
   }
 }
@@ -678,6 +679,8 @@ type DonorsFetchOptions = {
   files?: unknown[]
   /** The listing served after a successful match, so a test can model a row that gains tracks. */
   filesAfterMatch?: unknown[]
+  /** The listing served after a successful approve, so a test can model the row moving on. */
+  filesAfterApprove?: unknown[]
   /** The listing served after a successful requeue, so a test can model the row back in review. */
   filesAfterRequeue?: unknown[]
   /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
@@ -724,6 +727,8 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   const files = options.files ?? [readyFile, shrekFile]
   const settings = options.settings ?? settingsBody('manual')
   let matched = false
+  // A successful approve moves the row on, so a test can model the next listing.
+  let approved = false
   // A successful requeue returns the row to the pending listing.
   let requeued = false
   let upgradeGets = 0
@@ -771,7 +776,9 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
             ? options.filesAfterMatch
             : requeued && options.filesAfterRequeue
               ? options.filesAfterRequeue
-              : listed),
+              : approved && options.filesAfterApprove
+                ? options.filesAfterApprove
+                : listed),
       })
     }
     if (url.includes('/api/languages')) {
@@ -840,6 +847,7 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         : jsonResponse({ approved: true, replacing: true })
     }
     if (/\/api\/queue\/\d+\/approve/.test(url)) {
+      approved = true
       return options.approve
         ? jsonResponse(options.approve.body, options.approve.status ?? 200)
         : jsonResponse({ approved: true })
@@ -907,6 +915,97 @@ describe('donor page states, tracks and explicit approval', () => {
       const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
       expect(call).toBeTruthy()
       expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
+      })
+    })
+  })
+
+  it('sends the force override end-to-end when Start without waiting is ticked', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      settings: settingsBody('manual', true),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    const force = await within(row).findByRole('checkbox', { name: 'Start without waiting' })
+    expect(force).not.toBeChecked()
+
+    await user.click(force)
+    expect(force).toBeChecked()
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
+        force_ignore_tag_filter: true,
+      })
+    })
+  })
+
+  it('offers no force checkbox while the setting is off and sends no key', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile], settings: settingsBody('manual', false) })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    expect(
+      within(row).queryByRole('checkbox', { name: 'Start without waiting' }),
+    ).not.toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/7/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
+      })
+    })
+  })
+
+  it('spends the one-job force tick, so a re-approved row sends no key', async () => {
+    const extractingFile = {
+      ...readyFile,
+      candidate: {
+        ...readyCandidate,
+        status: 'extracting',
+        state: 'approved',
+        state_reason: 'Approved; the extraction worker is acting on it.',
+        tracks: [],
+      },
+    }
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      filesAfterApprove: [extractingFile],
+      filesAfterRequeue: [readyFile],
+      settings: settingsBody('manual', true),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await user.click(await within(row).findByRole('checkbox', { name: 'Start without waiting' }))
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    // The approval moves the row on; returning it to review brings the approve
+    // controls back on the very same row, with no tick carried over.
+    await user.click(await within(row).findByRole('button', { name: 'Return to review' }))
+    const force = await within(row).findByRole('checkbox', { name: 'Start without waiting' })
+    expect(force).not.toBeChecked()
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const approvals = calls(fetchMock, '/api/queue/7/approve', 'POST')
+      expect(approvals).toHaveLength(2)
+      expect(JSON.parse(String((approvals[1]?.[1] as RequestInit | undefined)?.body))).toEqual({
         tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
       })
     })

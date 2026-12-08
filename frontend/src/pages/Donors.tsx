@@ -27,6 +27,7 @@ import {
   useLibrarySearch,
   useMatchQueueItem,
   useRejectQueueItem,
+  useSettings,
   useWatchFiles,
 } from '../lib/hooks'
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
@@ -713,6 +714,7 @@ function DonorRow({
   file,
   assignments,
   approveError,
+  forceAllowed,
   onApprove,
   onReject,
   onDismiss,
@@ -732,7 +734,9 @@ function DonorRow({
   assignments: Record<number, string>
   /** The refusal the server sent back for this row's approval, verbatim. */
   approveError: Error | null
-  onApprove: (id: number, tracks: ApproveQueueTrack[]) => void
+  /** `security.options.allow_force_tag_override`: offer "start without waiting". */
+  forceAllowed: boolean
+  onApprove: (id: number, tracks: ApproveQueueTrack[], forceIgnoreTagFilter: boolean) => void
   onReject: (id: number) => void
   onDismiss: (id: number) => void
   onIdentify: (id: number, kind?: string) => Promise<QueueIdentifyResponse>
@@ -784,7 +788,11 @@ function DonorRow({
   const upgradeHeadingRef = useRef<HTMLHeadingElement>(null)
   const [requeueError, setRequeueError] = useState<string | null>(null)
   const [requeueing, setRequeueing] = useState(false)
+  // Defaults unchecked and lives on the row, so each Approve starts from "no
+  // override" unless the operator asks for it on this row.
+  const [forceIgnoreTagFilter, setForceIgnoreTagFilter] = useState(false)
   const blockHintId = useId()
+  const forceId = useId()
 
   useEffect(() => {
     if (upgradeTrack) upgradeHeadingRef.current?.focus()
@@ -898,7 +906,11 @@ function DonorRow({
           language_confirmed: assigned !== undefined || track.language === '',
         }
       }),
+      forceIgnoreTagFilter,
     )
+    // The override is "for this one job": a row that comes back to review must
+    // not silently resend it on the next click, so the tick is spent here.
+    setForceIgnoreTagFilter(false)
   }
 
   /** The language the preview and the confirm use for one donor track. */
@@ -1389,6 +1401,26 @@ function DonorRow({
                 {rejecting ? 'Rejecting…' : 'Reject'}
               </Button>
             )}
+            {showsApprove(state) && forceAllowed && (
+              <div className="flex max-w-sm items-start gap-2 text-left text-xs">
+                <input
+                  id={forceId}
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-accent-500"
+                  checked={forceIgnoreTagFilter}
+                  onChange={(event) => setForceIgnoreTagFilter(event.target.checked)}
+                  aria-describedby={`${forceId}-help`}
+                />
+                <div>
+                  <label htmlFor={forceId} className="font-medium text-zinc-300">
+                    Start without waiting
+                  </label>
+                  <p id={`${forceId}-help`} className="mt-0.5 text-zinc-500">
+                    Bypass the tag filter for this one job; it queues now and is never re-held.
+                  </p>
+                </div>
+              </div>
+            )}
             {showsApprove(state) && (
               <Button
                 variant="primary"
@@ -1478,6 +1510,12 @@ export function DonorsPage() {
     return entries
   }, [debouncedAssignments])
   const files = useWatchFiles(assignmentList)
+  const settings = useSettings()
+  // The server gates the override on this setting too; the checkbox exists only
+  // where a tick would actually be recorded, so the UI never promises a bypass
+  // the approval would silently drop.
+  const forceAllowed =
+    settings.data?.settings['security.options']?.allow_force_tag_override === true
   const queryClient = useQueryClient()
   const approve = useApproveQueueItem()
   const reject = useRejectQueueItem()
@@ -1568,7 +1606,10 @@ export function DonorsPage() {
               approveError={
                 approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
               }
-              onApprove={(id, tracks) => approve.mutate({ id, tracks })}
+              forceAllowed={forceAllowed}
+              onApprove={(id, tracks, forceIgnoreTagFilter) =>
+                approve.mutate({ id, tracks, forceIgnoreTagFilter })
+              }
               onAssign={(streamIndex, language) => {
                 if (candidate) assignLanguage(candidate.id, streamIndex, language)
               }}

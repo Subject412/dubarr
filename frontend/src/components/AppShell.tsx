@@ -169,13 +169,22 @@ export function AppShell() {
                     {/* #338: the submenu is four labelled blocks, in the same
                         order as the content headings. A group heading is a
                         label, never a link. */}
-                    {SETTINGS_GROUPS.map((group) => {
+                    {SETTINGS_GROUPS.map((group, index) => {
                       const children =
                         item.children?.filter((child) => child.group === group.key) ?? []
                       if (children.length === 0) return null
                       return (
-                        <li key={group.key}>
-                          <p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        <li
+                          key={group.key}
+                          className={cn(index > 0 && 'border-t border-ink-800 pt-2')}
+                        >
+                          {/* #466: the group title is a label, not an item — a
+                              heavier, lighter tone with no bottom padding, and
+                              a rule before every block after the first. */}
+                          <p
+                            data-settings-group={group.key}
+                            className="px-3 pb-0 text-[10px] font-semibold uppercase tracking-wider text-zinc-300"
+                          >
                             {group.title}
                           </p>
                           <ul className="space-y-0.5">
@@ -186,7 +195,7 @@ export function AppShell() {
                                   replace={onSettings}
                                   aria-current={activeSection === child.section ? 'page' : undefined}
                                   className={cn(
-                                    'block rounded-md px-3 py-1.5 text-xs transition-colors',
+                                    'block rounded-md px-3 py-1 text-xs transition-colors',
                                     activeSection === child.section
                                       ? 'bg-accent-500/10 text-accent-400'
                                       : 'text-zinc-500 hover:bg-ink-800 hover:text-zinc-100',
@@ -300,11 +309,14 @@ export function AppShell() {
           >
             {/* #338: the same four group labels separate the chips. They are
                 non-link labels — the row must stay one scrollable line. */}
-            {SETTINGS_GROUPS.map((group) => (
+            {SETTINGS_GROUPS.map((group, index) => (
               <Fragment key={group.key}>
                 <span
                   data-settings-group={group.key}
-                  className="whitespace-nowrap px-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+                  className={cn(
+                    'whitespace-nowrap py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-300',
+                    index > 0 ? 'border-l border-ink-700 pl-2 pr-1' : 'px-1',
+                  )}
                 >
                   {group.title}
                 </span>

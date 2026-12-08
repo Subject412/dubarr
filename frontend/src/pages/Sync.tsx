@@ -926,6 +926,9 @@ function JobInspector({
     data.status === 'completed'
   const canRerun = data.status === 'failed' && !rerunning
   const startRequested = data.requested || requested
+  // A queue-origin job is automatic, and the manual source filter would hide
+  // it (#339): its link opens the unfiltered mux tab instead.
+  const historyHref = data.origin_queue_id ? '/history?tab=muxes' : '/history?source=manual'
 
   const actions: ReactNode[] = []
   if (data.status === 'queued') {
@@ -966,7 +969,7 @@ function JobInspector({
     actions.push(
       <Link
         key="history"
-        to="/history?source=manual"
+        to={historyHref}
         data-testid="sync-detail-history"
         className="text-[11px] text-accent-400 hover:underline"
       >
@@ -1304,8 +1307,16 @@ export function SyncPage() {
   // job stays here with its reason.
   const jobs = useActiveSyncJobs()
   const items = (jobs.data?.items ?? []).slice(0, 5)
-  const total = jobs.data?.total ?? items.length
-  const more = Math.max(0, total - items.length)
+  // The badge may only count a list the server actually sent (#339): before
+  // the first read, or after a failed one, there is no total to claim.
+  const listData = jobs.data
+  const total = listData?.total ?? 0
+  const more = listData ? Math.max(0, total - items.length) : 0
+  // An automatic-origin job is absent from the manual mux filter, so a single
+  // such row in the list means the unfiltered mux tab is the honest link.
+  const historyHref = (listData?.items ?? []).some((job) => job.origin_queue_id)
+    ? '/history?tab=muxes'
+    : '/history?source=manual'
   // A selection the active list no longer carries (a job that just finished)
   // keeps its detail: that is the deep link's contract, not a stale filter.
   const activeId = selectedId ?? items[0]?.id ?? null
@@ -1359,6 +1370,12 @@ export function SyncPage() {
 
   const openBench = (id: number, opener: HTMLButtonElement) => {
     benchOpenerRef.current = opener
+    // A failed queue read leaves no item to open, so the row's second click is
+    // the retry rather than another inert press (#339).
+    if (benchId === id && queue.isError) {
+      void queue.refetch()
+      return
+    }
     setBenchId(id)
   }
 
@@ -1397,10 +1414,11 @@ export function SyncPage() {
       <PageHeader
         title="Sync Studio"
         description="The Studio is the manual experiment surface: run one analysis against one vault track and read the checkpoints yourself. Day-to-day work lives in the Donor Queue and the Mux Queue, where a ready job is started."
-        status={{
-          label: `${total} active`,
-          tone: total > 0 ? 'accent' : 'neutral',
-        }}
+        status={
+          listData
+            ? { label: `${total} active`, tone: total > 0 ? 'accent' : 'neutral' }
+            : undefined
+        }
         primaryAction={
           <Button
             variant="secondary"
@@ -1413,6 +1431,10 @@ export function SyncPage() {
         }
         menu={{ label: 'More actions', items: menuItems }}
       />
+
+      {/* The list's failure is page-level, not the Jobs card's (#339): the
+          operator on Settings still needs to see why the count is missing. */}
+      {jobs.error && <Alert>Could not load sync jobs: {jobs.error.message}</Alert>}
 
       <div className="flex items-center gap-1" role="tablist" aria-label="Sync Studio views">
         {tabs.map((entry) => (
@@ -1480,7 +1502,6 @@ export function SyncPage() {
 
           <Card title="Active jobs" description="Newest first; five at a time.">
             {jobs.isLoading && <Spinner label="Loading sync jobs" />}
-            {jobs.error && <Alert>Could not load sync jobs: {jobs.error.message}</Alert>}
             {(start.error ?? cancel.error) && (
               <Alert>Could not update the job: {(start.error ?? cancel.error)?.message}</Alert>
             )}
@@ -1515,7 +1536,7 @@ export function SyncPage() {
               {more > 0 && (
                 <p data-testid="sync-more-active" className="mt-2 text-[11px] text-zinc-500">
                   {more} more active ·{' '}
-                  <Link to="/history?source=manual" className="text-accent-400 hover:underline">
+                  <Link to={historyHref} className="text-accent-400 hover:underline">
                     History
                   </Link>
                 </p>
@@ -1535,6 +1556,21 @@ export function SyncPage() {
             />
           )}
         </>
+      )}
+
+      {/* A failed queue read is why "Open bench" did nothing: say so, and make
+          the retry explicit as well as reachable by pressing the row again. */}
+      {benchId !== null && queue.error && (
+        <Alert>
+          <div data-testid="sync-bench-error" className="flex flex-wrap items-center gap-2">
+            <span className="text-xs">
+              Could not load the bench for job #{benchId}: {queue.error.message}
+            </span>
+            <Button size="sm" variant="secondary" onClick={() => void queue.refetch()}>
+              Retry
+            </Button>
+          </div>
+        </Alert>
       )}
 
       {benchItem && (

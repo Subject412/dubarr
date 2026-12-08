@@ -45,6 +45,7 @@ function mockArrFetch({
   testStatus = 200,
   listError = 'arr settings are not configured',
   testBody,
+  failTestFor,
   roots = libraryRootsResponse({ radarr: {}, sonarr: {} }),
 }: {
   instances?: ArrInstance[]
@@ -53,6 +54,8 @@ function mockArrFetch({
   testStatus?: number
   listError?: string
   testBody?: unknown
+  /** Fail only this product's test; the other card still tests clean. */
+  failTestFor?: ArrInstance['kind']
   roots?: ReturnType<typeof libraryRootsResponse>
 } = {}) {
   const state = {
@@ -111,10 +114,12 @@ function mockArrFetch({
     }
     const test = /\/api\/settings\/arr\/(radarr|sonarr)\/test$/.exec(url)
     if (test && method === 'POST') {
-      if (testStatus !== 200) {
+      const kind = test[1] as ArrInstance['kind']
+      const fails = failTestFor === undefined ? testStatus !== 200 : failTestFor === kind
+      if (fails) {
         return jsonResponse(testBody ?? { error: 'arr settings are not configured' }, testStatus)
       }
-      return jsonResponse({ ok: true, kind: test[1] })
+      return jsonResponse({ ok: true, kind })
     }
     if (url.endsWith('/api/library/roots') && method === 'GET') {
       return jsonResponse(state.roots)
@@ -390,6 +395,55 @@ describe('first-run wizard arr step (optional)', () => {
     expect(screen.getByRole('heading', { name: 'Radarr & Sonarr' })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Ready to go' })).toBeNull()
     expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+  })
+
+  it('keeps an earlier save when a later connection fails', async () => {
+    const fetchMock = mockArrFetch({
+      testStatus: 502,
+      failTestFor: 'sonarr',
+      testBody: {
+        error: 'timed out reaching sonarr',
+        class: 'timeout',
+        host: 'sonarr.local',
+        port: '8989',
+      },
+    })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://radarr.local:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+    const sonarr = await sonarrCard()
+    await user.type(sonarr.getByLabelText('Base URL'), 'http://sonarr.local:8989')
+    await user.type(sonarr.getByLabelText('API Key'), 'efgh5678-secret')
+
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await sonarr.findByRole('alert')).toHaveTextContent('timed out reaching sonarr')
+    // The later failure stops Continue: the step stays put.
+    expect(screen.getByRole('heading', { name: 'Radarr & Sonarr' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Ready to go' })).toBeNull()
+    // The earlier card's save already landed, and it is not rolled back.
+    const radarrSaves = putsTo(fetchMock, '/api/settings/arr/radarr')
+    expect(radarrSaves).toHaveLength(1)
+    expect(JSON.parse(String(radarrSaves[0][1]?.body))).toEqual({
+      base_url: 'http://radarr.local:7878',
+      api_key: 'abcd1234-secret',
+      enabled: true,
+    })
+    // The failing card is never written, and nothing is retried after it.
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+    const calls = fetchMock.mock.calls
+    const sonarrTestIndex = calls.findIndex(
+      ([input, init]) =>
+        String(input) === '/api/settings/arr/sonarr/test' && isMethod(init, 'POST'),
+    )
+    expect(sonarrTestIndex).toBeGreaterThanOrEqual(0)
+    const retried = calls
+      .slice(sonarrTestIndex + 1)
+      .filter(([, init]) => isMethod(init, 'POST') || isMethod(init, 'PUT'))
+    expect(retried).toHaveLength(0)
   })
 
   it('blocks a URL without a key before testing or saving', async () => {

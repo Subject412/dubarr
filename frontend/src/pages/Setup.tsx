@@ -184,7 +184,9 @@ export function SetupPage() {
       // Resolves immediately when nothing was typed; a real save rejection is
       // already rendered on the offending card.
       await arrSaveDrafts.current?.()
-      setStep(4)
+      // Advance only from the step the save started on: a late resolution must
+      // not move a step the operator already left.
+      setStep((current) => (current === 3 ? 4 : current))
     } catch {
       // Stay on step 3; the card names the field or the failure.
     } finally {
@@ -460,7 +462,12 @@ export function SetupPage() {
               </div>
               <ArrConnectionsPanel onSaveDraftsReady={registerArrSave} />
               <div className="flex justify-between">
-                <Button type="button" variant="ghost" onClick={() => setStep(2)}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setStep(2)}
+                  disabled={arrSaving}
+                >
                   Back
                 </Button>
                 <div className="flex gap-2">
@@ -553,7 +560,7 @@ export function SetupPage() {
                 Still unset: {unsetParts.join(', ')}. You can finish these under Settings.
               </p>
             )}
-            <Button type="button" variant="ghost" size="sm" onClick={skipSetup}>
+            <Button type="button" variant="ghost" size="sm" onClick={skipSetup} disabled={arrSaving}>
               Set up later
             </Button>
           </div>

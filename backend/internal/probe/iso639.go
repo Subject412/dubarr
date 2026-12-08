@@ -14,10 +14,26 @@ import (
 //
 // aliases holds alternate spellings: the ISO 639-2/T code when it differs
 // from /B, plus common English/self-language names.
+//
+// iso3 is the ISO 639-3 code when it differs from iso2B; empty means "same as
+// /B" (see [langEntry.iso3Code]). It is display/search metadata only: ISO2B is
+// still what muxing and MKV tagging write.
 type langEntry struct {
 	name    string
 	iso2B   string
+	iso3    string
 	aliases []string
+}
+
+// iso3Code is the terminological ISO 639-3 code shown to the operator. Rows
+// where ISO 639-3 and ISO 639-2/B differ (German: deu vs ger) set iso3
+// explicitly; every other row derives it from /B, which is also what keeps
+// Gujarati correct (its alias gud is not its 639-3 code, guj is).
+func (e langEntry) iso3Code() string {
+	if e.iso3 != "" {
+		return e.iso3
+	}
+	return e.iso2B
 }
 
 // iso639Table is keyed by ISO 639-1 code.
@@ -29,22 +45,22 @@ var iso639Table = map[string]langEntry{
 	"be": {name: "belarusian", iso2B: "bel"},
 	"bg": {name: "bulgarian", iso2B: "bul"},
 	"bn": {name: "bengali", iso2B: "ben"},
-	"bo": {name: "tibetan", iso2B: "tib", aliases: []string{"bod"}},
+	"bo": {name: "tibetan", iso2B: "tib", iso3: "bod", aliases: []string{"bod"}},
 	"bs": {name: "bosnian", iso2B: "bos"},
 	"ca": {name: "catalan", iso2B: "cat"},
-	"cs": {name: "czech", iso2B: "cze", aliases: []string{"ces"}},
-	"cy": {name: "welsh", iso2B: "wel", aliases: []string{"cym"}},
+	"cs": {name: "czech", iso2B: "cze", iso3: "ces", aliases: []string{"ces"}},
+	"cy": {name: "welsh", iso2B: "wel", iso3: "cym", aliases: []string{"cym"}},
 	"da": {name: "danish", iso2B: "dan"},
-	"de": {name: "german", iso2B: "ger", aliases: []string{"deu", "deutsch"}},
-	"el": {name: "greek", iso2B: "gre", aliases: []string{"ell", "modern greek"}},
+	"de": {name: "german", iso2B: "ger", iso3: "deu", aliases: []string{"deu", "deutsch"}},
+	"el": {name: "greek", iso2B: "gre", iso3: "ell", aliases: []string{"ell", "modern greek"}},
 	"en": {name: "english", iso2B: "eng"},
 	"eo": {name: "esperanto", iso2B: "epo"},
 	"es": {name: "spanish", iso2B: "spa", aliases: []string{"castilian"}},
 	"et": {name: "estonian", iso2B: "est"},
-	"eu": {name: "basque", iso2B: "baq", aliases: []string{"eus"}},
-	"fa": {name: "persian", iso2B: "per", aliases: []string{"fas", "farsi"}},
+	"eu": {name: "basque", iso2B: "baq", iso3: "eus", aliases: []string{"eus"}},
+	"fa": {name: "persian", iso2B: "per", iso3: "fas", aliases: []string{"fas", "farsi"}},
 	"fi": {name: "finnish", iso2B: "fin"},
-	"fr": {name: "french", iso2B: "fre", aliases: []string{"fra", "francais"}},
+	"fr": {name: "french", iso2B: "fre", iso3: "fra", aliases: []string{"fra", "francais"}},
 	"ga": {name: "irish", iso2B: "gle"},
 	"gl": {name: "galician", iso2B: "glg"},
 	"gu": {name: "gujarati", iso2B: "guj", aliases: []string{"gud"}},
@@ -52,12 +68,12 @@ var iso639Table = map[string]langEntry{
 	"hi": {name: "hindi", iso2B: "hin"},
 	"hr": {name: "croatian", iso2B: "hrv"},
 	"hu": {name: "hungarian", iso2B: "hun", aliases: []string{"magyar"}},
-	"hy": {name: "armenian", iso2B: "arm", aliases: []string{"hye"}},
+	"hy": {name: "armenian", iso2B: "arm", iso3: "hye", aliases: []string{"hye"}},
 	"id": {name: "indonesian", iso2B: "ind"},
-	"is": {name: "icelandic", iso2B: "ice", aliases: []string{"isl"}},
+	"is": {name: "icelandic", iso2B: "ice", iso3: "isl", aliases: []string{"isl"}},
 	"it": {name: "italian", iso2B: "ita"},
 	"ja": {name: "japanese", iso2B: "jpn"},
-	"ka": {name: "georgian", iso2B: "geo", aliases: []string{"kat"}},
+	"ka": {name: "georgian", iso2B: "geo", iso3: "kat", aliases: []string{"kat"}},
 	"kk": {name: "kazakh", iso2B: "kaz"},
 	"km": {name: "khmer", iso2B: "khm"},
 	"kn": {name: "kannada", iso2B: "kan"},
@@ -66,24 +82,24 @@ var iso639Table = map[string]langEntry{
 	"lo": {name: "lao", iso2B: "lao"},
 	"lt": {name: "lithuanian", iso2B: "lit"},
 	"lv": {name: "latvian", iso2B: "lav"},
-	"mk": {name: "macedonian", iso2B: "mac", aliases: []string{"mkd"}},
+	"mk": {name: "macedonian", iso2B: "mac", iso3: "mkd", aliases: []string{"mkd"}},
 	"ml": {name: "malayalam", iso2B: "mal"},
 	"mn": {name: "mongolian", iso2B: "mon"},
 	"mr": {name: "marathi", iso2B: "mar"},
-	"ms": {name: "malay", iso2B: "may", aliases: []string{"msa"}},
-	"my": {name: "burmese", iso2B: "bur", aliases: []string{"mya"}},
+	"ms": {name: "malay", iso2B: "may", iso3: "msa", aliases: []string{"msa"}},
+	"my": {name: "burmese", iso2B: "bur", iso3: "mya", aliases: []string{"mya"}},
 	"ne": {name: "nepali", iso2B: "nep"},
-	"nl": {name: "dutch", iso2B: "dut", aliases: []string{"nld", "flemish"}},
+	"nl": {name: "dutch", iso2B: "dut", iso3: "nld", aliases: []string{"nld", "flemish"}},
 	"no": {name: "norwegian", iso2B: "nor"},
 	"pa": {name: "punjabi", iso2B: "pan"},
 	"pl": {name: "polish", iso2B: "pol"},
 	"pt": {name: "portuguese", iso2B: "por", aliases: []string{"brazilian portuguese"}},
-	"ro": {name: "romanian", iso2B: "rum", aliases: []string{"ron"}},
+	"ro": {name: "romanian", iso2B: "rum", iso3: "ron", aliases: []string{"ron"}},
 	"ru": {name: "russian", iso2B: "rus"},
 	"si": {name: "sinhala", iso2B: "sin"},
-	"sk": {name: "slovak", iso2B: "slo", aliases: []string{"slk"}},
+	"sk": {name: "slovak", iso2B: "slo", iso3: "slk", aliases: []string{"slk"}},
 	"sl": {name: "slovenian", iso2B: "slv"},
-	"sq": {name: "albanian", iso2B: "alb", aliases: []string{"sqi"}},
+	"sq": {name: "albanian", iso2B: "alb", iso3: "sqi", aliases: []string{"sqi"}},
 	"sr": {name: "serbian", iso2B: "srp"},
 	"sv": {name: "swedish", iso2B: "swe"},
 	"sw": {name: "swahili", iso2B: "swa"},
@@ -96,7 +112,7 @@ var iso639Table = map[string]langEntry{
 	"ur": {name: "urdu", iso2B: "urd"},
 	"uz": {name: "uzbek", iso2B: "uzb"},
 	"vi": {name: "vietnamese", iso2B: "vie"},
-	"zh": {name: "chinese", iso2B: "chi", aliases: []string{"zho", "mandarin"}},
+	"zh": {name: "chinese", iso2B: "chi", iso3: "zho", aliases: []string{"zho", "mandarin"}},
 }
 
 // undTokens are treated as "undetermined" rather than as a real language.
@@ -131,10 +147,17 @@ func init() {
 
 // Language is one language Dubarr can accept and store. Code is the canonical
 // ISO 639-1 code ("pl"), ISO2B the bibliographic ISO 639-2/B code Matroska
-// carries ("pol"), and Name the English display name ("Polish").
+// carries ("pol"), ISO3 the terminological ISO 639-3 code the UI displays
+// ("pol", or "deu" where it differs from /B), and Name the English display
+// name ("Polish").
+//
+// ISO3 is display/search metadata only: ISO2B remains the code muxing and MKV
+// tagging write, and both are omitted from JSON because the API DTO is the
+// wire shape.
 type Language struct {
 	Code  string `json:"code"`
 	ISO2B string `json:"-"`
+	ISO3  string `json:"-"`
 	Name  string `json:"name"`
 }
 
@@ -161,7 +184,7 @@ func ParseLanguage(raw string) (Language, bool) {
 		return Language{}, false
 	}
 	entry := iso639Table[iso1]
-	return Language{Code: iso1, ISO2B: entry.iso2B, Name: displayName(entry.name)}, true
+	return Language{Code: iso1, ISO2B: entry.iso2B, ISO3: entry.iso3Code(), Name: displayName(entry.name)}, true
 }
 
 // LegacyToken reduces an already-stored language value to the raw token a
@@ -187,7 +210,7 @@ func LegacyToken(raw string) (string, bool) {
 func Languages() []Language {
 	out := make([]Language, 0, len(iso639Table))
 	for iso1, entry := range iso639Table {
-		out = append(out, Language{Code: iso1, ISO2B: entry.iso2B, Name: displayName(entry.name)})
+		out = append(out, Language{Code: iso1, ISO2B: entry.iso2B, ISO3: entry.iso3Code(), Name: displayName(entry.name)})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {

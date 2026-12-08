@@ -489,6 +489,14 @@ describe('languages policy (three groups, one card)', () => {
     expect(within(card).getByLabelText('Add target language')).toBeInTheDocument()
     expect(within(card).getByLabelText('Add reference language')).toBeInTheDocument()
 
+    // Placeholders advertise the ISO 639-3 codes the vocabulary now suggests.
+    expect(within(card).getByLabelText('Add donor language')).toHaveAttribute('placeholder', 'pol')
+    expect(within(card).getByLabelText('Add target language')).toHaveAttribute('placeholder', 'pol')
+    expect(within(card).getByLabelText('Add reference language')).toHaveAttribute(
+      'placeholder',
+      'eng',
+    )
+
     // The retired labels are unreachable.
     expect(within(card).queryByText('Target import languages')).toBeNull()
     expect(within(card).queryByText('Extra reference languages')).toBeNull()
@@ -577,16 +585,26 @@ describe('languages policy (three groups, one card)', () => {
     expect(savedPolicy(fetchMock).reference_languages).toEqual(['en', 'org', 'all'])
   })
 
-  it('renders friendly labels for stored tokens', async () => {
+  it('renders the token itself and moves its explanation into a tooltip', async () => {
+    const user = userEvent.setup()
     mockLanguagesFetch({ ...storedPolicy, reference_languages: ['org', 'all'] })
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
 
     // Scoped to the Reference editor: all three groups can show the shared
-    // `org` label, and only the reference group may carry `all`.
+    // `org` chip, and only the reference group may carry `all`.
     const reference = editorFor('Add reference language')
-    expect(within(reference).getByText('org — original language from *arr')).toBeInTheDocument()
-    expect(within(reference).getByText('all — any shared language')).toBeInTheDocument()
+    expect(within(reference).getByText('org')).toBeInTheDocument()
+    expect(within(reference).getByText('all')).toBeInTheDocument()
+    expect(within(reference).queryByText('org — original language from *arr')).toBeNull()
+
+    const tip = within(reference).getByRole('button', { name: 'About org tokens' })
+    await user.hover(tip)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('original language from *arr')
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    // The chip still removes the value.
+    expect(within(reference).getByRole('button', { name: 'Remove org' })).toBeInTheDocument()
   })
 
   it('saves prefer_original_language=false when the toggle is switched off', async () => {
@@ -1514,8 +1532,8 @@ describe('audio transcode rules', () => {
   /** The language vocabulary the rule's combobox reads. */
   const AUDIO_LANGUAGES = {
     languages: [
-      { code: 'en', name: 'English' },
-      { code: 'pl', name: 'Polish' },
+      { code: 'en', iso3: 'eng', iso2b: 'eng', name: 'English' },
+      { code: 'pl', iso3: 'pol', iso2b: 'pol', name: 'Polish' },
     ],
   }
 
@@ -1616,9 +1634,9 @@ describe('audio transcode rules', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add rule' }))
     await user.click(screen.getByLabelText('Rule 1 language code'))
-    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
 
-    expect(screen.getByLabelText('Rule 1 language code')).toHaveValue('Polish (pl)')
+    expect(screen.getByLabelText('Rule 1 language code')).toHaveValue('Polish (pol)')
     await user.click(screen.getByLabelText('Save Audio transcoding'))
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
@@ -1637,7 +1655,7 @@ describe('audio transcode rules', () => {
     await user.click(screen.getByRole('button', { name: 'Add rule' }))
     const language = () => screen.getByLabelText('Rule 1 language code')
     await user.click(language())
-    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
     await user.click(language())
     await user.click(await screen.findByRole('option', { name: 'Any language' }))
 
@@ -2028,6 +2046,11 @@ describe('setup wizard language help', () => {
     mockWizardFetch()
     renderWithProviders(<SetupPage />, { route: '/setup' })
     const user = await reachLanguagesStep()
+
+    // Placeholders advertise the ISO 639-3 codes the vocabulary suggests.
+    expect(screen.getByLabelText('Add donor language')).toHaveAttribute('placeholder', 'pol')
+    expect(screen.getByLabelText('Add target language')).toHaveAttribute('placeholder', 'pol')
+    expect(screen.getByLabelText('Add reference language')).toHaveAttribute('placeholder', 'eng')
 
     // The shipped default already lists org in all three groups, so offering it
     // as a chip would be dead weight; the other token stays one click away.

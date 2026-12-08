@@ -13,8 +13,10 @@ import (
 
 type languagesEnvelope struct {
 	Languages []struct {
-		Code string `json:"code"`
-		Name string `json:"name"`
+		Code  string `json:"code"`
+		ISO3  string `json:"iso3"`
+		ISO2B string `json:"iso2b"`
+		Name  string `json:"name"`
 	} `json:"languages"`
 }
 
@@ -41,15 +43,21 @@ func TestLanguagesReturnsTheVocabulary(t *testing.T) {
 	}) {
 		t.Error("languages are not sorted by display name")
 	}
-	byCode := make(map[string]string, len(env.Languages))
+	byCode := make(map[string]struct{ iso3, iso2b, name string }, len(env.Languages))
 	for _, lang := range env.Languages {
 		if _, dup := byCode[lang.Code]; dup {
 			t.Errorf("language %q appears twice", lang.Code)
 		}
-		byCode[lang.Code] = lang.Name
+		if len(lang.ISO3) != 3 {
+			t.Errorf("language %q iso3 = %q, want a 3-letter code", lang.Code, lang.ISO3)
+		}
+		byCode[lang.Code] = struct{ iso3, iso2b, name string }{lang.ISO3, lang.ISO2B, lang.Name}
 	}
-	if byCode["pl"] != "Polish" {
-		t.Errorf("pl = %q, want Polish", byCode["pl"])
+	if got := byCode["pl"]; got.name != "Polish" || got.iso3 != "pol" || got.iso2b != "pol" {
+		t.Errorf("pl = %+v, want Polish/pol/pol", got)
+	}
+	if got := byCode["de"]; got.iso3 != "deu" || got.iso2b != "ger" {
+		t.Errorf("de = %+v, want deu/ger (display vs mux code)", got)
 	}
 	for _, absent := range []string{"zz", "zzz", "tlh", "und"} {
 		if _, ok := byCode[absent]; ok {

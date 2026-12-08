@@ -350,7 +350,7 @@ export function SetupPage() {
                 inputLabel="Add donor language"
                 values={languages.donor_languages}
                 onChange={(donor_languages) => setLanguages({ ...languages, donor_languages })}
-                placeholder="pl"
+                placeholder="pol"
                 help={settingsHelp('languages.policy', 'donor_languages')}
                 presets={ORIGINAL_TOKEN_PRESETS}
               />
@@ -359,7 +359,7 @@ export function SetupPage() {
                 inputLabel="Add target language"
                 values={languages.target_languages}
                 onChange={(target_languages) => setLanguages({ ...languages, target_languages })}
-                placeholder="pl"
+                placeholder="pol"
                 help={settingsHelp('languages.policy', 'target_languages')}
                 presets={ORIGINAL_TOKEN_PRESETS}
               />
@@ -370,7 +370,7 @@ export function SetupPage() {
                 onChange={(reference_languages) =>
                   setLanguages({ ...languages, reference_languages })
                 }
-                placeholder="en"
+                placeholder="eng"
                 help={settingsHelp('languages.policy', 'reference_languages')}
                 presets={REFERENCE_TOKEN_PRESETS}
               />

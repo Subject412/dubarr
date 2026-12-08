@@ -13,7 +13,7 @@ import type { LanguageOption } from '../lib/api'
 import { cn } from '../lib/cn'
 import { useLanguages } from '../lib/hooks'
 
-const ANY_LANGUAGE: LanguageOption = { code: '', name: 'Any language' }
+const ANY_LANGUAGE: LanguageOption = { code: '', iso3: '', iso2b: '', name: 'Any language' }
 const NO_LANGUAGES: LanguageOption[] = []
 
 const GAP = 4
@@ -46,7 +46,7 @@ type Position = {
 }
 
 function optionLabel(option: LanguageOption): string {
-  return option.code === '' ? option.name : `${option.name} (${option.code})`
+  return option.code === '' ? option.name : `${option.name} (${option.iso3})`
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -106,6 +106,10 @@ function measurePosition(input: HTMLInputElement): Position {
  * selected language, and the list is the full vocabulary rather than whatever
  * languages the current row happens to carry.
  *
+ * Each row reads `Name (iso3)` and the search matches the display name, the
+ * ISO 639-1 code and both 3-letter codes (639-3 and 639-2/B), but choosing an
+ * option still stores the canonical two-letter `code`.
+ *
  * The list is portalled to `document.body` and fixed-positioned to the input,
  * so a card's `overflow-hidden` or a scrolling table cannot clip it.
  */
@@ -141,6 +145,8 @@ export function LanguageCombobox({
       (option) =>
         needle === '' ||
         option.code.toLowerCase().includes(needle) ||
+        option.iso3.toLowerCase().includes(needle) ||
+        option.iso2b.toLowerCase().includes(needle) ||
         option.name.toLowerCase().includes(needle),
     )
     if (!allowClear) return matches

@@ -809,7 +809,7 @@ export function SettingsPage() {
                   inputLabel="Add donor language"
                   values={draft.donor_languages ?? []}
                   onChange={(donor_languages) => update({ donor_languages })}
-                  placeholder="pl"
+                  placeholder="pol"
                   help={settingsHelp('languages.policy', 'donor_languages')}
                   presets={ORIGINAL_TOKEN_PRESETS}
                 />
@@ -818,7 +818,7 @@ export function SettingsPage() {
                   inputLabel="Add target language"
                   values={draft.target_languages ?? []}
                   onChange={(target_languages) => update({ target_languages })}
-                  placeholder="pl"
+                  placeholder="pol"
                   help={settingsHelp('languages.policy', 'target_languages')}
                   presets={ORIGINAL_TOKEN_PRESETS}
                 />
@@ -827,7 +827,7 @@ export function SettingsPage() {
                   inputLabel="Add reference language"
                   values={draft.reference_languages ?? []}
                   onChange={(reference_languages) => update({ reference_languages })}
-                  placeholder="en"
+                  placeholder="eng"
                   help={settingsHelp('languages.policy', 'reference_languages')}
                   presets={REFERENCE_TOKEN_PRESETS}
                 />

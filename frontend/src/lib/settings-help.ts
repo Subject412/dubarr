@@ -37,7 +37,7 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
   },
   'languages.policy': {
     donor_languages:
-      'Donor languages: what Dubarr may ever take from a donor file. A track whose language is outside this set is never extracted, whatever the filename says. `org` is the arr-reported Original Language. Two-letter ISO 639-1 codes (pl), three-letter 639-2 codes (pol) and language names (Polish) are all accepted and stored as the two-letter code. Target and Reference languages must be a subset of this list.',
+      'Donor languages: what Dubarr may ever take from a donor file. A track whose language is outside this set is never extracted, whatever the filename says. `org` is the arr-reported Original Language. Two-letter ISO 639-1 codes (pl), three-letter ISO 639-2/3 codes (pol, deu, ger) and language names (Polish) are all accepted and stored as the two-letter code. Target and Reference languages must be a subset of this list.',
     target_languages:
       'Target languages: what must be added to a Target when it lacks that language. It is muxed from the donor only when the Target does not already have it. `org` is the arr-reported Original Language. Must be a subset of Donor languages, so add a language here only after it is in Donor languages.',
     reference_languages:

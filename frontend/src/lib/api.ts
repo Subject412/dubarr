@@ -1665,6 +1665,12 @@ export type SyncJob = {
    * manual `ready_for_review` job it means Publishing is in flight.
    */
   publish_requested_at?: string
+  /**
+   * The stored session override this job ran with (#340); absent when it ran
+   * with the saved settings. `fields` names every leaf that differed from
+   * automatic at creation, so the report renders it after a settings change.
+   */
+  config_override?: SyncConfigOverride
   created_at?: string
   updated_at?: string
 }
@@ -1956,9 +1962,42 @@ export type HistoryQuery = {
   series_id?: number
 }
 
+/**
+ * The two settings sections a Studio session may override (#340). Everything
+ * else — the tag gate, transcode rules, mux output and process mode — is mux
+ * policy that only the Settings page may change.
+ */
+export type SyncConfigOverrideKey = 'sync.strategy' | 'sync.defaults'
+
+/** The whole validated section a create sends for one overridden key. */
+export type SyncConfigOverrideDraft = Partial<
+  Record<SyncConfigOverrideKey, SyncStrategy | SyncDefaults>
+>
+
+/**
+ * The stored session override on a job (#340): the whole frozen sections plus
+ * the leaf field paths that differed from automatic at creation time. The
+ * fields list is the report's record, so it survives a later settings change.
+ */
+export type SyncConfigOverride = {
+  sections: Partial<Record<SyncConfigOverrideKey, SyncStrategy | SyncDefaults>>
+  fields: string[]
+}
+
 export type CreateSyncJobBody = {
   vault_track_id: number
   target_library_cache_id: number
+  /**
+   * Ask the new job to start its analysis now (#340). A Studio job still parks
+   * after analysis and waits for Publish; this only skips the start button.
+   */
+  start?: boolean
+  /**
+   * This session's analysis override (#340). Only `sync.strategy` and
+   * `sync.defaults` are accepted; a section equal to the automatic one is
+   * dropped server-side, and neither is ever written to saved settings.
+   */
+  config_override?: SyncConfigOverrideDraft
 }
 
 /** The list read: one public status, or the capped active set (#339). */

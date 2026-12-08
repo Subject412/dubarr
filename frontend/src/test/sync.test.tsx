@@ -187,6 +187,8 @@ describe('sync studio', () => {
       expect(JSON.parse(String(post?.[1]?.body))).toEqual({
         vault_track_id: 11,
         target_library_cache_id: 7,
+        // #340: a Studio create starts its own analysis; the job parks after it.
+        start: true,
       })
     })
   })
@@ -325,6 +327,8 @@ describe('sync studio', () => {
       expect(JSON.parse(String(post?.[1]?.body))).toEqual({
         vault_track_id: 11,
         target_library_cache_id: 7,
+        // #340: a Studio create starts its own analysis; the job parks after it.
+        start: true,
       })
     })
   })
@@ -2107,5 +2111,270 @@ describe('trimmed dub past the film (#240)', () => {
     expect(await screen.findByTestId('verdict-badge')).toBeInTheDocument()
     expect(screen.queryByTestId('sync-trimmed')).toBeNull()
     expect(screen.queryByText(/trimmed/)).toBeNull()
+  })
+})
+
+describe('Studio session overrides (#340)', () => {
+  const savedSyncSettings = {
+    settings: {
+      'sync.strategy': {
+        preset: 'maximum_accuracy',
+        techniques: [
+          {
+            id: 'waveform',
+            enabled: true,
+            when: 'always',
+            min_confidence: 0.1,
+            min_match_z: 5,
+            z_gate: true,
+          },
+          {
+            id: 'mfcc',
+            enabled: true,
+            when: 'below_confidence',
+            min_confidence: 0.15,
+            min_match_z: 0,
+            z_gate: false,
+          },
+        ],
+        piecewise: {
+          enabled: true,
+          step_sec: 45,
+          window_sec: 60,
+          split_penalty_ms: 250,
+          min_segment_sec: 120,
+          max_segments: 12,
+        },
+      },
+      'sync.defaults': {
+        max_offset_sec: 180,
+        checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
+        checkpoint_window_sec: 150,
+        preview_positions_pct: [10, 25, 50, 75, 90],
+        preview_window_sec: 60,
+        parallel_checkpoints: 2,
+        analysis_source: 'windows',
+        lowpass_filter: 'current',
+      },
+      'mux.options': { output_mode: 'replace', process_mode: 'manual' },
+      'audio.options': { rules: [] },
+      'target.tag_filter': {
+        required_filename_tags: ['PL'],
+        tag_match_mode: 'ANY',
+        tag_case_sensitive: false,
+        excluded_filename_tags: [],
+        enforce_tag_filter: true,
+        source_mode: 'filename',
+        required_arr_tags: [],
+        excluded_arr_tags: [],
+        root_folder_paths: [],
+      },
+    },
+  }
+
+  type StubOptions = {
+    settings?: unknown
+    created?: SyncJob
+    createResponse?: Response
+  }
+
+  /** The Studio with saved settings, a mutable POST, and no queue reads. */
+  function stubOverrides(options: StubOptions = {}) {
+    const created = options.created ?? makeJob({ id: 9, status: 'queued', report: undefined })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/vault')) return jsonResponse({ items: vaultItems })
+      if (url.includes('/api/imports/search-library')) return jsonResponse({ items: libraryItems })
+      if (url.includes('/api/settings') && isMethod(init, 'GET')) {
+        return jsonResponse(options.settings ?? savedSyncSettings)
+      }
+      if (isJobListRequest(url) && isMethod(init, 'POST')) {
+        return options.createResponse ?? jsonResponse(created, 201)
+      }
+      if (isJobListRequest(url)) return jsonResponse({ items: [] })
+      if (url.endsWith(`/api/sync/jobs/${created.id}`)) return jsonResponse(created)
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  function postedBody(fetchMock: ReturnType<typeof stubOverrides>) {
+    const post = fetchMock.mock.calls.find(
+      ([input, init]) => isJobListRequest(String(input)) && isMethod(init, 'POST'),
+    )
+    expect(post).toBeTruthy()
+    return JSON.parse(String(post?.[1]?.body)) as Record<string, unknown>
+  }
+
+  it('shows the automatic values with no chip until something is edited', async () => {
+    const user = userEvent.setup()
+    stubOverrides()
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+
+    expect(await screen.findByTestId('sync-effective-preset')).toHaveTextContent(
+      'Maximum accuracy',
+    )
+    expect(screen.getByTestId('sync-effective-checkpoints')).toHaveTextContent(
+      '10, 25, 40, 55, 70, 85 %',
+    )
+    const techniques = screen.getByTestId('sync-effective-techniques')
+    expect(techniques).toHaveTextContent('Waveform')
+    expect(techniques).toHaveTextContent('MFCC')
+    expect(screen.getByTestId('sync-analysis-source')).toHaveValue('windows')
+    expect(screen.queryByTestId('sync-diff-strategy')).toBeNull()
+    expect(screen.queryByTestId('sync-diff-piecewise')).toBeNull()
+    expect(screen.queryByTestId('sync-diff-positions')).toBeNull()
+    expect(screen.queryByTestId('sync-diff-analysis_source')).toBeNull()
+    expect(screen.getByTestId('sync-reset-all')).toBeDisabled()
+  })
+
+  it('chips an edited preset, resets one field, and resets all', async () => {
+    const user = userEvent.setup()
+    stubOverrides()
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+    await screen.findByTestId('sync-effective-preset')
+
+    await user.click(screen.getByTestId('sync-preset-fast'))
+    expect(screen.getByTestId('sync-effective-preset')).toHaveTextContent('Fast')
+    // Fast changes the list, disables segmentation and moves the checkpoints.
+    expect(screen.getByTestId('sync-diff-strategy')).toHaveTextContent('differs from automatic')
+    expect(screen.getByTestId('sync-diff-piecewise')).toBeInTheDocument()
+    expect(screen.getByTestId('sync-diff-positions')).toHaveTextContent('differs from automatic')
+    expect(screen.getByTestId('sync-effective-checkpoints')).toHaveTextContent('15, 50, 85 %')
+
+    // Reset the list only: the piecewise and positions edits survive.
+    await user.click(screen.getByRole('button', { name: 'Reset strategy' }))
+    expect(screen.queryByTestId('sync-diff-strategy')).toBeNull()
+    expect(screen.getByTestId('sync-diff-piecewise')).toBeInTheDocument()
+    expect(screen.getByTestId('sync-diff-positions')).toBeInTheDocument()
+
+    await user.click(screen.getByTestId('sync-reset-all'))
+    expect(screen.queryByTestId('sync-diff-piecewise')).toBeNull()
+    expect(screen.queryByTestId('sync-diff-positions')).toBeNull()
+    expect(screen.getByTestId('sync-effective-checkpoints')).toHaveTextContent(
+      '10, 25, 40, 55, 70, 85 %',
+    )
+    expect(screen.getByTestId('sync-reset-all')).toBeDisabled()
+  })
+
+  it('sends start:true with the effective override, then keeps the draft without a PUT', async () => {
+    const user = userEvent.setup()
+    const fetchMock = stubOverrides()
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+    await screen.findByTestId('sync-effective-preset')
+    await user.click(screen.getByTestId('sync-preset-fast'))
+    await user.selectOptions(screen.getByTestId('sync-analysis-source'), 'full')
+
+    await user.click(screen.getByRole('tab', { name: 'Jobs' }))
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-7'))
+    await user.click(screen.getByTestId('sync-execute'))
+
+    await waitFor(() => expect(postedBody(fetchMock)).toBeTruthy())
+    const body = postedBody(fetchMock)
+    expect(body.start).toBe(true)
+    expect(body.vault_track_id).toBe(11)
+    expect(body.target_library_cache_id).toBe(7)
+    const override = body.config_override as Record<string, Record<string, unknown>>
+    expect(override['sync.strategy'].preset).toBe('fast')
+    expect(override['sync.strategy'].techniques).toHaveLength(1)
+    expect((override['sync.strategy'].piecewise as { enabled: boolean }).enabled).toBe(false)
+    expect(override['sync.defaults'].checkpoint_positions_pct).toEqual([15, 50, 85])
+    expect(override['sync.defaults'].analysis_source).toBe('full')
+
+    // No settings write ever happens; the created job does not mutate the cache.
+    expect(
+      fetchMock.mock.calls.some(([, init]) => isMethod(init as RequestInit, 'PUT')),
+    ).toBe(false)
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+    expect(screen.getByTestId('sync-diff-strategy')).toBeInTheDocument()
+  })
+
+  it('has no override in the create body when nothing was edited', async () => {
+    const user = userEvent.setup()
+    const fetchMock = stubOverrides()
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await screen.findByText(/Vault is empty|#11/)
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-7'))
+    await user.click(screen.getByTestId('sync-execute'))
+
+    await waitFor(() => expect(postedBody(fetchMock)).toBeTruthy())
+    expect(postedBody(fetchMock)).toEqual({
+      vault_track_id: 11,
+      target_library_cache_id: 7,
+      start: true,
+    })
+  })
+
+  it('names the refused field when the API rejects an override', async () => {
+    const user = userEvent.setup()
+    stubOverrides({
+      createResponse: jsonResponse(
+        { error: 'config_override: "sync.defaults": analysis_source is not valid' },
+        400,
+      ),
+    })
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await screen.findByText(/Vault is empty|#11/)
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-7'))
+    await user.click(screen.getByTestId('sync-execute'))
+
+    expect(
+      await screen.findByText(/Could not create the job: config_override: "sync.defaults"/),
+    ).toBeInTheDocument()
+    // Nothing was selected: the job the server refused is not a job.
+    expect(screen.queryByTestId('sync-status')).toBeNull()
+  })
+
+  it('renders the stored override fields and values in Advanced', async () => {
+    const job = makeJob({
+      id: 95,
+      config_override: {
+        sections: {
+          'sync.defaults': {
+            ...savedSyncSettings.settings['sync.defaults'],
+            checkpoint_positions_pct: [15, 50, 85],
+            analysis_source: 'full',
+          },
+        },
+        fields: ['sync.defaults.analysis_source', 'sync.defaults.checkpoint_positions_pct'],
+      },
+    })
+    stubJob(job)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await openAdvanced()
+    expect(await screen.findByTestId('sync-override')).toBeInTheDocument()
+    expect(
+      screen.getByTestId('sync-override-field-sync.defaults.analysis_source'),
+    ).toHaveTextContent('Analysis source Full')
+    expect(
+      screen.getByTestId('sync-override-field-sync.defaults.checkpoint_positions_pct'),
+    ).toHaveTextContent('Checkpoint positions 3 positions')
+    expect(screen.queryByTestId('sync-override-none')).toBeNull()
+  })
+
+  it('says a job ran with the automatic configuration when it stored no override', async () => {
+    stubJob(makeJob({ id: 96 }))
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await openAdvanced()
+    expect(await screen.findByTestId('sync-override-none')).toHaveTextContent(
+      'Ran with the automatic configuration.',
+    )
   })
 })

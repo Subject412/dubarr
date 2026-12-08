@@ -7,6 +7,9 @@ import type {
   MuxQueueItem,
   SyncAttempt,
   SyncCheckpoint,
+  SyncConfigOverride,
+  SyncConfigOverrideDraft,
+  SyncDefaults,
   SyncFit,
   SyncJob,
   SyncJobStatus,
@@ -23,6 +26,7 @@ import {
   useLibrarySearch,
   useMuxQueue,
   usePublishSyncJob,
+  useSettings,
   useStartMux,
   useSyncJob,
   useVault,
@@ -32,8 +36,18 @@ import { Alert, Badge, Button, Card, InfoTip, Input, PageHeader, Spinner } from 
 import { CheckpointChart } from '../components/CheckpointChart'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { MuxBenchDrawer, type BenchFeedback } from '../components/MuxBenchDrawer'
+import { DEFAULT_SETTINGS } from '../lib/defaults'
 import { helpIdFor } from '../lib/help-id'
-import { presetLabel } from '../lib/strategy'
+import { formatSettingValue, settingsFieldLabel } from '../lib/settings-diff'
+import {
+  PRESET_NAMES,
+  PRESET_PIECEWISE,
+  PRESET_POSITIONS_PCT,
+  PRESET_TECHNIQUES,
+  presetChoiceLabel,
+  presetLabel,
+} from '../lib/strategy'
+import type { PresetName } from '../lib/strategy'
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
 
@@ -1238,6 +1252,8 @@ function JobInspector({
                 </div>
               )}
             </dl>
+
+            <SessionOverrideReport override={data.config_override} />
           </div>
         </Disclosure>
       </div>
@@ -1303,7 +1319,317 @@ function JobInspector({
   )
 }
 
-function ExecutePanel({ onCreated }: { onCreated: (job: SyncJob) => void }) {
+/** One edited field's chip, with the Reset that restores its automatic value. */
+function SessionDiffChip({
+  field,
+  label,
+  onReset,
+}: {
+  field: string
+  label: string
+  onReset: () => void
+}) {
+  return (
+    <span
+      data-testid={`sync-diff-${field}`}
+      className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300"
+    >
+      differs from automatic
+      <button
+        type="button"
+        onClick={onReset}
+        aria-label={`Reset ${label}`}
+        className="underline decoration-amber-500/60 underline-offset-2 hover:text-amber-200"
+      >
+        Reset
+      </button>
+    </span>
+  )
+}
+
+/**
+ * The Settings tab (#340): this session's analysis overrides for the next
+ * Execute or Re-run. It only ever reads saved settings — a create carries the
+ * draft override, and nothing here PUTs a section. Everything that shapes the
+ * mux (tag gate, transcode rules, output and process mode) is shown, not
+ * edited: those are safety policy, and a link opens their card.
+ */
+function SessionSettings({
+  settings,
+  loading,
+  error,
+  effective,
+  automatic,
+  onPreset,
+  onPiecewise,
+  onAnalysisSource,
+  onReset,
+  onResetAll,
+}: {
+  settings: Record<string, unknown> | undefined
+  loading: boolean
+  error: Error | null
+  effective: SessionEffective
+  automatic: { strategy: SyncStrategy; defaults: SyncDefaults }
+  onPreset: (name: PresetName) => void
+  onPiecewise: (enabled: boolean) => void
+  onAnalysisSource: (source: 'windows' | 'full') => void
+  onReset: (field: 'strategy' | 'piecewise' | 'positions' | 'analysis_source') => void
+  onResetAll: () => void
+}) {
+  const tagFilter =
+    (settings?.['target.tag_filter'] as typeof DEFAULT_SETTINGS['target.tag_filter'] | undefined) ??
+    DEFAULT_SETTINGS['target.tag_filter']
+  const audio =
+    (settings?.['audio.options'] as typeof DEFAULT_SETTINGS['audio.options'] | undefined) ??
+    DEFAULT_SETTINGS['audio.options']
+  const mux =
+    (settings?.['mux.options'] as typeof DEFAULT_SETTINGS['mux.options'] | undefined) ??
+    DEFAULT_SETTINGS['mux.options']
+
+  const strategyDiffers = !sameValue(
+    effective.strategy.techniques,
+    automatic.strategy.techniques,
+  )
+  const piecewiseDiffers = !sameValue(effective.strategy.piecewise, automatic.strategy.piecewise)
+  const positionsDiffers = !sameValue(
+    effective.positions,
+    automatic.defaults.checkpoint_positions_pct,
+  )
+  const sourceDiffers =
+    effective.analysisSource !== (automatic.defaults.analysis_source ?? 'windows')
+  const anyDiffers = strategyDiffers || piecewiseDiffers || positionsDiffers || sourceDiffers
+  const piecewiseEnabled = effective.strategy.piecewise?.enabled ?? false
+  const shownPreset = effectivePreset(effective.strategy)
+
+  return (
+    <Card
+      title="Session settings"
+      description="Overrides for this Studio session only. The next Execute or Re-run sends them with the job; saved settings are never changed."
+    >
+      <div data-testid="sync-session-settings" className="space-y-5">
+        {error && <Alert>Could not load the saved sync settings: {error.message}</Alert>}
+        {loading && <Spinner label="Loading saved sync settings" />}
+        {!loading && !error && (
+          <>
+            <p className="text-xs text-zinc-500">
+              An overridden section is frozen whole at creation, and the job's report names only the
+              fields that differ from the automatic configuration.
+            </p>
+
+            <section className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-zinc-200">Strategy</span>
+                {strategyDiffers && (
+                  <SessionDiffChip
+                    field="strategy"
+                    label="strategy"
+                    onReset={() => onReset('strategy')}
+                  />
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {PRESET_NAMES.map((name) => (
+                  <Button
+                    key={name}
+                    size="sm"
+                    variant={shownPreset === name ? 'primary' : 'secondary'}
+                    aria-pressed={shownPreset === name}
+                    data-testid={`sync-preset-${name}`}
+                    onClick={() => onPreset(name)}
+                  >
+                    {presetChoiceLabel(name)}
+                  </Button>
+                ))}
+              </div>
+              <p className="text-xs text-zinc-400">
+                Effective preset:{' '}
+                <span data-testid="sync-effective-preset" className="text-zinc-200">
+                  {presetLabel(shownPreset)}
+                </span>
+              </p>
+              <ul
+                data-testid="sync-effective-techniques"
+                className="space-y-0.5 text-xs text-zinc-400"
+              >
+                {effective.strategy.techniques.map((step, index) => (
+                  <li key={`${step.id}-${index}`}>
+                    {techniqueLabel(step.id)}
+                    {step.enabled ? '' : ' (off)'} · {whenLabel(step.when)}
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <section className="flex flex-wrap items-center gap-2 text-sm text-zinc-300">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="sync-piecewise-toggle"
+                  aria-label="Segment the film (piecewise)"
+                  checked={piecewiseEnabled}
+                  onChange={(event) => onPiecewise(event.target.checked)}
+                  className="h-4 w-4 rounded border-ink-600 bg-ink-950 text-accent-500 focus:ring-accent-500"
+                />
+                Segment the film (piecewise)
+              </label>
+              {piecewiseDiffers && (
+                <SessionDiffChip
+                  field="piecewise"
+                  label="piecewise"
+                  onReset={() => onReset('piecewise')}
+                />
+              )}
+            </section>
+
+            <section className="flex flex-wrap items-center gap-2 text-sm text-zinc-300">
+              <span>
+                Checkpoints:{' '}
+                <span data-testid="sync-effective-checkpoints" className="text-zinc-200">
+                  {effective.positions.join(', ')} %
+                </span>
+              </span>
+              {positionsDiffers && (
+                <SessionDiffChip
+                  field="positions"
+                  label="checkpoints"
+                  onReset={() => onReset('positions')}
+                />
+              )}
+            </section>
+
+            <section className="flex flex-wrap items-center gap-2 text-sm text-zinc-300">
+              <label className="inline-flex items-center gap-2">
+                Analysis source
+                <select
+                  aria-label="Analysis source"
+                  data-testid="sync-analysis-source"
+                  className="rounded-lg border border-ink-700 bg-ink-950/70 px-3 py-1.5 text-sm text-zinc-100 focus:border-accent-500 focus:outline-none"
+                  value={effective.analysisSource}
+                  onChange={(event) =>
+                    onAnalysisSource(event.target.value === 'full' ? 'full' : 'windows')
+                  }
+                >
+                  <option value="windows">Windows</option>
+                  <option value="full">Full</option>
+                </select>
+              </label>
+              {sourceDiffers && (
+                <SessionDiffChip
+                  field="analysis_source"
+                  label="analysis source"
+                  onReset={() => onReset('analysis_source')}
+                />
+              )}
+            </section>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-800 pt-3">
+              <p data-testid="sync-session-readonly" className="text-xs text-zinc-500">
+                Tag gate: {tagFilter.enforce_tag_filter ? 'enforced' : 'not enforced'} ·{' '}
+                {tagFilter.required_filename_tags.length} required filename tag
+                {tagFilter.required_filename_tags.length === 1 ? '' : 's'} · Transcode rules:{' '}
+                {audio.rules.length} rule{audio.rules.length === 1 ? '' : 's'} · Output:{' '}
+                {mux.output_mode === 'separate' ? 'mux output folder' : 'replace the target'} ·
+                Process:{' '}
+                {mux.process_mode === 'manual' ? 'manual (park for Publish)' : 'automatic'}
+              </p>
+              <div className="flex flex-wrap gap-3 text-xs">
+                <Link
+                  to="/settings?section=target.tag_filter"
+                  data-testid="sync-link-tag-gate"
+                  className="text-accent-400 hover:underline"
+                >
+                  Tag gate settings
+                </Link>
+                <Link
+                  to="/settings?section=audio.options"
+                  data-testid="sync-link-transcode"
+                  className="text-accent-400 hover:underline"
+                >
+                  Transcode rules
+                </Link>
+                <Link
+                  to="/settings?section=mux.options"
+                  data-testid="sync-link-mux"
+                  className="text-accent-400 hover:underline"
+                >
+                  Mux options
+                </Link>
+              </div>
+            </div>
+
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="sync-reset-all"
+              disabled={!anyDiffers}
+              onClick={onResetAll}
+            >
+              Reset all overrides
+            </Button>
+          </>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+/**
+ * The report's record of a stored session override (#340): every leaf that
+ * differed at creation, with the value it ran with. A job with no override says
+ * so plainly rather than leaving Advanced silent.
+ */
+function SessionOverrideReport({ override }: { override?: SyncConfigOverride }) {
+  if (!override || override.fields.length === 0) {
+    return (
+      <p data-testid="sync-override-none" className="text-xs text-zinc-500">
+        Ran with the automatic configuration.
+      </p>
+    )
+  }
+  return (
+    <div data-testid="sync-override" className="space-y-1">
+      <p className="text-[11px] uppercase tracking-wider text-zinc-500">Session override</p>
+      <p className="text-xs text-zinc-500">
+        Ran with a session override; these fields differed from the automatic settings at creation.
+      </p>
+      <ul className="space-y-0.5 text-xs text-zinc-300">
+        {override.fields.map((field) => {
+          const segments = field.split('.')
+          const key = `${segments[0]}.${segments[1]}` as keyof typeof override.sections
+          const path = segments.slice(2).join('.')
+          const value = segments
+            .slice(2)
+            .reduce<unknown>(
+              (current, segment) =>
+                current && typeof current === 'object'
+                  ? (current as Record<string, unknown>)[segment]
+                  : undefined,
+              override.sections[key],
+            )
+          return (
+            <li key={field} data-testid={`sync-override-field-${field}`}>
+              <span className="text-zinc-400">
+                {settingsFieldLabel(key, path)}
+              </span>{' '}
+              <span className="text-zinc-200">
+                {formatSettingValue(value, { section: key, path })}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+function ExecutePanel({
+  onCreated,
+  override,
+}: {
+  onCreated: (job: SyncJob) => void
+  override: SyncConfigOverrideDraft | undefined
+}) {
   const vault = useVault()
   const [vaultTrackId, setVaultTrackId] = useState<number | null>(null)
   const [libraryQuery, setLibraryQuery] = useState('')
@@ -1316,10 +1642,13 @@ function ExecutePanel({ onCreated }: { onCreated: (job: SyncJob) => void }) {
 
   const execute = () => {
     if (vaultTrackId == null || libraryTarget == null) return
-    create.mutate(
-      { vault_track_id: vaultTrackId, target_library_cache_id: libraryTarget.id },
-      { onSuccess: onCreated },
-    )
+    const body = {
+      vault_track_id: vaultTrackId,
+      target_library_cache_id: libraryTarget.id,
+      start: true,
+      ...(override ? { config_override: override } : {}),
+    }
+    create.mutate(body, { onSuccess: onCreated })
   }
 
   return (
@@ -1435,6 +1764,150 @@ function hintLocalLine(local: HintLocal): string {
 
 type PageTab = 'jobs' | 'settings'
 
+/**
+ * One Studio session's analysis edits (#340). A key that is absent means "use
+ * the automatic value"; the draft is never persisted and never changes a saved
+ * setting. The two sections are the only overridable ones — the mux-time knobs
+ * stay on the Settings page.
+ */
+type SessionEdits = {
+  strategy?: SyncStrategy
+  checkpointPositions?: number[]
+  analysisSource?: SyncDefaults['analysis_source']
+}
+
+/** The two overridable sections as the session would actually run them. */
+type SessionEffective = {
+  strategy: SyncStrategy
+  defaults: SyncDefaults
+  positions: number[]
+  analysisSource: 'windows' | 'full'
+}
+
+/**
+ * Deep equality for JSON-shaped values, with arrays compared element-wise. The
+ * settings diff module keeps its own private copy; importing it would mean
+ * editing that module, and this is the only comparison the Studio needs.
+ */
+function sameValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return false
+    return left.length === right.length && left.every((item, i) => sameValue(item, right[i]))
+  }
+  if (typeof left === 'object' && left !== null && typeof right === 'object' && right !== null) {
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)])
+    for (const key of keys) {
+      if (!sameValue((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key])) {
+        return false
+      }
+    }
+    return true
+  }
+  return false
+}
+
+/** The saved sync sections a job runs with when the session edits nothing. */
+function automaticSyncSections(settings: Record<string, unknown> | undefined): {
+  strategy: SyncStrategy
+  defaults: SyncDefaults
+} {
+  return {
+    strategy:
+      (settings?.['sync.strategy'] as SyncStrategy | undefined) ??
+      DEFAULT_SETTINGS['sync.strategy'],
+    defaults:
+      (settings?.['sync.defaults'] as SyncDefaults | undefined) ??
+      DEFAULT_SETTINGS['sync.defaults'],
+  }
+}
+
+/** The automatic sections with this session's edits layered on top. */
+function effectiveSyncSections(
+  automatic: { strategy: SyncStrategy; defaults: SyncDefaults },
+  edits: SessionEdits,
+): SessionEffective {
+  const strategy = edits.strategy ?? automatic.strategy
+  const positions = edits.checkpointPositions ?? automatic.defaults.checkpoint_positions_pct
+  const analysisSource = edits.analysisSource ?? automatic.defaults.analysis_source ?? 'windows'
+  return {
+    strategy,
+    // The whole section, never a subset: the server validates and stores it
+    // whole, and strict-decodes an omitted field as its default.
+    defaults: {
+      ...automatic.defaults,
+      checkpoint_positions_pct: positions,
+      analysis_source: analysisSource,
+    },
+    positions,
+    analysisSource,
+  }
+}
+
+/** Which editable fields differ, and the body section each belongs to. */
+function sessionOverride(
+  effective: SessionEffective,
+  automatic: { strategy: SyncStrategy; defaults: SyncDefaults },
+): SyncConfigOverrideDraft | undefined {
+  const strategyChanged =
+    !sameValue(effective.strategy.techniques, automatic.strategy.techniques) ||
+    !sameValue(effective.strategy.piecewise, automatic.strategy.piecewise)
+  const defaultsChanged =
+    !sameValue(effective.positions, automatic.defaults.checkpoint_positions_pct) ||
+    effective.analysisSource !== (automatic.defaults.analysis_source ?? 'windows')
+  if (!strategyChanged && !defaultsChanged) return undefined
+  const body: SyncConfigOverrideDraft = {}
+  if (strategyChanged) body['sync.strategy'] = effective.strategy
+  if (defaultsChanged) body['sync.defaults'] = effective.defaults
+  return body
+}
+
+/**
+ * The name this section actually is, not the label it was given. The server
+ * derives `custom` from the whole section, so a piecewise edit that outlives a
+ * preset reset must not leave the button claiming the starting point.
+ */
+function effectivePreset(strategy: SyncStrategy): string {
+  const preset = strategy.preset
+  if (preset !== 'fast' && preset !== 'balanced' && preset !== 'maximum_accuracy') return preset
+  const canonical = {
+    techniques: PRESET_TECHNIQUES[preset](),
+    piecewise: PRESET_PIECEWISE[preset](),
+  }
+  return sameValue(strategy.techniques, canonical.techniques) &&
+    sameValue(strategy.piecewise, canonical.piecewise)
+    ? preset
+    : 'custom'
+}
+
+/** The automatic value of a field, for a per-field Reset. */
+function resetSessionField(
+  field: 'strategy' | 'piecewise' | 'positions' | 'analysis_source',
+  effective: SessionEffective,
+  automatic: { strategy: SyncStrategy; defaults: SyncDefaults },
+): SessionEdits {
+  switch (field) {
+    case 'strategy':
+      // Keep any piecewise edit: Reset on the list must not withdraw it.
+      return {
+        strategy: {
+          ...effective.strategy,
+          preset: automatic.strategy.preset,
+          techniques: automatic.strategy.techniques,
+        },
+      }
+    case 'piecewise':
+      return {
+        strategy: { ...effective.strategy, piecewise: automatic.strategy.piecewise },
+      }
+    case 'positions':
+      return { checkpointPositions: [...automatic.defaults.checkpoint_positions_pct] }
+    case 'analysis_source':
+      return { analysisSource: automatic.defaults.analysis_source ?? 'windows' }
+  }
+}
+
+
 export function SyncPage() {
   const navigate = useNavigate()
   // A bench marker links here as `/sync?job=<id>` (#253, P4). The query names
@@ -1475,6 +1948,47 @@ export function SyncPage() {
   const start = useStartMux()
   const cancel = useCancelSyncJob()
   const create = useCreateSyncJob()
+  // #340: the saved sync sections are read only while the Settings tab is
+  // open. Once cached, the draft stays usable from Jobs; nothing here writes.
+  const settings = useSettings(tab === 'settings')
+  const [edits, setEdits] = useState<SessionEdits>({})
+  const automatic = automaticSyncSections(settings.data?.settings)
+  const effective = effectiveSyncSections(automatic, edits)
+  const override = sessionOverride(effective, automatic)
+  const applyPreset = (name: PresetName) => {
+    setEdits((current) => ({
+      ...current,
+      // The preset's whole section, so the stored name cannot disagree with
+      // the list and block it was pressed for.
+      strategy: {
+        preset: name,
+        techniques: PRESET_TECHNIQUES[name](),
+        piecewise: PRESET_PIECEWISE[name](),
+      },
+      // Fast and Balanced move the checkpoint count too; Maximum accuracy
+      // leaves the positions alone.
+      ...(PRESET_POSITIONS_PCT[name]
+        ? { checkpointPositions: [...PRESET_POSITIONS_PCT[name]] }
+        : {}),
+    }))
+  }
+  const applyPiecewise = (enabled: boolean) => {
+    setEdits((current) => ({
+      ...current,
+      strategy: {
+        ...effective.strategy,
+        // A section whose block differs from every preset is `custom`; the
+        // server derives the same name from the whole section.
+        preset: 'custom',
+        piecewise: { ...effective.strategy.piecewise, enabled },
+      },
+    }))
+  }
+  const resetField = (field: 'strategy' | 'piecewise' | 'positions' | 'analysis_source') =>
+    setEdits((current) => ({
+      ...current,
+      ...resetSessionField(field, effective, automatic),
+    }))
   // A start is a durable request: the row keeps its state until the worker
   // claims it, so the click is remembered for the seconds before the refetch.
   const [requested, setRequested] = useState<ReadonlySet<number>>(new Set())
@@ -1543,10 +2057,13 @@ export function SyncPage() {
     })
 
   const rerun = (job: SyncJob) => {
-    create.mutate(
-      { vault_track_id: job.vault_track_id, target_library_cache_id: job.target_library_cache_id },
-      { onSuccess: (created) => setSelectedId(created.id) },
-    )
+    const body = {
+      vault_track_id: job.vault_track_id,
+      target_library_cache_id: job.target_library_cache_id,
+      start: true,
+      ...(override ? { config_override: override } : {}),
+    }
+    create.mutate(body, { onSuccess: (created) => setSelectedId(created.id) })
   }
 
   // #337: the header link to the queue became the frame's one menu item, so the
@@ -1609,17 +2126,23 @@ export function SyncPage() {
       </div>
 
       {tab === 'settings' ? (
-        <Card
-          title="Session settings"
-          description="Per-job overrides for the next analysis land here (#340)."
-        >
-          <p className="text-sm text-zinc-500">
-            Until then the next job runs with the saved sync settings.
-          </p>
-        </Card>
+        <SessionSettings
+          settings={settings.data?.settings}
+          loading={settings.isLoading && !settings.data}
+          error={settings.error}
+          effective={effective}
+          automatic={automatic}
+          onPreset={applyPreset}
+          onPiecewise={applyPiecewise}
+          onAnalysisSource={(source) =>
+            setEdits((current) => ({ ...current, analysisSource: source }))
+          }
+          onReset={resetField}
+          onResetAll={() => setEdits({})}
+        />
       ) : (
         <>
-          <ExecutePanel onCreated={(job) => setSelectedId(job.id)} />
+          <ExecutePanel override={override} onCreated={(job) => setSelectedId(job.id)} />
 
           {Object.entries(feedback).map(([id, entry]) => (
             <Alert key={id} tone={entry.error ? 'warning' : 'info'}>

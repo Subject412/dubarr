@@ -1089,15 +1089,40 @@ func (q *queueFixture) seed(t *testing.T, status store.SyncJobStatus) int64 {
 	return q.seedGated(t, status, false)
 }
 
-// seedGated creates one job in status with the approval posture set, so a test
-// can model a Manual approval on a row the worker is about to see.
+// seedGated creates one manual-origin job in status with the approval posture
+// set, so a test can model a Manual approval on a row the worker is about to
+// see.
 func (q *queueFixture) seedGated(t *testing.T, status store.SyncJobStatus, gated bool) int64 {
+	return q.seedOrigin(t, status, gated, false)
+}
+
+// seedAutomatic creates one queue-origin job in status: its import_queue origin
+// is the approval that already meant "publish", so it keeps the whole-run
+// admission a manual (Studio) row lacks.
+func (q *queueFixture) seedAutomatic(t *testing.T, status store.SyncJobStatus) int64 {
+	return q.seedOrigin(t, status, false, true)
+}
+
+func (q *queueFixture) seedOrigin(t *testing.T, status store.SyncJobStatus, gated, automatic bool) int64 {
 	t.Helper()
+	var origin *int64
+	if automatic {
+		res, err := q.db.DB.Exec(`INSERT INTO import_queue
+			(source_file_path, filename, file_size, status)
+			VALUES (?, 'Queue.PL.mka', 1024, 'pending_approval')`,
+			filepath.Join(t.TempDir(), "Queue.PL.mka"))
+		if err != nil {
+			t.Fatalf("insert import queue: %v", err)
+		}
+		queueID, _ := res.LastInsertId()
+		origin = &queueID
+	}
 	rec, err := q.db.CreateSyncJob(context.Background(), store.SyncJobCreate{
 		VaultTrackID:         q.trackID,
 		TargetLibraryCacheID: q.libID,
 		TargetVideoPath:      filepath.Join(t.TempDir(), "Target.mkv"),
 		TargetLangISO2:       "pl",
+		OriginQueueID:        origin,
 		StartGated:           gated,
 	})
 	if err != nil {
@@ -1144,6 +1169,7 @@ type queuePayloadItem struct {
 	ReviewReason       string  `json:"review_reason"`
 	PreviewState       string  `json:"preview_state"`
 	Requested          bool    `json:"requested"`
+	Manual             bool    `json:"manual"`
 	UpdatedAt          string  `json:"updated_at"`
 }
 
@@ -1305,37 +1331,49 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 }
 
 // TestMuxQueueAdvertisesOnlyServableActions is test group 3: can_start is the
-// one derived admission, not a mode-only rule. In Manual every queued and ready
-// row offers Start; in Automatic an ungated queued or ready row is the worker's,
-// while a start-gated row keeps its click because the mode switch never
-// released it. can_dismiss is exactly an undismissed failed row.
+// one derived admission, not a mode-only rule. In Manual every queued row offers
+// Start and every queue-origin ready row does; a manual-origin ready row never
+// does, because its mux is the Studio's Publish. In Automatic an ungated
+// queue-origin queued or ready row is the worker's, while a start-gated row
+// keeps its click because the mode switch never released it. can_dismiss is
+// exactly an undismissed failed row.
 func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 	q := newQueueFixture(t)
-	ungated := map[store.SyncJobStatus]int64{}
-	for _, status := range []store.SyncJobStatus{
-		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobAnalyzing,
-		store.SyncJobReadyForReview, store.SyncJobMuxing, store.SyncJobFailed,
-	} {
-		ungated[status] = q.seed(t, status)
-	}
-	gatedQueued := q.seedGated(t, store.SyncJobQueued, true)
-	gatedReady := q.seedGated(t, store.SyncJobReadyForReview, true)
+	manualQueued := q.seed(t, store.SyncJobQueued)
+	manualReady := q.seed(t, store.SyncJobReadyForReview)
+	_ = q.seed(t, store.SyncJobHeld)
+	_ = q.seed(t, store.SyncJobAnalyzing)
+	_ = q.seed(t, store.SyncJobMuxing)
+	_ = q.seed(t, store.SyncJobFailed)
+	automaticQueued := q.seedAutomatic(t, store.SyncJobQueued)
+	automaticReady := q.seedAutomatic(t, store.SyncJobReadyForReview)
+	gatedAutomaticQueued := q.seedOrigin(t, store.SyncJobQueued, true, true)
+	gatedAutomaticReady := q.seedOrigin(t, store.SyncJobReadyForReview, true, true)
 
+	manualMode := map[int64]bool{
+		manualQueued:         true,
+		automaticQueued:      true,
+		automaticReady:       true,
+		gatedAutomaticQueued: true,
+		gatedAutomaticReady:  true,
+	}
 	for _, item := range getQueue(t, q.mux).Items {
-		wantStart := item.State == string(store.SyncJobReadyForReview) ||
-			item.State == string(store.SyncJobQueued)
-		wantDismiss := item.State == string(store.SyncJobFailed)
-		if item.CanStart != wantStart {
-			t.Errorf("Manual %s can_start = %v, want %v", item.State, item.CanStart, wantStart)
+		if item.CanStart != manualMode[item.ID] {
+			t.Errorf("Manual %s (%d) can_start = %v, want %v",
+				item.State, item.ID, item.CanStart, manualMode[item.ID])
 		}
-		if item.CanDismiss != wantDismiss {
-			t.Errorf("%s can_dismiss = %v, want %v", item.State, item.CanDismiss, wantDismiss)
+		if item.CanDismiss != (item.State == string(store.SyncJobFailed)) {
+			t.Errorf("%s can_dismiss = %v", item.State, item.CanDismiss)
 		}
 	}
+	if got := queueItemByID(t, q.mux, manualReady); !strings.Contains(got.StateReason, "Publish") {
+		t.Errorf("manual ready reason = %q, want it to point at Publish", got.StateReason)
+	}
 
-	// Automatic claims an ungated queued row and muxes an ungated ready row
-	// itself: neither offers Start. The start-gated rows were approved while
-	// Manual was on, so they keep Start in either mode.
+	// Automatic claims an ungated queue-origin queued row and muxes an ungated
+	// queue-origin ready row itself: neither offers Start. The start-gated rows
+	// were approved while Manual was on, so they keep Start in either mode. A
+	// manual-origin ready row still offers no Start.
 	raw, err := json.Marshal(settings.MuxOptions{
 		OutputMode:  settings.MuxOutputReplace,
 		ProcessMode: settings.MuxProcessAutomatic,
@@ -1347,21 +1385,28 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		t.Fatalf("set mux options: %v", err)
 	}
 	for _, item := range getQueue(t, q.mux).Items {
-		wantStart := item.ID == gatedQueued || item.ID == gatedReady
+		wantStart := item.ID == gatedAutomaticQueued || item.ID == gatedAutomaticReady
 		if item.CanStart != wantStart {
 			t.Errorf("Automatic %s (%d) can_start = %v, want %v",
 				item.State, item.ID, item.CanStart, wantStart)
 		}
 	}
 
-	if got := queueItemByID(t, q.mux, ungated[store.SyncJobReadyForReview]); !strings.Contains(got.StateReason, "worker's next pass") {
+	if got := queueItemByID(t, q.mux, automaticReady); !strings.Contains(got.StateReason, "worker's next pass") {
 		t.Errorf("Automatic ungated ready reason = %q, want the automatic sentence", got.StateReason)
 	}
-	if got := queueItemByID(t, q.mux, gatedReady); !strings.Contains(got.StateReason, "start the mux") {
+	if got := queueItemByID(t, q.mux, gatedAutomaticReady); !strings.Contains(got.StateReason, "start the mux") {
 		t.Errorf("Automatic gated ready reason = %q, want the start sentence", got.StateReason)
 	}
-	if got := queueItemByID(t, q.mux, gatedQueued); !strings.Contains(got.StateReason, "approved while Manual was on") {
+	if got := queueItemByID(t, q.mux, gatedAutomaticQueued); !strings.Contains(got.StateReason, "approved while Manual was on") {
 		t.Errorf("Automatic gated queued reason = %q, want the approval-posture sentence", got.StateReason)
+	}
+	if got := queueItemByID(t, q.mux, manualReady); !strings.Contains(got.StateReason, "Publish") {
+		t.Errorf("Automatic manual ready reason = %q, want the Publish sentence", got.StateReason)
+	}
+	if !queueItemByID(t, q.mux, manualReady).Manual || queueItemByID(t, q.mux, automaticReady).Manual {
+		t.Errorf("queue manual flags wrong: manual row %v, queue-origin row %v",
+			queueItemByID(t, q.mux, manualReady).Manual, queueItemByID(t, q.mux, automaticReady).Manual)
 	}
 }
 
@@ -1395,7 +1440,9 @@ func queueItemByID(t *testing.T, mux *http.ServeMux, id int64) queuePayloadItem 
 func TestMuxQueueReviewRowCarriesTheHandOff(t *testing.T) {
 	q := newQueueFixture(t)
 	review := q.seed(t, store.SyncJobNeedsReview)
-	ready := q.seed(t, store.SyncJobReadyForReview)
+	// A queue-origin ready row keeps its old shape; a manual one now points at
+	// Publish (TestMuxQueueAdvertisesOnlyServableActions covers that).
+	ready := q.seedAutomatic(t, store.SyncJobReadyForReview)
 
 	const report = `{"verdict":"unreliable","precision_ms":0.5,
 		"review_reason":"No tempo was measured.",
@@ -1495,12 +1542,14 @@ func TestQueueStateReasonReviewSentence(t *testing.T) {
 		{store.MuxQueueJob{Status: store.SyncJobQueued}, false, "Waiting to be analysed."},
 		{store.MuxQueueJob{Status: store.SyncJobQueued, StartGated: true}, false,
 			"Not started. This job was approved while Manual was on; start it when you are ready."},
-		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, true,
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview, OriginQueueID: 1}, true,
 			"Analysis is ready; start the mux when you want it."},
-		{store.MuxQueueJob{Status: store.SyncJobReadyForReview, StartGated: true}, false,
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview, OriginQueueID: 1, StartGated: true}, false,
 			"Analysis is ready; start the mux when you want it."},
-		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, false,
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview, OriginQueueID: 1}, false,
 			"Analysis is ready; it will be muxed on the worker's next pass."},
+		{store.MuxQueueJob{Status: store.SyncJobReadyForReview}, false,
+			"Analysis is ready. Publish it from the Studio when you want it."},
 		{store.MuxQueueJob{Status: store.SyncJobHeld}, true, "Waiting for the target to become eligible."},
 	} {
 		if got := queueStateReason(tc.job, tc.manual); got != tc.want {
@@ -1577,8 +1626,8 @@ func TestJobListPublicNeedsReview(t *testing.T) {
 // click still knows which is which.
 func TestMuxQueueRequestedMarker(t *testing.T) {
 	q := newQueueFixture(t)
-	asked := q.seed(t, store.SyncJobReadyForReview)
-	unasked := q.seed(t, store.SyncJobReadyForReview)
+	asked := q.seedAutomatic(t, store.SyncJobReadyForReview)
+	unasked := q.seedAutomatic(t, store.SyncJobReadyForReview)
 	queuedAsked := q.seed(t, store.SyncJobQueued)
 	queuedUnasked := q.seed(t, store.SyncJobQueued)
 	q.wireWorker(t)
@@ -1613,7 +1662,8 @@ func TestMuxQueueRequestedMarker(t *testing.T) {
 // when the worker is not wired.
 func TestRequestMuxRoute(t *testing.T) {
 	q := newQueueFixture(t)
-	ready := q.seed(t, store.SyncJobReadyForReview)
+	ready := q.seedAutomatic(t, store.SyncJobReadyForReview)
+	manualReady := q.seed(t, store.SyncJobReadyForReview)
 	queued := q.seed(t, store.SyncJobQueued)
 	ids := map[store.SyncJobStatus]int64{
 		store.SyncJobQueued:         queued,
@@ -1670,6 +1720,19 @@ func TestRequestMuxRoute(t *testing.T) {
 		t.Errorf("mux unknown job = %d, want 404", rec.Code)
 	}
 
+	// A manual-origin ready row never starts here: its mux is Publish, and the
+	// refusal says so instead of setting a marker the mux gate would ignore.
+	manualResp := post("/api/sync/jobs/" + strconv.FormatInt(manualReady, 10) + "/mux")
+	if manualResp.Code != http.StatusConflict {
+		t.Fatalf("mux of a manual ready job = %d, want 409 (body %s)", manualResp.Code, manualResp.Body.String())
+	}
+	if !strings.Contains(manualResp.Body.String(), "Publish") {
+		t.Errorf("manual ready refusal = %q, want it to point at Publish", manualResp.Body.String())
+	}
+	if got := jobRecByID(q, manualReady); got.MuxRequestedAt != "" {
+		t.Errorf("refused mux of a manual ready job set mux_requested_at = %q", got.MuxRequestedAt)
+	}
+
 	// The queued request is the whole run: the row is still queued (not moved
 	// to muxing) and now carries the marker the worker selects it by.
 	rec := jobRecByID(q, queued)
@@ -1681,6 +1744,69 @@ func TestRequestMuxRoute(t *testing.T) {
 	}
 	if rec := jobRecByID(q, ready); rec.MuxRequestedAt == "" {
 		t.Error("ready job has no mux request after the accepted start")
+	}
+}
+
+// TestPublishRouteTruthTable is the Publish endpoint: 202 only on a manual
+// ready_for_review row, a second request/automatic origin/any other state is 409,
+// an unknown id 404, and a missing worker 503. A success writes both durable
+// markers and leaves the row ready for the worker.
+func TestPublishRouteTruthTable(t *testing.T) {
+	q := newQueueFixture(t)
+	manualReady := q.seed(t, store.SyncJobReadyForReview)
+	automaticReady := q.seedAutomatic(t, store.SyncJobReadyForReview)
+	others := map[store.SyncJobStatus]int64{
+		store.SyncJobQueued:      q.seed(t, store.SyncJobQueued),
+		store.SyncJobHeld:        q.seed(t, store.SyncJobHeld),
+		store.SyncJobAnalyzing:   q.seed(t, store.SyncJobAnalyzing),
+		store.SyncJobNeedsReview: q.seed(t, store.SyncJobNeedsReview),
+		store.SyncJobMuxing:      q.seed(t, store.SyncJobMuxing),
+		store.SyncJobCompleted:   q.seed(t, store.SyncJobCompleted),
+		store.SyncJobFailed:      q.seed(t, store.SyncJobFailed),
+		store.SyncJobCancelled:   q.seed(t, store.SyncJobCancelled),
+	}
+
+	post := func(id int64) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(id, 10)+"/publish", nil))
+		return recorder
+	}
+
+	// Without the worker the request would never be consumed: 503, no marker.
+	if rec := post(manualReady); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("publish without a worker = %d, want 503 (body %s)", rec.Code, rec.Body.String())
+	}
+	if got := jobRecByID(q, manualReady); got.PublishRequestedAt != "" {
+		t.Errorf("refused publish set publish_requested_at = %q", got.PublishRequestedAt)
+	}
+
+	q.wireWorker(t)
+	if rec := post(manualReady); rec.Code != http.StatusAccepted {
+		t.Fatalf("publish manual ready = %d, want 202 (body %s)", rec.Code, rec.Body.String())
+	}
+	rec := jobRecByID(q, manualReady)
+	if rec.Status != store.SyncJobReadyForReview {
+		t.Errorf("status after publish = %q, want ready_for_review", rec.Status)
+	}
+	if rec.PublishRequestedAt == "" || rec.MuxRequestedAt == "" {
+		t.Errorf("markers after publish = publish %q / mux %q, want both set",
+			rec.PublishRequestedAt, rec.MuxRequestedAt)
+	}
+	if rec := post(manualReady); rec.Code != http.StatusConflict {
+		t.Errorf("second publish = %d, want 409", rec.Code)
+	}
+
+	if rec := post(automaticReady); rec.Code != http.StatusConflict {
+		t.Errorf("publish of a queue-origin job = %d, want 409", rec.Code)
+	}
+	for status, id := range others {
+		if rec := post(id); rec.Code != http.StatusConflict {
+			t.Errorf("publish of %s = %d, want 409 (body %s)", status, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := post(999999); rec.Code != http.StatusNotFound {
+		t.Errorf("publish of an unknown job = %d, want 404", rec.Code)
 	}
 }
 

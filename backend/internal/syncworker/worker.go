@@ -454,6 +454,22 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 			}
 			return true, nil
 		}
+		// A manual publish that never published returns to ready_for_review
+		// with the error, so the operator can fix the cause and Publish again.
+		// The guard (still muxing with publish_requested_at set) keeps a
+		// queue-origin mux on the terminal FailSyncJob path, and the finish
+		// stage is excluded: it runs after the mux already published, so the
+		// row must not become publishable a second time.
+		if kind == unitMux && failureStage(jobErr) != "finish" {
+			aborted, aerr := w.store.AbortPublish(context.WithoutCancel(ctx), id, errorSummary(jobErr))
+			if aerr != nil {
+				return true, aerr
+			}
+			if aborted {
+				w.logf("syncworker: job %d publish failed; returned to ready: %v", id, jobErr)
+				return true, nil
+			}
+		}
 		w.errorf("syncworker: job %d failed at %s: %v", id, failureStage(jobErr), jobErr)
 		// The guarded move is refused once the row has already left the claimed
 		// states (a requeue, or a failure recorded elsewhere); that is not an
@@ -1067,10 +1083,17 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 	}
 
 	opts, _ := w.muxOptions(ctx)
-	mode, outputDir, err := w.outputDestination(ctx, opts)
-	if err != nil {
-		return atStage("output", err)
+	mode := settings.MuxOutputReplace
+	outputDir := ""
+	if rec.PublishRequestedAt == "" {
+		mode, outputDir, err = w.outputDestination(ctx, opts)
+		if err != nil {
+			return atStage("output", err)
+		}
 	}
+	// A publish request is the operator saying "write the library", so it
+	// forces replace mode and skips outputDestination: a separate-mode setting
+	// never diverts a manual publish away from its target.
 	res, err := w.muxer.Mux(ctx, mux.Job{
 		ID:             id,
 		WorkDir:        w.workDir,

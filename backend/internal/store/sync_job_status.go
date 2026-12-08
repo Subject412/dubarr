@@ -42,8 +42,9 @@ const (
 	// (an operator request in Manual mode, or Automatic) moves it to muxing.
 	SyncJobReadyForReview SyncJobStatus = "ready_for_review"
 	// SyncJobMuxing means the mux owns the row. A mid-mux gate recheck holds
-	// it, a publish completes it, a mux error fails it, and a target the media
-	// manager replaced mid-mux is requeued (ADR-0018).
+	// it, a publish completes it, a mux error fails it, a target the media
+	// manager replaced mid-mux is requeued (ADR-0018), and a failed publish
+	// returns it to ready_for_review with the error.
 	SyncJobMuxing SyncJobStatus = "muxing"
 	// SyncJobCompleted is terminal: the mux published and recorded its output.
 	SyncJobCompleted SyncJobStatus = "completed"
@@ -85,8 +86,9 @@ var syncJobTransitions = map[SyncJobStatus][]SyncJobStatus{
 	SyncJobNeedsReview: {SyncJobQueued, SyncJobCancelled},
 	// Start mux: an operator request in Manual mode, or Automatic.
 	SyncJobReadyForReview: {SyncJobMuxing},
-	// Gate recheck, publish, mux error, or a changed target (ADR-0018).
-	SyncJobMuxing: {SyncJobHeld, SyncJobCompleted, SyncJobFailed, SyncJobQueued},
+	// Gate recheck, publish, mux error, a changed target (ADR-0018), or a
+	// failed publish returning the row to the operator (AbortPublish).
+	SyncJobMuxing: {SyncJobHeld, SyncJobCompleted, SyncJobFailed, SyncJobQueued, SyncJobReadyForReview},
 	// Terminal.
 	SyncJobCompleted: nil,
 	// Terminal. Dismissal is a marker; requeue never revives failed.

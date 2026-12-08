@@ -43,6 +43,42 @@ func seedQueueJob(t *testing.T, st *Store, dir, name, title string, season, epis
 	return jobID
 }
 
+// TestListMuxQueueJobsCarriesOrigin pins the queue projection's origin: a
+// manual (Studio) row reads 0 and a queue-origin row reads its import_queue id,
+// which is how the API marks a row manual.
+func TestListMuxQueueJobsCarriesOrigin(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	manual := seedQueueJob(t, st, dir, "manual", "Manual", nil, nil, "pl", SyncJobReadyForReview)
+	automatic := seedQueueJob(t, st, dir, "automatic", "Automatic", nil, nil, "pl", SyncJobReadyForReview)
+	queueID := insertApprovalQueueRow(t, st, dir, "Automatic.PL.mka")
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET origin_queue_id = ? WHERE id = ?`, queueID, automatic); err != nil {
+		t.Fatalf("set queue origin: %v", err)
+	}
+
+	jobs, err := st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs: %v", err)
+	}
+	origins := map[int64]int64{}
+	for _, job := range jobs {
+		origins[job.ID] = job.OriginQueueID
+	}
+	if got := origins[manual]; got != 0 {
+		t.Errorf("manual row OriginQueueID = %d, want 0", got)
+	}
+	if got := origins[automatic]; got != queueID {
+		t.Errorf("queue-origin row OriginQueueID = %d, want %d", got, queueID)
+	}
+}
+
 // TestAnchorFilmTimePicksBestCheckpoint pins the bench's opening position: the
 // film midpoint of the checkpoint with the highest match_z when any checkpoint
 // measured a z, otherwise the highest quality, and 0 when there are none.

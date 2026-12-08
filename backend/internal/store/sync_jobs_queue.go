@@ -37,6 +37,9 @@ type MuxQueueJob struct {
 	ID                   int64
 	TargetLibraryCacheID int64
 	TargetTrackID        int64
+	// OriginQueueID is the import_queue row whose approval created the job; 0
+	// for a manual (Studio) job. The queue row is manual when it is 0.
+	OriginQueueID int64
 	// Status is the persisted state, not the public GET /api/sync/jobs
 	// vocabulary: the queue names the six live states plus failed.
 	Status       SyncJobStatus
@@ -109,7 +112,7 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		       (SELECT count(*) FROM sync_hints h WHERE h.sync_job_id = j.id),
 		       (SELECT h.donor_shift_ms FROM sync_hints h
 		         WHERE h.sync_job_id = j.id ORDER BY h.id DESC LIMIT 1),
-		       COALESCE(j.start_gated, 0)
+		       COALESCE(j.start_gated, 0), COALESCE(j.origin_queue_id, 0)
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
 		JOIN vault_media m ON m.id = a.vault_media_id
@@ -138,7 +141,8 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			&season, &episode, &job.LangISO2,
 			&job.CalculatedOffsetMS, &report,
 			&job.MuxRequestedAt, &job.DismissedAt, &job.UpdatedAt,
-			&job.Requested, &job.HintCount, &lastHint, &job.StartGated); err != nil {
+			&job.Requested, &job.HintCount, &lastHint, &job.StartGated,
+			&job.OriginQueueID); err != nil {
 			return nil, fmt.Errorf("store: scan mux queue job: %w", err)
 		}
 		job.TargetFilename = filepath.Base(job.TargetVideoPath)

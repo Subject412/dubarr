@@ -179,6 +179,7 @@ type Service struct {
 //	GET  /api/sync/queue             the Mux Queue: live jobs plus undismissed failed
 //	POST /api/sync/queue/start-gate  stamp the waiting rows' approval posture (200)
 //	POST /api/sync/jobs/{id}/mux     request the mux of a parked job (202)
+//	POST /api/sync/jobs/{id}/publish request the mux of a manual parked job (202)
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
 //	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
 //	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
@@ -215,6 +216,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/sync/queue", admin(svc.handleQueue))
 	mux.Handle("POST /api/sync/queue/start-gate", admin(svc.handleSetStartGate))
 	mux.Handle("POST /api/sync/jobs/{id}/mux", admin(svc.handleRequestMux))
+	mux.Handle("POST /api/sync/jobs/{id}/publish", admin(svc.handlePublish))
 	mux.Handle("POST /api/sync/jobs/{id}/dismiss", admin(svc.handleDismiss))
 	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
 	mux.Handle("GET /api/sync/jobs/{id}/hints", admin(svc.handleHints))
@@ -282,9 +284,12 @@ type JobInfo struct {
 	// Requested is the durable start marker (mux_requested_at): true when a
 	// click asked this job to start, whether the whole sync (queued) or the mux
 	// (ready_for_review). It survives a page reload.
-	Requested bool   `json:"requested"`
-	CreatedAt string `json:"created_at,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
+	Requested bool `json:"requested"`
+	// PublishRequestedAt is the durable Publish request on a manual-origin job;
+	// empty when none was made. A manual row muxes only with this set.
+	PublishRequestedAt string `json:"publish_requested_at,omitempty"`
+	CreatedAt          string `json:"created_at,omitempty"`
+	UpdatedAt          string `json:"updated_at,omitempty"`
 	// DetectedFPSRatio and SpeedMode are the stored rate-correction
 	// diagnostics (#312): the atempo factor applied (1.0 for none) and how it
 	// was applied. Additive; the report already carries fit.tempo_factor.
@@ -547,6 +552,9 @@ type MuxQueueItem struct {
 	// ready_for_review it means the mux was. It survives a page reload, unlike
 	// the page's own optimistic marker.
 	Requested bool `json:"requested"`
+	// Manual is true for a Studio job (no import_queue origin). A manual row is
+	// muxed only through Publish, and a parked manual row offers no Start here.
+	Manual bool `json:"manual"`
 	// PreviewState is the cache-derived state of a review row's bench samples
 	// (none/generating/ready/failed); empty for every other state, and "none"
 	// when no preview manager is wired. It is not a lifecycle status.
@@ -637,9 +645,14 @@ func (s *Service) manualMux(ctx context.Context) bool {
 // mode-dependent only where the flag says nothing: a startable row is queued or
 // ready_for_review, and it is offerable while it is start-gated or the mode is
 // Manual. An automatic-approved ready row in Automatic is the worker's, so it
-// gets no click.
+// gets no click. A manual-origin ready row never starts from here: its mux is
+// the Studio's Publish, so the row points there instead. A queued manual row
+// still starts its analysis.
 func canStart(job store.MuxQueueJob, manual bool) bool {
 	startable := job.Status == store.SyncJobQueued || job.Status == store.SyncJobReadyForReview
+	if job.Status == store.SyncJobReadyForReview && job.OriginQueueID == 0 {
+		return false
+	}
 	return startable && (job.StartGated || manual)
 }
 
@@ -670,6 +683,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		LastHintMS:         job.LastHintMS,
 		ReviewReason:       job.ReviewReason,
 		Requested:          job.Requested,
+		Manual:             job.OriginQueueID == 0,
 		UpdatedAt:          store.FormatTimestampRFC3339(job.UpdatedAt),
 	}
 	if job.Status == store.SyncJobNeedsReview {
@@ -705,6 +719,9 @@ func queueStateReason(job store.MuxQueueJob, manual bool) string {
 	case store.SyncJobAnalyzing:
 		return "Analysing the track."
 	case store.SyncJobReadyForReview:
+		if job.OriginQueueID == 0 {
+			return "Analysis is ready. Publish it from the Studio when you want it."
+		}
 		if manual || job.StartGated {
 			return "Analysis is ready; start the mux when you want it."
 		}
@@ -743,6 +760,22 @@ func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	rec, found, err := s.store.SyncJobByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the sync job")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "sync job not found")
+		return
+	}
+	if rec.Status == store.SyncJobReadyForReview && rec.OriginQueueID == 0 {
+		// A manual (Studio) row muxes only through Publish (the queue's
+		// can_start is false for it). Say so instead of setting a marker the
+		// mux gate would refuse.
+		writeError(w, http.StatusConflict, "this is a manual job: Publish it from the Studio instead")
+		return
+	}
 	if err := s.store.RequestSyncJobMux(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, store.ErrSyncJobState):
@@ -755,6 +788,38 @@ func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "requested": true})
+}
+
+// handlePublish records the operator's durable Publish request on a manual
+// ready_for_review job: it is the one admission that lets the worker mux a
+// Studio job, and it sets the run marker with it. 202 on success; 409 on any
+// other state/origin or a second request; 404 for an unknown id; 503 without
+// the worker.
+func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.store.DB == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
+		return
+	}
+	if !s.muxWorkerPresentNow() {
+		writeError(w, http.StatusServiceUnavailable, "the sync worker is not running")
+		return
+	}
+	id, ok := syncJobID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.RequestSyncJobPublish(r.Context(), id); err != nil {
+		switch {
+		case errors.Is(err, store.ErrSyncJobState):
+			writeError(w, http.StatusConflict, "only a manual ready job can be published")
+		case errors.Is(err, store.ErrSyncJobNotFound):
+			writeError(w, http.StatusNotFound, "sync job not found")
+		default:
+			writeError(w, http.StatusInternalServerError, "could not request the publish")
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "publish_requested": true})
 }
 
 // handleDismiss acknowledges a failed job: it records dismissed_at and leaves
@@ -847,6 +912,7 @@ func jobInfo(rec store.SyncJobRecord) JobInfo {
 		ForceIgnoreTagFilter: rec.ForceIgnoreTagFilter,
 		OriginQueueID:        rec.OriginQueueID,
 		Requested:            rec.MuxRequestedAt != "",
+		PublishRequestedAt:   rec.PublishRequestedAt,
 		CreatedAt:            rec.CreatedAt,
 		UpdatedAt:            rec.UpdatedAt,
 		DetectedFPSRatio:     rec.DetectedFPSRatio,

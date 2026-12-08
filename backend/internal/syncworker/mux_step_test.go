@@ -19,6 +19,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/mux"
+	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
@@ -619,6 +620,247 @@ func TestCandidatesCountParkedAndMuxingJobs(t *testing.T) {
 	}
 	if rec := jobRec(t, r, jobA); rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "ambiguous") {
 		t.Fatalf("job = %q/%q, want a failed ambiguity", rec.Status, rec.ErrorMessage)
+	}
+}
+
+// group 7: a manual (Studio) job muxes only through Publish. The approval that
+// created a queue job already meant "write the library"; a manual job's
+// analysis says nothing about the target, so its mux is a separate, durable
+// request the operator makes from the Studio.
+
+// readyManualJob creates a Studio job and parks it at ready_for_review with the
+// report the mux step needs: the state Publish acts on.
+func readyManualJob(t *testing.T, r *rig) int64 {
+	t.Helper()
+	jobID := r.newManualJob(t)
+	parkForMux(t, r, jobID, stableReport())
+	return jobID
+}
+
+// TestManualReadyNotAutoMuxedInAutomaticMode: an Automatic pass claims and
+// analyses an ungated manual row, then parks it instead of muxing it. Automatic
+// is the mode that would mux an ungated queue-origin ready row itself, so this
+// is the gate, not the mode switch, doing the work.
+func TestManualReadyNotAutoMuxedInAutomaticMode(t *testing.T) {
+	r := newRig(t) // Automatic
+	jobID := r.newManualJob(t)
+
+	ex := &fakeExecutor{report: stableReport()}
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, ex, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(ex.calls) != 1 || ex.calls[0] != jobID {
+		t.Fatalf("Execute calls = %v, want [%d] (the analysis runs)", ex.calls, jobID)
+	}
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d, want 0: a manual row muxes only after Publish", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+	}
+	if rec.MuxRequestedAt != "" || rec.PublishRequestedAt != "" {
+		t.Fatalf("markers after the park = mux %q / publish %q, want both empty",
+			rec.MuxRequestedAt, rec.PublishRequestedAt)
+	}
+}
+
+// TestManualStartMarkerDoesNotMux: the queue's Start writes mux_requested_at,
+// which is analysis intent, not publish intent. A manual ready row that carries
+// it is still not selected for the mux, in either mode.
+func TestManualStartMarkerDoesNotMux(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		automatic bool
+	}{
+		{"manual", false},
+		{"automatic", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			if !tc.automatic {
+				setManualMux(t, r)
+			}
+			jobID := readyManualJob(t, r)
+			if err := r.store.RequestSyncJobMux(context.Background(), jobID); err != nil {
+				t.Fatalf("RequestSyncJobMux: %v", err)
+			}
+
+			mx := &fakeMuxer{}
+			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+			processPass(t, w)
+
+			if len(mx.jobs) != 0 {
+				t.Fatalf("Mux calls = %d, want 0 for a start marker on a manual row", len(mx.jobs))
+			}
+			rec := jobRec(t, r, jobID)
+			if rec.Status != store.SyncJobReadyForReview {
+				t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+			}
+			if rec.MuxRequestedAt == "" {
+				t.Errorf("mux_requested_at was cleared, want the operator's start marker left as it was")
+			}
+			if rec.PublishRequestedAt != "" {
+				t.Errorf("publish_requested_at = %q, want none (no Publish was made)", rec.PublishRequestedAt)
+			}
+		})
+	}
+}
+
+// TestManualHintDoesNotMux: a hint is durable analysis intent (ADR-0030) and
+// admits a queue-origin job to the mux in Manual mode, but it is not a publish
+// request: a hinted manual row stays parked.
+func TestManualHintDoesNotMux(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		automatic bool
+	}{
+		{"manual", false},
+		{"automatic", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			if !tc.automatic {
+				setManualMux(t, r)
+			}
+			jobID := readyManualJob(t, r)
+			if _, err := r.store.DB.Exec(
+				`INSERT INTO sync_hints (sync_job_id, film_time_ms, donor_shift_ms) VALUES (?, 10000, 9999)`,
+				jobID); err != nil {
+				t.Fatalf("insert hint: %v", err)
+			}
+
+			mx := &fakeMuxer{}
+			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+			processPass(t, w)
+
+			if len(mx.jobs) != 0 {
+				t.Fatalf("Mux calls = %d, want 0 for a hint on a manual row", len(mx.jobs))
+			}
+			rec := jobRec(t, r, jobID)
+			if rec.Status != store.SyncJobReadyForReview {
+				t.Fatalf("status = %q (%s), want ready_for_review", rec.Status, rec.ErrorMessage)
+			}
+			if rec.PublishRequestedAt != "" {
+				t.Errorf("publish_requested_at = %q, want none (a hint is not a publish)", rec.PublishRequestedAt)
+			}
+		})
+	}
+}
+
+// TestManualPublishMuxesWithReplaceAndCompletes: Publish is the admission. The
+// worker muxes with replace and skips the separate-output resolution even
+// though the settings ask for it, because a publish means "write this target".
+func TestManualPublishMuxesWithReplaceAndCompletes(t *testing.T) {
+	r := newRig(t)
+	// Separate mode needs storage.paths.output_dir, which this rig does not
+	// configure: a publish that consulted it would abort instead of completing.
+	setMuxOptions(t, r.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessManual,
+	})
+	jobID := readyManualJob(t, r)
+	if err := r.store.RequestSyncJobPublish(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobPublish: %v", err)
+	}
+
+	mx := &fakeMuxer{result: mux.Result{OutputPath: r.target}}
+	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 || mx.jobs[0].ID != jobID {
+		t.Fatalf("Mux calls = %+v, want one mux of job %d", mx.jobs, jobID)
+	}
+	if got := mx.jobs[0].OutputMode; got != settings.MuxOutputReplace {
+		t.Errorf("publish mux mode = %q, want replace", got)
+	}
+	if got := mx.jobs[0].OutputDir; got != "" {
+		t.Errorf("publish mux output dir = %q, want empty (replace writes the target)", got)
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if rec.PublishRequestedAt != "" || rec.MuxRequestedAt != "" {
+		t.Errorf("markers after completion = publish %q / mux %q, want both spent",
+			rec.PublishRequestedAt, rec.MuxRequestedAt)
+	}
+}
+
+// TestManualPublishFailureReturnsToReadyAndLeavesTarget: a publish that cannot
+// complete goes back to ready_for_review with the error instead of ending
+// terminal, and the target is untouched. Only a new Publish retries it.
+func TestManualPublishFailureReturnsToReadyAndLeavesTarget(t *testing.T) {
+	r := newRig(t)
+	setManualMux(t, r)
+	jobID := readyManualJob(t, r)
+	if err := r.store.RequestSyncJobPublish(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobPublish: %v", err)
+	}
+	before, err := os.ReadFile(r.target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+
+	mx := &fakeMuxer{err: fmt.Errorf("%w: target is not a Matroska container", mux.ErrUnsupportedContainer)}
+	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobReadyForReview {
+		t.Fatalf("status = %q (%s), want ready_for_review after a failed publish", rec.Status, rec.ErrorMessage)
+	}
+	if !strings.Contains(rec.ErrorMessage, "not a Matroska container") {
+		t.Errorf("error_message = %q, want the mux failure", rec.ErrorMessage)
+	}
+	if rec.PublishRequestedAt != "" || rec.MuxRequestedAt != "" {
+		t.Errorf("markers after abort = publish %q / mux %q, want both cleared",
+			rec.PublishRequestedAt, rec.MuxRequestedAt)
+	}
+	after, err := os.ReadFile(r.target)
+	if err != nil {
+		t.Fatalf("read target after the failed publish: %v", err)
+	}
+	if string(before) != string(after) {
+		t.Errorf("target changed during a failed publish: %q -> %q", before, after)
+	}
+
+	// The cleared marker is the gate: the aborted row does not retry itself.
+	processPass(t, w)
+	if len(mx.jobs) != 1 {
+		t.Errorf("Mux calls = %d after the abort, want no retry without a new Publish", len(mx.jobs))
+	}
+}
+
+// TestManualPublishGateChangeHolds: the target stopped passing the gate while
+// the job waited, so the publishing mux re-holds it before writing anything and
+// clears the publish request. The operator gets the reason, not a failed job.
+func TestManualPublishGateChangeHolds(t *testing.T) {
+	r := newRig(t) // Automatic: the publishing mux is still the one that starts
+	jobID := readyManualJob(t, r)
+	requireTagFilter(t, r.settings, "[NotOnTheTarget]")
+	if err := r.store.RequestSyncJobPublish(context.Background(), jobID); err != nil {
+		t.Fatalf("RequestSyncJobPublish: %v", err)
+	}
+
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d, want 0 for a target that lost the gate", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobHeld || rec.HeldReason != store.HeldReasonWaitingForTags {
+		t.Fatalf("job = %q (%s), want held/%s", rec.Status, rec.HeldReason, store.HeldReasonWaitingForTags)
+	}
+	if rec.PublishRequestedAt != "" || rec.MuxRequestedAt != "" {
+		t.Errorf("markers after the hold = publish %q / mux %q, want both cleared",
+			rec.PublishRequestedAt, rec.MuxRequestedAt)
 	}
 }
 

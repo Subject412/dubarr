@@ -314,6 +314,20 @@ const completedFile = {
   },
 }
 
+/** A live extraction mid-verify: the row shows the stage and time since the claim. */
+const extractingStageFile = {
+  path: '/watch/Stage Verifying 2021.mkv',
+  filename: 'Stage Verifying 2021.mkv',
+  file_size: 420,
+  modified_at: '2026-11-28T09:00:00Z',
+  candidate: {
+    ...approvedFile.candidate,
+    id: 15,
+    stage: 'verifying',
+    started_at: new Date(Date.now() - 125_000).toISOString(),
+  },
+}
+
 const failedFile = {
   path: '/watch/Failed 2022.mkv',
   filename: 'Failed 2022.mkv',
@@ -921,7 +935,7 @@ describe('Donor Queue frame', () => {
     expect(
       screen.getByText(/Every media file currently in the Watch Folder/),
     ).toBeInTheDocument()
-    const status = await screen.findByText('1 waiting')
+    const status = await screen.findByText('1 waiting · 0 processing')
     expect(status).toHaveAttribute('data-tone', 'accent')
     // The count belongs to the title cluster, not the right-hand actions.
     expect(heading.parentElement).toContainElement(status)
@@ -932,7 +946,7 @@ describe('Donor Queue frame', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     await screen.findByTestId('donors-empty')
-    expect(screen.getByText('0 waiting')).toHaveAttribute('data-tone', 'neutral')
+    expect(screen.getByText('0 waiting · 0 processing')).toHaveAttribute('data-tone', 'neutral')
   })
 
   it('puts the Auto-approve switch and Refresh in the header actions, with one Refresh', async () => {
@@ -945,7 +959,7 @@ describe('Donor Queue frame', () => {
     expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1)
     // mode and the primary action share the header's right-hand cluster.
     expect(refresh.parentElement).toContainElement(mode)
-    expect(refresh.parentElement).not.toContainElement(screen.getByText('1 waiting'))
+    expect(refresh.parentElement).not.toContainElement(screen.getByText('1 waiting · 0 processing'))
   })
 })
 
@@ -1060,12 +1074,24 @@ describe('donor page states, tracks and explicit approval', () => {
     await user.click(within(row).getByRole('button', { name: 'Approve' }))
 
     // The approval moves the row on; returning it to review brings the approve
-    // controls back on the very same row, with no tick carried over.
-    await chooseRowAction(user, row, 'Return to review')
-    const force = await within(row).findByRole('checkbox', { name: 'Start without waiting' })
+    // controls back on the very same row, with no tick carried over. The row
+    // re-mounts as it moves between sections, so every step re-finds it.
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('donor-item-7')).getByTestId('donor-state'),
+      ).toHaveTextContent('Starting'),
+    )
+    await chooseRowAction(user, screen.getByTestId('donor-item-7'), 'Return to review')
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('donor-item-7')).getByTestId('donor-state'),
+      ).toHaveTextContent('Ready'),
+    )
+    const backRow = screen.getByTestId('donor-item-7')
+    const force = await within(backRow).findByRole('checkbox', { name: 'Start without waiting' })
     expect(force).not.toBeChecked()
 
-    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+    await user.click(within(backRow).getByRole('button', { name: 'Approve' }))
 
     await waitFor(() => {
       const approvals = calls(fetchMock, '/api/queue/7/approve', 'POST')
@@ -1375,7 +1401,7 @@ describe('donor page states, tracks and explicit approval', () => {
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const approved = await screen.findByTestId('donor-item-13')
-    expect(within(approved).getByTestId('donor-state')).toHaveTextContent('Approved')
+    expect(within(approved).getByTestId('donor-state')).toHaveTextContent('Starting')
     const requeueMenu = await openRowMenu(user, approved)
     expect(within(requeueMenu).getByRole('menuitem', { name: 'Return to review' })).toBeEnabled()
     await user.keyboard('{Escape}')
@@ -1491,6 +1517,64 @@ describe('donor page states, tracks and explicit approval', () => {
   })
 })
 
+describe('donor queue separates processing from waiting (#335)', () => {
+  it('renders Processing above Waiting, counts both, and shows the stage and elapsed time', async () => {
+    // The elapsed clock is the polled timestamp, so pin it relative to now.
+    const live = {
+      ...extractingStageFile,
+      candidate: {
+        ...extractingStageFile.candidate,
+        started_at: new Date(Date.now() - 125_000).toISOString(),
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, live] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const processing = await screen.findByTestId('donors-group-processing')
+    const waiting = screen.getByTestId('donors-group-waiting')
+    expect(processing).toContainElement(screen.getByTestId('donor-item-15'))
+    expect(waiting).toContainElement(screen.getByTestId('donor-item-7'))
+    expect(screen.queryByTestId('donors-group-failed')).not.toBeInTheDocument()
+    // Processing comes first in document order.
+    expect(
+      processing.compareDocumentPosition(waiting) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    expect(screen.getByText('1 waiting · 1 processing')).toHaveAttribute('data-tone', 'accent')
+
+    const row = screen.getByTestId('donor-item-15')
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Verifying')
+    expect(within(row).getByTestId('donor-elapsed')).toHaveTextContent(/^2:0\d$/)
+  })
+
+  it('shows an unrecorded stage as Starting and a completed grace row as Moving to History', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [approvedFile, completedFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const approved = await screen.findByTestId('donor-item-13')
+    expect(within(approved).getByTestId('donor-state')).toHaveTextContent('Starting')
+    expect(within(approved).queryByTestId('donor-elapsed')).toBeNull()
+
+    const completed = screen.getByTestId('donor-item-9')
+    expect(within(completed).getByTestId('donor-state')).toHaveTextContent('Completed')
+    expect(within(completed).getByTestId('donor-moving')).toHaveTextContent('Moving to History…')
+
+    expect(screen.getByText('0 waiting · 2 processing')).toBeInTheDocument()
+  })
+
+  it('keeps a failed row visible with its reason and Dismiss in its own group', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, failedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const failedGroup = await screen.findByTestId('donors-group-failed')
+    const failed = within(failedGroup).getByTestId('donor-item-14')
+    expect(failed).toHaveTextContent('no donor tracks were recorded for this approval')
+    const menu = await openRowMenu(user, failed)
+    expect(within(menu).getByRole('menuitem', { name: 'Dismiss' })).toBeEnabled()
+    expect(screen.getByText('1 waiting · 0 processing · 1 failed')).toBeInTheDocument()
+  })
+})
+
 describe('donor queue shows only waiting work (#196)', () => {
   it('renders one row for the waiting item and counts it as 1 waiting', async () => {
     // The server now omits completed rows (Phase 2), so the payload is the
@@ -1501,7 +1585,7 @@ describe('donor queue shows only waiting work (#196)', () => {
 
     const row = await screen.findByTestId('donor-item-7')
     expect(within(row).getByText('Minions and Monsters (2026)')).toBeInTheDocument()
-    expect(screen.getByText('1 waiting')).toBeInTheDocument()
+    expect(screen.getByText('1 waiting · 0 processing')).toBeInTheDocument()
     expect(screen.queryByTestId('donor-item-9')).not.toBeInTheDocument()
     expect(screen.queryByText(/Completed 2020/)).not.toBeInTheDocument()
   })
@@ -1883,13 +1967,14 @@ describe('donor match evidence and multi-episode', () => {
     await waitFor(() =>
       expect(calls(fetchMock, '/api/watch/files', 'GET').length).toBeGreaterThan(before),
     )
+    // The row leaves Processing for Waiting, so it re-mounts; re-find it.
     await waitFor(() =>
-      expect(within(row).queryByTestId('donor-auto-accepted')).not.toBeInTheDocument(),
+      expect(within(screen.getByTestId('donor-item-33')).queryByTestId('donor-auto-accepted'))
+        .not.toBeInTheDocument(),
     )
-    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Ready')
-    expect(
-      within(row).queryByRole('button', { name: 'Return to review' }),
-    ).not.toBeInTheDocument()
+    const back = screen.getByTestId('donor-item-33')
+    expect(within(back).getByTestId('donor-state')).toHaveTextContent('Ready')
+    expect(within(back).queryByRole('button', { name: 'Return to review' })).not.toBeInTheDocument()
   })
 })
 
@@ -2447,7 +2532,7 @@ describe('donor refresh is user-initiated (#307)', () => {
     const { client } = renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     await screen.findByTestId('donor-item-7')
-    expect(screen.getByText('1 waiting')).toBeInTheDocument()
+    expect(screen.getByText('1 waiting · 0 processing')).toBeInTheDocument()
     const button = screen.getByRole('button', { name: 'Refresh' })
 
     // A mutation invalidates the listing behind the operator's back.
@@ -2460,7 +2545,7 @@ describe('donor refresh is user-initiated (#307)', () => {
     release()
     await invalidated
     // The listing itself still updates from the invisible refetch.
-    await waitFor(() => expect(screen.getByText('2 waiting')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('2 waiting · 0 processing')).toBeInTheDocument())
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled()
   })
 

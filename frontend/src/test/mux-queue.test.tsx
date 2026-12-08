@@ -179,6 +179,8 @@ type MuxFetchOptions = {
   onPreview?: () => { status?: number; body: unknown }
   /** Rejects the queue read, so the page never learns the waiting rows. */
   queueFails?: boolean
+  /** Rewrites the listing before each read, so a test can sequence states. */
+  onQueueRead?: (items: MuxQueueItem[]) => MuxQueueItem[]
   /** Holds the start-gate write until releaseGate(), to pin the busy guard. */
   holdGate?: boolean
 }
@@ -201,6 +203,7 @@ function muxFetch(options: MuxFetchOptions = {}) {
     if (url.includes('/api/sync/queue') && isMethod(init, 'GET')) {
       if (options.queueFails) return jsonResponse({ error: 'queue unavailable' }, 500)
       queueReads += 1
+      if (options.onQueueRead) items = options.onQueueRead(items)
       return jsonResponse({ items })
     }
     // The switch-time start-gate stamp is checked before the generic job POST:
@@ -452,6 +455,86 @@ describe('Mux Queue actions', () => {
       within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Mux now' }),
     ).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
+  })
+
+  it('shows elapsed time while muxing and analysing, and no percentage anywhere', async () => {
+    const muxing = {
+      ...muxingEpisode,
+      updated_at: new Date(Date.now() - 65_000).toISOString(),
+    }
+    const analyzing = queueItem({
+      id: 16,
+      state: 'analyzing',
+      can_start: false,
+      updated_at: new Date(Date.now() - 5_000).toISOString(),
+    })
+    const { fetchMock } = muxFetch({ items: [readyItem, muxing, analyzing] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    expect(
+      within(await screen.findByTestId('mux-row-8')).getByTestId('mux-elapsed-8'),
+    ).toHaveTextContent(/^1:0\d$/)
+    expect(within(screen.getByTestId('mux-row-16')).getByTestId('mux-elapsed-16')).toHaveTextContent(
+      /^0:0\d$/,
+    )
+    expect(within(screen.getByTestId('mux-row-7')).queryByTestId('mux-elapsed-7')).toBeNull()
+    expect(document.body.textContent).not.toMatch(/\d+\s*%/)
+  })
+
+  it('keeps the row through requested and muxing and only drops it when the server reports it done', async () => {
+    const user = userEvent.setup()
+    let reads = 0
+    const { fetchMock } = muxFetch({
+      items: [readyItem],
+      onMutation: (url, items) =>
+        url.endsWith('/mux')
+          ? items.map((item) => ({ ...item, requested: true }))
+          : items,
+      // ready → requested → muxing → completed (the row leaves the listing).
+      onQueueRead: (items) => {
+        reads += 1
+        if (reads === 1) return items
+        if (reads === 2) return items.map((item) => ({ ...item, requested: true }))
+        if (reads === 3) {
+          return items.map((item) => ({
+            ...item,
+            state: 'muxing',
+            requested: true,
+            can_start: false,
+            state_reason: 'Muxing into the target.',
+            updated_at: new Date(Date.now() - 65_000).toISOString(),
+          }))
+        }
+        return []
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-7')
+    await user.click(within(row).getByRole('button', { name: 'Mux now' }))
+
+    // The refetch after the start must not blank the list: the row survives as
+    // Requested until the server claims it.
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('mux-row-7')).getByRole('button', { name: 'Requested' }),
+      ).toBeDisabled(),
+    )
+    expect(screen.getByTestId('mux-row-7')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() =>
+      expect(within(screen.getByTestId('mux-row-7')).getByText('Muxing')).toBeInTheDocument(),
+    )
+    expect(
+      within(screen.getByTestId('mux-row-7')).getByTestId('mux-elapsed-7'),
+    ).toHaveTextContent(/^1:0\d$/)
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(screen.queryByTestId('mux-row-7')).not.toBeInTheDocument())
+    expect(screen.getByTestId('mux-empty')).toBeInTheDocument()
   })
 
   it('does not offer a second Start when the server still lists the row ready_for_review', async () => {

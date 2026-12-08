@@ -17,6 +17,7 @@ import {
   type WatchFileTrack,
 } from '../lib/api'
 import { cn } from '../lib/cn'
+import { elapsedLabel } from '../lib/library'
 import { setStateLabel } from '../lib/vault'
 import {
   queryKeys,
@@ -56,6 +57,33 @@ const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | '
 function viewOf(state: string): (typeof stateView)[DonorState] {
   return stateView[state as DonorState] ?? { tone: 'neutral', label: state }
 }
+
+/** The extraction stage as the row reads it; an unrecorded stage is just the start. */
+const stageLabel: Record<string, string> = {
+  extracting: 'Extracting audio',
+  verifying: 'Verifying',
+  writing_vault: 'Writing to vault',
+}
+
+function extractionStageLabel(stage?: string): string {
+  return (stage && stageLabel[stage]) || 'Starting'
+}
+
+type DonorGroup = 'processing' | 'waiting' | 'failed'
+
+/**
+ * Which section a row belongs to (#335). Processing is the queue's own work in
+ * flight — an extracting row and the completed row still inside the server's
+ * grace window. Failed is work that needs an acknowledgement; everything else,
+ * including a file the scanner has not recorded, is waiting on the operator.
+ */
+function groupOf(file: WatchFile): DonorGroup {
+  const status = file.candidate?.status
+  if (status === 'extracting' || status === 'completed') return 'processing'
+  if (status === 'failed') return 'failed'
+  return 'waiting'
+}
+
 
 /**
  * A short next-step sentence for the states whose server sentence only names
@@ -807,6 +835,11 @@ function DonorRow({
 
   const state = candidate?.state ?? 'not_picked_up'
   const stateBadge = viewOf(state)
+  // An extracting row reads its stage, not the status word: the status says
+  // only that the worker has it, the stage says what it is doing (#335).
+  const extracting = candidate?.status === 'extracting'
+  const completedGrace = candidate?.status === 'completed'
+  const elapsed = extracting ? elapsedLabel(candidate.started_at) : null
   const hint = stateHint(state)
   const actionable = candidate !== null && canReject(state)
   // A replacement is an operator action on a row that has not been approved:
@@ -1116,10 +1149,21 @@ function DonorRow({
             )}
             {candidate ? (
               <span data-testid="donor-state">
-                <Badge tone={stateBadge.tone}>{stateBadge.label}</Badge>
+                <Badge tone={extracting ? 'accent' : stateBadge.tone}>
+                  {extracting ? extractionStageLabel(candidate.stage) : stateBadge.label}
+                </Badge>
               </span>
             ) : (
               <Badge tone="warning">not picked up yet</Badge>
+            )}
+            {extracting && elapsed && (
+              <span
+                data-testid="donor-elapsed"
+                title="Time since this extraction started"
+                className="shrink-0 font-mono text-[11px] text-zinc-400"
+              >
+                {elapsed}
+              </span>
             )}
             {showsApprove(state) && forceAllowed && (
               <>
@@ -1164,6 +1208,12 @@ function DonorRow({
             <Menu label={`Actions for ${heading}`} portal items={menuItems} />
           </div>
         </div>
+
+        {completedGrace && (
+          <p data-testid="donor-moving" className="mt-1 text-[11px] text-zinc-500">
+            Moving to History…
+          </p>
+        )}
 
         {candidate && candidate.state_reason && (
           <p
@@ -1596,6 +1646,20 @@ export function DonorsPage() {
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
   const items = files.data?.items ?? []
+  // Three sections in the order the operator can act on them (#335): the
+  // queue's own work first, then the decisions waiting for a person, then the
+  // failures that stay until acknowledged.
+  const processingFiles = items.filter((file) => groupOf(file) === 'processing')
+  const waitingFiles = items.filter((file) => groupOf(file) === 'waiting')
+  const failedFiles = items.filter((file) => groupOf(file) === 'failed')
+  const groups: Array<{ key: DonorGroup; heading: string; files: WatchFile[] }> = [
+    { key: 'processing', heading: 'Processing', files: processingFiles },
+    { key: 'waiting', heading: 'Waiting', files: waitingFiles },
+    { key: 'failed', heading: 'Failed', files: failedFiles },
+  ]
+  const statusLabel = `${waitingFiles.length} waiting · ${processingFiles.length} processing${
+    failedFiles.length > 0 ? ` · ${failedFiles.length} failed` : ''
+  }`
   // The Refresh button is the operator's: a background invalidation refetches
   // the listing behind it, but only a click owns its disabled state and label.
   const [refreshing, setRefreshing] = useState(false)
@@ -1624,14 +1688,58 @@ export function DonorsPage() {
     }
   }
 
+  const renderDonor = (file: WatchFile) => {
+    const candidate = file.candidate
+    return (
+      <DonorRow
+        key={candidate ? `candidate-${candidate.id}` : file.path}
+        file={file}
+        assignments={assignments[candidate?.id ?? -1] ?? {}}
+        approveError={
+          approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
+        }
+        forceAllowed={forceAllowed}
+        onApprove={(id, tracks, forceIgnoreTagFilter) =>
+          approve.mutate({ id, tracks, forceIgnoreTagFilter })
+        }
+        onAssign={(streamIndex, language) => {
+          if (candidate) assignLanguage(candidate.id, streamIndex, language)
+        }}
+        onReject={(id) => reject.mutate(id)}
+        onDismiss={(id) => dismiss.mutate(id)}
+        onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
+        onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}
+        onUpgraded={() => {
+          // The replacement leaves the row pending for the worker; the
+          // listing is the authority on what it now reports.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
+        }}
+        onRequeued={() => {
+          // The row is pending_approval again, so the listing drops the
+          // automatic badge and brings back the review controls.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
+        }}
+        approving={approve.isPending && approve.variables?.id === candidate?.id}
+        rejecting={reject.isPending && reject.variables === candidate?.id}
+        dismissing={dismiss.isPending && dismiss.variables === candidate?.id}
+        identifying={identify.isPending && identify.variables?.id === candidate?.id}
+        identifyingKind={
+          identify.isPending && identify.variables?.id === candidate?.id
+            ? identify.variables?.kind
+            : undefined
+        }
+      />
+    )
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Donor Queue"
         description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
         status={{
-          label: `${items.length} waiting`,
-          tone: items.length > 0 ? 'accent' : 'neutral',
+          label: statusLabel,
+          tone: processingFiles.length > 0 || waitingFiles.length > 0 ? 'accent' : 'neutral',
         }}
         mode={
           <ProcessModeSwitch
@@ -1671,49 +1779,25 @@ export function DonorsPage() {
       )}
 
       <div className="space-y-4">
-        {items.map((file) => {
-          const candidate = file.candidate
-          return (
-            <DonorRow
-              key={candidate ? `candidate-${candidate.id}` : file.path}
-              file={file}
-              assignments={assignments[candidate?.id ?? -1] ?? {}}
-              approveError={
-                approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
-              }
-              forceAllowed={forceAllowed}
-              onApprove={(id, tracks, forceIgnoreTagFilter) =>
-                approve.mutate({ id, tracks, forceIgnoreTagFilter })
-              }
-              onAssign={(streamIndex, language) => {
-                if (candidate) assignLanguage(candidate.id, streamIndex, language)
-              }}
-              onReject={(id) => reject.mutate(id)}
-              onDismiss={(id) => dismiss.mutate(id)}
-              onIdentify={(id, kind) => identify.mutateAsync({ id, kind })}
-              onMatch={(id, libraryCacheId) => match.mutateAsync({ id, libraryCacheId })}
-              onUpgraded={() => {
-                // The replacement leaves the row pending for the worker; the
-                // listing is the authority on what it now reports.
-                void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
-              }}
-              onRequeued={() => {
-                // The row is pending_approval again, so the listing drops the
-                // automatic badge and brings back the review controls.
-                void queryClient.invalidateQueries({ queryKey: queryKeys.watchFiles })
-              }}
-              approving={approve.isPending && approve.variables?.id === candidate?.id}
-              rejecting={reject.isPending && reject.variables === candidate?.id}
-              dismissing={dismiss.isPending && dismiss.variables === candidate?.id}
-              identifying={identify.isPending && identify.variables?.id === candidate?.id}
-              identifyingKind={
-                identify.isPending && identify.variables?.id === candidate?.id
-                  ? identify.variables?.kind
-                  : undefined
-              }
-            />
-          )
-        })}
+        {groups.map(
+          (group) =>
+            group.files.length > 0 && (
+              <section
+                key={group.key}
+                data-testid={`donors-group-${group.key}`}
+                aria-labelledby={`donors-group-${group.key}-heading`}
+                className="space-y-3"
+              >
+                <h2
+                  id={`donors-group-${group.key}-heading`}
+                  className="text-xs font-semibold uppercase tracking-wider text-zinc-500"
+                >
+                  {group.heading}
+                </h2>
+                <div className="space-y-4">{group.files.map(renderDonor)}</div>
+              </section>
+            ),
+        )}
       </div>
     </div>
   )

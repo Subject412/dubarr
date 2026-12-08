@@ -1249,6 +1249,53 @@ export type VaultLanguageTagApplyResponse = {
 }
 
 /**
+ * One row of POST /api/vault/references/compress/preview (#327): a
+ * reference-only archived track with the fixed Opus 96 kbps estimate. `reason`
+ * is the closed machine vocabulary (the estimate's codes come from the ingest
+ * guard); `message` is the sentence behind it, with the numbers.
+ */
+export type VaultReferenceCompressRow = {
+  track_id: number
+  path: string
+  codec: string
+  bitrate_bps: number
+  channel_count: number
+  /** What the stereo target does to the source layout, e.g. "5.1 → stereo". */
+  channel_change: string
+  duration_ms: number
+  size_bytes: number
+  estimated_bytes: number
+  saving_bytes: number
+  saving_pct: number
+  changed: boolean
+  skip: boolean
+  reason: string
+  message: string
+  detail?: string
+}
+
+/**
+ * POST /api/vault/references/compress/preview response. `plan_id` is absent
+ * when no reference is worth encoding, and apply takes one, so such a preview
+ * cannot be applied.
+ */
+export type VaultReferenceCompressPreviewResponse = {
+  rows: VaultReferenceCompressRow[]
+  candidates: number
+  skipped: number
+  plan_id?: string
+  plan_hash?: string
+  expires_at?: string
+}
+
+/** POST /api/vault/references/compress/apply response: per-file, continue on error. */
+export type VaultReferenceCompressApplyResponse = {
+  changed: VaultReferenceCompressRow[]
+  failed: VaultReferenceCompressRow[]
+  skipped: VaultReferenceCompressRow[]
+}
+
+/**
  * One recorded event in a track's history (#325), newest first. The kind is the
  * closed vocabulary `archived` | `organised` | `replaced` | `muxed`; the UI
  * labels it and never renders the server's prose as the whole sentence.
@@ -2137,6 +2184,25 @@ export const api = {
    */
   vaultLanguageTagsApply: (planId: string, planHash: string) =>
     request<VaultLanguageTagApplyResponse>('/api/vault/language-tags/apply', {
+      method: 'POST',
+      body: JSON.stringify({ plan_id: planId, plan_hash: planHash, confirm: true }),
+    }),
+  /**
+   * Preview compressing every archived reference track to Opus 96 kbps. It
+   * probes and stats read-only and writes nothing; a preview with no candidate
+   * must not be applied.
+   */
+  vaultReferenceCompressPreview: () =>
+    request<VaultReferenceCompressPreviewResponse>('/api/vault/references/compress/preview', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  /**
+   * Apply a previewed compression. The id, the previewed hash and the explicit
+   * confirmation are sent: the server re-plans and refuses a stale plan.
+   */
+  vaultReferenceCompressApply: (planId: string, planHash: string) =>
+    request<VaultReferenceCompressApplyResponse>('/api/vault/references/compress/apply', {
       method: 'POST',
       body: JSON.stringify({ plan_id: planId, plan_hash: planHash, confirm: true }),
     }),

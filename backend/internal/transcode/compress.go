@@ -78,7 +78,7 @@ func ReferenceCompressionVerdict(codec string, bitrateBPS int, durationMS int64,
 		SavingBytes:    sizeBytes - estimated,
 		SavingPct:      100 * float64(sizeBytes-estimated) / float64(sizeBytes),
 	}
-	change := channelChange(channels)
+	change := ChannelChange(channels)
 	if est.SavingBytes <= 0 {
 		return CompressionEstimate{
 			EstimatedBytes: est.EstimatedBytes,
@@ -133,9 +133,11 @@ func atLeastFraction(saving, size int64, fraction float64) bool {
 	return float64(saving)/float64(size) >= fraction
 }
 
-// channelChange states what the fixed stereo target does to the source layout,
-// so a skip reason or preview row never hides a downmix.
-func channelChange(channels int) string {
+// ChannelChange states what the fixed stereo target does to the source layout,
+// so a skip reason or preview row never hides a downmix. The archived-compression
+// preview shows it per row; keeping it here means the preview and the ingest
+// message cannot describe the same downmix differently.
+func ChannelChange(channels int) string {
 	switch channels {
 	case 0:
 		return "unknown channels → stereo"

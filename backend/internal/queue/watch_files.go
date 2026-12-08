@@ -92,6 +92,9 @@ type WatchFileCandidate struct {
 	// are what a not-in-library row shows in place of a library title.
 	ParsedTitle string `json:"parsed_title"`
 	ParsedYear  int    `json:"parsed_year"`
+	// OriginalLanguage is the arr-reported original language of the matched title
+	// (ISO 639-1); empty for an unmatched row, where `org` expands to nothing.
+	OriginalLanguage string `json:"original_language,omitempty"`
 	// MatchedBy is the persisted evidence of an automatic match ("tmdb" |
 	// "imdb" | "tvdb" | "title_year" | "lookup"); it is only meaningful while
 	// ParseConfidence is exact. A manual pick leaves it empty.
@@ -439,6 +442,7 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		ParseConfidence:      row.ParseConfidence,
 		ParsedTitle:          row.ParsedTitle,
 		ParsedYear:           row.ParsedYear,
+		OriginalLanguage:     row.OriginalLanguage,
 		MatchedBy:            row.MatchedBy,
 		ParsedSeasonNumbers:  row.ParsedSeasonNumbers,
 		ParsedEpisodeNumbers: row.ParsedEpisodeNumbers,

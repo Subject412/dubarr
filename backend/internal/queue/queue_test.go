@@ -1138,6 +1138,36 @@ func TestApproveRejectsTrackOutsideDonorLanguages(t *testing.T) {
 	}
 }
 
+// TestApproveRefusesADonorLanguageOutsideThePolicy pins the 409 sentence the
+// page shows verbatim: it names the setting that would accept the language, so
+// the operator knows what to change rather than re-reading the donor card.
+func TestApproveRefusesADonorLanguageOutsideThePolicy(t *testing.T) {
+	h := newHarness(t)
+	h.probeJSON = undProbeJSON
+	h.setLanguagesPolicy(t, settings.LanguagesPolicy{
+		DonorLanguages:  []string{"pl"},
+		TargetLanguages: []string{"pl"},
+		ExportMode:      "rule_based",
+	})
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"sq"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve sq = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	want := `donor language "sq" is not in Settings → Languages policy → Donor languages`
+	if got := errorMessage(t, rec); got != want {
+		t.Errorf("refusal = %q, want %q", got, want)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	if selection := h.selectedTracks(t, id); len(selection) != 0 {
+		t.Errorf("selection = %+v, want none", selection)
+	}
+}
+
 // TestApproveAcceptsEpisodeTarget is the write boundary U1 unparks into: a
 // single-episode target is approved like a movie, through the same guarded
 // pending_approval write, and the selection is recorded.

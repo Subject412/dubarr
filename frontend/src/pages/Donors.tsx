@@ -25,6 +25,7 @@ import {
   useDebouncedValue,
   useDismissQueueItem,
   useIdentifyQueueItem,
+  useLanguages,
   useLibrarySearch,
   useMatchQueueItem,
   useRejectQueueItem,
@@ -152,6 +153,33 @@ function arrSettingsHref(candidate: WatchFileCandidate | null): string {
     : '/settings?section=arr.radarr'
 }
 
+/**
+ * The concrete languages a `donor_languages` policy admits, expanded the way the
+ * server's `expandLanguages` does: lower-case/trim, `all` contributes nothing
+ * (it is only meaningful in reference languages), and `org` expands to the
+ * matched title's original language when arr reported one. `null` means the
+ * policy list is not available yet, so the picker is not filtered and the
+ * server's reason remains the only refusal signal.
+ */
+function admittedDonorLanguages(
+  donorLanguages: string[] | undefined,
+  originalLanguage: string | undefined,
+): Set<string> | null {
+  if (!donorLanguages) return null
+  const admitted = new Set<string>()
+  for (const raw of donorLanguages) {
+    const code = raw.trim().toLowerCase()
+    if (code === '' || code === 'all') continue
+    if (code === 'org') {
+      const original = originalLanguage?.trim().toLowerCase()
+      if (original) admitted.add(original)
+      continue
+    }
+    admitted.add(code)
+  }
+  return admitted
+}
+
 /** The only states that show an Approve control; only `ready` can enable it. */
 function showsApprove(state: DonorState): boolean {
   return state === 'ready' || state === 'nothing_wanted'
@@ -263,14 +291,26 @@ function TrackLanguageCell({
   track,
   assignment,
   onAssign,
+  allowedCodes,
+  invalidLanguage,
 }: {
   track: WatchFileTrack
   assignment?: string
   onAssign: (streamIndex: number, language: string) => void
+  /** The codes the donor policy admits; undefined leaves the vocabulary whole. */
+  allowedCodes?: string[]
+  /** The refused code, when this assignment is outside `donor_languages`. */
+  invalidLanguage?: string
 }) {
   const [confirming, setConfirming] = useState(false)
-  const editable = !fileTagged(track) || assignment !== undefined
+  const languages = useLanguages()
+  const editable = !fileTagged(track) || assignment !== undefined || invalidLanguage !== undefined
   const value = assignment ?? track.language
+  const errorId = `track-language-error-${track.stream_index}`
+  const invalidName = invalidLanguage
+    ? (languages.data?.languages.find((option) => option.code === invalidLanguage)?.name ??
+      invalidLanguage)
+    : null
 
   if (!editable) {
     return confirming ? (
@@ -316,8 +356,28 @@ function TrackLanguageCell({
         onChange={(language) => onAssign(track.stream_index, language)}
         ariaLabel={`Language for track ${track.stream_index}`}
         placeholder="Search languages"
+        allowClear
+        allowedCodes={allowedCodes}
+        invalid={invalidLanguage !== undefined}
+        aria-describedby={invalidLanguage ? errorId : undefined}
         className="w-40"
       />
+      {invalidName && (
+        <p
+          id={errorId}
+          role="alert"
+          data-testid={errorId}
+          className="max-w-48 text-[11px] text-red-400"
+        >
+          {invalidName} is not in Donor languages.{' '}
+          <Link
+            to="/settings?section=languages.policy"
+            className="underline underline-offset-2 hover:text-red-300"
+          >
+            Settings → Donor languages
+          </Link>
+        </p>
+      )}
     </div>
   )
 }
@@ -334,6 +394,8 @@ function TrackTable({
   onToggle,
   onAssign,
   onUpgrade,
+  allowedCodes,
+  invalidLanguages,
 }: {
   tracks: WatchFileTrack[]
   selected: number[]
@@ -342,6 +404,10 @@ function TrackTable({
   onAssign: (streamIndex: number, language: string) => void
   /** Offered only for a vault-held track on a row that can still be replaced. */
   onUpgrade?: (track: WatchFileTrack) => void
+  /** The admitted donor-policy codes; undefined leaves the picker unfiltered. */
+  allowedCodes?: string[]
+  /** The refused language per stream index, so the cell renders its field error. */
+  invalidLanguages?: Record<number, string>
 }) {
   return (
     <div className="mt-4 overflow-x-auto">
@@ -371,6 +437,8 @@ function TrackTable({
                     track={track}
                     assignment={assignments[track.stream_index]}
                     onAssign={onAssign}
+                    allowedCodes={allowedCodes}
+                    invalidLanguage={invalidLanguages?.[track.stream_index]}
                   />
                 </td>
                 <td className="py-1.5 pr-3 text-zinc-400">
@@ -788,10 +856,13 @@ function DonorRow({
   dismissing,
   identifying,
   identifyingKind,
+  donorLanguages,
 }: {
   file: WatchFile
   /** The operator's language choices for this row, by stream index. */
   assignments: Record<number, string>
+  /** `languages.policy.donor_languages`; undefined while settings are unresolved. */
+  donorLanguages?: string[]
   /** The refusal the server sent back for this row's approval, verbatim. */
   approveError: Error | null
   /** `security.options.allow_force_tag_override`: offer "start without waiting". */
@@ -876,28 +947,49 @@ function DonorRow({
   // the vault-held track it would overwrite is previewed first.
   const upgradeable = state === 'ready' || state === 'nothing_wanted'
   const busy = approving || rejecting || dismissing || requeueing
-  // The server's `untagged` verdict is the one a language assignment changes:
-  // such a track cannot be wanted until the operator names it, so the row says
-  // so before the click instead of letting the server refuse the approval.
-  const untagged = tracks.filter(
-    (track) => track.reason === 'untagged' && (assignments[track.stream_index] ?? '').trim() === '',
-  )
+  // A language gap is a value the archive could not use: an empty one, or an
+  // explicit assignment the donor policy refuses. An untouched file tag outside
+  // the policy is a policy fact, not a language gap, so it does not newly block
+  // approval of the row's other tracks. `editing` keeps the picker mounted for
+  // a refused pick, which is what stops the row soft-locking until a reload.
+  const admitted = admittedDonorLanguages(donorLanguages, candidate?.original_language)
+  const languageInfo = tracks.map((track) => {
+    const assignment = assignments[track.stream_index]
+    const value = (assignment ?? track.language).trim()
+    const explicit = assignment !== undefined
+    // Commentary and duplicate tracks cannot be fixed by naming: never a gap.
+    const fixable = track.reason !== 'commentary' && track.reason !== 'duplicate_language'
+    const empty = value === ''
+    const invalid =
+      fixable &&
+      explicit &&
+      value !== '' &&
+      (admitted ? !admitted.has(value) : track.reason === 'not_in_donor_languages')
+    return {
+      track,
+      value,
+      empty,
+      invalid,
+      gap: fixable && (empty || invalid),
+      editing: fixable && (explicit || empty),
+    }
+  })
   const selectableTracks = tracks.filter(trackSelectable)
   const selectedTracks = selectableTracks.filter((track) => selected.includes(track.stream_index))
-  // A selected track whose language the operator cleared is not approvable: the
-  // archive would get no tag. Both cases keep their language control inline,
-  // because each one blocks Approve until it is answered.
-  const clearedSelected = selectedTracks.filter(
-    (track) => (assignments[track.stream_index] ?? track.language).trim() === '',
-  )
-  const languageGaps = [...untagged, ...clearedSelected]
-  const missingLanguage = languageGaps.length > 0
+  const editableTracks = languageInfo.filter((info) => info.editing).map((info) => info.track)
+  const emptyLanguageTracks = languageInfo.filter((info) => info.gap && info.empty)
+  const invalidLanguages: Record<number, string> = {}
+  for (const info of languageInfo) {
+    if (info.invalid) invalidLanguages[info.track.stream_index] = info.value
+  }
+  const missingLanguage = languageInfo.some((info) => info.gap)
+  const allowedCodes = admitted ? Array.from(admitted) : undefined
   const blockReason =
     candidate === null
       ? null
-      : languageGaps.length > 0
-        ? `Choose a language for track ${languageGaps
-            .map((track) => track.stream_index)
+      : emptyLanguageTracks.length > 0
+        ? `Choose a language for track ${emptyLanguageTracks
+            .map((info) => info.track.stream_index)
             .join(', ')} before approval.`
         : state === 'nothing_wanted'
           ? candidate.state_reason || 'The donor has no track to take.'
@@ -1336,6 +1428,8 @@ function DonorRow({
             onToggle={toggleTrack}
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}
+            allowedCodes={allowedCodes}
+            invalidLanguages={invalidLanguages}
           />
         )}
 
@@ -1599,7 +1693,7 @@ function DonorRow({
           </p>
         )}
 
-        {candidate && showsApprove(state) && (blockLine || languageGaps.length > 0) && (
+        {candidate && showsApprove(state) && (blockLine || editableTracks.length > 0) && (
           <div className="mt-2 flex flex-wrap items-center gap-3" data-testid="donor-blocker">
             {blockLine && (
               <p
@@ -1610,14 +1704,16 @@ function DonorRow({
                 {blockLine}
               </p>
             )}
-            {languageGaps.length > 0 && !detailOpen && (
+            {editableTracks.length > 0 && !detailOpen && (
               <div className="flex flex-wrap items-start gap-3">
-                {languageGaps.map((track) => (
+                {editableTracks.map((track) => (
                   <TrackLanguageCell
                     key={track.stream_index}
                     track={track}
                     assignment={assignments[track.stream_index]}
                     onAssign={onAssign}
+                    allowedCodes={allowedCodes}
+                    invalidLanguage={invalidLanguages[track.stream_index]}
                   />
                 ))}
               </div>
@@ -1704,6 +1800,10 @@ export function DonorsPage() {
   // the approval would silently drop.
   const forceAllowed =
     settings.data?.settings['security.options']?.allow_force_tag_override === true
+  // The picker lists what the donor policy admits. Undefined while settings are
+  // loading or failed: the picker then shows the full vocabulary and the
+  // server's reason remains the refusal signal.
+  const donorLanguages = settings.data?.settings['languages.policy']?.donor_languages
   const queryClient = useQueryClient()
   const approve = useApproveQueueItem()
   const reject = useRejectQueueItem()
@@ -1736,10 +1836,15 @@ export function DonorsPage() {
     (approve.error && !approveRefusal ? approve.error : null) ?? reject.error ?? dismiss.error
 
   const assignLanguage = (queueId: number, streamIndex: number, language: string) => {
-    setAssignments((current) => ({
-      ...current,
-      [queueId]: { ...(current[queueId] ?? {}), [streamIndex]: language },
-    }))
+    setAssignments((current) => {
+      const row = { ...(current[queueId] ?? {}) }
+      // Clearing is the way back to the track's own tag: deleting the key makes
+      // the payload omit `?assign` for the stream instead of sending an empty
+      // language the server would read as an unresolvable pick.
+      if (language === '') delete row[streamIndex]
+      else row[streamIndex] = language
+      return { ...current, [queueId]: row }
+    })
   }
 
   // A failed refetch still restores the button: the query's own error/alert
@@ -1760,6 +1865,7 @@ export function DonorsPage() {
         key={candidate ? `candidate-${candidate.id}` : file.path}
         file={file}
         assignments={assignments[candidate?.id ?? -1] ?? {}}
+        donorLanguages={donorLanguages}
         approveError={
           approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
         }

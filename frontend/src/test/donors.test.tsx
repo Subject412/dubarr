@@ -177,6 +177,24 @@ const assignedCandidate = {
 
 const assignedFile = { ...untaggedFile, candidate: assignedCandidate }
 
+/** The server's answer after an assignment the donor policy refuses. */
+const invalidLanguageCandidate = {
+  ...untaggedCandidate,
+  state: 'nothing_wanted',
+  state_reason: 'Nothing to take: Albanian is not in donor languages.',
+  tracks: [
+    {
+      ...untaggedCandidate.tracks[0],
+      language: 'sq',
+      wanted: false,
+      mux: false,
+      reason: 'not_in_donor_languages',
+    },
+  ],
+}
+
+const invalidLanguageFile = { ...untaggedFile, candidate: invalidLanguageCandidate }
+
 const nothingWantedCandidate = {
   ...readyCandidate,
   id: 8,
@@ -699,15 +717,21 @@ const ambiguousIdentify = {
 /** A slice of the probe vocabulary, sorted by display name as the API serves it. */
 const LANGUAGE_VOCABULARY = {
   languages: [
+    { code: 'sq', iso3: 'sqi', iso2b: 'alb', name: 'Albanian', aliases: ['sqi'] },
     { code: 'en', iso3: 'eng', iso2b: 'eng', name: 'English' },
-    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French' },
-    { code: 'de', iso3: 'deu', iso2b: 'ger', name: 'German' },
+    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French', aliases: ['fra'] },
+    { code: 'de', iso3: 'deu', iso2b: 'ger', name: 'German', aliases: ['deu'] },
     { code: 'pl', iso3: 'pol', iso2b: 'pol', name: 'Polish' },
+    { code: 'pt', iso3: 'por', iso2b: 'por', name: 'Portuguese' },
     { code: 'es', iso3: 'spa', iso2b: 'spa', name: 'Spanish' },
   ],
 }
 
-function settingsBody(mode?: 'manual' | 'automatic', forceAllowed = false) {
+function settingsBody(
+  mode?: 'manual' | 'automatic',
+  forceAllowed = false,
+  donorLanguages?: string[],
+) {
   return {
     settings: {
       'watch.options': {
@@ -716,6 +740,18 @@ function settingsBody(mode?: 'manual' | 'automatic', forceAllowed = false) {
         ...(mode ? { process_mode: mode } : {}),
       },
       'security.options': { allow_force_tag_override: forceAllowed },
+      ...(donorLanguages
+        ? {
+            'languages.policy': {
+              donor_languages: donorLanguages,
+              target_languages: [],
+              reference_languages: [],
+              original_language_from_arr: false,
+              prefer_original_language: false,
+              export_mode: 'rule_based',
+            },
+          }
+        : {}),
     },
   }
 }
@@ -2486,6 +2522,151 @@ describe('donor track language assignment (#197)', () => {
       'donor track 1 has no language tag; choose one',
     )
     expect(screen.queryByText(/Could not update the donor/)).not.toBeInTheDocument()
+  })
+
+  it('keeps the picker and shows an inline error when the policy refuses a pick (#468)', async () => {
+    const fetchMock = donorsFetch({
+      files: [untaggedFile],
+      assignedFiles: [invalidLanguageFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Albanian (sqi)' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:sq', 'GET')).toHaveLength(1),
+    )
+    const input = within(row).getByLabelText('Language for track 1')
+    await waitFor(() => expect(input).toHaveValue('Albanian (sqi)'))
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    const error = within(row).getByTestId('track-language-error-1')
+    expect(error).toHaveTextContent('Albanian is not in Donor languages')
+    expect(within(error).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+  })
+
+  it('clears the refusal on a valid pick and leaves the picker editable', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
+    )
+    const input = within(row).getByLabelText('Language for track 1')
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+    expect(within(row).queryByTestId('track-language-error-1')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
+    )
+  })
+
+  it('changes a valid pick without a reload', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'English (eng)' }))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:en', 'GET')).toHaveLength(1),
+    )
+    await waitFor(() => expect(input).toHaveValue('English (eng)'))
+  })
+
+  it('clears the assignment back to untagged and stops sending it', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+    // The pick is debounced, so wait for its `?assign=` read before counting.
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=', 'GET')).toHaveLength(1),
+    )
+    const assignsBeforeClear = calls(fetchMock, '/api/watch/files?assign=', 'GET').length
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Any language' }))
+
+    // Clearing deletes the stream from the page state, so the next read omits
+    // `assign` instead of sending an empty language. The row settles back to
+    // the untagged file once the debounced read drops the assignment, so wait
+    // for the picker to reappear empty before counting.
+    await waitFor(() => expect(input).toHaveValue(''))
+    await waitFor(() =>
+      expect(within(row).getByText('Choose a language')).toBeInTheDocument(),
+    )
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled(),
+    )
+    // The clear must not send another `assign`: the count stays where the
+    // Polish pick left it.
+    expect(calls(fetchMock, '/api/watch/files?assign=', 'GET')).toHaveLength(assignsBeforeClear)
+  })
+
+  it('limits the picker to donor_languages and expands org from the title', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [untaggedFile],
+        settings: settingsBody('manual', false, ['pl', 'en']),
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const first = await screen.findByTestId('donor-item-21')
+    await user.click(within(first).getByLabelText('Language for track 1'))
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'English (eng)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'German (deu)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'French (fra)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Spanish (spa)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Albanian (sqi)' })).not.toBeInTheDocument()
+  })
+
+  it('expand org offers the matched title original language', async () => {
+    const orgFile = {
+      ...untaggedFile,
+      candidate: { ...untaggedCandidate, original_language: 'de' },
+    }
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [orgFile], settings: settingsBody('manual', false, ['pl', 'org']) }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'German (deu)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'English (eng)' })).not.toBeInTheDocument()
   })
 })
 

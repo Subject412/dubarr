@@ -934,7 +934,7 @@ func TestUpgradePreviewRefusesStreamsApproveWouldRefuse(t *testing.T) {
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
 		}
-		if msg := errorMessage(t, rec); msg != `donor language "en" is not in donor_languages` {
+		if msg := errorMessage(t, rec); msg != `donor language "en" is not in Settings → Languages policy → Donor languages` {
 			t.Errorf("error = %q, want approve's policy sentence", msg)
 		}
 		if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {

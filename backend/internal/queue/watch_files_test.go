@@ -530,6 +530,9 @@ func TestWatchFilesReportsReadyMovie(t *testing.T) {
 	if h.probeCalls != 1 {
 		t.Errorf("probe calls = %d, want exactly one", h.probeCalls)
 	}
+	if candidate.OriginalLanguage != "en" {
+		t.Errorf("original_language = %q, want the matched title's en", candidate.OriginalLanguage)
+	}
 }
 
 // twoWantedLanguages seeds a donor whose Polish and English tracks the target

@@ -443,6 +443,11 @@ export type WatchFileCandidate = {
   target_languages: string[]
   /** False when arr reported no target audio; the selection then assumes it is missing. */
   target_languages_known: boolean
+  /**
+   * The arr-reported original language of the matched title (ISO 639-1); empty
+   * for an unmatched row, where `org` expands to nothing.
+   */
+  original_language?: string
   /** The languages the vault already holds for this title. */
   vault_languages: string[]
   /** Per-track set difference; empty for a row that was not probed. */

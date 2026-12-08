@@ -243,6 +243,50 @@ describe('vault organise preview and apply (#47)', () => {
     expect(await screen.findByText(/Done: 1 file moved/)).toBeInTheDocument()
   })
 
+  it('never applies on Cancel, Escape or Enter and returns focus to the Apply control', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockOrganise()
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    await runPreview(user)
+    const applyPosts = () =>
+      fetchMock.mock.calls.filter(
+        ([url, init]) => String(url).includes('/organise/apply') && isMethod(init, 'POST'),
+      )
+    const trigger = screen.getByRole('button', { name: 'More vault actions' })
+    const openConfirm = async () => {
+      await user.click(trigger)
+      const menu = await screen.findByRole('menu', { name: 'More vault actions' })
+      await user.click(within(menu).getByRole('menuitem', { name: 'Apply 1 rename' }))
+      // The dialog's accessible name is the title, count included.
+      return screen.findByRole('dialog', { name: 'Apply 1 rename?' })
+    }
+
+    // Escape cancels: the dialog closes, nothing is applied.
+    let dialog = await openConfirm()
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(applyPosts()).toHaveLength(0)
+    expect(trigger).toHaveFocus()
+
+    // Cancel returns focus to the Apply control (the menu trigger).
+    dialog = await openConfirm()
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(applyPosts()).toHaveLength(0)
+    expect(trigger).toHaveFocus()
+
+    // Enter on the focused confirm button never applies.
+    dialog = await openConfirm()
+    await user.tab()
+    const confirm = within(dialog).getByRole('button', { name: 'Yes, move 1 file' })
+    expect(confirm).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(applyPosts()).toHaveLength(0)
+  })
+
   it('shows Moving files… while an apply is in flight and restores the apply label after it settles', async () => {
     const user = userEvent.setup()
     let release = () => {}

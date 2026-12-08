@@ -300,6 +300,46 @@ describe('Mux Queue navigation and routes', () => {
   })
 })
 
+describe('Mux Queue frame', () => {
+  it('renders the title, description and waiting count as the header status', async () => {
+    const { fetchMock } = muxFetch({ items: [readyItem, muxingEpisode] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const heading = await screen.findByRole('heading', { name: 'Mux Queue' })
+    expect(
+      screen.getByText(/Every sync job that has not finished, plus any failed job/),
+    ).toBeInTheDocument()
+    const status = await screen.findByText('2 waiting')
+    expect(status).toHaveAttribute('data-tone', 'accent')
+    // The count belongs to the title cluster, not the right-hand actions.
+    expect(heading.parentElement).toContainElement(status)
+  })
+
+  it('renders a neutral count when nothing is waiting', async () => {
+    const { fetchMock } = muxFetch({ items: [] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    await screen.findByTestId('mux-empty')
+    expect(screen.getByText('0 waiting')).toHaveAttribute('data-tone', 'neutral')
+  })
+
+  it('puts the Auto-mux switch and Refresh in the header actions, with one Refresh', async () => {
+    const { fetchMock } = muxFetch({ items: [readyItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    await screen.findByTestId('mux-row-7')
+    const mode = screen.getByRole('group', { name: 'Auto-mux' })
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1)
+    // mode and the primary action share the header's right-hand cluster.
+    expect(refresh.parentElement).toContainElement(mode)
+    expect(refresh.parentElement).not.toContainElement(screen.getByText('1 waiting'))
+  })
+})
+
 describe('Mux Queue rows', () => {
   it('renders the media identity, offset and state, and only the actions each row allows', async () => {
     const { fetchMock } = muxFetch({

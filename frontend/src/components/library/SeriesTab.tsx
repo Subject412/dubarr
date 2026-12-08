@@ -78,75 +78,80 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
               The table below is one page — use Next to keep going.
             </p>
           )}
-          <table
-            className="w-full min-w-[36rem] text-left"
-            aria-label={`Episodes of season ${seasonNumber}`}
-          >
-            <thead>
-              <tr className="border-b border-ink-800 text-[11px] uppercase tracking-wider text-zinc-500">
-                <th scope="col" className="px-3 pb-1 font-medium">
-                  Episode
-                </th>
-                <th scope="col" className="px-3 pb-1 font-medium">
-                  Title
-                </th>
-                <th scope="col" className="px-3 pb-1 font-medium">
-                  File
-                </th>
-                <th scope="col" className="px-3 pb-1 font-medium">
-                  Sync status
-                </th>
-                <th scope="col" className="px-3 pb-1 font-medium">
-                  <span className="sr-only">Actions</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((episode) => (
-                <tr key={episode.id} className="border-b border-ink-800/70 last:border-0">
-                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-400">
-                    {episodeCode(
-                      episode.season_number ?? seasonNumber,
-                      episode.episode_number ?? 0,
-                    )}
-                  </td>
-                  <td className="px-3 py-2 text-sm text-zinc-100">{episode.title || '—'}</td>
-                  <td className="px-3 py-2">
-                    {episode.has_file ? (
-                      <span
-                        className="font-mono text-xs text-zinc-300"
-                        title={episode.target_file_path || 'No target file'}
-                      >
-                        {basename(episode.target_file_path ?? '') || '—'}
-                      </span>
-                    ) : (
-                      <span className="text-xs text-zinc-500">No file yet</span>
-                    )}
-                  </td>
-                  <td className="px-3 py-2">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <EligibilityBadge status={episode.eligibility} />
-                      {episode.monitored === false && (
-                        <span title="Whether Sonarr is monitoring this episode.">
-                          <Badge tone="neutral">Unmonitored</Badge>
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <RescanMenu
-                    label={`Actions for ${episode.title || episodeCode(episode.season_number ?? seasonNumber, episode.episode_number ?? 0)}`}
-                    title="Asks Sonarr to rescan this episode's series and re-read the episode."
-                    rescanning={rescan.inFlight.has(episodeKey(episode.id))}
-                    note={rescan.notes[episodeKey(episode.id)]}
-                    cellClassName="px-3 py-2"
-                    onRescan={() =>
-                      void rescan.start(episodeKey(episode.id), () => rescanLibraryItem(episode.id))
-                    }
-                  />
+          {/* Keep the nested table in its own scroller so a long, unbreakable
+              episode filename cannot widen the series row. `relative` is the
+              containing block for the header's sr-only label (#440). */}
+          <div className="relative overflow-x-auto">
+            <table
+              className="w-full min-w-[36rem] text-left"
+              aria-label={`Episodes of season ${seasonNumber}`}
+            >
+              <thead>
+                <tr className="border-b border-ink-800 text-[11px] uppercase tracking-wider text-zinc-500">
+                  <th scope="col" className="px-3 pb-1 font-medium">
+                    Episode
+                  </th>
+                  <th scope="col" className="px-3 pb-1 font-medium">
+                    Title
+                  </th>
+                  <th scope="col" className="px-3 pb-1 font-medium">
+                    File
+                  </th>
+                  <th scope="col" className="px-3 pb-1 font-medium">
+                    Sync status
+                  </th>
+                  <th scope="col" className="px-3 pb-1 font-medium">
+                    <span className="sr-only">Actions</span>
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {rows.map((episode) => (
+                  <tr key={episode.id} className="border-b border-ink-800/70 last:border-0">
+                    <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-400">
+                      {episodeCode(
+                        episode.season_number ?? seasonNumber,
+                        episode.episode_number ?? 0,
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-sm text-zinc-100">{episode.title || '—'}</td>
+                    <td className="px-3 py-2">
+                      {episode.has_file ? (
+                        <span
+                          className="font-mono text-xs text-zinc-300"
+                          title={episode.target_file_path || 'No target file'}
+                        >
+                          {basename(episode.target_file_path ?? '') || '—'}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-zinc-500">No file yet</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <EligibilityBadge status={episode.eligibility} />
+                        {episode.monitored === false && (
+                          <span title="Whether Sonarr is monitoring this episode.">
+                            <Badge tone="neutral">Unmonitored</Badge>
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <RescanMenu
+                      label={`Actions for ${episode.title || episodeCode(episode.season_number ?? seasonNumber, episode.episode_number ?? 0)}`}
+                      title="Asks Sonarr to rescan this episode's series and re-read the episode."
+                      rescanning={rescan.inFlight.has(episodeKey(episode.id))}
+                      note={rescan.notes[episodeKey(episode.id)]}
+                      cellClassName="px-3 py-2"
+                      onRescan={() =>
+                        void rescan.start(episodeKey(episode.id), () => rescanLibraryItem(episode.id))
+                      }
+                    />
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           {total > rows.length && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs text-zinc-500">
@@ -413,8 +418,12 @@ export function SeriesTab({
           </div>
         )}
 
+        {/* `relative` on the scroller is the containing block for the header's
+            absolutely positioned sr-only "Actions" label. Without it that label
+            escapes the scroller and the document gains horizontal scroll range
+            at narrow widths (#440). */}
         {rows.length > 0 && (
-          <div className="-mx-5 -mb-5 overflow-x-auto">
+          <div className="relative -mx-5 -mb-5 overflow-x-auto">
             <table className="w-full min-w-[44rem] text-left" aria-label="Library TV shows">
               <thead>
                 <tr className="border-b border-ink-800 text-[11px] uppercase tracking-wider text-zinc-500">

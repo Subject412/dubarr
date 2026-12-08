@@ -1,5 +1,6 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { Route, Routes } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import {
   arrConnectionBaseline,
@@ -452,6 +453,11 @@ describe('first-run wizard arr step (optional)', () => {
     // A second Continue after the failure retries only what is still dirty.
     // Radarr's draft was saved, so its diff is clean and it must not be PUT
     // again; Sonarr is still failing, so its test runs once more and stops.
+    // Wait for the save's refetch to replace Radarr's card `connection` first:
+    // only then is the card's diff measured against the stored connection
+    // rather than an empty card, which is what makes the no-second-PUT
+    // assertion below meaningful.
+    await radarr.findByText('enabled')
     const sonarrTestsBefore = postsTo(fetchMock, '/api/settings/arr/sonarr/test').length
     await user.click(screen.getByRole('button', { name: 'Continue' }))
     await waitFor(() =>
@@ -479,8 +485,9 @@ describe('first-run wizard arr step (optional)', () => {
     await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
 
     await user.click(screen.getByRole('button', { name: 'Continue' }))
-    // Nothing can leave the step while the save is in flight: Continue reports
-    // that it is working and every exit is closed, exactly like Skip.
+    // Nothing can change step while the save is in flight: Continue reports
+    // that it is working and both step transitions are closed. (The write-free
+    // 'Set up later' exit is covered by its own test below.)
     expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
     const back = screen.getByRole('button', { name: 'Back' })
     const skip = screen.getByRole('button', { name: 'Skip for now' })
@@ -498,6 +505,54 @@ describe('first-run wizard arr step (optional)', () => {
     // never moves a step the operator already left.
     expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
     expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1)
+  })
+
+  it('leaves from Set up later while a save is in flight', async () => {
+    let releaseTest: () => void = () => {}
+    const testGate = new Promise<void>((resolve) => {
+      releaseTest = resolve
+    })
+    const fetchMock = mockArrFetch({ testGate })
+    // A real route table, so the leave actually unmounts the wizard, as it does
+    // in the app; a bare SetupPage would stay mounted and could still react to
+    // the save resolving late.
+    renderWithProviders(
+      <Routes>
+        <Route path="/setup" element={<SetupPage />} />
+        <Route path="/library" element={<p>Library placeholder</p>} />
+      </Routes>,
+      { route: '/setup' },
+    )
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://radarr.local:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
+    // Step navigation must not race the save, so Back and Skip for now stay
+    // closed. 'Set up later' writes nothing and never touches the step, so it
+    // remains the operator's way off step 3 while the save is gated.
+    expect(screen.getByRole('button', { name: 'Back' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Skip for now' })).toBeDisabled()
+    const leaveLater = screen.getByRole('button', { name: 'Set up later' })
+    expect(leaveLater).toBeEnabled()
+
+    await user.click(leaveLater)
+    // The wizard is gone at once, before the save resolves.
+    expect(await screen.findByText('Library placeholder')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Radarr & Sonarr' })).toBeNull()
+
+    await act(async () => releaseTest())
+
+    // The late resolution must not bring the wizard back on a later step. (The
+    // step guard is belt-and-braces here: leaving already unmounts the page.)
+    expect(screen.getByText('Library placeholder')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Ready to go' })).toBeNull()
+    await waitFor(() =>
+      expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1),
+    )
   })
 
   it('blocks a URL without a key before testing or saving', async () => {

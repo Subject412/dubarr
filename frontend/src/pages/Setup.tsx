@@ -560,7 +560,10 @@ export function SetupPage() {
                 Still unset: {unsetParts.join(', ')}. You can finish these under Settings.
               </p>
             )}
-            <Button type="button" variant="ghost" size="sm" onClick={skipSetup} disabled={arrSaving}>
+            {/* Stays enabled while a save is in flight: it is the only
+                write-free exit and it never touches the step, so leaving cannot
+                race the save's later step advance. */}
+            <Button type="button" variant="ghost" size="sm" onClick={skipSetup}>
               Set up later
             </Button>
           </div>

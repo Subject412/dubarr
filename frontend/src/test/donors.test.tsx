@@ -889,6 +889,43 @@ describe('donor queue navigation and routes', () => {
   })
 })
 
+describe('Donor Queue frame', () => {
+  it('renders the title, description and waiting count as the header status', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const heading = await screen.findByRole('heading', { name: 'Donor Queue' })
+    expect(
+      screen.getByText(/Every media file currently in the Watch Folder/),
+    ).toBeInTheDocument()
+    const status = await screen.findByText('1 waiting')
+    expect(status).toHaveAttribute('data-tone', 'accent')
+    // The count belongs to the title cluster, not the right-hand actions.
+    expect(heading.parentElement).toContainElement(status)
+  })
+
+  it('renders a neutral count when nothing is waiting', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donors-empty')
+    expect(screen.getByText('0 waiting')).toHaveAttribute('data-tone', 'neutral')
+  })
+
+  it('puts the Auto-approve switch and Refresh in the header actions, with one Refresh', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    const mode = screen.getByRole('group', { name: 'Auto-approve' })
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1)
+    // mode and the primary action share the header's right-hand cluster.
+    expect(refresh.parentElement).toContainElement(mode)
+    expect(refresh.parentElement).not.toContainElement(screen.getByText('1 waiting'))
+  })
+})
+
 describe('donor page states, tracks and explicit approval', () => {
   it('shows a ready row with its identity, languages and track table, and approves explicit indexes', async () => {
     const fetchMock = donorsFetch()

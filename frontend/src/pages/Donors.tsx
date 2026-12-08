@@ -1556,25 +1556,27 @@ export function DonorsPage() {
       <PageHeader
         title="Donor Queue"
         description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
-        actions={
-          <>
-            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} waiting</Badge>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void refreshFiles()}
-              disabled={refreshing}
-            >
-              {refreshing ? 'Refreshing…' : 'Refresh'}
-            </Button>
-          </>
+        status={{
+          label: `${items.length} waiting`,
+          tone: items.length > 0 ? 'accent' : 'neutral',
+        }}
+        mode={
+          <ProcessModeSwitch
+            section="watch.options"
+            label="Auto-approve"
+            notice="Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual."
+          />
         }
-      />
-
-      <ProcessModeSwitch
-        section="watch.options"
-        label="Auto-approve"
-        notice="Automatic approves a donor only when the match is exact, exactly one track is wanted, the target file exists, and both the target and the vault lack the language. Everything else waits for you; vault upgrades are always manual."
+        primaryAction={
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void refreshFiles()}
+            disabled={refreshing}
+          >
+            {refreshing ? 'Refreshing…' : 'Refresh'}
+          </Button>
+        }
       />
 
       {files.isLoading && <Spinner label="Loading donor queue" />}

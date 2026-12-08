@@ -207,23 +207,28 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 		// codec and channel count are the provenance a compressed reference
 		// records.
 		pre := info.Tracks[0]
+		// The measured span is taken once, before any encode, so the size
+		// decision and the staged row describe the same duration (#327).
+		length, source := w.extractionLength(ctx, out, info)
 		sourceCodec, sourceChannels := "", 0
 		if compress && tracks[i].Role == store.TrackRoleReference {
-			sourceCodec, sourceChannels = pre.Codec, pre.Channels
-			if err := w.encodeReference(ctx, out, pre, tracks[i].Lang); err != nil {
+			encoded, err := w.encodeReference(ctx, job.ID, out, pre, tracks[i].Lang, length)
+			if err != nil {
 				return nil, err
 			}
-			w.prober.Invalidate(out)
-			info, err = w.prober.Probe(ctx, out)
-			if err != nil {
-				return nil, fmt.Errorf("extract: probe encoded reference %s: %w", out, err)
-			}
-			if !isMatroskaFormat(info.Format) {
-				return nil, fmt.Errorf("extract: encoded reference %s is %q, not a Matroska container", out, info.Format)
+			if encoded {
+				sourceCodec, sourceChannels = pre.Codec, pre.Channels
+				w.prober.Invalidate(out)
+				info, err = w.prober.Probe(ctx, out)
+				if err != nil {
+					return nil, fmt.Errorf("extract: probe encoded reference %s: %w", out, err)
+				}
+				if !isMatroskaFormat(info.Format) {
+					return nil, fmt.Errorf("extract: encoded reference %s is %q, not a Matroska container", out, info.Format)
+				}
 			}
 		}
 		got := info.Tracks[0]
-		length, source := w.extractionLength(ctx, out, info)
 		bitrate := stagedTrackBitrate(info, got.BitrateBPS, length)
 		w.debugf("extract: job %d probed staged %s: codec=%s channels=%d bitrate=%d probed duration=%v measured=%v from %s",
 			job.ID, out, got.Codec, got.Channels, bitrate, info.Duration, length, source)
@@ -266,13 +271,28 @@ func (w *Worker) vaultOptions(ctx context.Context) (settings.VaultOptions, error
 	return options, nil
 }
 
-// encodeReference encodes the staged lossless file once to Opus and renames it
-// over the staged name. The temp file lives beside it in the job staging dir
-// and is removed on failure, so the two representations never coexist.
-func (w *Worker) encodeReference(ctx context.Context, staged string, pre probe.AudioTrack, lang probe.Language) error {
+// encodeReference applies the reference size guard (ADR-0031, #327) and, when
+// the encode is worth it, publishes the Opus result over the staged lossless
+// file. The estimate is checked before the encode and the measured temp after
+// it, because the 96 kbps estimate ignores container overhead; either refusal
+// leaves the lossless file in place. It reports whether the staged file now
+// holds the encoded bytes, so the caller records provenance only for a
+// reference it actually compressed.
+func (w *Worker) encodeReference(ctx context.Context, jobID int64, staged string, pre probe.AudioTrack, lang probe.Language, length time.Duration) (bool, error) {
+	lossless, err := os.Stat(staged)
+	if err != nil {
+		return false, fmt.Errorf("extract: stat staged reference %s: %w", staged, err)
+	}
+	verdict := transcode.ReferenceCompressionVerdict(pre.Codec, pre.BitrateBPS, length.Milliseconds(), lossless.Size(), pre.Channels)
+	if !verdict.Applicable {
+		w.debugf("extract: job %d: keep reference %s lossless: %s: %s",
+			jobID, staged, verdict.ReasonCode, verdict.Reason)
+		return false, nil
+	}
+
 	plan := transcode.Plan{
 		Codec:         transcode.CodecOpus,
-		BitrateBPS:    96000,
+		BitrateBPS:    transcode.ReferenceBitrateBPS,
 		Channels:      2,
 		ChannelLayout: "stereo",
 		SampleRate:    48000,
@@ -289,13 +309,24 @@ func (w *Worker) encodeReference(ctx context.Context, staged string, pre probe.A
 	}
 	if _, err := w.transcoder.Transcode(ctx, req); err != nil {
 		w.removeReferenceTemp(tmp)
-		return fmt.Errorf("extract: encode reference track %s: %w", staged, err)
+		return false, fmt.Errorf("extract: encode reference track %s: %w", staged, err)
+	}
+	encoded, err := os.Stat(tmp)
+	if err != nil {
+		w.removeReferenceTemp(tmp)
+		return false, fmt.Errorf("extract: stat encoded reference %s: %w", tmp, err)
+	}
+	if !transcode.ReferenceSavingWorthwhile(lossless.Size(), encoded.Size()) {
+		w.removeReferenceTemp(tmp)
+		w.debugf("extract: job %d: discard reference encode %s: %d bytes is not a worthwhile saving over %d bytes",
+			jobID, staged, encoded.Size(), lossless.Size())
+		return false, nil
 	}
 	if err := os.Rename(tmp, staged); err != nil {
 		w.removeReferenceTemp(tmp)
-		return fmt.Errorf("extract: publish reference track %s: %w", staged, err)
+		return false, fmt.Errorf("extract: publish reference track %s: %w", staged, err)
 	}
-	return nil
+	return true, nil
 }
 
 func (w *Worker) removeReferenceTemp(path string) {

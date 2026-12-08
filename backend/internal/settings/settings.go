@@ -616,9 +616,11 @@ type VaultNaming struct {
 //
 // CompressReferences decides whether a reference-only track — a language kept
 // only for sync timing, never a mux source — is encoded once, at ingest, to
-// Opus. It defaults to false and applies to new ingests only: an existing vault
-// track is never rewritten, so turning it on cannot change a single archived
-// file or digest.
+// Opus, and only when the size guard says that encode saves at least both 5%
+// and 256 KiB (a smaller saving keeps the lossless file and records no
+// provenance). It defaults to false and applies to new ingests; an existing
+// vault track is never rewritten automatically, and compressing archived
+// references is the explicit, previewed Vault action instead.
 type VaultOptions struct {
 	CompressReferences bool `json:"compress_references"`
 }

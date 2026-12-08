@@ -29,6 +29,7 @@ function queueItem(overrides: Partial<MuxQueueItem> = {}): MuxQueueItem {
     anchor_film_time_ms: 0,
     hint_count: 0,
     requested: false,
+    manual: false,
     ...overrides,
   }
 }
@@ -79,7 +80,7 @@ const queuedItem = queueItem({
   state_reason: 'Waiting to be analysed.',
   can_start: false,
 })
-/** A queued row in Manual (#311): it waits for Start sync. */
+/** A queued row in Manual (#311): it waits for Start analysis. */
 const manualQueuedItem = queueItem({
   id: 14,
   state: 'queued',
@@ -88,6 +89,18 @@ const manualQueuedItem = queueItem({
   precision_ms: 0,
   state_reason: 'Not started. Start the sync when you are ready.',
   can_start: true,
+  manual: true,
+})
+/**
+ * A manual (Studio) row whose analysis is ready (#341): the mux is the Studio's
+ * Publish, so the queue offers no Start and points at the Studio instead.
+ */
+const manualReadyItem = queueItem({
+  id: 15,
+  state: 'ready_for_review',
+  manual: true,
+  can_start: false,
+  state_reason: 'Analysis is ready. Publish it from the Studio when you want it.',
 })
 const analyzingItem = queueItem({
   id: 12,
@@ -573,11 +586,28 @@ describe('Mux Queue actions', () => {
     expect(calls).toEqual([])
   })
 
-  it('shows a Manual queued row as Not started and Start sync analyses it', async () => {
+  it('points a ready manual row at Publish in the Studio instead of a Start', async () => {
+    // #341: a manual job's mux is the Studio's Publish. The queue may not offer
+    // a Start the server would refuse; it sends the operator to the dialog.
+    const { fetchMock, calls } = muxFetch({ items: [manualReadyItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-15')
+    expect(
+      within(row).queryByRole('button', { name: /Start sync|Start analysis|Mux now/ }),
+    ).toBeNull()
+    const link = within(row).getByRole('link', { name: 'Publish in Sync Studio' })
+    expect(link).toHaveAttribute('href', '/sync?job=15')
+    expect(calls).toEqual([])
+  })
+
+  it('shows a Manual queued row as Not started and Start analysis analyses it', async () => {
     const user = userEvent.setup()
     // In Manual a queued row is genuine waiting work: the server advertises
-    // can_start, so the page offers the whole-run Start and a not-yet-started
-    // badge instead of implying the worker is already busy.
+    // can_start, so the page offers the analysis Start and a not-yet-started
+    // badge instead of implying the worker is already busy. A manual row never
+    // muxes from the queue (#341), so the label names only the analysis.
     const { fetchMock, calls } = muxFetch({ items: [manualQueuedItem] })
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<MuxQueuePage />)
@@ -585,7 +615,7 @@ describe('Mux Queue actions', () => {
     const row = await screen.findByTestId('mux-row-14')
     expect(within(row).getByText('Not started')).toBeInTheDocument()
     expect(within(row).queryByText('Queued')).toBeNull()
-    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
+    await user.click(within(row).getByRole('button', { name: 'Start analysis' }))
 
     await waitFor(() => {
       expect(
@@ -619,7 +649,7 @@ describe('Mux Queue actions', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-14')
-    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
+    await user.click(within(row).getByRole('button', { name: 'Start analysis' }))
 
     await waitFor(() => {
       expect(
@@ -628,7 +658,7 @@ describe('Mux Queue actions', () => {
     })
     expect(within(screen.getByTestId('mux-row-14')).getByText('Not started')).toBeInTheDocument()
     expect(
-      within(screen.getByTestId('mux-row-14')).queryByRole('button', { name: 'Start sync' }),
+      within(screen.getByTestId('mux-row-14')).queryByRole('button', { name: 'Start analysis' }),
     ).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/14/mux'])
   })

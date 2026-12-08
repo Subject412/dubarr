@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import type { HintLocal, MuxQueueItem } from '../lib/api'
 import {
   useCancelSyncJob,
@@ -197,8 +197,20 @@ function MuxQueueRow({
   } else if (item.state === 'queued' && item.can_start) {
     primary = (
       <Button size="sm" disabled={starting} onClick={onStart}>
-        Start sync
+        {item.manual ? 'Start analysis' : 'Start sync'}
       </Button>
+    )
+  } else if (item.state === 'ready_for_review' && item.manual) {
+    // #341: a manual job's mux is the Studio's Publish, and the server refuses
+    // Start here. The row sends the operator to the one place that can do it.
+    primary = (
+      <Link
+        to={`/sync?job=${item.id}`}
+        data-testid={`mux-publish-${item.id}`}
+        className="text-sm font-medium text-accent-400 hover:underline"
+      >
+        Publish in Sync Studio
+      </Link>
     )
   } else if (item.state === 'ready_for_review' && item.can_start && item.hint_count === 0) {
     primary = (

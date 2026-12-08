@@ -1,8 +1,10 @@
 import type { VaultNaming } from '../lib/api'
+import { helpIdFor } from '../lib/help-id'
 import { settingsHelp } from '../lib/settings-help'
 import {
   VAULT_NAMING_PRESET_KEYS,
   VAULT_NAMING_PRESETS,
+  VAULT_TOKEN_LIST,
   namingPresetFor,
   previewEpisodeFile,
   previewMovieFile,
@@ -10,7 +12,7 @@ import {
   validateMovieTemplate,
   type VaultNamingPreset,
 } from '../lib/vault-naming'
-import { Alert, Field, Input, Select } from './ui'
+import { Alert, Field, InfoTip, Input, Select } from './ui'
 
 /**
  * The `vault.naming` card (#47): a named preset and the two file-name patterns,
@@ -69,8 +71,8 @@ export function VaultNamingSettings({
 
   const preset = namingPresetFor(value)
   const moviePreview = previewMovieFile(value) ?? 'Fix the movie pattern below to see an example.'
-  const episodePreview =
-    previewEpisodeFile(value) ?? 'Fix the episode pattern below to see an example.'
+  const episodeFile = previewEpisodeFile(value)
+  const episodePreview = episodeFile ?? 'Fix the episode pattern below to see an example.'
 
   const pickPreset = (next: VaultNamingPreset) => {
     // "Custom" is a state, not a choice: it describes patterns that match no
@@ -120,6 +122,14 @@ export function VaultNamingSettings({
           htmlFor="vault-naming-movie"
           hint="Dubarr adds the language suffix itself, so a pattern never ends in .mka."
           help={settingsHelp('vault.naming', 'movie_template')}
+          labelAction={
+            <InfoTip
+              glyph="?"
+              id={helpIdFor('Movie file name tokens')}
+              label="Movie file name tokens"
+              text={`Tokens: ${VAULT_TOKEN_LIST}`}
+            />
+          }
           error={movieError}
         >
           <Input
@@ -139,12 +149,23 @@ export function VaultNamingSettings({
           help={settingsHelp('vault.naming', 'episode_template')}
           error={episodeError}
         >
-          <Input
-            id="vault-naming-episode"
-            value={value.episode_template}
-            spellCheck={false}
-            onChange={(event) => onChange({ ...value, episode_template: event.target.value })}
-          />
+          <div className="space-y-1.5">
+            {episodeFile !== null && (
+              <p
+                data-testid="vault-naming-episode-example"
+                className="font-mono text-xs text-zinc-400"
+              >
+                {episodeFile}
+              </p>
+            )}
+            <Input
+              id="vault-naming-episode"
+              value={value.episode_template}
+              spellCheck={false}
+              aria-describedby={helpIdFor('Episode file name')}
+              onChange={(event) => onChange({ ...value, episode_template: event.target.value })}
+            />
+          </div>
         </Field>
       </div>
 

@@ -87,7 +87,18 @@ function controlForHelpId(id: string, trigger: Element): Element | null {
   return null
 }
 
-export function InfoTip({ id, label, text }: { id: string; label: string; text: string }) {
+export function InfoTip({
+  id,
+  label,
+  text,
+  glyph = 'i',
+}: {
+  id: string
+  label: string
+  text: string
+  /** The character in the trigger: `i` for long-form help, `?` for a token list. */
+  glyph?: string
+}) {
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -149,7 +160,7 @@ export function InfoTip({ id, label, text }: { id: string; label: string; text: 
         }}
         className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-ink-600 text-[10px] font-semibold leading-none text-zinc-400 hover:border-accent-500 hover:text-accent-400 focus-visible:outline-2 focus-visible:outline-accent-400"
       >
-        i
+        {glyph}
       </button>
       {open && (
         <div
@@ -166,13 +177,24 @@ export function InfoTip({ id, label, text }: { id: string; label: string; text: 
   )
 }
 
-function FieldLabel({ label, htmlFor, help }: { label: string; htmlFor?: string; help?: string }) {
+function FieldLabel({
+  label,
+  htmlFor,
+  help,
+  labelAction,
+}: {
+  label: string
+  htmlFor?: string
+  help?: string
+  labelAction?: ReactNode
+}) {
   return (
     <div className="flex items-center gap-1.5">
       <label htmlFor={htmlFor} className="block text-sm font-medium text-zinc-200">
         {label}
       </label>
       {help && <InfoTip id={helpIdFor(label)} label={label} text={help} />}
+      {labelAction}
     </div>
   )
 }
@@ -183,6 +205,7 @@ export function Field({
   error,
   htmlFor,
   help,
+  labelAction,
   hidden = false,
   trailing,
   children,
@@ -198,6 +221,8 @@ export function Field({
   trailing?: ReactNode
   /** Long-form definition rendered in an info popover instead of inline text. */
   help?: string
+  /** An extra affordance rendered after the built-in help tip, in the label row. */
+  labelAction?: ReactNode
   /**
    * A control that does not apply under the current settings must be absent,
    * not greyed out: render nothing at all (no label, no input, no disabled
@@ -219,7 +244,7 @@ export function Field({
 
   return (
     <div className="space-y-1.5">
-      <FieldLabel label={label} htmlFor={htmlFor} help={help} />
+      <FieldLabel label={label} htmlFor={htmlFor} help={help} labelAction={labelAction} />
       {trailing ? (
         <div className="flex items-center gap-2">
           <div className="min-w-0 flex-1">{content}</div>

@@ -29,6 +29,7 @@ import {
   type HintResponse,
   type HistoryPage,
   type HistoryQuery,
+  type HistorySource,
   type LibraryMovieResource,
   type LibraryRootsInstance,
   type LibrarySearchResponse,
@@ -67,12 +68,15 @@ import {
 import { fetchLibraryHealth, librarySyncPollInterval, type LibraryHealthResponse } from './library'
 
 /**
- * The only filters the History page's own reads take today: one Radarr/episode
- * cache row, or one Sonarr series. The global page passes neither.
+ * The filters the History page's own reads take: one Radarr/episode cache row,
+ * or one Sonarr series, plus the mux-only source filter (#342). The global page
+ * passes only `source`; per-file cards pass the cache scope and never a source.
  */
 export type HistoryFilters = {
   libraryCacheId?: number
   seriesId?: number
+  /** Mux history only; the extraction read would 400 on it. */
+  source?: HistorySource
 }
 
 export const queryKeys = {
@@ -661,6 +665,17 @@ function historyRequest(filters: HistoryFilters, beforeId: number): HistoryQuery
 }
 
 /**
+ * The mux read's own request: the shared history fields plus the origin filter.
+ * `source` stays out of `historyRequest` so the extraction read, which the
+ * server answers with 400 for `source`, can never pick it up (#342).
+ */
+function muxHistoryRequest(filters: HistoryFilters, beforeId: number): HistoryQuery {
+  const query = historyRequest(filters, beforeId)
+  if (filters.source) query.source = filters.source
+  return query
+}
+
+/**
  * Terminal donor extractions, newest id first. The cursor is the last returned
  * id and lives only in this query's cache, so each tab and each per-file card
  * pages independently.
@@ -683,7 +698,7 @@ export function useMuxHistory(
 ): UseInfiniteQueryResult<InfiniteData<HistoryPage<MuxHistoryItem>, number>> {
   return useInfiniteQuery({
     queryKey: queryKeys.muxHistory(filters),
-    queryFn: ({ pageParam }) => api.historyMuxes(historyRequest(filters, pageParam)),
+    queryFn: ({ pageParam }) => api.historyMuxes(muxHistoryRequest(filters, pageParam)),
     initialPageParam: 0,
     getNextPageParam: (lastPage) => lastPage.next_before_id ?? undefined,
     staleTime: 10_000,

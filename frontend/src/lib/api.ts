@@ -895,12 +895,24 @@ function historyQueryString(query: HistoryQuery): string {
     params.set('before_id', String(query.before_id))
   }
   if (query.status) params.set('status', query.status)
+  if (query.source) params.set('source', query.source)
   if (query.library_cache_id != null) {
     params.set('library_cache_id', String(query.library_cache_id))
   }
   if (query.series_id != null) params.set('series_id', String(query.series_id))
   const qs = params.toString()
   return qs ? `?${qs}` : ''
+}
+
+/**
+ * The extraction read has no `source` dimension: the extraction route answers
+ * `source` with 400 (#342), so the parameter is stripped here rather than
+ * trusted to the caller. Only mux history is origin-filterable.
+ */
+function extractionQueryString(query: HistoryQuery): string {
+  const shared = { ...query }
+  delete shared.source
+  return historyQueryString(shared)
 }
 
 export type QueueTransition = {
@@ -1874,6 +1886,11 @@ export type MuxHistoryItem = {
   /** The server-owned terminal sentence: a cancellation cause or the recorded error. */
   reason: string
   origin_donor_filename?: string
+  /**
+   * True when the job has no queue origin — published by hand from the Studio,
+   * so its own id is the publishing job id (#342).
+   */
+  manual: boolean
   created_at: string
   finished_at: string
 }
@@ -1884,12 +1901,20 @@ export type HistoryPage<T> = {
   next_before_id?: number
 }
 
+/** Whether a mux came from the queue (`automatic`) or a hand-published job. */
+export type HistorySource = 'automatic' | 'manual'
+
 /** The shared query surface of both history reads. */
 export type HistoryQuery = {
   limit?: number
   /** Exclusive cursor: rows with `id < before_id`. */
   before_id?: number
   status?: string
+  /**
+   * Narrows mux history by origin only: the extraction route rejects it with
+   * 400, so the extraction read never sends it (#342).
+   */
+  source?: HistorySource
   /** One Radarr movie cache row, or one episode cache row. */
   library_cache_id?: number
   /** Every episode file of one Sonarr series. */
@@ -2226,9 +2251,12 @@ export const api = {
   /** Terminal donor extractions, newest id first; one keyset page at a time. */
   historyExtractions: (query: HistoryQuery = {}) =>
     request<HistoryPage<ExtractionHistoryItem>>(
-      `/api/history/extractions${historyQueryString(query)}`,
+      `/api/history/extractions${extractionQueryString(query)}`,
     ),
-  /** Terminal mux jobs, newest id first; one keyset page at a time. */
+  /**
+   * Terminal mux jobs, newest id first; one keyset page at a time. This is the
+   * only history read that carries `source`.
+   */
   historyMuxes: (query: HistoryQuery = {}) =>
     request<HistoryPage<MuxHistoryItem>>(`/api/history/muxes${historyQueryString(query)}`),
   /**

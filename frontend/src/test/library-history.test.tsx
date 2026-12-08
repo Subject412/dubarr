@@ -90,6 +90,7 @@ function muxItem(overrides: Partial<MuxHistoryItem> = {}): MuxHistoryItem {
     verdict: 'ok',
     precision_ms: 10,
     reason: 'The mux completed.',
+    manual: false,
     created_at: createdAt,
     finished_at: finishedAt,
     ...overrides,

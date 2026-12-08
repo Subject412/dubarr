@@ -632,3 +632,101 @@ describe('separate Radarr and Sonarr sections (#194)', () => {
     })
   })
 })
+
+// #466: the group titles read as labels, not items, and the item rows are
+// tighter than the block rhythm. Every assertion here is scoped to the desktop
+// submenu or to the narrow chip row on purpose.
+describe('settings submenu hierarchy (#466)', () => {
+  it('separates each Settings group title from its items', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const labels = Array.from(submenu().querySelectorAll('p[data-settings-group]'))
+    expect(labels).toHaveLength(SETTINGS_GROUPS.length)
+    for (const label of labels) {
+      expect(label).toHaveClass('text-zinc-300')
+      expect(label).toHaveClass('font-semibold')
+      expect(label).toHaveClass('uppercase')
+      expect(label).toHaveClass('tracking-wider')
+      expect(label).not.toHaveClass('text-zinc-500')
+      expect(label.closest('a')).toBeNull()
+      expect(label.className).not.toMatch(/(^|\s)hover:/)
+    }
+  })
+
+  it('rules off every group after the first', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const labels = Array.from(submenu().querySelectorAll('p[data-settings-group]'))
+    expect(labels).toHaveLength(SETTINGS_GROUPS.length)
+    labels.forEach((label, index) => {
+      const item = label.closest('li')
+      expect(item).not.toBeNull()
+      if (index === 0) {
+        expect(item).not.toHaveClass('border-t')
+        expect(item).not.toHaveClass('pt-2')
+      } else {
+        expect(item).toHaveClass('border-t')
+        expect(item).toHaveClass('pt-2')
+      }
+    })
+  })
+
+  it('tightens the items under the group title', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const links = within(submenu()).getAllByRole('link')
+    expect(links).toHaveLength(SETTINGS_SECTIONS.length)
+    for (const link of links) {
+      expect(link).toHaveClass('py-1')
+      expect(link).not.toHaveClass('py-1.5')
+    }
+
+    const innerLists = Array.from(submenu().querySelectorAll('ul')).filter(
+      (list) => list.id !== 'settings-submenu',
+    )
+    expect(innerLists).toHaveLength(SETTINGS_GROUPS.length)
+    for (const list of innerLists) {
+      expect(list).toHaveClass('space-y-0.5')
+    }
+  })
+
+  it('keeps the active row the only fill', async () => {
+    mockFetch()
+    renderShell('/settings?section=mux.options')
+    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
+
+    const links = within(submenu()).getAllByRole('link')
+    const current = links.filter((link) => link.getAttribute('aria-current') === 'page')
+    expect(current).toHaveLength(1)
+    expect(current[0]).toHaveClass('bg-accent-500/10')
+    for (const link of links.filter((candidate) => candidate !== current[0])) {
+      expect(link).not.toHaveClass('bg-accent-500/10')
+    }
+  })
+
+  it('marks the chip-row groups', async () => {
+    mockFetch()
+    renderShell('/settings')
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const chips = screen.getByRole('navigation', { name: 'Settings categories' })
+    const labels = Array.from(chips.querySelectorAll('[data-settings-group]'))
+    expect(labels).toHaveLength(SETTINGS_GROUPS.length)
+    labels.forEach((label, index) => {
+      expect(label).toHaveClass('text-zinc-300')
+      expect(label).not.toHaveClass('text-zinc-500')
+      if (index > 0) {
+        expect(label).toHaveClass('border-l')
+        expect(label).toHaveClass('pl-2')
+      } else {
+        expect(label).not.toHaveClass('border-l')
+      }
+    })
+  })
+})

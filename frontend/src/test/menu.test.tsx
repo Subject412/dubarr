@@ -34,6 +34,14 @@ function sizeMenu(menu: HTMLElement, width: number, height: number) {
   Object.defineProperty(menu, 'scrollHeight', { configurable: true, value: height })
 }
 
+/** Render the shell's content-column marker at `[left, right]` (0 wide = unmeasured). */
+function boundaryAt(left: number, right: number): HTMLElement {
+  const view = render(<div data-testid="menu-boundary" data-menu-boundary />)
+  const boundary = view.getByTestId('menu-boundary')
+  boundary.getBoundingClientRect = () => rectAt(0, left, right - left, 420)
+  return boundary
+}
+
 /** Shadow the (unimplemented in jsdom) natural height for every element. */
 function stubScrollHeight(height: number): () => void {
   Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
@@ -471,6 +479,89 @@ describe('Menu', () => {
 
     // 900 would overflow; 1024 - 224 - 8 = 792.
     expect(menu).toHaveStyle({ left: '792px' })
+  })
+
+  it('clamps an end-aligned menu to the content boundary (#464)', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('innerWidth', 1600)
+    vi.stubGlobal('innerHeight', 420)
+    boundaryAt(240, 1600)
+    render(<Menu label="More actions" items={makeItems()} portal />)
+    const trigger = screen.getByRole('button', { name: 'More actions' })
+    trigger.getBoundingClientRect = () => rectAt(100, 250)
+
+    await user.click(trigger)
+    const menu = screen.getByRole('menu', { name: 'More actions' })
+    sizeMenu(menu, 224, 120)
+    fireEvent.resize(window)
+
+    // Preferred right 1600 - 282 = 1318; the content edge allows
+    // 1600 - 248 - 224 = 1128, so the menu resolves to left 248.
+    expect(menu).toHaveStyle({ right: '1128px' })
+  })
+
+  it('clamps a start-aligned menu to the content boundary (#464)', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('innerWidth', 1600)
+    vi.stubGlobal('innerHeight', 420)
+    boundaryAt(240, 1600)
+    render(<Menu label="More actions" items={makeItems()} portal align="start" />)
+    const trigger = screen.getByRole('button', { name: 'More actions' })
+    trigger.getBoundingClientRect = () => rectAt(100, 200)
+
+    await user.click(trigger)
+    const menu = screen.getByRole('menu', { name: 'More actions' })
+    sizeMenu(menu, 224, 120)
+    fireEvent.resize(window)
+
+    // The trigger sits under the column edge; the popover resolves to 240 + 8.
+    expect(menu).toHaveStyle({ left: '248px' })
+  })
+
+  it('falls back to the viewport for a zero-width boundary (#464)', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('innerWidth', 1600)
+    vi.stubGlobal('innerHeight', 420)
+    boundaryAt(0, 0)
+    const first = render(<Menu label="More actions" items={makeItems()} portal />)
+    const endTrigger = screen.getByRole('button', { name: 'More actions' })
+    endTrigger.getBoundingClientRect = () => rectAt(100, 250)
+
+    await user.click(endTrigger)
+    let menu = screen.getByRole('menu', { name: 'More actions' })
+    sizeMenu(menu, 224, 120)
+    fireEvent.resize(window)
+
+    // No boundary: the viewport clamp, exactly as before the change.
+    expect(menu).toHaveStyle({ right: '1318px' })
+
+    first.unmount()
+    render(<Menu label="More actions" items={makeItems()} portal align="start" />)
+    const startTrigger = screen.getByRole('button', { name: 'More actions' })
+    startTrigger.getBoundingClientRect = () => rectAt(100, 100)
+    await user.click(startTrigger)
+    menu = screen.getByRole('menu', { name: 'More actions' })
+    sizeMenu(menu, 224, 120)
+    fireEvent.resize(window)
+
+    expect(menu).toHaveStyle({ left: '100px' })
+  })
+
+  it('portals to the root, above the nav layer (#464)', async () => {
+    const user = userEvent.setup()
+    render(
+      <>
+        <aside aria-label="nav layer" className="z-30" />
+        <Menu label="More actions" items={makeItems()} portal />
+      </>,
+    )
+    await openWithClick(user)
+
+    const menu = screen.getByRole('menu', { name: 'More actions' })
+    expect(menu.parentElement).toBe(document.body)
+    expect(menu.className).toContain('fixed')
+    expect(menu.className).toContain('z-[55]')
+    expect(screen.getByRole('complementary', { name: 'nav layer' }).className).toContain('z-30')
   })
 
   it('still closes with Escape when every item is disabled', async () => {

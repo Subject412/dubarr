@@ -2,6 +2,21 @@ import { useRef, useState } from 'react'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Drawer } from '../components/Drawer'
+import { Menu } from '../components/Menu'
+
+function rectAt(top: number, left: number, width = 32, height = 24): DOMRect {
+  return {
+    top,
+    bottom: top + height,
+    left,
+    right: left + width,
+    width,
+    height,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect
+}
 
 beforeEach(() => {
   document.body.style.overflow = ''
@@ -245,5 +260,41 @@ describe('Drawer', () => {
       </Drawer>,
     )
     expect(screen.getByRole('dialog')).toHaveClass('max-w-4xl')
+  })
+
+  it('clamps a drawer-hosted menu to the content boundary (#464)', () => {
+    vi.stubGlobal('innerWidth', 1600)
+    vi.stubGlobal('innerHeight', 420)
+    // The content column marker lives in the app, not in the drawer's portal.
+    const boundary = render(<div data-menu-boundary />).container
+      .firstElementChild as HTMLElement
+    boundary.getBoundingClientRect = () => rectAt(0, 240, 1360, 420)
+
+    render(
+      <Drawer
+        open
+        onClose={() => {}}
+        title="Job details"
+        headerActions={
+          <Menu
+            label="Bench actions"
+            portal
+            align="start"
+            items={[{ id: 'rescan', label: 'Rescan', onSelect: vi.fn() }]}
+          />
+        }
+      >
+        <p>bench content</p>
+      </Drawer>,
+    )
+    const trigger = screen.getByRole('button', { name: 'Bench actions' })
+    // Simulate the drawer's left edge sitting under the nav column.
+    trigger.getBoundingClientRect = () => rectAt(100, 100)
+
+    fireEvent.click(trigger)
+
+    const menu = screen.getByRole('menu', { name: 'Bench actions' })
+    expect(menu.parentElement).toBe(document.body)
+    expect(menu).toHaveStyle({ left: '248px' })
   })
 })

@@ -5,68 +5,49 @@ import { cn } from '../lib/cn'
 import {
   resolveSettingsSectionKey,
   SETTINGS_GROUPS,
-  SETTINGS_SECTIONS,
   settingsSectionsInGroup,
-  type SettingsSection,
 } from '../lib/settings-sections'
+import { DESKTOP_NAV_QUERY, useMediaQuery } from '../lib/use-media-query'
+import { readNavCollapsed, writeNavCollapsed } from '../lib/nav-preference'
+import { AppShellNav, visibleNavItems } from './AppShellNav'
+import { NavDrawer } from './NavDrawer'
 import { Badge } from './ui'
 import { ChangePasswordDialog } from './ChangePasswordDialog'
 import { ThemeSelector } from './ThemeSelector'
-
-type NavChild = {
-  to: string
-  label: string
-  section: SettingsSection['key']
-  group: SettingsSection['group']
-}
-
-type NavItem = {
-  to: string
-  label: string
-  icon: string
-  admin?: boolean
-  children?: NavChild[]
-}
-
-/**
- * Primary navigation. The `NavLink`s below deliberately omit `end`: keeping the
- * prefix match means `/library/radarr/:id` (and `/library/sonarr/:id`) keeps
- * the product's own tab active.
- */
-const navItems: NavItem[] = [
-  // "Library" is the audio archive (`/vault`, route unchanged); the arr mirror
-  // is two pages named after the product they read (#193).
-  { to: '/vault', label: 'Library', icon: '♫' },
-  { to: '/donors', label: 'Donor Queue', icon: '✓' },
-  { to: '/mux', label: 'Mux Queue', icon: '⇄' },
-  { to: '/history', label: 'History', icon: '◷' },
-  { to: '/library/radarr', label: 'Radarr', icon: '▤' },
-  { to: '/library/sonarr', label: 'Sonarr', icon: '▥' },
-  { to: '/sync', label: 'Sync Studio', icon: '◉' },
-  {
-    to: '/settings',
-    label: 'Settings',
-    icon: '⚙',
-    // Generated from the same registry the Settings page renders, so the
-    // submenu can never offer a category that has no section card.
-    children: SETTINGS_SECTIONS.map((section) => ({
-      to: `/settings?section=${section.key}`,
-      label: section.title,
-      section: section.key,
-      group: section.group,
-    })),
-  },
-  { to: '/system', label: 'System', icon: '♥' },
-  { to: '/logs', label: 'Logs', icon: '≡', admin: true },
-  { to: '/tokens', label: 'API Tokens', icon: '⚿', admin: true },
-]
 
 export function AppShell() {
   const navigate = useNavigate()
   const me = useMe()
   const logout = useLogout()
   const location = useLocation()
-  const visibleNav = navItems.filter((item) => !item.admin || me.data?.is_admin)
+  const visibleNav = visibleNavItems(me.data?.is_admin)
+
+  // #465: one header button drives the sticky column at `md`+ (remembered for
+  // the browser session) and the overlay drawer below it (never remembered).
+  const isDesktop = useMediaQuery(DESKTOP_NAV_QUERY)
+  const [desktopNavVisible, setDesktopNavVisible] = useState(() => !readNavCollapsed())
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const navButtonRef = useRef<HTMLButtonElement>(null)
+  const navExpanded = isDesktop ? desktopNavVisible : drawerOpen
+  const navControls = isDesktop ? 'app-sidebar-nav' : 'app-nav-drawer'
+
+  const toggleNavigation = () => {
+    if (isDesktop) {
+      const next = !desktopNavVisible
+      setDesktopNavVisible(next)
+      writeNavCollapsed(!next)
+    } else {
+      setDrawerOpen((open) => !open)
+    }
+  }
+
+  // A resize across `md` unmounts the drawer (and its focus trap); resizing
+  // back must not reopen it.
+  // oxlint-disable react/set-state-in-effect
+  useEffect(() => {
+    if (isDesktop) setDrawerOpen(false)
+  }, [isDesktop])
+  // oxlint-enable react/set-state-in-effect
 
   const onSettings = location.pathname === '/settings'
   const sectionParam = new URLSearchParams(location.search).get('section')
@@ -108,112 +89,72 @@ export function AppShell() {
 
   return (
     <div className="flex h-dvh bg-ink-950 text-zinc-200">
-      <aside className="hidden w-60 shrink-0 flex-col border-r border-ink-800 bg-ink-900 md:sticky md:top-0 md:h-dvh md:flex md:self-start">
-        <div className="flex h-16 items-center gap-2 border-b border-ink-800 px-5">
-          <img
-            src="/icon-512.png"
-            alt=""
-            aria-hidden="true"
-            className="h-8 w-8 object-contain"
-          />
-          <div>
-            <p className="text-sm font-semibold tracking-wide text-zinc-100">Dubarr</p>
-            <p className="text-[11px] uppercase tracking-wider text-zinc-500">dubbing sync</p>
+      {isDesktop && desktopNavVisible && (
+        <aside className="z-30 hidden w-60 shrink-0 flex-col border-r border-ink-800 bg-ink-900 md:sticky md:top-0 md:h-dvh md:flex md:self-start">
+          <div className="flex h-16 items-center gap-2 border-b border-ink-800 px-5">
+            <img
+              src="/icon-512.png"
+              alt=""
+              aria-hidden="true"
+              className="h-8 w-8 object-contain"
+            />
+            <div>
+              <p className="text-sm font-semibold tracking-wide text-zinc-100">Dubarr</p>
+              <p className="text-[11px] uppercase tracking-wider text-zinc-500">dubbing sync</p>
+            </div>
           </div>
-        </div>
-        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto p-3">
-          {visibleNav.map((item) => {
-            const hasChildren = Boolean(item.children?.length)
-            const expanded = hasChildren && settingsExpanded
-            return (
-              <div key={item.to}>
-                <div className="flex items-center gap-1">
-                  <NavLink
-                    to={item.to}
-                    onClick={() => setManuallyExpanded(null)}
-                    className={({ isActive }) =>
-                      cn(
-                        'flex flex-1 items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors',
-                        isActive
-                          ? 'bg-accent-500/10 text-accent-400'
-                          : 'text-zinc-400 hover:bg-ink-800 hover:text-zinc-100',
-                      )
-                    }
-                  >
-                    <span aria-hidden className="w-4 text-center">
-                      {item.icon}
-                    </span>
-                    <span className="flex-1">{item.label}</span>
-                  </NavLink>
-                  {hasChildren && (
-                    <button
-                      type="button"
-                      aria-label="Settings categories"
-                      aria-expanded={expanded}
-                      aria-controls="settings-submenu"
-                      onClick={() => setManuallyExpanded(!expanded)}
-                      className="rounded-md px-1.5 py-2 text-xs text-zinc-500 hover:bg-ink-800 hover:text-zinc-200"
-                    >
-                      <span aria-hidden className={cn('inline-block transition-transform', expanded && 'rotate-180')}>
-                        ▾
-                      </span>
-                    </button>
-                  )}
-                </div>
-                {hasChildren && (
-                  <ul
-                    id="settings-submenu"
-                    hidden={!expanded}
-                    className="mt-1 space-y-1 border-l border-ink-800 pl-3"
-                  >
-                    {/* #338: the submenu is four labelled blocks, in the same
-                        order as the content headings. A group heading is a
-                        label, never a link. */}
-                    {SETTINGS_GROUPS.map((group) => {
-                      const children =
-                        item.children?.filter((child) => child.group === group.key) ?? []
-                      if (children.length === 0) return null
-                      return (
-                        <li key={group.key}>
-                          <p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                            {group.title}
-                          </p>
-                          <ul className="space-y-0.5">
-                            {children.map((child) => (
-                              <li key={child.to}>
-                                <Link
-                                  to={child.to}
-                                  replace={onSettings}
-                                  aria-current={activeSection === child.section ? 'page' : undefined}
-                                  className={cn(
-                                    'block rounded-md px-3 py-1.5 text-xs transition-colors',
-                                    activeSection === child.section
-                                      ? 'bg-accent-500/10 text-accent-400'
-                                      : 'text-zinc-500 hover:bg-ink-800 hover:text-zinc-100',
-                                  )}
-                                >
-                                  {child.label}
-                                </Link>
-                              </li>
-                            ))}
-                          </ul>
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
-              </div>
-            )
-          })}
-        </nav>
-        <div className="border-t border-ink-800 p-4 text-xs text-zinc-500">
-          <p>self-hosted</p>
-        </div>
-      </aside>
+          <AppShellNav
+            id="app-sidebar-nav"
+            isAdmin={me.data?.is_admin}
+            settingsExpanded={settingsExpanded}
+            onToggleSettings={() => setManuallyExpanded(!settingsExpanded)}
+            activeSection={activeSection}
+            onSettings={onSettings}
+            onNavigate={() => setManuallyExpanded(null)}
+          />
+          <div className="border-t border-ink-800 p-4 text-xs text-zinc-500">
+            <p>self-hosted</p>
+          </div>
+        </aside>
+      )}
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {!isDesktop && (
+        <NavDrawer
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          returnFocusRef={navButtonRef}
+        >
+          <AppShellNav
+            id="app-nav-drawer"
+            isAdmin={me.data?.is_admin}
+            settingsExpanded={settingsExpanded}
+            onToggleSettings={() => setManuallyExpanded(!settingsExpanded)}
+            activeSection={activeSection}
+            onSettings={onSettings}
+            onNavigate={() => {
+              setManuallyExpanded(null)
+              setDrawerOpen(false)
+            }}
+          />
+        </NavDrawer>
+      )}
+
+      {/* #464: the boundary a portalled row menu clamps to (never under the
+          z-30 nav). When the column is absent this element spans the viewport. */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-menu-boundary>
         <header className="flex h-16 items-center justify-between gap-4 border-b border-ink-800 bg-ink-900/70 px-5 backdrop-blur">
           <div className="flex items-center gap-3">
+            <button
+              ref={navButtonRef}
+              type="button"
+              aria-label={navExpanded ? 'Close navigation' : 'Open navigation'}
+              aria-expanded={navExpanded}
+              aria-controls={navControls}
+              onClick={toggleNavigation}
+              className="-ml-2 inline-flex h-9 w-9 items-center justify-center rounded-md text-zinc-400 hover:bg-ink-800 hover:text-zinc-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-400"
+            >
+              <span aria-hidden="true" className="text-lg leading-none">☰</span>
+            </button>
             <img
               src="/icon-512.png"
               alt=""
@@ -271,7 +212,13 @@ export function AppShell() {
                 </div>
               )}
             </div>
-            {me.data?.is_admin && <Badge tone="accent">Administrator</Badge>}
+            {me.data?.is_admin && (
+              // Hidden below `sm` so the hamburger fits a 320 px header; the
+              // account button still names the user.
+              <span className="hidden sm:inline-flex">
+                <Badge tone="accent">Administrator</Badge>
+              </span>
+            )}
           </div>
         </header>
 
@@ -300,11 +247,14 @@ export function AppShell() {
           >
             {/* #338: the same four group labels separate the chips. They are
                 non-link labels — the row must stay one scrollable line. */}
-            {SETTINGS_GROUPS.map((group) => (
+            {SETTINGS_GROUPS.map((group, index) => (
               <Fragment key={group.key}>
                 <span
                   data-settings-group={group.key}
-                  className="whitespace-nowrap px-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500"
+                  className={cn(
+                    'whitespace-nowrap py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-300',
+                    index > 0 ? 'border-l border-ink-700 pl-2 pr-1' : 'px-1',
+                  )}
                 >
                   {group.title}
                 </span>

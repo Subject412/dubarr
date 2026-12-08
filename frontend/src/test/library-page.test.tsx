@@ -1023,4 +1023,70 @@ describe('library page per-item rescan (#29)', () => {
     expect(screen.queryByRole('menuitem')).toBeNull()
     expect(trigger).toHaveFocus()
   })
+
+  it('clamps a last-column row menu to the content boundary (#464)', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal('innerWidth', 1600)
+    vi.stubGlobal('innerHeight', 420)
+    mockLibrary({
+      instances: [instance()],
+      movies: (url) =>
+        pageOf(
+          [
+            movieResource({
+              id: 2,
+              title: 'Dune',
+              target_file_path: '/media/movies/Dune (2021)/Dune.2021.mkv',
+            }),
+          ],
+          url,
+        ),
+    })
+    const view = renderWithProviders(
+      <div data-menu-boundary>
+        <RadarrPage />
+      </div>,
+      { route: '/library/radarr' },
+    )
+    // The shell's content column: [240, 1600] with the nav visible.
+    const boundary = view.container.querySelector('[data-menu-boundary]') as HTMLElement
+    boundary.getBoundingClientRect = () =>
+      ({
+        top: 0,
+        bottom: 420,
+        left: 240,
+        right: 1600,
+        width: 1360,
+        height: 420,
+        x: 240,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    const row = (await screen.findByText('Dune')).closest('tr') as HTMLElement
+    const trigger = within(row).getByRole('button', { name: 'Actions for Dune' })
+    // The trailing action cell scrolled under the column edge.
+    trigger.getBoundingClientRect = () =>
+      ({
+        top: 100,
+        bottom: 124,
+        left: 100,
+        right: 132,
+        width: 32,
+        height: 24,
+        x: 100,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    await user.click(trigger)
+    const menu = await screen.findByRole('menu', { name: 'Actions for Dune' })
+    Object.defineProperty(menu, 'offsetWidth', { configurable: true, value: 224 })
+    fireEvent.resize(window)
+
+    expect(menu.parentElement).toBe(document.body)
+    // Preferred right 1600 - 132 = 1468; the content edge allows 1128 (left 248).
+    expect(menu).toHaveStyle({ right: '1128px' })
+    expect(1600 - Number.parseFloat(menu.style.right) - 224).toBeGreaterThanOrEqual(248)
+  })
 })

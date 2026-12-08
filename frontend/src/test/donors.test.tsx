@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { DonorPreviewProvider, useDonorPreview } from '../components/DonorPreview'
 import { DonorsPage } from '../pages/Donors'
 import { queryKeys } from '../lib/hooks'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
@@ -3534,7 +3535,52 @@ describe('donor track preview (#467)', () => {
     })
   })
 
-  it('shifts the window by 30 s and disables at the track ends', async () => {
+  it('clamps a scrub to the track end instead of requesting a window past it', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile], preview: { trackMs: 120_000 } })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    // A live WebM may report no seekable ranges, so a scrub is a new window.
+    Object.defineProperty(audio, 'seekable', {
+      configurable: true,
+      value: { length: 0, start: () => 0, end: () => 0 },
+    })
+
+    // Two shifts put the loaded window at 1:00, so scrubbing to its end asks
+    // for the last whole window (1:30) and not for one past the track.
+    for (const fromMs of ['30000', '60000']) {
+      await user.click(within(row).getByRole('button', { name: 'Forward 30 seconds' }))
+      await waitFor(() => expect(audio.getAttribute('src')).toContain(`from_ms=${fromMs}`))
+      fireEvent.playing(audio)
+    }
+    const slider = within(row).getByRole('slider', {
+      name: 'Seek within preview of track 1 (pl)',
+    })
+    fireEvent.change(slider, { target: { value: '30000' } })
+
+    await waitFor(() => {
+      const reads = calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')
+      expect(reads).toHaveLength(4)
+      expect(String(reads[3]?.[0])).toContain('from_ms=90000')
+    })
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=90000'))
+    fireEvent.playing(audio)
+
+    // The last window has nowhere further to go: a second scrub is not a
+    // request, it is a clamp that lands on the window already loaded.
+    fireEvent.change(slider, { target: { value: '30000' } })
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(4)
+  })
+
+
+  it('shifts the window by 30 s and refuses at the track ends', async () => {
     const fetchMock = donorsFetch({ files: [readyFile], preview: { trackMs: 60_000 } })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
@@ -3547,7 +3593,11 @@ describe('donor track preview (#467)', () => {
     await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
     fireEvent.playing(audio)
 
-    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toBeDisabled()
+    // Out-of-window is exposed with aria-disabled, not `disabled`: a disabled
+    // control would drop the focus of the button the operator just used.
+    const back = within(row).getByRole('button', { name: 'Back 30 seconds' })
+    expect(back).toHaveAttribute('aria-disabled', 'true')
+    expect(back).not.toHaveAttribute('disabled')
     await user.click(within(row).getByRole('button', { name: 'Forward 30 seconds' }))
 
     await waitFor(() => {
@@ -3559,8 +3609,13 @@ describe('donor track preview (#467)', () => {
     fireEvent.playing(audio)
 
     expect(within(row).getByTestId('donor-preview-from-1')).toHaveTextContent('from 0:30')
-    expect(within(row).getByRole('button', { name: 'Forward 30 seconds' })).toBeDisabled()
-    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toBeEnabled()
+    expect(
+      within(row).getByRole('button', { name: 'Forward 30 seconds' }),
+    ).toHaveAttribute('aria-disabled', 'true')
+    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).not.toHaveAttribute(
+      'aria-disabled',
+      'true',
+    )
 
     await user.click(within(row).getByRole('button', { name: 'Back 30 seconds' }))
     await waitFor(() => {
@@ -3570,11 +3625,9 @@ describe('donor track preview (#467)', () => {
     })
   })
 
-  it('disables the shifts when track_ms is unknown', async () => {
-    vi.stubGlobal(
-      'fetch',
-      donorsFetch({ files: [readyFile], preview: { trackMs: 0 } }),
-    )
+  it('refuses the shifts when track_ms is unknown', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile], preview: { trackMs: 0 } })
+    vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
@@ -3585,8 +3638,16 @@ describe('donor track preview (#467)', () => {
     await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
     fireEvent.playing(audio)
 
-    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toBeDisabled()
-    expect(within(row).getByRole('button', { name: 'Forward 30 seconds' })).toBeDisabled()
+    const forward = within(row).getByRole('button', { name: 'Forward 30 seconds' })
+    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    )
+    expect(forward).toHaveAttribute('aria-disabled', 'true')
+    // Without a length there is no other window to ask for, so the press is
+    // refused in the handler rather than by an attribute that moves focus.
+    await user.click(forward)
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(1)
     expect(within(row).getByTestId('donor-preview-clock-1')).toHaveTextContent('0:00 / 0:30')
   })
 
@@ -3759,6 +3820,58 @@ describe('donor track preview (#467)', () => {
     ).toBeInTheDocument()
   })
 
+  it('aborts the held descriptor and releases the element when the provider unmounts', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      preview: { gate: (count) => (count === 2 ? gate : undefined) },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    // No player row is mounted here, so only the provider's own cleanup can
+    // cancel the in-flight window: the row's `stop` never runs.
+    function BarePreview() {
+      const { open } = useDonorPreview()
+      return (
+        <>
+          <button onClick={() => open(7, 1, 0)}>open first</button>
+          <button onClick={() => open(7, 1, 30_000)}>open second</button>
+        </>
+      )
+    }
+
+    const user = userEvent.setup()
+    const view = renderWithProviders(
+      <DonorPreviewProvider>
+        <BarePreview />
+      </DonorPreviewProvider>,
+    )
+    const audio = pageAudio()
+    await user.click(screen.getByRole('button', { name: 'open first' }))
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=0'))
+    expect(audio.paused).toBe(false)
+
+    await user.click(screen.getByRole('button', { name: 'open second' }))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(2),
+    )
+    const held = calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')[1]
+    const signal = (held?.[1] as RequestInit | undefined)?.signal
+    expect(signal?.aborted).toBe(false)
+
+    // A route change disposes the provider: the descriptor outliving the page
+    // would keep the server transcoding for an excerpt nobody can hear.
+    view.unmount()
+
+    expect(signal?.aborted).toBe(true)
+    expect(audio.paused).toBe(true)
+    expect(audio.getAttribute('src')).toBeNull()
+    release()
+  })
+
   it('keeps focus on the shift and scrub controls while a new window loads', async () => {
     let hold = false
     let release: () => void = () => {}
@@ -3790,23 +3903,30 @@ describe('donor track preview (#467)', () => {
     forward.focus()
     expect(forward).toHaveFocus()
     // Keyboard activation of the focused control, which is what the review
-    // reported: the loading state must not unmount the node under the caret.
+    // reported: the loading state must not disable the node under the caret.
     fireEvent.click(forward)
 
     expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
-    expect(forward).toBeDisabled()
+    expect(forward).not.toHaveAttribute('disabled')
+    expect(forward).toHaveAttribute('aria-disabled', 'true')
     expect(forward).toHaveFocus()
 
+    // The descriptor lands while the element is still starting: `READY` keeps
+    // the phase at "loading" but now knows the track length, so this is the
+    // window where a second press must be refused by the handler.
     release()
     await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=30000'))
-    fireEvent.playing(audio)
+    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
 
+    fireEvent.click(forward)
+    expect(forward).toHaveFocus()
+    expect(forward).toHaveAttribute('aria-disabled', 'true')
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(2)
+
+    // The scrub control is the other way focus is dropped while loading.
     Object.defineProperty(audio, 'seekable', {
       configurable: true,
       value: { length: 0, start: () => 0, end: () => 0 },
-    })
-    gate = new Promise<void>((resolve) => {
-      release = resolve
     })
     const slider = within(row).getByRole('slider', {
       name: 'Seek within preview of track 1 (pl)',
@@ -3814,11 +3934,16 @@ describe('donor track preview (#467)', () => {
     slider.focus()
     expect(slider).toHaveFocus()
     fireEvent.change(slider, { target: { value: '6000' } })
-
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
-    expect(slider).toBeDisabled()
     expect(slider).toHaveFocus()
-    release()
+    expect(slider).not.toHaveAttribute('disabled')
+    expect(slider).toHaveAttribute('aria-disabled', 'true')
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(2)
+
+    // Playback started: the same controls answer again.
+    fireEvent.playing(audio)
+    hold = false
+    fireEvent.click(forward)
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=60000'))
   })
 })
 

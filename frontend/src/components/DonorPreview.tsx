@@ -298,7 +298,9 @@ export function DonorPreviewProvider({ children }: { children: ReactNode }) {
 
   const shift = useCallback(
     (deltaMs: number) => {
-      if (!session || session.trackMs <= 0) return
+      // A loading window's controls stay enabled (a real `disabled` hands focus
+      // to <body> in Chromium and WebKit), so the refusal lives here instead.
+      if (!session || session.phase === 'loading' || session.trackMs <= 0) return
       // Keep whole windows: the last one ends at the track's end.
       const lastFrom = Math.max(0, session.trackMs - session.excerptMs)
       const next = Math.min(Math.max(session.fromMs + deltaMs, 0), lastFrom)
@@ -310,7 +312,8 @@ export function DonorPreviewProvider({ children }: { children: ReactNode }) {
 
   const seek = useCallback(
     (ms: number) => {
-      if (!session) return
+      // Same reason as `shift`: the scrub control keeps focus while it waits.
+      if (!session || session.phase === 'loading') return
       const audio = audioRef.current
       if (!audio) return
       const clamped = Math.min(Math.max(ms, 0), session.excerptMs)
@@ -415,8 +418,11 @@ export function TrackPreviewPlayer({
   const groupLabel = `Preview of track ${index} (${label})`
   const loading = session.phase === 'loading'
   const lastFrom = session.trackMs > 0 ? Math.max(0, session.trackMs - session.excerptMs) : 0
-  const backwardDisabled = loading || session.trackMs <= 0 || session.fromMs <= 0
-  const forwardDisabled = loading || session.trackMs <= 0 || session.fromMs >= lastFrom
+  // Busy and out-of-window are exposed with `aria-disabled`, never `disabled`:
+  // these are the controls the operator activates, and disabling a focused one
+  // moves focus to <body> in Chromium and WebKit. The handlers refuse instead.
+  const backwardBlocked = loading || session.trackMs <= 0 || session.fromMs <= 0
+  const forwardBlocked = loading || session.trackMs <= 0 || session.fromMs >= lastFrom
 
   return (
     <tr data-testid={`donor-preview-player-${index}`}>
@@ -455,7 +461,7 @@ export function TrackPreviewPlayer({
                 max={Math.max(session.excerptMs, 1)}
                 step={250}
                 value={Math.min(session.positionMs, session.excerptMs)}
-                disabled={loading}
+                aria-disabled={loading || undefined}
                 onChange={(event) => seek(Number(event.currentTarget.value))}
                 aria-label={`Seek within preview of track ${index} (${label})`}
                 aria-valuetext={`${formatClock(session.positionMs)} of ${formatClock(session.excerptMs)}`}
@@ -479,7 +485,7 @@ export function TrackPreviewPlayer({
                 variant="secondary"
                 size="sm"
                 aria-label="Back 30 seconds"
-                disabled={backwardDisabled}
+                aria-disabled={backwardBlocked || undefined}
                 onClick={() => shift(-30_000)}
               >
                 −30 s
@@ -488,7 +494,7 @@ export function TrackPreviewPlayer({
                 variant="secondary"
                 size="sm"
                 aria-label="Forward 30 seconds"
-                disabled={forwardDisabled}
+                aria-disabled={forwardBlocked || undefined}
                 onClick={() => shift(30_000)}
               >
                 +30 s

@@ -64,6 +64,16 @@ var importTransitions = map[ImportStatus][]ImportStatus{
 	ImportFailed: nil,
 }
 
+// AllowsPreview reports whether the donor file behind a row may be read for an
+// in-place audio preview. A donor's file is readable only while the row is
+// still the operator's decision: extracting is mid-write, terminal rows are no
+// longer candidates, and the zero value and every unknown string are refused.
+// The predicate lives here, beside the transition table, so a new lifecycle
+// status cannot quietly become readable.
+func (s ImportStatus) AllowsPreview() bool {
+	return s == ImportPendingApproval
+}
+
 // CanTransitionImport reports whether a row may move from -> to. A self-move, an
 // unknown status and any undeclared pair are false.
 func CanTransitionImport(from, to ImportStatus) bool {

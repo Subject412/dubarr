@@ -241,3 +241,36 @@ func TestImportStatusEquals(t *testing.T) {
 		}
 	}
 }
+
+// TestImportStatusAllowsPreview pins the previewability predicate to
+// pending_approval alone. It walks importStatusOrder rather than its own list,
+// so a status added to the lifecycle without a preview decision fails here
+// instead of silently defaulting to readable. The zero value and an unknown
+// string are covered too: a corrupt row must not become previewable.
+func TestImportStatusAllowsPreview(t *testing.T) {
+	want := map[ImportStatus]bool{
+		ImportScanning:        false,
+		ImportPendingApproval: true,
+		ImportExtracting:      false,
+		ImportCompleted:       false,
+		ImportIgnored:         false,
+		ImportFailed:          false,
+	}
+	if len(importStatusOrder) != len(want) {
+		t.Fatalf("importStatusOrder has %d statuses, want %d", len(importStatusOrder), len(want))
+	}
+	for _, status := range importStatusOrder {
+		expected, ok := want[status]
+		if !ok {
+			t.Fatalf("importStatusOrder has %q with no expected preview decision", status)
+		}
+		if got := status.AllowsPreview(); got != expected {
+			t.Errorf("%q.AllowsPreview() = %v, want %v", status, got, expected)
+		}
+	}
+	for _, status := range []ImportStatus{"", "bogus"} {
+		if status.AllowsPreview() {
+			t.Errorf("%q.AllowsPreview() = true, want false", status)
+		}
+	}
+}

@@ -238,3 +238,141 @@ func mustEvalSymlinks(t *testing.T, path string) string {
 	}
 	return resolved
 }
+
+// TestResolveInside pins the preview's path rule: a stored path is read only
+// when it canonicalises to a regular path inside the canonical watch root.
+// Every case goes through the same resolver the listing's confined predicate
+// backs, so the two cannot drift.
+func TestResolveInside(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "watch")
+	writeWatchFile(t, filepath.Join(root, "donor.mkv"), 10)
+	writeWatchFile(t, filepath.Join(root, "nested", "deep.mkv"), 10)
+	outside := filepath.Join(dir, "outside.mkv")
+	writeWatchFile(t, outside, 10)
+
+	linkOutside := filepath.Join(root, "escape.mkv")
+	if err := os.Symlink(outside, linkOutside); err != nil {
+		t.Fatalf("symlink outside: %v", err)
+	}
+	linkInside := filepath.Join(root, "alias.mkv")
+	if err := os.Symlink(filepath.Join(root, "donor.mkv"), linkInside); err != nil {
+		t.Fatalf("symlink inside: %v", err)
+	}
+	rootLink := filepath.Join(dir, "watch-link")
+	if err := os.Symlink(root, rootLink); err != nil {
+		t.Fatalf("symlink root: %v", err)
+	}
+	fileAsRoot := filepath.Join(dir, "root-file.mkv")
+	writeWatchFile(t, fileAsRoot, 1)
+
+	canonical := func(path string) string {
+		t.Helper()
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatalf("EvalSymlinks %s: %v", path, err)
+		}
+		return resolved
+	}
+
+	cases := []struct {
+		name    string
+		root    string
+		path    string
+		want    string
+		wantErr error
+	}{
+		{
+			name: "regular file inside",
+			root: root,
+			path: filepath.Join(root, "donor.mkv"),
+			want: canonical(filepath.Join(root, "donor.mkv")),
+		},
+		{
+			name: "dotdot component that stays inside",
+			root: root,
+			path: filepath.Join(root, "nested", "..", "donor.mkv"),
+			want: canonical(filepath.Join(root, "donor.mkv")),
+		},
+		{
+			name: "symlink inside pointing inside",
+			root: root,
+			path: linkInside,
+			want: canonical(filepath.Join(root, "donor.mkv")),
+		},
+		{
+			name: "root reached through a symlink",
+			root: rootLink,
+			path: filepath.Join(root, "donor.mkv"),
+			want: canonical(filepath.Join(root, "donor.mkv")),
+		},
+		{
+			name:    "dotdot component that escapes",
+			root:    root,
+			path:    filepath.Join(root, "..", "outside.mkv"),
+			wantErr: ErrOutsideRoot,
+		},
+		{
+			name:    "symlink inside pointing outside",
+			root:    root,
+			path:    linkOutside,
+			wantErr: ErrOutsideRoot,
+		},
+		{
+			name:    "missing file",
+			root:    root,
+			path:    filepath.Join(root, "gone.mkv"),
+			wantErr: fs.ErrNotExist,
+		},
+		{
+			name:    "missing root",
+			root:    filepath.Join(dir, "missing"),
+			path:    filepath.Join(dir, "missing", "donor.mkv"),
+			wantErr: ErrRootUnavailable,
+		},
+		{
+			name:    "root is a file",
+			root:    fileAsRoot,
+			path:    fileAsRoot,
+			wantErr: ErrWatchRootNotDir,
+		},
+		{
+			name:    "blank root",
+			root:    " ",
+			path:    filepath.Join(root, "donor.mkv"),
+			wantErr: ErrRootUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveInside(tc.root, tc.path)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ResolveInside(%q, %q) error = %v, want %v", tc.root, tc.path, err, tc.wantErr)
+				}
+				if tc.wantErr == ErrOutsideRoot && errors.Is(err, ErrRootUnavailable) {
+					// An escaping path must never be reported as a root
+					// failure: the handler answers 500 for both but logs a
+					// different invariant breach.
+					t.Fatalf("ResolveInside(%q, %q) error = %v, escaped path reported as a root failure", tc.root, tc.path, err)
+				}
+				if tc.wantErr == ErrRootUnavailable && errors.Is(err, ErrOutsideRoot) {
+					t.Fatalf("ResolveInside(%q, %q) error = %v, root failure reported as an escape", tc.root, tc.path, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveInside(%q, %q) = (%q, %v), want %q", tc.root, tc.path, got, err, tc.want)
+			}
+			if got != tc.want {
+				t.Fatalf("ResolveInside(%q, %q) = %q, want %q", tc.root, tc.path, got, tc.want)
+			}
+		})
+	}
+
+	// A root that is a file is also "unavailable" to the handler's 500 path,
+	// without being confused with an escaping donor path.
+	if _, err := ResolveInside(fileAsRoot, fileAsRoot); !errors.Is(err, ErrRootUnavailable) {
+		t.Errorf("root-is-file error = %v, want it to match ErrRootUnavailable", err)
+	}
+}

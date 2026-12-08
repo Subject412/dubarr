@@ -43,6 +43,12 @@ type Dependencies struct {
 	IdentifyTimeout time.Duration
 	// Prober inspects the donor file at approve. Nil builds a default Prober.
 	Prober *probe.Prober
+	// FFmpegPath pins the ffmpeg binary the donor preview transcodes with
+	// (tests); empty resolves "ffmpeg" on PATH.
+	FFmpegPath string
+	// PreviewFirstByteTimeout bounds how long a preview may produce no bytes
+	// before it is killed. Zero uses previewFirstByteTimeout (10 s).
+	PreviewFirstByteTimeout time.Duration
 	// RequireAdmin wraps every route. When nil the API answers 503 rather than
 	// running unauthenticated.
 	RequireAdmin func(http.Handler) http.Handler
@@ -56,6 +62,17 @@ type Service struct {
 	identifyTimeout time.Duration
 	prober          *probe.Prober
 	requireAdmin    func(http.Handler) http.Handler
+	// ffmpegPath pins the preview's ffmpeg binary; empty resolves it on PATH.
+	// previewFirstByte is the no-bytes hang guard the preview enforces.
+	ffmpegPath       string
+	previewFirstByte time.Duration
+	// previewMu guards the preview limiter: previewRows counts the streams
+	// held per queue row and previewOpen the process-wide total. Process-local
+	// by design: a restart can only help an appliance that was already
+	// overloaded.
+	previewMu   sync.Mutex
+	previewRows map[int64]int
+	previewOpen int
 	// identifyPool overrides the store lookup identify searches the library
 	// with. Nil means the store; a test injects a counter to observe the
 	// mirror ladder's bound.
@@ -97,18 +114,29 @@ type Service struct {
 //	GET  /api/queue/{id}/upgrade    preview replacing the vault track for a
 //	                                donor stream (read-only)
 //	POST /api/queue/{id}/upgrade    record the replacement intent (the approval)
+//	GET  /api/queue/{id}/tracks/{stream}/audio
+//	                                read-only, bounded audio preview of one
+//	                                stored donor stream; ?describe=1 is the
+//	                                JSON preflight
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	prober := deps.Prober
 	if prober == nil {
 		prober = probe.New(probe.Dependencies{})
 	}
+	previewFirstByte := deps.PreviewFirstByteTimeout
+	if previewFirstByte <= 0 {
+		previewFirstByte = previewFirstByteTimeout
+	}
 	svc := &Service{
-		store:           &store.Store{DB: deps.DB},
-		settings:        deps.Settings,
-		secrets:         deps.Secrets,
-		identifyTimeout: deps.IdentifyTimeout,
-		prober:          prober,
-		requireAdmin:    deps.RequireAdmin,
+		store:            &store.Store{DB: deps.DB},
+		settings:         deps.Settings,
+		secrets:          deps.Secrets,
+		identifyTimeout:  deps.IdentifyTimeout,
+		prober:           prober,
+		requireAdmin:     deps.RequireAdmin,
+		ffmpegPath:       deps.FFmpegPath,
+		previewFirstByte: previewFirstByte,
+		previewRows:      make(map[int64]int),
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -128,6 +156,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))
 	mux.Handle("POST /api/queue/{id}/upgrade", admin(svc.handleUpgradeApply))
+	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", admin(svc.handleDonorPreview))
 	return svc
 }
 

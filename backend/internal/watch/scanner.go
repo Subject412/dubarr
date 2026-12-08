@@ -443,14 +443,14 @@ func (s *Scanner) scanRoot(ctx context.Context, root string, res *Result, presen
 			return nil
 		}
 
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := resolveEntry(root, path)
 		if err != nil {
-			res.Errors = append(res.Errors, fmt.Errorf("watch: resolve %q: %w", path, err))
-			return nil
-		}
-		if !confined(resolved, root) {
-			s.debug("watch: skipped %s: it escapes media root %s", path, root)
-			res.Errors = append(res.Errors, fmt.Errorf("watch: %q escapes media root %q", path, root))
+			if errors.Is(err, ErrOutsideRoot) {
+				s.debug("watch: skipped %s: it escapes media root %s", path, root)
+				res.Errors = append(res.Errors, fmt.Errorf("watch: %q escapes media root %q", path, root))
+			} else {
+				res.Errors = append(res.Errors, fmt.Errorf("watch: resolve %q: %w", path, err))
+			}
 			return nil
 		}
 		info, err := os.Stat(resolved)

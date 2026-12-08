@@ -258,7 +258,8 @@ describe('vault organise preview and apply (#47)', () => {
       await user.click(trigger)
       const menu = await screen.findByRole('menu', { name: 'More vault actions' })
       await user.click(within(menu).getByRole('menuitem', { name: 'Apply 1 rename' }))
-      return screen.findByRole('dialog')
+      // The dialog's accessible name is the title, count included.
+      return screen.findByRole('dialog', { name: 'Apply 1 rename?' })
     }
 
     // Escape cancels: the dialog closes, nothing is applied.

@@ -30,11 +30,15 @@ function Harness({
   allowClear = false,
   disabled = false,
   describedBy,
+  allowedCodes,
+  invalid = false,
 }: {
   initial?: string
   allowClear?: boolean
   disabled?: boolean
   describedBy?: string
+  allowedCodes?: string[]
+  invalid?: boolean
 }) {
   const [value, setValue] = useState(initial)
   return (
@@ -46,6 +50,8 @@ function Harness({
         allowClear={allowClear}
         disabled={disabled}
         aria-describedby={describedBy}
+        allowedCodes={allowedCodes}
+        invalid={invalid}
       />
       <output data-testid="selected">{value}</output>
       <button type="button" data-testid="outside">
@@ -369,6 +375,35 @@ describe('LanguageCombobox (#322)', () => {
       'aria-describedby',
       'help-language-code',
     )
+  })
+
+  it('limits the list to allowedCodes while keeping an outside selection visible', async () => {
+    vi.stubGlobal('fetch', languagesFetch())
+    const user = userEvent.setup()
+    renderWithProviders(<Harness initial="fr" allowClear allowedCodes={['pl', 'en']} />)
+
+    const input = screen.getByRole('combobox', { name: 'Language' })
+    // The full vocabulary still names the current value, even though the list
+    // does not offer it.
+    await waitFor(() => expect(input).toHaveValue('French (fra)'))
+    await user.click(input)
+
+    expect(screen.getByRole('option', { name: 'Any language' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'English (eng)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'German (deu)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'French (fra)' })).not.toBeInTheDocument()
+  })
+
+  it('marks an invalid field and forwards the error id as aria-describedby', () => {
+    vi.stubGlobal('fetch', languagesFetch())
+    renderWithProviders(
+      <Harness invalid describedBy="track-language-error-1" allowedCodes={['pl']} />,
+    )
+
+    const input = screen.getByRole('combobox', { name: 'Language' })
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(input).toHaveAttribute('aria-describedby', 'track-language-error-1')
   })
 
   it('shows a retryable error when the vocabulary cannot be fetched', async () => {

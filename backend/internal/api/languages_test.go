@@ -13,10 +13,11 @@ import (
 
 type languagesEnvelope struct {
 	Languages []struct {
-		Code  string `json:"code"`
-		ISO3  string `json:"iso3"`
-		ISO2B string `json:"iso2b"`
-		Name  string `json:"name"`
+		Code    string   `json:"code"`
+		ISO3    string   `json:"iso3"`
+		ISO2B   string   `json:"iso2b"`
+		Name    string   `json:"name"`
+		Aliases []string `json:"aliases"`
 	} `json:"languages"`
 }
 
@@ -52,6 +53,23 @@ func TestLanguagesReturnsTheVocabulary(t *testing.T) {
 			t.Errorf("language %q iso3 = %q, want a 3-letter code", lang.Code, lang.ISO3)
 		}
 		byCode[lang.Code] = struct{ iso3, iso2b, name string }{lang.ISO3, lang.ISO2B, lang.Name}
+		if lang.Code == "pl" && lang.ISO2B != "pol" {
+			t.Errorf("pl iso2b = %q, want pol", lang.ISO2B)
+		}
+		// The UI normalises stored spellings through these, so the alias codes
+		// must leave the server with the vocabulary, not just the display names.
+		if lang.Code == "de" {
+			found := false
+			for _, alias := range lang.Aliases {
+				if alias == "deu" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("de aliases = %v, want deu", lang.Aliases)
+			}
+		}
 	}
 	if got := byCode["pl"]; got.name != "Polish" || got.iso3 != "pol" || got.iso2b != "pol" {
 		t.Errorf("pl = %+v, want Polish/pol/pol", got)

@@ -17,13 +17,16 @@ export type User = {
 /**
  * One writable language: the canonical ISO 639-1 code (the only value Dubarr
  * stores), the ISO 639-3 code the combobox displays, the ISO 639-2/B code its
- * search also accepts, and the display name.
+ * search also accepts, the display name, and the other spellings the table
+ * accepts (alias codes and names) the donor-policy normaliser reads.
  */
 export type LanguageOption = {
   code: string
   iso3: string
   iso2b: string
   name: string
+  /** Alternate codes (ISO 639-3/T) and names the same row accepts ("bod", "deutsch"). */
+  aliases?: string[]
 }
 
 /** The full vocabulary `GET /api/languages` serves, sorted by display name. */
@@ -405,6 +408,15 @@ export type WatchFileCandidate = {
   matched: boolean
   state: DonorState
   state_reason: string
+  /**
+   * How the media manager stood when the server read this row: `reachable` |
+   * `unchecked` | `not_configured` | `connection_failed` | `unknown`. Present
+   * only on a `not_identified` row; absent means "not diagnosed". It is a
+   * read-time diagnostic, not a donor state.
+   */
+  arr_status?: 'reachable' | 'unchecked' | 'not_configured' | 'connection_failed' | 'unknown'
+  /** The one instance the sentence and the settings link are about; empty when both or neither apply. */
+  arr_kind?: 'radarr' | 'sonarr' | ''
   library_title: string
   year: number
   media_type: string
@@ -434,6 +446,11 @@ export type WatchFileCandidate = {
   target_languages: string[]
   /** False when arr reported no target audio; the selection then assumes it is missing. */
   target_languages_known: boolean
+  /**
+   * The arr-reported original language of the matched title (ISO 639-1); empty
+   * for an unmatched row, where `org` expands to nothing.
+   */
+  original_language?: string
   /** The languages the vault already holds for this title. */
   vault_languages: string[]
   /** Per-track set difference; empty for a row that was not probed. */

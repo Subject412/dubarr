@@ -26,6 +26,13 @@ async function openTracks(user: User, row: HTMLElement) {
 
 /** Opens the collapsed identify/library-search panel. */
 async function openIdentify(user: User, row: HTMLElement) {
+  // A not-identified row promotes Identify to the primary slot; every other row
+  // keeps it in the menu.
+  const primary = within(row).queryByRole('button', { name: 'Identify' })
+  if (primary) {
+    await user.click(primary)
+    return
+  }
   await chooseRowAction(user, row, 'Identify / search library')
 }
 
@@ -170,6 +177,49 @@ const assignedCandidate = {
 
 const assignedFile = { ...untaggedFile, candidate: assignedCandidate }
 
+/**
+ * A ready row whose Approve is live: two wanted tracks, so reassigning one
+ * outside the donor policy visibly shuts Approve while the other stays valid.
+ * This is the fixture that proves the #468 reason, unlike a nothing-wanted row
+ * where Approve is disabled by the state alone.
+ */
+const reassignableCandidate = {
+  ...readyCandidate,
+  id: 23,
+  state_reason: '2 of 2 donor tracks are wanted.',
+  tracks: [
+    { ...readyCandidate.tracks[0] },
+    { ...readyCandidate.tracks[1], wanted: true, mux: true, reason: 'wanted_target_and_vault' },
+  ],
+}
+
+const reassignableFile = {
+  path: '/watch/Reassignable 2026.mkv',
+  filename: 'Reassignable 2026.mkv',
+  file_size: 1024,
+  modified_at: '2026-11-29T10:20:00Z',
+  candidate: reassignableCandidate,
+}
+
+/** The server's verdict after track 2 is assigned Albanian (out of policy). */
+const refusedAssignmentCandidate = {
+  ...reassignableCandidate,
+  state_reason: '1 of 2 donor tracks is wanted.',
+  tracks: [
+    reassignableCandidate.tracks[0],
+    {
+      ...reassignableCandidate.tracks[1],
+      language: 'sq',
+      language_raw: 'alb',
+      wanted: false,
+      mux: false,
+      reason: 'not_in_donor_languages',
+    },
+  ],
+}
+
+const refusedAssignmentFile = { ...reassignableFile, candidate: refusedAssignmentCandidate }
+
 const nothingWantedCandidate = {
   ...readyCandidate,
   id: 8,
@@ -228,6 +278,7 @@ const notIdentifiedFile = {
     id: 4,
     state: 'not_identified',
     state_reason: 'arr has not proved a title; identify it or match it manually.',
+    arr_status: 'reachable',
     parsed_title: '',
     parsed_year: 0,
   },
@@ -691,15 +742,21 @@ const ambiguousIdentify = {
 /** A slice of the probe vocabulary, sorted by display name as the API serves it. */
 const LANGUAGE_VOCABULARY = {
   languages: [
+    { code: 'sq', iso3: 'sqi', iso2b: 'alb', name: 'Albanian', aliases: ['sqi'] },
     { code: 'en', iso3: 'eng', iso2b: 'eng', name: 'English' },
-    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French' },
-    { code: 'de', iso3: 'deu', iso2b: 'ger', name: 'German' },
+    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French', aliases: ['fra'] },
+    { code: 'de', iso3: 'deu', iso2b: 'ger', name: 'German', aliases: ['deu'] },
     { code: 'pl', iso3: 'pol', iso2b: 'pol', name: 'Polish' },
+    { code: 'pt', iso3: 'por', iso2b: 'por', name: 'Portuguese' },
     { code: 'es', iso3: 'spa', iso2b: 'spa', name: 'Spanish' },
   ],
 }
 
-function settingsBody(mode?: 'manual' | 'automatic', forceAllowed = false) {
+function settingsBody(
+  mode?: 'manual' | 'automatic',
+  forceAllowed = false,
+  donorLanguages?: string[],
+) {
   return {
     settings: {
       'watch.options': {
@@ -708,6 +765,18 @@ function settingsBody(mode?: 'manual' | 'automatic', forceAllowed = false) {
         ...(mode ? { process_mode: mode } : {}),
       },
       'security.options': { allow_force_tag_override: forceAllowed },
+      ...(donorLanguages
+        ? {
+            'languages.policy': {
+              donor_languages: donorLanguages,
+              target_languages: [],
+              reference_languages: [],
+              original_language_from_arr: false,
+              prefer_original_language: false,
+              export_mode: 'rule_based',
+            },
+          }
+        : {}),
     },
   }
 }
@@ -722,6 +791,8 @@ type DonorsFetchOptions = {
   filesAfterRequeue?: unknown[]
   /** The listing served for an `?assign=` preview, so a test can model the recomputed verdict. */
   assignedFiles?: unknown[]
+  /** A per-language `?assign=` listing, so one test can refuse one pick and accept the next. */
+  assignedByLanguage?: Record<string, unknown[]>
   /** The listing served on every read after the first, so a refetch visibly changes rows. */
   filesAfterRefresh?: unknown[]
   /** While unresolved, watch-file reads after the first wait, so a test owns the landing moment. */
@@ -786,12 +857,15 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         )
       }
       if (url.includes('assign=')) {
+        const assign = new URL(url, 'http://localhost').searchParams.get('assign') ?? ''
+        const language = assign.split(':').pop() ?? ''
         return jsonResponse({
           watch_dir: '/watch',
           configured: true,
           scan_error: '',
           policy_error: '',
-          items: options.assignedFiles ?? files,
+          items:
+            options.assignedByLanguage?.[language] ?? options.assignedFiles ?? files,
         })
       }
       const listed = dismissed
@@ -2479,6 +2553,276 @@ describe('donor track language assignment (#197)', () => {
     )
     expect(screen.queryByText(/Could not update the donor/)).not.toBeInTheDocument()
   })
+
+  it('disables Approve for a refused assignment on a ready row and clears it on a valid pick (#468)', async () => {
+    const fetchMock = donorsFetch({
+      files: [reassignableFile],
+      assignedByLanguage: { sq: [refusedAssignmentFile], pl: [reassignableFile] },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-23')
+    // The fixture is approvable before the pick, so a later disabled Approve is
+    // the assignment's doing, not the row's state.
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled()
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('2 of 2 tracks')
+
+    await openTracks(user, row)
+    const cell = within(row).getByTestId('donor-track-2')
+    await user.click(within(cell).getByRole('button', { name: 'Change language' }))
+    await user.click(within(cell).getByRole('button', { name: 'Confirm change' }))
+    await user.click(within(cell).getByLabelText('Language for track 2'))
+    await user.click(await screen.findByRole('option', { name: 'Albanian (sqi)' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=23:2:sq', 'GET')).toHaveLength(1),
+    )
+    const input = within(cell).getByLabelText('Language for track 2')
+    await waitFor(() => expect(input).toHaveValue('Albanian (sqi)'))
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    const error = within(cell).getByTestId('track-language-error-2')
+    expect(error).toHaveTextContent('Albanian is not in Donor languages')
+    expect(within(error).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+    // Track 1 is still wanted and valid: the blocker is the refused assignment.
+    expect(within(row).getByTestId('donor-selected-count')).toHaveTextContent('1 of 1 track')
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    // The stale server reason is not allowed to outlive the pick: only the
+    // value the server actually judged (`sq`) can carry that verdict.
+    expect(within(cell).queryByTestId('track-language-error-2')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=23:2:pl', 'GET')).toHaveLength(1),
+    )
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+    expect(within(cell).queryByTestId('track-language-error-2')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
+    )
+  })
+
+  it('judges an assignment against the loaded donor policy without a server reason (#468)', async () => {
+    // No `assignedByLanguage`: every `?assign=` read answers with the listing
+    // unchanged, so nothing here carries the server's `not_in_donor_languages`.
+    // Both verdicts can only come from the client-side admitted set.
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [reassignableFile],
+        settings: settingsBody('manual', false, ['pl']),
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-23')
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled()
+
+    await openTracks(user, row)
+    const cell = within(row).getByTestId('donor-track-2')
+    await user.click(within(cell).getByRole('button', { name: 'Change language' }))
+    await user.click(within(cell).getByRole('button', { name: 'Confirm change' }))
+
+    // The track's own tag (`en`) is outside the policy, so the set refuses it.
+    expect(await within(cell).findByTestId('track-language-error-2')).toHaveTextContent(
+      'English is not in Donor languages',
+    )
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled()
+
+    // A canonicalised pick the policy admits clears the refusal again.
+    await user.click(within(cell).getByLabelText('Language for track 2'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    await waitFor(() =>
+      expect(within(cell).queryByTestId('track-language-error-2')).not.toBeInTheDocument(),
+    )
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
+    )
+  })
+
+  it('clears the refusal on a valid pick and leaves the picker editable', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
+    )
+    const input = within(row).getByLabelText('Language for track 1')
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+    expect(within(row).queryByTestId('track-language-error-1')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeEnabled(),
+    )
+  })
+
+  it('normalises stored donor-policy spellings to the vocabulary codes (#468)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [untaggedFile],
+        settings: settingsBody('manual', false, ['pol', 'Polish', 'pt-BR']),
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    // `pol` (ISO 639-2/B), `Polish` (name) and `pt-BR` (BCP-47) all resolve
+    // through the same table the server uses, so the picker is not narrowed to
+    // spellings the operator never typed.
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Portuguese (por)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'English (eng)' })).not.toBeInTheDocument()
+  })
+
+  it('offers the Donor languages settings link when the policy admits nothing (#468)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [untaggedFile], settings: settingsBody('manual', false, []) }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const hint = within(row).getByTestId('track-language-policy-1')
+    expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    expect(await screen.findByRole('option', { name: 'Any language' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Polish (pol)' })).not.toBeInTheDocument()
+  })
+
+  it('offers the same settings link on a read-only row when the policy admits nothing (#468)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], settings: settingsBody('manual', false, []) }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    // Every track of this row carries a file tag, so the cell is read-only: the
+    // hint must not live only beside the (absent) picker.
+    await openTracks(user, row)
+    const track = within(row).getByTestId('donor-track-1')
+    expect(within(track).queryByLabelText('Language for track 1')).not.toBeInTheDocument()
+    const hint = within(track).getByTestId('track-language-policy-1')
+    expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
+  })
+
+  it('changes a valid pick without a reload', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'English (eng)' }))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:en', 'GET')).toHaveLength(1),
+    )
+    await waitFor(() => expect(input).toHaveValue('English (eng)'))
+  })
+
+  it('clears the assignment back to untagged and stops sending it', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+    // The pick is debounced, so wait for its `?assign=` read before counting.
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=', 'GET')).toHaveLength(1),
+    )
+    const assignsBeforeClear = calls(fetchMock, '/api/watch/files?assign=', 'GET').length
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Any language' }))
+
+    // Clearing deletes the stream from the page state, so the next read omits
+    // `assign` instead of sending an empty language. The row settles back to
+    // the untagged file once the debounced read drops the assignment, so wait
+    // for the picker to reappear empty before counting.
+    await waitFor(() => expect(input).toHaveValue(''))
+    await waitFor(() =>
+      expect(within(row).getByText('Choose a language')).toBeInTheDocument(),
+    )
+    await waitFor(() =>
+      expect(within(row).getByRole('button', { name: 'Approve' })).toBeDisabled(),
+    )
+    // The clear must not send another `assign`: the count stays where the
+    // Polish pick left it.
+    expect(calls(fetchMock, '/api/watch/files?assign=', 'GET')).toHaveLength(assignsBeforeClear)
+  })
+
+  it('limits the picker to donor_languages and expands org from the title', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({
+        files: [untaggedFile],
+        settings: settingsBody('manual', false, ['pl', 'en']),
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const first = await screen.findByTestId('donor-item-21')
+    await user.click(within(first).getByLabelText('Language for track 1'))
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'English (eng)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'German (deu)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'French (fra)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Spanish (spa)' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Albanian (sqi)' })).not.toBeInTheDocument()
+  })
+
+  it('expand org offers the matched title original language', async () => {
+    const orgFile = {
+      ...untaggedFile,
+      candidate: { ...untaggedCandidate, original_language: 'de' },
+    }
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [orgFile], settings: settingsBody('manual', false, ['pl', 'org']) }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'German (deu)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'English (eng)' })).not.toBeInTheDocument()
+  })
 })
 
 describe('empty donor states', () => {
@@ -2652,20 +2996,18 @@ describe('compact donor row (#344)', () => {
     ])
   })
 
-  it('has no primary action on a parked row; identify/search lives in the menu', async () => {
+  it('offers Identify as the primary action on a reachable parked row', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [notIdentifiedFile] }))
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
 
     const row = await screen.findByTestId('donor-item-4')
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Identify' })).toBeInTheDocument()
+    expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
 
     const menu = await openRowMenu(user, row)
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      'Identify / search library',
-      'Reject',
-    ])
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Reject'])
   })
 
   it('confirms a reject before moving the row', async () => {
@@ -2792,5 +3134,77 @@ describe('compact donor row (#344)', () => {
     expect(header).toHaveClass('justify-between')
     expect(header).not.toHaveClass('flex-wrap')
     expect(header?.lastElementChild).toHaveClass('shrink-0')
+  })
+})
+
+describe('not-identified arr diagnosis (#463)', () => {
+  it('names a missing arr connection and links to the Radarr card', async () => {
+    const file = {
+      ...notIdentifiedFile,
+      candidate: {
+        ...notIdentifiedFile.candidate,
+        state_reason:
+          'No Radarr or Sonarr connection is set up or enabled; set one up or enable it in Settings → Radarr/Sonarr.',
+        arr_status: 'not_configured',
+        arr_kind: '',
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [file] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'No Radarr or Sonarr connection is set up or enabled',
+    )
+    const fix = within(row).getByRole('link', { name: 'Fix connection' })
+    expect(fix).toHaveAttribute('href', '/settings?section=arr.radarr')
+    expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Match manually',
+      'Reject',
+    ])
+    await user.click(within(menu).getByRole('menuitem', { name: 'Match manually' }))
+    expect(within(row).getByRole('textbox', { name: 'Search the arr library' })).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+  })
+
+  it('names a failed Sonarr connection and links to the Sonarr card', async () => {
+    const file = {
+      ...notIdentifiedFile,
+      candidate: {
+        ...notIdentifiedFile.candidate,
+        state_reason:
+          'The Sonarr connection failed: the API key was rejected. Check the Sonarr card in Settings → Radarr/Sonarr.',
+        arr_status: 'connection_failed',
+        arr_kind: 'sonarr',
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [file] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'the API key was rejected',
+    )
+    const fix = within(row).getByRole('link', { name: 'Fix connection' })
+    expect(fix).toHaveAttribute('href', '/settings?section=arr.sonarr')
+    expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+  })
+
+  it('opens the identify panel from the primary action on a reachable row', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [notIdentifiedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'arr has not proved a title',
+    )
+    await user.click(within(row).getByRole('button', { name: 'Identify' }))
+    expect(within(row).getByRole('button', { name: 'Identify with arr' })).toBeInTheDocument()
+    expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
   })
 })

@@ -27,7 +27,7 @@ func TestParseLanguageAliasFamilies(t *testing.T) {
 					t.Errorf("ParseLanguage(%q) = false, want %+v (table row %q)", raw, want, iso1)
 					continue
 				}
-				if got != want {
+				if got.Code != want.Code || got.ISO2B != want.ISO2B || got.Name != want.Name {
 					t.Errorf("ParseLanguage(%q) = %+v, want %+v (table row %q)", raw, got, want, iso1)
 				}
 			}

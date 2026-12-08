@@ -485,7 +485,7 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		case donor.ReasonCommentary:
 			return approveConflictf("donor track %d is commentary", want.StreamIndex)
 		case donor.ReasonNotInDonorLanguages:
-			return approveConflictf("donor language %q is not in donor_languages", decision.Language)
+			return approveConflictf("donor language %q is not in Settings → Languages policy → Donor languages", decision.Language)
 		case donor.ReasonDuplicateLanguage:
 			return approveConflictf("donor language %q already has a better track; this one is not selected", decision.Language)
 		}
@@ -1116,7 +1116,7 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	case donor.ReasonCommentary:
 		return upgradePreview{}, "", approveConflictf("donor track %d is commentary", streamIndex)
 	case donor.ReasonNotInDonorLanguages:
-		return upgradePreview{}, "", approveConflictf("donor language %q is not in donor_languages", decision.Language)
+		return upgradePreview{}, "", approveConflictf("donor language %q is not in Settings → Languages policy → Donor languages", decision.Language)
 	case donor.ReasonDuplicateLanguage:
 		// A duplicate-language loser is demoted (its Mux is zeroed) but the
 		// stream still exists, so without this the preview would offer the

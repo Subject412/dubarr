@@ -1931,7 +1931,7 @@ func TestAutoAcceptSkipsMultiTargetTrackDonor(t *testing.T) {
 		DonorLanguages:  []string{"pl", "fr"},
 		TargetLanguages: []string{"pl", "fr"},
 		ExportMode:      "rule_based",
-	}, map[string]int64{})
+	}, map[string]int64{}, arrAvailability{})
 	if view.Tracks[1].Reason != string(donor.ReasonWantedMuxLater) {
 		t.Errorf("second wanted reason = %q, want %q", view.Tracks[1].Reason, donor.ReasonWantedMuxLater)
 	}

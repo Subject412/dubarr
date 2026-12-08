@@ -31,6 +31,14 @@ export type LanguageComboboxProps = {
   placeholder?: string
   /** Offer the empty "Any language" row, so the operator can clear the value. */
   allowClear?: boolean
+  /**
+   * When set, the open list is limited to these ISO 639-1 codes. The clear row
+   * ("Any language") is still offered when `allowClear` is set, and the current
+   * value is always displayed even when it is outside the list.
+   */
+  allowedCodes?: string[]
+  /** Field-level refusal: red border + `aria-invalid`. */
+  invalid?: boolean
   disabled?: boolean
   className?: string
   /** `Field` forwards its help id here so the info popover still describes the input. */
@@ -119,6 +127,8 @@ export function LanguageCombobox({
   ariaLabel,
   placeholder,
   allowClear = false,
+  allowedCodes,
+  invalid = false,
   disabled = false,
   className,
   'aria-describedby': describedBy,
@@ -139,9 +149,18 @@ export function LanguageCombobox({
   const selected = vocabulary.find((option) => option.code === value)
   const selectedLabel = selected ? optionLabel(selected) : value
 
+  // A policy-limited list keeps the vocabulary's order; the selected label is
+  // still resolved from the full vocabulary above, so an outside value reads
+  // "Albanian (sq)" even when the open list does not offer it.
+  const admittedVocabulary = useMemo(() => {
+    if (!allowedCodes) return vocabulary
+    const allowed = new Set(allowedCodes.map((code) => code.trim().toLowerCase()))
+    return vocabulary.filter((option) => allowed.has(option.code.toLowerCase()))
+  }, [allowedCodes, vocabulary])
+
   const options = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    const matches = vocabulary.filter(
+    const matches = admittedVocabulary.filter(
       (option) =>
         needle === '' ||
         option.code.toLowerCase().includes(needle) ||
@@ -153,7 +172,7 @@ export function LanguageCombobox({
     // "Any language" (empty) is always reachable while nothing has been typed.
     if (needle === '' || 'any language'.includes(needle)) return [ANY_LANGUAGE, ...matches]
     return matches
-  }, [allowClear, query, vocabulary])
+  }, [allowClear, admittedVocabulary, query])
 
   const boundedActive = Math.min(active, Math.max(options.length - 1, 0))
 
@@ -284,7 +303,7 @@ export function LanguageCombobox({
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={open && options.length > 0 ? optionId(boundedActive) : undefined}
-        aria-invalid={failed || undefined}
+        aria-invalid={failed || invalid || undefined}
         autoComplete="off"
         disabled={disabled}
         value={open ? query : selectedLabel}
@@ -306,7 +325,7 @@ export function LanguageCombobox({
         className={cn(
           'w-full rounded-md border border-ink-700 bg-ink-950 px-2 py-1 text-xs text-zinc-100',
           'placeholder:text-zinc-500 focus:border-accent-500 focus:outline-none disabled:opacity-60',
-          failed && 'border-red-500/70',
+          (failed || invalid) && 'border-red-500/70',
         )}
       />
       {open &&

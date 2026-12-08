@@ -475,7 +475,7 @@ func TestUpgradePreviewRefusesMultiEpisodeDonor(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("preview multi-episode = %d, want 409, body %s", rec.Code, rec.Body.String())
 	}
-	want := donorReason(donor.StateMultiEpisodeParked, store.ImportCandidateSummary{}, nil)
+	want := donorReason(donor.StateMultiEpisodeParked, store.ImportCandidateSummary{}, nil, arrAvailability{})
 	if got := errorMessage(t, rec); got != want {
 		t.Errorf("refusal = %q, want the listed state sentence %q", got, want)
 	}
@@ -934,7 +934,7 @@ func TestUpgradePreviewRefusesStreamsApproveWouldRefuse(t *testing.T) {
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
 		}
-		if msg := errorMessage(t, rec); msg != `donor language "en" is not in donor_languages` {
+		if msg := errorMessage(t, rec); msg != `donor language "en" is not in Settings → Languages policy → Donor languages` {
 			t.Errorf("error = %q, want approve's policy sentence", msg)
 		}
 		if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {

@@ -1,6 +1,10 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  arrConnectionBaseline,
+  arrConnectionDiff,
+} from '../lib/arr-connections'
 import { arrDiagnosticsLine, validateArrBaseUrl } from '../lib/arr-connections'
 import { ApiError } from '../lib/api'
 import { settingsSectionId } from '../lib/settings-sections'
@@ -192,6 +196,74 @@ describe('arr diagnostics line', () => {
     expect(arrDiagnosticsLine(diagnostics({ class: 'auth', status_code: 401 }))).toBe(
       'authentication (HTTP 401)',
     )
+  })
+})
+
+describe('arr connection change report', () => {
+  const saved: ArrInstance = {
+    kind: 'radarr',
+    base_url: 'http://radarr.local:7878',
+    enabled: true,
+    api_key: '********abcd',
+  }
+
+  function rows(baseline: ArrInstance | undefined, draft: {
+    base_url: string
+    enabled: boolean
+    api_key: string
+  }) {
+    return arrConnectionDiff(arrConnectionBaseline(baseline), draft)
+  }
+
+  it('reports no row for a blank key field, so a save keeps the stored key', () => {
+    expect(
+      rows(saved, { base_url: 'http://radarr.local:7878', enabled: true, api_key: '' }),
+    ).toEqual([])
+    // A whitespace-only field is blank too.
+    expect(
+      rows(saved, { base_url: 'http://radarr.local:7878', enabled: true, api_key: '   ' }),
+    ).toEqual([])
+  })
+
+  it('reports a typed key as set-state only, never as the typed value', () => {
+    const changes = rows(saved, {
+      base_url: 'http://radarr.local:7878',
+      enabled: true,
+      api_key: 'secret-draft-key',
+    })
+    expect(changes).toEqual([
+      { path: 'api_key', kind: 'changed', before: true, after: true, secret: true },
+    ])
+    expect(JSON.stringify(changes)).not.toContain('secret-draft-key')
+  })
+
+  it('reports a first key as not set → set', () => {
+    expect(
+      rows(undefined, {
+        base_url: 'http://radarr.local:7878',
+        enabled: true,
+        api_key: 'secret-draft-key',
+      }),
+    ).toEqual([
+      { path: 'base_url', kind: 'added', before: undefined, after: 'http://radarr.local:7878' },
+      { path: 'api_key', kind: 'added', before: undefined, after: true, secret: true },
+    ])
+  })
+
+  it('compares trimmed base URLs and the enabled toggle', () => {
+    expect(
+      rows(saved, { base_url: ' http://radarr.local:7878 ', enabled: false, api_key: '' }),
+    ).toEqual([{ path: 'enabled', kind: 'changed', before: true, after: false }])
+    expect(
+      rows(saved, { base_url: 'http://new.local:7878', enabled: true, api_key: '' }),
+    ).toEqual([
+      {
+        path: 'base_url',
+        kind: 'changed',
+        before: 'http://radarr.local:7878',
+        after: 'http://new.local:7878',
+      },
+    ])
   })
 })
 

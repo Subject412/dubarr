@@ -350,16 +350,6 @@ export function SettingsPage() {
     [],
   )
   const dirtyProps = { onDirtyChange: markSectionDirty }
-  // One stable handler per arr card, so a re-render does not re-report. Each
-  // kind is its own section: saving one cannot clear the other's dirty flag.
-  const arrDirtyHandlers = useMemo(
-    () =>
-      ({
-        radarr: (dirty: boolean) => markSectionDirty('arr.radarr', dirty),
-        sonarr: (dirty: boolean) => markSectionDirty('arr.sonarr', dirty),
-      }) as const,
-    [markSectionDirty],
-  )
   const dirty = dirtyForms.size > 0
 
   const flagWatchRestart = () => setWatchRestartNotice(true)
@@ -642,14 +632,6 @@ export function SettingsPage() {
           (left, right) =>
             orderOf(left.key) - orderOf(right.key) || left.key.localeCompare(right.key),
         )
-      // A dirty form without a report (an arr connection draft today) cannot be
-      // saved from this dialog. Refuse instead of navigating away and silently
-      // dropping it; the operator saves that card itself first.
-      const unsaveable = [...dirtyForms].filter((key) => !reportsRef.current.has(key))
-      if (unsaveable.length > 0) {
-        const { title } = settingsSection(unsaveable[0])
-        throw new Error(`Could not save ${title}: this card cannot be saved from this dialog yet.`)
-      }
       for (const report of reports) {
         const { title } = settingsSection(report.key)
         onSaving(title)
@@ -661,7 +643,7 @@ export function SettingsPage() {
         }
       }
     },
-    [dirtyForms],
+    [],
   )
 
   /**
@@ -1101,7 +1083,7 @@ export function SettingsPage() {
             kind="radarr"
             optionsKey="arr.radarr.options"
             optionsValue={radarrOptions}
-            onDirtyChange={arrDirtyHandlers.radarr}
+            onDirtyChange={markSectionDirty}
           />
         )
 
@@ -1111,7 +1093,7 @@ export function SettingsPage() {
             kind="sonarr"
             optionsKey="arr.sonarr.options"
             optionsValue={sonarrOptions}
-            onDirtyChange={arrDirtyHandlers.sonarr}
+            onDirtyChange={markSectionDirty}
           />
         )
 

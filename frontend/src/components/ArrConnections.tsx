@@ -10,11 +10,15 @@ import type {
   SettingsKey,
 } from '../lib/api'
 import {
+  arrConnectionBaseline,
+  arrConnectionDiff,
   arrDiagnosticsLine,
   arrErrorMessage,
   arrKindLabel,
   maskedArrKeyLabel,
   validateArrBaseUrl,
+  type ArrConnectionBaseline,
+  type ArrConnectionDraft,
 } from '../lib/arr-connections'
 import {
   queryKeys,
@@ -25,7 +29,8 @@ import {
   useTestArrConnection,
 } from '../lib/hooks'
 import { settingsHelp } from '../lib/settings-help'
-import { settingsSection, settingsSectionId } from '../lib/settings-sections'
+import { settingsSection, settingsSectionId, type SettingsSectionKey } from '../lib/settings-sections'
+import type { SettingsChangeReport } from '../lib/settings-diff'
 import { ArrRoots } from './ArrRoots'
 import { NumberField, SectionForm } from './SettingsSection'
 import { Alert, Badge, Button, Card, Field, Input, Toggle } from './ui'
@@ -60,8 +65,11 @@ function ArrConnectionCard({
 }: {
   kind: ArrConnectionKind
   connection?: ArrConnection
-  /** Reports this card's dirty transitions to the panel's aggregate. */
-  onDirtyChange?: (dirty: boolean) => void
+  /**
+   * Reports this card's diff and a save that rejects on failure, so Save and
+   * leave can run the same validate → draft test → PUT sequence as the button.
+   */
+  onDirtyChange?: (dirty: boolean, report: SettingsChangeReport) => void
 }) {
   const label = arrKindLabel(kind)
   const port = ARR_DEFAULT_PORT[kind]
@@ -75,9 +83,29 @@ function ArrConnectionCard({
   const [enabled, setEnabled] = useState(connection?.enabled ?? true)
   const [baseUrlError, setBaseUrlError] = useState('')
   const [notice, setNotice] = useState<Notice | null>(null)
-  const [dirty, setDirty] = useState(false)
   const [saveStep, setSaveStep] = useState<'idle' | 'testing' | 'saving'>('idle')
   const lastConnection = useRef(connection)
+  // What the draft is measured against. Seeded from the server and moved
+  // forward after a save/remove, so the dialog clears immediately rather than
+  // waiting for the list refetch.
+  const [baseline, setBaseline] = useState<ArrConnectionBaseline>(() =>
+    arrConnectionBaseline(connection),
+  )
+
+  // The draft meant for saving and reporting, read from a ref so the stable
+  // `performSave` always sees the latest keystrokes.
+  const draftRef = useRef<ArrConnectionDraft>({ base_url: baseUrl, enabled, api_key: apiKey })
+  useEffect(() => {
+    draftRef.current = { base_url: baseUrl, enabled, api_key: apiKey }
+  }, [baseUrl, enabled, apiKey])
+
+  const diff = useMemo(
+    () => arrConnectionDiff(baseline, { base_url: baseUrl, enabled, api_key: apiKey }),
+    [baseline, baseUrl, enabled, apiKey],
+  )
+  // Derived, not a flag: a reverted edit is clean again, exactly like the
+  // section forms.
+  const dirty = diff.length > 0
 
   // A save/delete refetches the list and hands the card a new object. Adopt the
   // server values unless the operator has unsaved edits in this card.
@@ -86,50 +114,55 @@ function ArrConnectionCard({
     if (lastConnection.current === connection) return
     lastConnection.current = connection
     if (dirty) return
-    setBaseUrl(connection?.base_url ?? '')
-    setEnabled(connection?.enabled ?? true)
+    const next = arrConnectionBaseline(connection)
+    setBaseline(next)
+    setBaseUrl(next.base_url)
+    setEnabled(next.enabled)
     setApiKey('')
   }, [connection, dirty])
   // oxlint-enable react/set-state-in-effect
 
-  // Typing a base URL, an API key or flipping `enabled` marks the card dirty;
-  // a successful save or remove clears it. Report the transition so the panel
-  // can aggregate both cards into one page-level flag. The mirror is only safe
-  // because the reseed effect above bails while `dirty` is true: a save
-  // elsewhere hands this card a new `connection` object but cannot adopt it
-  // halfway through an edit, and the only writes to `dirty` are these field
-  // handlers and a successful save/remove.
+  // Mutations and props live in a ref so `performSave` stays stable while the
+  // dialog holds it; the save it hands over must be the latest one.
+  const propsRef = useRef({ kind, label, connection, test, save, client })
   useEffect(() => {
-    onDirtyChange?.(dirty)
-  }, [dirty, onDirtyChange])
+    propsRef.current = { kind, label, connection, test, save, client }
+  })
 
-  const onSave = async () => {
-    if (saveStep !== 'idle') return
+  /**
+   * Validate, ping the draft when it changed, then persist — the card's whole
+   * Save. Rejects on any failure so Save and leave stops and names the product;
+   * the Save button swallows that rejection because the notice is already set.
+   */
+  const performSave = useCallback(async () => {
+    const { kind, label, connection, test, save, client } = propsRef.current
+    const { base_url: draftBaseUrl, enabled, api_key: draftApiKey } = draftRef.current
     setNotice(null)
-    const check = validateArrBaseUrl(baseUrl)
+    const check = validateArrBaseUrl(draftBaseUrl)
     if (!check.ok) {
       setBaseUrlError(check.error)
-      return
+      throw new Error(check.error)
     }
     setBaseUrlError('')
-    if (!connection && apiKey.trim() === '') {
-      setNotice({ tone: 'danger', text: 'API key is required when adding a connection.' })
-      return
+    if (!connection && draftApiKey.trim() === '') {
+      const text = 'API key is required when adding a connection.'
+      setNotice({ tone: 'danger', text })
+      throw new Error(text)
     }
     // Trim once: the skip rule, the draft ping and the PUT all see the same
     // values, so a whitespace-only draft is blank everywhere and is never
     // persisted as a key.
-    const draftBaseUrl = baseUrl.trim()
-    const draftKey = apiKey.trim()
-    const payload: ArrConnectionPayload = { base_url: draftBaseUrl, enabled }
+    const trimmedBaseUrl = draftBaseUrl.trim()
+    const draftKey = draftApiKey.trim()
+    const payload: ArrConnectionPayload = { base_url: trimmedBaseUrl, enabled }
     // A blank field must not overwrite the stored secret; omitting the field
     // leaves the server-side key untouched.
     if (draftKey !== '') payload.api_key = draftKey
 
     // Save is gated on the draft ping. The test endpoint persists nothing, so a
     // failure here leaves the stored connection byte-identical.
-    if (arrSaveNeedsTest(draftBaseUrl, draftKey, connection?.base_url)) {
-      const testPayload: ArrConnectionTestPayload = { base_url: draftBaseUrl }
+    if (arrSaveNeedsTest(trimmedBaseUrl, draftKey, connection?.base_url)) {
+      const testPayload: ArrConnectionTestPayload = { base_url: trimmedBaseUrl }
       if (draftKey !== '') testPayload.api_key = draftKey
       setSaveStep('testing')
       try {
@@ -141,30 +174,55 @@ function ArrConnectionCard({
           text: arrErrorMessage(error),
           diagnostics: arrDiagnosticsLine(error),
         })
-        return
+        throw new Error(arrErrorMessage(error))
       }
     }
 
     setSaveStep('saving')
-    save.mutate(
-      { kind, payload },
-      {
-        onSuccess: () => {
-          setSaveStep('idle')
-          setDirty(false)
-          setApiKey('')
-          setNotice({ tone: 'success', text: `Saved ${label} connection.` })
-          // The arr may report a different root list now: the roots panel
-          // below must not keep showing the previous answer.
-          void client.invalidateQueries({ queryKey: queryKeys.libraryRoots })
-        },
-        onError: (error) => {
-          setSaveStep('idle')
-          setNotice({ tone: 'danger', text: arrErrorMessage(error) })
-        },
-      },
-    )
+    // What this save wrote. The server stores the trimmed URL (`arr.go`), so
+    // the draft is reconciled with its answer below — unless the operator typed
+    // again while the PUT was in flight.
+    const sent = { base_url: trimmedBaseUrl, enabled, api_key: draftKey }
+    try {
+      const updated = await save.mutateAsync({ kind, payload })
+      setBaseline(arrConnectionBaseline(updated))
+      const latest = draftRef.current
+      if (
+        latest.base_url.trim() === sent.base_url &&
+        latest.enabled === sent.enabled &&
+        latest.api_key.trim() === sent.api_key
+      ) {
+        // Adopt the server's normalisation; measuring the draft against the
+        // stored value would otherwise leave a phantom diff and re-open the
+        // guard after a successful save.
+        setBaseUrl((updated.base_url ?? sent.base_url).trim())
+        setEnabled(updated.enabled ?? sent.enabled)
+      }
+    } catch (error) {
+      setSaveStep('idle')
+      setNotice({ tone: 'danger', text: arrErrorMessage(error) })
+      throw new Error(arrErrorMessage(error))
+    }
+    setSaveStep('idle')
+    setApiKey('')
+    setNotice({ tone: 'success', text: `Saved ${label} connection.` })
+    // The arr may report a different root list now: the roots panel below must
+    // not keep showing the previous answer.
+    void client.invalidateQueries({ queryKey: queryKeys.libraryRoots })
+  }, [])
+
+  const onSave = () => {
+    if (saveStep !== 'idle') return
+    // The button renders the failure itself; only Save and leave needs the
+    // rejection to stop the loop.
+    void performSave().catch(() => {})
   }
+
+  // Report on every draft change — including the one that turns clean again —
+  // so the page can aggregate this connection with its options form.
+  useEffect(() => {
+    onDirtyChange?.(dirty, { key: `arr.${kind}`, diff, save: performSave })
+  }, [dirty, diff, kind, onDirtyChange, performSave])
 
   const onTest = () => {
     setNotice(null)
@@ -201,7 +259,7 @@ function ArrConnectionCard({
     setNotice(null)
     remove.mutate(kind, {
       onSuccess: () => {
-        setDirty(false)
+        setBaseline(arrConnectionBaseline(undefined))
         setBaseUrl('')
         setApiKey('')
         setEnabled(true)
@@ -254,7 +312,6 @@ function ArrConnectionCard({
           placeholder={`http://${kind}.local:${port}`}
           value={baseUrl}
           onChange={(event) => {
-            setDirty(true)
             setBaseUrl(event.target.value)
           }}
         />
@@ -267,7 +324,6 @@ function ArrConnectionCard({
           autoComplete="off"
           value={apiKey}
           onChange={(event) => {
-            setDirty(true)
             setApiKey(event.target.value)
           }}
         />
@@ -278,7 +334,6 @@ function ArrConnectionCard({
         help={settingsHelp(`arr.${kind}`, 'enabled')}
         checked={enabled}
         onChange={(next) => {
-          setDirty(true)
           setEnabled(next)
         }}
       />
@@ -409,25 +464,28 @@ export function ArrConnectionSection({
   optionsKey: 'arr.radarr.options' | 'arr.sonarr.options'
   /** Its served value, already merged with the shipped defaults. */
   optionsValue: ArrRadarrOptions | ArrSonarrOptions
-  onDirtyChange?: (dirty: boolean) => void
+  /**
+   * Both forms report independently, keyed by their own section
+   * (`arr.radarr` / `arr.radarr.options`), so saving one cannot clear the
+   * other's dirty flag.
+   */
+  onDirtyChange?: (key: SettingsSectionKey, dirty: boolean, report?: SettingsChangeReport) => void
 }) {
   const { title, description } = settingsSection(`arr.${kind}`)
   const connections = useArrConnections()
   const saveSettings = useSaveSettings()
-  const [connectionDirty, setConnectionDirty] = useState(false)
-  const [optionsDirty, setOptionsDirty] = useState(false)
-
-  // One unsaved flag per card, OR-ed from its two independently saved sections:
-  // saving the connection must not clear a dirty options draft, and saving the
-  // options must not clear a dirty connection.
-  useEffect(() => {
-    onDirtyChange?.(connectionDirty || optionsDirty)
-  }, [connectionDirty, optionsDirty, onDirtyChange])
 
   // The options form saves only its own section through the generic envelope;
   // the connection save below never sends this key.
   const saveOptions = (key: SettingsKey, value: object) =>
     saveSettings.mutateAsync({ [key]: value })
+
+  // One stable handler, so the card does not re-report on every parent render.
+  const reportConnection = useCallback(
+    (dirty: boolean, report: SettingsChangeReport) =>
+      onDirtyChange?.(report.key, dirty, report),
+    [onDirtyChange],
+  )
 
   // Be tolerant of a proxy/mocked body without `instances`, as the panel is.
   const instances = Array.isArray(connections.data?.instances) ? connections.data.instances : []
@@ -447,7 +505,7 @@ export function ArrConnectionSection({
         <ArrConnectionCard
           kind={kind}
           connection={instances.find((candidate) => candidate.kind === kind)}
-          onDirtyChange={setConnectionDirty}
+          onDirtyChange={reportConnection}
         />
         <ArrRoots kind={kind} />
         <div className="border-t border-ink-800 pt-4">
@@ -456,7 +514,7 @@ export function ArrConnectionSection({
             value={optionsValue}
             save={saveOptions}
             saveLabel="Save options"
-            onDirtyChange={(_key, dirty) => setOptionsDirty(dirty)}
+            onDirtyChange={onDirtyChange}
           >
             {(draft, update) => (
               <>

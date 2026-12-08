@@ -18,7 +18,7 @@ export function SystemPage() {
       <PageHeader
         title="System"
         description="Readiness of the appliance database, secrets and external tools."
-        actions={
+        primaryAction={
           <Button
             variant="secondary"
             size="sm"

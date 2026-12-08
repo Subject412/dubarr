@@ -1138,6 +1138,28 @@ describe('sync studio', () => {
     expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled()
   })
 
+  it('hides a recorded publish failure while the publish is in flight', async () => {
+    // A retry after an aborted publish carries both markers: the last error
+    // and the new request. The request wins, because the failure line would
+    // claim the retry already failed while the worker is still muxing it.
+    const retrying = makeJob({
+      id: 56,
+      status: 'ready_for_review',
+      report: undefined,
+      error_message: 'mkvmerge: the target is locked by another process',
+      publish_requested_at: '2026-12-08T09:00:00Z',
+    })
+    stubJobList([retrying])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByText('Publishing…')).toBeInTheDocument()
+    expect(screen.queryByTestId('sync-publish-failure')).toBeNull()
+    expect(screen.queryByText(/Publish failed/)).toBeNull()
+    // In flight means no second request: the action slot is the badge, not a
+    // Publish button the operator could press again.
+    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull()
+  })
+
   it('shows why a worker-side publish failed and keeps Publish enabled', async () => {
     // AbortPublish returns a failed publish to `ready_for_review` with the
     // error recorded, so the retry is offered and the reason stays visible.

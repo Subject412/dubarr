@@ -446,8 +446,12 @@ export function MoviesTab({
           />
         )}
 
+        {/* `relative` on the scroller is the containing block for the header's
+            absolutely positioned sr-only "Actions" label. Without it that label
+            escapes the scroller and the document gains horizontal scroll range
+            at narrow widths (#440). */}
         {rows.length > 0 && (
-          <div className="-mx-5 -mb-5 overflow-x-auto">
+          <div className="relative -mx-5 -mb-5 overflow-x-auto">
             <table className="w-full min-w-[56rem] text-left" aria-label="Library titles">
               <thead>
                 <tr className="border-b border-ink-800 text-[11px] uppercase tracking-wider text-zinc-500">

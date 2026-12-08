@@ -417,9 +417,9 @@ describe('watch restart notice', () => {
 })
 
 describe('languages policy (three groups, one card)', () => {
-  // The three groups plus the retained export mode and booleans. Donor and
-  // target already list `org`, so only the reference editor offers the preset —
-  // which keeps the preset buttons singular in the tests below.
+  // The three groups and the booleans. Donor and target already list `org`,
+  // so only the reference editor offers the preset — which keeps the preset
+  // buttons singular in the tests below.
   const storedPolicy = {
     donor_languages: ['pl', 'en', 'org'],
     target_languages: ['pl', 'org'],
@@ -538,7 +538,7 @@ describe('languages policy (three groups, one card)', () => {
     expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
   })
 
-  it('authors help for the three groups and the retained export mode, and drops the retired keys', async () => {
+  it('authors help for the three groups and drops the retired keys', async () => {
     mockLanguagesFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Languages policy' })).toBeInTheDocument()
@@ -548,18 +548,17 @@ describe('languages policy (three groups, one card)', () => {
     expect(help.target_languages).toMatch(/subset of Donor languages/i)
     expect(help.reference_languages).toMatch(/subset of Donor languages/i)
     expect(help.reference_languages).toMatch(/`all` expands/i)
-    expect(help.export_mode).toBeTruthy()
     expect(help).not.toHaveProperty('target_import_languages')
     expect(help).not.toHaveProperty('extra_reference_languages')
+    expect(help).not.toHaveProperty('export_mode')
 
-    for (const label of [
-      'Donor languages',
-      'Target languages',
-      'Reference languages',
-      'Export mode',
-    ]) {
+    for (const label of ['Donor languages', 'Target languages', 'Reference languages']) {
       expect(screen.getByRole('button', { name: `About ${label}` })).toBeInTheDocument()
     }
+
+    // The inert control and its tip are gone.
+    expect(screen.queryByLabelText('Export mode')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'About Export mode' })).toBeNull()
   })
 
   it('adds org and all from friendly presets and saves the tokens', async () => {

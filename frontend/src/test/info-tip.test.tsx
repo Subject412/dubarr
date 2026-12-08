@@ -121,7 +121,6 @@ describe('info tooltip (issue #3)', () => {
 
     // Every control kind wires help, not just text inputs.
     expect(screen.getByLabelText('Audio Vault')).toHaveAttribute('aria-describedby')
-    expect(screen.getByLabelText('Export mode')).toHaveAttribute('aria-describedby')
     expect(screen.getByLabelText('Output mode')).toHaveAttribute('aria-describedby')
     expect(screen.getByLabelText('Add target language')).toHaveAttribute('aria-describedby')
     // U09: the checkpoint percent lists are read-only now, so the number field
@@ -288,7 +287,6 @@ describe('info tooltip (issue #3)', () => {
     const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
     const body = String(put?.[1]?.body)
     expect(body).toContain('languages.policy')
-    expect(body).not.toContain(SETTINGS_HELP['languages.policy'].export_mode)
     expect(body).not.toContain(SETTINGS_HELP['languages.policy'].donor_languages)
   })
 })

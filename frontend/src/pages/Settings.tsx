@@ -423,9 +423,9 @@ export function SettingsPage() {
     [data],
   )
 
-  // The Languages card saves one complete section: the three groups, the export
-  // mode and the booleans. The memo keeps the object identity stable, so the
-  // card only re-seeds on a real server change.
+  // The Languages card saves one complete section: the three groups and the
+  // booleans. The memo keeps the object identity stable, so the card only
+  // re-seeds on a real server change.
   const languagesSection = useMemo<LanguagesPolicy>(
     () =>
       withLanguageGroups(
@@ -831,22 +831,6 @@ export function SettingsPage() {
                   help={settingsHelp('languages.policy', 'reference_languages')}
                   presets={REFERENCE_TOKEN_PRESETS}
                 />
-                <Field
-                  label="Export mode"
-                  htmlFor="export-mode"
-                  help={settingsHelp('languages.policy', 'export_mode')}
-                >
-                  <Select
-                    id="export-mode"
-                    value={draft.export_mode}
-                    onChange={(event) =>
-                      update({ export_mode: event.target.value === 'all' ? 'all' : 'rule_based' })
-                    }
-                  >
-                    <option value="rule_based">Rule based</option>
-                    <option value="all">All tracks</option>
-                  </Select>
-                </Field>
                 <Toggle
                   label="Prefer original language as reference"
                   help={settingsHelp('languages.policy', 'prefer_original_language')}

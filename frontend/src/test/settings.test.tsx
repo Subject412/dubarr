@@ -1,5 +1,6 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { Link, Route, Routes } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '../lib/defaults'
 import { settingsSectionId } from '../lib/settings-sections'
@@ -1123,6 +1124,50 @@ describe('mux output destination', () => {
       vault_dir: '/vault',
       work_dir: '/work',
       output_dir: OUTPUT_DIR,
+    })
+  })
+
+  it('keeps both edits when Save and leave saves Storage and Mux in sequence', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockMuxFetch('separate')
+    renderWithProviders(
+      <Routes>
+        <Route
+          path="/settings"
+          element={
+            <>
+              <Link to="/library">Library</Link>
+              <SettingsPage />
+            </>
+          }
+        />
+        <Route path="/library" element={<p>library page</p>} />
+      </Routes>,
+      { route: '/settings' },
+    )
+    expect(await screen.findByRole('heading', { name: 'Mux options' })).toBeInTheDocument()
+
+    const watch = screen.getByLabelText('Watch folder')
+    await user.clear(watch)
+    await user.type(watch, '/draft/watch')
+
+    const folder = within(card('mux.options')).getByLabelText('Mux output folder')
+    await user.clear(folder)
+    await user.type(folder, '/deliver/new')
+
+    await user.click(screen.getByRole('link', { name: 'Library' }))
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    expect(putCount(fetchMock)).toBe(2)
+    // The Mux save rebuilds storage.paths from the latest envelope, so the
+    // watch folder saved a moment earlier is still there — and its own folder
+    // is not reverted by the Storage save that ran before it.
+    expect(lastSections(fetchMock)['storage.paths']).toMatchObject({
+      watch_dir: '/draft/watch',
+      vault_dir: '/vault',
+      work_dir: '/work',
+      output_dir: '/deliver/new',
     })
   })
 })

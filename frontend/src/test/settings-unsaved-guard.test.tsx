@@ -18,13 +18,20 @@ const SETTINGS = {
     output_dir: OUTPUT_DIR,
   },
   'mux.options': { output_mode: 'replace' },
+  'languages.policy': {
+    donor_languages: ['pl', 'en', 'de'],
+    target_languages: ['pl'],
+    reference_languages: ['en'],
+    export_mode: 'rule_based',
+    prefer_original_language: true,
+  },
 }
 
 /**
  * `current` is echoed back on PUT, the way the real endpoint applies the map
  * and replaces the whole envelope, so a save re-seeds every card.
  */
-function mockFetch(): ReturnType<typeof vi.fn> {
+function mockFetch({ failKey }: { failKey?: string } = {}): ReturnType<typeof vi.fn> {
   let current: Record<string, unknown> = { ...SETTINGS }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
@@ -36,6 +43,9 @@ function mockFetch(): ReturnType<typeof vi.fn> {
     }
     if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
       const body = JSON.parse(String(init?.body)) as { settings: Record<string, unknown> }
+      if (failKey && Object.hasOwn(body.settings, failKey)) {
+        return jsonResponse({ error: 'refused by the server' }, 400)
+      }
       current = { ...current, ...body.settings }
       return jsonResponse({ settings: current })
     }
@@ -47,6 +57,19 @@ function mockFetch(): ReturnType<typeof vi.fn> {
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
+
+/** Every PUT's settings map, in request order. */
+function putPayloads(fetchMock: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
+  return fetchMock.mock.calls
+    .filter(([, init]) => isMethod(init as RequestInit | undefined, 'PUT'))
+    .map(
+      ([, init]) =>
+        (JSON.parse(String((init as RequestInit).body)) as {
+          settings: Record<string, unknown>
+        }).settings,
+    )
+}
+
 
 function shellRoutes() {
   return (
@@ -102,6 +125,10 @@ function submenu() {
   const element = document.getElementById('settings-submenu')
   expect(element).not.toBeNull()
   return element as HTMLElement
+}
+
+function unsavedDialog(): HTMLElement {
+  return screen.getByRole('dialog', { name: /unsaved changes/i })
 }
 
 /** Sidebar and mobile nav both render a Library link; either is a route link. */
@@ -197,7 +224,7 @@ describe('settings unsaved-changes guard', () => {
     expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch')
   })
 
-  it('Leave discards the drafts and completes the navigation', async () => {
+  it('lists exactly the changed fields under their card title', async () => {
     const user = userEvent.setup()
     mockFetch()
     renderShell('/settings')
@@ -205,10 +232,290 @@ describe('settings unsaved-changes guard', () => {
     await typeWatchFolder(user)
 
     await user.click(libraryLink())
-    await user.click(screen.getByRole('button', { name: 'Leave' }))
+
+    const dialog = unsavedDialog()
+    expect(within(dialog).getByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+    const rows = within(dialog).getAllByRole('listitem')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toHaveTextContent('Watch folder: /watch → /draft/watch')
+    expect(within(dialog).queryByText('Mux options')).toBeNull()
+  })
+
+  it('lists one group per dirty card in registry order', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
+
+    await user.click(libraryLink())
+
+    const dialog = unsavedDialog()
+    const headings = within(dialog)
+      .getAllByRole('heading')
+      .map((heading) => heading.textContent)
+    expect(headings).toEqual(['Unsaved changes', 'Storage paths', 'Mux options'])
+  })
+
+  it('summarises an array by its count', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    await user.type(screen.getByLabelText('Add donor language'), 'fr{Enter}')
+
+    await user.click(libraryLink())
+
+    const dialog = unsavedDialog()
+    expect(dialog).toHaveTextContent('Donor languages: 3 languages → 4 languages')
+  })
+
+  it('truncates a long value instead of printing it whole', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    const longPath = `/${'a'.repeat(90)}`
+    const watch = screen.getByLabelText('Watch folder')
+    await user.clear(watch)
+    await user.type(watch, longPath)
+
+    await user.click(libraryLink())
+
+    const dialog = unsavedDialog()
+    expect(dialog).toHaveTextContent('…')
+    expect(dialog.textContent).not.toContain(longPath)
+  })
+
+  it('saves every dirty card before leaving and shows the saved values after a remount', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    const view = renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    const payloads = putPayloads(fetchMock)
+    expect(payloads).toHaveLength(2)
+    expect(payloads[0]).toMatchObject({
+      'storage.paths': { watch_dir: '/draft/watch' },
+    })
+    expect(payloads[1]).toMatchObject({
+      'mux.options': { output_mode: 'separate' },
+      'storage.paths': { watch_dir: '/draft/watch', output_dir: OUTPUT_DIR },
+    })
+
+    view.unmount()
+    renderShell('/settings')
+    await waitFor(() => expect(screen.getByLabelText('Watch folder')).toHaveValue('/draft/watch'))
+    expect(screen.getByLabelText('Output mode')).toHaveValue('separate')
+  })
+
+  it('keeps the dialog open, names the failed card and leaves its draft when a save fails', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch({ failKey: 'vault.naming' })
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+    const movie = screen.getByLabelText('Movie file name')
+    await user.type(movie, ' alt')
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    const dialog = unsavedDialog()
+    expect(
+      await within(dialog).findByText(/Could not save Vault naming: refused by the server/),
+    ).toBeInTheDocument()
+    // Storage comes first in the registry, so its save landed; the vault draft
+    // survives and the dialog is still asking.
+    const payloads = putPayloads(fetchMock)
+    expect(payloads).toHaveLength(2)
+    expect(payloads[0]).toHaveProperty('storage.paths')
+    expect(payloads[1]).toHaveProperty('vault.naming')
+    expect((screen.getByLabelText('Movie file name') as HTMLInputElement).value).toContain(' alt')
+    expect(screen.getByRole('button', { name: 'Save and leave' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Stay' })).toBeEnabled()
+  })
+
+  it('refuses Save and leave while a dirty card cannot be saved from the dialog', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+    // An arr connection draft is dirty but has no report yet (U6 adds one).
+    await user.type(screen.getAllByLabelText('API key')[0], 'secret-draft-key')
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    const dialog = unsavedDialog()
+    expect(await within(dialog).findByText(/Could not save Radarr/)).toBeInTheDocument()
+    // The refusal runs before the loop, so the Storage save never fires and the
+    // key draft survives.
+    expect(putPayloads(fetchMock)).toHaveLength(0)
+    expect(screen.getAllByLabelText('API key')[0]).toHaveValue('secret-draft-key')
+    expect(screen.getByRole('button', { name: 'Save and leave' })).toBeEnabled()
+  })
+
+  it('saves the mux and storage sections in one PUT from Save and leave', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    await user.selectOptions(screen.getByLabelText('Output mode'), 'separate')
+    const folder = screen.getByLabelText('Mux output folder')
+    await user.clear(folder)
+    await user.type(folder, '/deliver/new')
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    const payloads = putPayloads(fetchMock)
+    expect(payloads).toHaveLength(1)
+    expect(payloads[0]).toEqual({
+      'storage.paths': {
+        watch_dir: '/watch',
+        vault_dir: '/vault',
+        work_dir: '/work',
+        output_dir: '/deliver/new',
+      },
+      'mux.options': { output_mode: 'separate' },
+    })
+  })
+
+  it('saves both sync sections in one PUT when a staged preset is saved and left', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+
+    const strategy = document.getElementById(settingsSectionId('sync.strategy')) as HTMLElement
+    await user.click(within(strategy).getByRole('button', { name: 'Fast' }))
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+    const payloads = putPayloads(fetchMock)
+    expect(payloads).toHaveLength(1)
+    expect(Object.keys(payloads[0]).sort()).toEqual(['sync.defaults', 'sync.strategy'])
+  })
+
+  it('disables the actions and names the card while a save is in flight', async () => {
+    const user = userEvent.setup()
+    let current: Record<string, unknown> = { ...SETTINGS }
+    let release!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/auth/me')) {
+        return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+      }
+      if (url.includes('/api/settings/arr')) {
+        return jsonResponse({ instances: [] })
+      }
+      if (url.includes('/api/settings') && isMethod(init, 'PUT')) return pending
+      if (url.includes('/api/settings')) return jsonResponse({ settings: current })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+
+    const saving = screen.getByRole('button', { name: /Saving Storage paths/ })
+    expect(saving).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Stay' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Discard and leave' })).toBeDisabled()
+
+    await act(async () => {
+      current = {
+        ...current,
+        'storage.paths': { ...SETTINGS['storage.paths'], watch_dir: '/draft/watch' },
+      }
+      release(jsonResponse({ settings: current }))
+    })
+
+    expect(await screen.findByText('library page')).toBeInTheDocument()
+  })
+
+  it('lets a Back during Save and leave take over the destination', async () => {
+    const user = userEvent.setup()
+    let current: Record<string, unknown> = { ...SETTINGS }
+    let release!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/auth/me')) {
+        return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+      }
+      if (url.includes('/api/settings/arr')) {
+        return jsonResponse({ instances: [] })
+      }
+      if (url.includes('/api/settings') && isMethod(init, 'PUT')) return pending
+      if (url.includes('/api/settings')) return jsonResponse({ settings: current })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    // The Back destination (`/`) differs from the blocked link (`/library`), so
+    // the landing page proves which intent the completion kept.
+    primeBrowserHistory('/')
+    renderBrowserShell()
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Save and leave' }))
+    expect(screen.getByRole('button', { name: /Saving Storage paths/ })).toBeDisabled()
+
+    await browserBack()
+    expect(unsavedDialog()).toBeInTheDocument()
+
+    await act(async () => {
+      current = {
+        ...current,
+        'storage.paths': { ...SETTINGS['storage.paths'], watch_dir: '/draft/watch' },
+      }
+      release(jsonResponse({ settings: current }))
+    })
+
+    expect(await screen.findByText('home page')).toBeInTheDocument()
+    expect(screen.queryByText('library page')).toBeNull()
+  })
+
+  it('Discard and leave performs no save and completes the navigation', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderShell('/settings')
+    await waitForSettings()
+    await typeWatchFolder(user)
+
+    await user.click(libraryLink())
+    await user.click(screen.getByRole('button', { name: 'Discard and leave' }))
 
     expect(await screen.findByText('library page')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull()
+    expect(putPayloads(fetchMock)).toHaveLength(0)
   })
 
   it('keeps the flag when another card is saved', async () => {
@@ -435,7 +742,7 @@ describe('settings unsaved-changes guard', () => {
     await browserBack()
 
     expect(screen.getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Leave' }))
+    await user.click(screen.getByRole('button', { name: 'Discard and leave' }))
 
     expect(await screen.findByText('home page')).toBeInTheDocument()
     expect(screen.queryByText('library page')).toBeNull()

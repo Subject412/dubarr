@@ -22,6 +22,10 @@ import { currentStoragePaths, DEFAULT_SETTINGS as DEFAULTS, withLanguageGroups }
 import { useSaveSettings, useSettings } from '../lib/hooks'
 import { ORIGINAL_TOKEN_PRESETS, REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
 import { settingsHelp } from '../lib/settings-help'
+import {
+  settingsChangeGroups,
+  type SettingsChangeReport,
+} from '../lib/settings-diff'
 import { tagListHint } from '../lib/tag-filter-hint'
 import {
   resolveSettingsSectionKey,
@@ -86,6 +90,16 @@ const TAG_SOURCE_HINTS: Record<TagSourceMode, string> = {
  * the operator just picked. Deep links open the same window.
  */
 const SCROLL_SPY_CLICK_SUPPRESS_MS = 500
+
+/**
+ * Registry position of every card, so the unsaved dialog can save the dirty
+ * forms in the order the page renders them. Saves run one after another and
+ * each one re-seeds the envelope, so a stable order keeps the sequence
+ * predictable (Storage before Mux, the two sync cards in registry order).
+ */
+const SECTION_ORDER = new Map<string, number>(
+  SETTINGS_SECTIONS.map((section, index) => [section.key, index] as const),
+)
 
 /** A rendered card's key, derived from the registry so the render map is exhaustive. */
 type SettingsCardKey = (typeof SETTINGS_SECTIONS)[number]['key']
@@ -309,26 +323,29 @@ export function SettingsPage() {
   const [exporting, setExporting] = useState(false)
   const [watchRestartNotice, setWatchRestartNotice] = useState(false)
 
-  // Every card reports its own dirty transitions by section key. The page owns
-  // the aggregate because it already owns every other cross-card concern; a
-  // save elsewhere re-seeds the other cards but reports nothing, so a card that
-  // is still dirty keeps its key.
-  const [dirtySections, setDirtySections] = useState<ReadonlySet<SettingsSectionKey>>(
+  // Every form reports its own changes by its own section key. The page keeps
+  // the latest report per form in a ref (typing must not re-render the page) and
+  // a form-keyed dirty set, so saving one form cannot clear another form that
+  // lives on the same card. A clean edit removes both; a reverted edit therefore
+  // leaves no dialog and no empty group.
+  const reportsRef = useRef(new Map<SettingsSectionKey, SettingsChangeReport>())
+  const [dirtyForms, setDirtyForms] = useState<ReadonlySet<SettingsSectionKey>>(
     () => new Set(),
   )
-  const markSectionDirty = useCallback((key: SettingsSectionKey, dirty: boolean) => {
-    // An options form reports its own section (`arr.radarr.options`); its
-    // alias names the card whose anchor and unsaved flag it belongs to, so a
-    // dirty options draft lights the product card, not an unrendered key.
-    const sectionKey = settingsSectionAlias(key) ?? key
-    setDirtySections((current) => {
-      if (current.has(sectionKey) === dirty) return current
-      const next = new Set(current)
-      if (dirty) next.add(sectionKey)
-      else next.delete(sectionKey)
-      return next
-    })
-  }, [])
+  const markSectionDirty = useCallback(
+    (key: SettingsSectionKey, dirty: boolean, report?: SettingsChangeReport) => {
+      if (dirty && report) reportsRef.current.set(key, report)
+      else reportsRef.current.delete(key)
+      setDirtyForms((current) => {
+        if (current.has(key) === dirty) return current
+        const next = new Set(current)
+        if (dirty) next.add(key)
+        else next.delete(key)
+        return next
+      })
+    },
+    [],
+  )
   const dirtyProps = { onDirtyChange: markSectionDirty }
   // One stable handler per arr card, so a re-render does not re-report. Each
   // kind is its own section: saving one cannot clear the other's dirty flag.
@@ -340,11 +357,18 @@ export function SettingsPage() {
       }) as const,
     [markSectionDirty],
   )
-  const dirty = dirtySections.size > 0
+  const dirty = dirtyForms.size > 0
 
   const flagWatchRestart = () => setWatchRestartNotice(true)
 
   const data = settings.data?.settings
+  // The envelope the server last returned. Save and leave runs several saves in
+  // a row; a save that rebuilds a section it does not render must read this, not
+  // the render-time `data`, or it reverts the section saved moments earlier.
+  const latestSettingsRef = useRef<Record<string, unknown> | undefined>(data)
+  useEffect(() => {
+    latestSettingsRef.current = data
+  }, [data])
 
   // A preset press in the Matching techniques card also rewrites the checkpoint
   // positions, and those belong to `sync.defaults` (D4a: Fast measures fewer
@@ -356,6 +380,10 @@ export function SettingsPage() {
   // `preset:"fast"` over six points this replaced. The press is dropped once it
   // is stored, or when the editor withdraws it (`onPreset(null)`).
   const [presetPress, setPresetPress] = useState<PresetPress | null>(null)
+  // Mirror read by the save functions. Save and leave runs its saves after the
+  // press state has been committed, and the first pair save clears this ref
+  // synchronously so the second sync card does not write the pair again.
+  const presetPressRef = useRef<PresetPress | null>(null)
 
   // The analysis mode is a `sync.defaults` field, and a row stored before
   // U-WIN.6 carries no analysis_source. The card is seeded with the compiled
@@ -484,29 +512,59 @@ export function SettingsPage() {
     return () => observer.disconnect()
   }, [sectionsReady, setSearchParams])
 
-  const save = (key: SettingsKey, value: object) => saveSettings.mutateAsync({ [key]: value })
+  /**
+   * Every settings write goes through here, so the next save of a save-and-leave
+   * loop sees the envelope the server just returned rather than the render-time
+   * snapshot it was created with. Without this a later save that rebuilds a
+   * section it does not render reverts the one saved moments earlier.
+   */
+  const putSettings = (map: Record<string, unknown>) =>
+    saveSettings.mutateAsync(map).then((envelope) => {
+      latestSettingsRef.current = envelope.settings
+      return envelope
+    })
+
+  const latestSection = <T,>(key: SettingsKey): T | undefined =>
+    latestSettingsRef.current?.[key] as T | undefined
+
+  const save = (key: SettingsKey, value: object) => putSettings({ [key]: value })
 
   /**
-   * Storage saves the four served fields and nothing else. A payload from an
-   * older build may still carry `media_roots`; echoing it back would be a 400
-   * on the server's strict decode, so the card never sends it.
+   * Storage saves the three paths this card renders and nothing else. A payload
+   * from an older build may still carry `media_roots`; echoing it back would be
+   * a 400 on the server's strict decode, so the card never sends it. The fourth
+   * field (`output_dir`) belongs to the Mux card, so it is read from the latest
+   * envelope — not the card's page-load snapshot, which a Mux save in between
+   * has outgrown.
    */
-  const saveStorageSection = (_key: SettingsKey, value: StoragePaths) =>
-    saveSettings.mutateAsync({ 'storage.paths': currentStoragePaths(value) })
+  const saveStorageSection = (_key: SettingsKey, value: StoragePaths) => {
+    const draft = currentStoragePaths(value)
+    const other = currentStoragePaths(
+      latestSection<StoragePaths>('storage.paths') ?? DEFAULTS['storage.paths'],
+    )
+    return putSettings({
+      'storage.paths': {
+        ...other,
+        watch_dir: draft.watch_dir,
+        vault_dir: draft.vault_dir,
+        work_dir: draft.work_dir,
+      },
+    })
+  }
 
   /**
    * The Mux card edits `mux.options` and one `storage.paths` field, so its save
    * posts both sections in one map: one PUT, one server transaction. The rest
-   * of `storage.paths` comes from the current envelope, not from the card's
+   * of `storage.paths` comes from the latest envelope, not from the card's
    * page-load snapshot — a Storage save in between is not reverted. Only the
    * field this card renders (`output_dir`) is taken from its draft.
    */
   const saveMuxSection = (_key: SettingsKey, value: MuxSectionDraft) =>
-    saveSettings.mutateAsync({
+    putSettings({
       'mux.options': value.mux,
       'storage.paths': {
         ...currentStoragePaths(
-          (data?.['storage.paths'] as StoragePaths | undefined) ?? DEFAULTS['storage.paths'],
+          latestSection<StoragePaths>('storage.paths') ?? DEFAULTS['storage.paths'],
         ),
         output_dir: value.paths.output_dir,
       },
@@ -518,26 +576,86 @@ export function SettingsPage() {
    * the press — so one user action stores both sections or neither. The payload
    * is one PUT because the store applies it in a single transaction; two PUTs
    * would leave a window in which one half is stored.
+   *
+   * The press is read from a ref: Save and leave may run seconds after the
+   * press, and the first pair save must clear it before the second sync card
+   * saves, so the loop does not write the pair twice.
    */
   const savePresetSection = (key: SettingsKey, value: object) => {
-    if (!presetPress) return save(key, value)
-    const strategy = key === 'sync.strategy' ? (value as SyncStrategy) : presetPress.strategy
+    const press = presetPressRef.current
+    if (!press) return save(key, value)
+    const stored = withAnalysisSource(
+      latestSection<SyncDefaults>('sync.defaults') ?? DEFAULTS['sync.defaults'],
+    )
+    const strategy = key === 'sync.strategy' ? (value as SyncStrategy) : press.strategy
     // A press without positions (Maximum accuracy) still leaves the defaults
     // section exactly as stored, so the pair stays complete either way.
     const defaults =
       key === 'sync.defaults'
         ? (value as SyncDefaults)
         : {
-            ...syncDefaultsBase,
-            checkpoint_positions_pct:
-              presetPress.positions ?? syncDefaultsBase.checkpoint_positions_pct,
+            ...stored,
+            checkpoint_positions_pct: press.positions ?? stored.checkpoint_positions_pct,
           }
-    return saveSettings.mutateAsync({ 'sync.strategy': strategy, 'sync.defaults': defaults })
+    return putSettings({ 'sync.strategy': strategy, 'sync.defaults': defaults }).then(
+      (envelope) => {
+        presetPressRef.current = null
+        return envelope
+      },
+    )
   }
 
   /** A press that leaves the positions alone is complete on its own. */
-  const stagePreset = (press: PresetPress | null) =>
-    setPresetPress(press?.positions ? press : null)
+  const stagePreset = (press: PresetPress | null) => {
+    const staged = press?.positions ? press : null
+    presetPressRef.current = staged
+    setPresetPress(staged)
+  }
+
+  /** Every changed field grouped by card, ordered by the registry. */
+  const getChanges = useCallback(
+    () => settingsChangeGroups([...reportsRef.current.values()]),
+    [],
+  )
+
+  /**
+   * Saves every dirty form in registry order and stops at the first failure,
+   * naming the card whose save failed. Each report saves through its own card's
+   * path, so the mux and preset pairs stay one PUT.
+   */
+  const saveAllChanges = useCallback(
+    async (onSaving: (sectionTitle: string) => void) => {
+      // A form key (`arr.radarr.options`) is not a card key; alias it to the
+      // card whose position it shares, or it would sort ahead of the registry.
+      const orderOf = (key: SettingsSectionKey) =>
+        SECTION_ORDER.get(settingsSectionAlias(key) ?? key) ?? 0
+      const reports = [...reportsRef.current.values()]
+        .filter((report) => report.diff.length > 0)
+        .sort(
+          (left, right) =>
+            orderOf(left.key) - orderOf(right.key) || left.key.localeCompare(right.key),
+        )
+      // A dirty form without a report (an arr connection draft today) cannot be
+      // saved from this dialog. Refuse instead of navigating away and silently
+      // dropping it; the operator saves that card itself first.
+      const unsaveable = [...dirtyForms].filter((key) => !reportsRef.current.has(key))
+      if (unsaveable.length > 0) {
+        const { title } = settingsSection(unsaveable[0])
+        throw new Error(`Could not save ${title}: this card cannot be saved from this dialog yet.`)
+      }
+      for (const report of reports) {
+        const { title } = settingsSection(report.key)
+        onSaving(title)
+        try {
+          await report.save()
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : 'could not save section'
+          throw new Error(`Could not save ${title}: ${detail}`)
+        }
+      }
+    },
+    [dirtyForms],
+  )
 
   /**
    * One card per registry key. The bodies are unchanged from the flat list this
@@ -1061,7 +1179,11 @@ export function SettingsPage() {
         </div>
       )}
 
-      <UnsavedChangesGuard dirty={dirty} />
+      <UnsavedChangesGuard
+        dirty={dirty}
+        getChanges={getChanges}
+        saveAll={saveAllChanges}
+      />
     </div>
   )
 }

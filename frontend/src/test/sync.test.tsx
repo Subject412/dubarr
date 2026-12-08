@@ -1073,6 +1073,23 @@ describe('Sync Studio frame (#337)', () => {
     expect(await screen.findByText('0 active')).toHaveAttribute('data-tone', 'neutral')
   })
 
+  it('never claims an active count without a list, and keeps the read error in view', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ error: 'the database is busy' }, 500)),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    // No list, no number: "0 active" before a read would be a claim.
+    await screen.findByText(/Could not load sync jobs: the database is busy/)
+    expect(screen.queryByText(/^\d+ active$/)).toBeNull()
+    // The alert belongs to the page, so Settings shows it as well.
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+    expect(screen.getByText('Session settings')).toBeInTheDocument()
+    expect(screen.getByText(/Could not load sync jobs/)).toBeInTheDocument()
+  })
+
   it('navigates to the Mux Queue from the one menu item', async () => {
     const user = userEvent.setup()
     stubJobList([makeJob({ id: 61 })])
@@ -1119,6 +1136,30 @@ describe('slim Studio (#339)', () => {
     expect(within(more).getByRole('link', { name: 'History' })).toHaveAttribute(
       'href',
       '/history?source=manual',
+    )
+  })
+
+  it('links the remainder to the unfiltered mux tab when an automatic job is listed', async () => {
+    const jobs = Array.from({ length: 5 }, (_, index) =>
+      makeJob({ id: 120 + index, status: 'queued', report: undefined, origin_queue_id: 9 }),
+    )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (isJobListRequest(url)) return jsonResponse({ items: jobs, total: 8 })
+        const detail = jobs.find((job) => url.endsWith(`/api/sync/jobs/${job.id}`))
+        if (detail) return jsonResponse(detail)
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    // The manual source filter would hide the automatic job (#339).
+    const more = await screen.findByTestId('sync-more-active')
+    expect(within(more).getByRole('link', { name: 'History' })).toHaveAttribute(
+      'href',
+      '/history?tab=muxes',
     )
   })
 
@@ -1222,6 +1263,84 @@ describe('slim Studio (#339)', () => {
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText('Shrek (2001) · job #40')).toBeInTheDocument()
     expect(await within(dialog).findByTestId('sync-bench-40')).toBeInTheDocument()
+  })
+
+  it('surfaces a failed bench read and retries it when the row is pressed again', async () => {
+    const user = userEvent.setup()
+    const job = makeJob({ id: 46, status: 'needs_review', report: undefined })
+    const queueItem = {
+      id: 46,
+      state: 'needs_review',
+      media_title: 'Shrek',
+      media_year: 2001,
+      media_type: 'movie',
+      target_filename: 'Shrek (2001).mkv',
+      target_path: '/media/Shrek (2001).mkv',
+      language: 'pl',
+      language_name: 'Polish',
+      calculated_offset_ms: 120,
+      verdict: 'unreliable',
+      precision_ms: 0.125,
+      state_reason: 'the engine is not confident',
+      can_start: false,
+      can_dismiss: false,
+      can_hint: true,
+      can_cancel: true,
+      anchor_film_time_ms: 900000,
+      hint_count: 0,
+      requested: false,
+    }
+    let queueReads = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/sync/queue')) {
+          queueReads += 1
+          if (queueReads === 1) return jsonResponse({ error: 'queue unavailable' }, 500)
+          return jsonResponse({ items: [queueItem] })
+        }
+        if (url.endsWith('/api/sync/jobs/46/preview')) {
+          return jsonResponse({ state: 'generating' }, 202)
+        }
+        if (url.endsWith('/api/sync/jobs/46/hints')) return jsonResponse({ items: [] })
+        if (url.endsWith('/api/sync/jobs/46')) return jsonResponse(job)
+        if (isJobListRequest(url)) return jsonResponse({ items: [job], total: 1 })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-46')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    // The failure is not silent: it names the read, not just the drawer.
+    expect(await screen.findByTestId('sync-bench-error')).toHaveTextContent('queue unavailable')
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // The same row's bench press is the retry, not another inert click.
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByTestId('sync-bench-46')).toBeInTheDocument()
+  })
+
+  it('links an automatic-origin job to the mux tab, not the manual filter', async () => {
+    const finished = makeJob({ id: 45, status: 'done', origin_queue_id: 12 })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/sync/jobs/45')) return jsonResponse(finished)
+        if (isJobListRequest(url)) return jsonResponse({ items: [], total: 0 })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync?job=45' })
+
+    // A queue-origin job is automatic: `?source=manual` would hide it.
+    expect(await screen.findByTestId('sync-detail-history')).toHaveAttribute(
+      'href',
+      '/history?tab=muxes',
+    )
   })
 
   it('opens a finished job from ?job= and links it to History', async () => {

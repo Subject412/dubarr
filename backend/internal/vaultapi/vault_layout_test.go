@@ -12,8 +12,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/transcode"
+	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
 
 // seedLibraryRoot records a library root on an arr mirror row: the vault
@@ -236,6 +239,55 @@ func (f *layoutFixture) list() layoutResponse {
 // that mixes relative and legacy absolute rows: every row resolves to the same
 // file, the expected path is projected from arr, and the four location states
 // plus their counts are exact.
+// TestProjectRowRendersTheRewrittenCodecTokens pins the projection the
+// compression rename relies on: a codec/layout change moves only the stem, and
+// the folder is unchanged. The inputs come from the plan row, never a probe.
+func TestProjectRowRendersTheRewrittenCodecTokens(t *testing.T) {
+	movie, err := naming.Parse(settings.DefaultMovieTemplate)
+	if err != nil {
+		t.Fatalf("parse the default movie template: %v", err)
+	}
+	cfg := namingConfig{
+		movie:    movie,
+		vaultDir: "/vault",
+		roots:    []string{"/media/movies"},
+	}
+	row := store.VaultTrackPlanRow{
+		Title:              "Movie",
+		Year:               2020,
+		Variant:            "standard",
+		Codec:              "truehd",
+		Channels:           "7.1",
+		LangISO2:           "pl",
+		FilePath:           "movies/Movie (2020)/Movie (2020) [Standard TRUEHD 7.1].pl.mka",
+		ArrTargetPath:      "/media/movies/Movie (2020)/Movie (2020).mkv",
+		ArrMediaFolderPath: "/media/movies/Movie (2020)",
+	}
+
+	_, before, failure, err := projectRow(cfg, row)
+	if err != nil || failure != vaultpath.FailureNone {
+		t.Fatalf("projectRow(before) = %q/%v/%v", before, failure, err)
+	}
+	row.Codec = transcode.CodecOpus
+	row.Channels = "2.0"
+	_, after, failure, err := projectRow(cfg, row)
+	if err != nil || failure != vaultpath.FailureNone {
+		t.Fatalf("projectRow(after) = %q/%v/%v", after, failure, err)
+	}
+
+	wantBefore := "movies/Movie (2020)/Movie (2020) [Standard TRUEHD 7.1].pl.mka"
+	wantAfter := "movies/Movie (2020)/Movie (2020) [Standard OPUS 2.0].pl.mka"
+	if before != wantBefore || after != wantAfter {
+		t.Fatalf("before/after = %q / %q, want %q / %q", before, after, wantBefore, wantAfter)
+	}
+	if filepath.Dir(after) != filepath.Dir(before) {
+		t.Errorf("the rendered folder moved: %q -> %q", before, after)
+	}
+	if filepath.Base(after) == filepath.Base(before) {
+		t.Error("the codec tokens did not change the stem")
+	}
+}
+
 func TestListVaultProjectsTheArrLayout(t *testing.T) {
 	f := newLayoutFixture(t)
 

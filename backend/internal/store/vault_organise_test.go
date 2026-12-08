@@ -502,6 +502,132 @@ func TestUpdateTrackPathsTxGuardsTheSourceValue(t *testing.T) {
 	}
 }
 
+func TestUpdateTrackPathsTxOptionalDigestGuard(t *testing.T) {
+	f := seedOrganiseFixture(t)
+	ctx := context.Background()
+	to := "/vault/Spirited Away (2001)/digest-guarded.pl.mka"
+
+	tx, err := f.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	wrong := []TrackPathUpdate{{
+		TrackID: f.movieTrack.ID,
+		From:    f.movieTrack.FilePath,
+		To:      to,
+		SHA256:  "not-the-recorded-digest",
+	}}
+	if err := UpdateTrackPathsTx(ctx, tx, wrong); !errors.Is(err, ErrTrackPathChanged) {
+		t.Fatalf("UpdateTrackPathsTx(wrong digest) = %v, want ErrTrackPathChanged", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// The guard is the WHERE clause, so a refused update never wrote the row
+	// even though the path matched.
+	path, err := f.store.TrackPath(ctx, f.movieTrack.ID)
+	if err != nil {
+		t.Fatalf("TrackPath: %v", err)
+	}
+	if path != f.movieTrack.FilePath {
+		t.Fatalf("path after the refused digest = %q, want the original", path)
+	}
+
+	tx, err = f.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	right := []TrackPathUpdate{{
+		TrackID: f.movieTrack.ID,
+		From:    f.movieTrack.FilePath,
+		To:      to,
+		SHA256:  f.movieTrack.SHA256,
+	}}
+	if err := UpdateTrackPathsTx(ctx, tx, right); err != nil {
+		t.Fatalf("UpdateTrackPathsTx(right digest): %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	path, err = f.store.TrackPath(ctx, f.movieTrack.ID)
+	if err != nil {
+		t.Fatalf("TrackPath: %v", err)
+	}
+	if path != to {
+		t.Fatalf("path = %q, want %q", path, to)
+	}
+}
+
+func TestRenameVaultTrackPathGuardsPathAndDigest(t *testing.T) {
+	f := seedOrganiseFixture(t)
+	ctx := context.Background()
+	to := "/vault/Spirited Away (2001)/canonical.pl.mka"
+
+	wrong := []VaultPathRename{
+		{TrackID: f.movieTrack.ID, From: "/vault/not-the-current-name.pl.mka", To: to,
+			SHA256: f.movieTrack.SHA256, Actor: "operator", Detail: "reference_compression_rename"},
+		{TrackID: f.movieTrack.ID, From: f.movieTrack.FilePath, To: to,
+			SHA256: "not-the-recorded-digest", Actor: "operator", Detail: "reference_compression_rename"},
+	}
+	for _, rec := range wrong {
+		if err := f.store.RenameVaultTrackPath(ctx, rec); !errors.Is(err, ErrTrackPathChanged) {
+			t.Fatalf("RenameVaultTrackPath(%+v) = %v, want ErrTrackPathChanged", rec, err)
+		}
+	}
+	path, err := f.store.TrackPath(ctx, f.movieTrack.ID)
+	if err != nil {
+		t.Fatalf("TrackPath: %v", err)
+	}
+	if path != f.movieTrack.FilePath {
+		t.Fatalf("path after the refused renames = %q, want the original", path)
+	}
+	if runs, err := f.store.ListOrganiseRuns(ctx, 10); err != nil || len(runs) != 0 {
+		t.Fatalf("runs after the refused renames = %+v (err %v), want none", runs, err)
+	}
+
+	if err := f.store.RenameVaultTrackPath(ctx, VaultPathRename{
+		TrackID: f.movieTrack.ID,
+		From:    f.movieTrack.FilePath,
+		To:      to,
+		SHA256:  f.movieTrack.SHA256,
+		Actor:   "operator",
+		Detail:  "reference_compression_rename",
+	}); err != nil {
+		t.Fatalf("RenameVaultTrackPath: %v", err)
+	}
+
+	path, err = f.store.TrackPath(ctx, f.movieTrack.ID)
+	if err != nil {
+		t.Fatalf("TrackPath: %v", err)
+	}
+	if path != to {
+		t.Fatalf("path = %q, want %q", path, to)
+	}
+
+	runs, err := f.store.ListOrganiseRuns(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListOrganiseRuns: %v", err)
+	}
+	if len(runs) != 1 || runs[0].Status != OrganiseStatusApplied || runs[0].FileCount != 1 ||
+		runs[0].Actor != "operator" || runs[0].Detail != "reference_compression_rename" ||
+		runs[0].PlanHash == "" {
+		t.Fatalf("runs = %+v, want one applied one-file run with the action detail", runs)
+	}
+
+	var result, source, destination string
+	if err := f.store.DB.QueryRowContext(ctx,
+		`SELECT result, source_path, destination_path FROM vault_organise_files WHERE run_id = ?`,
+		runs[0].ID).Scan(&result, &source, &destination); err != nil {
+		t.Fatalf("read audit file row: %v", err)
+	}
+	if result != OrganiseResultRenamed || source != f.movieTrack.FilePath || destination != to {
+		t.Fatalf("audit file = %s/%q/%q, want renamed from the old path to the new one",
+			result, source, destination)
+	}
+}
+
 func TestInsertOrganiseRunAndList(t *testing.T) {
 	f := seedOrganiseFixture(t)
 	ctx := context.Background()

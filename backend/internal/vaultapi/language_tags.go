@@ -420,23 +420,13 @@ func newLanguageTagPlanID() string {
 // outside the roots, an unusable name) is not "needs organise" for this action
 // — only a row that has a canonical path and is not at it is skipped.
 func (s *Service) needsOrganiseByTrack(ctx context.Context, cfg namingConfig) (map[int64]bool, *organiseFailure) {
-	rows, err := s.store.VaultTrackPlanRows(ctx, "all", nil)
-	if err != nil {
-		return nil, internalFailure(err)
+	projections, ferr := s.projectionsByTrack(ctx, cfg)
+	if ferr != nil {
+		return nil, ferr
 	}
-	out := make(map[int64]bool, len(rows))
-	for _, row := range rows {
-		_, expected, failure, perr := projectRow(cfg, row)
-		switch {
-		case perr != nil:
-			// The Vault page renders an unrenderable name as needs_organise.
-			out[row.TrackID] = true
-		case failure != vaultpath.FailureNone:
-			out[row.TrackID] = false
-		default:
-			out[row.TrackID] = vaultpath.Locate(cfg.vaultDir, row.FilePath, expected, failure) ==
-				vaultpath.LocationNeedsOrganise
-		}
+	out := make(map[int64]bool, len(projections))
+	for id, projection := range projections {
+		out[id] = projection.NeedsOrganise
 	}
 	return out, nil
 }

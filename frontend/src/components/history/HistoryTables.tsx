@@ -173,6 +173,8 @@ export function MuxHistoryRow({ item }: { item: MuxHistoryItem }) {
   const status = statusBadge(item.status)
   const verdict = item.verdict ? verdictBadge(item.verdict) : null
   const reason = item.status === 'failed' || item.status === 'cancelled' ? item.reason : ''
+  // A manual job publishes itself: its own id is the publishing job id (#342).
+  const published = item.manual && item.status === 'completed'
   return (
     <tr className="align-top" data-testid={`mux-history-row-${item.id}`}>
       <td className="py-3 pr-3">
@@ -183,6 +185,15 @@ export function MuxHistoryRow({ item }: { item: MuxHistoryItem }) {
         {item.origin_donor_filename && (
           <p className="mt-0.5 truncate text-[11px] text-zinc-500" title={item.origin_donor_filename}>
             Donor: {item.origin_donor_filename}
+          </p>
+        )}
+        {published && item.output_path && (
+          <p
+            className="mt-0.5 truncate text-[11px] text-zinc-500"
+            title={item.output_path}
+            data-testid={`mux-history-output-${item.id}`}
+          >
+            Published: {item.output_path}
           </p>
         )}
         {reason && (
@@ -205,7 +216,18 @@ export function MuxHistoryRow({ item }: { item: MuxHistoryItem }) {
       </td>
       <td className="py-3 pr-3">{verdict ? <Badge tone={verdict.tone}>{verdict.label}</Badge> : '—'}</td>
       <td className="py-3 pr-3">
-        <Badge tone={status.tone}>{status.label}</Badge>
+        <div className="flex flex-wrap items-center gap-1">
+          <Badge tone={status.tone}>{status.label}</Badge>
+          {item.manual && <Badge tone="neutral">Manual</Badge>}
+        </div>
+        {published && (
+          <p
+            className="mt-1 text-[11px] text-zinc-500"
+            data-testid={`mux-history-publish-${item.id}`}
+          >
+            Publishing job #{item.id}
+          </p>
+        )}
       </td>
       <td className="py-3 text-xs text-zinc-500">{finishedAt(item.finished_at)}</td>
     </tr>

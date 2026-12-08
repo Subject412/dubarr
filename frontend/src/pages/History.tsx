@@ -1,10 +1,13 @@
-import { useState } from 'react'
+import { useMemo } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   ExtractionHistoryRow,
   HistoryTable,
   MuxHistoryRow,
 } from '../components/history/HistoryTables'
-import { Alert, PageHeader, Spinner } from '../components/ui'
+import { Alert, PageHeader, Spinner, badgeTones, type Tone } from '../components/ui'
+import { cn } from '../lib/cn'
+import type { HistorySource } from '../lib/api'
 import { useExtractionHistory, useMuxHistory } from '../lib/hooks'
 
 type HistoryTab = 'extractions' | 'muxes'
@@ -14,6 +17,27 @@ const tabs: { key: HistoryTab; label: string }[] = [
   { key: 'muxes', label: 'Media muxing' },
 ]
 
+type SourceFilter = 'all' | HistorySource
+
+const sourceFilters: { key: SourceFilter; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'automatic', label: 'Automatic' },
+  { key: 'manual', label: 'Manual' },
+]
+
+/** Chip tone; the origin is a label, not a severity, so every chip is neutral. */
+const sourceTones: Record<SourceFilter, Tone> = {
+  all: 'neutral',
+  automatic: 'neutral',
+  manual: 'neutral',
+}
+
+/** Only a `source` value the mux route accepts is honoured; anything else is
+ * ignored rather than sent back as a 400. */
+function parseSource(value: string | null): HistorySource | undefined {
+  return value === 'automatic' || value === 'manual' ? value : undefined
+}
+
 /**
  * History (#199): what Dubarr itself did, as a read-only ledger in two tabs.
  *
@@ -22,16 +46,41 @@ const tabs: { key: HistoryTab; label: string }[] = [
  * in Radarr/Sonarr's own History, and #343 removed the base-URL link cards
  * that used to point there.
  *
+ * The view is linkable (#342): `?tab=` selects the panel and `?source=manual`
+ * or `?source=automatic` narrows Media muxing to one origin, which is the URL
+ * the Sync Studio links to. A `source` implies the mux tab, and leaving that
+ * tab clears it, so the URL never names a filter the visible panel cannot show.
+ *
  * Both tab queries stay mounted (the inactive panel is `hidden`) so switching
  * tabs keeps each keyset page instead of refetching it from the first page.
  */
 export function HistoryPage() {
-  const [tab, setTab] = useState<HistoryTab>('extractions')
+  const [params, setParams] = useSearchParams()
+  const source = parseSource(params.get('source'))
+  const tab: HistoryTab = source || params.get('tab') === 'muxes' ? 'muxes' : 'extractions'
+
+  const filters = useMemo(() => (source ? { source } : {}), [source])
   const extraction = useExtractionHistory()
-  const muxes = useMuxHistory()
+  const muxes = useMuxHistory(filters)
 
   const extractionItems = extraction.data?.pages.flatMap((page) => page.items) ?? []
   const muxItems = muxes.data?.pages.flatMap((page) => page.items) ?? []
+
+  const selectTab = (next: HistoryTab) => {
+    const draft = new URLSearchParams(params)
+    draft.set('tab', next)
+    // A retained `source` would derive the mux tab, so leaving it clears it.
+    if (next === 'extractions') draft.delete('source')
+    setParams(draft)
+  }
+
+  const selectSource = (next: SourceFilter) => {
+    const draft = new URLSearchParams(params)
+    draft.set('tab', 'muxes')
+    if (next === 'all') draft.delete('source')
+    else draft.set('source', next)
+    setParams(draft)
+  }
 
   return (
     <div className="space-y-4">
@@ -49,7 +98,7 @@ export function HistoryPage() {
             role="tab"
             aria-selected={tab === entry.key}
             aria-controls={`history-panel-${entry.key}`}
-            onClick={() => setTab(entry.key)}
+            onClick={() => selectTab(entry.key)}
             className={
               tab === entry.key
                 ? 'rounded-t-lg border-b-2 border-accent-500 px-3 py-2 text-sm font-medium text-accent-400'
@@ -96,6 +145,31 @@ export function HistoryPage() {
         aria-labelledby="history-tab-muxes"
         hidden={tab !== 'muxes'}
       >
+        <div
+          role="group"
+          aria-label="Mux source filter"
+          className="mb-3 flex flex-wrap items-center gap-1"
+        >
+          {sourceFilters.map((entry) => {
+            const selected = (source ?? 'all') === entry.key
+            return (
+              <button
+                key={entry.key}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => selectSource(entry.key)}
+                className={cn(
+                  'rounded-full border px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-400',
+                  selected
+                    ? 'border-accent-500 bg-accent-500 text-ink-950'
+                    : cn('hover:brightness-110', badgeTones[sourceTones[entry.key]]),
+                )}
+              >
+                {entry.label}
+              </button>
+            )
+          })}
+        </div>
         {muxes.isLoading && <Spinner label="Loading mux history" />}
         {muxes.error && <Alert>Could not load mux history: {muxes.error.message}</Alert>}
         {!muxes.isLoading && !muxes.error && (

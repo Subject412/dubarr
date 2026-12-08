@@ -1,7 +1,55 @@
-import { screen, within } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { act, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { useLocation } from 'react-router-dom'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { NAV_COLLAPSED_STORAGE_KEY } from '../lib/nav-preference'
+import { DESKTOP_NAV_QUERY } from '../lib/use-media-query'
 import { jsonResponse, libraryRootsResponse, renderWithProviders } from '../test/helpers'
+
+/** #465: the column preference is per-session and the drawer locks body scroll. */
+beforeEach(() => {
+  sessionStorage.clear()
+  document.body.style.overflow = ''
+})
+
+/** Controllable media query so a test can cross the `md` boundary mid-flight. */
+function stubMedia(initialDesktop: boolean) {
+  let listeners: Array<{ query: string; listener: (event: { matches: boolean }) => void }> = []
+  let desktop = initialDesktop
+  const matchesFor = (query: string) => (query === DESKTOP_NAV_QUERY ? desktop : false)
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn((query: string) => ({
+      get matches() {
+        return matchesFor(query)
+      },
+      media: query,
+      onchange: null,
+      dispatchEvent: () => false,
+      addEventListener: (_: string, listener: (event: { matches: boolean }) => void) => {
+        listeners.push({ query, listener })
+      },
+      removeEventListener: (_: string, listener: (event: { matches: boolean }) => void) => {
+        listeners = listeners.filter((candidate) => candidate.listener !== listener)
+      },
+      addListener: () => {},
+      removeListener: () => {},
+    })),
+  )
+  return {
+    setDesktop(next: boolean) {
+      desktop = next
+      listeners.forEach(({ query, listener }) => listener({ matches: matchesFor(query) }))
+    },
+  }
+}
+
+/** Proves a nav link actually routed, without asserting page content. */
+function LocationProbe() {
+  const location = useLocation()
+  return <div data-testid="location">{location.pathname}</div>
+}
 
 function mockAuthenticatedAdmin(): void {
   vi.stubGlobal(
@@ -131,6 +179,8 @@ describe('AppShell sidebar', () => {
     expect(aside.className).toContain('md:top-0')
     expect(aside.className).toContain('md:h-dvh')
     expect(aside.className).toContain('md:self-start')
+    // #465: the nav has an explicit layer below the drawer/menu stack.
+    expect(aside.className).toContain('z-30')
 
     // The nav must be able to shrink below its content and scroll on short viewports.
     const nav = within(aside).getByRole('navigation')
@@ -153,6 +203,151 @@ describe('AppShell top bar', () => {
     expect(await screen.findByText('Administrator')).toBeInTheDocument()
     // The username badge stays, but the bare role badge no longer duplicates it.
     expect(screen.getAllByText('admin')).toHaveLength(1)
+  })
+})
+
+describe('navigation toggle (#465)', () => {
+  const labelledPages = [
+    'Library',
+    'Donor Queue',
+    'Mux Queue',
+    'History',
+    'Radarr',
+    'Sonarr',
+    'Sync Studio',
+    'Settings',
+  ]
+
+  it('shows the sticky column by default and labels the button with its state', async () => {
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    const button = screen.getByRole('button', { name: 'Close navigation' })
+    expect(button).toHaveAttribute('aria-expanded', 'true')
+    expect(button).toHaveAttribute('aria-controls', 'app-sidebar-nav')
+
+    const aside = screen.getByRole('complementary')
+    expect(within(aside).getByRole('navigation')).toHaveAttribute('id', 'app-sidebar-nav')
+  })
+
+  it('hides the column without a gutter and remembers it for the session', async () => {
+    const user = userEvent.setup()
+    mockAuthenticatedAdmin()
+    const first = renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    await user.click(screen.getByRole('button', { name: 'Close navigation' }))
+
+    expect(screen.queryByRole('complementary')).toBeNull()
+    const hidden = screen.getByRole('button', { name: 'Open navigation' })
+    expect(hidden).toHaveAttribute('aria-expanded', 'false')
+    expect(sessionStorage.getItem(NAV_COLLAPSED_STORAGE_KEY)).toBe('1')
+
+    // A remount in the same browser session stays collapsed.
+    first.unmount()
+    renderWithProviders(<App />, { route: '/library' })
+    await screen.findByText('Administrator')
+    expect(screen.queryByRole('complementary')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    expect(screen.getByRole('complementary')).toBeInTheDocument()
+    expect(sessionStorage.getItem(NAV_COLLAPSED_STORAGE_KEY)).toBe('0')
+  })
+
+  it('opens an overlay drawer with every page below md', async () => {
+    stubMedia(false)
+    const user = userEvent.setup()
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    expect(screen.queryByRole('complementary')).toBeNull()
+
+    const button = screen.getByRole('button', { name: 'Open navigation' })
+    expect(button).toHaveAttribute('aria-expanded', 'false')
+    expect(button).toHaveAttribute('aria-controls', 'app-nav-drawer')
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await user.click(button)
+    const dialog = await screen.findByRole('dialog', { name: 'Navigation' })
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(document.body.style.overflow).toBe('hidden')
+    for (const name of labelledPages) {
+      expect(within(dialog).getByRole('link', { name })).toBeInTheDocument()
+    }
+  })
+
+  it('closes on Escape, the backdrop and a nav link, returning focus', async () => {
+    stubMedia(false)
+    const user = userEvent.setup()
+    mockAuthenticatedAdmin()
+    renderWithProviders(
+      <>
+        <App />
+        <LocationProbe />
+      </>,
+      { route: '/library' },
+    )
+
+    await screen.findByText('Administrator')
+    const button = screen.getByRole('button', { name: 'Open navigation' })
+
+    await user.click(button)
+    await screen.findByRole('dialog', { name: 'Navigation' })
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.body.style.overflow).toBe('')
+    expect(document.activeElement).toBe(button)
+
+    await user.click(button)
+    await screen.findByRole('dialog', { name: 'Navigation' })
+    await user.click(screen.getByTestId('nav-backdrop'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.body.style.overflow).toBe('')
+    expect(document.activeElement).toBe(button)
+
+    await user.click(button)
+    const reopened = await screen.findByRole('dialog', { name: 'Navigation' })
+    await user.click(within(reopened).getByRole('link', { name: 'History' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByTestId('location')).toHaveTextContent('/history')
+  })
+
+  it('traps focus inside the drawer', async () => {
+    stubMedia(false)
+    const user = userEvent.setup()
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Navigation' })
+
+    const links = within(dialog).getAllByRole('link')
+    const last = links[links.length - 1]
+    last.focus()
+    await user.tab()
+    expect(within(dialog).getByRole('button', { name: 'Close' })).toHaveFocus()
+  })
+
+  it('closes the drawer when crossing md and does not reopen it', async () => {
+    const media = stubMedia(false)
+    const user = userEvent.setup()
+    mockAuthenticatedAdmin()
+    renderWithProviders(<App />, { route: '/library' })
+
+    await screen.findByText('Administrator')
+    await user.click(screen.getByRole('button', { name: 'Open navigation' }))
+    await screen.findByRole('dialog', { name: 'Navigation' })
+
+    act(() => media.setDesktop(true))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('complementary')).toBeInTheDocument()
+
+    act(() => media.setDesktop(false))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('complementary')).toBeNull()
   })
 })
 

@@ -12,6 +12,8 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { ProcessModeSwitch, type ProcessMode } from '../components/ProcessModeSwitch'
 import { SyncBench } from '../components/SyncBench'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
+import { cn } from '../lib/cn'
+import { verdictLabel, type VerdictTone } from '../lib/mux-queue-labels'
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
 
@@ -28,19 +30,37 @@ const stateView: Record<string, { tone: Tone; label: string }> = {
   failed: { tone: 'danger', label: 'Failed' },
 }
 
-const verdictView: Record<string, { tone: Tone; label: string }> = {
-  ok: { tone: 'success', label: 'ok' },
-  drifting: { tone: 'warning', label: 'drifting' },
-  unreliable: { tone: 'warning', label: 'unreliable' },
-  out_of_range: { tone: 'danger', label: 'out of range' },
+const verdictOutline: Record<VerdictTone, string> = {
+  neutral: 'border-ink-600 text-zinc-300',
+  success: 'border-emerald-700/60 text-emerald-300',
+  warning: 'border-amber-700/60 text-amber-300',
+  danger: 'border-red-700/60 text-red-300',
 }
 
 function stateBadge(state: string) {
   return stateView[state] ?? { tone: 'neutral' as Tone, label: state }
 }
 
-function verdictBadge(verdict: string) {
-  return verdictView[verdict] ?? { tone: 'neutral' as Tone, label: verdict }
+/**
+ * The verdict as its own outlined pill (#334): the label comes from the table,
+ * the tooltip names what the checkpoints measured, and the outline keeps it
+ * visually apart from the filled state badge and the action button.
+ */
+function VerdictPill({ verdict }: { verdict: string }) {
+  const view = verdictLabel(verdict)
+  return (
+    <span
+      data-testid="mux-verdict-pill"
+      data-tone={view.tone}
+      title={view.tooltip}
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full border border-dashed bg-transparent px-2.5 py-0.5 text-xs font-medium',
+        verdictOutline[view.tone],
+      )}
+    >
+      {view.label}
+    </span>
+  )
 }
 
 /** `Title (Year)` for a movie, `Title S1E2` for a series episode. */
@@ -277,7 +297,6 @@ function MuxQueueRow({
   const state = stateBadge(item.state)
   const stateLabel =
     item.state === 'queued' && item.can_start ? 'Not started' : state.label
-  const verdict = item.verdict ? verdictBadge(item.verdict) : null
 
   return (
     <li className="py-3" data-testid={`mux-row-${item.id}`}>
@@ -303,7 +322,7 @@ function MuxQueueRow({
           </div>
         </div>
         <div className="flex shrink-0 items-center justify-end gap-1.5">
-          {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
+          {item.verdict && <VerdictPill verdict={item.verdict} />}
           <Badge tone={state.tone}>{stateLabel}</Badge>
           {item.state === 'ready_for_review' && item.hint_count > 0 ? (
             // A hinted job is muxed by the worker without a click (#253), so
@@ -470,6 +489,11 @@ export function MuxQueuePage() {
           </Button>
         }
       />
+
+      <p data-testid="mux-verdict-legend" className="text-[11px] text-zinc-500">
+        Verdict is what the checkpoints measured · ± is the offset precision · State is
+        where the job is · Button is what happens next.
+      </p>
 
       <ConfirmDialog
         open={confirmSwitch !== null}

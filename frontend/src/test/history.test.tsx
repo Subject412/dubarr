@@ -1,8 +1,9 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import type { ExtractionHistoryItem, MuxHistoryItem } from '../lib/api'
+import { api, type ExtractionHistoryItem, type MuxHistoryItem } from '../lib/api'
 import { HistoryPage } from '../pages/History'
 import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
 
@@ -45,6 +46,7 @@ function muxItem(overrides: Partial<MuxHistoryItem> = {}): MuxHistoryItem {
     verdict: 'ok',
     precision_ms: 10,
     reason: 'The mux completed.',
+    manual: false,
     created_at: createdAt,
     finished_at: finishedAt,
     ...overrides,
@@ -115,6 +117,23 @@ function appFetch() {
 /** The visible tab panel (the inactive one carries `hidden`). */
 function visiblePanel() {
   return screen.getByRole('tabpanel')
+}
+
+/** Mirrors the current URL so a test can assert which filters the page wrote. */
+function LocationProbe() {
+  const location = useLocation()
+  return <span data-testid="location-search">{location.search}</span>
+}
+
+function currentParams(): URLSearchParams {
+  return new URLSearchParams(screen.getByTestId('location-search').textContent ?? '')
+}
+
+/** Every recorded request to one history route, as parsed URLs. */
+function historyCalls(calls: string[], path: string): URL[] {
+  return calls
+    .filter((call) => call.startsWith(path))
+    .map((call) => new URL(call, 'http://localhost'))
 }
 
 describe('History navigation and route', () => {
@@ -279,6 +298,201 @@ describe('History rows', () => {
     const zeroPrecision = within(muxes).getByTestId('mux-history-row-10')
     expect(within(zeroPrecision).getByText('+40 ms ± 0 ms')).toBeInTheDocument()
     expect(within(zeroPrecision).getByText('unreliable')).toBeInTheDocument()
+  })
+})
+
+describe('History source filter', () => {
+  it('opens Media muxing from ?source=manual and filters only the mux read', async () => {
+    const { fetchMock, calls } = historyFetch({
+      muxes: () => ({ body: pageOf([muxItem({ manual: true })]) }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?source=manual' })
+
+    const muxes = await screen.findByRole('tabpanel', { name: 'Media muxing' })
+    expect(screen.getByRole('tab', { name: 'Media muxing' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(await within(muxes).findByTestId('mux-history-row-7')).toBeInTheDocument()
+    expect(within(muxes).getByRole('button', { name: 'Manual' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    const muxCalls = historyCalls(calls, '/api/history/muxes')
+    expect(muxCalls).toHaveLength(1)
+    expect(muxCalls[0].searchParams.get('source')).toBe('manual')
+
+    // The extraction route rejects `source` with 400, so the extraction read
+    // stays unfiltered even when the mux filter is manual.
+    const extractionCalls = historyCalls(calls, '/api/history/extractions')
+    expect(extractionCalls).toHaveLength(1)
+    expect(extractionCalls[0].searchParams.has('source')).toBe(false)
+  })
+
+  it('writes the chip choice into the URL and refetches the mux read', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = historyFetch({
+      extractions: () => ({ body: pageOf([extractionItem()]) }),
+      muxes: () => ({ body: pageOf([muxItem()]) }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(
+      <>
+        <HistoryPage />
+        <LocationProbe />
+      </>,
+      { route: '/history' },
+    )
+
+    await user.click(await screen.findByRole('tab', { name: 'Media muxing' }))
+    const muxes = visiblePanel()
+    expect(currentParams().get('tab')).toBe('muxes')
+    expect(currentParams().get('source')).toBeNull()
+    expect(within(muxes).getByRole('button', { name: 'All' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    await user.click(within(muxes).getByRole('button', { name: 'Manual' }))
+    expect(currentParams().get('source')).toBe('manual')
+    expect(currentParams().get('tab')).toBe('muxes')
+    await waitFor(() => {
+      expect(historyCalls(calls, '/api/history/muxes').at(-1)?.searchParams.get('source')).toBe(
+        'manual',
+      )
+    })
+
+    await user.click(within(muxes).getByRole('button', { name: 'Automatic' }))
+    expect(currentParams().get('source')).toBe('automatic')
+    await waitFor(() => {
+      expect(historyCalls(calls, '/api/history/muxes').at(-1)?.searchParams.get('source')).toBe(
+        'automatic',
+      )
+    })
+
+    await user.click(within(muxes).getByRole('button', { name: 'All' }))
+    expect(currentParams().get('source')).toBeNull()
+    expect(currentParams().get('tab')).toBe('muxes')
+
+    // No chip, at no point, put `source` on an extraction request.
+    for (const call of historyCalls(calls, '/api/history/extractions')) {
+      expect(call.searchParams.has('source')).toBe(false)
+    }
+  })
+
+  it('strips source from the extraction read even when a caller passes one', async () => {
+    const { fetchMock, calls } = historyFetch()
+    vi.stubGlobal('fetch', fetchMock)
+
+    // The extraction route answers `source` with 400, so the client guard has
+    // to drop it before it reaches the wire.
+    await api.historyExtractions({ source: 'manual', limit: 5 })
+
+    const [call] = historyCalls(calls, '/api/history/extractions')
+    expect(call.searchParams.has('source')).toBe(false)
+    // The rest of the keyset query is untouched.
+    expect(call.searchParams.get('limit')).toBe('5')
+  })
+
+  it('keeps source=manual on Load more, on a tab switch and after a reload', async () => {
+    const user = userEvent.setup()
+    const paged = (url: URL) =>
+      url.searchParams.get('before_id') === null
+        ? { body: pageOf([muxItem({ id: 7, manual: true })], 7) }
+        : { body: pageOf([muxItem({ id: 6, manual: true })]) }
+    const { fetchMock, calls } = historyFetch({ muxes: paged })
+    vi.stubGlobal('fetch', fetchMock)
+    const first = renderWithProviders(
+      <>
+        <HistoryPage />
+        <LocationProbe />
+      </>,
+      { route: '/history?source=manual' },
+    )
+
+    const muxes = await screen.findByRole('tabpanel', { name: 'Media muxing' })
+    await within(muxes).findByTestId('mux-history-row-7')
+    await user.click(within(muxes).getByRole('button', { name: 'Load more' }))
+    expect(await within(muxes).findByTestId('mux-history-row-6')).toBeInTheDocument()
+
+    const pages = historyCalls(calls, '/api/history/muxes')
+    expect(pages).toHaveLength(2)
+    expect(pages[0].searchParams.get('source')).toBe('manual')
+    expect(pages[1].searchParams.get('source')).toBe('manual')
+    expect(pages[1].searchParams.get('before_id')).toBe('7')
+
+    // Leaving Media muxing drops the filter: a retained `source` would derive
+    // the mux tab while the extraction panel is the visible one.
+    await user.click(screen.getByRole('tab', { name: 'Audio extraction' }))
+    expect(currentParams().get('tab')).toBe('extractions')
+    expect(currentParams().get('source')).toBeNull()
+
+    await user.click(screen.getByRole('tab', { name: 'Media muxing' }))
+    expect(currentParams().get('tab')).toBe('muxes')
+
+    first.unmount()
+    renderWithProviders(
+      <>
+        <HistoryPage />
+        <LocationProbe />
+      </>,
+      { route: '/history?source=manual' },
+    )
+    const reloaded = await screen.findByRole('tabpanel', { name: 'Media muxing' })
+    expect(await within(reloaded).findByTestId('mux-history-row-7')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(historyCalls(calls, '/api/history/muxes').at(-1)?.searchParams.get('source')).toBe(
+        'manual',
+      )
+    })
+  })
+
+  it('badges a completed manual row with its publishing job id and output path', async () => {
+    const { fetchMock } = historyFetch({
+      muxes: () => ({
+        body: pageOf([
+          muxItem({
+            id: 7,
+            manual: true,
+            output_path: '/vault/Movies/Minions and Monsters (2026).mkv',
+          }),
+          muxItem({ id: 6, manual: false }),
+          // A manual job that never finished publishes nothing, so the origin
+          // badge stays while the publishing lines are suppressed — the output
+          // path is present here to prove the status, not the missing path,
+          // is what gates them.
+          muxItem({
+            id: 5,
+            manual: true,
+            status: 'failed',
+            output_path: '/vault/Movies/Minions and Monsters (2026).mkv',
+            reason: 'mkvmerge: boom',
+          }),
+        ]),
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=muxes' })
+
+    const muxes = await screen.findByRole('tabpanel', { name: 'Media muxing' })
+    const manual = await within(muxes).findByTestId('mux-history-row-7')
+    expect(within(manual).getByText('Manual')).toBeInTheDocument()
+    expect(within(manual).getByText('Publishing job #7')).toBeInTheDocument()
+    expect(
+      within(manual).getByText('Published: /vault/Movies/Minions and Monsters (2026).mkv'),
+    ).toBeInTheDocument()
+
+    const automatic = within(muxes).getByTestId('mux-history-row-6')
+    expect(within(automatic).queryByText('Manual')).toBeNull()
+    expect(within(automatic).queryByText(/Publishing job/)).toBeNull()
+    expect(within(automatic).queryByText(/Published:/)).toBeNull()
+
+    const unfinished = within(muxes).getByTestId('mux-history-row-5')
+    expect(within(unfinished).getByText('Manual')).toBeInTheDocument()
+    expect(within(unfinished).queryByText(/Published:/)).toBeNull()
+    expect(within(unfinished).queryByText(/Publishing job/)).toBeNull()
   })
 })
 

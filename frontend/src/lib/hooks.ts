@@ -50,6 +50,8 @@ import {
   type SyncJobsResponse,
   type User,
   type VaultApplyResponse,
+  type VaultLanguageTagApplyResponse,
+  type VaultLanguageTagPreviewResponse,
   type VaultOrganiseRunsResponse,
   type VaultOrganiseScope,
   type VaultPlanResponse,
@@ -392,6 +394,38 @@ export function useOrganiseApply(): UseMutationResult<VaultApplyResponse, Error,
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.vault })
       void client.invalidateQueries({ queryKey: queryKeys.organiseRuns })
+    },
+  })
+}
+
+/**
+ * Previews the archived language-tag backfill. It writes nothing, so a press is
+ * safe to repeat; the caller keeps the returned plan id for the apply.
+ */
+export function useLanguageTagPreview(): UseMutationResult<
+  VaultLanguageTagPreviewResponse,
+  Error,
+  void
+> {
+  return useMutation({
+    mutationFn: () => api.vaultLanguageTagsPreview(),
+  })
+}
+
+/**
+ * Applies a previewed backfill. Every changed file has a new digest and a new
+ * tag, so the whole vault listing (and the set report under it) goes stale.
+ */
+export function useLanguageTagApply(): UseMutationResult<
+  VaultLanguageTagApplyResponse,
+  Error,
+  { planId: string; planHash: string }
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ planId, planHash }) => api.vaultLanguageTagsApply(planId, planHash),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.vault })
     },
   })
 }

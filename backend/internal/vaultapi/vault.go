@@ -16,8 +16,10 @@ import (
 	"sync"
 
 	"github.com/Subject412/dubarr/backend/internal/naming"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/vault"
 	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
 
@@ -27,6 +29,13 @@ type Dependencies struct {
 	// RequireAdmin wraps every route. When nil the API answers 503 rather than
 	// running unauthenticated.
 	RequireAdmin func(http.Handler) http.Handler
+	// Rewriter publishes a maintenance rewrite (language tags, reference
+	// compression) with the vault writer's write-once sequence. Nil disables
+	// the maintenance apply routes.
+	Rewriter *vault.Writer
+	// Prober reads a vault file's tags and streams read-only. Nil disables the
+	// maintenance preview routes.
+	Prober *probe.Prober
 }
 
 // Service holds the resolved dependencies for the registered handlers.
@@ -34,14 +43,20 @@ type Service struct {
 	store        *store.Store
 	settings     *settings.Store
 	requireAdmin func(http.Handler) http.Handler
+	rewriter     *vault.Writer
+	prober       *probe.Prober
 
 	// plans caches previewed organise plans (10 minutes, in memory only) and
 	// applyMu serialises applies: two operators cannot move files at once.
-	plans   *planCache
-	applyMu sync.Mutex
+	plans    *planCache
+	tagPlans *languageTagPlanCache
+	applyMu  sync.Mutex
 	// renameFile is os.Rename. Tests swap it to inject a mid-apply failure;
 	// production never does.
 	renameFile func(oldpath, newpath string) error
+	// runTool executes ffmpeg for the tag rewrite. Tests swap it to simulate a
+	// failing tool; production uses exec.
+	runTool func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 // RegisterRoutes mounts:
@@ -53,12 +68,17 @@ type Service struct {
 //	POST /api/vault/organise/apply      apply a previewed plan, all-or-nothing
 //	GET  /api/vault/organise/runs       audit history
 //	GET  /api/vault/tracks/{id}/history one track's recorded events, read-only
+//	POST /api/vault/language-tags/preview  preview the archived tag backfill; writes nothing
+//	POST /api/vault/language-tags/apply    apply a previewed backfill, per file
 func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	svc := &Service{
 		store:        &store.Store{DB: deps.DB},
 		settings:     settings.New(deps.DB),
 		requireAdmin: deps.RequireAdmin,
 		plans:        newPlanCache(),
+		tagPlans:     newLanguageTagPlanCache(),
+		rewriter:     deps.Rewriter,
+		prober:       deps.Prober,
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -75,6 +95,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/vault/organise/apply", admin(svc.handleOrganiseApply))
 	mux.Handle("GET /api/vault/organise/runs", admin(svc.handleOrganiseRuns))
 	mux.Handle("GET /api/vault/tracks/{id}/history", admin(svc.handleTrackHistory))
+	mux.Handle("POST /api/vault/language-tags/preview", admin(svc.handleLanguageTagsPreview))
+	mux.Handle("POST /api/vault/language-tags/apply", admin(svc.handleLanguageTagsApply))
 	return svc
 }
 

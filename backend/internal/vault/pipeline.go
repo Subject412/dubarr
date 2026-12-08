@@ -189,7 +189,10 @@ type Writer struct {
 	// Test seams.
 	renameFile func(oldPath, newPath string) error
 	linkFile   func(oldPath, newPath string) error
-	now        func() time.Time
+	// syncDir fsyncs a directory. Tests swap it to fail a durability step; the
+	// compensation path keeps using the package function.
+	syncDir func(path string) error
+	now     func() time.Time
 	// beforeSwap pauses a replacement after its audit row exists and before it
 	// takes the lock. Tests use it to park two attempts at the link race.
 	beforeSwap func()
@@ -211,6 +214,7 @@ func New(deps Dependencies) (*Writer, error) {
 		dataDir:    deps.DataDir,
 		renameFile: os.Rename,
 		linkFile:   os.Link,
+		syncDir:    syncDir,
 		now:        time.Now,
 	}, nil
 }

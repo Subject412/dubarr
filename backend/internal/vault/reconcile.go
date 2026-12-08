@@ -155,6 +155,7 @@ func (w *Writer) finishForwardReplacement(ctx context.Context, row store.VaultRe
 		TrackRole:          detail.TrackRole,
 		SourceCodec:        detail.SourceCodec,
 		SourceChannelCount: detail.SourceChannelCount,
+		LangISO3:           detail.LangISO3,
 	}, now)
 	if err == nil {
 		return nil

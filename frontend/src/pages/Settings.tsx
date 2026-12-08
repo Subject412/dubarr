@@ -20,6 +20,7 @@ import type {
 import { api } from '../lib/api'
 import { currentStoragePaths, DEFAULT_SETTINGS as DEFAULTS, withLanguageGroups } from '../lib/defaults'
 import { useSaveSettings, useSettings } from '../lib/hooks'
+import { helpIdFor } from '../lib/help-id'
 import { ORIGINAL_TOKEN_PRESETS, REFERENCE_TOKEN_PRESETS } from '../lib/language-presets'
 import { settingsHelp } from '../lib/settings-help'
 import {
@@ -51,11 +52,13 @@ import { StrategyEditor } from '../components/StrategyEditor'
 import { TranscodeRulesEditor } from '../components/TranscodeRulesEditor'
 import { UnsavedChangesGuard } from '../components/UnsavedChangesGuard'
 import { VaultNamingSettings } from '../components/VaultNamingSettings'
+import { LanguageTagBackfillDialog } from '../components/vault/LanguageTagBackfillDialog'
 import {
   Alert,
   Button,
   Card,
   Field,
+  InfoTip,
   PageHeader,
   Select,
   Spinner,
@@ -384,6 +387,10 @@ export function SettingsPage() {
   // press state has been committed, and the first pair save clears this ref
   // synchronously so the second sync card does not write the pair again.
   const presetPressRef = useRef<PresetPress | null>(null)
+
+  // The language-tag backfill is an explicit vault action, not a settings
+  // draft: its button lives in the Vault options card but never rides a save.
+  const [backfillOpen, setBackfillOpen] = useState(false)
 
   // The analysis mode is a `sync.defaults` field, and a row stored before
   // U-WIN.6 carries no analysis_source. The card is seeded with the compiled
@@ -734,6 +741,32 @@ export function SettingsPage() {
                   checked={draft.compress_references}
                   onChange={(compress_references) => update({ compress_references })}
                 />
+                <div className="border-t border-ink-800 pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-sm font-medium text-zinc-200">Write language tags</p>
+                        <InfoTip
+                          id={helpIdFor('Write language tags')}
+                          label="Write language tags"
+                          text={settingsHelp('vault.options', 'language_backfill') ?? ''}
+                        />
+                      </div>
+                      <p className="mt-0.5 max-w-xl text-xs text-zinc-500">
+                        For archived tracks saved before Dubarr tagged them. Preview first; nothing is
+                        written until you apply the plan.
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setBackfillOpen(true)}
+                    >
+                      Write language tags
+                    </Button>
+                  </div>
+                </div>
               </>
             )}
           </Section>
@@ -1178,6 +1211,8 @@ export function SettingsPage() {
           ))}
         </div>
       )}
+
+      <LanguageTagBackfillDialog open={backfillOpen} onClose={() => setBackfillOpen(false)} />
 
       <UnsavedChangesGuard
         dirty={dirty}

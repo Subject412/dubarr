@@ -387,9 +387,24 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		RequireAdmin: authSvc.RequireAdmin,
 	})
 
+	// One vault writer serves both the extraction pipeline and the operator
+	// maintenance actions (language-tag backfill), so their in-process locks
+	// are the same. It holds no configuration: storage.paths is read per write.
+	vaultWriter, err := vault.New(vault.Dependencies{
+		Store:    st,
+		Settings: settingsStore,
+		DataDir:  cfg.DataDir,
+	})
+	if err != nil {
+		logger.Logger().Warn("vault writer unavailable", "component", "vault", "error", err)
+		vaultWriter = nil
+	}
+
 	vaultapi.RegisterRoutes(mux, vaultapi.Dependencies{
 		DB:           st.DB,
 		RequireAdmin: authSvc.RequireAdmin,
+		Rewriter:     vaultWriter,
+		Prober:       probe.New(probe.Dependencies{}),
 	})
 
 	health.RegisterRoutes(mux, health.Dependencies{
@@ -442,6 +457,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		Settings: settingsStore,
 		Store:    st,
 		DataDir:  cfg.DataDir,
+		Writer:   vaultWriter,
 		Logf:     logger.Logf("extract"),
 		Debugf:   logger.Debugf("extract"),
 	})
@@ -617,6 +633,9 @@ type extractWiring struct {
 	Settings *settings.Store
 	Store    *store.Store
 	DataDir  string
+	// Writer is the shared vault writer. Nil builds one here; production passes
+	// the instance the vault API also uses.
+	Writer *vault.Writer
 	// Interval overrides the idle cadence; 0 keeps extract.DefaultInterval.
 	Interval time.Duration
 	// Logf reports why the worker stays disabled, and carries the per-job
@@ -652,13 +671,17 @@ func wireExtractWorker(ctx context.Context, deps extractWiring) (*extract.Worker
 		return nil, nil
 	}
 
-	writer, err := vault.New(vault.Dependencies{
-		Store:    deps.Store,
-		Settings: deps.Settings,
-		DataDir:  deps.DataDir,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("vault writer: %w", err)
+	writer := deps.Writer
+	if writer == nil {
+		var err error
+		writer, err = vault.New(vault.Dependencies{
+			Store:    deps.Store,
+			Settings: deps.Settings,
+			DataDir:  deps.DataDir,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("vault writer: %w", err)
+		}
 	}
 
 	worker, err := extract.New(extract.Dependencies{

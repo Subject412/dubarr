@@ -424,8 +424,11 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 	// re-stages from scratch).
 	defer w.cleanup(id)
 
-	// A panic in any stage must fail only this job.
+	// A panic in any stage must fail only this job. published is an out-param
+	// because a panic unwinds past muxJob's return: it must still tell this
+	// recovered path whether the mux already wrote the file.
 	var jobErr error
+	published := false
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -433,7 +436,7 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 			}
 		}()
 		if kind == unitMux {
-			jobErr = w.muxJob(ctx, id, muxRequested)
+			jobErr = w.muxJob(ctx, id, muxRequested, &published)
 		} else {
 			jobErr = w.processJob(ctx, id)
 		}
@@ -457,10 +460,12 @@ func (w *Worker) processOnce(ctx context.Context, visited map[unitKey]bool) (boo
 		// A manual publish that never published returns to ready_for_review
 		// with the error, so the operator can fix the cause and Publish again.
 		// The guard (still muxing with publish_requested_at set) keeps a
-		// queue-origin mux on the terminal FailSyncJob path, and the finish
-		// stage is excluded: it runs after the mux already published, so the
-		// row must not become publishable a second time.
-		if kind == unitMux && failureStage(jobErr) != "finish" {
+		// queue-origin mux on the terminal FailSyncJob path. published is the
+		// only admission: once the mux returned success the file is written,
+		// and a later failure — including a panic, which climbs out of the
+		// finish path retagged "panic" rather than "finish" — must never make
+		// the row publishable a second time.
+		if kind == unitMux && !published {
 			aborted, aerr := w.store.AbortPublish(context.WithoutCancel(ctx), id, errorSummary(jobErr))
 			if aerr != nil {
 				return true, aerr
@@ -944,7 +949,12 @@ func (w *Worker) rateEvidence(ctx context.Context, rec store.SyncJobRecord, trac
 // Every input is re-read here rather than carried from the analysis pass: the
 // row may have waited across a restart, and the analysis staging is removed
 // when the job parks.
-func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
+//
+// published reports whether the mux returned success and therefore wrote the
+// file. It is set before finish runs, so the caller's panic recovery can tell
+// "never published" from "published and then failed" even though a panic
+// unwinds past this function's return.
+func (w *Worker) muxJob(ctx context.Context, id int64, requested bool, published *bool) error {
 	rec, ok, err := w.store.SyncJobByID(ctx, id)
 	if err != nil {
 		return atStage("load", err)
@@ -1131,6 +1141,10 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool) error {
 		// records it as the job's failed status once, with no retry.
 		return atStage("mux", err)
 	}
+	// The mux returned success: the target is written. Record that before any
+	// later step can fail or panic; only this flag decides whether a failure
+	// may return the row to ready_for_review.
+	*published = true
 
 	// ADR-0011: record where the file landed so the API/UI can show it. This
 	// write must outlive a shutdown cancellation (the mux already published);

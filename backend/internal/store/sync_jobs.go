@@ -130,9 +130,11 @@ type SyncJobRecord struct {
 	// PublishRequestedAt records the operator's durable Publish request on a
 	// manual-origin ready_for_review job (migration 0022). It is the only
 	// admission to the mux for a manual row; a queue-origin row's approval
-	// already means publish. It is set together with MuxRequestedAt, cleared
-	// when the mux starts, and cleared on a hold, a requeue, a failure or a
-	// failed-publish abort.
+	// already means publish. It is set together with MuxRequestedAt. It
+	// survives the claim: StartSyncJobMux keeps it deliberately because
+	// AbortPublish reads it to decide whether a failed publish may return the
+	// row to ready_for_review. It is cleared on complete, hold, requeue, fail
+	// and abort.
 	PublishRequestedAt string
 	// DismissedAt records the operator's acknowledgement of a failed row
 	// (migration 0013). It is written only on a failed row and never cleared;

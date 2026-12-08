@@ -339,11 +339,25 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate the session override before any row work: an unknown or invalid
-	// section is a 400 naming it, and nothing is queued.
+	// section is a 400 naming it, and nothing is queued. A settings read that
+	// fails is not the client's fault — the override was never judged — so it
+	// answers with the server-side failure it is.
 	overrideJSON, err := s.buildConfigOverride(r.Context(), req.ConfigOverride)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		switch {
+		case errors.Is(err, settings.ErrStoreUnavailable):
+			writeError(w, http.StatusServiceUnavailable, "the settings store is not available")
+			return
+		case errors.Is(err, errSavedSettingsUnreadable):
+			if s.logger != nil {
+				s.logger.Error("syncjob: create refused; saved sync settings unreadable", "error", err)
+			}
+			writeError(w, http.StatusInternalServerError, "could not read the saved sync settings; retry the create")
+			return
+		default:
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	track, ok, err := s.store.VaultTrackByID(r.Context(), req.VaultTrackID)
@@ -1989,13 +2003,31 @@ func (s *Service) buildConfigOverride(ctx context.Context, in map[string]json.Ra
 	return string(blob), nil
 }
 
+// errSavedSettingsUnreadable marks a create that could not read the saved
+// section its override is compared against. It is a server-side failure, not a
+// client one: the override was never judged, so the handler answers 500 (or
+// 503 for an unavailable store) rather than claiming the section was invalid.
+var errSavedSettingsUnreadable = errors.New("syncjob: saved sync settings are unreadable")
+
 // automaticSection is the section the job would use with no override: the
 // saved row when there is one, otherwise the shipped default. It is the same
 // value analysisPolicy reads, so "equal to automatic" means equal to what the
 // job would have run with.
+//
+// A failed read is not "no saved row". Substituting the shipped defaults here
+// would diff the override against a section the job will never run: the shipped
+// default strategy is the maximum-accuracy preset, while analysisPolicy falls
+// back to the analyzer's legacy balanced baseline. On a transient read error an
+// explicit override would therefore look like a no-op, be dropped, and the job
+// would run exactly the section the operator replaced. Fail the create instead;
+// the operator retries.
 func (s *Service) automaticSection(ctx context.Context, key string) (json.RawMessage, error) {
 	if s.settings != nil {
-		if raw, ok, err := s.settings.Get(ctx, key); err == nil && ok {
+		raw, ok, err := s.settings.Get(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", errSavedSettingsUnreadable, key, err)
+		}
+		if ok {
 			return raw, nil
 		}
 	}

@@ -4229,6 +4229,17 @@ func TestDiffSection(t *testing.T) {
 		t.Errorf("nested diff = %v, want %v", nested, want)
 	}
 
+	// A nested object on only one side is still a subtree, not a leaf: omitzero
+	// drops the whole piecewise block from an automatic section, and naming the
+	// parent would claim a field the stored wrapper cannot show.
+	blockOnlyInOverride, err := DiffSection("sync.defaults", automatic, json.RawMessage(`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40]}`))
+	if err != nil {
+		t.Fatalf("DiffSection one-sided block: %v", err)
+	}
+	if want := []string{"sync.defaults.piecewise.enabled", "sync.defaults.piecewise.step_sec"}; !reflect.DeepEqual(blockOnlyInOverride, want) {
+		t.Errorf("one-sided block diff = %v, want %v", blockOnlyInOverride, want)
+	}
+
 	array, err := DiffSection("sync.defaults", json.RawMessage(`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,50],"piecewise":{"enabled":false,"step_sec":2}}`), automatic)
 	if err != nil {
 		t.Fatalf("DiffSection array: %v", err)

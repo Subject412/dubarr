@@ -2457,6 +2457,46 @@ func TestCreateJobConfigOverride(t *testing.T) {
 	}
 }
 
+// TestCreateJobConfigOverrideSettingsReadFails pins the error path: a settings
+// read that fails leaves the automatic section unknown, so the create fails
+// instead of diffing the override against a fallback section the job would not
+// run with. Substituting settings.Defaults would be worse than useless here —
+// its strategy is the maximum-accuracy preset while analysisPolicy falls back
+// to the analyzer's legacy balanced baseline, so on a transient read error an
+// explicit override would diff as a no-op, be dropped, and the job would run
+// the very section the operator overrode.
+func TestCreateJobConfigOverrideSettingsReadFails(t *testing.T) {
+	q := newQueueFixture(t)
+
+	// A settings store over a closed database: Get reports a read error rather
+	// than "no saved row".
+	broken, err := store.Open(filepath.Join(t.TempDir(), "broken"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := broken.Close(); err != nil {
+		t.Fatalf("close broken store: %v", err)
+	}
+	q.svc.settings = settings.New(broken.DB)
+
+	balanced := settings.StrategyOptions(settings.Preset(analyze.PresetBalanced))
+	section, err := json.Marshal(balanced)
+	if err != nil {
+		t.Fatalf("marshal sync.strategy: %v", err)
+	}
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d,"config_override":{"sync.strategy":%s}}`,
+		q.trackID, q.libID, section)
+
+	before := countSyncJobs(t, q.fixture)
+	rec := postJob(t, q.mux, body)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("create with unreadable settings = %d %s, want 500", rec.Code, rec.Body)
+	}
+	if after := countSyncJobs(t, q.fixture); after != before {
+		t.Errorf("failed create inserted %d rows, want none", after-before)
+	}
+}
+
 // TestAnalysisPolicyConfigOverride pins the merge: a stored section replaces the
 // saved one whole while the setting stays untouched, an empty column is
 // byte-identical to the settings-only path, and a malformed stored override is

@@ -1754,12 +1754,25 @@ func diffFields(prefix string, have, want map[string]any, out *[]string) {
 		h, haveOK := have[k]
 		w, wantOK := want[k]
 		path := prefix + "." + k
+		hm, haveMap := h.(map[string]any)
+		wm, wantMap := w.(map[string]any)
+		// A nested object present on only one side is still a subtree: the
+		// section's own encoder may omit the block entirely (Piecewise is
+		// `omitzero`), so naming the parent would claim a field the operator
+		// never set. Recurse with an empty map for the missing side so the
+		// leaves are named.
+		if wantMap && !haveOK {
+			diffFields(path, map[string]any{}, wm, out)
+			continue
+		}
+		if haveMap && !wantOK {
+			diffFields(path, hm, map[string]any{}, out)
+			continue
+		}
 		if !haveOK || !wantOK {
 			*out = append(*out, path)
 			continue
 		}
-		hm, haveMap := h.(map[string]any)
-		wm, wantMap := w.(map[string]any)
 		if haveMap && wantMap {
 			diffFields(path, hm, wm, out)
 			continue

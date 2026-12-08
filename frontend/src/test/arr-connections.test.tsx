@@ -341,6 +341,15 @@ describe('Radarr / Sonarr connections settings section', () => {
       'true',
     )
     expect(sonarr.queryByRole('switch', { name: 'Hide unmonitored movies' })).toBeNull()
+
+    // Each card names the options block, above the options save (#359).
+    for (const card of [radarr, sonarr]) {
+      const heading = card.getByRole('heading', { name: 'Polling & visibility', level: 4 })
+      const save = card.getByRole('button', { name: 'Save options' })
+      expect(
+        heading.compareDocumentPosition(save) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy()
+    }
   })
 
   it('keeps the options key out of the connection save', async () => {
@@ -953,14 +962,66 @@ describe('detected root folders on each settings section (#194)', () => {
     )
     expect(await radarr.findByText('/media/movies')).toBeInTheDocument()
     expect(radarr.getByText(/12 titles/)).toBeInTheDocument()
-    expect(radarr.getByText(/1\.0 TiB free/)).toBeInTheDocument()
+    expect(radarr.getByText('1.0 TiB')).toBeInTheDocument()
     expect(radarr.queryByText('/media/tv')).toBeNull()
 
     const sonarr = within(screen.getByRole('region', { name: 'Sonarr detected roots' }))
     expect(sonarr.getByText('/media/tv')).toBeInTheDocument()
     expect(sonarr.getByText(/3 titles/)).toBeInTheDocument()
-    expect(sonarr.getByText(/2\.0 TiB free/)).toBeInTheDocument()
+    expect(sonarr.getByText('2.0 TiB')).toBeInTheDocument()
     expect(sonarr.queryByText('/media/movies')).toBeNull()
+  })
+
+  it('heads each card’s roots list with path, free space and titles (#361)', async () => {
+    mockArrFetch({ instances: bothConfigured })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const radarr = within(
+      await screen.findByRole('region', { name: 'Radarr detected roots' }),
+    )
+    expect(await radarr.findByText('/media/movies')).toBeInTheDocument()
+    // One header row, once per card, over the served roots.
+    expect(radarr.getByText('Path')).toBeInTheDocument()
+    expect(radarr.getByText('Free Space')).toBeInTheDocument()
+    expect(radarr.getByText('Titles')).toBeInTheDocument()
+    // The fixture's free_space: 0 is "unknown"; the header carries the meaning.
+    expect(radarr.getByText('unknown')).toBeInTheDocument()
+    expect(radarr.getByText('1 title')).toBeInTheDocument()
+    expect(radarr.queryByText(/free/)).toBeNull()
+
+    const sonarr = within(screen.getByRole('region', { name: 'Sonarr detected roots' }))
+    expect(await sonarr.findByText('/media/tv')).toBeInTheDocument()
+    expect(sonarr.getByText('Path')).toBeInTheDocument()
+    expect(sonarr.getByText('Free Space')).toBeInTheDocument()
+    expect(sonarr.getByText('Titles')).toBeInTheDocument()
+    expect(sonarr.getByText('unknown')).toBeInTheDocument()
+    expect(sonarr.getByText('1 title')).toBeInTheDocument()
+    expect(sonarr.queryByText(/free/)).toBeNull()
+  })
+
+  it('renders a reported free space as a bare figure under its header (#361)', async () => {
+    mockArrFetch({
+      instances: bothConfigured,
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({
+              path: '/media/movies',
+              free_space: 233_806_757_888,
+              titles: 2,
+            }),
+          ],
+        },
+      }),
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const radarr = within(
+      await screen.findByRole('region', { name: 'Radarr detected roots' }),
+    )
+    expect(await radarr.findByText('217.7 GiB')).toBeInTheDocument() // 217.7495 GiB → toFixed(1)
+    expect(radarr.getByText('2 titles')).toBeInTheDocument()
+    expect(radarr.queryByText(/free/)).toBeNull()
   })
 
   it('keeps a missing mount flagged and still saves the connection', async () => {
@@ -1014,11 +1075,15 @@ describe('detected root folders on each settings section (#194)', () => {
       await screen.findByRole('region', { name: 'Radarr detected roots' }),
     )
     expect(await radarr.findByText(/Radarr reports no root folders/)).toBeInTheDocument()
+    // No roots means no header row to head (#361).
+    expect(radarr.queryByText('Path')).toBeNull()
+    expect(radarr.queryByText('Free Space')).toBeNull()
 
     const sonarr = within(screen.getByRole('region', { name: 'Sonarr detected roots' }))
     expect(
       await sonarr.findByText(/No Sonarr connection is saved yet/),
     ).toBeInTheDocument()
+    expect(sonarr.queryByText('Path')).toBeNull()
   })
 
   it('keeps the recorded roots when the arr is unreachable', async () => {

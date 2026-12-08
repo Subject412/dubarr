@@ -508,7 +508,8 @@ export function ArrConnectionSection({
           onDirtyChange={reportConnection}
         />
         <ArrRoots kind={kind} />
-        <div className="border-t border-ink-800 pt-4">
+        <div className="space-y-4 border-t border-ink-800 pt-4">
+          <h4 className="text-sm font-semibold text-zinc-100">Polling &amp; visibility</h4>
           <SectionForm
             sectionKey={optionsKey}
             value={optionsValue}

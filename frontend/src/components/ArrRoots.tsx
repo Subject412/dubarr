@@ -5,10 +5,15 @@ import { queryKeys, useLibraryRoots } from '../lib/hooks'
 import { noRootsMessage, OUTSIDE_ROOTS_LABEL, rootsUnavailableMessage } from '../lib/library'
 import { Alert, Button, Spinner } from './ui'
 
-/** Free space as the arr reports it; 0 means the arr did not report a figure. */
+/**
+ * Free space as the arr reports it; 0 means the arr did not report a figure.
+ * The `Free Space` header supplies the meaning, so the value is a bare figure
+ * (#361): `217.7 GiB` (233806757888 B = 217.7495 GiB, so `toFixed(1)` rounds
+ * down), or `unknown` when the arr reported nothing usable.
+ */
 function formatFreeSpace(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return 'free space unknown'
-  if (bytes < 1024) return `${bytes} B free`
+  if (!Number.isFinite(bytes) || bytes <= 0) return 'unknown'
+  if (bytes < 1024) return `${bytes} B`
   const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB']
   let value = bytes / 1024
   let unit = 0
@@ -16,12 +21,21 @@ function formatFreeSpace(bytes: number): string {
     value /= 1024
     unit += 1
   }
-  return `${value.toFixed(1)} ${units[unit]} free`
+  return `${value.toFixed(1)} ${units[unit]}`
 }
 
 function titlesLabel(count: number): string {
   return `${count} ${count === 1 ? 'title' : 'titles'}`
 }
+
+/**
+ * The one grid both the header row and every root row use, so the values sit
+ * under their headings. The path column shrinks and wraps; the two figures stay
+ * right-aligned and never wrap. The last track is fixed so the free-space
+ * column's right edge lands on the same x in the header and every row — with
+ * `auto` there it drifts with each row's content.
+ */
+const ROOT_GRID = 'grid grid-cols-[minmax(0,1fr)_auto_5rem] items-baseline gap-x-3 gap-y-1'
 
 /**
  * One detected root folder. Read-only on purpose: the arr owns the list, and a
@@ -34,13 +48,14 @@ function titlesLabel(count: number): string {
 function RootRow({ root }: { root: LibraryRoot }) {
   return (
     <li className="space-y-1 rounded-lg border border-ink-800 bg-ink-950/40 px-3 py-2">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <code className="break-all font-mono text-xs text-zinc-200">
+      <div className={ROOT_GRID}>
+        <code className="min-w-0 break-all font-mono text-xs text-zinc-200">
           {root.path || OUTSIDE_ROOTS_LABEL}
         </code>
-        <span className="text-xs text-zinc-500">
-          {formatFreeSpace(root.free_space)} · {titlesLabel(root.titles)}
+        <span className="text-right text-xs text-zinc-500">
+          {formatFreeSpace(root.free_space)}
         </span>
+        <span className="text-right text-xs text-zinc-500">{titlesLabel(root.titles)}</span>
       </div>
       {root.path !== '' && !root.visible && (
         <p className="text-xs text-amber-400">
@@ -119,11 +134,20 @@ export function ArrRoots({ kind }: { kind: ArrConnectionKind }) {
       )}
 
       {rootsList.length > 0 && (
-        <ul aria-label={`${product} root folders`} className="space-y-2">
-          {rootsList.map((root) => (
-            <RootRow key={root.path === '' ? 'no-root' : root.path} root={root} />
-          ))}
-        </ul>
+        <div className="space-y-1">
+          {/* The header row only exists over a non-empty list; its labels give
+              the bare figures in each row their meaning (#361). */}
+          <div className={`${ROOT_GRID} px-3 text-xs text-zinc-500`}>
+            <span>Path</span>
+            <span className="text-right">Free Space</span>
+            <span className="text-right">Titles</span>
+          </div>
+          <ul aria-label={`${product} root folders`} className="space-y-2">
+            {rootsList.map((root) => (
+              <RootRow key={root.path === '' ? 'no-root' : root.path} root={root} />
+            ))}
+          </ul>
+        </div>
       )}
     </section>
   )

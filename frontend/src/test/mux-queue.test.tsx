@@ -106,13 +106,27 @@ const reviewItem = queueItem({
   verdict: 'unreliable',
   precision_ms: 10,
   state_reason:
-    'The engine is not confident (unreliable). Align the donor by ear and submit a hint.',
+    'The engine is not confident. Align the donor by ear and submit a hint.',
   can_start: false,
   can_hint: true,
   can_cancel: true,
   anchor_film_time_ms: 1_842_000,
   hint_count: 2,
   preview_state: 'ready',
+})
+
+/** A range miss parks like any other unsure verdict (#334). */
+const outOfRangeItem = queueItem({
+  id: 32,
+  state: 'needs_review',
+  calculated_offset_ms: 5000,
+  verdict: 'out_of_range',
+  precision_ms: 0,
+  state_reason:
+    'The engine is not confident. Align the donor by ear and submit a hint.',
+  can_start: false,
+  can_hint: true,
+  can_cancel: true,
 })
 
 /** One scene's manifest, enough for the bench to mount its media elements. */
@@ -537,7 +551,7 @@ describe('Mux Queue review rows (#253)', () => {
 
     const row = await screen.findByTestId('mux-row-13')
     expect(within(row).getByText('Needs a hand')).toBeInTheDocument()
-    expect(within(row).getByText('unreliable')).toBeInTheDocument()
+    expect(within(row).getByText('Unreliable')).toBeInTheDocument()
     expect(within(row).getByTestId('mux-offset-13')).toHaveTextContent('+1200 ms ± 10 ms')
     expect(within(row).getByText(/The engine is not confident/)).toBeInTheDocument()
     expect(within(row).getByTestId('mux-hints-13')).toHaveTextContent('2 hints so far')
@@ -1039,6 +1053,36 @@ describe('Mux Queue empty state', () => {
     }
     expect(screen.queryByText(/show finished/i)).toBeNull()
     expect(screen.queryByRole('table')).toBeNull()
+  })
+})
+
+describe('Mux Queue verdict labels (#334)', () => {
+  it('names each verdict, explains what was measured, and carries the legend', async () => {
+    const { fetchMock } = muxFetch({
+      items: [readyItem, muxingEpisode, reviewItem, outOfRangeItem],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    expect(await screen.findByTestId('mux-verdict-legend')).toHaveTextContent(
+      'Verdict is what the checkpoints measured · ± is the offset precision · State is where the job is · Button is what happens next.',
+    )
+
+    const cases = [
+      [readyItem.id, 'Sync verified', /cross-correlation/i],
+      [muxingEpisode.id, 'Drifts', /sloped line/i],
+      [reviewItem.id, 'Unreliable', /too weak/i],
+      [outOfRangeItem.id, 'Out of range', /search range/i],
+    ] as const
+    for (const [id, label, measurement] of cases) {
+      const row = await screen.findByTestId(`mux-row-${id}`)
+      const pill = within(row).getByTestId('mux-verdict-pill')
+      expect(pill).toHaveTextContent(label)
+      expect(pill.getAttribute('title')).toMatch(measurement)
+    }
+
+    // The raw engine word never reaches the row.
+    expect(screen.queryByText('ok')).toBeNull()
   })
 })
 

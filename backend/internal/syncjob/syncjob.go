@@ -640,16 +640,10 @@ func queueStateReason(job store.MuxQueueJob, manual bool) string {
 		}
 		return "Analysis is ready; it will be muxed on the worker's next pass."
 	case store.SyncJobNeedsReview:
-		// Server-owned: the verdict is the engine's own word for what it could
-		// not confirm, and the operator's action is the hint. The report's
-		// review reason explains the pause when it has one. A row whose report
-		// does not parse carries no verdict, so the sentence drops it rather
-		// than rendering empty parentheses.
-		sentence := "The engine is not confident"
-		if verdict := strings.TrimSpace(job.Verdict); verdict != "" {
-			sentence += " (" + verdict + ")"
-		}
-		sentence += ". Align the donor by ear and submit a hint."
+		// Server-owned: what the engine could not confirm is the verdict pill's
+		// job now (#334), so this sentence says what the operator's next action
+		// is and appends the report's review reason when it has one.
+		sentence := "The engine is not confident. Align the donor by ear and submit a hint."
 		if reason := strings.TrimSpace(job.ReviewReason); reason != "" {
 			sentence += " " + reason
 		}

@@ -1449,10 +1449,11 @@ func TestMuxQueueReviewRowCarriesTheHandOff(t *testing.T) {
 }
 
 // TestQueueStateReasonReviewSentence pins the server-owned review sentence: the
-// verdict is named, the operator is told what to do, and the report's reason is
-// appended only when it has one. No other state's sentence changes.
+// operator is told what to do, and the report's reason is appended only when it
+// has one (#334 moved the verdict name to the row's pill). No other state's
+// sentence changes.
 func TestQueueStateReasonReviewSentence(t *testing.T) {
-	const base = "The engine is not confident (unreliable). Align the donor by ear and submit a hint."
+	const base = "The engine is not confident. Align the donor by ear and submit a hint."
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview, Verdict: "unreliable",
 	}, true); got != base {
@@ -1461,20 +1462,20 @@ func TestQueueStateReasonReviewSentence(t *testing.T) {
 	reasoned := "No tempo was measured."
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview, Verdict: "drifting", ReviewReason: "  " + reasoned + " ",
-	}, true); got != "The engine is not confident (drifting). Align the donor by ear and submit a hint. "+reasoned {
+	}, true); got != base+" "+reasoned {
 		t.Errorf("review sentence with reason = %q, want the reason appended", got)
 	}
 
-	// An unparseable report parses to a zero verdict: the row still needs a
-	// sentence, and empty parentheses would read like a bug to the operator.
+	// An unparseable report parses to a zero verdict: the sentence no longer
+	// depends on it, so both shapes read the same.
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview,
-	}, true); got != "The engine is not confident. Align the donor by ear and submit a hint." {
-		t.Errorf("verdictless review sentence = %q, want no empty parentheses", got)
+	}, true); got != base {
+		t.Errorf("verdictless review sentence = %q, want %q", got, base)
 	}
 	if got := queueStateReason(store.MuxQueueJob{
 		Status: store.SyncJobNeedsReview, ReviewReason: reasoned,
-	}, true); got != "The engine is not confident. Align the donor by ear and submit a hint. "+reasoned {
+	}, true); got != base+" "+reasoned {
 		t.Errorf("verdictless review sentence with reason = %q, want the reason appended", got)
 	}
 

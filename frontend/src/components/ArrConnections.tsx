@@ -391,14 +391,24 @@ function ArrConnectionCard({
  * query, so a save in either refreshes both masks. Each card reports its own
  * dirty state; the panel reports `count > 0`, so saving one card cannot clear
  * the other's flag.
+ *
+ * Setup's Continue needs more than that boolean: it must submit the drafts the
+ * operator typed, through each card's own validate → test → PUT path. The panel
+ * keeps the latest report per kind and exposes one aggregate action.
  */
 export function ArrConnectionsPanel({
   onDirtyChange,
+  onSaveDraftsReady,
 }: {
   onDirtyChange?: (dirty: boolean) => void
+  /** Registers step 3’s Continue: save every card that holds typed credentials. */
+  onSaveDraftsReady?: (saveDrafts: () => Promise<void>) => void
 }) {
   const connections = useArrConnections()
   const [dirtyKinds, setDirtyKinds] = useState<ReadonlySet<ArrConnectionKind>>(() => new Set())
+  // The card's latest diff and save, kept so Continue can read it at click time
+  // rather than at render time.
+  const reportsRef = useRef(new Map<ArrConnectionKind, SettingsChangeReport>())
 
   const markDirty = useCallback((kind: ArrConnectionKind, dirty: boolean) => {
     setDirtyKinds((current) => {
@@ -410,14 +420,57 @@ export function ArrConnectionsPanel({
     })
   }, [])
 
+  const reportCard = useCallback(
+    (kind: ArrConnectionKind, dirty: boolean, report: SettingsChangeReport) => {
+      // A clean card has nothing to save; deleting the report is what makes a
+      // saved card unreachable for the rest of this Continue pass.
+      if (dirty) reportsRef.current.set(kind, report)
+      else reportsRef.current.delete(kind)
+      markDirty(kind, dirty)
+    },
+    [markDirty],
+  )
+
   // One stable handler per card, so a re-render does not re-report.
   const cardDirtyHandlers = useMemo(
     () =>
       Object.fromEntries(
-        ARR_KINDS.map((kind) => [kind, (dirty: boolean) => markDirty(kind, dirty)] as const),
-      ) as Record<ArrConnectionKind, (dirty: boolean) => void>,
-    [markDirty],
+        ARR_KINDS.map(
+          (kind) =>
+            [
+              kind,
+              (dirty: boolean, report: SettingsChangeReport) => reportCard(kind, dirty, report),
+            ] as const,
+        ),
+      ) as Record<
+        ArrConnectionKind,
+        (dirty: boolean, report: SettingsChangeReport) => void
+      >,
+    [reportCard],
   )
+
+  /**
+   * Continue's save: every card holding a typed credential, in fixed product
+   * order. A report with no `base_url` and no `api_key` row is skipped — an
+   * empty card, a whitespace-only card, or an `enabled`-only flip is not a
+   * connection to add. The card's rejection is rethrown unchanged: it has
+   * already rendered the offending field or failure, and Continue stops there.
+   */
+  const saveDrafts = useCallback(async () => {
+    for (const kind of ARR_KINDS) {
+      const report = reportsRef.current.get(kind)
+      if (!report) continue
+      const typed = report.diff.some(
+        (row) => row.path === 'base_url' || row.path === 'api_key',
+      )
+      if (!typed) continue
+      await report.save()
+    }
+  }, [])
+
+  useEffect(() => {
+    onSaveDraftsReady?.(saveDrafts)
+  }, [onSaveDraftsReady, saveDrafts])
 
   useEffect(() => {
     onDirtyChange?.(dirtyKinds.size > 0)

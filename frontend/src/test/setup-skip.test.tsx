@@ -194,8 +194,9 @@ describe('first-run wizard escape hatch', () => {
 
     expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Security' })).toBeNull()
-    // Advancing is a pure view change: the arr step does not write the security
-    // section, so no additional mutation may appear.
+    // With an empty step, Continue is a pure view change. It may write when a
+    // card holds a typed credential (covered in arr-connections.test.tsx), but
+    // it never touches the security section and an empty step sends nothing.
     expect(mutationCalls(fetchMock).length).toBe(before)
   })
 

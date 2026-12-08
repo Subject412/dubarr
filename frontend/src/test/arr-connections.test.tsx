@@ -268,6 +268,25 @@ describe('arr connection change report', () => {
 })
 
 describe('first-run wizard arr step (optional)', () => {
+  /** Admin → storage → languages → step 3, leaving both arr cards untouched. */
+  async function reachArrStep() {
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText('Username'), 'admin')
+    await user.type(screen.getByLabelText('Password'), 'longenough')
+    await user.type(screen.getByLabelText('Confirm password'), 'longenough')
+    await user.click(screen.getByRole('button', { name: /create administrator/i }))
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('Watch folder'), '/watch')
+    await user.type(screen.getByLabelText('Audio Vault'), '/vault')
+    await user.click(screen.getByRole('button', { name: /save & continue/i }))
+    expect(await screen.findByRole('heading', { name: 'Languages & tags' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /save & continue/i }))
+    expect(await screen.findByRole('heading', { name: 'Radarr & Sonarr' })).toBeInTheDocument()
+    return user
+  }
+
   it('offers a skippable arr connection step after languages', async () => {
     const user = userEvent.setup()
     mockArrFetch()
@@ -291,6 +310,154 @@ describe('first-run wizard arr step (optional)', () => {
     // Security is no longer a wizard step: the *arr step is the last form and
     // Finish follows it directly.
     expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+  })
+
+  it('leaves the step with an empty Continue without writing', async () => {
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+    // Storage and Languages already wrote through the generic envelope; the
+    // arr step must not add another one.
+    const settingsPuts = putsTo(fetchMock, '/api/settings').length
+
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    expect(postsTo(fetchMock, '/api/settings/arr/sonarr/test')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings')).toHaveLength(settingsPuts)
+  })
+
+  it('saves and tests a typed connection before advancing', async () => {
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://192.168.1.10:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(1)
+    const puts = putsTo(fetchMock, '/api/settings/arr/radarr')
+    expect(puts).toHaveLength(1)
+    expect(JSON.parse(String(puts[0][1]?.body))).toEqual({
+      base_url: 'http://192.168.1.10:7878',
+      api_key: 'abcd1234-secret',
+      enabled: true,
+    })
+    const calls = fetchMock.mock.calls
+    const testIndex = calls.findIndex(
+      ([input, init]) =>
+        String(input) === '/api/settings/arr/radarr/test' && isMethod(init, 'POST'),
+    )
+    const saveIndex = calls.findIndex(
+      ([input, init]) => String(input) === '/api/settings/arr/radarr' && isMethod(init, 'PUT'),
+    )
+    expect(testIndex).toBeGreaterThanOrEqual(0)
+    expect(saveIndex).toBeGreaterThan(testIndex)
+    // The untouched Sonarr card is not submitted.
+    expect(postsTo(fetchMock, '/api/settings/arr/sonarr/test')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+  })
+
+  it('blocks on a failing typed connection with the field named', async () => {
+    const fetchMock = mockArrFetch({
+      testStatus: 502,
+      testBody: {
+        error: 'authentication failed: the API key was rejected',
+        class: 'auth',
+        status_code: 401,
+        host: 'radarr.local',
+        port: '7878',
+      },
+    })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://radarr.local:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await radarr.findByRole('alert')).toHaveTextContent(
+      'authentication failed: the API key was rejected',
+    )
+    // The wizard stays on the offending card's step and never writes.
+    expect(screen.getByRole('heading', { name: 'Radarr & Sonarr' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Ready to go' })).toBeNull()
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+  })
+
+  it('blocks a URL without a key before testing or saving', async () => {
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://192.168.1.10:7878')
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(
+      await radarr.findByText('API key is required when adding a connection.'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Radarr & Sonarr' })).toBeInTheDocument()
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+  })
+
+  it('leaves with a typed draft on Skip for now and saves nothing', async () => {
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://192.168.1.10:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+    await user.click(screen.getByRole('button', { name: 'Skip for now' }))
+
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+  })
+
+  it('keeps the step copy optional and names both exits', async () => {
+    mockArrFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    await reachArrStep()
+
+    const copy = screen.getByText(/optional/i)
+    expect(copy).toHaveTextContent(/Continue saves/i)
+    expect(copy).toHaveTextContent(/Skip for now/i)
+  })
+
+  it('keeps both cards editable with their own Test and Save', async () => {
+    mockArrFetch({
+      instances: [
+        {
+          kind: 'radarr',
+          base_url: 'http://192.168.1.5:7878',
+          enabled: true,
+          api_key: '********abcd',
+        },
+      ],
+    })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    await reachArrStep()
+
+    const radarr = await radarrCard()
+    expect(radarr.getByLabelText('API Key')).toHaveAttribute('type', 'password')
+    expect(radarr.getByRole('button', { name: 'Test' })).toBeInTheDocument()
+    expect(radarr.getByRole('button', { name: 'Save' })).toBeInTheDocument()
+    expect(await radarr.findByText('••••abcd')).toBeInTheDocument()
+
+    const sonarr = await sonarrCard()
+    expect(sonarr.getByRole('button', { name: 'Test' })).toBeInTheDocument()
+    expect(sonarr.getByRole('button', { name: 'Save' })).toBeInTheDocument()
   })
 })
 

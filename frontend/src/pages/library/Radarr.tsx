@@ -1,9 +1,10 @@
 import { Link, useSearchParams } from 'react-router-dom'
 import { Alert, PageHeader, Spinner } from '../../components/ui'
-import { HealthStrip } from '../../components/library/HealthStrip'
+import { HealthStrip, RefreshNow } from '../../components/library/HealthStrip'
 import { RootTabs } from '../../components/library/RootTabs'
 import { MoviesTab } from '../../components/library/MoviesTab'
-import { useLibraryHealth, useLibraryRoots } from '../../lib/hooks'
+import { useLibraryRefresh } from '../../components/library/useLibraryRefresh'
+import { useLibraryRoots } from '../../lib/hooks'
 import {
   arrSettingsHref,
   defaultRootIndex,
@@ -24,8 +25,9 @@ import {
  */
 export function RadarrPage() {
   const roots = useLibraryRoots('radarr')
-  // The tab below reads the same cache entry for its empty states; one query.
-  const health = useLibraryHealth()
+  // One health/refresh owner for the header pill and `Refresh now`; the tab
+  // below reads the same query cache entry for its empty states.
+  const refresh = useLibraryRefresh('radarr')
   const [params, setParams] = useSearchParams()
 
   const instance = roots.data
@@ -46,6 +48,8 @@ export function RadarrPage() {
     <PageHeader
       title="Radarr"
       description="Movies from Radarr, one tab per root folder. Dubarr mirrors this library read-only."
+      mode={<HealthStrip kind="radarr" roots={instance?.roots} refresh={refresh} />}
+      primaryAction={<RefreshNow refresh={refresh} />}
     />
   )
 
@@ -98,7 +102,6 @@ export function RadarrPage() {
   return (
     <div>
       {header}
-      <HealthStrip kind="radarr" />
 
       {unreachable && (
         <div className="mb-4">
@@ -130,7 +133,7 @@ export function RadarrPage() {
                 </div>
               )}
               <MoviesTab
-                health={health.data}
+                health={refresh.health.data}
                 root={active?.path ?? ''}
                 configured={instance.configured}
               />

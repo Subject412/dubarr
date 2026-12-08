@@ -2,9 +2,9 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import type { ArrConnection, ExtractionHistoryItem, MuxHistoryItem } from '../lib/api'
+import type { ExtractionHistoryItem, MuxHistoryItem } from '../lib/api'
 import { HistoryPage } from '../pages/History'
-import { arrConnection, jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
+import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
 
 const finishedAt = '2026-11-30 10:00:00'
 const createdAt = '2026-11-30 09:55:00'
@@ -59,14 +59,13 @@ type HandlerResult = { body: unknown; status?: number }
 type Handler = (url: URL) => HandlerResult | undefined
 
 /**
- * The History page's own requests: both keyset reads and the saved arr
- * connections. Each handler sees the parsed URL, so a test can page on
- * `before_id` and assert the cursor it was sent.
+ * The History page's own requests: the two keyset reads. Each handler sees the
+ * parsed URL, so a test can page on `before_id` and assert the cursor it was
+ * sent.
  */
 function historyFetch(options: {
   extractions?: Handler
   muxes?: Handler
-  connections?: ArrConnection[]
 } = {}) {
   const calls: string[] = []
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -79,9 +78,6 @@ function historyFetch(options: {
     if (url.pathname === '/api/history/muxes') {
       const result = options.muxes?.(url) ?? { body: pageOf<MuxHistoryItem>([]) }
       return jsonResponse(result.body, result.status ?? 200)
-    }
-    if (url.pathname === '/api/settings/arr') {
-      return jsonResponse({ instances: options.connections ?? [] })
     }
     return jsonResponse({ error: 'not found' }, 404)
   })
@@ -343,58 +339,5 @@ describe('History empty and error states', () => {
       'Could not load extraction history: boom',
     )
     expect(within(extraction).queryByText('No extractions yet')).toBeNull()
-  })
-})
-
-describe('History arr links', () => {
-  it('links Open in Radarr/Sonarr at the saved base URLs and names their own History', async () => {
-    const { fetchMock } = historyFetch({
-      connections: [
-        arrConnection('radarr', { base_url: 'http://radarr.lan:7878/' }),
-        arrConnection('sonarr'),
-      ],
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    renderWithProviders(<HistoryPage />)
-
-    const radarr = await screen.findByRole('link', { name: 'Open in Radarr' })
-    expect(radarr).toHaveAttribute('href', 'http://radarr.lan:7878')
-    expect(screen.getByText(/Renames and file moves are recorded in Radarr's own History/)).toBeInTheDocument()
-    const sonarr = screen.getByRole('link', { name: 'Open in Sonarr' })
-    expect(sonarr).toHaveAttribute('href', 'http://sonarr.lan:8989')
-    expect(screen.getByText(/Renames and file moves are recorded in Sonarr's own History/)).toBeInTheDocument()
-    expect(
-      screen.getByText(/Renames and file moves are recorded in Radarr's and Sonarr's own History/),
-    ).toBeInTheDocument()
-  })
-
-  it('does not claim no connection while the connection list is still loading', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), 'http://localhost')
-      if (url.pathname === '/api/settings/arr') {
-        // Never settles: the page must not guess "nothing saved" mid-flight.
-        return new Promise<Response>(() => {})
-      }
-      if (url.pathname.startsWith('/api/history/')) return jsonResponse(pageOf([]))
-      return jsonResponse({ error: 'not found' }, 404)
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    renderWithProviders(<HistoryPage />)
-
-    expect(await screen.findByText('No extractions yet')).toBeInTheDocument()
-    expect(screen.queryByTestId('arr-history-unset')).toBeNull()
-    expect(screen.queryByTestId('arr-history-links')).toBeNull()
-  })
-
-  it('shows the Settings sentence and no dead link when no connection is saved', async () => {
-    const { fetchMock } = historyFetch({ connections: [] })
-    vi.stubGlobal('fetch', fetchMock)
-    renderWithProviders(<HistoryPage />)
-
-    expect(await screen.findByTestId('arr-history-unset')).toHaveTextContent(
-      'Connect Radarr or Sonarr in Settings to open their own History.',
-    )
-    expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings')
-    expect(screen.queryByRole('link', { name: /Open in/ })).toBeNull()
   })
 })

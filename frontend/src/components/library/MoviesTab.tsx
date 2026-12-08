@@ -5,6 +5,7 @@ import { Alert, Badge, Button, Card, Input, Select, Spinner } from '../ui'
 import { queryKeys, useDebouncedValue } from '../../lib/hooks'
 import { api, type LibraryMovieResource } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
+import { RescanMenu } from './RescanMenu'
 import { useRowRescan } from './useRowRescan'
 import {
   basename,
@@ -193,8 +194,8 @@ function MovieTableRow({
   showFolder,
 }: {
   movie: MovieRow
-  onRescan?: () => void
-  rescanning?: boolean
+  onRescan: () => void
+  rescanning: boolean
   note?: string
   /** The outside-roots bucket has no tab path, so each row names its folder. */
   showFolder: boolean
@@ -257,16 +258,13 @@ function MovieTableRow({
         </span>
       </td>
       <td className="px-4 py-3 text-xs text-zinc-400">{movie.instance || '—'}</td>
-      <td className="px-4 py-3">
-        <Button variant="secondary" size="sm" disabled={rescanning} onClick={onRescan}>
-          {rescanning ? 'Rescanning...' : 'Rescan'}
-        </Button>
-        {note && (
-          <p role="status" className="mt-1 max-w-64 text-xs text-amber-300">
-            {note}
-          </p>
-        )}
-      </td>
+      <RescanMenu
+        label={`Actions for ${movie.title}`}
+        title="Asks Radarr to rescan this movie and re-read its file."
+        rescanning={rescanning}
+        note={note}
+        onRescan={onRescan}
+      />
     </tr>
   )
 }

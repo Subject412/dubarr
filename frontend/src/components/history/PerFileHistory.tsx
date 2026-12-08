@@ -22,8 +22,8 @@ function addressesId(id: number | undefined): id is number {
  * extractions and finished media muxings — scoped to one Radarr cache row
  * (`library_cache_id`) or one Sonarr series (`series_id`), each with its own
  * keyset "Load more". Renames and file moves are not Dubarr history: the card
- * says so and the page's existing "Open in Radarr/Sonarr" link points at the
- * product's own History.
+ * says so, and the product's own History is where they live (#343 removed the
+ * detail page's "Open in Radarr/Sonarr" link).
  *
  * An id that cannot address a row renders nothing: the detail page's 404 card
  * is the whole answer, and an unfiltered read here would attach another file's

@@ -217,7 +217,7 @@ describe('library series with no monitored episode (#0.9)', () => {
     // No denominator to report: a "0 of 0 ready" line would invent one.
     expect(within(row).queryByText('0 of 0 ready')).toBeNull()
 
-    await user.click(within(row).getByRole('button', { name: /Alien Earth/ }))
+    await user.click(within(row).getByRole('button', { name: 'Show seasons of Alien Earth' }))
 
     const link = await screen.findByRole('link', { name: 'Sonarr settings' })
     expect(link).toHaveAttribute('href', '/settings?section=arr.sonarr')
@@ -277,7 +277,7 @@ describe('library series with unmonitored episodes shown (#0.9)', () => {
     expect(within(row).getByText('8 of 8 ready')).toBeInTheDocument()
     expect(within(row).getByText('3 unmonitored episodes shown')).toBeInTheDocument()
 
-    await user.click(within(row).getByRole('button', { name: /Alien Earth/ }))
+    await user.click(within(row).getByRole('button', { name: 'Show seasons of Alien Earth' }))
     await user.click(await screen.findByRole('button', { name: /Season 1/ }))
 
     const table = await screen.findByRole('table', { name: 'Episodes of season 1' })

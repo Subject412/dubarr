@@ -6,7 +6,6 @@ import { ArrActions } from '../../components/library/ArrActions'
 import { EligibilityBadge } from '../../components/library/EligibilityBadge'
 import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, api } from '../../lib/api'
-import { useArrConnections } from '../../lib/hooks'
 import {
   eligibilityLabel,
   OUTSIDE_ROOTS_LABEL,
@@ -28,9 +27,8 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 /**
  * One Sonarr series (#193). The id is Sonarr's own series id, which is what the
  * aggregate row and the rescan route address — there is no separate cache id on
- * a series row. "Open in Sonarr" links the connection's base URL plus the
- * series' mirrored titleSlug (`/series/:titleSlug`); a legacy row without one
- * falls back to the base URL.
+ * a series row. The action row is Rescan only: #343 removed "Open in Sonarr"
+ * and the detail page no longer reads the saved connection.
  *
  * A missing series is a 404 card, never a blank page.
  */
@@ -47,9 +45,6 @@ export function SonarrDetailPage() {
     retry: false,
     staleTime: 10_000,
   })
-  const connections = useArrConnections()
-  const baseUrl =
-    connections.data?.instances.find((instance) => instance.kind === 'sonarr')?.base_url ?? ''
 
   const back = (
     <Link to="/library/sonarr" className="text-sm text-accent-400 hover:text-accent-300">
@@ -131,14 +126,7 @@ export function SonarrDetailPage() {
           ]
             .filter(Boolean)
             .join(' · ')}
-          actions={
-            <ArrActions
-              kind="sonarr"
-              rescanId={data.id}
-              baseUrl={baseUrl}
-              titleSlug={data.title_slug}
-            />
-          }
+          actions={<ArrActions kind="sonarr" rescanId={data.id} />}
         />
       </div>
       <Card>

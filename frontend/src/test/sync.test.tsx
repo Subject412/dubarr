@@ -1009,7 +1009,7 @@ describe('sync studio', () => {
     const recorded = { ...ready, publish_requested_at: '2026-12-08T09:00:00Z' }
     const completed = makeJob({
       id: 50,
-      status: 'completed',
+      status: 'done',
       target_video_path: target,
       output_path: target,
     })
@@ -1070,7 +1070,7 @@ describe('sync studio', () => {
     // before the worker's claim; nothing claims a mux already happened.
     expect(await screen.findByText('Publishing…')).toBeInTheDocument()
 
-    await waitFor(() => expect(within(status).getByText('completed')).toBeInTheDocument(), {
+    await waitFor(() => expect(within(status).getByText('done')).toBeInTheDocument(), {
       timeout: 5_000,
     })
     // History keeps the manual row's output path; the detail names it too.
@@ -1170,7 +1170,7 @@ describe('sync studio', () => {
     expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull()
     unmount()
 
-    const done = makeJob({ id: 54, status: 'completed' })
+    const done = makeJob({ id: 54, status: 'done' })
     stubJobList([done])
     renderWithProviders(<SyncPage />, { route: '/sync' })
 

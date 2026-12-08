@@ -1102,7 +1102,10 @@ function JobInspector({
         {/* AbortPublish returns a failed manual publish to `ready_for_review`
             with the error recorded, so the retry is available and the reason
             must not vanish with the state change. */}
-        {manual && data.status === 'ready_for_review' && data.error_message && (
+        {manual &&
+          !publishing &&
+          data.status === 'ready_for_review' &&
+          data.error_message && (
           <Alert>
             <span data-testid="sync-publish-failure">
               Publish failed: {data.error_message}

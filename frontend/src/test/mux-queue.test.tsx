@@ -663,6 +663,37 @@ describe('Mux Queue actions', () => {
     expect(calls).toEqual(['POST /api/sync/jobs/14/mux'])
   })
 
+  it('hands a queued manual job to Publish once its analysis parks it ready', async () => {
+    const user = userEvent.setup()
+    // #341: Start analysis on a queued manual row is a request the worker
+    // consumes. When the analysis finishes and parks ready, the page's local
+    // `requested` marker is stale — the server cleared it for the park — so the
+    // row must show the Studio's Publish link, not a disabled "Requested".
+    const readyFor14 = queueItem({
+      id: 14,
+      state: 'ready_for_review',
+      manual: true,
+      can_start: false,
+      state_reason: 'Analysis is ready. Publish it from the Studio when you want it.',
+    })
+    const { fetchMock, calls } = muxFetch({
+      items: [manualQueuedItem],
+      onMutation: (url, items) =>
+        url.endsWith('/mux') ? items.map((item) => (item.id === 14 ? readyFor14 : item)) : items,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-14')
+    await user.click(within(row).getByRole('button', { name: 'Start analysis' }))
+
+    const parked = await screen.findByTestId('mux-row-14')
+    const link = await within(parked).findByRole('link', { name: 'Publish in Sync Studio' })
+    expect(link).toHaveAttribute('href', '/sync?job=14')
+    expect(within(parked).queryByRole('button', { name: 'Requested' })).toBeNull()
+    expect(calls).toEqual(['POST /api/sync/jobs/14/mux'])
+  })
+
   it('dismisses a failed job through the dismiss route and drops the row', async () => {
     const user = userEvent.setup()
     const { fetchMock, calls } = muxFetch({

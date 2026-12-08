@@ -180,9 +180,24 @@ function MuxQueueRow({
   }
 
   // One primary action by state, and its label always matches the click: a
-  // queued start is the whole run, a ready start is only the mux.
+  // queued start is the whole run, a ready start is only the mux. A manual
+  // ready row comes first because its mux is the Studio's Publish: the page's
+  // own `requested` marker can still name a start the server already consumed
+  // when the analysis parked the job, and that stale id must not hide Publish.
   let primary: ReactNode = null
-  if (startRequested) {
+  if (item.state === 'ready_for_review' && item.manual) {
+    // #341: a manual job's mux is the Studio's Publish, and the server refuses
+    // Start here. The row sends the operator to the one place that can do it.
+    primary = (
+      <Link
+        to={`/sync?job=${item.id}`}
+        data-testid={`mux-publish-${item.id}`}
+        className="text-sm font-medium text-accent-400 hover:underline"
+      >
+        Publish in Sync Studio
+      </Link>
+    )
+  } else if (startRequested) {
     primary = (
       <Button size="sm" disabled>
         Requested
@@ -199,18 +214,6 @@ function MuxQueueRow({
       <Button size="sm" disabled={starting} onClick={onStart}>
         {item.manual ? 'Start analysis' : 'Start sync'}
       </Button>
-    )
-  } else if (item.state === 'ready_for_review' && item.manual) {
-    // #341: a manual job's mux is the Studio's Publish, and the server refuses
-    // Start here. The row sends the operator to the one place that can do it.
-    primary = (
-      <Link
-        to={`/sync?job=${item.id}`}
-        data-testid={`mux-publish-${item.id}`}
-        className="text-sm font-medium text-accent-400 hover:underline"
-      >
-        Publish in Sync Studio
-      </Link>
     )
   } else if (item.state === 'ready_for_review' && item.can_start && item.hint_count === 0) {
     primary = (

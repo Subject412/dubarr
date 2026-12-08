@@ -1185,7 +1185,7 @@ export function SettingsPage() {
       <PageHeader
         title="Settings"
         description="Appliance configuration. Each card saves its own section (read-modify-write, so other sections are untouched)."
-        actions={
+        primaryAction={
           <Button variant="secondary" size="sm" onClick={() => void downloadExport()} disabled={exporting}>
             {exporting ? 'Exporting…' : 'Export JSON'}
           </Button>

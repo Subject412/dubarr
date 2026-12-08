@@ -431,7 +431,7 @@ export function ArrConnectionsPanel({
   return (
     <div className="space-y-4">
       {connections.error && <Alert>{arrErrorMessage(connections.error)}</Alert>}
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-4" data-testid="arr-connections-grid">
         {ARR_KINDS.map((kind) => (
           <ArrConnectionCard
             key={kind}

@@ -33,7 +33,14 @@ export function SetupPage() {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
+  // Server and 409 failures share the top alert; client validation belongs to
+  // the field that failed, so each message sits under its own input.
   const [adminError, setAdminError] = useState('')
+  const [adminFieldErrors, setAdminFieldErrors] = useState({
+    username: '',
+    password: '',
+    confirm: '',
+  })
 
   const [storage, setStorage] = useState<StoragePaths>(DEFAULT_SETTINGS['storage.paths'])
   const [storageError, setStorageError] = useState('')
@@ -83,19 +90,31 @@ export function SetupPage() {
     await saveSettings.mutateAsync({ [key]: value })
   }
 
+  const clearAdminFieldError = (field: keyof typeof adminFieldErrors) => {
+    setAdminFieldErrors((current) =>
+      current[field] === '' ? current : { ...current, [field]: '' },
+    )
+  }
+
   const submitAdmin = async (event: FormEvent) => {
     event.preventDefault()
     setAdminError('')
+    // Every submit starts from a clean slate, so a fixed field cannot keep an
+    // error from the previous attempt.
+    setAdminFieldErrors({ username: '', password: '', confirm: '' })
     if (username.trim() === '') {
-      setAdminError('Username is required.')
+      setAdminFieldErrors((current) => ({ ...current, username: 'Username is required.' }))
       return
     }
     if (password.length < 8) {
-      setAdminError('Password must be at least 8 characters.')
+      setAdminFieldErrors((current) => ({
+        ...current,
+        password: 'Password must be at least 8 characters.',
+      }))
       return
     }
     if (password !== confirm) {
-      setAdminError('Passwords do not match.')
+      setAdminFieldErrors((current) => ({ ...current, confirm: 'Passwords do not match.' }))
       return
     }
     try {
@@ -228,30 +247,44 @@ export function SetupPage() {
                   </Link>
                 </p>
               )}
-              <Field label="Username" htmlFor="setup-username">
+              <Field label="Username" htmlFor="setup-username" error={adminFieldErrors.username}>
                 <Input
                   id="setup-username"
                   autoComplete="username"
                   value={username}
-                  onChange={(event) => setUsername(event.target.value)}
+                  onChange={(event) => {
+                    setUsername(event.target.value)
+                    clearAdminFieldError('username')
+                  }}
                 />
               </Field>
-              <Field label="Password" hint="Minimum 8 characters." htmlFor="setup-password">
+              <Field
+                label="Password"
+                hint="Minimum 8 characters."
+                htmlFor="setup-password"
+                error={adminFieldErrors.password}
+              >
                 <Input
                   id="setup-password"
                   type="password"
                   autoComplete="new-password"
                   value={password}
-                  onChange={(event) => setPassword(event.target.value)}
+                  onChange={(event) => {
+                    setPassword(event.target.value)
+                    clearAdminFieldError('password')
+                  }}
                 />
               </Field>
-              <Field label="Confirm password" htmlFor="setup-confirm">
+              <Field label="Confirm password" htmlFor="setup-confirm" error={adminFieldErrors.confirm}>
                 <Input
                   id="setup-confirm"
                   type="password"
                   autoComplete="new-password"
                   value={confirm}
-                  onChange={(event) => setConfirm(event.target.value)}
+                  onChange={(event) => {
+                    setConfirm(event.target.value)
+                    clearAdminFieldError('confirm')
+                  }}
                 />
               </Field>
               <div className="flex justify-end">

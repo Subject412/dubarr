@@ -1612,6 +1612,17 @@ export type SyncJob = {
   target_library_cache_id: number
   target_video_path?: string
   target_lang_iso2?: string
+  /** The language name the mux writes ("Polish"); empty when the tag has none. */
+  target_language_name?: string
+  /**
+   * The media identity the job dubs, so the Studio labels a row without a
+   * second call. Season/Episode are absent for a movie.
+   */
+  media_title?: string
+  media_year?: number
+  media_type?: string
+  season?: number | null
+  episode?: number | null
   /** Where mux published the file (Target, or the separate-mode deliverable). */
   output_path?: string
   sync_method?: string
@@ -1642,12 +1653,24 @@ export type SyncJob = {
   force_ignore_tag_filter?: boolean
   /** The import_queue row whose approval created this job; 0/absent for a Studio job. */
   origin_queue_id?: number
+  /**
+   * The durable start marker (`mux_requested_at`): true when a click asked
+   * this job to start, whether the whole sync (queued) or the mux
+   * (ready_for_review). It survives a reload.
+   */
+  requested?: boolean
   created_at?: string
   updated_at?: string
 }
 
 export type SyncJobsResponse = {
   items: SyncJob[]
+  /**
+   * The true active count for `?active=1`: the server caps `items` at `limit`
+   * and reports the real total here, so the header badge never mistakes the
+   * page size for the number of live jobs.
+   */
+  total?: number
 }
 
 /**
@@ -1924,6 +1947,15 @@ export type HistoryQuery = {
 export type CreateSyncJobBody = {
   vault_track_id: number
   target_library_cache_id: number
+}
+
+/** The list read: one public status, or the capped active set (#339). */
+export type SyncJobsQuery = {
+  status?: SyncJobStatus
+  /** `active=1`: non-terminal jobs only, newest first. */
+  active?: boolean
+  /** The server cap for the active list; ignored without `active`. */
+  limit?: number
 }
 
 /** Masked API token as returned by GET /api/auth/tokens (never the plaintext). */
@@ -2231,10 +2263,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plan_id: planId, plan_hash: planHash, confirm: true }),
     }),
-  syncJobs: (status?: SyncJobStatus) =>
-    request<SyncJobsResponse>(
-      `/api/sync/jobs${status ? `?status=${encodeURIComponent(status)}` : ''}`,
-    ),
+  syncJobs: (query: SyncJobStatus | SyncJobsQuery = {}) => {
+    const options: SyncJobsQuery = typeof query === 'string' ? { status: query } : query
+    const params = new URLSearchParams()
+    if (options.status) params.set('status', options.status)
+    if (options.active) {
+      params.set('active', '1')
+      if (options.limit != null) params.set('limit', String(options.limit))
+    }
+    const qs = params.toString()
+    return request<SyncJobsResponse>(`/api/sync/jobs${qs ? `?${qs}` : ''}`)
+  },
   syncJob: (id: number) => request<SyncJob>(`/api/sync/jobs/${id}`),
   /** The Mux Queue: the five live states plus undismissed failed rows, oldest first. */
   muxQueue: () => request<MuxQueueResponse>('/api/sync/queue'),

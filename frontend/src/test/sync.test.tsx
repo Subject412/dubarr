@@ -6,6 +6,17 @@ import type { SyncJob, SyncReport } from '../lib/api'
 import { SyncPage } from '../pages/Sync'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
+/** The Studio's list read, with or without `?active=1&limit=5`. */
+function isJobListRequest(url: string): boolean {
+  return url.split('?')[0].endsWith('/api/sync/jobs')
+}
+
+/** Open the inspector's Advanced disclosure; its body mounts on demand. */
+async function openAdvanced() {
+  const user = userEvent.setup()
+  await user.click(await screen.findByTestId('sync-advanced-toggle'))
+}
+
 function makeReport(overrides: Partial<SyncReport> = {}): SyncReport {
   return {
     verdict: 'ok',
@@ -33,6 +44,10 @@ function makeJob(overrides: Partial<SyncJob> = {}): SyncJob {
     target_library_cache_id: 7,
     target_video_path: '/media/Shrek (2001) [Remux].mkv',
     target_lang_iso2: 'pl',
+    target_language_name: 'Polish',
+    media_title: 'Shrek',
+    media_year: 2001,
+    media_type: 'movie',
     calculated_offset_ms: 120,
     report: makeReport(),
     created_at: '2026-11-22T10:00:00Z',
@@ -45,7 +60,7 @@ function stubJob(job: SyncJob) {
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
-      if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+      if (isJobListRequest(url)) return jsonResponse({ items: [job] })
       if (url.endsWith(`/api/sync/jobs/${job.id}`)) return jsonResponse(job)
       return jsonResponse({ error: 'unexpected' }, 404)
     }),
@@ -75,14 +90,25 @@ const vaultItems = [
 const libraryItems = [{ id: 7, title: 'Shrek', year: 2001, media_type: 'movie', original_language_iso2: 'en' }]
 
 describe('sync studio', () => {
-  it('lists jobs newest first with status badges', async () => {
-    const older = makeJob({ id: 1, status: 'done', created_at: '2026-11-22T08:00:00Z' })
-    const newer = makeJob({ id: 2, status: 'failed', report: undefined, error_message: 'no anchor', created_at: '2026-11-22T11:00:00Z' })
+  it('lists active jobs newest first with state and verdict', async () => {
+    const older = makeJob({
+      id: 1,
+      status: 'held',
+      report: undefined,
+      held_reason: 'waiting_for_tags',
+      created_at: '2026-11-22T08:00:00Z',
+    })
+    const newer = makeJob({
+      id: 2,
+      status: 'queued',
+      report: undefined,
+      created_at: '2026-11-22T11:00:00Z',
+    })
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [newer, older] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [newer, older], total: 2 })
         if (url.endsWith('/api/sync/jobs/2')) return jsonResponse(newer)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
@@ -95,8 +121,11 @@ describe('sync studio', () => {
       'sync-job-row-2',
       'sync-job-row-1',
     ])
-    expect(within(rows[0]).getByText('failed')).toBeInTheDocument()
-    expect(within(rows[1]).getByText('done')).toBeInTheDocument()
+    expect(within(rows[0]).getByText('queued')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('waiting')).toBeInTheDocument()
+    // The row names the media, not a release path.
+    expect(within(rows[0]).getByText('Shrek (2001)')).toBeInTheDocument()
+    expect(within(rows[0]).queryByText(/\/media\//)).toBeNull()
   })
 
   it('shows the unreliable verdict variant in the list and detail', async () => {
@@ -108,7 +137,7 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/3')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
@@ -119,6 +148,7 @@ describe('sync studio', () => {
     expect(within(row).getByText('unreliable')).toBeInTheDocument()
     const detail = await screen.findByTestId('verdict-badge')
     expect(within(detail).getByText('unreliable')).toBeInTheDocument()
+    await openAdvanced()
     expect(screen.getByText('classification: unreliable')).toBeInTheDocument()
     expect(screen.getByText('400 ms')).toBeInTheDocument()
   })
@@ -130,10 +160,10 @@ describe('sync studio', () => {
       const url = String(input)
       if (url.endsWith('/api/vault')) return jsonResponse({ items: vaultItems })
       if (url.includes('/api/imports/search-library')) return jsonResponse({ items: libraryItems })
-      if (url.endsWith('/api/sync/jobs') && isMethod(init, 'POST')) {
+      if (isJobListRequest(url) && isMethod(init, 'POST')) {
         return jsonResponse(created, 201)
       }
-      if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [] })
+      if (isJobListRequest(url)) return jsonResponse({ items: [] })
       if (url.endsWith('/api/sync/jobs/9')) return jsonResponse(created)
       return jsonResponse({ error: 'unexpected' }, 404)
     })
@@ -151,7 +181,7 @@ describe('sync studio', () => {
 
     await waitFor(() => {
       const post = fetchMock.mock.calls.find(
-        ([input, init]) => String(input).endsWith('/api/sync/jobs') && isMethod(init, 'POST'),
+        ([input, init]) => isJobListRequest(String(input)) && isMethod(init, 'POST'),
       )
       expect(post).toBeTruthy()
       expect(JSON.parse(String(post?.[1]?.body))).toEqual({
@@ -184,7 +214,7 @@ describe('sync studio', () => {
           new URL(url, 'http://localhost').searchParams.get('include_specials') === '1'
         return jsonResponse({ items: includeSpecials ? [s01e01, s01e02, s00e07] : [] })
       }
-      if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [] })
+      if (isJobListRequest(url)) return jsonResponse({ items: [] })
       return jsonResponse({ error: 'unexpected' }, 404)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -229,7 +259,7 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [running] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [running] })
         if (url.endsWith('/api/sync/jobs/5')) {
           detailCalls += 1
           return jsonResponse(detailCalls === 1 ? running : done)
@@ -255,7 +285,7 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/6')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
@@ -265,6 +295,7 @@ describe('sync studio', () => {
     expect(await screen.findByTestId('checkpoint-chart')).toBeInTheDocument()
     expect(screen.getAllByTestId(/^checkpoint-dot-/)).toHaveLength(5)
     expect(screen.getAllByTestId(/^checkpoint-quality-/)).toHaveLength(5)
+    await openAdvanced()
     expect(screen.getAllByTestId(/^checkpoint-row-/)).toHaveLength(5)
   })
 
@@ -274,10 +305,10 @@ describe('sync studio', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/sync/jobs/4')) return jsonResponse(failed)
-      if (url.endsWith('/api/sync/jobs') && isMethod(init, 'POST')) {
+      if (isJobListRequest(url) && isMethod(init, 'POST')) {
         return jsonResponse(makeJob({ id: 8, status: 'queued', report: undefined }), 201)
       }
-      if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [failed] })
+      if (isJobListRequest(url)) return jsonResponse({ items: [failed] })
       if (url.endsWith('/api/sync/jobs/8')) {
         return jsonResponse(makeJob({ id: 8, status: 'queued', report: undefined }))
       }
@@ -289,7 +320,7 @@ describe('sync studio', () => {
     await user.click(await screen.findByRole('button', { name: 'Re-run' }))
     await waitFor(() => {
       const post = fetchMock.mock.calls.find(
-        ([input, init]) => String(input).endsWith('/api/sync/jobs') && isMethod(init, 'POST'),
+        ([input, init]) => isJobListRequest(String(input)) && isMethod(init, 'POST'),
       )
       expect(JSON.parse(String(post?.[1]?.body))).toEqual({
         vault_track_id: 11,
@@ -305,7 +336,7 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/12')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
@@ -313,13 +344,17 @@ describe('sync studio', () => {
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
     const row = await screen.findByTestId('sync-job-row-12')
+    // The path is one disclosure away: a closed row cannot leak a release path.
+    expect(within(row).queryByText(/\/output\//)).toBeNull()
+    expect(within(row).queryByTestId('sync-job-output-12')).toBeNull()
+    const user = userEvent.setup()
+    await user.click(within(row).getByTestId('sync-job-paths-12-toggle'))
     const rowOutput = within(row).getByTestId('sync-job-output-12')
-    expect(rowOutput).toHaveTextContent(`Published path ${outputPath}`)
-    // The untouched target is still visible, but only as the secondary line.
-    expect(within(row).getByText(/^Target: \/media\/Shrek/)).toBeInTheDocument()
+    expect(rowOutput).toHaveTextContent(outputPath)
 
+    await openAdvanced()
     const detailOutput = await screen.findByTestId('sync-detail-output')
-    expect(detailOutput).toHaveTextContent(`Published path: ${outputPath}`)
+    expect(detailOutput).toHaveTextContent(outputPath)
     expect(screen.getByTestId('sync-detail-target')).toHaveTextContent(
       '/media/Shrek (2001) [Remux].mkv',
     )
@@ -331,7 +366,7 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/13')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
@@ -339,9 +374,13 @@ describe('sync studio', () => {
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
     const row = await screen.findByTestId('sync-job-row-13')
+    expect(within(row).queryByText('/media/Shrek (2001) [Remux].mkv')).toBeNull()
+    const user = userEvent.setup()
+    await user.click(within(row).getByTestId('sync-job-paths-13-toggle'))
     expect(within(row).getByText('/media/Shrek (2001) [Remux].mkv')).toBeInTheDocument()
-    expect(within(row).queryByText(/Published path/)).toBeNull()
+    expect(within(row).queryByTestId('sync-job-output-13')).toBeNull()
 
+    await openAdvanced()
     const detailTarget = await screen.findByTestId('sync-detail-target')
     expect(detailTarget).toHaveTextContent('/media/Shrek (2001) [Remux].mkv')
     expect(screen.queryByTestId('sync-detail-output')).toBeNull()
@@ -357,13 +396,14 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/14')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
     )
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const analysis = await screen.findByTestId('sync-detail-analysis')
     expect(analysis).toHaveTextContent('full (fallback: 2-suspect-windows)')
   })
@@ -376,13 +416,14 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/15')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
     )
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const analysis = await screen.findByTestId('sync-detail-analysis')
     expect(analysis).toHaveTextContent('—')
     expect(analysis).not.toHaveTextContent('full')
@@ -413,13 +454,14 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/16')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
     )
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const rows = await screen.findAllByTestId(/^checkpoint-row-/)
     expect(rows).toHaveLength(5)
     expect(within(rows[0].closest('table') as HTMLTableElement).getByText('Match z')).toBeInTheDocument()
@@ -521,13 +563,14 @@ describe('sync studio', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: [job] })
+        if (isJobListRequest(url)) return jsonResponse({ items: [job] })
         if (url.endsWith('/api/sync/jobs/17')) return jsonResponse(job)
         return jsonResponse({ error: 'unexpected' }, 404)
       }),
     )
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const rows = await screen.findAllByTestId(/^checkpoint-row-/)
     expect(rows).toHaveLength(3)
     expect(within(rows[0].closest('table') as HTMLTableElement).getByText('Match z')).toBeInTheDocument()
@@ -573,10 +616,8 @@ describe('sync studio', () => {
     // tempo factor, because the encode already stretched the timeline.
     expect(screen.getByText('applied offset: -355 ms')).toBeInTheDocument()
 
-    const row = await screen.findByTestId('sync-job-row-21')
-    expect(within(row).getByTestId('sync-job-application-21')).toHaveTextContent(
-      're-encoded (tempo 0.95904)',
-    )
+    const application = await screen.findByTestId('sync-application')
+    expect(application).toHaveTextContent('re-encoded (tempo 0.95904)')
   })
 
   it('renders an em-dash trend block for a report stored without a fit', async () => {
@@ -720,6 +761,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const rows = await screen.findAllByTestId(/^checkpoint-row-/)
     expect(within(rows[0]).getByText('27.5')).toBeInTheDocument()
     expect(within(rows[1]).getByText('24.2')).toBeInTheDocument()
@@ -743,6 +785,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const rows = await screen.findAllByTestId(/^checkpoint-row-/)
     expect(within(rows[0].closest('table') as HTMLTableElement).getByText('Method')).toBeInTheDocument()
     expect(screen.getByTestId('checkpoint-method-0')).toHaveTextContent('Waveform')
@@ -783,6 +826,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const row = await screen.findByTestId('checkpoint-row-0')
     expect(within(row).getByTestId('checkpoint-method-0')).toHaveTextContent('MFCC')
     // Collapsed until asked: the row stays one line on the happy path.
@@ -817,6 +861,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const summary = await screen.findByTestId('sync-strategy-summary')
     expect(summary).toHaveTextContent('Balanced')
     expect(summary).toHaveTextContent('Waveform always')
@@ -840,6 +885,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const summary = await screen.findByTestId('sync-strategy-summary')
     const text = summary.textContent ?? ''
     expect(summary).toHaveTextContent('Custom')
@@ -864,6 +910,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const notes = await screen.findByTestId('sync-strategy-notes')
     expect(notes).toHaveTextContent('mfcc is configured but this build has no engine for it')
     expect(within(notes).getAllByRole('listitem')).toHaveLength(1)
@@ -889,6 +936,7 @@ describe('sync studio', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const rows = await screen.findAllByTestId(/^checkpoint-row-/)
     expect(rows).toHaveLength(3)
     const table = rows[0].closest('table') as HTMLTableElement
@@ -922,10 +970,10 @@ describe('sync studio', () => {
     expect(screen.getByRole('button', { name: 'More actions' })).toBeInTheDocument()
   })
 
-  it('shows a ready_for_review job as Ready to mux, never as running', async () => {
+  it('shows an automatic ready_for_review job as Ready to mux, never as running', async () => {
     // #200: the job waits in the Mux Queue, so the Studio may not dress it up
     // as work in flight; the badge says what it is ready for.
-    const job = makeJob({ id: 38, status: 'ready_for_review', report: undefined })
+    const job = makeJob({ id: 38, status: 'ready_for_review', report: undefined, origin_queue_id: 9 })
     stubJobList([job])
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
@@ -934,6 +982,19 @@ describe('sync studio', () => {
     expect(within(row).queryByText('running')).toBeNull()
     expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to mux')
     expect(screen.queryByRole('link', { name: /Mux Queue/ })).toBeNull()
+  })
+
+  it('shows a manual ready job as Ready to publish', async () => {
+    // #341: a Studio job is never muxed by the worker, so a ready row does not
+    // point at the Mux Queue — it waits for the operator's Publish.
+    const job = makeJob({ id: 43, status: 'ready_for_review', report: undefined })
+    stubJobList([job])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-43')
+    expect(within(row).getByText('Ready to publish')).toBeInTheDocument()
+    expect(within(row).queryByText('Ready to mux')).toBeNull()
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to publish')
   })
 
   it('shows a needs_review job as Needs a hand, never as failed', async () => {
@@ -974,18 +1035,19 @@ describe('sync studio', () => {
     expect(await screen.findByRole('button', { name: 'Re-run' })).toBeInTheDocument()
     expect(screen.getByTestId('checkpoint-chart')).toBeInTheDocument()
     expect(screen.getByTestId('verdict-badge')).toBeInTheDocument()
+    await openAdvanced()
     expect(screen.getAllByTestId(/^checkpoint-row-/)).toHaveLength(5)
   })
 })
 
 describe('Sync Studio frame (#337)', () => {
-  it('shows the job count, Refresh as the primary action and Open Mux Queue in the menu', async () => {
+  it('shows the active count, Refresh as the primary action and Open Mux Queue in the menu', async () => {
     const user = userEvent.setup()
     stubJobList([makeJob({ id: 60 })])
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
     const heading = await screen.findByRole('heading', { name: 'Sync Studio' })
-    const status = await screen.findByText('1 jobs')
+    const status = await screen.findByText('1 active')
     expect(status).toHaveAttribute('data-tone', 'accent')
     // The count belongs to the title cluster, not the right-hand actions.
     expect(heading.parentElement).toContainElement(status)
@@ -1008,7 +1070,7 @@ describe('Sync Studio frame (#337)', () => {
     stubJobList([])
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
-    expect(await screen.findByText('0 jobs')).toHaveAttribute('data-tone', 'neutral')
+    expect(await screen.findByText('0 active')).toHaveAttribute('data-tone', 'neutral')
   })
 
   it('navigates to the Mux Queue from the one menu item', async () => {
@@ -1029,6 +1091,158 @@ describe('Sync Studio frame (#337)', () => {
     await user.click(screen.getByRole('button', { name: 'More actions' }))
     await user.click(await screen.findByRole('menuitem', { name: 'Open Mux Queue' }))
     expect(screen.getByTestId('location')).toHaveTextContent('/mux')
+  })
+})
+
+describe('slim Studio (#339)', () => {
+  it('badges the true active count and lists five rows with a remainder', async () => {
+    const jobs = Array.from({ length: 5 }, (_, index) =>
+      makeJob({ id: 100 + index, status: 'queued', report: undefined }),
+    )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (isJobListRequest(url)) return jsonResponse({ items: jobs, total: 8 })
+        const detail = jobs.find((job) => url.endsWith(`/api/sync/jobs/${job.id}`))
+        if (detail) return jsonResponse(detail)
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByText('8 active')).toBeInTheDocument()
+    const list = await screen.findByTestId('sync-job-list')
+    expect(within(list).getAllByTestId(/^sync-job-row-/)).toHaveLength(5)
+    const more = await screen.findByTestId('sync-more-active')
+    expect(more).toHaveTextContent('3 more active')
+    expect(within(more).getByRole('link', { name: 'History' })).toHaveAttribute(
+      'href',
+      '/history?source=manual',
+    )
+  })
+
+  it('reads compact by default and reveals the report behind Advanced', async () => {
+    const user = userEvent.setup()
+    stubJob(makeJob({ id: 110 }))
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    // The headline is there without opening anything…
+    expect(await screen.findByTestId('verdict-badge')).toBeInTheDocument()
+    expect(screen.getByTestId('checkpoint-chart')).toBeInTheDocument()
+    // …while the report's own record is not mounted yet.
+    expect(screen.queryByTestId(/^checkpoint-row-/)).toBeNull()
+    expect(screen.queryByText('classification: stable')).toBeNull()
+
+    await user.click(screen.getByTestId('sync-advanced-toggle'))
+    expect(await screen.findByText('classification: stable')).toBeInTheDocument()
+    expect(screen.getAllByTestId(/^checkpoint-row-/)).toHaveLength(5)
+
+    await user.click(screen.getByTestId('sync-advanced-toggle'))
+    await waitFor(() => expect(screen.queryByTestId(/^checkpoint-row-/)).toBeNull())
+  })
+
+  it('starts a queued Studio job in Manual mode without the Mux Queue', async () => {
+    const user = userEvent.setup()
+    const queued = makeJob({ id: 111, status: 'queued', report: undefined })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/sync/jobs/111/mux') && isMethod(init, 'POST')) {
+        return jsonResponse({ id: 111, requested: true })
+      }
+      if (url.endsWith('/api/sync/jobs/111')) return jsonResponse(queued)
+      if (isJobListRequest(url)) return jsonResponse({ items: [queued], total: 1 })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-111')
+    await user.click(within(row).getByRole('button', { name: 'Start' }))
+
+    await waitFor(() => {
+      const post = fetchMock.mock.calls.find(
+        ([input, init]) =>
+          String(input).endsWith('/api/sync/jobs/111/mux') && isMethod(init, 'POST'),
+      )
+      expect(post).toBeTruthy()
+    })
+    // The click is remembered until the server's `requested` flag arrives.
+    expect(await within(row).findByText('Requested')).toBeInTheDocument()
+    // Nothing about a queued start goes through the queue's `/mux` from elsewhere.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/sync/queue'))).toBe(
+      false,
+    )
+  })
+
+  it('opens the bench in P4’s drawer from a needs_review row', async () => {
+    const user = userEvent.setup()
+    const job = makeJob({ id: 40, status: 'needs_review', report: undefined })
+    const queueItem = {
+      id: 40,
+      state: 'needs_review',
+      media_title: 'Shrek',
+      media_year: 2001,
+      media_type: 'movie',
+      target_filename: 'Shrek (2001).mkv',
+      target_path: '/media/Shrek (2001).mkv',
+      language: 'pl',
+      language_name: 'Polish',
+      calculated_offset_ms: 120,
+      verdict: 'unreliable',
+      precision_ms: 0.125,
+      state_reason: 'the engine is not confident',
+      can_start: false,
+      can_dismiss: false,
+      can_hint: true,
+      can_cancel: true,
+      anchor_film_time_ms: 900000,
+      hint_count: 0,
+      requested: false,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/sync/queue')) return jsonResponse({ items: [queueItem] })
+        if (url.includes('/api/sync/jobs/40/preview')) {
+          return jsonResponse({ state: 'generating' }, 202)
+        }
+        if (url.endsWith('/api/sync/jobs/40/hints')) return jsonResponse({ items: [] })
+        if (url.endsWith('/api/sync/jobs/40')) return jsonResponse(job)
+        if (isJobListRequest(url)) return jsonResponse({ items: [job], total: 1 })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-40')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Shrek (2001) · job #40')).toBeInTheDocument()
+    expect(await within(dialog).findByTestId('sync-bench-40')).toBeInTheDocument()
+  })
+
+  it('opens a finished job from ?job= and links it to History', async () => {
+    const finished = makeJob({ id: 42, status: 'done' })
+    const active = makeJob({ id: 43, status: 'held', report: undefined, held_reason: 'missing_target' })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/sync/jobs/42')) return jsonResponse(finished)
+        if (isJobListRequest(url)) return jsonResponse({ items: [active], total: 1 })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync?job=42' })
+
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('done')
+    const history = await screen.findByTestId('sync-detail-history')
+    expect(history).toHaveAttribute('href', '/history?source=manual')
+    // The finished job is not in the active list; it is only the detail.
+    expect(screen.queryByTestId('sync-job-row-42')).toBeNull()
   })
 })
 
@@ -1091,6 +1305,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const section = await screen.findByTestId('sync-piecewise')
     expect(within(section).getByText('Start')).toBeInTheDocument()
     expect(within(section).getByText('End')).toBeInTheDocument()
@@ -1114,11 +1329,9 @@ describe('piecewise report (#84)', () => {
     expect(join).toHaveTextContent('1800.0 s ± 22.5 s')
     expect(join).toHaveTextContent('+2500 ms')
 
-    // The job line says what was done to the dub copy.
-    const row = await screen.findByTestId('sync-job-row-40')
-    expect(within(row).getByTestId('sync-job-application-40')).toHaveTextContent(
-      're-encoded (piecewise, 2 segments)',
-    )
+    // The job line says what was done to the dub copy, in the inspector.
+    const application = await screen.findByTestId('sync-application')
+    expect(application).toHaveTextContent('re-encoded (piecewise, 2 segments)')
 
     // One dashed marker at the accepted join: 1800 s of a 3600 s film is 50%,
     // which is the chart's own x scale (LEFT 56 + half of the 564 plot width).
@@ -1217,6 +1430,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const section = await screen.findByTestId('sync-piecewise')
     const rows = within(section).getAllByTestId(/^piecewise-row-/)
     expect(rows).toHaveLength(2)
@@ -1260,6 +1474,7 @@ describe('piecewise report (#84)', () => {
 
     expect(await screen.findByTestId('verdict-badge')).toHaveTextContent('out of range')
 
+    await openAdvanced()
     const section = await screen.findByTestId('sync-piecewise')
     expect(within(section).getAllByTestId(/^piecewise-row-/)).toHaveLength(2)
     expect(within(section).getByTestId('piecewise-analysis-only')).toHaveTextContent(
@@ -1299,6 +1514,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     expect(await screen.findByTestId('piecewise-count')).toHaveTextContent(
       'The dub was cut into 2 segments and rejoined in one pass',
     )
@@ -1335,6 +1551,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     const tail = await screen.findByTestId('piecewise-tail-silence')
     expect(tail).toHaveTextContent(
       'The dub ends 12 s before the film, so the last 12 s of the film has no dub audio.',
@@ -1372,6 +1589,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     expect(await screen.findByTestId('piecewise-tail-silence')).toHaveTextContent(
       'The dub ends 12.5 s before the film, so the last 12.5 s of the film has no dub audio.',
     )
@@ -1405,6 +1623,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     expect(await screen.findByTestId('piecewise-count')).toBeInTheDocument()
     expect(screen.queryByTestId('piecewise-tail-silence')).toBeNull()
   })
@@ -1429,6 +1648,7 @@ describe('piecewise report (#84)', () => {
     stubJob(job)
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
+    await openAdvanced()
     expect(await screen.findByTestId('piecewise-analysis-only')).toBeInTheDocument()
     expect(screen.queryByTestId('piecewise-tail-silence')).toBeNull()
   })
@@ -1451,19 +1671,16 @@ function heldJob(overrides: Partial<SyncJob> = {}): SyncJob {
 }
 
 /**
- * Serves the job list (all, or `?status=held`) and any detail for a job this
- * stub knows. The filter branch is what proves the page asks the server rather
- * than hunting through a full list.
+ * Serves the active list and any detail for a job this stub knows. The list
+ * branch answers the active read (`?active=1&limit=5`); there is no status
+ * filter read any more, the page has no Held tab.
  */
 function stubJobList(jobs: SyncJob[]) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input)
     const detail = jobs.find((job) => url.endsWith(`/api/sync/jobs/${job.id}`))
     if (detail) return jsonResponse(detail)
-    if (url.endsWith('/api/sync/jobs?status=held')) {
-      return jsonResponse({ items: jobs.filter((job) => job.status === 'held') })
-    }
-    if (url.endsWith('/api/sync/jobs')) return jsonResponse({ items: jobs })
+    if (isJobListRequest(url)) return jsonResponse({ items: jobs, total: jobs.length })
     return jsonResponse({ error: 'unexpected' }, 404)
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -1501,27 +1718,16 @@ describe('held jobs (#48)', () => {
     expect(reason).not.toHaveTextContent(/tags/i)
   })
 
-  it('filters the list to waiting jobs and asks the server for them', async () => {
-    const user = userEvent.setup()
-    const done = makeJob({ id: 60, status: 'done' })
-    const fetchMock = stubJobList([done, heldJob({ id: 61 })])
+  it('keeps a waiting job in the active list and offers no Held tab', async () => {
+    const fetchMock = stubJobList([heldJob({ id: 61 })])
     renderWithProviders(<SyncPage />, { route: '/sync' })
 
-    await screen.findByTestId('sync-job-row-60')
-    await user.click(screen.getByRole('tab', { name: 'Waiting' }))
-
-    await waitFor(() => {
-      expect(
-        fetchMock.mock.calls.some(([url]) => String(url).includes('/api/sync/jobs?status=held')),
-      ).toBe(true)
-    })
-
-    const list = await screen.findByTestId('sync-job-list')
-    const rows = within(list).getAllByTestId(/^sync-job-row-/)
-    expect(rows.map((row) => row.getAttribute('data-testid'))).toEqual(['sync-job-row-61'])
-    // A finished job must never appear under the waiting filter, even if a
-    // server answered the filter with the full list.
-    expect(within(list).queryByTestId('sync-job-row-60')).toBeNull()
+    await screen.findByTestId('sync-job-row-61')
+    // The filter tabs are gone: a held job is active, with its reason inline.
+    expect(screen.queryByRole('tab', { name: /waiting|held/i })).toBeNull()
+    expect(screen.getByRole('tab', { name: 'Jobs' })).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('active=1'))).toBe(true)
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('status=held'))).toBe(false)
   })
 
   it('marks a job that skipped the tag gate as forced', async () => {

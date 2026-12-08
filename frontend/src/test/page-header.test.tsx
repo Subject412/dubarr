@@ -86,25 +86,6 @@ describe('PageHeader', () => {
     )
   })
 
-  it('prefers primaryAction over the transitional actions alias', () => {
-    render(
-      <PageHeader
-        title="Tokens"
-        actions={<button type="button">Old action</button>}
-        primaryAction={<button type="button">New action</button>}
-      />,
-    )
-
-    expect(screen.getByRole('button', { name: 'New action' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Old action' })).not.toBeInTheDocument()
-  })
-
-  it('still renders the transitional actions alias when primaryAction is absent', () => {
-    render(<PageHeader title="Tokens" actions={<button type="button">Legacy</button>} />)
-
-    expect(screen.getByRole('button', { name: 'Legacy' })).toBeInTheDocument()
-  })
-
   it('renders no menu trigger and no cluster for an empty menu', () => {
     const { container } = render(
       <PageHeader title="Logs" menu={{ label: 'More actions', items: [] }} />,

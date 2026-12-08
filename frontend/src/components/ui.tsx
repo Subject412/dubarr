@@ -382,8 +382,6 @@ export type PageHeaderProps = {
   primaryAction?: ReactNode
   /** The `…` menu. Renders nothing when items is empty. */
   menu?: MenuProps
-  /** @deprecated transitional alias for primaryAction; removed in U14. */
-  actions?: ReactNode
 }
 
 /** A slot is present only when it actually renders something. */
@@ -398,11 +396,9 @@ export function PageHeader({
   mode,
   primaryAction,
   menu,
-  actions,
 }: PageHeaderProps) {
-  const action = isPresent(primaryAction) ? primaryAction : actions
   const hasMenu = menu != null && menu.items.length > 0
-  const hasRightCluster = isPresent(mode) || isPresent(action) || hasMenu
+  const hasRightCluster = isPresent(mode) || isPresent(primaryAction) || hasMenu
 
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
@@ -416,7 +412,7 @@ export function PageHeader({
       {hasRightCluster && (
         <div className="flex items-center gap-2">
           {mode}
-          {action}
+          {primaryAction}
           {hasMenu && <Menu {...menu} />}
         </div>
       )}

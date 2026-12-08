@@ -5,7 +5,7 @@ import { DEFAULT_SETTINGS } from '../lib/defaults'
 import { settingsSectionId, type SettingsSectionKey } from '../lib/settings-sections'
 import { PRESET_LABELS, PRESET_NAMES, PRESET_PIECEWISE, PRESET_POSITIONS_PCT } from '../lib/strategy'
 import { SettingsPage } from '../pages/Settings'
-import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+import { isMethod, jsonResponse, renderWithProviders, sectionSaveButton } from '../test/helpers'
 
 /**
  * `analyze.DefaultPiecewisePolicy()` (#84), field for field: the legacy reading
@@ -159,7 +159,7 @@ describe('matching techniques settings (#82)', () => {
     await openPage()
 
     const card = strategyCard()
-    expect(within(card).getByRole('button', { name: 'Save Matching techniques' })).toBeInTheDocument()
+    expect(sectionSaveButton('Matching techniques', card)).toBeInTheDocument()
     expect(within(card).getByLabelText('Step 1 method')).toHaveValue('waveform')
     expect(within(card).getByLabelText('Step 1 when it runs')).toHaveValue('always')
     expect(within(card).getByRole('switch', { name: 'Step 1 enabled' })).toHaveAttribute(
@@ -261,7 +261,7 @@ describe('matching techniques settings (#82)', () => {
     )
 
     await user.click(screen.getByLabelText('Save Matching techniques'))
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
 
     await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(2))
     const strategy = savedSection<{ preset: string; techniques: unknown[] }>(
@@ -292,7 +292,7 @@ describe('matching techniques settings (#82)', () => {
     )
 
     await user.click(screen.getByLabelText('Save Matching techniques'))
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
 
     await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(2))
     const defaults = savedSection<{ checkpoint_positions_pct: number[] }>(fetchMock, 'sync.defaults')
@@ -347,7 +347,7 @@ describe('matching techniques settings (#82)', () => {
     await openPage()
 
     await user.click(within(strategyCard()).getByRole('button', { name: 'Fast' }))
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
     await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(1))
 
     // The other card's Save is the same user action, so it writes the pair too:
@@ -447,7 +447,7 @@ describe('matching techniques settings (#82)', () => {
 
     expect(within(card).getByRole('status')).toHaveTextContent(/at least one step/i)
     expect(within(card).getByLabelText('Step 1 method')).toBeInTheDocument()
-    expect(screen.getByLabelText('Save Matching techniques')).toBeInTheDocument()
+    expect(sectionSaveButton('Matching techniques')).toBeInTheDocument()
   })
 
   it('adds a switched-off second-opinion step when asked', async () => {
@@ -819,7 +819,7 @@ describe('checkpoint positions are set by presets, not typed (U09)', () => {
     expect(note).toHaveTextContent(/Matching techniques/i)
 
     // And it is still what gets saved: removal neither zeroes nor defaults it.
-    await user.click(screen.getByLabelText('Save Sync defaults'))
+    await user.click(sectionSaveButton('Sync defaults'))
     await waitFor(() => expect(putPayloads(fetchMock)).toHaveLength(1))
     const defaults = savedSection<{ checkpoint_positions_pct: number[] }>(
       fetchMock,

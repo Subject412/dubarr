@@ -37,7 +37,10 @@ export type SectionFormProps<T extends object> = {
    * server's message beside the control it rejected.
    */
   errorInBody?: boolean
-  /** Visible and accessible label of the Save control; defaults to the card. */
+  /**
+   * Visible label of the Save control and the subject of its accessible name;
+   * defaults to the card.
+   */
   saveLabel?: string
   children: (draft: T, update: (patch: Partial<T>) => void, error: string) => ReactNode
 }
@@ -175,6 +178,14 @@ export function SectionForm<T extends object>({
     void performSave().catch(() => {})
   }
 
+  const saveText = saveLabel ?? (dirty ? 'Save' : 'No Changes')
+  // The name must contain what is on screen (WCAG 2.5.3); the card title keeps the
+  // control distinguishable from the other Save buttons on the page.
+  const saveName =
+    status === 'saving'
+      ? `Saving ${saveLabel ?? title}`
+      : (saveLabel ?? (dirty ? `Save ${title}` : `No Changes — ${title}`))
+
   const actions = (
     <>
       {status === 'saved' && <Badge tone="success">saved</Badge>}
@@ -183,9 +194,9 @@ export function SectionForm<T extends object>({
         variant="secondary"
         onClick={onSave}
         disabled={status === 'saving'}
-        aria-label={saveLabel ?? `Save ${title}`}
+        aria-label={saveName}
       >
-        {status === 'saving' ? 'Saving…' : (saveLabel ?? (dirty ? 'Save' : 'No Changes'))}
+        {status === 'saving' ? 'Saving…' : saveText}
       </Button>
     </>
   )

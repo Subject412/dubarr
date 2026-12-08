@@ -36,6 +36,29 @@ function stubMediaQuery(initialMatches: boolean) {
   }
 }
 
+/**
+ * Stand-in whose match value is looked up per `query`, so a hook that changes
+ * its query re-reads a different answer without any event being dispatched.
+ */
+function stubMediaQueryByQuery(initial: Record<string, boolean>) {
+  const matchesByQuery = { ...initial }
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn((query: string) => ({
+      get matches() {
+        return matchesByQuery[query] ?? false
+      },
+      media: query,
+      onchange: null,
+      dispatchEvent: () => false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+    })),
+  )
+}
+
 describe('useMediaQuery', () => {
   it('falls back to desktop when matchMedia is unavailable (jsdom)', () => {
     vi.stubGlobal('matchMedia', undefined)
@@ -60,5 +83,48 @@ describe('useMediaQuery', () => {
 
     unmount()
     expect(media.listenerCount()).toBe(0)
+  })
+
+  it('re-syncs when the query flips between first render and the effect attaching', () => {
+    // First call is the `useState` read at render, second is the effect's.
+    // The `md` crossing in between is never delivered as an event.
+    const values = [false, true]
+    let call = 0
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => {
+        const matches = values[Math.min(call, values.length - 1)]
+        call += 1
+        return {
+          get matches() {
+            return matches
+          },
+          media: DESKTOP_NAV_QUERY,
+          onchange: null,
+          dispatchEvent: () => false,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+        }
+      }),
+    )
+
+    const { result } = renderHook(() => useMediaQuery(DESKTOP_NAV_QUERY))
+    expect(result.current).toBe(true)
+  })
+
+  it('re-syncs when the query changes after mount', () => {
+    stubMediaQueryByQuery({
+      '(min-width: 30rem)': false,
+      '(min-width: 60rem)': true,
+    })
+    const { result, rerender } = renderHook(({ query }) => useMediaQuery(query), {
+      initialProps: { query: '(min-width: 30rem)' },
+    })
+    expect(result.current).toBe(false)
+
+    rerender({ query: '(min-width: 60rem)' })
+    expect(result.current).toBe(true)
   })
 })

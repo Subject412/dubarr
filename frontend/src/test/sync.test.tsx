@@ -1,5 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import type { SyncJob, SyncReport } from '../lib/api'
 import { SyncPage } from '../pages/Sync'
@@ -915,7 +916,10 @@ describe('sync studio', () => {
     const copy = await screen.findByText(/manual experiment surface/i)
     expect(copy).toHaveTextContent('Donor Queue')
     expect(copy).toHaveTextContent('Mux Queue')
-    expect(screen.getByRole('link', { name: /Mux Queue/ })).toHaveAttribute('href', '/mux')
+    // #337: the header link moved into the `…` menu, so the copy names the
+    // queue and the menu is the one place that opens it.
+    expect(screen.queryByRole('link', { name: /Mux Queue/ })).toBeNull()
+    expect(screen.getByRole('button', { name: 'More actions' })).toBeInTheDocument()
   })
 
   it('shows a ready_for_review job as Ready to mux, never as running', async () => {
@@ -929,7 +933,7 @@ describe('sync studio', () => {
     expect(within(row).getByText('Ready to mux')).toBeInTheDocument()
     expect(within(row).queryByText('running')).toBeNull()
     expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to mux')
-    expect(screen.getByRole('link', { name: /Mux Queue/ })).toHaveAttribute('href', '/mux')
+    expect(screen.queryByRole('link', { name: /Mux Queue/ })).toBeNull()
   })
 
   it('shows a needs_review job as Needs a hand, never as failed', async () => {
@@ -971,6 +975,60 @@ describe('sync studio', () => {
     expect(screen.getByTestId('checkpoint-chart')).toBeInTheDocument()
     expect(screen.getByTestId('verdict-badge')).toBeInTheDocument()
     expect(screen.getAllByTestId(/^checkpoint-row-/)).toHaveLength(5)
+  })
+})
+
+describe('Sync Studio frame (#337)', () => {
+  it('shows the job count, Refresh as the primary action and Open Mux Queue in the menu', async () => {
+    const user = userEvent.setup()
+    stubJobList([makeJob({ id: 60 })])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const heading = await screen.findByRole('heading', { name: 'Sync Studio' })
+    const status = await screen.findByText('1 jobs')
+    expect(status).toHaveAttribute('data-tone', 'accent')
+    // The count belongs to the title cluster, not the right-hand actions.
+    expect(heading.parentElement).toContainElement(status)
+
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1)
+    expect(refresh.parentElement).not.toContainElement(status)
+
+    // The queue is reachable only through the `…` menu: one item, no link.
+    expect(screen.queryByRole('link', { name: /Mux Queue/ })).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'More actions' }))
+    const menu = await screen.findByRole('menu', { name: 'More actions' })
+    const items = within(menu).getAllByRole('menuitem')
+    expect(items).toHaveLength(1)
+    expect(items[0]).toHaveTextContent('Open Mux Queue')
+    expect(within(menu).queryByRole('menuitem', { name: 'Refresh' })).toBeNull()
+  })
+
+  it('renders a neutral job count when there are no jobs', async () => {
+    stubJobList([])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByText('0 jobs')).toHaveAttribute('data-tone', 'neutral')
+  })
+
+  it('navigates to the Mux Queue from the one menu item', async () => {
+    const user = userEvent.setup()
+    stubJobList([makeJob({ id: 61 })])
+    function Probe() {
+      const location = useLocation()
+      return (
+        <>
+          <SyncPage />
+          <span data-testid="location">{location.pathname}</span>
+        </>
+      )
+    }
+    renderWithProviders(<Probe />, { route: '/sync' })
+
+    await screen.findByTestId('sync-job-row-61')
+    await user.click(screen.getByRole('button', { name: 'More actions' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Open Mux Queue' }))
+    expect(screen.getByTestId('location')).toHaveTextContent('/mux')
   })
 })
 

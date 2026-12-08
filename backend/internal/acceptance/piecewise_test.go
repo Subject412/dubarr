@@ -213,9 +213,19 @@ func TestPiecewiseEndToEndKeepsTailAndHead(t *testing.T) {
 		SplitPenaltyMS: 250, MinSegmentSec: 30, MaxSegments: 12,
 	})
 
+	res, err := h.st.DB.Exec(`INSERT INTO import_queue
+		(source_file_path, filename, file_size, status)
+		VALUES (?, 'Piecewise Programme.pl.mka', 1024, 'pending_approval')`,
+		filepath.Join(t.TempDir(), "Piecewise Programme.pl.mka"))
+	if err != nil {
+		t.Fatalf("insert import queue: %v", err)
+	}
+	queueID, _ := res.LastInsertId()
+
 	rec, err := h.st.CreateSyncJob(ctx, store.SyncJobCreate{
 		VaultTrackID: dub.ID, TargetLibraryCacheID: libraryID,
 		TargetVideoPath: target, TargetLangISO2: "pl",
+		OriginQueueID: &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob: %v", err)
@@ -237,8 +247,9 @@ func TestPiecewiseEndToEndKeepsTailAndHead(t *testing.T) {
 	// Manual mode (mux.options.process_mode's default) holds the whole run: one
 	// operator Start requests it, the analysis pass parks the job at
 	// ready_for_review with the recorded report and the piecewise plan, and the
-	// marker survives the park so the second pass muxes. Both steps run here so
-	// the published artifact is still what this test measures.
+	// marker survives the park because this is a queue-origin job, so the second
+	// pass muxes. (A manual-origin Studio job parks and waits for Publish.) Both
+	// steps run here so the published artifact is still what this test measures.
 	if err := h.st.RequestSyncJobMux(ctx, rec.ID); err != nil {
 		t.Fatalf("RequestSyncJobMux(%d): %v", rec.ID, err)
 	}

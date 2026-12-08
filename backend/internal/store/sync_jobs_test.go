@@ -1931,6 +1931,76 @@ func TestCreateSyncJobRecordsStartMarker(t *testing.T) {
 	}
 }
 
+// TestManualAnalysisParkClearsStartRequest pins the Studio's start:true
+// semantics: the marker admits the analysis only. Once a manual-origin row
+// parks at ready_for_review the spent marker is cleared, so a Manual pass
+// cannot mux it without the Publish gate. A queue-origin row keeps the
+// whole-run marker and still claims its mux.
+func TestManualAnalysisParkClearsStartRequest(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	instanceID := insertArrInstance(t, st)
+	targetPath := filepath.Join(dir, "Heat (1995).mkv")
+	cacheID := insertArrCacheRow(t, st, instanceID, 1, "Heat", "/media/movies", `["dub"]`, targetPath)
+	trackID := insertVaultTrack(t, st, dir, "heat")
+	queueID := insertApprovalQueueRow(t, st, dir, "heat.pl.mka")
+
+	create := func(origin *int64) SyncJobRecord {
+		rec, err := st.CreateSyncJob(ctx, SyncJobCreate{
+			VaultTrackID:         trackID,
+			TargetLibraryCacheID: cacheID,
+			TargetVideoPath:      targetPath,
+			TargetLangISO2:       "pl",
+			OriginQueueID:        origin,
+			Requested:            true,
+		})
+		if err != nil {
+			t.Fatalf("CreateSyncJob: %v", err)
+		}
+		return rec
+	}
+	park := func(id int64) {
+		if moved, err := st.ClaimSyncJob(ctx, id, false); err != nil || !moved {
+			t.Fatalf("ClaimSyncJob(%d) = %v/%v, want true/nil", id, moved, err)
+		}
+		if moved, err := st.RecordSyncJobReportAndPark(ctx, id, "manual", 1205, 90, []any{}, "", "", ""); err != nil || !moved {
+			t.Fatalf("RecordSyncJobReportAndPark(%d) = %v/%v, want true/nil", id, moved, err)
+		}
+		if rec := mustJob(t, st, id); rec.Status != SyncJobReadyForReview {
+			t.Fatalf("job %d status = %q, want ready_for_review", id, rec.Status)
+		}
+	}
+
+	manual := create(nil)
+	park(manual.ID)
+	if _, marker := syncJobMarkers(t, st, manual.ID); marker.Valid {
+		t.Fatalf("manual park kept mux_requested_at = %q, want NULL", marker.String)
+	}
+	// Both request-requiring claims refuse the parked row: the marker that
+	// admitted the analysis is spent, so the mux waits for Publish.
+	if moved, err := st.ClaimSyncJob(ctx, manual.ID, false); err != nil || moved {
+		t.Fatalf("ClaimSyncJob(manual parked) = %v/%v, want false/nil", moved, err)
+	}
+	if moved, err := st.StartSyncJobMux(ctx, manual.ID, true); err != nil || moved {
+		t.Fatalf("StartSyncJobMux(manual parked, requested) = %v/%v, want false/nil", moved, err)
+	}
+
+	queue := create(&queueID)
+	park(queue.ID)
+	if rec := mustJob(t, st, queue.ID); rec.MuxRequestedAt == "" {
+		t.Fatal("queue-origin park lost mux_requested_at, want the whole-run marker kept")
+	}
+	if moved, err := st.StartSyncJobMux(ctx, queue.ID, true); err != nil || !moved {
+		t.Fatalf("StartSyncJobMux(queue-origin parked) = %v/%v, want true/nil", moved, err)
+	}
+}
+
 // TestSyncJobByIDReadsSpeedColumns proves the select/scan pair picks up a value
 // written behind store's back, so a row migrated or edited by hand still reads.
 func TestSyncJobByIDReadsSpeedColumns(t *testing.T) {

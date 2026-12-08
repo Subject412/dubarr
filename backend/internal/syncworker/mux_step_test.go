@@ -485,6 +485,7 @@ func TestManualReleasedHeldJobWaitsForStart(t *testing.T) {
 	r := newRig(t)
 	setManualMux(t, r)
 	ctx := context.Background()
+	queueID := r.queueID
 	rec, err := r.store.CreateSyncJob(ctx, store.SyncJobCreate{
 		VaultTrackID:         r.trackID,
 		TargetLibraryCacheID: r.libID,
@@ -492,6 +493,7 @@ func TestManualReleasedHeldJobWaitsForStart(t *testing.T) {
 		TargetLangISO2:       "pl",
 		Status:               store.SyncJobHeld,
 		HeldReason:           store.HeldReasonWaitingForTags,
+		OriginQueueID:        &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob(held): %v", err)

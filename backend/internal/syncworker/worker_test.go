@@ -101,12 +101,14 @@ type rig struct {
 	target   string
 	libID    int64
 	trackID  int64
+	queueID  int64
 }
 
 // rigBase is the bootstrap every sync-job test shares: an isolated store with
-// seeded settings, the work/vault/library roots, a vault media row, and one
-// eligible arr library row pointing at the target. The caller owns the target
-// file and the vault track, because those are what its case is about.
+// seeded settings, the work/vault/library roots, a vault media row, one
+// eligible arr library row pointing at the target, and one import_queue row the
+// jobs record as their (automatic) origin. The caller owns the target file and
+// the vault track, because those are what its case is about.
 type rigBase struct {
 	dir      string
 	store    *store.Store
@@ -117,6 +119,7 @@ type rigBase struct {
 	target   string
 	libID    int64
 	mediaID  int64
+	queueID  int64
 }
 
 func newRigBase(t *testing.T, targetName string) *rigBase {
@@ -166,10 +169,19 @@ func newRigBase(t *testing.T, targetName string) *rigBase {
 	}
 	libID, _ := res.LastInsertId()
 
+	res, err = st.DB.Exec(`INSERT INTO import_queue
+		(source_file_path, filename, file_size, status)
+		VALUES (?, 'Movie (2020).pl.mka', 1024, 'pending_approval')`,
+		filepath.Join(dir, "Movie (2020).pl.mka"))
+	if err != nil {
+		t.Fatalf("insert import queue: %v", err)
+	}
+	queueID, _ := res.LastInsertId()
+
 	return &rigBase{
 		dir: dir, store: st, settings: ss,
 		workDir: work, vaultDir: vault, mediaDir: media,
-		target: target, libID: libID, mediaID: mediaID,
+		target: target, libID: libID, mediaID: mediaID, queueID: queueID,
 	}
 }
 
@@ -193,6 +205,7 @@ func newRig(t *testing.T) *rig {
 	return &rig{
 		store: base.store, settings: base.settings, workDir: base.workDir,
 		target: base.target, libID: base.libID, trackID: trackID,
+		queueID: base.queueID,
 	}
 }
 
@@ -215,13 +228,18 @@ func insertTrack(t *testing.T, db *sql.DB, mediaID int64, path string) int64 {
 	return id
 }
 
+// newJob creates one queued job with the queue (automatic) origin. These tests
+// drive the analysis -> mux chain, whose whole-run semantics belong to a queue
+// job: a manual-origin (Studio) job parks after analysis and waits for Publish.
 func (r *rig) newJob(t *testing.T) int64 {
 	t.Helper()
+	queueID := r.queueID
 	rec, err := r.store.CreateSyncJob(context.Background(), store.SyncJobCreate{
 		VaultTrackID:         r.trackID,
 		TargetLibraryCacheID: r.libID,
 		TargetVideoPath:      r.target,
 		TargetLangISO2:       "pl",
+		OriginQueueID:        &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob: %v", err)

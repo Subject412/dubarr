@@ -118,9 +118,24 @@ func TestSyncJobActiveStatusesDeriveFromTable(t *testing.T) {
 		if active == finished {
 			t.Errorf("status %q is active=%v terminal=%v, want exactly one", status, active, finished)
 		}
-		if declared := len(syncJobTransitions[status]) > 0; declared != active {
-			t.Errorf("status %q active=%v but the transition table declares a move=%v", status, active, declared)
+		// Presence, not length: a terminal status is declared with no moves, so
+		// an empty move list must still count as declared. Only map-key presence
+		// proves syncJobStatusOrder and the transition table name the same
+		// vocabulary; len(moves) then agrees with the derived active set.
+		moves, declared := syncJobTransitions[status]
+		if !declared {
+			t.Errorf("status %q is in syncJobStatusOrder but absent from syncJobTransitions", status)
+			continue
 		}
+		if hasMove := len(moves) > 0; hasMove != active {
+			t.Errorf("status %q active=%v but the transition table declares a move=%v", status, active, hasMove)
+		}
+	}
+	// No key outside the declaration order either: a status that existed only in
+	// the map would never be walked by the derived guards.
+	if len(syncJobTransitions) != len(syncJobStatusOrder) {
+		t.Errorf("syncJobTransitions declares %d statuses, syncJobStatusOrder %d",
+			len(syncJobTransitions), len(syncJobStatusOrder))
 	}
 
 	// Deterministic: repeated calls return the same order.

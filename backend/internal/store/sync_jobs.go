@@ -124,7 +124,8 @@ type SyncJobRecord struct {
 	// 0013), the start marker. It means something on a startable row: queued
 	// (start the whole sync) and ready_for_review (start the mux). Empty means
 	// no request. The worker clears it when it claims the mux, and the store
-	// clears it on a hold, a failure and a review park.
+	// clears it on a hold, a failure, a review park and a manual-origin analysis
+	// park (where it meant "analyse now" and the mux waits for Publish).
 	MuxRequestedAt string
 	// DismissedAt records the operator's acknowledgement of a failed row
 	// (migration 0013). It is written only on a failed row and never cleared;
@@ -197,8 +198,9 @@ type SyncJobCreate struct {
 	StartGated bool
 	// Requested records the operator's durable start request in the insert
 	// (mux_requested_at), so a Manual-mode worker claims a freshly created job
-	// without a second call. It is meaningful on a startable row only, so a
-	// held intent refuses it.
+	// without a second call. On a manual-origin job it means "analyse now": the
+	// analysis park clears it and the mux still waits for Publish. It is
+	// meaningful on a startable row only, so a held intent refuses it.
 	Requested bool
 }
 
@@ -933,6 +935,13 @@ func (s *Store) RecordSyncJobReportAndNeedsReview(ctx context.Context, id int64,
 		confidenceScore, checkpoints, "", analysisSource, analysisFallback)
 }
 
+// syncJobManualParkClearsRequest is the marker write for a park at
+// ready_for_review. On a manual-origin row (origin_queue_id IS NULL) the start
+// marker was the Studio's "analyse now": the mux waits for the Publish gate, so
+// the spent marker is cleared and a Manual pass cannot claim the park. A
+// queue-origin row keeps the whole-run semantics and its marker.
+const syncJobManualParkClearsRequest = "mux_requested_at = CASE WHEN origin_queue_id IS NULL THEN NULL ELSE mux_requested_at END"
+
 // recordSyncJobReportAndMove is the one report+status transaction behind the
 // worker's park, its review park and its report-bearing failure: the report
 // columns and the guarded move into to commit together, so the report is never
@@ -959,11 +968,17 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 	// A request marker means something only on a startable row (queued or
 	// ready_for_review). Entering review starts a new analysis round, and a
 	// failure is terminal: in both cases a stale marker would make the queue
-	// show requested:true for a row that is not waiting for Start. Clearing here
-	// (rather than in RequeueSyncJob) covers every path into those states.
+	// show requested:true for a row that is not waiting for Start. A park at
+	// ready_for_review clears the spent marker on a manual-origin row only: the
+	// Studio's start asked for analysis, not a library write, so the mux waits
+	// for Publish. Clearing here (rather than in RequeueSyncJob) covers every
+	// path into those states.
 	clearRequest := ""
-	if to == SyncJobNeedsReview || to == SyncJobFailed {
+	switch to {
+	case SyncJobNeedsReview, SyncJobFailed:
 		clearRequest = ", mux_requested_at = NULL"
+	case SyncJobReadyForReview:
+		clearRequest = ", " + syncJobManualParkClearsRequest
 	}
 
 	args := []any{syncMethod, offsetMS, confidenceScore, string(raw), errMessage, analysisSource, analysisFallback, id}
@@ -1002,9 +1017,10 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 
 // ParkSyncJobForReview records that the analysis report is muxable and the job
 // now waits for its mux (Manual start or Automatic): analyzing ->
-// ready_for_review.
+// ready_for_review. A manual-origin row loses its spent start request with the
+// park, so the mux still waits for Publish (see syncJobManualParkClearsRequest).
 func (s *Store) ParkSyncJobForReview(ctx context.Context, id int64) (bool, error) {
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing}, SyncJobReadyForReview, "")
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing}, SyncJobReadyForReview, syncJobManualParkClearsRequest)
 }
 
 // CompleteSyncJob is the mux's publish transition: muxing -> completed. It

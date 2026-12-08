@@ -83,6 +83,29 @@ describe('logs page', () => {
     expect(within(list).getByText('syncworker')).toBeInTheDocument()
   })
 
+  it('renders the level filter as a labelled chip group', async () => {
+    logsFetch()
+    const user = userEvent.setup()
+    renderWithProviders(<LogsPage />)
+    await screen.findByText('scanner started')
+
+    expect(screen.getByText('Level')).toBeInTheDocument()
+
+    const group = screen.getByRole('group', { name: 'Filter by level' })
+    const all = within(group).getByRole('button', { name: 'All' })
+    const warn = within(group).getByRole('button', { name: 'Warn' })
+    expect(all).toHaveAttribute('aria-pressed', 'true')
+    expect(all.className).toContain('bg-accent-500')
+    expect(warn).toHaveAttribute('aria-pressed', 'false')
+    expect(warn.className).not.toContain('bg-accent-500')
+
+    await user.click(warn)
+
+    expect(warn).toHaveAttribute('aria-pressed', 'true')
+    expect(warn.className).toContain('bg-accent-500')
+    expect(all).toHaveAttribute('aria-pressed', 'false')
+  })
+
   it('filters by level chip server-side', async () => {
     const fetchMock = logsFetch()
     const user = userEvent.setup()

@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Badge, Button, Card, Input, PageHeader, Select, Spinner } from '../components/ui'
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Input,
+  PageHeader,
+  Select,
+  Spinner,
+  badgeTones,
+  type Tone,
+} from '../components/ui'
+import { cn } from '../lib/cn'
 import type { LogLevel } from '../lib/api'
 import { useLogLevel, useLogs, useSetLogLevel } from '../lib/hooks'
 import { formatLogEntry, formatRelative } from '../lib/logs-format'
@@ -8,7 +20,19 @@ const LOG_LEVELS: LogLevel[] = ['debug', 'info', 'warn', 'error']
 
 type LevelFilter = 'all' | LogLevel
 
-const badgeTone: Record<LogLevel, 'neutral' | 'accent' | 'warning' | 'danger'> = {
+const LEVEL_FILTERS: LevelFilter[] = ['all', ...LOG_LEVELS]
+
+const LEVEL_LABELS: Record<LevelFilter, string> = {
+  all: 'All',
+  debug: 'Debug',
+  info: 'Info',
+  warn: 'Warn',
+  error: 'Error',
+}
+
+/** Chip tone; `all` and `debug` share the neutral badge palette. */
+const levelTones: Record<LevelFilter, Tone> = {
+  all: 'neutral',
   debug: 'neutral',
   info: 'accent',
   warn: 'warning',
@@ -141,18 +165,29 @@ export function LogsPage() {
         </div>
 
         <div className="mb-4 flex flex-wrap items-end gap-3">
-          <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by level">
-            {(['all', ...LOG_LEVELS] as LevelFilter[]).map((lvl) => (
-              <Button
-                key={lvl}
-                size="sm"
-                variant={level === lvl ? 'primary' : 'ghost'}
-                aria-pressed={level === lvl}
-                onClick={() => setLevel(lvl)}
-              >
-                {lvl === 'all' ? 'All' : lvl[0].toUpperCase() + lvl.slice(1)}
-              </Button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-zinc-400">Level</span>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by level">
+              {LEVEL_FILTERS.map((lvl) => {
+                const selected = level === lvl
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setLevel(lvl)}
+                    className={cn(
+                      'rounded-full border px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-400',
+                      selected
+                        ? 'border-accent-500 bg-accent-500 text-ink-950'
+                        : cn('hover:brightness-110', badgeTones[levelTones[lvl]]),
+                    )}
+                  >
+                    {LEVEL_LABELS[lvl]}
+                  </button>
+                )
+              })}
+            </div>
           </div>
           <div className="w-44">
             <Select
@@ -207,7 +242,7 @@ export function LogsPage() {
                   >
                     {formatRelative(entry.ts)}
                   </time>
-                  <Badge tone={badgeTone[entry.level]}>{entry.level}</Badge>
+                  <Badge tone={levelTones[entry.level]}>{entry.level}</Badge>
                   {entry.component && (
                     <span className="text-accent-400">{entry.component}</span>
                   )}

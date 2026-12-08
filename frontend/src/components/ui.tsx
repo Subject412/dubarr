@@ -271,7 +271,9 @@ export function Card({
 
 export type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent' | 'violet'
 
-const badgeTones: Record<Tone, string> = {
+/** Border/fill palette shared by `Badge` and any control that reuses its tones. */
+// oxlint-disable-next-line react/only-export-components -- the palette is the point of the export
+export const badgeTones: Record<Tone, string> = {
   neutral: 'border-ink-600 bg-ink-800 text-zinc-300',
   success: 'border-emerald-700/60 bg-emerald-900/40 text-emerald-300',
   warning: 'border-amber-700/60 bg-amber-900/40 text-amber-300',

@@ -1126,6 +1126,7 @@ type queuePayloadItem struct {
 	SeasonNumber       *int    `json:"season_number"`
 	EpisodeNumber      *int    `json:"episode_number"`
 	TargetFilename     string  `json:"target_filename"`
+	TargetPath         string  `json:"target_path"`
 	Language           string  `json:"language"`
 	LanguageName       string  `json:"language_name"`
 	CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
@@ -1249,6 +1250,7 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 		MediaYear          int
 		MediaType          string
 		TargetFilename     string
+		TargetPath         string
 		Language           string
 		LanguageName       string
 		CalculatedOffsetMS int64
@@ -1262,13 +1264,14 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 			MediaYear          int
 			MediaType          string
 			TargetFilename     string
+			TargetPath         string
 			Language           string
 			LanguageName       string
 			CalculatedOffsetMS int64
 			Verdict            string
 			PrecisionMS        float64
 		}{item.State, item.MediaTitle, item.MediaYear, item.MediaType,
-			item.TargetFilename, item.Language, item.LanguageName,
+			item.TargetFilename, item.TargetPath, item.Language, item.LanguageName,
 			item.CalculatedOffsetMS, item.Verdict, item.PrecisionMS}
 	}
 
@@ -1283,6 +1286,9 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 	}
 	if readyItem.TargetFilename != "Target.mkv" {
 		t.Errorf("target filename = %q, want Target.mkv", readyItem.TargetFilename)
+	}
+	if filepath.Base(readyItem.TargetPath) != "Target.mkv" {
+		t.Errorf("target path = %q, want a path ending in Target.mkv", readyItem.TargetPath)
 	}
 	if readyItem.CalculatedOffsetMS != -1250 {
 		t.Errorf("offset = %d, want -1250", readyItem.CalculatedOffsetMS)

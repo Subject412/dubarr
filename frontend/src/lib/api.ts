@@ -1601,6 +1601,8 @@ export type MuxQueueItem = {
   season_number?: number | null
   episode_number?: number | null
   target_filename: string
+  /** The full target file the mux writes; the row's menu copies this. */
+  target_path: string
   /** `audio_tracks.lang_iso2`; `language_name` is the name the mux writes. */
   language: string
   language_name: string

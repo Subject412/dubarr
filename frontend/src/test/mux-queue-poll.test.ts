@@ -10,6 +10,7 @@ function row(state: string): MuxQueueItem {
     media_year: 2001,
     media_type: 'movie',
     target_filename: 'Shrek (2001).mkv',
+    target_path: '/media/Movies/Shrek (2001).mkv',
     language: 'pl',
     language_name: 'Polish',
     calculated_offset_ms: 0,

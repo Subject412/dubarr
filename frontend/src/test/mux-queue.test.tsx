@@ -15,6 +15,7 @@ function queueItem(overrides: Partial<MuxQueueItem> = {}): MuxQueueItem {
     media_year: 2026,
     media_type: 'movie',
     target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
+    target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
     language: 'pl',
     language_name: 'Polish',
     calculated_offset_ms: 120,
@@ -355,7 +356,7 @@ describe('Mux Queue frame', () => {
 })
 
 describe('Mux Queue rows', () => {
-  it('renders the media identity, offset and state, and only the actions each row allows', async () => {
+  it('renders the media identity, offset and state with one primary action by state', async () => {
     const { fetchMock } = muxFetch({
       items: [readyItem, muxingEpisode, failedItem, heldItem, queuedItem, analyzingItem],
     })
@@ -367,8 +368,12 @@ describe('Mux Queue rows', () => {
     expect(within(readyRow).getByText('Polish (pl)')).toBeInTheDocument()
     expect(within(readyRow).getByTestId('mux-offset-7')).toHaveTextContent('+120 ms ± 10 ms')
     expect(within(readyRow).getByText('Ready to mux')).toBeInTheDocument()
-    expect(within(readyRow).getByRole('button', { name: 'Start sync' })).toBeInTheDocument()
+    // A ready start runs only the mux, so its label is Mux now.
+    expect(within(readyRow).getByRole('button', { name: 'Mux now' })).toBeInTheDocument()
+    expect(within(readyRow).getByRole('button', { name: 'More actions' })).toBeInTheDocument()
     expect(within(readyRow).queryByRole('button', { name: 'Dismiss' })).toBeNull()
+    // The target filename is in the menu, never inline (#344).
+    expect(within(readyRow).queryByText(readyItem.target_filename)).toBeNull()
 
     const episodeRow = screen.getByTestId('mux-row-8')
     expect(within(episodeRow).getByText('The Office S1E2')).toBeInTheDocument()
@@ -376,19 +381,42 @@ describe('Mux Queue rows', () => {
       '−1250 ms ± 0.5 ms',
     )
     expect(within(episodeRow).getByText('Muxing')).toBeInTheDocument()
-    expect(within(episodeRow).queryByRole('button')).toBeNull()
+    // No primary, but the menu is always there.
+    expect(
+      within(episodeRow).queryByRole('button', { name: /Start sync|Mux now|Open bench|Dismiss/ }),
+    ).toBeNull()
+    expect(within(episodeRow).getByRole('button', { name: 'More actions' })).toBeInTheDocument()
 
     const failedRow = screen.getByTestId('mux-row-9')
     expect(within(failedRow).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
-    expect(within(failedRow).queryByRole('button', { name: 'Start sync' })).toBeNull()
+    expect(within(failedRow).queryByRole('button', { name: /Start sync|Mux now/ })).toBeNull()
     expect(within(failedRow).getByText('mkvmerge: boom')).toBeInTheDocument()
 
     const heldRow = screen.getByTestId('mux-row-10')
     expect(within(heldRow).getByText(/Waiting for tags/)).toBeInTheDocument()
-    expect(within(heldRow).queryByRole('button')).toBeNull()
+    expect(
+      within(heldRow).queryByRole('button', { name: /Start sync|Mux now|Open bench|Dismiss/ }),
+    ).toBeNull()
 
-    expect(within(screen.getByTestId('mux-row-11')).queryByRole('button')).toBeNull()
-    expect(within(screen.getByTestId('mux-row-12')).queryByRole('button')).toBeNull()
+    // Queued in Automatic and analysing are the worker's: badge plus menu only.
+    for (const id of [11, 12]) {
+      expect(
+        within(screen.getByTestId(`mux-row-${id}`)).queryByRole('button', {
+          name: /Start sync|Mux now|Open bench|Dismiss/,
+        }),
+      ).toBeNull()
+    }
+  })
+
+  it('keeps a failed reason truncated with the full sentence on hover', async () => {
+    const { fetchMock } = muxFetch({ items: [failedItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const reason = await screen.findByTestId('mux-reason-9')
+    expect(reason).toHaveTextContent('mkvmerge: boom')
+    expect(reason).toHaveAttribute('title', 'mkvmerge: boom')
+    expect(reason).toHaveClass('truncate')
   })
 })
 
@@ -415,13 +443,13 @@ describe('Mux Queue actions', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-7')
-    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
+    await user.click(within(row).getByRole('button', { name: 'Mux now' }))
 
     await waitFor(() => {
       expect(within(screen.getByTestId('mux-row-7')).getByText('Muxing')).toBeInTheDocument()
     })
     expect(
-      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start sync' }),
+      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Mux now' }),
     ).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
   })
@@ -435,7 +463,7 @@ describe('Mux Queue actions', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-7')
-    await user.click(within(row).getByRole('button', { name: 'Start sync' }))
+    await user.click(within(row).getByRole('button', { name: 'Mux now' }))
 
     await waitFor(() => {
       expect(
@@ -443,7 +471,7 @@ describe('Mux Queue actions', () => {
       ).toBeDisabled()
     })
     expect(
-      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Start sync' }),
+      within(screen.getByTestId('mux-row-7')).queryByRole('button', { name: 'Mux now' }),
     ).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/7/mux'])
   })
@@ -458,7 +486,7 @@ describe('Mux Queue actions', () => {
 
     const row = await screen.findByTestId('mux-row-7')
     expect(within(row).getByRole('button', { name: 'Requested' })).toBeDisabled()
-    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Mux now' })).toBeNull()
     expect(calls).toEqual([])
   })
 
@@ -544,24 +572,7 @@ describe('Mux Queue actions', () => {
 })
 
 describe('Mux Queue review rows (#253)', () => {
-  it('renders a review row as Needs a hand with an editable shift, hint count and no Start', async () => {
-    const { fetchMock } = muxFetch({ items: [reviewItem] })
-    vi.stubGlobal('fetch', fetchMock)
-    renderWithProviders(<MuxQueuePage />)
-
-    const row = await screen.findByTestId('mux-row-13')
-    expect(within(row).getByText('Needs a hand')).toBeInTheDocument()
-    expect(within(row).getByText('Unreliable')).toBeInTheDocument()
-    expect(within(row).getByTestId('mux-offset-13')).toHaveTextContent('+1200 ms ± 10 ms')
-    expect(within(row).getByText(/The engine is not confident/)).toBeInTheDocument()
-    expect(within(row).getByTestId('mux-hints-13')).toHaveTextContent('2 hints so far')
-    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
-    expect(within(row).getByRole('button', { name: 'Submit hint at engine anchor' })).toBeInTheDocument()
-    expect(within(row).getByRole('button', { name: 'Dismiss' })).toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
-  })
-
-  it('opens the bench lazily and collapses the numeric form behind a disclosure', async () => {
+  it('keeps the row compact and hosts the bench, its number and the reason in the drawer', async () => {
     const user = userEvent.setup()
     const { fetchMock, previewReads } = muxFetch({
       items: [reviewItem],
@@ -571,32 +582,59 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    // Nothing is fetched until the operator asks for the bench.
+    expect(within(row).getByText('Needs a hand')).toBeInTheDocument()
+    expect(within(row).getByText('Unreliable')).toBeInTheDocument()
+    expect(within(row).getByTestId('mux-offset-13')).toHaveTextContent('+1200 ms ± 10 ms')
+    expect(within(row).getByRole('button', { name: 'Open bench' })).toBeInTheDocument()
+    expect(within(row).queryByRole('button', { name: /Start sync|Mux now/ })).toBeNull()
+    // Nothing numeric or verbose lives in the list (#344).
+    expect(within(row).queryByLabelText('Donor shift (ms) for job 13')).toBeNull()
+    expect(within(row).queryByText(/The engine is not confident/)).toBeNull()
     expect(screen.queryByTestId('sync-bench-13')).toBeNull()
     expect(previewReads()).toBe(0)
 
     await user.click(within(row).getByRole('button', { name: 'Open bench' }))
 
-    expect(await screen.findByTestId('sync-bench-13')).toBeInTheDocument()
+    const drawer = await screen.findByRole('dialog')
+    expect(within(drawer).getByText('Minions and Monsters (2026) · job #13')).toBeInTheDocument()
+    expect(within(drawer).getByText(/The engine is not confident/)).toBeInTheDocument()
+    expect(within(drawer).getByTestId('mux-hints-13')).toHaveTextContent('2 hints so far')
+    expect(await within(drawer).findByTestId('sync-bench-13')).toBeInTheDocument()
     expect(previewReads()).toBeGreaterThan(0)
-    expect(within(row).getByRole('button', { name: 'Hide bench' })).toBeInTheDocument()
-    // A ready sample hides the numeric fallback but never removes it.
-    expect(within(row).queryByLabelText('Donor shift (ms) for job 13')).toBeNull()
-    await user.click(within(row).getByRole('button', { name: 'Use a number instead' }))
-    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
-    // Both the bench and the restored numeric form can submit, under distinct labels.
+    // A ready sample hides the numeric fallback behind a disclosure.
+    expect(within(drawer).queryByLabelText('Donor shift (ms) for job 13')).toBeNull()
+    await user.click(within(drawer).getByRole('button', { name: 'Use a number instead' }))
+    expect(within(drawer).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
     expect(
-      within(row).getByRole('button', { name: 'Submit hint at playhead' }),
+      within(drawer).getByRole('button', { name: 'Submit hint at playhead' }),
     ).toBeInTheDocument()
     expect(
-      within(row).getByRole('button', { name: 'Submit hint at engine anchor' }),
+      within(drawer).getByRole('button', { name: 'Submit hint at engine anchor' }),
     ).toBeInTheDocument()
-
-    await user.click(within(row).getByRole('button', { name: 'Hide bench' }))
-    expect(screen.queryByTestId('sync-bench-13')).toBeNull()
   })
 
-  it('shows the preparing state while the sample generates and keeps the number usable', async () => {
+  it('traps focus, closes on Escape and returns focus to the Open bench button', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = muxFetch({
+      items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    const opener = within(row).getByRole('button', { name: 'Open bench' })
+    await user.click(opener)
+    const drawer = await screen.findByRole('dialog')
+    await within(drawer).findByTestId('sync-bench-13')
+    expect(drawer.contains(document.activeElement)).toBe(true)
+
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(opener).toHaveFocus())
+  })
+
+  it('shows the preparing state in the drawer and keeps the number usable', async () => {
     const user = userEvent.setup()
     const { fetchMock } = muxFetch({
       items: [{ ...reviewItem, preview_state: 'generating' }],
@@ -606,12 +644,15 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    expect(within(row).getByTestId('mux-preparing-13')).toHaveTextContent('Preparing sample…')
-    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
-
+    expect(within(row).queryByTestId('mux-preparing-13')).toBeNull()
     await user.click(within(row).getByRole('button', { name: 'Open bench' }))
-    const preparing = await screen.findByTestId('sync-bench-preparing-13')
-    expect(preparing).toHaveTextContent('Preparing sample…')
+
+    const drawer = await screen.findByRole('dialog')
+    expect(within(drawer).getByTestId('mux-preparing-13')).toHaveTextContent('Preparing sample…')
+    expect(await within(drawer).findByTestId('sync-bench-preparing-13')).toHaveTextContent(
+      'Preparing sample…',
+    )
+    expect(within(drawer).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
   })
 
   it('keeps the numeric form when the sample failed and shows the sentence', async () => {
@@ -624,16 +665,19 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    expect(within(row).getByTestId('mux-preview-failed-13')).toHaveTextContent(
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const drawer = await screen.findByRole('dialog')
+    expect(within(drawer).getByTestId('mux-preview-failed-13')).toHaveTextContent(
       'could not be prepared',
     )
-    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
-    expect(await screen.findByTestId('sync-bench-failed-13')).toHaveTextContent(
+    expect(await within(drawer).findByTestId('sync-bench-failed-13')).toHaveTextContent(
       'ffmpeg exploded',
     )
-    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
-    expect(within(row).getByRole('button', { name: 'Submit hint at engine anchor' })).toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Use a number instead' })).toBeNull()
+    expect(within(drawer).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
+    expect(
+      within(drawer).getByRole('button', { name: 'Submit hint at engine anchor' }),
+    ).toBeInTheDocument()
+    expect(within(drawer).queryByRole('button', { name: 'Use a number instead' })).toBeNull()
   })
 
   it('reopens the number when a ready row manifest fails and clears the notice on recovery', async () => {
@@ -653,19 +697,20 @@ describe('Mux Queue review rows (#253)', () => {
 
     const row = await screen.findByTestId('mux-row-13')
     await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const drawer = await screen.findByRole('dialog')
 
     expect(await screen.findByTestId('mux-preview-notice-13')).toHaveTextContent(
       'preview samples are not configured',
     )
     // The ready-state row had hidden the number; the failure brings it back.
-    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
+    expect(within(drawer).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Retry preview' }))
-    expect(await screen.findByTestId('sync-bench-video-13')).toBeInTheDocument()
+    await user.click(within(drawer).getByRole('button', { name: 'Retry preview' }))
+    expect(await within(drawer).findByTestId('sync-bench-video-13')).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByTestId('mux-preview-notice-13')).toBeNull())
   })
 
-  it('sends a bench submit through the page feedback path and queues the row', async () => {
+  it('sends a bench submit through the page feedback path, then closes and returns focus', async () => {
     const user = userEvent.setup()
     const { fetchMock, postBodies } = muxFetch({
       items: [reviewItem],
@@ -700,9 +745,11 @@ describe('Mux Queue review rows (#253)', () => {
     )
     // One feedback line only: the bench does not render its own copy.
     expect(screen.queryByTestId('sync-bench-local-13')).toBeNull()
-    await waitFor(() =>
-      expect(within(screen.getByTestId('mux-row-13')).getByText('Queued')).toBeInTheDocument(),
-    )
+    // The job left review, so the drawer closes and focus falls back to the
+    // queue region: the Open-bench opener unmounted with the review row.
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(within(screen.getByTestId('mux-row-13')).getByText('Queued')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('mux-queue-region')).toHaveFocus())
     expect(postBodies).toEqual([
       { url: '/api/sync/jobs/13/hint', body: { film_time_ms: 1_842_000, donor_shift_ms: 1200 } },
     ])
@@ -726,10 +773,11 @@ describe('Mux Queue review rows (#253)', () => {
       'could not be played',
     )
     // The dead sample must not strand the operator: the number is back.
-    expect(within(row).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
+    const drawer = screen.getByRole('dialog')
+    expect(within(drawer).getByLabelText('Donor shift (ms) for job 13')).toBeInTheDocument()
 
     // A successful Retry clears the stale page notice.
-    await user.click(screen.getByRole('button', { name: 'Retry preview' }))
+    await user.click(within(drawer).getByRole('button', { name: 'Retry preview' }))
     await waitFor(() => expect(screen.queryByTestId('mux-preview-notice-13')).toBeNull())
   })
 
@@ -737,6 +785,7 @@ describe('Mux Queue review rows (#253)', () => {
     const user = userEvent.setup()
     const { fetchMock, calls, postBodies, queueReads } = muxFetch({
       items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
       // The hint queues the job, so the refetch removes the review row: the
       // lock must still be readable on the page.
       onMutation: (url, items) =>
@@ -759,10 +808,13 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    const input = within(row).getByLabelText('Donor shift (ms) for job 13')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const drawer = await screen.findByRole('dialog')
+    await user.click(within(drawer).getByRole('button', { name: 'Use a number instead' }))
+    const input = within(drawer).getByLabelText('Donor shift (ms) for job 13')
     await user.clear(input)
     await user.type(input, '1270')
-    await user.click(within(row).getByRole('button', { name: 'Submit hint at engine anchor' }))
+    await user.click(within(drawer).getByRole('button', { name: 'Submit hint at engine anchor' }))
 
     expect(await screen.findByTestId('mux-local-13')).toHaveTextContent(
       'Local lock +1271 ms · z 12.3 · q 0.62',
@@ -784,6 +836,7 @@ describe('Mux Queue review rows (#253)', () => {
     const message = 'the job is no longer waiting for a hint'
     const { fetchMock, queueReads } = muxFetch({
       items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
       // The competing tab's hint queued the job, so the refetch no longer lists
       // a review row; the refusal must outlive it.
       onMutation: (url, items) =>
@@ -800,7 +853,12 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    await user.click(within(row).getByRole('button', { name: 'Submit hint at engine anchor' }))
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const drawer = await screen.findByRole('dialog')
+    await user.click(within(drawer).getByRole('button', { name: 'Use a number instead' }))
+    await user.click(
+      within(drawer).getByRole('button', { name: 'Submit hint at engine anchor' }),
+    )
 
     expect(await screen.findByTestId('mux-review-error-13')).toHaveTextContent(message)
     await waitFor(() =>
@@ -811,7 +869,33 @@ describe('Mux Queue review rows (#253)', () => {
     await waitFor(() => expect(queueReads()).toBeGreaterThan(1))
   })
 
-  it('dismisses a review row through the cancel route, not the failed-row dismiss', async () => {
+  it('withdraws the review job from the drawer after a confirm', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = muxFetch({
+      items: [reviewItem],
+      onPreview: () => ({ body: previewManifest }),
+      onMutation: (url, items) =>
+        url.endsWith('/cancel') ? items.filter((item) => item.id !== 13) : items,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'Open bench' }))
+    const drawer = await screen.findByRole('dialog')
+    await user.click(within(drawer).getByRole('button', { name: 'Dismiss' }))
+
+    // Withdrawing a live job is a confirm, not a bare click.
+    const confirm = await screen.findByRole('dialog', { name: /Withdraw/ })
+    expect(within(confirm).getByText(/its audio is not muxed/i)).toBeInTheDocument()
+    expect(calls).toEqual([])
+    await user.click(within(confirm).getByRole('button', { name: 'Dismiss' }))
+
+    await waitFor(() => expect(screen.queryByTestId('mux-row-13')).toBeNull())
+    expect(calls).toEqual(['POST /api/sync/jobs/13/cancel'])
+  })
+
+  it('withdraws the review job from the row menu after a confirm', async () => {
     const user = userEvent.setup()
     const { fetchMock, calls } = muxFetch({
       items: [reviewItem],
@@ -822,7 +906,12 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    const menu = await screen.findByRole('menu')
+    await user.click(within(menu).getByRole('menuitem', { name: 'Dismiss' }))
+
+    const confirm = await screen.findByRole('dialog', { name: /Withdraw/ })
+    await user.click(within(confirm).getByRole('button', { name: 'Dismiss' }))
 
     await waitFor(() => expect(screen.queryByTestId('mux-row-13')).toBeNull())
     expect(calls).toEqual(['POST /api/sync/jobs/13/cancel'])
@@ -851,25 +940,141 @@ describe('Mux Queue review rows (#253)', () => {
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-13')
-    await user.click(within(row).getByRole('button', { name: 'Dismiss' }))
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    await user.click(
+      within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Dismiss' }),
+    )
+    const confirm = await screen.findByRole('dialog', { name: /Withdraw/ })
+    await user.click(within(confirm).getByRole('button', { name: 'Dismiss' }))
 
     await waitFor(() => expect(queueReads()).toBeGreaterThan(1))
     expect(
       within(await screen.findByTestId('mux-row-13')).getByText('Queued'),
     ).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Open bench' })).toBeNull()
     expect(screen.queryByRole('button', { name: /Submit hint/ })).toBeNull()
     expect(calls).toEqual(['POST /api/sync/jobs/13/cancel'])
   })
 
-  it('shows Muxing shortly instead of Start for a ready row that already has a hint', async () => {
+  it('shows Muxing shortly instead of Mux now for a ready row that already has a hint', async () => {
     const { fetchMock } = muxFetch({ items: [queueItem({ hint_count: 1 })] })
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<MuxQueuePage />)
 
     const row = await screen.findByTestId('mux-row-7')
     expect(within(row).getByText('Muxing shortly')).toBeInTheDocument()
-    expect(within(row).queryByRole('button', { name: 'Start sync' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Mux now' })).toBeNull()
+  })
+})
+
+describe('Mux Queue row menu (#344)', () => {
+  it('copies the target path and the raw donor shift from the menu', async () => {
+    const user = userEvent.setup()
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+    const { fetchMock } = muxFetch({ items: [reviewItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    await user.click(
+      within(await screen.findByRole('menu')).getByRole('menuitem', {
+        name: 'Copy target path',
+      }),
+    )
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+      ),
+    )
+
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    await user.click(
+      within(await screen.findByRole('menu')).getByRole('menuitem', {
+        name: 'Copy donor shift',
+      }),
+    )
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('1200'))
+    expect(writeText).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows a page notice when the clipboard refuses', async () => {
+    const user = userEvent.setup()
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+    writeText.mockRejectedValueOnce(new Error('denied'))
+    const { fetchMock } = muxFetch({ items: [reviewItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    await user.click(
+      within(await screen.findByRole('menu')).getByRole('menuitem', {
+        name: 'Copy target path',
+      }),
+    )
+
+    expect(await screen.findByTestId('mux-copy-error')).toHaveTextContent(
+      'Could not copy the target path to the clipboard.',
+    )
+  })
+
+  it('offers Sync Studio everywhere and no destructive Dismiss on a failed row', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = muxFetch({ items: [failedItem] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-9')
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    const menu = await screen.findByRole('menu')
+    expect(within(menu).getByRole('menuitem', { name: 'Copy target path' })).toBeInTheDocument()
+    expect(within(menu).getByRole('menuitem', { name: 'Open in Sync Studio' })).toBeInTheDocument()
+    // The failed row's acknowledgement is the primary button, not the menu.
+    expect(within(menu).queryByRole('menuitem', { name: 'Dismiss' })).toBeNull()
+  })
+
+  it('opens the job in Sync Studio', async () => {
+    const user = userEvent.setup()
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/auth/status')) {
+        return jsonResponse({ initialized: true, authenticated: true, keyring_available: true })
+      }
+      if (url.includes('/api/auth/me')) {
+        return jsonResponse({ id: 1, username: 'admin', is_admin: true })
+      }
+      if (url.includes('/api/sync/queue') && isMethod(init, 'GET')) {
+        return jsonResponse({ items: [reviewItem] })
+      }
+      if (url.includes('/api/sync/jobs') && isMethod(init, 'GET')) {
+        return jsonResponse({ items: [] })
+      }
+      if (url.includes('/api/settings') && isMethod(init, 'GET')) {
+        return jsonResponse(emptySettings)
+      }
+      if (url.includes('/api/vault') && isMethod(init, 'GET')) {
+        return jsonResponse({
+          items: [],
+          needs_organise: 0,
+          no_arr_target: 0,
+          outside_media_roots: 0,
+        })
+      }
+      return jsonResponse({ error: 'not found' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<App />, { route: '/mux' })
+
+    const row = await screen.findByTestId('mux-row-13')
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    await user.click(
+      within(await screen.findByRole('menu')).getByRole('menuitem', {
+        name: 'Open in Sync Studio',
+      }),
+    )
+
+    expect(await screen.findByRole('heading', { name: 'Sync Studio' })).toBeInTheDocument()
   })
 })
 
@@ -1097,7 +1302,7 @@ describe('Mux Queue badge column (#331)', () => {
     target_filename: longTarget,
   })
 
-  it('truncates a long title and filename with the full value on hover, and keeps the badge in a fixed column', async () => {
+  it('truncates a long title and keeps the badge in a fixed column with no inline filename', async () => {
     const { fetchMock } = muxFetch({ items: [longItem] })
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<MuxQueuePage />)
@@ -1108,19 +1313,17 @@ describe('Mux Queue badge column (#331)', () => {
     expect(title).toHaveAttribute('title', label)
     expect(title).toHaveClass('truncate')
 
-    const filename = within(row).getByText(longTarget)
-    expect(filename).toHaveAttribute('title', longTarget)
-    expect(filename).toHaveClass('truncate')
+    // #344 removes the filename from the row; the menu carries its full path.
+    expect(within(row).queryByText(longTarget)).toBeNull()
 
     // The badge sits in its own shrink-0 column to the right of the flexible
-    // text block, so the filename can never move it.
+    // text block, so no content can move it.
     const column = within(row).getByText('Ready to mux').closest('.shrink-0')
     expect(column).not.toBeNull()
     expect(column).toHaveClass('justify-end')
 
     const outer = row.querySelector(':scope > div')
-    expect(outer).toHaveClass('items-start')
-    expect(outer).not.toHaveClass('flex-wrap')
+    expect(outer).toHaveClass('items-center')
     expect(row.querySelector('.min-w-0.flex-1')).not.toBeNull()
   })
 })

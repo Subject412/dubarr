@@ -518,7 +518,9 @@ describe('Sonarr page root folders (#193)', () => {
       expect(listReads(fetchMock, '/api/library/series').length).toBeGreaterThan(0),
     )
     expect(screen.queryByText(/No series have been mirrored from Sonarr yet/)).toBeNull()
-    expect(screen.getByText('Loading sync health')).toBeInTheDocument()
+    // The pill says "Checking…" while the health read is outstanding; no
+    // health-derived empty state renders before it lands.
+    expect(screen.getByRole('button', { name: 'Sonarr · Checking…' })).toBeInTheDocument()
 
     releaseHealth?.()
     expect(await screen.findByText('Nothing here yet')).toBeInTheDocument()

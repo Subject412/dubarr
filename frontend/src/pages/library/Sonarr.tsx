@@ -1,9 +1,10 @@
 import { Link, useSearchParams } from 'react-router-dom'
 import { Alert, PageHeader, Spinner } from '../../components/ui'
-import { HealthStrip } from '../../components/library/HealthStrip'
+import { HealthStrip, RefreshNow } from '../../components/library/HealthStrip'
 import { RootTabs } from '../../components/library/RootTabs'
 import { SeriesTab } from '../../components/library/SeriesTab'
-import { useLibraryHealth, useLibraryRoots } from '../../lib/hooks'
+import { useLibraryRefresh } from '../../components/library/useLibraryRefresh'
+import { useLibraryRoots } from '../../lib/hooks'
 import {
   arrSettingsHref,
   defaultRootIndex,
@@ -22,8 +23,9 @@ import {
  */
 export function SonarrPage() {
   const roots = useLibraryRoots('sonarr')
-  // The tab below reads the same cache entry for its empty states; one query.
-  const health = useLibraryHealth()
+  // One health/refresh owner for the header pill and `Refresh now`; the tab
+  // below reads the same query cache entry for its empty states.
+  const refresh = useLibraryRefresh('sonarr')
   const [params, setParams] = useSearchParams()
 
   const instance = roots.data
@@ -44,6 +46,8 @@ export function SonarrPage() {
     <PageHeader
       title="Sonarr"
       description="Series from Sonarr, one tab per root folder. Dubarr mirrors this library read-only."
+      mode={<HealthStrip kind="sonarr" roots={instance?.roots} refresh={refresh} />}
+      primaryAction={<RefreshNow refresh={refresh} />}
     />
   )
 
@@ -96,7 +100,6 @@ export function SonarrPage() {
   return (
     <div>
       {header}
-      <HealthStrip kind="sonarr" />
 
       {unreachable && (
         <div className="mb-4">
@@ -129,7 +132,7 @@ export function SonarrPage() {
               )}
               <SeriesTab
                 root={active?.path ?? ''}
-                health={health.data}
+                health={refresh.health.data}
                 configured={instance.configured}
               />
             </div>

@@ -352,7 +352,8 @@ describe('library movies tab (#128)', () => {
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const row = (await screen.findByText('Dune')).closest('tr') as HTMLElement
-    await user.click(within(row).getByRole('button', { name: 'Rescan' }))
+    await user.click(within(row).getByRole('button', { name: 'Actions for Dune' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Rescan' }))
 
     await waitFor(() =>
       expect(callsTo(fetchMock, '/api/library/items/41/rescan')).toHaveLength(1),
@@ -379,7 +380,7 @@ describe('library series drill-down (#56)', () => {
     })
     await openTvShows(user)
 
-    await user.click(await screen.findByRole('button', { name: /The Office/ }))
+    await user.click(await screen.findByRole('button', { name: 'Show seasons of The Office' }))
 
     // Expanding a series asks for its seasons only — never for its episodes.
     expect(
@@ -427,7 +428,7 @@ describe('library series drill-down (#56)', () => {
     expect(within(row).getByText('3 unmonitored episodes hidden')).toBeInTheDocument()
     expect(screen.queryByText('Partial')).not.toBeInTheDocument()
 
-    await user.click(within(row).getByRole('button', { name: /The Office/ }))
+    await user.click(within(row).getByRole('button', { name: 'Show seasons of The Office' }))
 
     // The expanded tree keeps both the denominator and the omission.
     expect(
@@ -450,7 +451,7 @@ describe('library series drill-down (#56)', () => {
     })
     await openTvShows(user)
 
-    await user.click(await screen.findByRole('button', { name: /The Office/ }))
+    await user.click(await screen.findByRole('button', { name: 'Show seasons of The Office' }))
     expect(
       await screen.findByText('This series has no episodes in the library cache yet.'),
     ).toBeInTheDocument()
@@ -486,7 +487,7 @@ describe('library series drill-down (#56)', () => {
       ),
     )
     expect(await screen.findByText('Showing 51-100 of 120')).toBeInTheDocument()
-    expect(await screen.findByRole('button', { name: /Series 51/ })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Show seasons of Series 51' })).toBeInTheDocument()
   })
 
   it('sends the typed search to the server and returns to the first page', async () => {
@@ -504,7 +505,7 @@ describe('library series drill-down (#56)', () => {
     })
     await openTvShows(user)
 
-    expect(await screen.findByRole('button', { name: /Andor/ })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Show seasons of Andor' })).toBeInTheDocument()
     await user.type(await screen.findByLabelText('Search titles'), 'offi')
 
     await waitFor(
@@ -516,8 +517,8 @@ describe('library series drill-down (#56)', () => {
         ).toBe(true),
       { timeout: 3000 },
     )
-    expect(await screen.findByRole('button', { name: /The Office/ })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Andor/ })).not.toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Show seasons of The Office' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Show seasons of Andor' })).not.toBeInTheDocument()
   })
 
   it('pages a long season and says it is only one page at a time', async () => {
@@ -544,7 +545,7 @@ describe('library series drill-down (#56)', () => {
     })
     await openTvShows(user)
 
-    await user.click(await screen.findByRole('button', { name: /The Office/ }))
+    await user.click(await screen.findByRole('button', { name: 'Show seasons of The Office' }))
     await user.click(await screen.findByRole('button', { name: /Season 2/ }))
 
     // The cap is reported, never silent — and as a notice, not a failure.
@@ -586,7 +587,8 @@ describe('library TV rescans (U4)', () => {
     await openTvShows(user)
 
     const row = (await screen.findByText('The Office')).closest('tr') as HTMLElement
-    await user.click(within(row).getByRole('button', { name: 'Rescan' }))
+    await user.click(within(row).getByRole('button', { name: 'Actions for The Office' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Rescan' }))
 
     await waitFor(() =>
       expect(callsTo(fetchMock, '/api/library/series/7/rescan')).toHaveLength(1),
@@ -607,9 +609,7 @@ describe('library TV rescans (U4)', () => {
       expect(callsTo(fetchMock, '/api/library/series').length).toBeGreaterThanOrEqual(2)
       expect(callsTo(fetchMock, '/api/library/health').length).toBeGreaterThanOrEqual(2)
     })
-    await waitFor(() =>
-      expect(within(row).getByRole('button', { name: 'Rescan' })).toBeEnabled(),
-    )
+    await waitFor(() => expect(within(row).queryByRole('status')).toBeNull())
   })
 
   it('EpisodeRescanPostsTheCacheIdAndInvalidatesTheTree', async () => {
@@ -628,11 +628,12 @@ describe('library TV rescans (U4)', () => {
     })
     await openTvShows(user)
 
-    await user.click(await screen.findByRole('button', { name: /The Office/ }))
+    await user.click(await screen.findByRole('button', { name: 'Show seasons of The Office' }))
     await user.click(await screen.findByRole('button', { name: /Season 2/ }))
 
     const row = (await screen.findByText('Office Olympics')).closest('tr') as HTMLElement
-    await user.click(within(row).getByRole('button', { name: 'Rescan' }))
+    await user.click(within(row).getByRole('button', { name: 'Actions for Office Olympics' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Rescan' }))
 
     await waitFor(() =>
       expect(callsTo(fetchMock, '/api/library/items/913/rescan')).toHaveLength(1),
@@ -650,11 +651,10 @@ describe('library TV rescans (U4)', () => {
     await waitFor(() => expect(episodeCalls(fetchMock).length).toBeGreaterThanOrEqual(2))
     await waitFor(() =>
       expect(
-        within(screen.getByText('Office Olympics').closest('tr') as HTMLElement).getByRole(
-          'button',
-          { name: 'Rescan' },
+        within(screen.getByText('Office Olympics').closest('tr') as HTMLElement).queryByRole(
+          'status',
         ),
-      ).toBeEnabled(),
+      ).toBeNull(),
     )
   })
 })

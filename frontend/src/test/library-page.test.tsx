@@ -1,11 +1,11 @@
-import { act, cleanup, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { RadarrPage } from '../pages/library/Radarr'
 import type { LibraryMovieResource, LibraryRootsResponse } from '../lib/api'
 import { queryKeys } from '../lib/hooks'
 import type { LibraryHealthInstance, LibraryHealthResponse } from '../lib/library'
-import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
+import { jsonResponse, libraryRoot, libraryRootsResponse, renderWithProviders } from './helpers'
 
 function instance(overrides: Partial<LibraryHealthInstance> = {}): LibraryHealthInstance {
   return {
@@ -299,48 +299,192 @@ describe('library page empty states (#29)', () => {
   })
 })
 
-describe('library header counts titles, not files', () => {
-  it('reads the kind’s own title count, never the cache row total', async () => {
+describe('library health pill (#343)', () => {
+  it('renders one header pill with the sync state and no health block in flow', async () => {
     mockLibrary({
-      instances: [instance({ last_ok: true, items_seen: 12909 })],
+      instances: [
+        instance({
+          last_ok: true,
+          last_sync_at: '2026-11-25 09:00:00',
+          last_attempt_at: '2026-11-25 09:00:00',
+          items_seen: 2,
+        }),
+      ],
+      cacheMovies: 2,
+      movies: (url) => pageOf([movieResource()], url),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const pill = await screen.findByRole('button', { name: /Radarr · Up to date/ })
+    expect(pill).toHaveAttribute('aria-haspopup', 'dialog')
+    expect(pill).toHaveAttribute('aria-expanded', 'false')
+    // The old six-line card is gone: its facts only exist inside the popover.
+    expect(screen.queryByText('Last attempt')).toBeNull()
+    expect(screen.queryByText('Items seen')).toBeNull()
+    expect(screen.queryByLabelText('Arr sync health')).toBeNull()
+  })
+
+  it('names every other state in the same pill', async () => {
+    const cases: { label: string; health: LibraryHealthInstance; syncing?: boolean }[] = [
+      { label: 'Radarr · Never synced', health: instance() },
+      { label: 'Radarr · Syncing…', health: instance(), syncing: true },
+      { label: 'Radarr · Disabled', health: instance({ enabled: false }) },
+      {
+        label: 'Radarr · Sync failed',
+        health: instance({
+          last_ok: false,
+          last_attempt_at: '2026-11-25 09:00:00',
+          last_error: 'dial tcp 10.0.0.2:7878: connection refused',
+        }),
+      },
+    ]
+
+    for (const entry of cases) {
+      mockLibrary({
+        instances: [entry.health],
+        syncing: entry.syncing,
+        movies: (url) => pageOf([], url),
+      })
+      const view = renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+      // The failed state appends the attempt's relative age, so the label is a
+      // prefix rather than the whole accessible name.
+      expect(
+        await screen.findByRole('button', { name: new RegExp(entry.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) }),
+      ).toBeInTheDocument()
+      view.unmount()
+    }
+  })
+
+  it('opens a disclosure with the last attempt, items seen, titles and per-root counts', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      instances: [
+        instance({
+          last_ok: true,
+          last_attempt_at: '2026-11-25 09:00:00',
+          items_seen: 12909,
+        }),
+      ],
       cacheItems: 12909,
       cacheMovies: 486,
       cacheSeries: 166,
-      movies: (url) => pageOf([], url),
+      movies: (url) => pageOf([movieResource()], url),
+      roots: libraryRootsResponse({
+        radarr: {
+          roots: [
+            libraryRoot({ path: '/media/movies', titles: 400 }),
+            libraryRoot({ path: '', titles: 86 }),
+          ],
+        },
+      }),
     })
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
-    const strip = await screen.findByLabelText('Arr sync health')
-    // 12 909 is every cache row (486 films + ~12 400 episodes): a file count,
-    // so the header sentence must never carry it, whatever cache_items says.
-    // The Radarr page shows films only; Sonarr's count belongs to its own page.
-    const counts = within(strip).getByText(/486 movies/)
-    expect(counts).toHaveTextContent('486 movies')
+    const pill = await screen.findByRole('button', { name: /Radarr · Up to date/ })
+    await user.click(pill)
+    expect(pill).toHaveAttribute('aria-expanded', 'true')
+
+    const dialog = screen.getByRole('dialog', { name: 'Radarr sync health' })
+    expect(within(dialog).getByText('Last attempt')).toBeInTheDocument()
+    expect(within(dialog).getByTitle('2026-11-25 09:00:00')).toBeInTheDocument()
+    expect(within(dialog).getByText('Items seen')).toBeInTheDocument()
+    expect(within(dialog).getByText('12909')).toBeInTheDocument()
+    // Titles, not cache rows: 12 909 is every cache row (486 films + episodes),
+    // so the total must stay 486 and never read as "titles cached".
+    const counts = within(dialog).getByText('486 movies')
     expect(counts).not.toHaveTextContent('12909')
-    expect(within(strip).queryByText(/titles cached/)).not.toBeInTheDocument()
+    expect(within(dialog).queryByText(/titles cached/)).toBeNull()
+    expect(within(dialog).getByText('/media/movies')).toBeInTheDocument()
+    expect(within(dialog).getByText('400 titles')).toBeInTheDocument()
+    expect(within(dialog).getByText("Outside the arr's root folders")).toBeInTheDocument()
+    expect(within(dialog).getByText('86 titles')).toBeInTheDocument()
   })
 
-  it('handles the singular and the empty library without hiding the strip', async () => {
+  it('shows the last error only inside the popover, never as a block', async () => {
+    const user = userEvent.setup()
+    const error = 'dial tcp 10.0.0.2:7878: connection refused'
     mockLibrary({
-      instances: [instance({ last_ok: true, items_seen: 2 })],
-      cacheItems: 2,
-      cacheMovies: 1,
-      cacheSeries: 1,
+      instances: [
+        instance({ last_ok: false, last_attempt_at: '2026-11-25 09:00:00', last_error: error }),
+      ],
       movies: (url) => pageOf([], url),
     })
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
-    const single = await screen.findByLabelText('Arr sync health')
-    expect(within(single).getByText('1 movie')).toBeInTheDocument()
+    const pill = await screen.findByRole('button', { name: /Radarr · Sync failed/ })
+    expect(screen.queryByText(error)).toBeNull()
+    await user.click(pill)
+    expect(
+      within(screen.getByRole('dialog', { name: 'Radarr sync health' })).getByText(error),
+    ).toBeInTheDocument()
+  })
 
-    // A library that has never synced still renders the strip rather than
-    // hiding it, and zero reads "0 movies" (never "0 movie").
-    cleanup()
-    mockLibrary({ instances: [instance()], movies: (url) => pageOf([], url) })
+  it('reads an absent health instance as status unavailable, with the reason in the popover', async () => {
+    const user = userEvent.setup()
+    mockLibrary({ instances: [], movies: (url) => pageOf([], url) })
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
-    const empty = await screen.findByLabelText('Arr sync health')
-    expect(within(empty).getByText('0 movies')).toBeInTheDocument()
+    const pill = await screen.findByRole('button', { name: /Radarr · Status unavailable/ })
+    await user.click(pill)
+    expect(
+      within(screen.getByRole('dialog', { name: 'Radarr sync health' })).getByText(
+        /No Radarr sync has been recorded yet/,
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('closes on Escape and returns focus to the pill', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      instances: [instance({ last_ok: true, last_attempt_at: '2026-11-25 09:00:00' })],
+      movies: (url) => pageOf([], url),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const pill = await screen.findByRole('button', { name: /Radarr · Up to date/ })
+    await user.click(pill)
+    expect(screen.getByRole('dialog', { name: 'Radarr sync health' })).toBeInTheDocument()
+
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(pill).toHaveFocus()
+  })
+
+  it('closes on an outside pointerdown and returns focus to the pill', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      instances: [instance({ last_ok: true, last_attempt_at: '2026-11-25 09:00:00' })],
+      movies: (url) => pageOf([], url),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const pill = await screen.findByRole('button', { name: /Radarr · Up to date/ })
+    await user.click(pill)
+    expect(screen.getByRole('dialog', { name: 'Radarr sync health' })).toBeInTheDocument()
+
+    // A pointerdown anywhere outside the pill and its panel dismisses it.
+    fireEvent.pointerDown(screen.getByRole('heading', { name: 'Radarr' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(pill).toHaveFocus()
+  })
+
+  it('portals the dialog to document.body, out of the page flow', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      instances: [instance({ last_ok: true, last_attempt_at: '2026-11-25 09:00:00' })],
+      movies: (url) => pageOf([], url),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const pill = await screen.findByRole('button', { name: /Radarr · Up to date/ })
+    // Closed, the facts are not in the page at all: no in-flow health block.
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await user.click(pill)
+    const dialog = screen.getByRole('dialog', { name: 'Radarr sync health' })
+    // The disclosure is a body portal, not a child of the header pill's tree.
+    expect(dialog.parentElement).toBe(document.body)
+    expect(pill.contains(dialog)).toBe(false)
   })
 })
 
@@ -622,6 +766,24 @@ describe('library page manual refresh (#29)', () => {
     expect(screen.queryByText(/Could not start a sync/)).not.toBeInTheDocument()
   })
 
+  it('names a refused refresh in the popover, not as an inline banner', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      instances: [instance()],
+      movies: (url) => pageOf([], url),
+      refresh: () => jsonResponse({ error: 'no connection', code: 'not_configured' }, 409),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    await user.click(await screen.findByRole('button', { name: 'Refresh now' }))
+
+    // The refusal opens the pill's disclosure so the note is seen.
+    const dialog = await screen.findByRole('dialog', { name: 'Radarr sync health' })
+    expect(within(dialog).getByRole('status')).toHaveTextContent(
+      'No Radarr connection is configured yet.',
+    )
+  })
+
   it('disables the refresh control while the server reports a pass', async () => {
     mockLibrary({
       instances: [instance(), instance({ kind: 'sonarr', name: 'Sonarr' })],
@@ -631,13 +793,15 @@ describe('library page manual refresh (#29)', () => {
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     const refresh = await screen.findByRole('button', { name: 'Refresh now' })
-    expect(refresh).toBeDisabled()
+    // The control is mounted before health lands; the live pass disables it
+    // once the read reports `syncing`.
+    await waitFor(() => expect(refresh).toBeDisabled())
     expect(refresh.closest('[title="Sync in progress"]')).not.toBeNull()
 
-    // The live pass wins over the stored result: the card may not claim the
+    // The live pass wins over the stored result: the pill may not claim the
     // library was never synced while its first pass is running.
-    expect(screen.getByText('Syncing…')).toBeInTheDocument()
-    expect(screen.queryByText('Never synced')).not.toBeInTheDocument()
+    expect(screen.getByText(/Radarr · Syncing…/)).toBeInTheDocument()
+    expect(screen.queryByText(/Never synced/)).not.toBeInTheDocument()
     expect(screen.queryByText('Never')).not.toBeInTheDocument()
   })
 
@@ -662,8 +826,8 @@ describe('library page manual refresh (#29)', () => {
     })
     const { client } = renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
-    // Mid-pass the card speaks the live state, not "Never synced".
-    expect(await screen.findByText('Syncing…')).toBeInTheDocument()
+    // Mid-pass the pill speaks the live state, not "Never synced".
+    expect(await screen.findByText(/Radarr · Syncing…/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Refresh now' })).toBeDisabled()
 
     const invalidate = vi.spyOn(client, 'invalidateQueries')
@@ -678,7 +842,7 @@ describe('library page manual refresh (#29)', () => {
       )
     })
 
-    await waitFor(() => expect(screen.queryByText('Syncing…')).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByText(/Radarr · Syncing…/)).not.toBeInTheDocument())
     // The wrapper stays mounted, so the same control simply re-enables.
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Refresh now' })).toBeEnabled(),
@@ -729,7 +893,8 @@ describe('library page per-item rescan (#29)', () => {
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Dune')).toBeInTheDocument()
-    await user.click(within(rowFor('Dune')).getByRole('button', { name: 'Rescan' }))
+    await user.click(within(rowFor('Dune')).getByRole('button', { name: 'Actions for Dune' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Rescan' }))
 
     await waitFor(() =>
       expect(
@@ -746,9 +911,7 @@ describe('library page per-item rescan (#29)', () => {
     )
     expect(posts).toHaveLength(1)
     // Accepted and re-read: no inline note, and the row settles back to idle.
-    await waitFor(() =>
-      expect(within(rowFor('Dune')).getByRole('button', { name: 'Rescan' })).toBeEnabled(),
-    )
+    await waitFor(() => expect(within(rowFor('Dune')).queryByRole('status')).toBeNull())
     expect(
       screen.queryByText(/The rescan was accepted, but re-reading the item failed/),
     ).not.toBeInTheDocument()
@@ -773,7 +936,8 @@ describe('library page per-item rescan (#29)', () => {
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
-    await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Rescan' }))
+    await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Actions for Arrival' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Rescan' }))
 
     // The command was accepted, so the page says so and names the cause.
     expect(
@@ -781,7 +945,9 @@ describe('library page per-item rescan (#29)', () => {
         'The rescan was accepted, but re-reading the item failed: arr: unexpected HTTP status 500 from GET /api/v3/movie/1',
       ),
     ).toBeInTheDocument()
-    expect(within(rowFor('Arrival')).getByRole('button', { name: 'Rescan' })).toBeEnabled()
+    // The row is idle again: reopening its menu shows the item enabled.
+    await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Actions for Arrival' }))
+    expect(await screen.findByRole('menuitem', { name: 'Rescan' })).toBeEnabled()
     expect(screen.getByText('Arrival')).toBeInTheDocument()
   })
 
@@ -810,18 +976,51 @@ describe('library page per-item rescan (#29)', () => {
     renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
 
     expect(await screen.findByText('Arrival')).toBeInTheDocument()
-    await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Rescan' }))
+    await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Actions for Arrival' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Rescan' }))
 
-    await waitFor(() =>
-      expect(within(rowFor('Arrival')).getByRole('button', { name: 'Rescanning...' })).toBeDisabled(),
+    // The menu closes on select, so the inline busy line is the feedback; a
+    // reopened menu shows the same request disabled.
+    expect(await within(rowFor('Arrival')).findByRole('status')).toHaveTextContent(
+      'Rescanning...',
     )
+    await user.click(within(rowFor('Arrival')).getByRole('button', { name: 'Actions for Arrival' }))
+    expect(await screen.findByRole('menuitem', { name: 'Rescanning...' })).toBeDisabled()
+    await user.keyboard('{Escape}')
+
     // The other row is untouched: one slow instance must not block the list.
-    expect(within(rowFor('Dune')).getByRole('button', { name: 'Rescan' })).toBeEnabled()
+    expect(within(rowFor('Dune')).queryByRole('status')).toBeNull()
+    await user.click(within(rowFor('Dune')).getByRole('button', { name: 'Actions for Dune' }))
+    expect(await screen.findByRole('menuitem', { name: 'Rescan' })).toBeEnabled()
+    await user.keyboard('{Escape}')
 
     release?.(jsonResponse({ accepted: true, reread: 'ok' }, 202))
 
-    await waitFor(() =>
-      expect(within(rowFor('Arrival')).getByRole('button', { name: 'Rescan' })).toBeEnabled(),
-    )
+    await waitFor(() => expect(within(rowFor('Arrival')).queryByRole('status')).toBeNull())
+  })
+
+  it('labels each row menu and puts the glyph and tooltip on Rescan', async () => {
+    const user = userEvent.setup()
+    mockLibrary({
+      instances: [instance()],
+      movies: (url) => pageOf([movieResource({ id: 1, title: 'Dune' })], url),
+    })
+    renderWithProviders(<RadarrPage />, { route: '/library/radarr' })
+
+    const row = (await screen.findByText('Dune')).closest('tr') as HTMLElement
+    const trigger = within(row).getByRole('button', { name: 'Actions for Dune' })
+    await user.click(trigger)
+
+    const item = await screen.findByRole('menuitem', { name: 'Rescan' })
+    expect(item).toHaveAttribute('title', 'Asks Radarr to rescan this movie and re-read its file.')
+    // The glyph is decorative: the accessible name stays "Rescan".
+    expect(item.querySelector('[aria-hidden="true"]')).toHaveTextContent('↻')
+
+    // #343 removed every Open-in link from the rows and their menus.
+    expect(screen.queryByRole('link', { name: /Open in/ })).toBeNull()
+
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('menuitem')).toBeNull()
+    expect(trigger).toHaveFocus()
   })
 })

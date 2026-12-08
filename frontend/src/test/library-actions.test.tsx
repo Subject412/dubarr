@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import type { LibraryMovieResource, LibrarySeriesResource } from '../lib/api'
-import { openInArrUrl } from '../lib/library'
 import { RadarrDetailPage } from '../pages/library/RadarrDetail'
 import { SonarrDetailPage } from '../pages/library/SonarrDetail'
 import { arrConnection, jsonResponse, renderWithProviders } from './helpers'
@@ -49,12 +48,15 @@ function seriesResource(overrides: Partial<LibrarySeriesResource> = {}): Library
   }
 }
 
+const MOVIE_TOOLTIP = 'Asks Radarr to rescan this movie and re-read its file.'
+const SERIES_TOOLTIP = 'Asks Sonarr to rescan this series and re-read all of its episodes.'
+
 type DetailFixtures = {
   movie?: LibraryMovieResource | null
   series?: LibrarySeriesResource | null
   /** What GET /api/settings/arr serves; [] means no saved connection. */
   connections?: ReturnType<typeof arrConnection>[]
-  rescan?: (path: string) => Response
+  rescan?: (path: string) => Response | Promise<Response>
 }
 
 /** Fetch mock behind one detail page: the title, the connection, the rescan. */
@@ -83,7 +85,7 @@ function mockDetail({ movie, series, connections, rescan }: DetailFixtures) {
       return jsonResponse(series)
     }
     if (/^\/api\/library\/(items|series)\/\d+\/rescan$/.test(url.pathname) && method === 'POST') {
-      return rescan ? rescan(url.pathname) : jsonResponse({ accepted: true, reread: 'ok' }, 202)
+      return rescan ? await rescan(url.pathname) : jsonResponse({ accepted: true, reread: 'ok' }, 202)
     }
     return jsonResponse({ error: 'unexpected', code: 'not_found' }, 404)
   })
@@ -91,29 +93,35 @@ function mockDetail({ movie, series, connections, rescan }: DetailFixtures) {
   return fetchMock
 }
 
-describe('media detail action row (owner ruling, 2026-11-29)', () => {
-  it('renders exactly Rescan and Open in Radarr, with no inert action', async () => {
-    mockDetail({
-      movie: movieResource(),
-      connections: [arrConnection('radarr')],
-    })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/1' })
+function movieRoute() {
+  return (
+    <Routes>
+      <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
+    </Routes>
+  )
+}
+
+function seriesRoute() {
+  return (
+    <Routes>
+      <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
+    </Routes>
+  )
+}
+
+describe('media detail action row (owner ruling, 2026-11-29; #343)', () => {
+  it('renders exactly one Rescan button and no link, with no inert action', async () => {
+    mockDetail({ movie: movieResource() })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/1' })
 
     const actions = await screen.findByRole('group', { name: 'Actions' })
 
-    // Exactly one button and one link: Rescan and Open in Radarr.
+    // The owner removed "Open in Radarr" entirely: Rescan is the whole row.
     const buttons = within(actions).getAllByRole('button')
-    const links = within(actions).getAllByRole('link')
     expect(buttons).toHaveLength(1)
     expect(buttons[0]).toHaveTextContent('Rescan')
-    expect(links).toHaveLength(1)
-    expect(links[0]).toHaveTextContent('Open in Radarr')
-    // No disabled state anywhere in the row: an unusable action is not rendered.
     expect(buttons[0]).toBeEnabled()
+    expect(screen.queryByRole('link', { name: /Open in/ })).toBeNull()
 
     // Every arr write action is absent — not disabled, not a placeholder.
     for (const forbidden of [
@@ -137,49 +145,21 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
     expect(screen.queryByRole('button', { name: /disabled/i })).toBeNull()
   })
 
-  it('opens the movie in Radarr at the saved base URL, never a guessed item path', async () => {
-    mockDetail({
-      movie: movieResource({ arr_id: 318 }),
-      connections: [arrConnection('radarr', { base_url: 'http://radarr.lan:7878/' })],
-    })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/1' })
+  it('puts the aria-hidden glyph and the explanatory tooltip on Rescan (#364)', async () => {
+    mockDetail({ movie: movieResource() })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/1' })
 
-    const link = await screen.findByRole('link', { name: 'Open in Radarr' })
-    // Radarr routes movies by slug, not by the numeric movieId Dubarr mirrors,
-    // so the link is the normalised base URL (#207 adds a slug; until then no
-    // item path is constructed).
-    const href = link.getAttribute('href') ?? ''
-    expect(href).toBe('http://radarr.lan:7878')
-    expect(href).not.toContain('/movie/')
-    expect(new URL(href).pathname).toBe('/')
-    expect(link).toHaveAttribute('target', '_blank')
-    expect(link).toHaveAttribute('rel', expect.stringContaining('noreferrer'))
-  })
-
-  it('keeps the base URL when the mirror carries no product id', async () => {
-    mockDetail({
-      movie: movieResource({ arr_id: undefined }),
-      connections: [arrConnection('radarr')],
-    })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/1' })
-
-    const link = await screen.findByRole('link', { name: 'Open in Radarr' })
-    expect(link).toHaveAttribute('href', 'http://radarr.lan:7878')
+    const actions = await screen.findByRole('group', { name: 'Actions' })
+    const button = within(actions).getByRole('button', { name: 'Rescan' })
+    expect(button).toHaveAttribute('title', MOVIE_TOOLTIP)
+    // The glyph is decorative: the accessible name stays "Rescan".
+    expect(button.querySelector('[aria-hidden="true"]')).toHaveTextContent('↻')
   })
 
   it('rescans the movie and reports the honest re-read verdict', async () => {
     const user = userEvent.setup()
     const fetchMock = mockDetail({
       movie: movieResource({ id: 41 }),
-      connections: [arrConnection('radarr')],
       rescan: () =>
         jsonResponse(
           {
@@ -190,11 +170,7 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
           202,
         ),
     })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/41' })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/41' })
 
     const actions = await screen.findByRole('group', { name: 'Actions' })
     await user.click(within(actions).getByRole('button', { name: 'Rescan' }))
@@ -216,25 +192,41 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
     expect(posts).toHaveLength(1)
   })
 
-  it('opens the series in Sonarr at the base URL and rescans by the series id', async () => {
+  it('shows the busy label and withholds the tooltip while rescanning', async () => {
     const user = userEvent.setup()
-    const fetchMock = mockDetail({
-      series: seriesResource(),
-      connections: [arrConnection('sonarr', { base_url: 'http://sonarr.lan:8989' })],
+    let release: ((response: Response) => void) | undefined
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve
     })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
-      </Routes>,
-      { route: '/library/sonarr/7' })
+    mockDetail({ movie: movieResource(), rescan: () => pending })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/1' })
+
+    const actions = await screen.findByRole('group', { name: 'Actions' })
+    await user.click(within(actions).getByRole('button', { name: 'Rescan' }))
+
+    const busy = await screen.findByRole('button', { name: 'Rescanning...' })
+    expect(busy).toBeDisabled()
+    // A native title does not surface on a disabled button everywhere (#364).
+    expect(busy).not.toHaveAttribute('title')
+
+    release?.(jsonResponse({ accepted: true, reread: 'ok' }, 202))
+    await waitFor(() =>
+      expect(within(actions).getByRole('button', { name: 'Rescan' })).toBeEnabled(),
+    )
+  })
+
+  it('rescans the series by the series id, with the series tooltip', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockDetail({ series: seriesResource() })
+    renderWithProviders(seriesRoute(), { route: '/library/sonarr/7' })
 
     const actions = await screen.findByRole('group', { name: 'Actions' })
     expect(within(actions).getAllByRole('button')).toHaveLength(1)
-    const open = within(actions).getByRole('link', { name: 'Open in Sonarr' })
-    expect(open.getAttribute('href')).toBe('http://sonarr.lan:8989')
-    expect(open.getAttribute('href')).not.toContain('/series/')
+    const button = within(actions).getByRole('button', { name: 'Rescan' })
+    expect(button).toHaveAttribute('title', SERIES_TOOLTIP)
+    expect(screen.queryByRole('link', { name: /Open in/ })).toBeNull()
 
-    await user.click(within(actions).getByRole('button', { name: 'Rescan' }))
+    await user.click(button)
     await waitFor(() =>
       expect(
         (
@@ -249,28 +241,26 @@ describe('media detail action row (owner ruling, 2026-11-29)', () => {
     )
   })
 
-  it('hides the arr link when no connection can be read, never a dead button', async () => {
-    mockDetail({ movie: movieResource(), connections: [] })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/1' })
+  it('renders no link and reads no connection now that the link is gone', async () => {
+    const fetchMock = mockDetail({ movie: movieResource() })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/1' })
 
     const actions = await screen.findByRole('group', { name: 'Actions' })
     expect(within(actions).getAllByRole('button')).toHaveLength(1)
     expect(within(actions).queryByRole('link')).toBeNull()
+    const connectionReads = (
+      fetchMock.mock.calls as unknown as Array<[RequestInfo | URL]>
+    ).filter(
+      ([input]) => new URL(String(input), 'http://localhost').pathname === '/api/settings/arr',
+    )
+    expect(connectionReads).toHaveLength(0)
   })
 })
 
 describe('media detail header facts', () => {
   it('shows the movie facts, its root folder and its target file', async () => {
-    mockDetail({ movie: movieResource(), connections: [arrConnection('radarr')] })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/1' })
+    mockDetail({ movie: movieResource() })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/1' })
 
     expect(await screen.findByRole('heading', { name: 'Arrival' })).toBeInTheDocument()
     expect(screen.getByText('2016')).toBeInTheDocument()
@@ -284,12 +274,8 @@ describe('media detail header facts', () => {
   })
 
   it('shows the series facts and its episode counts', async () => {
-    mockDetail({ series: seriesResource(), connections: [arrConnection('sonarr')] })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
-      </Routes>,
-      { route: '/library/sonarr/7' })
+    mockDetail({ series: seriesResource() })
+    renderWithProviders(seriesRoute(), { route: '/library/sonarr/7' })
 
     expect(await screen.findByRole('heading', { name: 'The Office' })).toBeInTheDocument()
     expect(screen.getByText('30 of 32')).toBeInTheDocument()
@@ -298,11 +284,7 @@ describe('media detail header facts', () => {
 
   it('a missing movie id is a 404 card, not a blank page', async () => {
     mockDetail({ movie: null })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/999' })
+    renderWithProviders(movieRoute(), { route: '/library/radarr/999' })
 
     expect(await screen.findByText('No movie with this id.')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: '← Radarr' })).toHaveAttribute(
@@ -313,11 +295,7 @@ describe('media detail header facts', () => {
 
   it('a missing series id is a 404 card, not a blank page', async () => {
     mockDetail({ series: null })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
-      </Routes>,
-      { route: '/library/sonarr/999' })
+    renderWithProviders(seriesRoute(), { route: '/library/sonarr/999' })
 
     expect(await screen.findByText('No series with this id.')).toBeInTheDocument()
   })
@@ -325,12 +303,7 @@ describe('media detail header facts', () => {
   it('a non-numeric or zero movie id is the 404 card, never a load error', async () => {
     const fetchMock = mockDetail({ movie: movieResource() })
     for (const route of ['/library/radarr/not-a-number', '/library/radarr/0']) {
-      const view = renderWithProviders(
-        <Routes>
-          <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-        </Routes>,
-        { route },
-      )
+      const view = renderWithProviders(movieRoute(), { route })
       expect(await screen.findByText('No movie with this id.')).toBeInTheDocument()
       expect(screen.queryByText(/Could not load this movie/)).toBeNull()
       view.unmount()
@@ -347,12 +320,7 @@ describe('media detail header facts', () => {
   it('a non-numeric or zero series id is the 404 card, never a load error', async () => {
     const fetchMock = mockDetail({ series: seriesResource() })
     for (const route of ['/library/sonarr/not-a-number', '/library/sonarr/0']) {
-      const view = renderWithProviders(
-        <Routes>
-          <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
-        </Routes>,
-        { route },
-      )
+      const view = renderWithProviders(seriesRoute(), { route })
       expect(await screen.findByText('No series with this id.')).toBeInTheDocument()
       expect(screen.queryByText(/Could not load this series/)).toBeNull()
       view.unmount()
@@ -363,57 +331,5 @@ describe('media detail header facts', () => {
       .map(([input]) => new URL(String(input), 'http://localhost').pathname)
       .filter((path) => /^\/api\/library\/series\/\d+$/.test(path))
     expect(reads).toHaveLength(0)
-  })
-})
-
-describe('openInArrUrl (#207)', () => {
-  it('routes movies and series by the mirrored title slug', () => {
-    // The lab confirmed both shapes: a numeric id 404s, the slug resolves.
-    expect(openInArrUrl('http://radarr.lan:7878/', 'radarr', 'shrek-2001')).toBe(
-      'http://radarr.lan:7878/movie/shrek-2001',
-    )
-    expect(openInArrUrl('http://sonarr.lan:8989', 'sonarr', 'the-office')).toBe(
-      'http://sonarr.lan:8989/series/the-office',
-    )
-  })
-
-  it('falls back to the normalised base URL when the slug is empty', () => {
-    expect(openInArrUrl('http://radarr.lan:7878/', 'radarr', '')).toBe('http://radarr.lan:7878')
-    expect(openInArrUrl('http://sonarr.lan:8989', 'sonarr', undefined)).toBe(
-      'http://sonarr.lan:8989',
-    )
-  })
-
-  it('opens the movie at its slug path on the detail page', async () => {
-    mockDetail({
-      movie: movieResource({ title_slug: 'shrek-2001' }),
-      connections: [arrConnection('radarr', { base_url: 'http://radarr.lan:7878/' })],
-    })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/radarr/:id" element={<RadarrDetailPage />} />
-      </Routes>,
-      { route: '/library/radarr/1' })
-
-    const link = await screen.findByRole('link', { name: 'Open in Radarr' })
-    expect(link).toHaveAttribute('href', 'http://radarr.lan:7878/movie/shrek-2001')
-    expect(link).toHaveAttribute('target', '_blank')
-  })
-})
-
-describe('openInArrUrl series wiring (#207)', () => {
-  it('opens the series at its slug path on the detail page', async () => {
-    mockDetail({
-      series: seriesResource({ title_slug: 'the-office' }),
-      connections: [arrConnection('sonarr', { base_url: 'http://sonarr.lan:8989' })],
-    })
-    renderWithProviders(
-      <Routes>
-        <Route path="/library/sonarr/:id" element={<SonarrDetailPage />} />
-      </Routes>,
-      { route: '/library/sonarr/7' })
-
-    const link = await screen.findByRole('link', { name: 'Open in Sonarr' })
-    expect(link).toHaveAttribute('href', 'http://sonarr.lan:8989/series/the-office')
   })
 })

@@ -5,7 +5,7 @@ import { ArrActions } from '../../components/library/ArrActions'
 import { EligibilityBadge } from '../../components/library/EligibilityBadge'
 import { PerFileHistory } from '../../components/history/PerFileHistory'
 import { ApiError, type LibraryMovieResource } from '../../lib/api'
-import { useArrConnections, useLibraryMovie } from '../../lib/hooks'
+import { useLibraryMovie } from '../../lib/hooks'
 import { basename, eligibilityLabel, OUTSIDE_ROOTS_LABEL, relativeTime } from '../../lib/library'
 
 /** One labelled fact of the header; a missing value is a dash, never an empty cell. */
@@ -46,7 +46,8 @@ function MovieFacts({ movie }: { movie: LibraryMovieResource }) {
 
 /**
  * One Radarr movie (#193): header facts, then the owner-ruled action row —
- * Rescan and Open in Radarr, nothing that writes to the arr.
+ * Rescan only, nothing that writes to the arr and no link into Radarr (#343
+ * removed Open in Radarr).
  *
  * `:id` is the cache row id the list links with, so the route and the row agree;
  * a missing row is a 404 card, never a blank page.
@@ -59,12 +60,6 @@ export function RadarrDetailPage() {
   // page and never a request.
   const validId = Number.isInteger(movieId) && movieId > 0
   const movie = useLibraryMovie(movieId)
-  // The saved connection's base URL is the only source of the deep link, and it
-  // is admin-scoped like every library route. A failed read just hides the
-  // link: no guess, no dead button.
-  const connections = useArrConnections()
-  const baseUrl =
-    connections.data?.instances.find((instance) => instance.kind === 'radarr')?.base_url ?? ''
 
   const back = (
     <Link to="/library/radarr" className="text-sm text-accent-400 hover:text-accent-300">
@@ -138,14 +133,7 @@ export function RadarrDetailPage() {
           ]
             .filter(Boolean)
             .join(' · ')}
-          actions={
-            <ArrActions
-              kind="radarr"
-              rescanId={data.id}
-              baseUrl={baseUrl}
-              titleSlug={data.title_slug}
-            />
-          }
+          actions={<ArrActions kind="radarr" rescanId={data.id} />}
         />
       </div>
       <Card>

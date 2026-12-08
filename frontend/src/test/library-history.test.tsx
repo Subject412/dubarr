@@ -313,10 +313,9 @@ describe('per-file history empty state', () => {
 })
 
 describe('per-file history leaves the action row alone', () => {
-  it('names Radarr own History and still renders only Rescan and Open in Radarr', async () => {
+  it('names Radarr own History and renders Rescan only, with no link', async () => {
     mockDetail({
       movie: movieResource(),
-      connections: [arrConnection('radarr', { base_url: 'http://radarr.lan:7878/' })],
       extractions: () => ({ body: pageOf([extractionItem()]) }),
       muxes: () => ({ body: pageOf([muxItem()]) }),
     })
@@ -328,22 +327,19 @@ describe('per-file history leaves the action row alone', () => {
 
     const actions = await screen.findByRole('group', { name: 'Actions' })
     const buttons = within(actions).getAllByRole('button')
-    const links = within(actions).getAllByRole('link')
     expect(buttons).toHaveLength(1)
     expect(buttons[0]).toHaveTextContent('Rescan')
-    expect(links).toHaveLength(1)
-    expect(links[0]).toHaveTextContent('Open in Radarr')
-    expect(links[0]).toHaveAttribute('href', 'http://radarr.lan:7878')
+    // #343 removed "Open in Radarr": the trimmed row is the button and nothing else.
+    expect(within(actions).queryByRole('link')).toBeNull()
     for (const forbidden of ['Search', 'Interactive Search', 'Preview Rename', 'Manage Files', 'Edit', 'Delete']) {
       expect(within(actions).queryByRole('button', { name: forbidden })).toBeNull()
       expect(within(actions).queryByRole('link', { name: forbidden })).toBeNull()
     }
   })
 
-  it('names Sonarr own History and still renders only Rescan and Open in Sonarr', async () => {
+  it('names Sonarr own History and renders Rescan only, with no link', async () => {
     mockDetail({
       series: seriesResource({ id: 7 }),
-      connections: [arrConnection('sonarr', { base_url: 'http://sonarr.lan:8989' })],
       extractions: () => ({ body: pageOf([extractionItem()]) }),
       muxes: () => ({ body: pageOf([muxItem()]) }),
     })
@@ -355,12 +351,9 @@ describe('per-file history leaves the action row alone', () => {
 
     const actions = await screen.findByRole('group', { name: 'Actions' })
     const buttons = within(actions).getAllByRole('button')
-    const links = within(actions).getAllByRole('link')
     expect(buttons).toHaveLength(1)
     expect(buttons[0]).toHaveTextContent('Rescan')
-    expect(links).toHaveLength(1)
-    expect(links[0]).toHaveTextContent('Open in Sonarr')
-    expect(links[0]).toHaveAttribute('href', 'http://sonarr.lan:8989')
+    expect(within(actions).queryByRole('link')).toBeNull()
     for (const forbidden of ['Search', 'Interactive Search', 'Preview Rename', 'Manage Files', 'Edit', 'Delete']) {
       expect(within(actions).queryByRole('button', { name: forbidden })).toBeNull()
       expect(within(actions).queryByRole('link', { name: forbidden })).toBeNull()

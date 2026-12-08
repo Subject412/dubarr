@@ -18,6 +18,7 @@ import {
 } from '../../lib/library'
 import { api } from '../../lib/api'
 import { EligibilityBadge } from './EligibilityBadge'
+import { RescanMenu } from './RescanMenu'
 import { useRowRescan } from './useRowRescan'
 
 /** Page sizes the TV shows tab offers; the route clamps to the same maximum. */
@@ -29,34 +30,6 @@ const EPISODE_PAGE_SIZE = 200
 /** Rescan state is keyed by kind so a series and an episode id cannot collide. */
 const seriesKey = (id: number) => `series:${id}`
 const episodeKey = (id: number) => `episode:${id}`
-
-/** One row's Rescan button plus its inline verdict. */
-function RescanCell({
-  rescanning,
-  note,
-  title,
-  cellClassName = 'px-3 py-2',
-  onClick,
-}: {
-  rescanning: boolean
-  note?: string
-  title: string
-  cellClassName?: string
-  onClick: () => void
-}) {
-  return (
-    <td className={cellClassName}>
-      <Button variant="secondary" size="sm" disabled={rescanning} onClick={onClick} title={title}>
-        {rescanning ? 'Rescanning...' : 'Rescan'}
-      </Button>
-      {note && (
-        <p role="status" className="mt-1 max-w-64 text-xs text-amber-300">
-          {note}
-        </p>
-      )}
-    </td>
-  )
-}
 
 /** `S02E03`, the same code the Films tab shows for an episode row. */
 function episodeCode(season: number, episode: number): string {
@@ -160,11 +133,13 @@ function EpisodesPanel({ seriesId, seasonNumber }: { seriesId: number; seasonNum
                       )}
                     </div>
                   </td>
-                  <RescanCell
+                  <RescanMenu
+                    label={`Actions for ${episode.title || episodeCode(episode.season_number ?? seasonNumber, episode.episode_number ?? 0)}`}
+                    title="Asks Sonarr to rescan this episode's series and re-read the episode."
                     rescanning={rescan.inFlight.has(episodeKey(episode.id))}
                     note={rescan.notes[episodeKey(episode.id)]}
-                    title="Asks Sonarr to rescan this episode's series and re-read the episode."
-                    onClick={() =>
+                    cellClassName="px-3 py-2"
+                    onRescan={() =>
                       void rescan.start(episodeKey(episode.id), () => rescanLibraryItem(episode.id))
                     }
                   />
@@ -524,12 +499,12 @@ export function SeriesTab({
                           )}
                         </td>
                         <td className="px-4 py-3 text-xs text-zinc-400">{row.instance || '—'}</td>
-                        <RescanCell
+                        <RescanMenu
+                          label={`Actions for ${row.title}`}
+                          title="Asks Sonarr to rescan this series and re-read all of its episodes."
                           rescanning={rescan.inFlight.has(seriesKey(row.id))}
                           note={rescan.notes[seriesKey(row.id)]}
-                          title="Asks Sonarr to rescan this series and re-read all of its episodes."
-                          cellClassName="px-4 py-3"
-                          onClick={() =>
+                          onRescan={() =>
                             void rescan.start(seriesKey(row.id), () =>
                               rescanLibrarySeries(row.id),
                             )

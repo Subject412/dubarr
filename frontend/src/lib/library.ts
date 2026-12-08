@@ -322,27 +322,6 @@ export function emptyRootDetail(kind: LibraryKind): string {
 }
 
 /**
- * "Open in Radarr/Sonarr": the saved connection's `base_url` plus the item's
- * slug, normalised.
- *
- * Both products route a title by a slug (`/movie/shrek-2001`,
- * `/series/the-office`), not by the numeric id Dubarr mirrors, so a numeric
- * path would 404. The slug is the one the mirror stores (migration 0014); a row
- * that predates it, or an instance that omitted it, reads empty — then the
- * product's own home page is the honest link, never a guessed item path.
- */
-export function openInArrUrl(
-  baseUrl: string,
-  kind: LibraryKind,
-  titleSlug?: string | null,
-): string {
-  const base = baseUrl.trim().replace(/\/+$/, '')
-  const slug = (titleSlug ?? '').trim().replace(/^\/+|\/+$/g, '')
-  if (base === '' || slug === '') return base
-  return `${base}/${kind === 'radarr' ? 'movie' : 'series'}/${slug}`
-}
-
-/**
  * Backend timestamps are UTC `YYYY-MM-DD HH:MM:SS`. A bare space-separated
  * string parses as *local* time in most engines, so the zone is made explicit
  * (the server always writes UTC).

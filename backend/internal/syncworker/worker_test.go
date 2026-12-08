@@ -247,6 +247,24 @@ func (r *rig) newJob(t *testing.T) int64 {
 	return rec.ID
 }
 
+// newManualJob creates one queued job with no import_queue origin: the Studio
+// (manual) origin, whose approval says nothing about writing the library. Its
+// mux is admitted only by a publish request, never by a start marker, a hint or
+// an ungated Automatic pass.
+func (r *rig) newManualJob(t *testing.T) int64 {
+	t.Helper()
+	rec, err := r.store.CreateSyncJob(context.Background(), store.SyncJobCreate{
+		VaultTrackID:         r.trackID,
+		TargetLibraryCacheID: r.libID,
+		TargetVideoPath:      r.target,
+		TargetLangISO2:       "pl",
+	})
+	if err != nil {
+		t.Fatalf("CreateSyncJob (manual): %v", err)
+	}
+	return rec.ID
+}
+
 // stage makes the per-job directory look like a successful Execute left it.
 func (r *rig) stage(t *testing.T, jobID int64) string {
 	t.Helper()

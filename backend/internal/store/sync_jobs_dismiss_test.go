@@ -244,6 +244,17 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 			t.Fatalf("job %d mux_requested_at = empty, want a timestamp", id)
 		}
 	}
+	assertNoPublish := func(t *testing.T, id int64) {
+		t.Helper()
+		var marker sql.NullString
+		if err := st.DB.QueryRow(
+			`SELECT publish_requested_at FROM sync_mux_jobs WHERE id = ?`, id).Scan(&marker); err != nil {
+			t.Fatalf("read publish marker of job %d: %v", id, err)
+		}
+		if marker.Valid {
+			t.Fatalf("job %d publish_requested_at = %q, want NULL", id, marker.String)
+		}
+	}
 
 	t.Run("hint sets the marker with the queue move", func(t *testing.T) {
 		id := insertJobInStatus(t, st, SyncJobNeedsReview)
@@ -266,6 +277,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 		if ok, err := st.ClaimSyncJob(ctx, id, true); err != nil || !ok {
 			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
 		}
+		markPublishRequested(t, st, id)
 		if held, err := st.HoldSyncJob(ctx, id, HeldReasonWaitingForTags); err != nil || !held {
 			t.Fatalf("HoldSyncJob = %v/%v", held, err)
 		}
@@ -273,6 +285,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 			t.Fatalf("status after hold = %q, want held", rec.Status)
 		}
 		assertMarker(t, id, false)
+		assertNoPublish(t, id)
 	})
 
 	t.Run("fail clears the marker", func(t *testing.T) {
@@ -283,6 +296,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 		if ok, err := st.ClaimSyncJob(ctx, id, true); err != nil || !ok {
 			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
 		}
+		markPublishRequested(t, st, id)
 		if failed, err := st.FailSyncJob(ctx, id, "analysis broke"); err != nil || !failed {
 			t.Fatalf("FailSyncJob = %v/%v", failed, err)
 		}
@@ -290,6 +304,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 			t.Fatalf("status after failure = %q, want failed", rec.Status)
 		}
 		assertMarker(t, id, false)
+		assertNoPublish(t, id)
 	})
 
 	t.Run("report-bearing failure clears the marker", func(t *testing.T) {
@@ -300,6 +315,7 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 		if ok, err := st.ClaimSyncJob(ctx, id, true); err != nil || !ok {
 			t.Fatalf("ClaimSyncJob = %v/%v", ok, err)
 		}
+		markPublishRequested(t, st, id)
 		if failed, err := st.RecordSyncJobReportAndFail(ctx, id, "same_lang_reference", 10, 0, nil, "unmuxable", "", ""); err != nil || !failed {
 			t.Fatalf("RecordSyncJobReportAndFail = %v/%v", failed, err)
 		}
@@ -307,10 +323,12 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 			t.Fatalf("status after report failure = %q, want failed", rec.Status)
 		}
 		assertMarker(t, id, false)
+		assertNoPublish(t, id)
 	})
 
 	t.Run("target-changed requeue sets the marker", func(t *testing.T) {
 		id := insertJobInStatus(t, st, SyncJobMuxing)
+		markPublishRequested(t, st, id)
 		if requeued, err := st.RequeueSyncJob(ctx, id); err != nil || !requeued {
 			t.Fatalf("RequeueSyncJob = %v/%v", requeued, err)
 		}
@@ -318,5 +336,6 @@ func TestSyncJobRunRequestMarkerLifecycle(t *testing.T) {
 			t.Fatalf("status after requeue = %q, want queued", rec.Status)
 		}
 		assertMarker(t, id, true)
+		assertNoPublish(t, id)
 	})
 }

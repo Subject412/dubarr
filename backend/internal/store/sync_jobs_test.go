@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
 	"path"
 	"path/filepath"
@@ -1998,6 +1999,140 @@ func TestManualAnalysisParkClearsStartRequest(t *testing.T) {
 	}
 	if moved, err := st.StartSyncJobMux(ctx, queue.ID, true); err != nil || !moved {
 		t.Fatalf("StartSyncJobMux(queue-origin parked) = %v/%v, want true/nil", moved, err)
+	}
+}
+
+// TestRequestSyncJobPublish pins the Publish request: exactly a manual
+// ready_for_review row is admitted, both markers are written (the admission and
+// the run marker), a duplicate/other state/queue-origin row is refused, and the
+// publish marker survives the start so a failed mux can tell it was a publish.
+func TestRequestSyncJobPublish(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	manual := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if err := st.RequestSyncJobPublish(ctx, manual); err != nil {
+		t.Fatalf("RequestSyncJobPublish: %v", err)
+	}
+	rec := mustJob(t, st, manual)
+	if rec.Status != SyncJobReadyForReview {
+		t.Errorf("status after Publish = %q, want ready_for_review (the request is a marker)", rec.Status)
+	}
+	if rec.PublishRequestedAt == "" || rec.MuxRequestedAt == "" {
+		t.Fatalf("markers after Publish = publish %q / mux %q, want both set",
+			rec.PublishRequestedAt, rec.MuxRequestedAt)
+	}
+	if err := st.RequestSyncJobPublish(ctx, manual); !errors.Is(err, ErrSyncJobState) {
+		t.Errorf("second Publish error = %v, want ErrSyncJobState", err)
+	}
+
+	// The request admits the mux in Manual, and survives the start: the failed
+	// publish path reads it to return the row to ready.
+	if started, err := st.StartSyncJobMux(ctx, manual, true); err != nil || !started {
+		t.Fatalf("StartSyncJobMux after Publish = %v/%v, want true/nil", started, err)
+	}
+	rec = mustJob(t, st, manual)
+	if rec.Status != SyncJobMuxing {
+		t.Fatalf("status after start = %q, want muxing", rec.Status)
+	}
+	if rec.MuxRequestedAt != "" || rec.PublishRequestedAt == "" {
+		t.Errorf("markers after start = mux %q / publish %q, want run cleared and publish kept",
+			rec.MuxRequestedAt, rec.PublishRequestedAt)
+	}
+	if completed, err := st.CompleteSyncJob(ctx, manual); err != nil || !completed {
+		t.Fatalf("CompleteSyncJob = %v/%v, want true/nil", completed, err)
+	}
+	if rec := mustJob(t, st, manual); rec.PublishRequestedAt != "" {
+		t.Errorf("completed row kept publish_requested_at = %q, want NULL", rec.PublishRequestedAt)
+	}
+
+	// Only a parked row: a queued job's whole-run start is a different marker.
+	queued := insertJobInStatus(t, st, SyncJobQueued)
+	if err := st.RequestSyncJobPublish(ctx, queued); !errors.Is(err, ErrSyncJobState) {
+		t.Errorf("Publish of a queued job error = %v, want ErrSyncJobState", err)
+	}
+
+	// Only a manual row: an approval's queue origin already meant publish.
+	queueID := insertApprovalQueueRow(t, st, t.TempDir(), "Queue.PL.mka")
+	automatic := insertJobInStatus(t, st, SyncJobReadyForReview)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET origin_queue_id = ? WHERE id = ?`, queueID, automatic); err != nil {
+		t.Fatalf("set queue origin: %v", err)
+	}
+	if err := st.RequestSyncJobPublish(ctx, automatic); !errors.Is(err, ErrSyncJobState) {
+		t.Errorf("Publish of a queue-origin job error = %v, want ErrSyncJobState", err)
+	}
+	if rec := mustJob(t, st, automatic); rec.PublishRequestedAt != "" {
+		t.Errorf("refused Publish set publish_requested_at = %q", rec.PublishRequestedAt)
+	}
+
+	if err := st.RequestSyncJobPublish(ctx, 424242); !errors.Is(err, ErrSyncJobNotFound) {
+		t.Errorf("Publish of an unknown id error = %v, want ErrSyncJobNotFound", err)
+	}
+}
+
+// TestAbortPublish pins the failed-publish move: a muxing row that carries the
+// publish request returns to ready_for_review with the error and no markers; a
+// queue-origin or non-muxing row is refused (FailSyncJob keeps those).
+func TestAbortPublish(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	id := insertJobInStatus(t, st, SyncJobMuxing)
+	markPublishRequested(t, st, id)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET mux_requested_at = CURRENT_TIMESTAMP WHERE id = ?`, id); err != nil {
+		t.Fatalf("seed the run marker: %v", err)
+	}
+	aborted, err := st.AbortPublish(ctx, id, "mkvmerge: boom")
+	if err != nil || !aborted {
+		t.Fatalf("AbortPublish = %v/%v, want true/nil", aborted, err)
+	}
+	rec := mustJob(t, st, id)
+	if rec.Status != SyncJobReadyForReview {
+		t.Errorf("status after abort = %q, want ready_for_review", rec.Status)
+	}
+	if !strings.Contains(rec.ErrorMessage, "mkvmerge: boom") {
+		t.Errorf("error_message = %q, want the publish failure", rec.ErrorMessage)
+	}
+	if rec.MuxRequestedAt != "" || rec.PublishRequestedAt != "" {
+		t.Errorf("markers after abort = mux %q / publish %q, want both empty",
+			rec.MuxRequestedAt, rec.PublishRequestedAt)
+	}
+	if err := st.RequestSyncJobPublish(ctx, id); err != nil {
+		t.Errorf("republishing an aborted row: %v", err)
+	}
+
+	// A queue-origin mux has no publish request: its failure is terminal.
+	queueID := insertApprovalQueueRow(t, st, t.TempDir(), "Queue.PL.mka")
+	automatic := insertJobInStatus(t, st, SyncJobMuxing)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET origin_queue_id = ? WHERE id = ?`, queueID, automatic); err != nil {
+		t.Fatalf("set queue origin: %v", err)
+	}
+	if aborted, err := st.AbortPublish(ctx, automatic, "boom"); err != nil || aborted {
+		t.Errorf("AbortPublish of a queue-origin mux = %v/%v, want false/nil", aborted, err)
+	}
+	if rec := mustJob(t, st, automatic); rec.Status != SyncJobMuxing {
+		t.Errorf("refused abort moved the row to %q", rec.Status)
+	}
+
+	// A published row is not muxing: nothing to abort.
+	ready := insertJobInStatus(t, st, SyncJobReadyForReview)
+	markPublishRequested(t, st, ready)
+	if aborted, err := st.AbortPublish(ctx, ready, "boom"); err != nil || aborted {
+		t.Errorf("AbortPublish of a ready row = %v/%v, want false/nil", aborted, err)
+	}
+	if aborted, err := st.AbortPublish(ctx, 424242, "boom"); err != nil || aborted {
+		t.Errorf("AbortPublish of an unknown id = %v/%v, want false/nil", aborted, err)
 	}
 }
 

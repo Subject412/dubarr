@@ -127,6 +127,13 @@ type SyncJobRecord struct {
 	// clears it on a hold, a failure, a review park and a manual-origin analysis
 	// park (where it meant "analyse now" and the mux waits for Publish).
 	MuxRequestedAt string
+	// PublishRequestedAt records the operator's durable Publish request on a
+	// manual-origin ready_for_review job (migration 0022). It is the only
+	// admission to the mux for a manual row; a queue-origin row's approval
+	// already means publish. It is set together with MuxRequestedAt, cleared
+	// when the mux starts, and cleared on a hold, a requeue, a failure or a
+	// failed-publish abort.
+	PublishRequestedAt string
 	// DismissedAt records the operator's acknowledgement of a failed row
 	// (migration 0013). It is written only on a failed row and never cleared;
 	// empty means undismissed.
@@ -301,6 +308,7 @@ const syncJobColumns = `
 	       COALESCE(j.force_ignore_tag_filter, 0), COALESCE(j.held_reason, ''),
 	       COALESCE(j.origin_queue_id, 0),
 	       COALESCE(j.mux_requested_at, ''), COALESCE(j.dismissed_at, ''),
+	       COALESCE(j.publish_requested_at, ''),
 	       COALESCE(j.detected_fps_ratio, 1.0), COALESCE(j.speed_mode, 'none'),
 	       COALESCE(j.start_gated, 0),
 	       m.title, COALESCE(m.year, 0), m.media_type,
@@ -321,7 +329,7 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.WorkDirPath, &rec.OutputPath,
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
-		&rec.MuxRequestedAt, &rec.DismissedAt,
+		&rec.MuxRequestedAt, &rec.DismissedAt, &rec.PublishRequestedAt,
 		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated,
 		&rec.MediaTitle, &year, &rec.MediaType,
 		&season, &episode)
@@ -574,7 +582,8 @@ func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool,
 	if !validHoldReason(reason) {
 		return false, fmt.Errorf("store: hold sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobHeld, "held_reason = ?, mux_requested_at = NULL", reason)
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobHeld,
+		"held_reason = ?, mux_requested_at = NULL, publish_requested_at = NULL", reason)
 }
 
 // CancelSyncJob cancels a job by id; the table admits queued, held and
@@ -620,8 +629,9 @@ func (s *Store) CancelSyncJobsByOrigin(ctx context.Context, queueID int64, reaso
 // The column names below are package constants, never caller input: the
 // zero-row classifier builds its re-read with one of them.
 const (
-	syncJobDismissedColumn    = "dismissed_at"
-	syncJobMuxRequestedColumn = "mux_requested_at"
+	syncJobDismissedColumn        = "dismissed_at"
+	syncJobMuxRequestedColumn     = "mux_requested_at"
+	syncJobPublishRequestedColumn = "publish_requested_at"
 )
 
 // DismissFailedSyncJob records the operator's acknowledgement of a failed job:
@@ -714,9 +724,12 @@ func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
 }
 
 // StartSyncJobMux claims a parked job for the mux: it moves
-// ready_for_review -> muxing and clears the request marker in the same guarded
-// UPDATE. The guard derives from syncJobTransitions, so only a parked job may
-// start; found=false means the row is unknown or not ready_for_review.
+// ready_for_review -> muxing and clears the run marker in the same guarded
+// UPDATE. The publish request (publish_requested_at) survives the start: it is
+// what tells a failed mux to return the row to ready (AbortPublish) rather than
+// fail it, and every terminal path clears it. The guard derives from
+// syncJobTransitions, so only a parked job may start; found=false means the row
+// is unknown or not ready_for_review.
 //
 // requested names the mode the caller selected the row in and is part of the
 // guard, so an operator start and an Automatic one cannot consume each other's
@@ -731,6 +744,53 @@ func (s *Store) StartSyncJobMux(ctx context.Context, id int64, requested bool) (
 	}
 	return s.transitionSyncJobWhere(ctx, s.DB, id, []SyncJobStatus{SyncJobReadyForReview},
 		SyncJobMuxing, "mux_requested_at = NULL", syncJobMuxPublishWhere+" AND "+marker)
+}
+
+// RequestSyncJobPublish records the operator's durable Publish request on a
+// manual-origin job parked at ready_for_review. Publish is the only admission
+// that muxes a manual row, so the guard is exact: a manual origin, parked, with
+// no request yet. It writes both markers: publish_requested_at is the admission
+// the worker's selection and claim read, and mux_requested_at is the run marker
+// the start path already uses, so a published row is claimable in Manual mode
+// without a second call. A second request, another status or a queue-origin job
+// is ErrSyncJobState; an unknown id is ErrSyncJobNotFound.
+func (s *Store) RequestSyncJobPublish(ctx context.Context, id int64) error {
+	clause, guardArgs := syncJobMoveClause("status", []SyncJobStatus{SyncJobReadyForReview})
+	args := []any{id}
+	args = append(args, guardArgs...)
+	res, err := s.DB.ExecContext(ctx, `
+		UPDATE sync_mux_jobs
+		SET publish_requested_at = CURRENT_TIMESTAMP,
+		    mux_requested_at = CURRENT_TIMESTAMP,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND `+clause+`
+		  AND origin_queue_id IS NULL
+		  AND publish_requested_at IS NULL`, args...)
+	if err != nil {
+		return fmt.Errorf("store: request sync job %d publish: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: request sync job %d publish rows: %w", id, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	return s.syncJobMarkerMiss(ctx, id, syncJobPublishRequestedColumn)
+}
+
+// AbortPublish returns a manual publish the mux could not complete to
+// ready_for_review, recording why (muxing -> ready_for_review). Its guard also
+// requires the publish request, so a failed queue-origin mux keeps FailSyncJob.
+// It clears both markers: the operator may Publish again, and a Manual pass
+// cannot claim the row in the meantime. The target was left untouched by the
+// mux's atomic publication (ADR-0018). found=false means the row was not a
+// publishing muxing row.
+func (s *Store) AbortPublish(ctx context.Context, id int64, errMessage string) (bool, error) {
+	return s.transitionSyncJobWhere(ctx, s.DB, id,
+		[]SyncJobStatus{SyncJobMuxing}, SyncJobReadyForReview,
+		"error_message = NULLIF(?, ''), mux_requested_at = NULL, publish_requested_at = NULL",
+		"publish_requested_at IS NOT NULL", errMessage)
 }
 
 // syncJobMarkerMiss classifies a zero-row marker write by re-reading the row on
@@ -998,7 +1058,7 @@ func (s *Store) recordSyncJobReportAndMove(ctx context.Context, id int64, to Syn
 	clearRequest := ""
 	switch to {
 	case SyncJobNeedsReview, SyncJobFailed:
-		clearRequest = ", mux_requested_at = NULL"
+		clearRequest = ", mux_requested_at = NULL, publish_requested_at = NULL"
 	case SyncJobReadyForReview:
 		clearRequest = ", " + syncJobManualParkClearsRequest
 	}
@@ -1046,28 +1106,32 @@ func (s *Store) ParkSyncJobForReview(ctx context.Context, id int64) (bool, error
 }
 
 // CompleteSyncJob is the mux's publish transition: muxing -> completed. It
-// clears any recorded error, so a completed row never keeps a stale message.
+// clears any recorded error and the spent publish request, so a completed row
+// never keeps a stale message or marker.
 func (s *Store) CompleteSyncJob(ctx context.Context, id int64) (bool, error) {
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobCompleted, "error_message = NULL")
+	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobCompleted,
+		"error_message = NULL, publish_requested_at = NULL")
 }
 
 // FailSyncJob records a terminal failure from the analysis or the mux
 // (analyzing|muxing -> failed) together with the message the UI shows. It clears
-// the run request so a terminal row never carries a misleading "Requested".
+// the run and publish requests so a terminal row never carries a misleading
+// marker.
 func (s *Store) FailSyncJob(ctx context.Context, id int64, errMessage string) (bool, error) {
 	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobAnalyzing, SyncJobMuxing}, SyncJobFailed,
-		"error_message = NULLIF(?, ''), mux_requested_at = NULL", errMessage)
+		"error_message = NULLIF(?, ''), mux_requested_at = NULL, publish_requested_at = NULL", errMessage)
 }
 
 // RequeueSyncJob returns a mux whose target the media manager replaced to the
-// analysis queue (muxing -> queued, ADR-0018). It clears the stored error: the
-// row is work again, not a failure. It sets the run-request marker, so the
-// operator's durable intent survives the re-run: Manual re-analyses the new file
-// without a second Start. Its source is muxing alone: the other way into queued
-// is the eligibility projection, which owns held rows.
+// analysis queue (muxing -> queued, ADR-0018). It clears the stored error and
+// the publish request: the row is work again, not a failure, and the new file
+// has to earn its publish. It sets the run-request marker, so the operator's
+// durable intent survives the re-run: Manual re-analyses the new file without a
+// second Start. Its source is muxing alone: the other way into queued is the
+// eligibility projection, which owns held rows.
 func (s *Store) RequeueSyncJob(ctx context.Context, id int64) (bool, error) {
 	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobMuxing}, SyncJobQueued,
-		"error_message = NULL, mux_requested_at = CURRENT_TIMESTAMP")
+		"error_message = NULL, mux_requested_at = CURRENT_TIMESTAMP, publish_requested_at = NULL")
 }
 
 // transitionSyncJob performs one table-guarded move into to from the statuses

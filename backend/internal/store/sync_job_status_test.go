@@ -27,6 +27,7 @@ func legalSyncJobMoves() [][2]SyncJobStatus {
 		{SyncJobMuxing, SyncJobCompleted},         // published
 		{SyncJobMuxing, SyncJobFailed},            // mux error
 		{SyncJobMuxing, SyncJobQueued},            // target changed (ADR-0018)
+		{SyncJobMuxing, SyncJobReadyForReview},    // failed publish returns to ready
 	}
 }
 
@@ -238,7 +239,7 @@ func TestSyncJobGuardsDeriveFromTable(t *testing.T) {
 		SyncJobHeld:           {SyncJobAnalyzing, SyncJobMuxing},
 		SyncJobAnalyzing:      {SyncJobQueued},
 		SyncJobNeedsReview:    {SyncJobAnalyzing},
-		SyncJobReadyForReview: {SyncJobAnalyzing},
+		SyncJobReadyForReview: {SyncJobAnalyzing, SyncJobMuxing},
 		SyncJobMuxing:         {SyncJobReadyForReview},
 		SyncJobCompleted:      {SyncJobMuxing},
 		SyncJobFailed:         {SyncJobAnalyzing, SyncJobMuxing},
@@ -332,6 +333,11 @@ func TestNamedTransitions(t *testing.T) {
 			move: func(s *Store, id int64) (bool, error) { return s.RequeueSyncJob(ctx, id) },
 			to:   SyncJobQueued,
 		},
+		{
+			name: "AbortPublish", sources: []SyncJobStatus{SyncJobMuxing},
+			move: func(s *Store, id int64) (bool, error) { return s.AbortPublish(ctx, id, "mux: boom") },
+			to:   SyncJobReadyForReview,
+		},
 	}
 
 	for _, tc := range cases {
@@ -343,6 +349,11 @@ func TestNamedTransitions(t *testing.T) {
 					// admitted only after Publish (the transition guard itself is
 					// what this matrix pins, so seed the request here).
 					if tc.name == "StartSyncJobMux" && from == SyncJobReadyForReview {
+						markPublishRequested(t, st, id)
+					}
+					// AbortPublish is guarded by the publish request too: only
+					// a publishing muxing row returns to ready.
+					if tc.name == "AbortPublish" && from == SyncJobMuxing {
 						markPublishRequested(t, st, id)
 					}
 					want := false

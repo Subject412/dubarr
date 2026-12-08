@@ -865,6 +865,46 @@ func (p *organisePlan) conflicts() []PlanConflict {
 	return out
 }
 
+// trackProjection is one row's canonical placement: the plan row, the rendered
+// expected path, the projection failure, and the listing's location decision.
+// Every reader of "where does this row belong" goes through projectionsByTrack
+// so the listing, the maintenance previews and the compression rename cannot
+// drift.
+type trackProjection struct {
+	Row           store.VaultTrackPlanRow
+	Expected      string
+	Failure       vaultpath.Failure
+	NeedsOrganise bool
+}
+
+// projectionsByTrack projects every archived track once.
+func (s *Service) projectionsByTrack(ctx context.Context, cfg namingConfig) (map[int64]trackProjection, *organiseFailure) {
+	rows, err := s.store.VaultTrackPlanRows(ctx, "all", nil)
+	if err != nil {
+		return nil, internalFailure(err)
+	}
+	out := make(map[int64]trackProjection, len(rows))
+	for _, row := range rows {
+		_, expected, failure, perr := projectRow(cfg, row)
+		p := trackProjection{Row: row, Failure: failure}
+		switch {
+		case perr != nil:
+			// The Vault page renders an unrenderable name as needs_organise.
+			p.NeedsOrganise = true
+		case failure != vaultpath.FailureNone:
+			// A row the projection cannot place is not "needs organise" for a
+			// maintenance action: only a row with a canonical path that is not
+			// at it is.
+		default:
+			p.Expected = expected
+			p.NeedsOrganise = vaultpath.Locate(cfg.vaultDir, row.FilePath, expected, failure) ==
+				vaultpath.LocationNeedsOrganise
+		}
+		out[row.TrackID] = p
+	}
+	return out, nil
+}
+
 // projectRow derives one row's projection: the arr folder, its rendered stem,
 // and the failure that stops the derivation. A failure is data (the row is
 // reported), not an error; only an unusable template is an error.

@@ -396,6 +396,22 @@ func (h *languageTagHarness) seedMovieTarget(t *testing.T) {
 	}
 }
 
+// setNaming writes the vault.naming section through the settings validator, so
+// a test pattern is exactly one an operator could have saved.
+func (h *languageTagHarness) setNaming(movie, episode string) {
+	h.t.Helper()
+	body, err := json.Marshal(settings.VaultNaming{
+		MovieTemplate:   movie,
+		EpisodeTemplate: episode,
+	})
+	if err != nil {
+		h.t.Fatalf("marshal vault.naming: %v", err)
+	}
+	if err := settings.New(h.st.DB).Set(h.ctx, settings.KeyVaultNaming, body); err != nil {
+		h.t.Fatalf("set vault.naming: %v", err)
+	}
+}
+
 // vaultLocations returns each listed track's projected path and location state.
 func (h *languageTagHarness) vaultLocations(t *testing.T) map[int64]struct{ Expected, State string } {
 	t.Helper()

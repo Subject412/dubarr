@@ -72,6 +72,10 @@ type Recorder interface {
 	ListPreparedVaultReplacements(ctx context.Context) ([]store.VaultReplacementRecord, error)
 	FinishVaultReplacement(ctx context.Context, id int64, status store.VaultReplacementStatus, detail string, finishedAt time.Time) error
 	CompleteVaultReplacement(ctx context.Context, id int64, update store.VaultTrackUpdate, finishedAt time.Time) error
+	// RenameVaultTrackPath writes one verified path change and its audit row in
+	// one transaction. The caller has already renamed the file and compensates
+	// the filesystem when this fails.
+	RenameVaultTrackPath(ctx context.Context, rec store.VaultPathRename) error
 }
 
 // SettingsReader reads the storage section. *settings.Store satisfies it.

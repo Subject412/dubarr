@@ -9,7 +9,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -224,6 +226,10 @@ type TrackPathUpdate struct {
 	TrackID int64
 	From    string
 	To      string
+	// SHA256, when set, must still be the row's digest for the update to apply.
+	// The organiser leaves it empty (a folder move does not change bytes); a
+	// maintenance rename sets it so it can only move the bytes it published.
+	SHA256 string
 }
 
 // UpdateTrackPathsTx rewrites file_path for every update inside the caller's
@@ -232,11 +238,17 @@ type TrackPathUpdate struct {
 // The WHERE file_path = :source guard is the whole concurrency story: a second
 // apply, or a row an operator changed between preview and apply, matches zero
 // rows and the transaction is rolled back instead of overwriting a newer value.
+// An update that names a digest additionally requires the row to still carry
+// it.
 func UpdateTrackPathsTx(ctx context.Context, tx *sql.Tx, updates []TrackPathUpdate) error {
 	for _, u := range updates {
-		res, err := tx.ExecContext(ctx,
-			`UPDATE audio_tracks SET file_path = ? WHERE id = ? AND file_path = ?`,
-			u.To, u.TrackID, u.From)
+		query := `UPDATE audio_tracks SET file_path = ? WHERE id = ? AND file_path = ?`
+		args := []any{u.To, u.TrackID, u.From}
+		if u.SHA256 != "" {
+			query += ` AND sha256 = ?`
+			args = append(args, u.SHA256)
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("store: rewrite track %d path: %w", u.TrackID, err)
 		}
@@ -249,6 +261,78 @@ func UpdateTrackPathsTx(ctx context.Context, tx *sql.Tx, updates []TrackPathUpda
 		}
 	}
 	return nil
+}
+
+// VaultPathRename is one verified same-directory rename of a published track:
+// the path move and its audit row commit together.
+type VaultPathRename struct {
+	TrackID int64
+	// From and To are the stored audio_tracks.file_path spellings.
+	From string
+	To   string
+	// SHA256 is the digest of the bytes the caller renamed; the update applies
+	// only while the row still records it.
+	SHA256 string
+	Actor  string
+	// Detail names the maintenance action on the audit row.
+	Detail string
+}
+
+// RenameVaultTrackPath rewrites one track's file_path and records a one-file
+// applied organise run, in one transaction that takes the write lock first.
+//
+// A guard miss (the row moved or its digest changed) aborts the transaction:
+// no path update and no audit row. The caller compensates the filesystem.
+func (s *Store) RenameVaultTrackPath(ctx context.Context, rec VaultPathRename) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin track rename: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+
+	// BEGIN IMMEDIATE equivalent: take the write lock with the first statement
+	// instead of upgrading a deferred read lock under a concurrent writer.
+	if _, err := tx.ExecContext(ctx, `UPDATE audio_tracks SET file_path = file_path WHERE id < 0`); err != nil {
+		return fmt.Errorf("store: acquire the write lock: %w", err)
+	}
+	if err := UpdateTrackPathsTx(ctx, tx, []TrackPathUpdate{{
+		TrackID: rec.TrackID,
+		From:    rec.From,
+		To:      rec.To,
+		SHA256:  rec.SHA256,
+	}}); err != nil {
+		return err
+	}
+	now := time.Now()
+	if _, err := InsertOrganiseRunTx(ctx, tx, OrganiseRunRecord{
+		PlanHash:   vaultPathRenamePlanHash(rec),
+		FileCount:  1,
+		Status:     OrganiseStatusApplied,
+		Actor:      rec.Actor,
+		Detail:     rec.Detail,
+		StartedAt:  now,
+		FinishedAt: now,
+		Files: []OrganiseFileRecord{{
+			TrackID:         rec.TrackID,
+			SourcePath:      rec.From,
+			DestinationPath: rec.To,
+			Result:          OrganiseResultRenamed,
+		}},
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit track rename: %w", err)
+	}
+	return nil
+}
+
+// vaultPathRenamePlanHash is the deterministic plan_hash for a one-file rename
+// run. The column is NOT NULL; the tuple is what makes the run reproducible.
+func vaultPathRenamePlanHash(rec VaultPathRename) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s\x00%s",
+		rec.TrackID, rec.From, rec.To, rec.SHA256)))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // VaultMediaFolderUpdate is one vault_media.vault_folder_path refresh: the

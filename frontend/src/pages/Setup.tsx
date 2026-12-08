@@ -31,8 +31,10 @@ export function SetupPage() {
   // Step 3's Continue. The panel registers the aggregate save once it mounts;
   // the wizard never reaches into a card itself.
   const arrSaveDrafts = useRef<(() => Promise<void>) | null>(null)
-  const registerArrSave = useCallback((save: () => Promise<void>) => {
+  const arrStopSaving = useRef<(() => void) | null>(null)
+  const registerArrSave = useCallback((save: () => Promise<void>, stopSaving: () => void) => {
     arrSaveDrafts.current = save
+    arrStopSaving.current = stopSaving
   }, [])
   const [arrSaving, setArrSaving] = useState(false)
 
@@ -82,15 +84,16 @@ export function SetupPage() {
   }
 
   // Parts of the install the operator would still be missing if they left now.
-  // Purely derived from local state: this drives the warning text only, and the
-  // 'Set up later' escape below performs no writes at all.
+  // Purely derived from local state: this drives the warning text only.
   const unsetParts: string[] = []
   if (storage.watch_dir.trim() === '') unsetParts.push('watch folder')
   if (storage.vault_dir.trim() === '') unsetParts.push('vault folder')
 
   const skipSetup = () => {
-    // Deliberately write-free: leave whatever is already persisted untouched and
-    // let the operator finish each section from Settings.
+    // Stop the arr step's draft loop before leaving, so no further product is
+    // tested or saved. A save already in flight may still land; the wizard
+    // itself writes nothing here and leaves each section to Settings.
+    arrStopSaving.current?.()
     navigate('/library', { replace: true })
   }
 
@@ -560,9 +563,10 @@ export function SetupPage() {
                 Still unset: {unsetParts.join(', ')}. You can finish these under Settings.
               </p>
             )}
-            {/* Stays enabled while a save is in flight: it is the only
-                write-free exit and it never touches the step, so leaving cannot
-                race the save's later step advance. */}
+            {/* Stays enabled while a save is in flight: it stops the loop
+                before the next product is tested or saved, and it never
+                touches the step, so leaving cannot race the save's later step
+                advance. A save already in flight may still land. */}
             <Button type="button" variant="ghost" size="sm" onClick={skipSetup}>
               Set up later
             </Button>

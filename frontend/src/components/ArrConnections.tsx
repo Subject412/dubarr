@@ -402,13 +402,29 @@ export function ArrConnectionsPanel({
 }: {
   onDirtyChange?: (dirty: boolean) => void
   /** Registers step 3’s Continue: save every card that holds typed credentials. */
-  onSaveDraftsReady?: (saveDrafts: () => Promise<void>) => void
+  onSaveDraftsReady?: (saveDrafts: () => Promise<void>, stopSaving: () => void) => void
 }) {
   const connections = useArrConnections()
   const [dirtyKinds, setDirtyKinds] = useState<ReadonlySet<ArrConnectionKind>>(() => new Set())
   // The card's latest diff and save, kept so Continue can read it at click time
   // rather than at render time.
   const reportsRef = useRef(new Map<ArrConnectionKind, SettingsChangeReport>())
+
+  // Whether Continue may still start the next product. The panel is mounted
+  // only while step 3 is on screen, so unmounting it — including through the
+  // wizard's 'Set up later' exit — is the operator leaving. A save already in
+  // flight is allowed to land; this only withholds the cards after it.
+  const liveRef = useRef(true)
+  const stopSaving = useCallback(() => {
+    liveRef.current = false
+  }, [])
+
+  useEffect(() => {
+    liveRef.current = true
+    return () => {
+      liveRef.current = false
+    }
+  }, [])
 
   const markDirty = useCallback((kind: ArrConnectionKind, dirty: boolean) => {
     setDirtyKinds((current) => {
@@ -455,9 +471,12 @@ export function ArrConnectionsPanel({
    * empty card, a whitespace-only card, or an `enabled`-only flip is not a
    * connection to add. The card's rejection is rethrown unchanged: it has
    * already rendered the offending field or failure, and Continue stops there.
+   * Between products the loop checks `liveRef`: once the operator has left the
+   * step no further card is tested or saved.
    */
   const saveDrafts = useCallback(async () => {
     for (const kind of ARR_KINDS) {
+      if (!liveRef.current) return
       const report = reportsRef.current.get(kind)
       if (!report) continue
       const typed = report.diff.some(
@@ -469,8 +488,8 @@ export function ArrConnectionsPanel({
   }, [])
 
   useEffect(() => {
-    onSaveDraftsReady?.(saveDrafts)
-  }, [onSaveDraftsReady, saveDrafts])
+    onSaveDraftsReady?.(saveDrafts, stopSaving)
+  }, [onSaveDraftsReady, saveDrafts, stopSaving])
 
   useEffect(() => {
     onDirtyChange?.(dirtyKinds.size > 0)

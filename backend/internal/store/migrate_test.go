@@ -408,6 +408,123 @@ func TestMigration0013AddsQueueDismissalMarkers(t *testing.T) {
 	}
 }
 
+// TestMigration0022AddsStudioOverrideAndPublishRequest applies 0022 to a COPY
+// of a database seeded at the 0001-0021 baseline. It pins that the upgrade is
+// additive and lossless: a job written before the migration keeps its status
+// and error, and both Studio columns read NULL so the row behaves as before.
+func TestMigration0022AddsStudioOverrideAndPublishRequest(t *testing.T) {
+	db := openPreMigrationsDB(t, 22) // every revision below 0022
+
+	for _, column := range []string{"config_override_json", "publish_requested_at"} {
+		if columnExists(t, db, "sync_mux_jobs", column) {
+			t.Fatalf("baseline already has sync_mux_jobs.%s; it was not built pre-0022", column)
+		}
+	}
+
+	// Seed the rows the previous release would have persisted: a vault track
+	// and a failed mux job for it, with the error recorded.
+	res, err := db.Exec(
+		`INSERT INTO vault_media (media_type, title, vault_folder_path)
+		 VALUES ('movie', 'Studio', '/vault/Studio')`)
+	if err != nil {
+		t.Fatalf("insert vault media: %v", err)
+	}
+	mediaID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("vault media id: %v", err)
+	}
+	res, err = db.Exec(
+		`INSERT INTO audio_tracks
+		 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count)
+		 VALUES (?, 'g1', 'pl', '/vault/Studio/Studio.pl.mka', 'sha', 'eac3', '2.0', 2)`,
+		mediaID)
+	if err != nil {
+		t.Fatalf("insert the pre-0022 track: %v", err)
+	}
+	trackID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("track id: %v", err)
+	}
+	res, err = db.Exec(
+		`INSERT INTO sync_mux_jobs
+		 (target_track_id, target_video_path, target_lang_iso2, status, error_message)
+		 VALUES (?, '/media/Studio/Studio.mkv', 'pl', ?, 'mkvmerge: boom')`,
+		trackID, SyncJobFailed)
+	if err != nil {
+		t.Fatalf("insert the pre-0022 job: %v", err)
+	}
+	jobID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("job id: %v", err)
+	}
+
+	// Migrate a copy, never the seeded source.
+	copyPath := filepath.Join(t.TempDir(), "copy.db")
+	if _, err := db.Exec(`VACUUM INTO ?`, copyPath); err != nil {
+		t.Fatalf("copy database: %v", err)
+	}
+	copied, err := sql.Open("sqlite", dsn(copyPath))
+	if err != nil {
+		t.Fatalf("open copied db: %v", err)
+	}
+	defer copied.Close()
+	copied.SetMaxOpenConns(1)
+
+	all, err := loadMigrations(embeddedMigrations)
+	if err != nil {
+		t.Fatalf("load migrations: %v", err)
+	}
+	var target migration
+	found := false
+	for _, m := range all {
+		if m.Version == 22 {
+			target, found = m, true
+		}
+	}
+	if !found {
+		t.Fatal("migration 0022 is not embedded; the file must be migrations/0022_<name>.sql")
+	}
+	if target.Name != "sync_studio" {
+		t.Errorf("migration 22 name = %q, want %q", target.Name, "sync_studio")
+	}
+
+	latest, err := migrate(copied, embeddedMigrations)
+	if err != nil {
+		t.Fatalf("migrate copy: %v", err)
+	}
+	if want := latestMigrationVersion(t); latest != want {
+		t.Fatalf("migrated copy version = %d, want %d", latest, want)
+	}
+
+	if !columnExists(t, copied, "sync_mux_jobs", "config_override_json") {
+		t.Error("sync_mux_jobs.config_override_json missing after 0022")
+	}
+	if !columnExists(t, copied, "sync_mux_jobs", "publish_requested_at") {
+		t.Error("sync_mux_jobs.publish_requested_at missing after 0022")
+	}
+
+	// The pre-0022 job survives the upgrade; both Studio columns stay NULL, so
+	// no override is invented and no publish is requested by the migration.
+	var (
+		jobStatus   SyncJobStatus
+		jobMessage  string
+		overrideRaw sql.NullString
+		publishRaw  sql.NullString
+	)
+	if err := copied.QueryRow(
+		`SELECT status, COALESCE(error_message, ''), config_override_json, publish_requested_at
+		 FROM sync_mux_jobs WHERE id = ?`, jobID,
+	).Scan(&jobStatus, &jobMessage, &overrideRaw, &publishRaw); err != nil {
+		t.Fatalf("read the migrated job: %v", err)
+	}
+	if jobStatus != SyncJobFailed || jobMessage != "mkvmerge: boom" {
+		t.Errorf("job = %q/%q, want failed with the stored error", jobStatus, jobMessage)
+	}
+	if overrideRaw.Valid || publishRaw.Valid {
+		t.Errorf("studio columns = (%v, %v), want both NULL", overrideRaw, publishRaw)
+	}
+}
+
 // TestMigrateRejectsGapFill covers forward-only semantics: an unapplied
 // migration below the highest recorded version must be rejected rather than
 // silently applied out of order.

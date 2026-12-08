@@ -19,7 +19,17 @@ const analysisSampleRate = 8000
 // place: an unusable duration or window, or a window whose snapped end reads
 // past the audio the plan promised it fits in. Callers treat it as "analyse
 // the whole file instead", never as "carry on with a shortened window".
+//
+// The substitution above is [PlanWindows]' rule. A piecewise caller may answer
+// the zero-window case, [ErrNoDenseWindow], with the ordinary plan instead:
+// the media is too short for dense sampling to buy anything, not unplannable.
 var ErrWindowPlan = errors.New("analyze: cannot plan analysis windows")
+
+// ErrNoDenseWindow is the zero-window case of [PlanWindowsEvery]: the audio is
+// shorter than one dense window and its margin, so no grid position fits. It
+// still matches [ErrWindowPlan], and it is the only planning failure a
+// piecewise caller may substitute the ordinary plan for.
+var ErrNoDenseWindow = fmt.Errorf("%w: no dense window fits the audio", ErrWindowPlan)
 
 // UnknownOrigin names the analysis input whose timeline origin the container
 // did not state. A zero value ([UnknownOriginNone]) means both origins were
@@ -316,7 +326,7 @@ func PlanWindowsEvery(dur Timing, stepSec, windowSec float64) ([]Window, error) 
 		})
 	}
 	if len(windows) == 0 {
-		return nil, fmt.Errorf("%w: no dense window fits %.3f s of audio", ErrWindowPlan, base)
+		return nil, fmt.Errorf("%w (%.3f s of audio)", ErrNoDenseWindow, base)
 	}
 	return windows, nil
 }

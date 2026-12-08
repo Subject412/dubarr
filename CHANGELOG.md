@@ -11,6 +11,9 @@ change.
 
 ### Sync
 
+- **Short clips no longer fail under Maximum accuracy.** A film shorter than one
+  dense window runs the ordinary six-checkpoint plan and records
+  `analysis_fallback: dense-plan-short` instead of failing the job.
 - **New installs start at Maximum accuracy, with cut handling on.** A fresh
   install seeds `sync.strategy` with the `maximum_accuracy` preset — waveform
   plus MFCC below confidence 0.15, and piecewise sync enabled — so a cut dub is

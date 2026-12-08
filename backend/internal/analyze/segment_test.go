@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -51,6 +52,41 @@ func flatQualities(n int, q float64) []float64 {
 func pseudoJitter(i int, amplitude float64) float64 {
 	x := math.Sin(float64(i)*12.9898+7.13) * 43758.5453
 	return (x - math.Floor(x) - 0.5) * 2 * amplitude
+}
+
+// TestPlanWindowsEveryRefusesWhenNoDenseWindowFits is the zero-window boundary:
+// one dense window exists iff base >= step/2 + window/2 + CheckWindowMarginSec,
+// which at the shipped 45 s/60 s/10 s values is exactly 62.5 s. Below it the
+// planner refuses with the ErrNoDenseWindow sentinel (still an ErrWindowPlan);
+// at it, exactly one window fits and opens at 0.
+func TestPlanWindowsEveryRefusesWhenNoDenseWindowFits(t *testing.T) {
+	const (
+		step   = 45.0
+		window = 60.0
+	)
+	for _, dur := range []float64{30, 62.4} {
+		plan, err := PlanWindowsEvery(filmTiming(dur), step, window)
+		if plan != nil {
+			t.Fatalf("%v s: plan = %v, want nil", dur, plan)
+		}
+		if !errors.Is(err, ErrNoDenseWindow) {
+			t.Fatalf("%v s: error = %v, want ErrNoDenseWindow", dur, err)
+		}
+		if !errors.Is(err, ErrWindowPlan) {
+			t.Fatalf("%v s: error = %v, want it to still match ErrWindowPlan", dur, err)
+		}
+	}
+
+	plan, err := PlanWindowsEvery(filmTiming(62.5), step, window)
+	if err != nil {
+		t.Fatalf("62.5 s: PlanWindowsEvery: %v", err)
+	}
+	if len(plan) != 1 {
+		t.Fatalf("62.5 s: windows = %d, want exactly one", len(plan))
+	}
+	if plan[0].FilmStartSec != 0 || plan[0].LenSec != window {
+		t.Fatalf("62.5 s: window = %v+%v, want 0+%v", plan[0].FilmStartSec, plan[0].LenSec, window)
+	}
 }
 
 // TestPlanWindowsEveryCoversTheTimeline pins the dense grid's geometry on a

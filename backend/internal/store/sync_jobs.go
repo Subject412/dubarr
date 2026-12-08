@@ -105,10 +105,11 @@ type SyncJobRecord struct {
 	OutputPath string
 	// AnalysisSource is the analysis mode the job actually used
 	// (analyze.AnalysisSourceWindows or analyze.AnalysisSourceFull; full after
-	// a fallback). AnalysisFallback is why a windowed request did not run as
-	// windows ("2-suspect-windows", "1-short-window", ...), empty when the
-	// requested mode ran as requested. Both are empty on a row analysed before
-	// migration 0007.
+	// a fallback). AnalysisFallback is why it did not run as asked: a windowed
+	// request that became full ("2-suspect-windows", "1-short-window", ...), or
+	// a configured piecewise plan that ran the ordinary plan
+	// ("dense-plan-short"). Empty when the requested mode and plan both ran.
+	// Both are empty on a row analysed before migration 0007.
 	AnalysisSource   string
 	AnalysisFallback string
 	// ForceIgnoreTagFilter is the persisted operator override (migration 0008):
@@ -865,8 +866,9 @@ func (s *Store) OriginHasLiveSyncJob(ctx context.Context, queueID int64) (bool, 
 // checkpoints is marshalled as-is; a nil report stores an empty array.
 //
 // analysisSource is the mode the job actually used (windows, or full after a
-// fallback) and analysisFallback is why a windowed request did not run as
-// windows ("" when it did). Both are written as NULL when empty, so a row that
+// fallback) and analysisFallback is why it did not run as asked: a windowed
+// request that became full ("" when it did not), or a piecewise plan that ran
+// the ordinary plan. Both are written as NULL when empty, so a row that
 // predates migration 0007 and a job that ran its requested mode read the same.
 // confidenceScore is Report.ConfidenceScore(): 100 × the median checkpoint
 // quality behind the published offset, 0 when the report has no checkpoint.

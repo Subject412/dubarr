@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import type {
   LibrarySearchItem,
   SyncAttempt,
@@ -20,6 +20,7 @@ import {
   useSyncJobs,
   useVault,
 } from '../lib/hooks'
+import type { MenuItem } from '../components/Menu'
 import { Alert, Badge, Button, Card, InfoTip, Input, PageHeader, Spinner } from '../components/ui'
 import { CheckpointChart } from '../components/CheckpointChart'
 import { helpIdFor } from '../lib/help-id'
@@ -1045,6 +1046,7 @@ function ExecutePanel({ onCreated }: { onCreated: (job: SyncJob) => void }) {
 }
 
 export function SyncPage() {
+  const navigate = useNavigate()
   // `waiting` is the held tab (#48): a job that exists and is approved but not
   // eligible yet. It is asked for on the wire (`?status=held`) and applied again
   // here, so a server that answers the filter with the full list still cannot
@@ -1083,30 +1085,32 @@ export function SyncPage() {
     )
   }
 
+  // #337: the header link to the queue became the frame's one menu item, so the
+  // page keeps a single primary action (Refresh) and one `…` entry.
+  const menuItems: MenuItem[] = [
+    { id: 'mux-queue', label: 'Open Mux Queue', onSelect: () => navigate('/mux') },
+  ]
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Sync Studio"
         description="The Studio is the manual experiment surface: run one analysis against one vault track and read the checkpoints yourself. Day-to-day work lives in the Donor Queue and the Mux Queue, where a ready job is started."
-        actions={
-          <>
-            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} jobs</Badge>
-            <Link
-              to="/mux"
-              className="text-sm text-accent-400 underline decoration-accent-400/40 underline-offset-2 hover:text-accent-300"
-            >
-              Mux Queue →
-            </Link>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void jobs.refetch()}
-              disabled={jobs.isFetching}
-            >
-              {jobs.isFetching ? 'Refreshing…' : 'Refresh'}
-            </Button>
-          </>
+        status={{
+          label: `${items.length} jobs`,
+          tone: items.length > 0 ? 'accent' : 'neutral',
+        }}
+        primaryAction={
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void jobs.refetch()}
+            disabled={jobs.isFetching}
+          >
+            {jobs.isFetching ? 'Refreshing…' : 'Refresh'}
+          </Button>
         }
+        menu={{ label: 'More actions', items: menuItems }}
       />
 
       <ExecutePanel onCreated={(job) => setSelectedId(job.id)} />

@@ -859,6 +859,11 @@ type DonorsFetchOptions = {
     trackMs?: number
     default?: PreviewAnswer
     byStream?: Record<number, PreviewAnswer>
+    /**
+     * Awaited before the nth descriptor (1-based) answers, so a test can hold a
+     * window open and look at the loading state, or abort it in flight.
+     */
+    gate?: (count: number) => Promise<void> | void
   }
   onPut?: (body: { settings: Record<string, unknown> }) => void
 }
@@ -876,6 +881,8 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
   // A successful requeue returns the row to the pending listing.
   let requeued = false
   let upgradeGets = 0
+  // Descriptor reads, so a test can gate the nth window it opens.
+  let descriptors = 0
   // The watch-file reads after the first are refetches: #307's subject.
   let fileGets = 0
   // A successful dismissal records the acknowledgement, so the next listing
@@ -1015,6 +1022,10 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       const queueId = Number(match?.[1] ?? 0)
       const streamIndex = Number(match?.[2] ?? 0)
       const parsed = new URL(url, 'http://localhost')
+      if (parsed.searchParams.get('describe') === '1') {
+        descriptors += 1
+        if (options.preview?.gate) await options.preview.gate(descriptors)
+      }
       const answer =
         options.preview?.byStream?.[streamIndex] ?? options.preview?.default
       if (answer?.status && answer.status !== 200) {
@@ -3616,6 +3627,198 @@ describe('donor track preview (#467)', () => {
     expect(calls(fetchMock, '/api/watch/files', 'GET')).toHaveLength(1)
     expect(calls(fetchMock, '/api/queue/7/approve', 'POST')).toHaveLength(0)
     expect(calls(fetchMock, '/api/queue/7/reject', 'POST')).toHaveLength(0)
+  })
+
+  it('stops playback when an approved row loses the tracks it was playing from', async () => {
+    const extractingFile = {
+      ...readyFile,
+      candidate: {
+        ...readyCandidate,
+        status: 'extracting',
+        state: 'approved',
+        state_reason: 'Approved; the extraction worker is acting on it.',
+        tracks: [],
+      },
+    }
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], filesAfterApprove: [extractingFile] }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    expect(within(row).getByTestId('donor-preview-player-1')).toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() =>
+      expect(screen.queryByTestId('donor-preview-player-1')).not.toBeInTheDocument(),
+    )
+    expect(audio.paused).toBe(true)
+    expect(audio.getAttribute('src')).toBeNull()
+  })
+
+  it('aborts an in-flight descriptor when a language is assigned mid-flight', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fetchMock = donorsFetch({
+      files: [untaggedFile],
+      assignedFiles: [assignedFile],
+      preview: { gate: (count) => (count === 1 ? gate : undefined) },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await openTracks(user, row)
+    await user.click(
+      within(row).getByRole('button', { name: 'Play preview of track 1 (untagged)' }),
+    )
+    await waitFor(() =>
+      expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(1),
+    )
+    const [read] = calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')
+    const signal = (read?.[1] as RequestInit | undefined)?.signal
+    expect(signal?.aborted).toBe(false)
+
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+
+    // The assignment ends the session, so the server must stop transcoding the
+    // window nobody asked for any more.
+    await waitFor(() => expect(signal?.aborted).toBe(true))
+    release()
+    expect(within(row).queryByTestId('donor-preview-player-1')).toBeNull()
+    expect(pageAudio().paused).toBe(true)
+  })
+
+  it('reports a refused autoplay instead of staying on loading', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    // This one case stubs the element: the shared harness always resolves play.
+    vi.spyOn(pageAudio(), 'play').mockRejectedValue(
+      new DOMException('play() refused', 'NotAllowedError'),
+    )
+
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+
+    const alert = await within(row).findByTestId('donor-preview-error-1')
+    expect(alert).toHaveTextContent('Playback could not start; press play again.')
+    expect(within(row).queryByTestId('donor-preview-loading-1')).not.toBeInTheDocument()
+  })
+
+  it('ignores a stale media error from the previous src when another track opens', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      preview: { gate: (count) => (count === 2 ? gate : undefined) },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 2 (en)' }))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/tracks/2/audio?describe=1', 'GET')).toHaveLength(1),
+    )
+    // Track 1's src is still attached: its failure is not track 2's.
+    fireEvent.error(audio)
+    release()
+
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/2/audio'))
+    expect(within(row).queryByTestId('donor-preview-error-2')).not.toBeInTheDocument()
+    fireEvent.playing(audio)
+    expect(
+      within(row).getByRole('slider', { name: 'Seek within preview of track 2 (en)' }),
+    ).toBeEnabled()
+    expect(
+      within(row).getByRole('button', { name: 'Pause preview of track 2 (en)' }),
+    ).toBeInTheDocument()
+  })
+
+  it('keeps focus on the shift and scrub controls while a new window loads', async () => {
+    let hold = false
+    let release: () => void = () => {}
+    let gate: Promise<void> = Promise.resolve()
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      preview: {
+        trackMs: 120_000,
+        gate: () => (hold ? gate : undefined),
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    // The next window is held open: the row must stay mounted, busy and focused.
+    hold = true
+    gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const forward = within(row).getByRole('button', { name: 'Forward 30 seconds' })
+    forward.focus()
+    expect(forward).toHaveFocus()
+    // Keyboard activation of the focused control, which is what the review
+    // reported: the loading state must not unmount the node under the caret.
+    fireEvent.click(forward)
+
+    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
+    expect(forward).toBeDisabled()
+    expect(forward).toHaveFocus()
+
+    release()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=30000'))
+    fireEvent.playing(audio)
+
+    Object.defineProperty(audio, 'seekable', {
+      configurable: true,
+      value: { length: 0, start: () => 0, end: () => 0 },
+    })
+    gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const slider = within(row).getByRole('slider', {
+      name: 'Seek within preview of track 1 (pl)',
+    })
+    slider.focus()
+    expect(slider).toHaveFocus()
+    fireEvent.change(slider, { target: { value: '6000' } })
+
+    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
+    expect(slider).toBeDisabled()
+    expect(slider).toHaveFocus()
+    release()
   })
 })
 

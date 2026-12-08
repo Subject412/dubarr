@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -87,6 +88,19 @@ func TestReferenceCompressionVerdict(t *testing.T) {
 			wantSaving:    618_296,
 		},
 		{
+			name:          "zero saving is not a grow",
+			codec:         "ac3",
+			bitrateBPS:    96_000,
+			durationMS:    1_000_000,
+			sizeBytes:     12_000_000,
+			channels:      2,
+			reasonCode:    reasonWouldGrow,
+			wantEstimated: 12_000_000,
+			wantSaving:    0,
+			// A break-even estimate must not claim the file would grow.
+			wantReasonPhrase: "not smaller",
+		},
+		{
 			name:             "mono to stereo is named in the reason",
 			codec:            "aac",
 			bitrateBPS:       48_000,
@@ -151,5 +165,33 @@ func TestReferenceSavingWorthwhile(t *testing.T) {
 				t.Errorf("ReferenceSavingWorthwhile(%d, %d) = %v, want %v", tt.oldBytes, tt.newBytes, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestReferenceSavingWorthwhileFollowsTheFractionConstant proves the guard is
+// computed from MinSavingFraction rather than a second, hard-coded threshold:
+// the acceptance boundary moves with the constant, so changing one without the
+// other fails here instead of drifting silently.
+func TestReferenceSavingWorthwhileFollowsTheFractionConstant(t *testing.T) {
+	// 10 MiB leaves the configured fraction comfortably above the byte floor,
+	// so the fraction alone decides the outcomes checked here.
+	const size = int64(10 << 20)
+	exact := int64(math.Round(float64(size) * MinSavingFraction))
+	if exact < MinSavingBytes {
+		t.Fatalf("fixture: %.4f of %d bytes is below the byte floor %d; the fraction would not decide",
+			MinSavingFraction, size, MinSavingBytes)
+	}
+	if !ReferenceSavingWorthwhile(size, size-exact) {
+		t.Errorf("saving exactly MinSavingFraction (%d bytes of %d) was refused", exact, size)
+	}
+	if ReferenceSavingWorthwhile(size, size-exact+1) {
+		t.Errorf("saving one byte under MinSavingFraction (%d bytes of %d) was accepted", exact-1, size)
+	}
+	// Half the configured fraction must be refused. This is the assertion that
+	// reads the constant rather than the implementation's own boundary: a
+	// guard hard-coded at 5% while MinSavingFraction moved to 10% (or to 4%,
+	// where the exact case fails above) lands here.
+	if ReferenceSavingWorthwhile(size, size-exact/2) {
+		t.Errorf("saving half of MinSavingFraction (%d bytes of %d) was accepted", exact/2, size)
 	}
 }

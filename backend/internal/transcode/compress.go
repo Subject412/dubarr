@@ -85,7 +85,7 @@ func ReferenceCompressionVerdict(codec string, bitrateBPS int, durationMS int64,
 			SavingBytes:    est.SavingBytes,
 			SavingPct:      est.SavingPct,
 			ReasonCode:     reasonWouldGrow,
-			Reason: fmt.Sprintf("the %d bps estimate (%d bytes) would grow the %d-byte (%d bps) file; %s",
+			Reason: fmt.Sprintf("the %d bps estimate (%d bytes) is not smaller than the %d-byte (%d bps) file; %s",
 				ReferenceBitrateBPS, estimated, sizeBytes, bitrateBPS, change),
 		}
 	}
@@ -110,18 +110,27 @@ func ReferenceCompressionVerdict(codec string, bitrateBPS int, durationMS int64,
 	}
 }
 
-// ReferenceSavingWorthwhile reports whether an encode is worth publishing: the
-// measured temp must be strictly smaller than the lossless file by at least
-// both floors. It is used after the encode, on the real byte counts, so a
-// previewed candidate that did not deliver is discarded rather than archived.
+// ReferenceSavingWorthwhile reports whether an encode is worth publishing. The
+// same threshold judges both decisions: [ReferenceCompressionVerdict] applies it
+// to the pre-encode estimate and this function applies it to the measured byte
+// counts after the encode, so a previewed candidate that did not deliver is
+// discarded rather than archived.
 func ReferenceSavingWorthwhile(oldBytes, newBytes int64) bool {
 	if oldBytes <= 0 || newBytes <= 0 || newBytes >= oldBytes {
 		return false
 	}
 	saving := oldBytes - newBytes
-	// "At least 5%" as integer arithmetic; saving*20 >= oldBytes would
-	// overflow only for files beyond any real disc.
-	return saving >= MinSavingBytes && saving*20 >= oldBytes
+	return saving >= MinSavingBytes && atLeastFraction(saving, oldBytes, MinSavingFraction)
+}
+
+// atLeastFraction reports whether saving is at least fraction of size. It is
+// the only place MinSavingFraction becomes a comparison, so the constant and
+// the guard cannot drift apart.
+func atLeastFraction(saving, size int64, fraction float64) bool {
+	if size <= 0 {
+		return false
+	}
+	return float64(saving)/float64(size) >= fraction
 }
 
 // channelChange states what the fixed stereo target does to the source layout,

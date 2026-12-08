@@ -141,6 +141,12 @@ func TestHistoryHTTPTruthTable(t *testing.T) {
 		ep2, ids[store.SyncJobCancelled]); err != nil {
 		t.Fatalf("set cancelled mux target: %v", err)
 	}
+	// Provenance: the completed mux came from the completed extraction; the
+	// failed and cancelled rows were started by hand.
+	if _, err := f.db.DB.Exec(`UPDATE sync_mux_jobs SET origin_queue_id = ? WHERE id = ?`,
+		completedExt, ids[store.SyncJobCompleted]); err != nil {
+		t.Fatalf("link mux origin: %v", err)
+	}
 
 	// statuses returns the statuses of the decoded payload, so each narrowing
 	// is asserted against the persisted vocabulary rather than the public one.
@@ -260,6 +266,27 @@ func TestHistoryHTTPTruthTable(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "muxes source manual", path: "/api/history/muxes?source=manual", want: http.StatusOK,
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				want := []int64{ids[store.SyncJobCancelled], ids[store.SyncJobFailed]}
+				if got := muxIDs(t, rec); fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Errorf("source=manual muxes = %v, want %v", got, want)
+				}
+			},
+		},
+		{
+			name: "muxes source automatic", path: "/api/history/muxes?source=automatic", want: http.StatusOK,
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				t.Helper()
+				if got := muxIDs(t, rec); fmt.Sprint(got) != fmt.Sprint([]int64{ids[store.SyncJobCompleted]}) {
+					t.Errorf("source=automatic muxes = %v, want the origin row", got)
+				}
+			},
+		},
+		{name: "muxes source unknown", path: "/api/history/muxes?source=nonsense", want: http.StatusBadRequest},
+		{name: "extractions source refused", path: "/api/history/extractions?source=manual", want: http.StatusBadRequest},
 		{name: "extractions ignored", path: "/api/history/extractions?status=ignored", want: http.StatusBadRequest},
 		{name: "extractions pending_approval", path: "/api/history/extractions?status=pending_approval", want: http.StatusBadRequest},
 		{name: "extractions extracting", path: "/api/history/extractions?status=extracting", want: http.StatusBadRequest},
@@ -395,6 +422,7 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 		t.Fatalf("set target changed reason: %v", err)
 	}
 	blank := f.seed(t, store.SyncJobCancelled)
+	manual := f.seed(t, store.SyncJobCompleted)
 
 	failed := f.seed(t, store.SyncJobFailed)
 	const muxError = "mkvmerge: boom"
@@ -416,6 +444,7 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 	want := MuxHistoryItem{
 		ID:                  completed,
 		Status:              string(store.SyncJobCompleted),
+		Manual:              false,
 		MediaTitle:          "Fixture",
 		MediaType:           "movie",
 		MediaYear:           2020,
@@ -432,6 +461,9 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 	want.CreatedAt, want.FinishedAt = got.CreatedAt, got.FinishedAt
 	if got != want {
 		t.Errorf("completed mux = %+v\nwant %+v", got, want)
+	}
+	if item := byID[manual]; !item.Manual {
+		t.Errorf("mux %d without an origin reads manual=false, want true", manual)
 	}
 
 	if item := byID[rejected]; item.Reason == store.CancelReasonRejection ||

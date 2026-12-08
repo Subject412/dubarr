@@ -429,6 +429,88 @@ func TestHistorySurvivesDeletedCacheRow(t *testing.T) {
 	}
 }
 
+// TestMuxHistorySourceFilter pins the provenance split: a job with no
+// origin_queue_id is manual, one with an origin is automatic, and the filter
+// narrows to either side across pages.
+func TestMuxHistorySourceFilter(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	origin := seedHistoryQueueRow(t, st, "origin.mkv", ImportCompleted, "", 0, "")
+	automatic := seedQueueJob(t, st, dir, "automatic", "Shrek", nil, nil, "pl", SyncJobCompleted)
+	manualA := seedQueueJob(t, st, dir, "manual-a", "Shrek", nil, nil, "pl", SyncJobCompleted)
+	manualB := seedQueueJob(t, st, dir, "manual-b", "Shrek", nil, nil, "pl", SyncJobCompleted)
+	if _, err := st.DB.Exec(`UPDATE sync_mux_jobs SET origin_queue_id = ? WHERE id = ?`,
+		origin, automatic); err != nil {
+		t.Fatalf("link automatic origin: %v", err)
+	}
+
+	all, err := st.ListMuxHistory(ctx, HistoryQuery{})
+	if err != nil {
+		t.Fatalf("unfiltered mux history: %v", err)
+	}
+	if got, want := muxHistoryIDs(all), []int64{manualB, manualA, automatic}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("unfiltered ids = %v, want %v", got, want)
+	}
+	manualFlags := map[int64]bool{}
+	for _, row := range all.Items {
+		manualFlags[row.ID] = row.Manual
+	}
+	if manualFlags[automatic] {
+		t.Errorf("job %d with an origin reads manual", automatic)
+	}
+	for _, id := range []int64{manualA, manualB} {
+		if !manualFlags[id] {
+			t.Errorf("job %d without an origin reads automatic", id)
+		}
+	}
+
+	bySource := map[string][]int64{}
+	for _, source := range []string{"automatic", "manual"} {
+		page, err := st.ListMuxHistory(ctx, HistoryQuery{Source: source})
+		if err != nil {
+			t.Fatalf("source=%s: %v", source, err)
+		}
+		bySource[source] = muxHistoryIDs(page)
+	}
+	if got, want := bySource["automatic"], []int64{automatic}; !reflect.DeepEqual(got, want) {
+		t.Errorf("automatic ids = %v, want %v", got, want)
+	}
+	if got, want := bySource["manual"], []int64{manualB, manualA}; !reflect.DeepEqual(got, want) {
+		t.Errorf("manual ids = %v, want %v", got, want)
+	}
+
+	// The filter survives the cursor: without it, the second page would show
+	// the automatic row instead of the older manual one.
+	first, err := st.ListMuxHistory(ctx, HistoryQuery{Source: "manual", Limit: 1})
+	if err != nil {
+		t.Fatalf("manual first page: %v", err)
+	}
+	if len(first.Items) != 1 || first.Items[0].ID != manualB || first.NextBeforeID != manualB {
+		t.Fatalf("manual first page = %v cursor %d, want row %d and its cursor",
+			muxHistoryIDs(first), first.NextBeforeID, manualB)
+	}
+	second, err := st.ListMuxHistory(ctx, HistoryQuery{Source: "manual", BeforeID: first.NextBeforeID, Limit: 1})
+	if err != nil {
+		t.Fatalf("manual second page: %v", err)
+	}
+	if got, want := muxHistoryIDs(second), []int64{manualA}; !reflect.DeepEqual(got, want) || second.NextBeforeID != 0 {
+		t.Fatalf("manual second page = %v cursor %d, want %v and no cursor", got, second.NextBeforeID, want)
+	}
+
+	if _, err := st.ListMuxHistory(ctx, HistoryQuery{Source: "nonsense"}); !errors.Is(err, ErrHistoryQuery) {
+		t.Errorf("unknown source error = %v, want ErrHistoryQuery", err)
+	}
+	if _, err := st.ListExtractionHistory(ctx, HistoryQuery{Source: "manual"}); !errors.Is(err, ErrHistoryQuery) {
+		t.Errorf("extraction source error = %v, want ErrHistoryQuery", err)
+	}
+}
+
 // TestHistoryStatusFilterValidation pins that an unknown or non-terminal status
 // is refused instead of silently treated as "no filter", and that the two id
 // filters cannot be combined.

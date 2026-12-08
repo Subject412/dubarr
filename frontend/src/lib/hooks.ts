@@ -299,6 +299,21 @@ export function useLibraryMovie(id: number): UseQueryResult<LibraryMovieResource
 }
 
 /**
+ * The Donor Queue poll policy: 2 s while any item is extracting or inside the
+ * server's completed grace window, otherwise no polling. `completed` only
+ * appears during that grace, so the interval stops when it expires: idle
+ * pages stay quiet.
+ */
+export function donorQueuePollInterval(data?: WatchFilesResponse): number | false {
+  const items = data?.items ?? []
+  const inFlight = items.some(
+    ({ candidate }) =>
+      candidate?.status === 'extracting' || candidate?.status === 'completed',
+  )
+  return inFlight ? 2_000 : false
+}
+
+/**
  * The Donor Queue listing: every media file currently in the Watch Folder,
  * joined to its candidate row when the scanner has recorded one. `assignments`
  * are the operator's in-flight language picks, sent as `?assign=…` so the
@@ -314,6 +329,7 @@ export function useWatchFiles(
     queryFn: () => api.watchFiles(assignments),
     placeholderData: (previous) => previous,
     staleTime: 5_000,
+    refetchInterval: (query) => donorQueuePollInterval(query.state.data),
   })
 }
 
@@ -504,6 +520,10 @@ export function useMuxQueue(): UseQueryResult<MuxQueueResponse> {
     queryKey: queryKeys.muxQueue,
     queryFn: api.muxQueue,
     staleTime: 5_000,
+    // A start refetches the list; the previous rows must stay on screen while
+    // that read is in flight so the row never gaps between the click and
+    // `muxing` (#335).
+    placeholderData: (previous) => previous,
     refetchInterval: (query) => muxQueuePollInterval(query.state.data),
   })
 }

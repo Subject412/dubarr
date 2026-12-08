@@ -15,6 +15,7 @@ import { MuxBenchDrawer, mediaLabel, type BenchFeedback } from '../components/Mu
 import { ProcessModeSwitch, type ProcessMode } from '../components/ProcessModeSwitch'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 import { cn } from '../lib/cn'
+import { elapsedLabel } from '../lib/library'
 import { verdictLabel, type VerdictTone } from '../lib/mux-queue-labels'
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'accent'
@@ -137,6 +138,8 @@ function MuxQueueRow({
 }) {  const navigate = useNavigate()
   const [confirmDismiss, setConfirmDismiss] = useState(false)
   const state = stateBadge(item.state)
+  const elapsed =
+    item.state === 'muxing' || item.state === 'analyzing' ? elapsedLabel(item.updated_at) : null
   const stateLabel =
     item.state === 'queued' && item.can_start ? 'Not started' : state.label
   const title = mediaLabel(item)
@@ -228,6 +231,15 @@ function MuxQueueRow({
               {signedMs(item.calculated_offset_ms)}
               {precisionLabel(item.precision_ms)}
             </span>
+            {elapsed && (
+              <span
+                data-testid={`mux-elapsed-${item.id}`}
+                title="Time in this state"
+                className="shrink-0 font-mono text-zinc-400"
+              >
+                {elapsed}
+              </span>
+            )}
           </div>
         </div>
         {/*

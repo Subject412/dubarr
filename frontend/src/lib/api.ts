@@ -388,6 +388,14 @@ export type WatchFileTrack = {
 export type WatchFileCandidate = {
   id: number
   status: string
+  /**
+   * The in-flight extraction stage (`extracting` | `verifying` |
+   * `writing_vault`); empty outside an extracting attempt and on legacy rows,
+   * which the page reads as "Starting".
+   */
+  stage?: string
+  /** When the current extraction claim started, RFC 3339 UTC; empty when unknown. */
+  started_at?: string
   matched: boolean
   state: DonorState
   state_reason: string
@@ -438,7 +446,12 @@ export type WatchFile = {
   candidate: WatchFileCandidate | null
 }
 
-/** GET /api/watch/files: the disk-driven donor listing. */
+/**
+ * GET /api/watch/files: the disk-driven donor listing. It keeps an extracting
+ * row and a completed row inside the server-side grace window visible even
+ * after the source file is gone, so the page can show processing separate from
+ * the work still waiting for the operator.
+ */
 export type WatchFilesResponse = {
   watch_dir: string
   configured: boolean

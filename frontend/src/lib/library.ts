@@ -334,6 +334,21 @@ export function parseServerTime(text: string | null | undefined): Date | null {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+/**
+ * `m:ss` elapsed since a server timestamp, clamped at zero so a clock-skewed
+ * future time reads `0:00` rather than a negative; null when absent or
+ * unparseable, so a caller can omit the label instead of showing `NaN`.
+ */
+export function elapsedLabel(
+  text: string | null | undefined,
+  now = Date.now(),
+): string | null {
+  const date = parseServerTime(text)
+  if (!date) return null
+  const seconds = Math.max(0, Math.floor((now - date.getTime()) / 1000))
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
 /** Humanised age of a server timestamp: `just now`, `12 minutes ago`, `Never`. */
 export function relativeTime(text: string | null | undefined, now = Date.now()): string {
   const date = parseServerTime(text)

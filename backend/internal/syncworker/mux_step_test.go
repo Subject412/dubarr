@@ -40,7 +40,9 @@ func parkForMux(t *testing.T, r *rig, jobID int64, report analyze.Report) {
 }
 
 // newTrackJob inserts one more vault track against the rig's media and creates
-// a queued job for it against the same target.
+// a queued job for it against the same target. It carries the queue (automatic)
+// origin, so the chain keeps its whole-run semantics: a manual-origin Studio
+// job parks after analysis and waits for Publish.
 func newTrackJob(t *testing.T, r *rig, filename string) (jobID, trackID int64) {
 	t.Helper()
 	var mediaID int64
@@ -53,11 +55,13 @@ func newTrackJob(t *testing.T, r *rig, filename string) (jobID, trackID int64) {
 		t.Fatalf("write track %s: %v", filename, err)
 	}
 	trackID = insertTrack(t, r.store.DB, mediaID, path)
+	queueID := r.queueID
 	rec, err := r.store.CreateSyncJob(context.Background(), store.SyncJobCreate{
 		VaultTrackID:         trackID,
 		TargetLibraryCacheID: r.libID,
 		TargetVideoPath:      r.target,
 		TargetLangISO2:       "pl",
+		OriginQueueID:        &queueID,
 	})
 	if err != nil {
 		t.Fatalf("CreateSyncJob(%s): %v", filename, err)

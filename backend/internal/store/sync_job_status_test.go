@@ -339,6 +339,12 @@ func TestNamedTransitions(t *testing.T) {
 			for _, from := range allSyncJobStatuses() {
 				t.Run(string(from), func(t *testing.T) {
 					id := insertJobInStatus(t, st, from)
+					// The mux is a library write: a manual-origin ready row is
+					// admitted only after Publish (the transition guard itself is
+					// what this matrix pins, so seed the request here).
+					if tc.name == "StartSyncJobMux" && from == SyncJobReadyForReview {
+						markPublishRequested(t, st, id)
+					}
 					want := false
 					for _, source := range tc.sources {
 						if source == from {
@@ -387,6 +393,7 @@ func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 	ctx := context.Background()
 
 	requested := insertJobInStatus(t, st, SyncJobReadyForReview)
+	markPublishRequested(t, st, requested)
 	if err := st.RequestSyncJobMux(ctx, requested); err != nil {
 		t.Fatalf("RequestSyncJobMux: %v", err)
 	}
@@ -411,6 +418,7 @@ func TestStartSyncJobMuxClearsRequest(t *testing.T) {
 
 	// A requested start must not consume an unrequested (Automatic) row either.
 	unrequested := insertJobInStatus(t, st, SyncJobReadyForReview)
+	markPublishRequested(t, st, unrequested)
 	if started, err := st.StartSyncJobMux(ctx, unrequested, true); err != nil || started {
 		t.Fatalf("requested start of unrequested job = %v/%v, want false/nil", started, err)
 	}

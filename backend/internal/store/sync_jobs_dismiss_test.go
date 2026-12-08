@@ -109,6 +109,9 @@ func TestRequestSyncJobMux(t *testing.T) {
 	ctx := context.Background()
 
 	readyID := insertJobInStatus(t, st, SyncJobReadyForReview)
+	// The ready mux is a library write, so a manual-origin row needs its publish
+	// request before a start is legal; this test is about the start marker.
+	markPublishRequested(t, st, readyID)
 	if err := st.RequestSyncJobMux(ctx, readyID); err != nil {
 		t.Fatalf("request mux of ready job: %v", err)
 	}
@@ -199,9 +202,10 @@ func TestRequestSyncJobMux(t *testing.T) {
 		t.Errorf("mux_requested_at after start = %q, want NULL", marker.String)
 	}
 
-	// Automatic mode starts a ready row with no recorded request; the start
-	// clears a marker that is not there and leaves it NULL.
+	// Automatic mode starts a published ready row with no recorded request; the
+	// start clears a marker that is not there and leaves it NULL.
 	unrequestedID := insertJobInStatus(t, st, SyncJobReadyForReview)
+	markPublishRequested(t, st, unrequestedID)
 	started, err = st.StartSyncJobMux(ctx, unrequestedID, false)
 	if err != nil || !started {
 		t.Fatalf("start unrequested ready job = %v/%v, want true/nil", started, err)

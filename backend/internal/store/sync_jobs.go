@@ -721,14 +721,16 @@ func (s *Store) RequestSyncJobMux(ctx context.Context, id int64) error {
 // requested names the mode the caller selected the row in and is part of the
 // guard, so an operator start and an Automatic one cannot consume each other's
 // rows: a requested start requires the operator's marker (mux_requested_at IS
-// NOT NULL), an automatic start requires its absence. Both clear it afterwards.
+// NOT NULL), an automatic start requires its absence. Both also require the
+// shared Publish gate (syncJobMuxPublishWhere): a manual-origin row is never
+// muxed, and so never writes the library, without an explicit publish request.
 func (s *Store) StartSyncJobMux(ctx context.Context, id int64, requested bool) (bool, error) {
 	marker := "mux_requested_at IS NULL"
 	if requested {
 		marker = "mux_requested_at IS NOT NULL"
 	}
 	return s.transitionSyncJobWhere(ctx, s.DB, id, []SyncJobStatus{SyncJobReadyForReview},
-		SyncJobMuxing, "mux_requested_at = NULL", marker)
+		SyncJobMuxing, "mux_requested_at = NULL", syncJobMuxPublishWhere+" AND "+marker)
 }
 
 // syncJobMarkerMiss classifies a zero-row marker write by re-reading the row on
@@ -874,17 +876,37 @@ func (s *Store) RecordSyncJobSpeed(ctx context.Context, id int64, ratio float64,
 const syncJobRunRequestedWhere = `(mux_requested_at IS NOT NULL
 	OR EXISTS (SELECT 1 FROM sync_hints h WHERE h.sync_job_id = sync_mux_jobs.id))`
 
-// SyncJobStartAdmissionWhere is the one start-admission predicate, shared by
+// SyncJobStartAdmissionWhere is the one analysis-start predicate, shared by
 // selection (syncworker) and the claim so they cannot drift. Manual is exactly
 // today's rule: the operator's marker or a hint. Automatic also admits a row
 // approved while Automatic was on; a start-gated row still waits for the marker
 // or a hint, which is what makes a Manual approval a row fact rather than a
 // setting re-read at claim time.
+//
+// It admits analysis only. A ready_for_review job is a library write, so the
+// mux paths also require syncJobMuxPublishWhere (see SyncJobMuxAdmissionWhere).
 func SyncJobStartAdmissionWhere(automatic bool) string {
 	if automatic {
 		return "(start_gated = 0 OR " + syncJobRunRequestedWhere + ")"
 	}
 	return syncJobRunRequestedWhere
+}
+
+// syncJobMuxPublishWhere is the one library-write gate. The per-job intent that
+// admitted analysis (run marker, hint, or an ungated Automatic row) says
+// nothing about writing the target: a manual (Studio) job is muxed only after
+// Publish, while a queue-origin job's approval already meant "publish", so it
+// keeps its whole-run behaviour. It is a package-internal predicate, never
+// caller input, and both mux admission paths AND it in.
+const syncJobMuxPublishWhere = `(origin_queue_id IS NOT NULL OR publish_requested_at IS NOT NULL)`
+
+// SyncJobMuxAdmissionWhere is the one ready_for_review admission, shared by
+// both nextReadyForMux branches and enforced by StartSyncJobMux. It is the
+// analysis admission AND the Publish gate: a manual-origin parked row is never
+// muxed by a start marker, a hint or an ungated Automatic pass, only by an
+// explicit publish request.
+func SyncJobMuxAdmissionWhere(automatic bool) string {
+	return syncJobMuxPublishWhere + " AND " + SyncJobStartAdmissionWhere(automatic)
 }
 
 // ClaimSyncJob is the worker's queued -> analyzing claim. It clears any

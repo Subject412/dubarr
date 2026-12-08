@@ -351,6 +351,9 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A Studio job is deliberately manual-origin (no OriginQueueID): Execute
+	// records only the analysis request, and the mux — a library write — waits
+	// for an explicit Publish, which is the only admission to a manual mux.
 	rec, err := s.store.CreateSyncJob(r.Context(), store.SyncJobCreate{
 		VaultTrackID:         req.VaultTrackID,
 		TargetLibraryCacheID: req.TargetLibraryCacheID,

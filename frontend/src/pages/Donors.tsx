@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, Fragment } from 'react'
 import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -38,6 +38,12 @@ import { LanguageCombobox } from '../components/LanguageCombobox'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
 import { Menu, type MenuItem } from '../components/Menu'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import {
+  DonorPreviewProvider,
+  TrackPreviewControl,
+  TrackPreviewPlayer,
+  useDonorPreview,
+} from '../components/DonorPreview'
 
 /** Distinct treatment per donor state, so a parked row never looks approvable. */
 const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | 'neutral'; label: string }> = {
@@ -469,6 +475,7 @@ function TrackLanguageCell({
  * offers one that can only fail.
  */
 function TrackTable({
+  queueId,
   tracks,
   selected,
   assignments,
@@ -478,6 +485,8 @@ function TrackTable({
   allowedCodes,
   invalidLanguages,
 }: {
+  /** The queue row the preview route names; the descriptor acts on this row. */
+  queueId: number
   tracks: WatchFileTrack[]
   selected: number[]
   assignments: Record<number, string>
@@ -490,11 +499,19 @@ function TrackTable({
   /** The refused language per stream index, so the cell renders its field error. */
   invalidLanguages?: Record<number, string>
 }) {
+  const { session } = useDonorPreview()
+  const activeStream =
+    session && session.queueId === queueId ? session.streamIndex : null
+  // Preview, Language, Codec, Disposition, Take and Reason, plus Replace when
+  // that action is offered: the player row spans every visible column.
+  const columns = onUpgrade ? 7 : 6
+
   return (
     <div className="mt-4 overflow-x-auto">
       <table className="w-full text-left text-xs" data-testid="donor-tracks">
         <thead className="text-[11px] uppercase tracking-wider text-zinc-500">
           <tr>
+            <th className="py-1 pr-3 font-medium">Preview</th>
             <th className="py-1 pr-3 font-medium">Language</th>
             <th className="py-1 pr-3 font-medium">Codec</th>
             <th className="py-1 pr-3 font-medium">Disposition</th>
@@ -508,51 +525,59 @@ function TrackTable({
             const selectable = trackSelectable(track)
             const label = track.language || 'untagged'
             return (
-              <tr key={track.stream_index} data-testid={`donor-track-${track.stream_index}`}>
-                <td className="py-1.5 pr-3 align-top text-zinc-300">
-                  <div>
-                    {track.language_raw || '—'}
-                    <span className="ml-1 text-zinc-500">({label})</span>
-                  </div>
-                  <TrackLanguageCell
-                    track={track}
-                    assignment={assignments[track.stream_index]}
-                    onAssign={onAssign}
-                    allowedCodes={allowedCodes}
-                    invalidLanguage={invalidLanguages?.[track.stream_index]}
-                  />
-                </td>
-                <td className="py-1.5 pr-3 text-zinc-400">
-                  {track.codec || '—'} · {track.channels}ch
-                  {track.channel_layout ? ` (${track.channel_layout})` : ''}
-                </td>
-                <td className="py-1.5 pr-3 text-zinc-400">{dispositionLabel(track)}</td>
-                <td className="py-1.5 pr-3">
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 accent-accent-500 disabled:opacity-40"
-                    checked={selectable && selected.includes(track.stream_index)}
-                    disabled={!selectable}
-                    onChange={() => onToggle(track)}
-                    aria-label={`Select track ${track.stream_index} (${label})`}
-                  />
-                </td>
-                <td className="py-1.5 text-zinc-400">{reasonLabel(track.reason)}</td>
-                {onUpgrade && (
-                  <td className="py-1.5">
-                    {track.vault_has && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => onUpgrade(track)}
-                        aria-label={`Replace vault audio for track ${track.stream_index}`}
-                      >
-                        Replace vault audio…
-                      </Button>
-                    )}
+              <Fragment key={track.stream_index}>
+                <tr data-testid={`donor-track-${track.stream_index}`}>
+                  <td className="py-1.5 pr-3 align-top">
+                    <TrackPreviewControl queueId={queueId} track={track} />
                   </td>
+                  <td className="py-1.5 pr-3 align-top text-zinc-300">
+                    <div>
+                      {track.language_raw || '—'}
+                      <span className="ml-1 text-zinc-500">({label})</span>
+                    </div>
+                    <TrackLanguageCell
+                      track={track}
+                      assignment={assignments[track.stream_index]}
+                      onAssign={onAssign}
+                      allowedCodes={allowedCodes}
+                      invalidLanguage={invalidLanguages?.[track.stream_index]}
+                    />
+                  </td>
+                  <td className="py-1.5 pr-3 text-zinc-400">
+                    {track.codec || '—'} · {track.channels}ch
+                    {track.channel_layout ? ` (${track.channel_layout})` : ''}
+                  </td>
+                  <td className="py-1.5 pr-3 text-zinc-400">{dispositionLabel(track)}</td>
+                  <td className="py-1.5 pr-3">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 accent-accent-500 disabled:opacity-40"
+                      checked={selectable && selected.includes(track.stream_index)}
+                      disabled={!selectable}
+                      onChange={() => onToggle(track)}
+                      aria-label={`Select track ${track.stream_index} (${label})`}
+                    />
+                  </td>
+                  <td className="py-1.5 text-zinc-400">{reasonLabel(track.reason)}</td>
+                  {onUpgrade && (
+                    <td className="py-1.5">
+                      {track.vault_has && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onUpgrade(track)}
+                          aria-label={`Replace vault audio for track ${track.stream_index}`}
+                        >
+                          Replace vault audio…
+                        </Button>
+                      )}
+                    </td>
+                  )}
+                </tr>
+                {activeStream === track.stream_index && (
+                  <TrackPreviewPlayer queueId={queueId} track={track} columns={columns} />
                 )}
-              </tr>
+              </Fragment>
             )
           })}
         </tbody>
@@ -1516,6 +1541,7 @@ function DonorRow({
 
         {candidate && tracks.length > 0 && (
           <TrackTable
+            queueId={candidate.id}
             tracks={tracks}
             selected={selected}
             assignments={assignments}
@@ -1865,10 +1891,19 @@ function EmptyDonors({ configured }: { configured: boolean }) {
 }
 
 export function DonorsPage() {
+  return (
+    <DonorPreviewProvider>
+      <DonorsPageContent />
+    </DonorPreviewProvider>
+  )
+}
+
+function DonorsPageContent() {
   // Language choices live here because they are the listing's query: a change
   // refetches `/api/watch/files?assign=…` and the server answers with the
   // recomputed verdict. Debounced so a typed word is one read, and never
   // merged into the payload — the server stays the one authority.
+  const preview = useDonorPreview()
   const [assignments, setAssignments] = useState<AssignmentMap>({})
   const debouncedAssignments = useDebouncedValue(assignments, 250)
   const assignmentList = useMemo<WatchFileAssignment[]>(() => {
@@ -1930,6 +1965,9 @@ export function DonorsPage() {
     (approve.error && !approveRefusal ? approve.error : null) ?? reject.error ?? dismiss.error
 
   const assignLanguage = (queueId: number, streamIndex: number, language: string) => {
+    // Naming or clearing a language ends the preview before the debounced
+    // refetch can re-render the row; a refetch never resumes playback.
+    preview.stop()
     setAssignments((current) => {
       const row = { ...(current[queueId] ?? {}) }
       // Clearing is the way back to the track's own tag: deleting the key makes

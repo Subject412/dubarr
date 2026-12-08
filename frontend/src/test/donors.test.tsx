@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -781,6 +781,31 @@ function settingsBody(
   }
 }
 
+/** One `?describe=1` answer: the server sentence, or the descriptor body. */
+type PreviewAnswer = { body?: unknown; status?: number }
+
+/** The descriptor the mock serves for a window, clamped the way the route does. */
+function previewBody(
+  queueId: number,
+  streamIndex: number,
+  fromMs: number,
+  toMs: number,
+  trackMs: number,
+) {
+  let end = toMs
+  if (trackMs > 0 && end > trackMs) end = trackMs
+  if (end - fromMs < 1000) end = fromMs + 1000
+  return {
+    queue_id: queueId,
+    stream_index: streamIndex,
+    url: `/api/queue/${queueId}/tracks/${streamIndex}/audio?from_ms=${fromMs}&to_ms=${end}`,
+    mime: 'audio/webm',
+    from_ms: fromMs,
+    excerpt_ms: end - fromMs,
+    track_ms: trackMs,
+  }
+}
+
 type DonorsFetchOptions = {
   files?: unknown[]
   /** The listing served after a successful match, so a test can model a row that gains tracks. */
@@ -824,6 +849,17 @@ type DonorsFetchOptions = {
   upgradeRefetch?: { body: unknown; status?: number }
   /** The replacement confirm's answer; a 409 models a stale preview. */
   upgradeApply?: { body: unknown; status?: number }
+  /**
+   * The donor track preview descriptor (#467). The default body is built from
+   * the request's own window so a shift test sees the new `from_ms`; a per-stream
+   * refusal models the server sentence.
+   */
+  preview?: {
+    /** The track length the default descriptor reports; 0 models "unknown". */
+    trackMs?: number
+    default?: PreviewAnswer
+    byStream?: Record<number, PreviewAnswer>
+  }
   onPut?: (body: { settings: Record<string, unknown> }) => void
 }
 
@@ -973,6 +1009,23 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
     if (/\/api\/queue\/\d+\/dismiss/.test(url)) {
       dismissed = true
       return jsonResponse({ id: 14, status: 'failed' })
+    }
+    if (/\/api\/queue\/\d+\/tracks\/\d+\/audio/.test(url)) {
+      const match = /\/api\/queue\/(\d+)\/tracks\/(\d+)\/audio/.exec(url)
+      const queueId = Number(match?.[1] ?? 0)
+      const streamIndex = Number(match?.[2] ?? 0)
+      const parsed = new URL(url, 'http://localhost')
+      const answer =
+        options.preview?.byStream?.[streamIndex] ?? options.preview?.default
+      if (answer?.status && answer.status !== 200) {
+        return jsonResponse(answer.body ?? { error: 'preview unavailable' }, answer.status)
+      }
+      if (answer?.body) return jsonResponse(answer.body)
+      const fromMs = Number(parsed.searchParams.get('from_ms') ?? 0)
+      const toMs = Number(parsed.searchParams.get('to_ms') ?? fromMs + 30000)
+      return jsonResponse(
+        previewBody(queueId, streamIndex, fromMs, toMs, options.preview?.trackMs ?? 7_263_000),
+      )
     }
     if (url.includes('/api/auth/status')) {
       return jsonResponse({ initialized: true, authenticated: true, keyring_available: true })
@@ -3208,3 +3261,361 @@ describe('not-identified arr diagnosis (#463)', () => {
     expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
   })
 })
+
+describe('donor track preview (#467)', () => {
+  /** The one hidden element the provider owns; there is never a second. */
+  function pageAudio(): HTMLAudioElement {
+    return screen.getByTestId('donor-preview-audio') as HTMLAudioElement
+  }
+
+  it('offers a Play button on every audio track with one page audio element', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+
+    expect(
+      within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }),
+    ).toBeInTheDocument()
+    expect(
+      within(row).getByRole('button', { name: 'Play preview of track 2 (en)' }),
+    ).toBeInTheDocument()
+    // The commentary track is still a track: it gets the control too.
+    expect(
+      within(row).getByRole('button', { name: 'Play preview of track 3 (pl)' }),
+    ).toBeInTheDocument()
+    expect(screen.getAllByTestId('donor-preview-audio')).toHaveLength(1)
+  })
+
+  it('names an untagged track and leaves its language picker in place', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [untaggedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await openTracks(user, row)
+
+    expect(
+      within(row).getByRole('button', { name: 'Play preview of track 1 (untagged)' }),
+    ).toBeInTheDocument()
+    const track = within(row).getByTestId('donor-track-1')
+    expect(within(track).getByLabelText('Language for track 1')).toBeInTheDocument()
+  })
+
+  it('plays the descriptor URL and takes the total from excerpt_ms, not duration', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+
+    await waitFor(() =>
+      expect(
+        calls(fetchMock, '/api/queue/7/tracks/1/audio?describe=1', 'GET'),
+      ).toHaveLength(1),
+    )
+    const audio = pageAudio()
+    await waitFor(() =>
+      expect(audio.getAttribute('src')).toBe(
+        '/api/queue/7/tracks/1/audio?from_ms=0&to_ms=30000',
+      ),
+    )
+    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveTextContent(
+      'Loading preview…',
+    )
+
+    // A live WebM reports Infinity; the total must still be the descriptor's.
+    Object.defineProperty(audio, 'duration', { configurable: true, value: Infinity })
+    fireEvent.playing(audio)
+    expect(within(row).getByTestId('donor-preview-clock-1')).toHaveTextContent('0:00 / 0:30')
+
+    audio.currentTime = 12
+    fireEvent.timeUpdate(audio)
+    expect(within(row).getByTestId('donor-preview-clock-1')).toHaveTextContent('0:12 / 0:30')
+    expect(within(row).getByTestId('donor-preview-clock-1')).not.toHaveTextContent('Infinity')
+  })
+
+  it('moves the single player to another track and stops the first', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    expect(
+      within(row).getByRole('button', { name: 'Pause preview of track 1 (pl)' }),
+    ).toBeInTheDocument()
+
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 2 (en)' }))
+
+    await waitFor(() =>
+      expect(audio.getAttribute('src')).toContain('/tracks/2/audio'),
+    )
+    expect(within(row).queryByTestId('donor-preview-player-1')).toBeNull()
+    expect(within(row).getByTestId('donor-preview-player-2')).toBeInTheDocument()
+    expect(
+      within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }),
+    ).toBeInTheDocument()
+    expect(document.querySelectorAll('audio')).toHaveLength(1)
+  })
+
+  it('stops on a language pick and on a clear, and never resumes after the refetch', async () => {
+    const fetchMock = donorsFetch({ files: [untaggedFile], assignedFiles: [assignedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await openTracks(user, row)
+    await user.click(
+      within(row).getByRole('button', { name: 'Play preview of track 1 (untagged)' }),
+    )
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
+    )
+    expect(within(row).queryByTestId('donor-preview-player-1')).toBeNull()
+    expect(audio.paused).toBe(true)
+    expect(audio.getAttribute('src')).toBeNull()
+    // The refetched row must not restart the old preview on its own.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(within(row).queryByTestId('donor-preview-player-1')).toBeNull()
+    expect(audio.paused).toBe(true)
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(1)
+
+    // A second, deliberate play survives the picker; clearing stops it again.
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    await waitFor(() =>
+      expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(2),
+    )
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    expect(within(row).getByTestId('donor-preview-player-1')).toBeInTheDocument()
+
+    await user.click(within(row).getByLabelText('Language for track 1'))
+    await user.click(await screen.findByRole('option', { name: 'Any language' }))
+    expect(within(row).queryByTestId('donor-preview-player-1')).toBeNull()
+    expect(audio.paused).toBe(true)
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(2)
+  })
+
+  it.each([
+    [404, 'queue item not found'],
+    [409, 'the donor is being extracted; the preview is unavailable'],
+    [503, 'ffmpeg is not available, so the preview cannot be transcoded'],
+    [500, 'the donor file could not be probed'],
+  ])('renders the server sentence for a %i descriptor refusal and stays retryable', async (status, message) => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      preview: { byStream: { 1: { status, body: { error: message } } } },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+
+    const alert = await within(row).findByTestId('donor-preview-error-1')
+    expect(alert).toHaveAttribute('role', 'alert')
+    expect(alert).toHaveTextContent(message)
+    expect(pageAudio().getAttribute('src')).toBeNull()
+
+    const retry = within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' })
+    expect(retry).toBeEnabled()
+    await user.click(retry)
+    await waitFor(() =>
+      expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(2),
+    )
+  })
+
+  it('explains a media error after the descriptor without a status code', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+
+    fireEvent.error(audio)
+
+    const alert = within(row).getByTestId('donor-preview-error-1')
+    expect(alert).toHaveTextContent('The preview could not be played')
+    expect(alert.textContent ?? '').not.toMatch(/\b(?:404|409|500|503)\b/)
+    expect(audio.paused).toBe(true)
+    expect(
+      within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }),
+    ).toBeInTheDocument()
+  })
+
+  it('seeks inside the excerpt when the stream is seekable', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    Object.defineProperty(audio, 'seekable', {
+      configurable: true,
+      value: { length: 1, start: () => 0, end: () => 30 },
+    })
+
+    const slider = within(row).getByRole('slider', {
+      name: 'Seek within preview of track 1 (pl)',
+    })
+    fireEvent.change(slider, { target: { value: '12000' } })
+
+    expect(audio.currentTime).toBe(12)
+    expect(calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')).toHaveLength(1)
+  })
+
+  it('restarts the stream at the offset when the WebM is not seekable', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    Object.defineProperty(audio, 'seekable', {
+      configurable: true,
+      value: { length: 0, start: () => 0, end: () => 0 },
+    })
+
+    const slider = within(row).getByRole('slider', {
+      name: 'Seek within preview of track 1 (pl)',
+    })
+    fireEvent.change(slider, { target: { value: '6000' } })
+
+    await waitFor(() => {
+      const reads = calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')
+      expect(reads).toHaveLength(2)
+      expect(String(reads[1]?.[0])).toContain('from_ms=6000')
+    })
+  })
+
+  it('shifts the window by 30 s and disables at the track ends', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile], preview: { trackMs: 60_000 } })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toBeDisabled()
+    await user.click(within(row).getByRole('button', { name: 'Forward 30 seconds' }))
+
+    await waitFor(() => {
+      const reads = calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')
+      expect(reads).toHaveLength(2)
+      expect(String(reads[1]?.[0])).toContain('from_ms=30000')
+    })
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=30000'))
+    fireEvent.playing(audio)
+
+    expect(within(row).getByTestId('donor-preview-from-1')).toHaveTextContent('from 0:30')
+    expect(within(row).getByRole('button', { name: 'Forward 30 seconds' })).toBeDisabled()
+    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toBeEnabled()
+
+    await user.click(within(row).getByRole('button', { name: 'Back 30 seconds' }))
+    await waitFor(() => {
+      const reads = calls(fetchMock, '/tracks/1/audio?describe=1', 'GET')
+      expect(reads).toHaveLength(3)
+      expect(String(reads[2]?.[0])).toContain('from_ms=0')
+    })
+  })
+
+  it('disables the shifts when track_ms is unknown', async () => {
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [readyFile], preview: { trackMs: 0 } }),
+    )
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    expect(within(row).getByRole('button', { name: 'Back 30 seconds' })).toBeDisabled()
+    expect(within(row).getByRole('button', { name: 'Forward 30 seconds' })).toBeDisabled()
+    expect(within(row).getByTestId('donor-preview-clock-1')).toHaveTextContent('0:00 / 0:30')
+  })
+
+  it('stops playback when the detail panel closes', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+    expect(within(row).getByTestId('donor-preview-player-1')).toBeInTheDocument()
+
+    await chooseRowAction(user, row, 'Hide tracks')
+
+    expect(within(row).queryByTestId('donor-preview-player-1')).toBeNull()
+    expect(audio.paused).toBe(true)
+    expect(audio.getAttribute('src')).toBeNull()
+  })
+
+  it('previews with GET only and never refetches the listing or mutates the row', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    expect(calls(fetchMock, '/tracks/1/audio', 'GET').length).toBeGreaterThanOrEqual(1)
+    expect(calls(fetchMock, '/api/watch/files', 'GET')).toHaveLength(1)
+    expect(calls(fetchMock, '/api/queue/7/approve', 'POST')).toHaveLength(0)
+    expect(calls(fetchMock, '/api/queue/7/reject', 'POST')).toHaveLength(0)
+  })
+})
+

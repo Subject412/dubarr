@@ -35,6 +35,14 @@ change.
   `audio_tracks.duration_ms`; existing rows keep the old bitrate estimate until
   the track is replaced or re-extracted, with no backfill.
 
+### Donors
+
+- **A donor track can be heard before it is named.** Every audio track of a
+  pending donor row carries a Play control that streams a bounded 30 s excerpt
+  of that track, with ±30 s window shifts and the server's refusal shown inline.
+  The preview is a read-only GET: it never writes the donor, the vault or the
+  queue row, and language picks and row removal stop playback (#467).
+
 ## [0.10.0] - 2026-12-01
 
 A release about the other half of the library: donor files that belong to a

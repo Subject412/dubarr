@@ -944,6 +944,23 @@ export type QueueTransition = {
 }
 
 /**
+ * `GET /api/queue/{id}/tracks/{stream}/audio?describe=1` (#467): the preview's
+ * effective window and stream URL. `excerpt_ms` is the total the UI must show —
+ * a live WebM's own `duration` is Infinity. `track_ms` is 0 when the container
+ * reports no duration, which disables the ±30 s shifts.
+ */
+export type DonorTrackPreview = {
+  queue_id: number
+  stream_index: number
+  /** The same route without `describe`, carrying the effective window. */
+  url: string
+  mime: string
+  from_ms: number
+  excerpt_ms: number
+  track_ms: number
+}
+
+/**
  * POST /api/queue/{id}/approve response (#48). Approval only records intent:
  * extraction writes the vault track and the sync job is born from it, so the
  * body carries no job id. Refresh the donor list instead, and read the job from
@@ -2525,6 +2542,25 @@ export const api = {
           : { library_cache_id: libraryCacheId, confidence },
       ),
     }),
+  /**
+   * The donor track preview descriptor (#467): a GET preflight that names the
+   * effective excerpt window and the stream URL without spawning ffmpeg. The
+   * preview itself is the one read-only GET on that URL; nothing here writes.
+   */
+  donorTrackPreview: (
+    queueId: number,
+    streamIndex: number,
+    fromMs: number,
+    toMs?: number,
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams({ describe: '1', from_ms: String(fromMs) })
+    if (toMs != null) params.set('to_ms', String(toMs))
+    return request<DonorTrackPreview>(
+      `/api/queue/${queueId}/tracks/${streamIndex}/audio?${params.toString()}`,
+      { signal },
+    )
+  },
   /**
    * Reads the replacement preview for one donor stream: the archived track it
    * would replace, the donor track itself, and the completed muxes still

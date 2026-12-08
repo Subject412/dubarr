@@ -1,6 +1,8 @@
+import { useRef, useState } from 'react'
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import { MuxBenchDrawer } from '../components/MuxBenchDrawer'
 import { SyncBench } from '../components/SyncBench'
 import { donorTimeSec } from '../components/sync-bench-time'
 import type { MuxQueueItem, PreviewManifest, SyncHint } from '../lib/api'
@@ -56,6 +58,7 @@ const job: MuxQueueItem = {
   media_year: 2026,
   media_type: 'movie',
   target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
+  target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
   language: 'pl',
   language_name: 'Polish',
   calculated_offset_ms: 1200,
@@ -815,5 +818,77 @@ describe('sync bench polish (#253, P4)', () => {
     expect(await screen.findByTestId('sync-bench-history-empty-13')).toHaveTextContent(
       'No hints submitted',
     )
+  })
+})
+
+/**
+ * The drawer host in isolation (#344): P6 and U7 both mount the bench through
+ * it, so the hosting rules — title, p-0 body, a backdrop that does not close,
+ * Escape that does, and focus returned to the supplied target — are pinned here.
+ */
+describe('MuxBenchDrawer host', () => {
+  function Harness({ onClose, onDismiss }: { onClose: () => void; onDismiss: () => void }) {
+    const [open, setOpen] = useState(true)
+    const returnRef = useRef<HTMLButtonElement>(null)
+    return (
+      <div>
+        <button ref={returnRef}>queue region</button>
+        <button onClick={() => setOpen(true)}>open bench</button>
+        <MuxBenchDrawer
+          item={job}
+          open={open}
+          onClose={() => {
+            setOpen(false)
+            onClose()
+          }}
+          onDismiss={onDismiss}
+          dismissing={false}
+          returnFocusRef={returnRef}
+          onFeedback={vi.fn()}
+          onPreviewUnavailable={vi.fn()}
+          onPreviewRecovered={vi.fn()}
+        />
+      </div>
+    )
+  }
+
+  it('titles the drawer for the job, keeps the body edge-to-edge, and closes on Escape only', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = benchFetch('ready')
+    vi.stubGlobal('fetch', fetchMock)
+    const onClose = vi.fn()
+    renderWithProviders(<Harness onClose={onClose} onDismiss={vi.fn()} />)
+
+    const drawer = await screen.findByRole('dialog')
+    expect(
+      within(drawer).getByText('Minions and Monsters (2026) · job #13'),
+    ).toBeInTheDocument()
+    expect(await within(drawer).findByTestId('sync-bench-video-13')).toBeInTheDocument()
+    // The runner passes p-0 and owns its own padded wrapper.
+    expect(screen.getByTestId('drawer-body')).toHaveClass('p-0')
+
+    // A stray backdrop click must not close a bench.
+    await user.click(screen.getByTestId('drawer-backdrop'))
+    expect(onClose).not.toHaveBeenCalled()
+
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'queue region' })).toHaveFocus())
+  })
+
+  it('keeps the numeric fallback inside the drawer behind the disclosure', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = benchFetch('ready')
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<Harness onClose={vi.fn()} onDismiss={vi.fn()} />)
+
+    const drawer = await screen.findByRole('dialog')
+    expect(await within(drawer).findByTestId('sync-bench-13')).toBeInTheDocument()
+    expect(within(drawer).queryByLabelText('Donor shift (ms) for job 13')).toBeNull()
+    await user.click(within(drawer).getByRole('button', { name: 'Use a number instead' }))
+    expect(within(drawer).getByLabelText('Donor shift (ms) for job 13')).toHaveValue(1200)
+    expect(
+      within(drawer).getByRole('button', { name: 'Submit hint at engine anchor' }),
+    ).toBeInTheDocument()
   })
 })

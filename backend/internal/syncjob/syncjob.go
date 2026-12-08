@@ -443,6 +443,10 @@ type MuxQueueItem struct {
 	SeasonNumber   *int   `json:"season_number,omitempty"`
 	EpisodeNumber  *int   `json:"episode_number,omitempty"`
 	TargetFilename string `json:"target_filename"`
+	// TargetPath is the full target file the mux writes. The queue row renders
+	// no filename; the menu's Copy target path hands over this value, and
+	// TargetFilename is its base name.
+	TargetPath string `json:"target_path"`
 	// Language is audio_tracks.lang_iso2; LanguageName is the name the mux
 	// writes ("Polish"), empty when the tag has none.
 	Language           string  `json:"language"`
@@ -584,6 +588,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		SeasonNumber:       job.Season,
 		EpisodeNumber:      job.Episode,
 		TargetFilename:     job.TargetFilename,
+		TargetPath:         job.TargetVideoPath,
 		Language:           job.LangISO2,
 		LanguageName:       job.LanguageName,
 		CalculatedOffsetMS: job.CalculatedOffsetMS,

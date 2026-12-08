@@ -1,4 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode, RefObject } from 'react'
+import { useNavigate } from 'react-router-dom'
 import type { HintLocal, MuxQueueItem } from '../lib/api'
 import {
   useCancelSyncJob,
@@ -6,11 +8,11 @@ import {
   useMuxQueue,
   useSetStartGate,
   useStartMux,
-  useSubmitHint,
 } from '../lib/hooks'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { Menu, type MenuItem } from '../components/Menu'
+import { MuxBenchDrawer, mediaLabel, type BenchFeedback } from '../components/MuxBenchDrawer'
 import { ProcessModeSwitch, type ProcessMode } from '../components/ProcessModeSwitch'
-import { SyncBench } from '../components/SyncBench'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 import { cn } from '../lib/cn'
 import { verdictLabel, type VerdictTone } from '../lib/mux-queue-labels'
@@ -63,18 +65,6 @@ function VerdictPill({ verdict }: { verdict: string }) {
   )
 }
 
-/** `Title (Year)` for a movie, `Title S1E2` for a series episode. */
-function mediaLabel(item: MuxQueueItem): string {
-  if (
-    item.media_type === 'series' &&
-    item.season_number != null &&
-    item.episode_number != null
-  ) {
-    return `${item.media_title} S${item.season_number}E${item.episode_number}`
-  }
-  return item.media_year > 0 ? `${item.media_title} (${item.media_year})` : item.media_title
-}
-
 /** The applied offset, signed exactly as the pipeline defines it. */
 function signedMs(value: number): string {
   const rounded = Math.round(value)
@@ -112,260 +102,181 @@ function hintLocalLine(local: HintLocal): string {
  * What the operator must still see after a submit refetches the row away. It is
  * held on the page, keyed by job id, because the answer to "did my hint land?"
  * outlives the `needs_review` row it was submitted from: a successful hint
- * queues the job and the review block unmounts on the very next read.
+ * queues the job and the drawer closes on the very next read.
  */
-type ReviewFeedback = {
-  /** The job the feedback belongs to, so the notice is legible without its row. */
-  title: string
-  local?: HintLocal
-  error?: string
-}
+type ReviewFeedback = BenchFeedback
 
 /**
- * The hands-on block of a `needs_review` row (#253): the engine's best-effort
- * guess in an editable number, a hint submit and a dismiss. There is no Start
- * button and no way to publish the human number: submitting only seeds the
- * engine's next run.
+ * One compact mux row (#344): title, language + offset, then the fixed right
+ * column — verdict, state, one primary action by state and the `…` menu. No
+ * target filename and no number input live in the list; both are in the menu or
+ * the drawer, so a filename can never widen the row.
  */
-function ReviewRow({
+function MuxQueueRow({
   item,
-  onFeedback,
-  onPreviewUnavailable,
-  onPreviewRecovered,
+  starting,
+  pending,
+  startRequested,
+  onStart,
+  onDismissFailed,
+  onDismissReview,
+  onOpenBench,
+  onCopy,
 }: {
   item: MuxQueueItem
-  /** Hands the submit answer to the page, where it survives the row's refetch. */
-  onFeedback: (id: number, feedback: ReviewFeedback) => void
-  /** Tells the page the sample cannot be played, so it shows a notice. */
-  onPreviewUnavailable: (id: number, message: string) => void
-  /** Clears that notice once a manifest lands again. */
-  onPreviewRecovered: (id: number) => void
-}) {
-  const submit = useSubmitHint()
-  const cancel = useCancelSyncJob()
-  const [shift, setShift] = useState(() => String(Math.round(item.calculated_offset_ms)))
-  // The bench is mounted on expand, so the preview request is not part of the
-  // page load. The P1 number stays reachable either way.
-  const [expanded, setExpanded] = useState(false)
-  const [numberForm, setNumberForm] = useState(false)
-  const submitting = submit.isPending && submit.variables?.jobId === item.id
-  const dismissing = cancel.isPending && cancel.variables === item.id
-  const hintCount =
-    item.hint_count === 1 ? '1 hint so far' : `${item.hint_count} hints so far`
-  const title = `${mediaLabel(item)} · job #${item.id}`
-  const previewState = item.preview_state ?? ''
-  const previewReady = previewState === 'ready'
+  starting: boolean
+  /** Any mutation for this row is in flight: every action waits. */
+  pending: boolean
+  /** This page recorded a start request the server has not claimed yet. */
+  startRequested: boolean
+  onStart: () => void
+  onDismissFailed: () => void
+  onDismissReview: () => void
+  onOpenBench: (opener: HTMLButtonElement) => void
+  onCopy: (label: string, value: string) => void
+}) {  const navigate = useNavigate()
+  const [confirmDismiss, setConfirmDismiss] = useState(false)
+  const state = stateBadge(item.state)
+  const stateLabel =
+    item.state === 'queued' && item.can_start ? 'Not started' : state.label
+  const title = mediaLabel(item)
+  const menuItems: MenuItem[] = []
+  if (item.state === 'needs_review') {
+    menuItems.push({
+      id: 'dismiss',
+      label: 'Dismiss',
+      destructive: true,
+      disabled: pending,
+      onSelect: () => setConfirmDismiss(true),
+    })
+  }
+  if (item.target_path) {
+    menuItems.push({
+      id: 'copy-target',
+      label: 'Copy target path',
+      title: item.target_path,
+      disabled: pending,
+      onSelect: () => onCopy('target path', item.target_path),
+    })
+  }
+  menuItems.push({
+    id: 'studio',
+    label: 'Open in Sync Studio',
+    disabled: pending,
+    onSelect: () => navigate(`/sync?job=${item.id}`),
+  })
+  if (item.state === 'needs_review') {
+    menuItems.push({
+      id: 'copy-shift',
+      label: 'Copy donor shift',
+      title: 'The shift the bench sends with a hint',
+      disabled: pending,
+      onSelect: () =>
+        onCopy('donor shift', String(item.last_hint_ms ?? Math.round(item.calculated_offset_ms))),
+    })
+  }
 
-  const send = () => {
-    const donorShift = Math.round(Number(shift))
-    if (!Number.isFinite(donorShift)) return
-    submit.mutate(
-      { jobId: item.id, filmTimeMs: item.anchor_film_time_ms, donorShiftMs: donorShift },
-      {
-        onSuccess: (data) => onFeedback(item.id, { title, local: data.local }),
-        // A 409 is the common case (another tab moved the row); show the
-        // server's sentence verbatim and let the refetched row stand.
-        onError: (error) => onFeedback(item.id, { title, error: error.message }),
-      },
+  // One primary action by state, and its label always matches the click: a
+  // queued start is the whole run, a ready start is only the mux.
+  let primary: ReactNode = null
+  if (startRequested) {
+    primary = (
+      <Button size="sm" disabled>
+        Requested
+      </Button>
+    )
+  } else if (item.state === 'needs_review') {
+    primary = (
+      <Button size="sm" onClick={(event) => onOpenBench(event.currentTarget)}>
+        Open bench
+      </Button>
+    )
+  } else if (item.state === 'queued' && item.can_start) {
+    primary = (
+      <Button size="sm" disabled={starting} onClick={onStart}>
+        Start sync
+      </Button>
+    )
+  } else if (item.state === 'ready_for_review' && item.can_start && item.hint_count === 0) {
+    primary = (
+      <Button size="sm" disabled={starting} onClick={onStart}>
+        Mux now
+      </Button>
+    )
+  } else if (item.state === 'ready_for_review') {
+    primary = <Badge tone="accent">Muxing shortly</Badge>
+  } else if (item.state === 'failed' && item.can_dismiss) {
+    primary = (
+      <Button size="sm" variant="secondary" disabled={pending} onClick={onDismissFailed}>
+        Dismiss
+      </Button>
     )
   }
 
   return (
-    <div
-      data-testid={`mux-review-${item.id}`}
-      className="mt-2 space-y-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3"
-    >
-      {item.state_reason && (
-        <p data-testid={`mux-reason-${item.id}`} className="text-[11px] text-amber-300/90">
-          {item.state_reason}
-        </p>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="sm"
-          variant="secondary"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((current) => !current)}
-        >
-          {expanded ? 'Hide bench' : 'Open bench'}
-        </Button>
-        {previewState === 'generating' && (
-          <span data-testid={`mux-preparing-${item.id}`} className="text-[11px] text-amber-300/90">
-            Preparing sample…
-          </span>
-        )}
-        {previewState === 'failed' && (
-          <span
-            data-testid={`mux-preview-failed-${item.id}`}
-            className="text-[11px] text-amber-300/90"
-          >
-            The preview sample could not be prepared; the numeric shift below still works.
-          </span>
-        )}
-        {item.hint_count > 0 && (
-          <span data-testid={`mux-hints-${item.id}`} className="text-[11px] text-zinc-500">
-            {hintCount}
-          </span>
-        )}
-        {item.can_cancel && (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={dismissing}
-            onClick={() => cancel.mutate(item.id)}
-          >
-            Dismiss
-          </Button>
-        )}
-      </div>
-
-      {expanded && (
-        <SyncBench
-          job={item}
-          startAtFilmMs={item.anchor_film_time_ms}
-          // One feedback path: the bench's submit lands in the page's
-          // ReviewFeedback, which outlives this row, instead of a local line.
-          onFeedback={(feedback) => onFeedback(item.id, { title, ...feedback })}
-          onPreviewUnavailable={(message) => {
-            // A dead sample must not strand the operator: reopen the number.
-            setNumberForm(true)
-            onPreviewUnavailable(item.id, message)
-          }}
-          onPreviewRecovered={() => onPreviewRecovered(item.id)}
-        />
-      )}
-
-      {expanded && previewReady && !numberForm && (
-        <Button size="sm" variant="ghost" onClick={() => setNumberForm(true)}>
-          Use a number instead
-        </Button>
-      )}
-
-      {(!expanded || !previewReady || numberForm) && (
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-2 text-[11px] text-zinc-400">
-            <span>Donor shift (ms)</span>
-            <input
-              type="number"
-              step={10}
-              aria-label={`Donor shift (ms) for job ${item.id}`}
-              data-testid={`mux-shift-${item.id}`}
-              value={shift}
-              onChange={(event) => setShift(event.target.value)}
-              className="w-28 rounded-md border border-ink-700 bg-ink-950/70 px-2 py-1 font-mono text-sm text-zinc-100 focus:border-accent-500 focus:outline-none"
-            />
-          </label>
-          {item.can_hint && (
-            <Button size="sm" disabled={submitting} onClick={send}>
-              Submit hint at engine anchor
-            </Button>
-          )}
-        </div>
-      )}
-
-      {cancel.error && (
-        <p data-testid={`mux-cancel-error-${item.id}`} className="text-[11px] text-red-300">
-          {cancel.error.message}
-        </p>
-      )}
-    </div>
-  )
-}
-
-function MuxQueueRow({
-  item,
-  starting,
-  startRequested,
-  dismissing,
-  onStart,
-  onDismiss,
-  onFeedback,
-  onPreviewUnavailable,
-  onPreviewRecovered,
-}: {
-  item: MuxQueueItem
-  starting: boolean
-  /** This page recorded a start request the server has not claimed yet. */
-  startRequested: boolean
-  dismissing: boolean
-  onStart: () => void
-  onDismiss: () => void
-  onFeedback: (id: number, feedback: ReviewFeedback) => void
-  onPreviewUnavailable: (id: number, message: string) => void
-  onPreviewRecovered: (id: number) => void
-}) {
-  const state = stateBadge(item.state)
-  const stateLabel =
-    item.state === 'queued' && item.can_start ? 'Not started' : state.label
-
-  return (
     <li className="py-3" data-testid={`mux-row-${item.id}`}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <p
-            className="truncate text-sm font-medium text-zinc-200"
-            title={mediaLabel(item)}
-          >
-            {mediaLabel(item)}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="min-w-0 flex-1 basis-full sm:basis-64">
+          <p className="truncate text-sm font-medium text-zinc-200" title={title}>
+            {title}
           </p>
           <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
-            <span data-testid={`mux-language-${item.id}`}>{languageLabel(item)}</span>
-            <span data-testid={`mux-offset-${item.id}`} className="font-mono">
+            <span data-testid={`mux-language-${item.id}`} className="truncate">
+              {languageLabel(item)}
+            </span>
+            <span data-testid={`mux-offset-${item.id}`} className="shrink-0 font-mono">
               {signedMs(item.calculated_offset_ms)}
               {precisionLabel(item.precision_ms)}
             </span>
-            {item.target_filename && (
-              <span className="truncate" title={item.target_filename}>
-                {item.target_filename}
-              </span>
-            )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center justify-end gap-1.5">
-          {item.verdict && <VerdictPill verdict={item.verdict} />}
-          <Badge tone={state.tone}>{stateLabel}</Badge>
-          {item.state === 'ready_for_review' && item.hint_count > 0 ? (
-            // A hinted job is muxed by the worker without a click (#253), so
-            // offering Start would be a button the server never needs.
-            <Badge tone="accent">Muxing shortly</Badge>
-          ) : startRequested ? (
-            <Button size="sm" disabled>
-              Requested
-            </Button>
-          ) : (
-            item.can_start && (
-              <Button size="sm" disabled={starting} onClick={onStart}>
-                Start sync
-              </Button>
-            )
+        {/*
+          A fixed shape, not a wrapping strip (#344): under `sm` the pills are
+          one row and the actions the next, so rows of different states still
+          share one height; from `sm` up it is the single right column.
+        */}
+        <div
+          data-testid={`mux-actions-${item.id}`}
+          className="grid w-full shrink-0 grid-cols-[auto_auto] items-center justify-items-end justify-end gap-x-2 gap-y-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:justify-end sm:gap-1.5"
+        >
+          {item.verdict && (
+            <div className="col-start-1 row-start-1">
+              <VerdictPill verdict={item.verdict} />
+            </div>
           )}
-          {item.can_dismiss && (
-            <Button size="sm" variant="secondary" disabled={dismissing} onClick={onDismiss}>
-              Dismiss
-            </Button>
-          )}
+          <div className="col-start-2 row-start-1">
+            <Badge tone={state.tone}>{stateLabel}</Badge>
+          </div>
+          {primary && <div className="col-start-1 row-start-2">{primary}</div>}
+          <div className="col-start-2 row-start-2">
+            <Menu label="More actions" items={menuItems} portal />
+          </div>
         </div>
       </div>
-      {item.state === 'needs_review' && (
-        <ReviewRow
-          item={item}
-          onFeedback={onFeedback}
-          onPreviewUnavailable={onPreviewUnavailable}
-          onPreviewRecovered={onPreviewRecovered}
-        />
-      )}
       {(item.state === 'held' || item.state === 'failed') && item.state_reason && (
         <p
           data-testid={`mux-reason-${item.id}`}
-          className={
-            item.state === 'failed'
-              ? 'mt-1 text-[11px] text-red-300'
-              : 'mt-1 text-[11px] text-amber-300/90'
-          }
+          title={item.state_reason}
+          className={cn(
+            'mt-1 truncate text-[11px]',
+            item.state === 'failed' ? 'text-red-300' : 'text-amber-300/90',
+          )}
         >
           {item.state_reason}
         </p>
       )}
+      <ConfirmDialog
+        open={confirmDismiss}
+        title={`Withdraw ${title} · job #${item.id}?`}
+        description="The job leaves the queue and its audio is not muxed."
+        confirmLabel="Dismiss"
+        busy={pending}
+        onConfirm={() => {
+          setConfirmDismiss(false)
+          onDismissReview()
+        }}
+        onCancel={() => setConfirmDismiss(false)}
+      />
     </li>
   )
 }
@@ -389,6 +300,7 @@ export function MuxQueuePage() {
   const queue = useMuxQueue()
   const start = useStartMux()
   const dismiss = useDismissSyncJob()
+  const cancel = useCancelSyncJob()
   const gate = useSetStartGate()
   // A start is a durable request: a queued row keeps reading `queued` until the
   // worker claims it, and a parked row keeps reading `ready_for_review`, so this
@@ -396,11 +308,11 @@ export function MuxQueuePage() {
   // after that the server's flag stands (and survives a reload or a second tab).
   const [requested, setRequested] = useState<ReadonlySet<number>>(new Set())
   // A hint answer is page state, not row state: a successful submit queues the
-  // job and the review row disappears in the same refetch, so a message held in
-  // the row would be gone before the operator read it.
+  // job and the drawer closes in the same refetch, so a message held in the
+  // drawer would be gone before the operator read it.
   const [feedback, setFeedback] = useState<Record<number, ReviewFeedback>>({})
   // A sample that will not play is also page state: the notice names the job
-  // while the row's numeric form stays usable.
+  // while the drawer's numeric form stays usable.
   const [previewNotices, setPreviewNotices] = useState<Record<number, string>>({})
   // The pending Off -> On switch: the count the dialog names, and the save it
   // commits once the operator picks Start or Leave. Held on the page because the
@@ -409,8 +321,41 @@ export function MuxQueuePage() {
     count: number
     commit: () => void
   } | null>(null)
+  // The bench is page-level and selected by job id, so polling that rebuilds
+  // the rows never remounts it. A clipboard rejection is a page notice.
+  const [benchId, setBenchId] = useState<number | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
+  // A stable focus target: the row's Open-bench button can unmount as the job
+  // leaves review, and Escape must still return focus somewhere real.
+  const benchReturnRef = useRef<HTMLDivElement>(null)
+  // The row button that opened the bench. Kept so closing returns focus to it
+  // while it is still on screen (the usual Escape/Close case).
+  const benchOpenerRef = useRef<HTMLButtonElement | null>(null)
+  // A getter, not a snapshot: at close time P1's trap reads `.current` and
+  // lands on the opener when it is connected, else on the queue region.
+  const benchFocusReturn = useMemo<RefObject<HTMLElement | null>>(
+    () => ({
+      get current() {
+        const opener = benchOpenerRef.current
+        return opener?.isConnected ? opener : benchReturnRef.current
+      },
+    }),
+    [],
+  )
+
   const items = queue.data?.items ?? []
-  const actionError = start.error ?? dismiss.error
+  const actionError = start.error ?? dismiss.error ?? cancel.error
+  const benchItem = benchId === null ? null : (items.find((item) => item.id === benchId) ?? null)
+  const benchOpen = benchItem?.state === 'needs_review'
+
+  // The drawer is the review's home: once the job leaves review, close it. The
+  // Drawer restores focus from its own effect before this clears the selection.
+  // oxlint-disable react/set-state-in-effect -- the transition is the point
+  useEffect(() => {
+    if (benchId !== null && !benchOpen) setBenchId(null)
+  }, [benchId, benchOpen])
+  // oxlint-enable react/set-state-in-effect
+
   // Exactly the rows the worker would claim if the mode flipped now: startable,
   // not already requested, and with no hint (a hinted job is assisted and the
   // worker takes it without a second click).
@@ -432,6 +377,22 @@ export function MuxQueuePage() {
       delete next[id]
       return next
     })
+
+  /**
+   * Copy is fire-and-forget: a rejection must not look like success, so it
+   * lands in the page Alert instead of a silent no-op.
+   */
+  const copy = (label: string, value: string) => {
+    const clipboard = navigator.clipboard
+    if (!clipboard) {
+      setCopyError(`Could not copy the ${label}: this browser has no clipboard access.`)
+      return
+    }
+    void clipboard.writeText(value).then(
+      () => setCopyError(null),
+      () => setCopyError(`Could not copy the ${label} to the clipboard.`),
+    )
+  }
 
   // Switching Off -> On with waiting rows must not start them silently. The
   // gate write happens before the setting is saved, so the worker cannot claim
@@ -459,6 +420,10 @@ export function MuxQueuePage() {
       onError: () => setConfirmSwitch(null),
     })
   }
+
+  const startPending = (id: number) => start.isPending && start.variables === id
+  const dismissPending = (id: number) => dismiss.isPending && dismiss.variables === id
+  const cancelPending = (id: number) => cancel.isPending && cancel.variables === id
 
   return (
     <div className="space-y-4">
@@ -510,6 +475,13 @@ export function MuxQueuePage() {
       {queue.error && <Alert>Could not load the mux queue: {queue.error.message}</Alert>}
       {actionError && <Alert>Could not update the mux queue: {actionError.message}</Alert>}
       {gate.error && <Alert>Could not update the start gate: {gate.error.message}</Alert>}
+      {copyError && (
+        <Alert tone="warning">
+          <p data-testid="mux-copy-error" className="text-[11px]">
+            {copyError}
+          </p>
+        </Alert>
+      )}
 
       {Object.entries(feedback).map(([id, entry]) => (
         <Alert key={id} tone={entry.error ? 'warning' : 'info'}>
@@ -543,36 +515,61 @@ export function MuxQueuePage() {
         </Alert>
       ))}
 
-      {!queue.isLoading && !queue.error && items.length === 0 && <EmptyQueue />}
+      {/* The bench's focus-return target: present even when the list empties. */}
+      <div
+        ref={benchReturnRef}
+        data-testid="mux-queue-region"
+        tabIndex={-1}
+        className="space-y-4 outline-none"
+      >
+        {!queue.isLoading && !queue.error && items.length === 0 && <EmptyQueue />}
 
-      {items.length > 0 && (
-        <Card>
-          <ul className="divide-y divide-ink-800" data-testid="mux-queue-list">
-            {items.map((item) => (
-              <MuxQueueRow
-                key={item.id}
-                item={item}
-                starting={start.isPending && start.variables === item.id}
-                startRequested={
-                  item.requested ||
-                  ((item.state === 'ready_for_review' || item.state === 'queued') &&
-                    requested.has(item.id))
-                }
-                dismissing={dismiss.isPending && dismiss.variables === item.id}
-                onStart={() =>
-                  start.mutate(item.id, {
-                    onSuccess: () =>
-                      setRequested((current) => new Set(current).add(item.id)),
-                  })
-                }
-                onDismiss={() => dismiss.mutate(item.id)}
-                onFeedback={rememberFeedback}
-                onPreviewUnavailable={rememberPreviewNotice}
-                onPreviewRecovered={forgetPreviewNotice}
-              />
-            ))}
-          </ul>
-        </Card>
+        {items.length > 0 && (
+          <Card>
+            <ul className="divide-y divide-ink-800" data-testid="mux-queue-list">
+              {items.map((item) => (
+                <MuxQueueRow
+                  key={item.id}
+                  item={item}
+                  starting={startPending(item.id)}
+                  pending={startPending(item.id) || dismissPending(item.id) || cancelPending(item.id)}
+                  startRequested={
+                    (item.state === 'queued' || item.state === 'ready_for_review') &&
+                    (item.requested || requested.has(item.id))
+                  }
+                  onStart={() =>
+                    start.mutate(item.id, {
+                      onSuccess: () =>
+                        setRequested((current) => new Set(current).add(item.id)),
+                    })
+                  }
+                  onDismissFailed={() => dismiss.mutate(item.id)}
+                  onDismissReview={() => cancel.mutate(item.id)}
+                  onOpenBench={(opener) => {
+                    benchOpenerRef.current = opener
+                    setBenchId(item.id)
+                  }}
+                  onCopy={copy}
+                />
+              ))}
+            </ul>
+          </Card>
+        )}
+      </div>
+
+      {benchItem && (
+        <MuxBenchDrawer
+          key={benchItem.id}
+          item={benchItem}
+          open={benchOpen}
+          onClose={() => setBenchId(null)}
+          onDismiss={(id) => cancel.mutate(id)}
+          dismissing={cancelPending(benchItem.id)}
+          returnFocusRef={benchFocusReturn}
+          onFeedback={rememberFeedback}
+          onPreviewUnavailable={rememberPreviewNotice}
+          onPreviewRecovered={forgetPreviewNotice}
+        />
       )}
     </div>
   )

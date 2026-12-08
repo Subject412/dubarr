@@ -691,11 +691,11 @@ const ambiguousIdentify = {
 /** A slice of the probe vocabulary, sorted by display name as the API serves it. */
 const LANGUAGE_VOCABULARY = {
   languages: [
-    { code: 'en', name: 'English' },
-    { code: 'fr', name: 'French' },
-    { code: 'de', name: 'German' },
-    { code: 'pl', name: 'Polish' },
-    { code: 'es', name: 'Spanish' },
+    { code: 'en', iso3: 'eng', iso2b: 'eng', name: 'English' },
+    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French' },
+    { code: 'de', iso3: 'deu', iso2b: 'ger', name: 'German' },
+    { code: 'pl', iso3: 'pol', iso2b: 'pol', name: 'Polish' },
+    { code: 'es', iso3: 'spa', iso2b: 'spa', name: 'Spanish' },
   ],
 }
 
@@ -2357,8 +2357,8 @@ describe('donor track language assignment (#197)', () => {
     await user.click(input)
     const list = await screen.findByRole('listbox', { name: 'Language for track 1' })
     // The list is the full vocabulary, not the row's own target/vault languages.
-    expect(within(list).getByRole('option', { name: 'Polish (pl)' })).toBeInTheDocument()
-    expect(within(list).getByRole('option', { name: 'English (en)' })).toBeInTheDocument()
+    expect(within(list).getByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(within(list).getByRole('option', { name: 'English (eng)' })).toBeInTheDocument()
     // The popup is portalled out of the card/table, so no overflow can clip it.
     expect(list.parentElement).toBe(document.body)
     expect(within(row).getByTestId('donor-approve-blocked')).toHaveTextContent(
@@ -2376,7 +2376,7 @@ describe('donor track language assignment (#197)', () => {
 
     const row = await screen.findByTestId('donor-item-21')
     await user.click(within(row).getByLabelText('Language for track 1'))
-    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
 
     await waitFor(() =>
       expect(calls(fetchMock, '/api/watch/files?assign=21:1:pl', 'GET')).toHaveLength(1),
@@ -2441,11 +2441,11 @@ describe('donor track language assignment (#197)', () => {
     await user.click(within(track).getByRole('button', { name: 'Change language' }))
     await user.click(within(track).getByRole('button', { name: 'Confirm change' }))
     const input = within(track).getByLabelText('Language for track 1')
-    expect(input).toHaveValue('Polish (pl)')
+    expect(input).toHaveValue('Polish (pol)')
 
     // A change is a vocabulary pick, never typed text.
     await user.click(input)
-    await user.click(await screen.findByRole('option', { name: 'English (en)' }))
+    await user.click(await screen.findByRole('option', { name: 'English (eng)' }))
     await user.click(within(row).getByRole('button', { name: 'Approve' }))
 
     await waitFor(() => {

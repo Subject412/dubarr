@@ -471,8 +471,10 @@ export function Spinner({ label = 'Loading' }: { label?: string }) {
 export type StringListPreset = {
   /** Stored value, e.g. a reserved language token. */
   value: string
-  /** Friendly chip/preset label shown instead of the raw value. */
+  /** Preset button text, e.g. `org — original language from *arr`. */
   label: string
+  /** Explanation shown in the stored chip's tooltip; defaults to `label`. */
+  description?: string
 }
 
 /** Editable list of short strings (languages, filename tags). */
@@ -511,7 +513,7 @@ export function StringListEditor({
     setText('')
   }
 
-  const labelFor = (value: string) => presets.find((preset) => preset.value === value)?.label ?? value
+  const presetFor = (value: string) => presets.find((preset) => preset.value === value)
   const available = presets.filter((preset) => !values.includes(preset.value))
 
   return (
@@ -523,22 +525,33 @@ export function StringListEditor({
       {hint && <p className="text-xs text-zinc-500">{hint}</p>}
       <div className="flex flex-wrap gap-2">
         {values.length === 0 && <span className="text-xs text-zinc-500">{emptyText}</span>}
-        {values.map((value) => (
-          <span
-            key={value}
-            className="inline-flex items-center gap-1 rounded-full border border-ink-600 bg-ink-800 px-2.5 py-1 text-xs text-zinc-200"
-          >
-            {labelFor(value)}
-            <button
-              type="button"
-              aria-label={`Remove ${value}`}
-              className="text-zinc-500 hover:text-red-400"
-              onClick={() => onChange(values.filter((item) => item !== value))}
+        {values.map((value) => {
+          const preset = presetFor(value)
+          return (
+            <span
+              key={value}
+              className="inline-flex items-center gap-1 rounded-full border border-ink-600 bg-ink-800 px-2.5 py-1 text-xs text-zinc-200"
             >
-              ×
-            </button>
-          </span>
-        ))}
+              {value}
+              {preset && (
+                <InfoTip
+                  id={`${helpIdFor(label)}-${value}`}
+                  label={`${value} tokens`}
+                  text={preset.description ?? preset.label}
+                  glyph="?"
+                />
+              )}
+              <button
+                type="button"
+                aria-label={`Remove ${value}`}
+                className="text-zinc-500 hover:text-red-400"
+                onClick={() => onChange(values.filter((item) => item !== value))}
+              >
+                ×
+              </button>
+            </span>
+          )
+        })}
       </div>
       {available.length > 0 && (
         <div className="flex flex-wrap gap-1.5">

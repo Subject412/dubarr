@@ -15,6 +15,7 @@ func TestParseLanguageAliasFamilies(t *testing.T) {
 		want := Language{
 			Code:  iso1,
 			ISO2B: entry.iso2B,
+			ISO3:  entry.iso3Code(),
 			Name:  strings.ToUpper(entry.name[:1]) + entry.name[1:],
 		}
 		spellings := append([]string{iso1, entry.iso2B, entry.name}, entry.aliases...)
@@ -77,8 +78,26 @@ func TestLanguagesVocabulary(t *testing.T) {
 		if lang.ISO2B != entry.iso2B {
 			t.Errorf("Languages() %q ISO2B = %q, want %q", lang.Code, lang.ISO2B, entry.iso2B)
 		}
+		if len(lang.ISO3) != 3 || lang.ISO3 != lowerASCII(lang.ISO3) {
+			t.Errorf("Languages() %q ISO3 = %q, want a lowercase 3-letter code", lang.Code, lang.ISO3)
+		} else if got, ok := ParseLanguage(lang.ISO3); !ok || got.Code != lang.Code {
+			t.Errorf("Languages() %q ISO3 = %q, which ParseLanguage does not resolve back to %q", lang.Code, lang.ISO3, lang.Code)
+		}
 		if lang.Code == "pl" {
-			found = lang.ISO2B == "pol" && lang.Name == "Polish"
+			found = lang.ISO2B == "pol" && lang.ISO3 == "pol" && lang.Name == "Polish"
+		}
+		if lang.Code == "en" && lang.ISO3 != "eng" {
+			t.Errorf("Languages() en ISO3 = %q, want eng", lang.ISO3)
+		}
+		if lang.Code == "de" {
+			// German is the discriminator: ISO 639-3 (display) is deu, over the
+			// ISO 639-2/B code (mux/MKV) ger.
+			if lang.ISO3 != "deu" {
+				t.Errorf("Languages() de ISO3 = %q, want deu", lang.ISO3)
+			}
+			if lang.ISO2B != "ger" {
+				t.Errorf("Languages() de ISO2B = %q, want ger", lang.ISO2B)
+			}
 		}
 	}
 	if !found {
@@ -267,6 +286,9 @@ func TestISO639TableIntegrity(t *testing.T) {
 		}
 		if entry.name == "" {
 			t.Errorf("%q has empty language name", iso1)
+		}
+		if entry.iso3 != "" && (len(entry.iso3) != 3 || entry.iso3 != lowerASCII(entry.iso3)) {
+			t.Errorf("%q iso3 override %q is not a lower-case 3-letter code", iso1, entry.iso3)
 		}
 		for _, alias := range entry.aliases {
 			if alias != lowerASCII(alias) {

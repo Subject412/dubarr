@@ -8,10 +8,10 @@ import { jsonResponse, renderWithProviders } from './helpers'
 /** A slice of the probe vocabulary, including the languages these tests type. */
 const VOCABULARY = {
   languages: [
-    { code: 'de', name: 'German' },
-    { code: 'en', name: 'English' },
-    { code: 'fr', name: 'French' },
-    { code: 'pl', name: 'Polish' },
+    { code: 'de', iso3: 'deu', iso2b: 'ger', name: 'German' },
+    { code: 'en', iso3: 'eng', iso2b: 'eng', name: 'English' },
+    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French' },
+    { code: 'pl', iso3: 'pol', iso2b: 'pol', name: 'Polish' },
   ],
 }
 
@@ -106,9 +106,9 @@ describe('LanguageCombobox (#322)', () => {
     await user.click(input)
 
     expect(input).toHaveAttribute('aria-expanded', 'true')
-    const polish = await screen.findByRole('option', { name: 'Polish (pl)' })
+    const polish = await screen.findByRole('option', { name: 'Polish (pol)' })
     expect(polish).toBeInTheDocument()
-    expect(screen.getByRole('option', { name: 'English (en)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'English (eng)' })).toBeInTheDocument()
     // The list is the vocabulary, not the row's languages.
     expect(screen.getAllByRole('option')).toHaveLength(4)
     // One page-level request, cached for every row.
@@ -157,10 +157,10 @@ describe('LanguageCombobox (#322)', () => {
 
     const input = screen.getByRole('combobox', { name: 'Language' })
     await user.click(input)
-    await user.click(await screen.findByRole('option', { name: 'Polish (pl)' }))
+    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
 
     expect(input).toHaveFocus()
-    expect(input).toHaveValue('Polish (pl)')
+    expect(input).toHaveValue('Polish (pol)')
     expect(selected()).toBe('pl')
   })
 
@@ -173,10 +173,10 @@ describe('LanguageCombobox (#322)', () => {
     const first = screen.getByRole('combobox', { name: 'First language' })
     const second = screen.getByRole('combobox', { name: 'Second language' })
     await user.click(first)
-    await screen.findByRole('option', { name: 'Polish (pl)' })
+    await screen.findByRole('option', { name: 'Polish (pol)' })
     await user.click(second)
     await waitFor(() => expect(second).toHaveAttribute('aria-expanded', 'true'))
-    await screen.findByRole('option', { name: 'Polish (pl)' })
+    await screen.findByRole('option', { name: 'Polish (pol)' })
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
@@ -188,15 +188,28 @@ describe('LanguageCombobox (#322)', () => {
 
     const input = screen.getByRole('combobox', { name: 'Language' })
     await user.type(input, 'pol')
-    expect(await screen.findByRole('option', { name: 'Polish (pl)' })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: /English/ })).not.toBeInTheDocument()
     expect(selected()).toBe('')
 
     await user.clear(input)
     await user.type(input, 'English')
-    expect(await screen.findByRole('option', { name: 'English (en)' })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: 'English (eng)' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: /Polish/ })).not.toBeInTheDocument()
     expect(selected()).toBe('')
+
+    // ISO 639-3 (deu) and ISO 639-2/B (ger) both surface German; choosing it
+    // still stores the canonical two-letter code.
+    await user.clear(input)
+    await user.type(input, 'deu')
+    expect(await screen.findByRole('option', { name: 'German (deu)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /Polish/ })).not.toBeInTheDocument()
+
+    await user.clear(input)
+    await user.type(input, 'ger')
+    expect(await screen.findByRole('option', { name: 'German (deu)' })).toBeInTheDocument()
+    await user.keyboard('{Enter}')
+    expect(selected()).toBe('de')
   })
 
   it('selects the highlighted option with ArrowDown and Enter', async () => {
@@ -206,11 +219,11 @@ describe('LanguageCombobox (#322)', () => {
 
     const input = screen.getByRole('combobox', { name: 'Language' })
     await user.type(input, 'pol')
-    await screen.findByRole('option', { name: 'Polish (pl)' })
+    await screen.findByRole('option', { name: 'Polish (pol)' })
     await user.keyboard('{ArrowDown}{Enter}')
 
     expect(selected()).toBe('pl')
-    expect(input).toHaveValue('Polish (pl)')
+    expect(input).toHaveValue('Polish (pol)')
     expect(input).toHaveAttribute('aria-expanded', 'false')
   })
 
@@ -225,12 +238,12 @@ describe('LanguageCombobox (#322)', () => {
 
       const input = screen.getByRole('combobox', { name: 'Language' })
       await user.click(input)
-      await screen.findByRole('option', { name: 'Polish (pl)' })
+      await screen.findByRole('option', { name: 'Polish (pol)' })
       await user.keyboard('{ArrowDown}{ArrowDown}')
 
       expect(scroll).toHaveBeenCalledWith({ block: 'nearest' })
       const activeId = input.getAttribute('aria-activedescendant')
-      expect(activeId).toBe(screen.getByRole('option', { name: 'French (fr)' }).id)
+      expect(activeId).toBe(screen.getByRole('option', { name: 'French (fra)' }).id)
     } finally {
       Element.prototype.scrollIntoView = original
     }
@@ -261,13 +274,13 @@ describe('LanguageCombobox (#322)', () => {
     renderWithProviders(<Harness initial="pl" />)
 
     const input = screen.getByRole('combobox', { name: 'Language' })
-    await waitFor(() => expect(input).toHaveValue('Polish (pl)'))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
     await user.click(input)
     await user.type(input, 'zz')
     await user.keyboard('{Escape}')
 
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
-    expect(input).toHaveValue('Polish (pl)')
+    expect(input).toHaveValue('Polish (pol)')
     expect(selected()).toBe('pl')
   })
 
@@ -290,7 +303,7 @@ describe('LanguageCombobox (#322)', () => {
     renderWithProviders(<Harness initial="pl" />)
 
     const input = screen.getByRole('combobox', { name: 'Language' })
-    await waitFor(() => expect(input).toHaveValue('Polish (pl)'))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
     await user.click(input)
     await user.type(input, 'zz')
 
@@ -300,7 +313,7 @@ describe('LanguageCombobox (#322)', () => {
     expect(selected()).toBe('pl')
 
     await user.tab()
-    expect(input).toHaveValue('Polish (pl)')
+    expect(input).toHaveValue('Polish (pol)')
     expect(selected()).toBe('pl')
   })
 
@@ -311,7 +324,7 @@ describe('LanguageCombobox (#322)', () => {
 
     const input = screen.getByRole('combobox', { name: 'Language' })
     await user.type(input, 'pol')
-    await screen.findByRole('option', { name: 'Polish (pl)' })
+    await screen.findByRole('option', { name: 'Polish (pol)' })
     // Nothing is chosen: clicking away must not store the typed text.
     await user.tab()
 
@@ -325,7 +338,7 @@ describe('LanguageCombobox (#322)', () => {
     renderWithProviders(<Harness initial="pl" allowClear />)
 
     const input = screen.getByRole('combobox', { name: 'Language' })
-    await waitFor(() => expect(input).toHaveValue('Polish (pl)'))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
     await user.click(input)
     await user.click(await screen.findByRole('option', { name: 'Any language' }))
 

@@ -14,9 +14,15 @@ export type User = {
   is_admin: boolean
 }
 
-/** One writable language: the canonical ISO 639-1 code and its display name. */
+/**
+ * One writable language: the canonical ISO 639-1 code (the only value Dubarr
+ * stores), the ISO 639-3 code the combobox displays, the ISO 639-2/B code its
+ * search also accepts, and the display name.
+ */
 export type LanguageOption = {
   code: string
+  iso3: string
+  iso2b: string
   name: string
 }
 

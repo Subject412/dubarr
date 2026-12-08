@@ -22,11 +22,15 @@ is never set), so there is no way to treat a reference differently.
 2. **Opt-in, default off.** A new `vault.options.compress_references` setting
    (default `false`) enables reference compression for new ingests. With it off,
    ingest is byte-identical to today.
-3. **Transcode only reference-only tracks, once, at ingest.** When enabled, a
-   reference track is encoded to Opus at 96 kbps, 48 kHz, stereo, in the
-   existing `.mka`; archival tracks keep the byte-copy path untouched. The row
-   keeps the stored codec/bitrate/channels/sample-rate (as today) and gains the
-   source codec and channel count for provenance, so the loss is auditable.
+3. **Transcode only reference-only tracks, once, at ingest, and only when it
+   saves space.** When enabled, a reference track is encoded to Opus at 96 kbps,
+   48 kHz, stereo, in the existing `.mka`; archival tracks keep the byte-copy
+   path untouched. The encode is skipped when the track is already Opus, when
+   its duration or size is unknown, or when the estimated saving is below both
+   **5%** and **256 KiB**; after the encode the actual size is checked again and
+   a non-saving temp is discarded without touching the vault. The row keeps the
+   stored codec/bitrate/channels/sample-rate (as today) and gains the source
+   codec and channel count for provenance, so the loss is auditable.
 4. **A reference-only track is never a mux source.** Target selection, job
    creation and the mux staging path all refuse a `reference` row. If the
    operator wants that audio as a dub, it is re-extracted from the donor or

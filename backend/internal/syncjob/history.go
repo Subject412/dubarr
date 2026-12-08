@@ -43,8 +43,11 @@ type ExtractionHistoryItem struct {
 // reached a terminal state. Reason is the server-owned terminal sentence, never
 // a raw code.
 type MuxHistoryItem struct {
-	ID                  int64   `json:"id"`
-	Status              string  `json:"status"`
+	ID     int64  `json:"id"`
+	Status string `json:"status"`
+	// Manual marks a job with no import-approval origin: started by hand rather
+	// than created by an approved extraction.
+	Manual              bool    `json:"manual"`
 	MediaTitle          string  `json:"media_title"`
 	MediaType           string  `json:"media_type"`
 	MediaYear           int     `json:"media_year"`
@@ -101,13 +104,18 @@ func historyReason(row store.MuxHistoryRow) string {
 }
 
 // parseHistoryQuery reads the parameter set both history routes share: limit,
-// before_id, status, library_cache_id and series_id. Numeric values must be
-// positive; whether a status belongs to the route's terminal subset and whether
-// the two id filters were combined are decided by the store, which owns both
-// lists and returns ErrHistoryQuery for the handler to map to 400.
+// before_id, status, source, library_cache_id and series_id. Numeric values
+// must be positive; whether a status belongs to the route's terminal subset,
+// whether the source is a known value, whether the source was asked of the
+// extraction read, and whether the two id filters were combined are decided by
+// the store, which owns those vocabularies and returns ErrHistoryQuery for the
+// handler to map to 400.
 func parseHistoryQuery(r *http.Request) (store.HistoryQuery, error) {
 	values := r.URL.Query()
-	q := store.HistoryQuery{Status: strings.TrimSpace(values.Get("status"))}
+	q := store.HistoryQuery{
+		Status: strings.TrimSpace(values.Get("status")),
+		Source: strings.TrimSpace(values.Get("source")),
+	}
 	if values.Has("limit") {
 		limit, err := strconv.Atoi(values.Get("limit"))
 		if err != nil || limit <= 0 {
@@ -230,6 +238,7 @@ func muxHistoryItem(row store.MuxHistoryRow) MuxHistoryItem {
 	return MuxHistoryItem{
 		ID:                  row.ID,
 		Status:              string(row.Status),
+		Manual:              row.Manual,
 		MediaTitle:          row.MediaTitle,
 		MediaType:           row.MediaType,
 		MediaYear:           row.Year,

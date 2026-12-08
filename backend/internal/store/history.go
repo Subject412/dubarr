@@ -19,14 +19,20 @@ import (
 )
 
 // ErrHistoryQuery reports a HistoryQuery the store refuses: an unknown or
-// non-terminal status, a negative cursor, both per-file filters at once, or a
-// limit outside the accepted range. The API layer maps it to 400. Treating an
-// unknown status as "no filter" would silently return live rows as history.
+// non-terminal status, an unknown source, a source on the extraction read, a
+// negative cursor, both per-file filters at once, or a limit outside the
+// accepted range. The API layer maps it to 400. Treating an unknown status as
+// "no filter" would silently return live rows as history.
 var ErrHistoryQuery = errors.New("store: invalid history query")
 
 const (
 	historyDefaultLimit = 50
 	historyMaxLimit     = 200
+
+	// historySourceAutomatic and historySourceManual are the accepted Source
+	// values: a mux job either came from an import approval or did not.
+	historySourceAutomatic = "automatic"
+	historySourceManual    = "manual"
 )
 
 // extractionHistoryStatuses is the extraction tab's terminal subset. ignored is
@@ -45,6 +51,9 @@ type HistoryQuery struct {
 	Limit int
 	// Status narrows to one status of the read's terminal subset.
 	Status string
+	// Source narrows the mux read to jobs created automatically (an approval
+	// origin) or manually (no origin). The extraction read refuses it.
+	Source string
 	// LibraryCacheID narrows to one Radarr file / Sonarr episode cache row.
 	LibraryCacheID int64
 	// SeriesID narrows to every episode cache row of one Sonarr series.
@@ -78,8 +87,11 @@ type ExtractionHistoryRow struct {
 // vocabulary code for a cancelled row and the stored error for a failed one;
 // the HTTP layer translates it, never the UI from a raw code.
 type MuxHistoryRow struct {
-	ID                  int64
-	Status              SyncJobStatus // completed | failed | cancelled
+	ID     int64
+	Status SyncJobStatus // completed | failed | cancelled
+	// Manual is true for a job with no import-approval origin: started by hand
+	// rather than created by an approved extraction.
+	Manual              bool
 	MediaTitle          string
 	MediaType           string
 	Year                int
@@ -130,6 +142,9 @@ func (q HistoryQuery) normalize(allowedStatuses []string) (HistoryQuery, error) 
 			return HistoryQuery{}, fmt.Errorf("%w: status %q is not a terminal status of this read", ErrHistoryQuery, q.Status)
 		}
 	}
+	if q.Source != "" && q.Source != historySourceAutomatic && q.Source != historySourceManual {
+		return HistoryQuery{}, fmt.Errorf("%w: source %q is not automatic or manual", ErrHistoryQuery, q.Source)
+	}
 	if q.BeforeID < 0 {
 		return HistoryQuery{}, fmt.Errorf("%w: before_id must not be negative", ErrHistoryQuery)
 	}
@@ -156,6 +171,9 @@ func (s *Store) ListExtractionHistory(ctx context.Context, q HistoryQuery) (Extr
 	q, err := q.normalize(importStatusStrings(extractionHistoryStatuses))
 	if err != nil {
 		return ExtractionHistoryPage{}, err
+	}
+	if q.Source != "" {
+		return ExtractionHistoryPage{}, fmt.Errorf("%w: source applies to mux history only", ErrHistoryQuery)
 	}
 
 	where := []string{"iq.status IN (" + placeholders(len(extractionHistoryStatuses)) + ")"}
@@ -281,6 +299,12 @@ func (s *Store) ListMuxHistory(ctx context.Context, q HistoryQuery) (MuxHistoryP
 		where = append(where, "j.status = ?")
 		args = append(args, q.Status)
 	}
+	switch q.Source {
+	case historySourceAutomatic:
+		where = append(where, "j.origin_queue_id IS NOT NULL")
+	case historySourceManual:
+		where = append(where, "j.origin_queue_id IS NULL")
+	}
 	if q.LibraryCacheID > 0 {
 		where = append(where, "j.target_library_cache_id = ?")
 		args = append(args, q.LibraryCacheID)
@@ -304,6 +328,7 @@ func (s *Store) ListMuxHistory(ctx context.Context, q HistoryQuery) (MuxHistoryP
 		       COALESCE(j.checkpoints_json, '[]'),
 		       COALESCE(j.output_path, ''), COALESCE(j.error_message, ''),
 		       COALESCE(j.held_reason, ''), COALESCE(oq.filename, ''),
+		       j.origin_queue_id,
 		       COALESCE(j.created_at, ''), COALESCE(j.updated_at, '')
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
@@ -323,14 +348,16 @@ func (s *Store) ListMuxHistory(ctx context.Context, q HistoryQuery) (MuxHistoryP
 			row                MuxHistoryRow
 			year               sql.NullInt64
 			season, episode    sql.NullInt64
+			origin             sql.NullInt64
 			report, heldReason string
 		)
 		if err := rows.Scan(&row.ID, &row.Status, &row.MediaTitle, &row.MediaType,
 			&year, &season, &episode, &row.TargetFilename, &row.LangISO2,
 			&row.CalculatedOffsetMS, &report, &row.OutputPath, &row.ErrorMessage,
-			&heldReason, &row.OriginDonorFilename, &row.CreatedAt, &row.FinishedAt); err != nil {
+			&heldReason, &row.OriginDonorFilename, &origin, &row.CreatedAt, &row.FinishedAt); err != nil {
 			return MuxHistoryPage{}, fmt.Errorf("store: scan mux history row: %w", err)
 		}
+		row.Manual = !origin.Valid
 		row.Year = int(year.Int64)
 		if season.Valid {
 			v := int(season.Int64)

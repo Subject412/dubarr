@@ -153,11 +153,29 @@ type VaultReplacementRecord struct {
 // audio_tracks update if the process dies after the rename, since the audit
 // table itself carries only the digest.
 type VaultReplacementDetail struct {
+	// Kind names the maintenance action that prepared this replacement:
+	// "language_metadata" for the tag backfill, "reference_compression" for the
+	// reference squeeze. Empty is an ordinary donor replacement.
+	Kind string `json:"kind,omitempty"`
+	// Codec/Channels/ChannelCount/BitrateBPS/SampleRate are the values
+	// completion writes (the new bytes). Old* and NewBytes record what the
+	// swap replaced, so one audit row carries the before/after identity.
 	Codec        string `json:"codec"`
 	Channels     string `json:"channels"`
 	ChannelCount int    `json:"channel_count"`
 	BitrateBPS   int    `json:"bitrate_bps,omitempty"`
 	SampleRate   int    `json:"sample_rate,omitempty"`
+	OldCodec     string `json:"old_codec,omitempty"`
+	OldChannels  string `json:"old_channels,omitempty"`
+
+	OldChannelCount int   `json:"old_channel_count,omitempty"`
+	OldBitrateBPS   int   `json:"old_bitrate_bps,omitempty"`
+	OldSampleRate   int   `json:"old_sample_rate,omitempty"`
+	OldBytes        int64 `json:"old_bytes,omitempty"`
+	NewBytes        int64 `json:"new_bytes,omitempty"`
+	// LangISO3 is the column fill the language-tag backfill writes when the row
+	// had none. Nil preserves the stored value.
+	LangISO3 *string `json:"lang_iso3,omitempty"`
 	// SourceCodec/SourceChannelCount are the lossless values the new donor's
 	// reference track was encoded from (migration 0019), so reconciliation
 	// writes the provenance the writer recorded before the swap.
@@ -212,6 +230,10 @@ type VaultTrackUpdate struct {
 	TrackRole          TrackRole
 	SourceCodec        string
 	SourceChannelCount int
+	// LangISO3 is an optional column fill, written only when non-nil and only
+	// while the row still carries OldSHA256. Nil preserves the stored value, so
+	// a caller that only rewrites bytes never blanks the language.
+	LangISO3 *string
 }
 
 // CreateVaultReplacement inserts a prepared audit row and returns its id. The
@@ -497,19 +519,29 @@ func (s *Store) CompleteVaultReplacement(ctx context.Context, id int64, update V
 			nullableText(update.SourceCodec), nullableInt(update.SourceChannelCount)}
 	}
 
+	// The language fill is optional and guarded by the same old-digest WHERE:
+	// a nil pointer leaves the stored column exactly as it was.
+	langClause := ""
+	var langArgs []any
+	if update.LangISO3 != nil {
+		langClause = ", lang_iso3 = ?"
+		langArgs = []any{nullableText(*update.LangISO3)}
+	}
+
 	args := append([]any{
 		update.SHA256, update.Codec, update.Channels, update.ChannelCount,
 		nullableInt(update.BitrateBPS), nullableInt(update.SampleRate), update.SourceFPS,
 		update.DurationMS, nullableText(update.SourceReleaseName), nullableText(update.Notes),
 		nullableID(update.ImportQueueID),
 	}, roleArgs...)
+	args = append(args, langArgs...)
 	args = append(args, setArgs...)
 	args = append(args, whereArgs...)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE audio_tracks SET
 		    sha256 = ?, codec = ?, channels = ?, channel_count = ?, bitrate_bps = ?,
 		    sample_rate = ?, source_fps = ?, duration_ms = ?, source_release_name = ?,
-		    notes = ?, import_queue_id = ?`+roleClause+setClause+`
+		    notes = ?, import_queue_id = ?`+roleClause+langClause+setClause+`
 		 WHERE `+where, args...)
 	if err != nil {
 		// A concurrent RecordVaultTrack can claim the member key between the

@@ -30,6 +30,8 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
   'vault.options': {
     compress_references:
       'Encode reference-only tracks (languages kept only for sync timing) to Opus 96 kbps at import. Dub tracks stay untouched. Existing vault tracks are never rewritten; this is irreversible for new imports.',
+    language_backfill:
+      'Writes the language tag and title into archived audio that was saved before Dubarr tagged them. The preview lists every track and why it would be skipped; nothing is written until you apply the plan. The language comes from the Vault row, never from the filename, the original bytes are kept in the Vault Trash, and each changed file gets one audit row.',
   },
   'languages.policy': {
     donor_languages:

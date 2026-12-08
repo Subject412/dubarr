@@ -268,3 +268,77 @@ func TestTrackRoleEffectiveAndValid(t *testing.T) {
 		}
 	}
 }
+
+// TestListVaultTracksForMaintenance covers the maintenance listing: archived
+// and reference rows come back with their role and joined set state, and a
+// legacy absolute path is still recognisable from FilePath.
+func TestListVaultTracksForMaintenance(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+
+	mediaID, err := s.EnsureVaultMedia(ctx, VaultMediaRecord{
+		MediaType: "movie", Title: "Movie", TMDBID: 11,
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	set, err := s.CreateVaultSet(ctx, VaultSetCreate{GroupUUID: "group-1", VaultMediaID: mediaID})
+	if err != nil {
+		t.Fatalf("CreateVaultSet: %v", err)
+	}
+	archivalID, err := s.RecordVaultTrack(ctx, VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-1", LangISO2: "pl", LangISO3: "pol",
+		Variant: "standard", FilePath: "movie.pl.mka", SHA256: "sha-a",
+		Codec: "ac3", Channels: "5.1", ChannelCount: 6, SetID: set.ID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack archival: %v", err)
+	}
+	referenceID, err := s.RecordVaultTrack(ctx, VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "group-1", LangISO2: "en", LangISO3: "eng",
+		Variant: "standard", FilePath: "movie.en.mka", SHA256: "sha-b",
+		Codec: "aac", Channels: "2.0", ChannelCount: 2,
+		TrackRole: TrackRoleReference, SourceCodec: "pcm_s16le", SourceChannelCount: 6,
+		SetID: set.ID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack reference: %v", err)
+	}
+	legacyID, err := s.RecordVaultTrack(ctx, VaultTrackRecord{
+		VaultMediaID: mediaID, GroupUUID: "legacy", LangISO2: "de", LangISO3: "ger",
+		Variant: "standard", FilePath: "/old/absolute/movie.de.mka", SHA256: "sha-c",
+		Codec: "ac3", Channels: "5.1", ChannelCount: 6,
+	})
+	if err != nil {
+		t.Fatalf("RecordVaultTrack legacy: %v", err)
+	}
+
+	rows, err := s.ListVaultTracksForMaintenance(ctx)
+	if err != nil {
+		t.Fatalf("ListVaultTracksForMaintenance: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(rows))
+	}
+	byID := map[int64]VaultMaintenanceTrack{}
+	for _, row := range rows {
+		byID[row.ID] = row
+	}
+	if got := byID[archivalID]; got.TrackRole != TrackRoleArchival || got.SetState != VaultSetActive ||
+		got.SetID != set.ID || got.Channels != "5.1" || got.LangISO3 != "pol" {
+		t.Errorf("archival row = %+v", got)
+	}
+	if got := byID[referenceID]; got.TrackRole != TrackRoleReference || got.SetState != VaultSetActive ||
+		got.SourceCodec != "pcm_s16le" || got.SourceChannelCount != 6 {
+		t.Errorf("reference row = %+v", got)
+	}
+	if got := byID[legacyID]; got.SetID != 0 || got.SetState != "" || !filepathIsAbs(got.FilePath) {
+		t.Errorf("legacy row = %+v, want no set and an absolute stored path", got)
+	}
+}
+
+func filepathIsAbs(path string) bool { return len(path) > 0 && path[0] == '/' }

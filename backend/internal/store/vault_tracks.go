@@ -442,6 +442,68 @@ func (s *Store) VaultTrackByID(ctx context.Context, id int64) (VaultTrackRecord,
 	return rec, true, nil
 }
 
+// VaultMaintenanceTrack is one archived track plus the set state the vault
+// maintenance actions (language-tag backfill, reference compression) need to
+// decide whether a rewrite is allowed. SetState is empty for a detached legacy
+// row (SetID 0); a non-active set is never rewritten.
+type VaultMaintenanceTrack struct {
+	VaultTrackRecord
+	SetState VaultSetState
+}
+
+// ListVaultTracksForMaintenance returns every archived audio track with its
+// full row and the joined set state, oldest first so a run is deterministic. It
+// is a read-only listing: nothing here touches a file.
+func (s *Store) ListVaultTracksForMaintenance(ctx context.Context) ([]VaultMaintenanceTrack, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT t.id, t.vault_media_id, t.season_number, t.episode_number, t.group_uuid,
+		       t.lang_iso2, COALESCE(t.lang_iso3, ''), t.variant, t.is_original_lang,
+		       t.file_path, t.sha256, t.codec, t.channels, t.channel_count,
+		       COALESCE(t.bitrate_bps, 0), COALESCE(t.sample_rate, 0),
+		       COALESCE(t.source_fps, 0), COALESCE(t.duration_ms, 0),
+		       COALESCE(t.source_release_name, ''), COALESCE(t.notes, ''),
+		       COALESCE(t.import_queue_id, 0), COALESCE(t.set_id, 0),
+		       COALESCE(t.track_role, 'archival'), COALESCE(t.source_codec, ''),
+		       COALESCE(t.source_channel_count, 0), COALESCE(vs.state, '')
+		  FROM audio_tracks t
+		  LEFT JOIN vault_sets vs ON vs.id = t.set_id
+		 ORDER BY t.id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list vault tracks for maintenance: %w", err)
+	}
+	defer rows.Close()
+
+	out := []VaultMaintenanceTrack{}
+	for rows.Next() {
+		var (
+			rec             VaultMaintenanceTrack
+			season, episode sql.NullInt64
+		)
+		if err := rows.Scan(&rec.ID, &rec.VaultMediaID, &season, &episode, &rec.GroupUUID,
+			&rec.LangISO2, &rec.LangISO3, &rec.Variant, &rec.IsOriginalLang,
+			&rec.FilePath, &rec.SHA256, &rec.Codec, &rec.Channels, &rec.ChannelCount,
+			&rec.BitrateBPS, &rec.SampleRate, &rec.SourceFPS, &rec.DurationMS,
+			&rec.SourceReleaseName, &rec.Notes, &rec.ImportQueueID, &rec.SetID,
+			&rec.TrackRole, &rec.SourceCodec, &rec.SourceChannelCount,
+			&rec.SetState); err != nil {
+			return nil, fmt.Errorf("store: scan vault track for maintenance: %w", err)
+		}
+		if season.Valid {
+			v := int(season.Int64)
+			rec.SeasonNumber = &v
+		}
+		if episode.Valid {
+			v := int(episode.Int64)
+			rec.EpisodeNumber = &v
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate vault tracks for maintenance: %w", err)
+	}
+	return out, nil
+}
+
 // VaultTracksForLibraryIDs returns, for each arr_library_cache id, the vault's
 // languages for that title as a lang -> newest audio_tracks.id map. It is one
 // batched read for a whole page (never N+1); an unknown id is simply absent.

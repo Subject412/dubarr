@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -447,3 +448,178 @@ func TestVaultReplacementKeepsOrUpdatesRole(t *testing.T) {
 			got.TrackRole, got.SourceCodec, got.SourceChannelCount)
 	}
 }
+
+// TestVaultReplacementDetailRoundTrip covers the maintenance detail: the kind
+// and the before/after identity survive the prepared-row JSON round-trip, so
+// reconciliation and the audit read the same facts the writer recorded.
+func TestVaultReplacementDetailRoundTrip(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	trackID := seedReplacementTrack(t, s)
+
+	lang := "pol"
+	want := VaultReplacementDetail{
+		Kind:            "language_metadata",
+		Codec:           "ac3",
+		Channels:        "5.1",
+		ChannelCount:    6,
+		BitrateBPS:      640000,
+		SampleRate:      48000,
+		OldCodec:        "ac3",
+		OldChannels:     "5.1",
+		OldChannelCount: 6,
+		OldBitrateBPS:   640000,
+		OldSampleRate:   48000,
+		OldBytes:        1024,
+		NewBytes:        1040,
+		LangISO3:        &lang,
+	}
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	id, err := s.CreateVaultReplacement(ctx, VaultReplacementRecord{
+		TrackID:      trackID,
+		VaultMediaID: 1,
+		LangISO2:     "pl",
+		FinalPath:    "a.pl.mka",
+		TrashPath:    ".trash/a.pl.mka",
+		OldSHA256:    "old-sha",
+		NewSHA256:    "new-sha",
+		Detail:       string(raw),
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultReplacement: %v", err)
+	}
+	rec, found, err := s.VaultReplacementByID(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("VaultReplacementByID = (found=%v, err=%v)", found, err)
+	}
+	var got VaultReplacementDetail
+	if err := json.Unmarshal([]byte(rec.Detail), &got); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if got.Kind != want.Kind || got.OldCodec != want.OldCodec || got.OldChannels != want.OldChannels ||
+		got.OldChannelCount != want.OldChannelCount || got.OldBitrateBPS != want.OldBitrateBPS ||
+		got.OldSampleRate != want.OldSampleRate || got.OldBytes != want.OldBytes ||
+		got.NewBytes != want.NewBytes || got.LangISO3 == nil || *got.LangISO3 != lang {
+		t.Fatalf("detail round-trip = %+v, want %+v", got, want)
+	}
+}
+
+// TestCompleteVaultReplacementOptionalLangISO3 pins the guarded fill: a nil
+// pointer preserves the stored column, a set pointer fills it, and both are
+// still guarded by the old digest.
+func TestCompleteVaultReplacementOptionalLangISO3(t *testing.T) {
+	cases := []struct {
+		name     string
+		fill     *string
+		wantISO3 string
+	}{
+		{name: "fill", fill: strPtrStore("pol"), wantISO3: "pol"},
+		{name: "preserve", fill: nil, wantISO3: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			ctx := context.Background()
+
+			mediaID, err := s.EnsureVaultMedia(ctx, VaultMediaRecord{
+				MediaType: "movie", Title: "Movie", TMDBID: 7,
+			})
+			if err != nil {
+				t.Fatalf("EnsureVaultMedia: %v", err)
+			}
+			trackID, err := s.RecordVaultTrack(ctx, VaultTrackRecord{
+				VaultMediaID: mediaID,
+				GroupUUID:    "g",
+				LangISO2:     "pl",
+				Variant:      "standard",
+				FilePath:     "movie.pl.mka",
+				SHA256:       "old-sha",
+				Codec:        "ac3",
+				Channels:     "5.1",
+				ChannelCount: 6,
+			})
+			if err != nil {
+				t.Fatalf("RecordVaultTrack: %v", err)
+			}
+			now := time.Now().UTC()
+			id, err := s.CreateVaultReplacement(ctx, VaultReplacementRecord{
+				TrackID:      trackID,
+				VaultMediaID: mediaID,
+				LangISO2:     "pl",
+				FinalPath:    "movie.pl.mka",
+				TrashPath:    ".trash/movie.pl.mka",
+				OldSHA256:    "old-sha",
+				NewSHA256:    "new-sha",
+				StartedAt:    now,
+			})
+			if err != nil {
+				t.Fatalf("CreateVaultReplacement: %v", err)
+			}
+			if err := s.CompleteVaultReplacement(ctx, id, VaultTrackUpdate{
+				TrackID:      trackID,
+				OldSHA256:    "old-sha",
+				SHA256:       "new-sha",
+				Codec:        "ac3",
+				Channels:     "5.1",
+				ChannelCount: 6,
+				LangISO3:     tc.fill,
+			}, now); err != nil {
+				t.Fatalf("CompleteVaultReplacement: %v", err)
+			}
+			got, _, err := s.VaultTrackByID(ctx, trackID)
+			if err != nil {
+				t.Fatalf("VaultTrackByID: %v", err)
+			}
+			if got.SHA256 != "new-sha" || got.LangISO3 != tc.wantISO3 {
+				t.Fatalf("track = sha %q iso3 %q, want new-sha/%q", got.SHA256, got.LangISO3, tc.wantISO3)
+			}
+		})
+	}
+
+	// A stale digest still refuses the fill.
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	trackID := seedReplacementTrack(t, s)
+	now := time.Now().UTC()
+	id, err := s.CreateVaultReplacement(ctx, VaultReplacementRecord{
+		TrackID:      trackID,
+		VaultMediaID: 1,
+		LangISO2:     "pl",
+		FinalPath:    "a.pl.mka",
+		TrashPath:    ".trash/a.pl.mka",
+		OldSHA256:    "stale-sha",
+		NewSHA256:    "new-sha",
+		StartedAt:    now,
+	})
+	if err != nil {
+		t.Fatalf("CreateVaultReplacement: %v", err)
+	}
+	err = s.CompleteVaultReplacement(ctx, id, VaultTrackUpdate{
+		TrackID: trackID, OldSHA256: "stale-sha", SHA256: "new-sha",
+		Codec: "eac3", Channels: "2.0", ChannelCount: 2,
+		LangISO3: strPtrStore("eng"),
+	}, now)
+	if !errors.Is(err, ErrVaultTrackChanged) {
+		t.Fatalf("stale fill error = %v, want ErrVaultTrackChanged", err)
+	}
+	if got, _, _ := s.VaultTrackByID(ctx, trackID); got.LangISO3 != "pol" {
+		t.Fatalf("lang_iso3 = %q, want the stored pol preserved", got.LangISO3)
+	}
+}
+
+func strPtrStore(s string) *string { return &s }

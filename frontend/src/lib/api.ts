@@ -1191,6 +1191,51 @@ export type VaultOrganiseRunsResponse = {
 }
 
 /**
+ * One row of POST /api/vault/language-tags/preview (#324 backfill). `reason` is
+ * the server's closed vocabulary for a skipped row; `detail` carries a per-file
+ * apply error and is empty in a preview.
+ */
+export type VaultLanguageTagRow = {
+  track_id: number
+  path: string
+  language: string
+  language_iso3: string
+  current_language: string
+  current_title: string
+  desired_language: string
+  desired_title: string
+  /** The file is not Matroska yet and the rewrite wraps it. */
+  wrap: boolean
+  changed: boolean
+  skip: boolean
+  reason: string
+  detail?: string
+}
+
+/**
+ * POST /api/vault/language-tags/preview response. `plan_id` is absent when no
+ * row needs a rewrite, and apply takes a plan id, so such a preview cannot be
+ * applied.
+ */
+export type VaultLanguageTagPreviewResponse = {
+  rows: VaultLanguageTagRow[]
+  candidates: number
+  skipped: number
+  /** Opaque cache key; apply echoes it with `plan_hash`. */
+  plan_id?: string
+  /** Integrity hash of the rows the operator saw; apply refuses a mismatch. */
+  plan_hash?: string
+  expires_at?: string
+}
+
+/** POST /api/vault/language-tags/apply response: per-file, continue on error. */
+export type VaultLanguageTagApplyResponse = {
+  changed: VaultLanguageTagRow[]
+  failed: VaultLanguageTagRow[]
+  skipped: VaultLanguageTagRow[]
+}
+
+/**
  * One recorded event in a track's history (#325), newest first. The kind is the
  * closed vocabulary `archived` | `organised` | `replaced` | `muxed`; the UI
  * labels it and never renders the server's prose as the whole sentence.
@@ -2060,6 +2105,26 @@ export const api = {
     request<VaultTrackHistoryResponse>(
       `/api/vault/tracks/${id}/history${limit === undefined ? '' : `?limit=${limit}`}`,
     ),
+  /**
+   * Preview the archived language-tag backfill. It probes every vault file
+   * read-only and writes nothing; a preview with no candidate must not be
+   * applied.
+   */
+  vaultLanguageTagsPreview: () =>
+    request<VaultLanguageTagPreviewResponse>('/api/vault/language-tags/preview', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  /**
+   * Apply a previewed backfill. Both the cache id and the previewed hash are
+   * sent: the server re-plans, refuses a stale hash, and marks any row that no
+   * longer matches the preview `plan_changed` instead of rewriting it.
+   */
+  vaultLanguageTagsApply: (planId: string, planHash: string) =>
+    request<VaultLanguageTagApplyResponse>('/api/vault/language-tags/apply', {
+      method: 'POST',
+      body: JSON.stringify({ plan_id: planId, plan_hash: planHash, confirm: true }),
+    }),
   syncJobs: (status?: SyncJobStatus) =>
     request<SyncJobsResponse>(
       `/api/sync/jobs${status ? `?status=${encodeURIComponent(status)}` : ''}`,

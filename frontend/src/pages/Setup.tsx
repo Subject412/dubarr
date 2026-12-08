@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { ApiError, api, type LanguagesPolicy, type StoragePaths, type TargetTagFilter } from '../lib/api'
 import { currentStoragePaths, DEFAULT_SETTINGS, withLanguageGroups } from '../lib/defaults'
@@ -27,6 +27,16 @@ export function SetupPage() {
   const setup = useSetup()
   const saveSettings = useSaveSettings()
   const [step, setStep] = useState(0)
+
+  // Step 3's Continue. The panel registers the aggregate save once it mounts;
+  // the wizard never reaches into a card itself.
+  const arrSaveDrafts = useRef<(() => Promise<void>) | null>(null)
+  const arrStopSaving = useRef<(() => void) | null>(null)
+  const registerArrSave = useCallback((save: () => Promise<void>, stopSaving: () => void) => {
+    arrSaveDrafts.current = save
+    arrStopSaving.current = stopSaving
+  }, [])
+  const [arrSaving, setArrSaving] = useState(false)
 
   const settings = useSettings(step >= 1)
 
@@ -74,15 +84,16 @@ export function SetupPage() {
   }
 
   // Parts of the install the operator would still be missing if they left now.
-  // Purely derived from local state: this drives the warning text only, and the
-  // 'Set up later' escape below performs no writes at all.
+  // Purely derived from local state: this drives the warning text only.
   const unsetParts: string[] = []
   if (storage.watch_dir.trim() === '') unsetParts.push('watch folder')
   if (storage.vault_dir.trim() === '') unsetParts.push('vault folder')
 
   const skipSetup = () => {
-    // Deliberately write-free: leave whatever is already persisted untouched and
-    // let the operator finish each section from Settings.
+    // Stop the arr step's draft loop before leaving, so no further product is
+    // tested or saved. A save already in flight may still land; the wizard
+    // itself writes nothing here and leaves each section to Settings.
+    arrStopSaving.current?.()
     navigate('/library', { replace: true })
   }
 
@@ -166,6 +177,23 @@ export function SetupPage() {
       setStep(2)
     } catch (error) {
       setStorageError(error instanceof Error ? error.message : 'Could not save storage paths.')
+    }
+  }
+
+  const continueFromArr = async () => {
+    if (arrSaving) return
+    setArrSaving(true)
+    try {
+      // Resolves immediately when nothing was typed; a real save rejection is
+      // already rendered on the offending card.
+      await arrSaveDrafts.current?.()
+      // Advance only from the step the save started on: a late resolution must
+      // not move a step the operator already left.
+      setStep((current) => (current === 3 ? 4 : current))
+    } catch {
+      // Stay on step 3; the card names the field or the failure.
+    } finally {
+      setArrSaving(false)
     }
   }
 
@@ -430,21 +458,36 @@ export function SetupPage() {
               <div>
                 <h2 className="text-lg font-semibold text-zinc-100">Radarr &amp; Sonarr</h2>
                 <p className="text-sm text-zinc-400">
-                  Optional: save connections now so original-language detection and library sync work
-                  immediately. You can skip this and add or rotate API keys later under Settings.
+                  Optional: enter a Radarr or Sonarr URL and API key; Continue saves and tests what
+                  you entered. Skip for now leaves both connections unsaved — you can add or rotate
+                  API keys later under Settings.
                 </p>
               </div>
-              <ArrConnectionsPanel />
+              <ArrConnectionsPanel onSaveDraftsReady={registerArrSave} />
               <div className="flex justify-between">
-                <Button type="button" variant="ghost" onClick={() => setStep(2)}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setStep(2)}
+                  disabled={arrSaving}
+                >
                   Back
                 </Button>
                 <div className="flex gap-2">
-                  <Button type="button" variant="ghost" onClick={() => setStep(4)}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setStep(4)}
+                    disabled={arrSaving}
+                  >
                     Skip for now
                   </Button>
-                  <Button type="button" onClick={() => setStep(4)}>
-                    Continue
+                  <Button
+                    type="button"
+                    onClick={() => void continueFromArr()}
+                    disabled={arrSaving}
+                  >
+                    {arrSaving ? 'Saving…' : 'Continue'}
                   </Button>
                 </div>
               </div>
@@ -506,7 +549,8 @@ export function SetupPage() {
 
         {/* Secondary escape route. Rendered only once the administrator exists
             (step 0 is mandatory) and before the Finish step, where 'Open Library'
-            is the same action. It never writes: it just leaves. */}
+            is the same action. It writes nothing itself; an arr save already in
+            flight may still land. */}
         {step >= 1 && step < STEPS.length - 1 && (
           <div className="mt-6 flex flex-col items-center gap-2 text-center text-xs">
             <p className="text-zinc-600">
@@ -520,6 +564,10 @@ export function SetupPage() {
                 Still unset: {unsetParts.join(', ')}. You can finish these under Settings.
               </p>
             )}
+            {/* Stays enabled while a save is in flight: it stops the loop
+                before the next product is tested or saved, and it never
+                touches the step, so leaving cannot race the save's later step
+                advance. A save already in flight may still land. */}
             <Button type="button" variant="ghost" size="sm" onClick={skipSetup}>
               Set up later
             </Button>

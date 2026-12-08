@@ -42,8 +42,6 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Target languages: what must be added to a Target when it lacks that language. It is muxed from the donor only when the Target does not already have it. `org` is the arr-reported Original Language. Must be a subset of Donor languages, so add a language here only after it is in Donor languages.',
     reference_languages:
       'Reference languages: the languages that may serve as the sync timing reference, tried after the Original Language. `org` is the arr-reported original; `all` expands to every language the donor actually has, which is why it is allowed here only and is exempt from the subset check. Every other entry must be a subset of Donor languages.',
-    export_mode:
-      'Retained for compatibility and no longer read by donor selection: Rule based and All tracks used to describe the retired export policy. The tracks Dubarr takes are decided by the three language groups above.',
     prefer_original_language:
       'Make the arr-reported Original Language the first-choice Reference Language unless it is a Target Language (the dub being synchronized).',
   },

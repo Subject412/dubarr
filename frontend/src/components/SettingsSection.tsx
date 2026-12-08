@@ -1,5 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { SettingsKey } from '../lib/api'
+import {
+  diffSettings,
+  type SettingsChangeReport,
+  type SettingsFieldDiff,
+} from '../lib/settings-diff'
 import { settingsSection } from '../lib/settings-sections'
 import { Alert, Badge, Button, Field, Input } from './ui'
 
@@ -10,11 +15,22 @@ export type SectionFormProps<T extends object> = {
   /** Runs after a successful save with the saved and pre-save values. */
   onSaved?: (saved: T, previous: T) => void
   /**
-   * Reports the form's dirty transitions to the page, which aggregates them
-   * into one unsaved-changes flag. Only real transitions are reported — never a
-   * mirrored `dirty` effect — so a save elsewhere cannot clear this form's key.
+   * Reports this form's dirty state and change report to the page, which
+   * aggregates them into the unsaved dialog. Reported on every edit, so a
+   * reverted field turns the flag off again; the report carries the diff and a
+   * `save` that rejects on failure (see `SettingsChangeReport`).
    */
-  onDirtyChange?: (sectionKey: SettingsKey, dirty: boolean) => void
+  onDirtyChange?: (
+    sectionKey: SettingsKey,
+    dirty: boolean,
+    report?: SettingsChangeReport,
+  ) => void
+  /**
+   * Restricts the diff to the fields this form owns. A card can carry fields it
+   * does not render (the Storage and Mux cards share `storage.paths`; the Mux
+   * card owns `mux.options`), and those must never become dialog rows.
+   */
+  diff?: (before: T, after: T) => SettingsFieldDiff[]
   /**
    * Hand the save error to the form body (a third `children` argument) instead
    * of rendering the generic alert below the form, for editors that place the
@@ -25,6 +41,7 @@ export type SectionFormProps<T extends object> = {
   saveLabel?: string
   children: (draft: T, update: (patch: Partial<T>) => void, error: string) => ReactNode
 }
+
 
 type SectionChrome = { actions: ReactNode; body: ReactNode }
 
@@ -41,6 +58,7 @@ export function SectionForm<T extends object>({
   save,
   onSaved,
   onDirtyChange,
+  diff,
   errorInBody = false,
   saveLabel,
   children,
@@ -53,8 +71,25 @@ export function SectionForm<T extends object>({
   const { title } = settingsSection(sectionKey)
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [error, setError] = useState('')
-  const [dirty, setDirty] = useState(false)
+  // The last saved (or server-adopted) values. Dirty is derived from these, so
+  // a reverted edit is clean again; the old boolean flag could not say that.
   const lastValue = useRef(value)
+  const draftRef = useRef<T>(draft)
+  const baselineRef = useRef<T>(value)
+
+  // Callers pass inline callbacks and save closures (`Settings.tsx` builds a
+  // fresh one per render), so they live in a ref: the report must fire when the
+  // draft changes, not on every parent render, and the `save` handed to a
+  // save-and-leave collector must always call the latest one.
+  const propsRef = useRef({ save, sectionKey, onSaved, onDirtyChange, diff })
+  useEffect(() => {
+    propsRef.current = { save, sectionKey, onSaved, onDirtyChange, diff }
+  })
+
+  const computeDiff = useCallback(
+    (before: T, after: T) => (propsRef.current.diff ?? diffSettings)(before, after),
+    [],
+  )
 
   // A save elsewhere replaces the whole settings envelope, handing every card
   // a fresh object identity. Adopt new server values, but never clobber a card
@@ -63,29 +98,76 @@ export function SectionForm<T extends object>({
   useEffect(() => {
     if (lastValue.current === value) return
     lastValue.current = value
-    if (!dirty) setDraft(value)
-  }, [value, dirty])
+    if (computeDiff(baselineRef.current, draftRef.current).length > 0) return
+    baselineRef.current = value
+    draftRef.current = value
+    setDraft(value)
+  }, [value, computeDiff])
   // oxlint-enable react/set-state-in-effect
 
-  const update = (patch: Partial<T>) => {
-    setDirty(true)
-    onDirtyChange?.(sectionKey, true)
-    setDraft((current) => ({ ...current, ...patch }))
-  }
-
-  const onSave = async () => {
+  /**
+   * Saves the current draft through the caller's own save path. Rejects on
+   * failure: the Save button swallows that (it renders the error), while the
+   * dialog's save-and-leave loop needs the rejection to stop and name the card.
+   */
+  const performSave = useCallback(async function performSave() {
+    const snapshot = draftRef.current
+    const { save, sectionKey, onSaved, onDirtyChange } = propsRef.current
     setStatus('saving')
     setError('')
     try {
-      await save(sectionKey, draft)
-      setDirty(false)
-      onDirtyChange?.(sectionKey, false)
-      setStatus('saved')
-      onSaved?.(draft, value)
+      await save(sectionKey, snapshot)
     } catch (err) {
       setStatus('error')
       setError(err instanceof Error ? err.message : 'could not save section')
+      throw err
     }
+    const previous = baselineRef.current
+    baselineRef.current = snapshot
+    setStatus('saved')
+    // Edits made while the save was in flight are still unsaved, so the flag
+    // is derived from the new baseline, not just turned off.
+    const remaining = computeDiff(snapshot, draftRef.current)
+    onDirtyChange?.(sectionKey, remaining.length > 0, {
+      key: sectionKey,
+      diff: remaining,
+      save: performSave,
+    })
+    onSaved?.(snapshot, previous)
+  }, [computeDiff])
+
+  const report = useCallback(
+    (next: T) => {
+      const { sectionKey, onDirtyChange } = propsRef.current
+      const changes = computeDiff(baselineRef.current, next)
+      onDirtyChange?.(sectionKey, changes.length > 0, {
+        key: sectionKey,
+        diff: changes,
+        // Reads the ref, not a captured draft: the second save of a
+        // save-and-leave loop must see the latest committed draft.
+        save: performSave,
+      })
+    },
+    [computeDiff, performSave],
+  )
+
+  // Report every draft change, including the one that turns the flag off
+  // again: the old imperative flag could not notice a reverted edit. This
+  // notifies the page about this form's own draft only; it never mirrors the
+  // page's aggregate flag back into another form's key.
+  useEffect(() => {
+    draftRef.current = draft
+    report(draft)
+  }, [draft, report])
+
+  const update = (patch: Partial<T>) => {
+    setDraft((current) => ({ ...current, ...patch }))
+  }
+
+  const onSave = () => {
+    // The button renders the failure itself; only the report's caller needs
+    // the rejection.
+    void performSave().catch(() => {})
   }
 
   const actions = (
@@ -94,7 +176,7 @@ export function SectionForm<T extends object>({
       <Button
         size="sm"
         variant="secondary"
-        onClick={() => void onSave()}
+        onClick={onSave}
         disabled={status === 'saving'}
         aria-label={saveLabel ?? `Save ${title}`}
       >

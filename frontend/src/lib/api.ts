@@ -1659,6 +1659,12 @@ export type SyncJob = {
    * (ready_for_review). It survives a reload.
    */
   requested?: boolean
+  /**
+   * The durable Publish request on a manual (Studio) job (#341): the one
+   * admission that lets the worker mux it. Absent when none was made; on a
+   * manual `ready_for_review` job it means Publishing is in flight.
+   */
+  publish_requested_at?: string
   created_at?: string
   updated_at?: string
 }
@@ -1742,6 +1748,12 @@ export type MuxQueueItem = {
    * means the whole sync was requested; on a ready row, only the mux.
    */
   requested: boolean
+  /**
+   * True for a Studio job (no import_queue origin, #341). A manual row muxes
+   * only through the Studio's Publish, so a parked manual row offers no Start
+   * here. The server always sends it; optional only so older fixtures compile.
+   */
+  manual?: boolean
   updated_at?: string
 }
 
@@ -2304,6 +2316,15 @@ export const api = {
    */
   startMuxJob: (id: number) =>
     request<{ id: number; requested: boolean }>(`/api/sync/jobs/${id}/mux`, {
+      method: 'POST',
+    }),
+  /**
+   * Records the operator's durable Publish request on a manual ready job
+   * (#341): the only admission that lets the worker mux a Studio job. A second
+   * request, another state, another origin or an unknown id is a 409/404.
+   */
+  publishSyncJob: (id: number) =>
+    request<{ id: number; publish_requested: boolean }>(`/api/sync/jobs/${id}/publish`, {
       method: 'POST',
     }),
   /**

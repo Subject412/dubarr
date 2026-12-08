@@ -997,6 +997,191 @@ describe('sync studio', () => {
     expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to publish')
   })
 
+  it('publishes a manual ready job only after the target stem is typed', async () => {
+    const user = userEvent.setup()
+    const target = '/media/Movies/Shrek (2001).mkv'
+    const ready = makeJob({
+      id: 50,
+      status: 'ready_for_review',
+      report: undefined,
+      target_video_path: target,
+    })
+    const recorded = { ...ready, publish_requested_at: '2026-12-08T09:00:00Z' }
+    const completed = makeJob({
+      id: 50,
+      status: 'done',
+      target_video_path: target,
+      output_path: target,
+    })
+    let posted = false
+    let detailReads = 0
+    const posts: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/sync/jobs/50/publish') && isMethod(init, 'POST')) {
+        posts.push(url)
+        posted = true
+        return jsonResponse({ id: 50, publish_requested: true }, 202)
+      }
+      if (url.endsWith('/api/sync/jobs/50')) {
+        if (!posted) return jsonResponse(ready)
+        detailReads += 1
+        // The marker is durable: reads after the 202 still park the job, and
+        // the poll carries it until the worker claims and finishes the mux.
+        return jsonResponse(detailReads <= 2 ? recorded : completed)
+      }
+      if (isJobListRequest(url)) {
+        return jsonResponse({ items: [posted ? completed : ready], total: 1 })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const status = await screen.findByTestId('sync-status')
+    expect(within(status).getByText('Ready to publish')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Publish' }))
+    const dialog = await screen.findByRole('dialog')
+    // The dialog names the exact file it rewrites and the track it writes.
+    expect(within(dialog).getByText(target)).toBeInTheDocument()
+    expect(within(dialog).getByText('Polish · vault track #11')).toBeInTheDocument()
+
+    const stemField = within(dialog).getByLabelText(/without its extension/i)
+    const confirm = within(dialog).getByRole('button', { name: 'Publish' })
+    expect(confirm).toBeDisabled()
+
+    // A near miss is not a confirmation: the wrong stem keeps the button off.
+    await user.type(stemField, 'Shrek (200')
+    expect(confirm).toBeDisabled()
+
+    await user.clear(stemField)
+    await user.type(stemField, 'Shrek (2001)')
+    expect(confirm).toBeEnabled()
+
+    // Enter never confirms, even with the gate satisfied (P1's contract).
+    confirm.focus()
+    await user.keyboard('{Enter}')
+    expect(posts).toEqual([])
+
+    await user.click(confirm)
+    await waitFor(() => expect(posts).toHaveLength(1))
+    // The request is the durable marker, so the row says it is publishing
+    // before the worker's claim; nothing claims a mux already happened.
+    expect(await screen.findByText('Publishing…')).toBeInTheDocument()
+
+    await waitFor(() => expect(within(status).getByText('done')).toBeInTheDocument(), {
+      timeout: 5_000,
+    })
+    // History keeps the manual row's output path; the detail names it too.
+    await openAdvanced()
+    expect(await screen.findByTestId('sync-detail-output')).toHaveTextContent(target)
+  }, 10_000)
+
+  it('cancels the publish dialog on Escape and leaves the job ready', async () => {
+    const user = userEvent.setup()
+    const ready = makeJob({ id: 51, status: 'ready_for_review', report: undefined })
+    const posts: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/sync/jobs/51/publish') && isMethod(init, 'POST')) {
+        posts.push(url)
+        return jsonResponse({ id: 51, publish_requested: true }, 202)
+      }
+      if (url.endsWith('/api/sync/jobs/51')) return jsonResponse(ready)
+      if (isJobListRequest(url)) return jsonResponse({ items: [ready], total: 1 })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(await screen.findByRole('button', { name: 'Publish' }))
+    await screen.findByRole('dialog')
+    await user.keyboard('{Escape}')
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+    // No request means the target file was never touched.
+    expect(posts).toEqual([])
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to publish')
+    expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled()
+  })
+
+  it('shows a refused publish error and re-offers Publish on the ready job', async () => {
+    const user = userEvent.setup()
+    const ready = makeJob({
+      id: 52,
+      status: 'ready_for_review',
+      report: undefined,
+      target_video_path: '/media/Movies/Shrek (2001).mkv',
+    })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/sync/jobs/52/publish') && isMethod(init, 'POST')) {
+        return jsonResponse({ error: 'only a manual ready job can be published' }, 409)
+      }
+      if (url.endsWith('/api/sync/jobs/52')) return jsonResponse(ready)
+      if (isJobListRequest(url)) return jsonResponse({ items: [ready], total: 1 })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(await screen.findByRole('button', { name: 'Publish' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.type(within(dialog).getByLabelText(/without its extension/i), 'Shrek (2001)')
+    await user.click(within(dialog).getByRole('button', { name: 'Publish' }))
+
+    const error = await screen.findByTestId('sync-publish-error')
+    expect(error).toHaveTextContent('only a manual ready job can be published')
+    // The job did not move: the operator can try again after fixing the cause.
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to publish')
+    expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled()
+  })
+
+  it('shows why a worker-side publish failed and keeps Publish enabled', async () => {
+    // AbortPublish returns a failed publish to `ready_for_review` with the
+    // error recorded, so the retry is offered and the reason stays visible.
+    const ready = makeJob({
+      id: 55,
+      status: 'ready_for_review',
+      report: undefined,
+      error_message: 'mkvmerge: the target is locked by another process',
+    })
+    stubJobList([ready])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const failure = await screen.findByTestId('sync-publish-failure')
+    expect(failure).toHaveTextContent('Publish failed')
+    expect(failure).toHaveTextContent('mkvmerge: the target is locked by another process')
+    // The analyse-phase alert would claim the wrong thing about a ready job.
+    expect(screen.queryByText(/Sync failed/)).toBeNull()
+    expect(await screen.findByTestId('sync-status')).toHaveTextContent('Ready to publish')
+    expect(screen.getByRole('button', { name: 'Publish' })).toBeEnabled()
+  })
+
+  it('explains why Publish is unavailable outside a manual ready job', async () => {
+    const review = makeJob({ id: 53, status: 'needs_review', report: undefined })
+    stubJobList([review])
+    const { unmount } = renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByTestId('sync-publish-unavailable')).toHaveTextContent(
+      'open the bench',
+    )
+    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull()
+    unmount()
+
+    const done = makeJob({ id: 54, status: 'done' })
+    stubJobList([done])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByTestId('sync-publish-unavailable')).toHaveTextContent('History')
+    expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull()
+    expect(await screen.findByTestId('sync-detail-history')).toHaveAttribute(
+      'href',
+      '/history?source=manual',
+    )
+  })
+
   it('shows a needs_review job as Needs a hand, never as failed', async () => {
     // #253: the job did not fail; the engine wants the operator's ear in the
     // Mux Queue, so the Studio names the review pause.

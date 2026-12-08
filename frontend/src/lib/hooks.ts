@@ -518,6 +518,9 @@ export function useActiveSyncJobs(limit = 5): UseQueryResult<SyncJobsResponse> {
 /**
  * One job detail. Polls while the job is queued/running so the Sync Studio
  * flips to the report without a manual refresh; a terminal status stops it.
+ * A manual ready job with a Publish request (`publish_requested_at`) polls too:
+ * the worker claims it and runs the mux, and the page reads that finished row
+ * (and its output path) without a reload.
  */
 export function useSyncJob(id: number | null): UseQueryResult<SyncJob> {
   return useQuery({
@@ -525,8 +528,11 @@ export function useSyncJob(id: number | null): UseQueryResult<SyncJob> {
     queryFn: () => api.syncJob(id as number),
     enabled: id !== null,
     refetchInterval: (query) => {
-      const status = query.state.data?.status
-      return status === 'queued' || status === 'running' ? 1_500 : false
+      const data = query.state.data
+      const status = data?.status
+      if (status === 'queued' || status === 'running') return 1_500
+      if (status === 'ready_for_review' && data?.publish_requested_at) return 1_500
+      return false
     },
   })
 }
@@ -742,6 +748,27 @@ export function useStartMux(): UseMutationResult<
       void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
       void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
       void client.invalidateQueries({ queryKey: queryKeys.syncJob(id) })
+    },
+  })
+}
+
+/**
+ * Records the durable Publish request for a manual ready job (#341) and re-reads
+ * the detail and the active list: the row says it is publishing as soon as the
+ * marker lands, and the poll follows the worker through to completed. A refusal
+ * (409) surfaces as the mutation's error; the page is not guessed forward.
+ */
+export function usePublishSyncJob(): UseMutationResult<
+  { id: number; publish_requested: boolean },
+  Error,
+  number
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id) => api.publishSyncJob(id),
+    onSuccess: (_data, id) => {
+      void client.invalidateQueries({ queryKey: queryKeys.syncJob(id) })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
     },
   })
 }

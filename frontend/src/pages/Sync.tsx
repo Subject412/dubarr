@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import type {
@@ -22,6 +22,7 @@ import {
   useDebouncedValue,
   useLibrarySearch,
   useMuxQueue,
+  usePublishSyncJob,
   useStartMux,
   useSyncJob,
   useVault,
@@ -76,6 +77,44 @@ function jobStatusBadge(job: SyncJob) {
     return { tone: 'success' as Tone, label: 'Ready to publish' }
   }
   return statusBadge(job.status)
+}
+
+/**
+ * The target file's stem: its basename without the final extension. Publish
+ * asks the operator to type exactly this, so a mistaken click cannot rewrite a
+ * file; the full path stays visible in the dialog.
+ */
+function targetFileStem(path?: string): string {
+  const name = (path ?? '').split('/').pop() ?? ''
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(0, dot) : name
+}
+
+/**
+ * Why Publish is unavailable on this manual job (#341). It is a manual job's
+ * only mux, so a state that cannot publish says what to do instead rather than
+ * leaving the operator to guess. `ready_for_review` never reaches it.
+ */
+function publishUnavailableReason(job: SyncJob): string | null {
+  switch (job.status) {
+    case 'needs_review':
+      return 'Publish needs a confident analysis — open the bench and give it a hint first.'
+    case 'queued':
+    case 'running':
+    case 'analyzing':
+      return 'Publish unlocks when the analysis is ready.'
+    case 'held':
+      return 'Publish waits while the target is not eligible.'
+    case 'failed':
+      return 'The last run failed. Re-run the analysis, then publish.'
+    case 'cancelled':
+      return 'This job was cancelled, so there is nothing to publish.'
+    case 'done':
+    case 'completed':
+      return 'This job already finished; its result is in History.'
+    default:
+      return null
+  }
 }
 
 /**
@@ -906,7 +945,13 @@ function JobInspector({
 }) {
   const job = useSyncJob(jobId)
   const cancel = useCancelSyncJob()
+  const publish = usePublishSyncJob()
   const [confirmCancel, setConfirmCancel] = useState(false)
+  // The typed gate is the dialog's own state: it resets on every open, so a
+  // cancelled attempt can never leave the next one half-confirmed.
+  const [publishOpen, setPublishOpen] = useState(false)
+  const [typedStem, setTypedStem] = useState('')
+  const stemId = useId()
 
   if (job.isLoading) return <Spinner label="Loading sync job" />
   if (job.error) return <Alert>Could not load sync job #{jobId}: {job.error.message}</Alert>
@@ -929,6 +974,10 @@ function JobInspector({
   // A queue-origin job is automatic, and the manual source filter would hide
   // it (#339): its link opens the unfiltered mux tab instead.
   const historyHref = data.origin_queue_id ? '/history?tab=muxes' : '/history?source=manual'
+  // A Studio job has no queue origin: its mux is this Publish, never Start.
+  const manual = !data.origin_queue_id
+  const stem = targetFileStem(data.target_video_path)
+  const publishing = manual && (publish.isPending || Boolean(data.publish_requested_at))
 
   const actions: ReactNode[] = []
   if (data.status === 'queued') {
@@ -957,6 +1006,34 @@ function JobInspector({
         Cancel
       </Button>,
     )
+  }
+  if (manual && data.status === 'ready_for_review') {
+    if (publishing) {
+      actions.push(
+        <Badge key="publishing" tone="accent">
+          Publishing…
+        </Badge>,
+      )
+    } else if (stem) {
+      actions.push(
+        <Button
+          key="publish"
+          size="sm"
+          onClick={() => {
+            setTypedStem('')
+            setPublishOpen(true)
+          }}
+        >
+          Publish
+        </Button>,
+      )
+    } else {
+      actions.push(
+        <Badge key="no-target" tone="warning">
+          No target file recorded
+        </Badge>,
+      )
+    }
   }
   if (canRerun) {
     actions.push(
@@ -1020,6 +1097,36 @@ function JobInspector({
 
         {data.status === 'failed' && data.error_message && (
           <Alert>Sync failed: {data.error_message}</Alert>
+        )}
+
+        {/* AbortPublish returns a failed manual publish to `ready_for_review`
+            with the error recorded, so the retry is available and the reason
+            must not vanish with the state change. */}
+        {manual &&
+          !publishing &&
+          data.status === 'ready_for_review' &&
+          data.error_message && (
+          <Alert>
+            <span data-testid="sync-publish-failure">
+              Publish failed: {data.error_message}
+            </span>
+          </Alert>
+        )}
+
+        {/* A manual job's only mux is Publish, so a state that cannot publish
+            says what to do instead (bench, re-run, History). */}
+        {manual && data.status !== 'ready_for_review' && publishUnavailableReason(data) && (
+          <p data-testid="sync-publish-unavailable" className="text-xs text-zinc-500">
+            {publishUnavailableReason(data)}
+          </p>
+        )}
+
+        {publish.error && (
+          <Alert>
+            <span data-testid="sync-publish-error">
+              Publish failed: {publish.error.message}
+            </span>
+          </Alert>
         )}
 
         {/* A held job is a live job with a condition, so it gets prose, not an
@@ -1147,6 +1254,50 @@ function JobInspector({
           cancel.mutate(data.id)
         }}
         onCancel={() => setConfirmCancel(false)}
+      />
+
+      {/*
+        #341: the double gate. P1's dialog owns focus, Escape and the
+        Enter-never-confirms rule; `busy` turns the typed stem into the one
+        condition on the confirm button, so Cancel and Escape stay available
+        and neither can publish anything.
+      */}
+      <ConfirmDialog
+        open={publishOpen}
+        title="Publish this dub?"
+        description={
+          <div className="space-y-2">
+            <p>The mux rewrites the target file in place. It cannot be undone.</p>
+            <p
+              data-testid="sync-publish-target"
+              className="break-all font-mono text-[11px] text-zinc-300"
+            >
+              {data.target_video_path}
+            </p>
+            <p>
+              {jobLanguage(data)} · vault track #{data.vault_track_id}
+            </p>
+            <label htmlFor={stemId} className="block text-[11px] text-zinc-400">
+              Type the target file name without its extension to confirm.
+            </label>
+            <Input
+              id={stemId}
+              data-testid="sync-publish-stem"
+              value={typedStem}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => setTypedStem(event.target.value)}
+            />
+          </div>
+        }
+        confirmLabel="Publish"
+        tone="danger"
+        busy={typedStem !== stem}
+        onConfirm={() => {
+          setPublishOpen(false)
+          publish.mutate(data.id)
+        }}
+        onCancel={() => setPublishOpen(false)}
       />
     </Card>
   )

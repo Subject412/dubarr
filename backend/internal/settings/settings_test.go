@@ -4160,3 +4160,99 @@ func TestVaultNamingRejectsUnknownField(t *testing.T) {
 		t.Fatal("an unknown field was accepted")
 	}
 }
+
+// A session override is validated by the same code path as a saved setting:
+// the two sync sections pass, and everything outside the closed writer surface
+// (an unknown key, a protected key, an invalid value, a non-object) is refused
+// with the section named.
+func TestNormalizeSection(t *testing.T) {
+	defaults, err := json.Marshal(Defaults("")[KeySyncDefaults])
+	if err != nil {
+		t.Fatalf("marshal default sync.defaults: %v", err)
+	}
+	strategy := `{"preset":"balanced","techniques":[{"id":"waveform","enabled":true,"when":"always","min_confidence":0.1,"min_match_z":5}]}`
+
+	for _, tc := range []struct {
+		name string
+		key  string
+		raw  string
+	}{
+		{"sync.strategy", KeySyncStrategy, strategy},
+		{"sync.defaults", KeySyncDefaults, string(defaults)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeSection(tc.key, json.RawMessage(tc.raw))
+			if err != nil {
+				t.Fatalf("NormalizeSection(%s) = %v, want canonical JSON", tc.key, err)
+			}
+			if !strings.Contains(got, `"preset"`) && !strings.Contains(got, `"max_offset_sec"`) {
+				t.Errorf("NormalizeSection(%s) = %s, want the section fields", tc.key, got)
+			}
+		})
+	}
+
+	if _, err := NormalizeSection("sync.nope", json.RawMessage(`{}`)); !errors.Is(err, ErrUnknownKey) {
+		t.Errorf("unknown section = %v, want ErrUnknownKey", err)
+	}
+	if _, err := NormalizeSection("auth.session_key", json.RawMessage(`{}`)); !errors.Is(err, ErrProtectedKey) {
+		t.Errorf("protected section = %v, want ErrProtectedKey", err)
+	}
+	bad := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10,25],"preview_window_sec":60,"parallel_checkpoints":0}`
+	if _, err := NormalizeSection(KeySyncDefaults, json.RawMessage(bad)); !errors.Is(err, ErrInvalidValue) ||
+		!strings.Contains(err.Error(), "parallel_checkpoints") {
+		t.Errorf("invalid section = %v, want ErrInvalidValue naming parallel_checkpoints", err)
+	}
+	if _, err := NormalizeSection(KeySyncDefaults, json.RawMessage(`[1]`)); !errors.Is(err, ErrInvalidValue) {
+		t.Errorf("non-object section = %v, want ErrInvalidValue", err)
+	}
+}
+
+// DiffSection names leaves, not whole sections: a scalar is its own path, a
+// nested object recurses, and an array is one decision. An equal section
+// returns nothing, which is what drops a no-op override.
+func TestDiffSection(t *testing.T) {
+	automatic := json.RawMessage(`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40],"piecewise":{"enabled":false,"step_sec":2}}`)
+
+	scalar, err := DiffSection("sync.defaults", json.RawMessage(`{"max_offset_sec":120,"checkpoint_positions_pct":[10,25,40],"piecewise":{"enabled":false,"step_sec":2}}`), automatic)
+	if err != nil {
+		t.Fatalf("DiffSection scalar: %v", err)
+	}
+	if want := []string{"sync.defaults.max_offset_sec"}; !reflect.DeepEqual(scalar, want) {
+		t.Errorf("scalar diff = %v, want %v", scalar, want)
+	}
+
+	nested, err := DiffSection("sync.defaults", json.RawMessage(`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40],"piecewise":{"enabled":true,"step_sec":2}}`), automatic)
+	if err != nil {
+		t.Fatalf("DiffSection nested: %v", err)
+	}
+	if want := []string{"sync.defaults.piecewise.enabled"}; !reflect.DeepEqual(nested, want) {
+		t.Errorf("nested diff = %v, want %v", nested, want)
+	}
+
+	// A nested object on only one side is still a subtree, not a leaf: omitzero
+	// drops the whole piecewise block from an automatic section, and naming the
+	// parent would claim a field the stored wrapper cannot show.
+	blockOnlyInOverride, err := DiffSection("sync.defaults", automatic, json.RawMessage(`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40]}`))
+	if err != nil {
+		t.Fatalf("DiffSection one-sided block: %v", err)
+	}
+	if want := []string{"sync.defaults.piecewise.enabled", "sync.defaults.piecewise.step_sec"}; !reflect.DeepEqual(blockOnlyInOverride, want) {
+		t.Errorf("one-sided block diff = %v, want %v", blockOnlyInOverride, want)
+	}
+
+	array, err := DiffSection("sync.defaults", json.RawMessage(`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,50],"piecewise":{"enabled":false,"step_sec":2}}`), automatic)
+	if err != nil {
+		t.Fatalf("DiffSection array: %v", err)
+	}
+	if want := []string{"sync.defaults.checkpoint_positions_pct"}; !reflect.DeepEqual(array, want) {
+		t.Errorf("array diff = %v, want %v", array, want)
+	}
+
+	equal, err := DiffSection("sync.defaults", automatic, automatic)
+	if err != nil {
+		t.Fatalf("DiffSection equal: %v", err)
+	}
+	if len(equal) != 0 {
+		t.Errorf("equal sections diff = %v, want none", equal)
+	}
+}

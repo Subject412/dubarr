@@ -2160,3 +2160,95 @@ func TestSyncJobByIDReadsSpeedColumns(t *testing.T) {
 		t.Fatalf("speed columns = %v/%q, want 0.96/preserve_pitch", rec.DetectedFPSRatio, rec.SpeedMode)
 	}
 }
+
+// A job's session override round-trips through the read model, survives a
+// restart, and a row without one reads empty while the column stays NULL — the
+// pre-migration shape. NULL and "" are the same automatic path.
+func TestSyncJobConfigOverrideRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	open := func() *Store {
+		st, err := Open(dir)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		return st
+	}
+	st := open()
+
+	instanceID := insertArrInstance(t, st)
+	targetPath := filepath.Join(dir, "Heat (1995).mkv")
+	cacheID := insertArrCacheRow(t, st, instanceID, 1, "Heat", "/media/movies", `["dub"]`, targetPath)
+	trackID := insertVaultTrack(t, st, dir, "heat")
+
+	const wrapper = `{"sections":{"sync.defaults":{"max_offset_sec":120}},"fields":["sync.defaults.max_offset_sec"]}`
+	withOverride, err := st.CreateSyncJob(ctx, SyncJobCreate{
+		VaultTrackID: trackID, TargetLibraryCacheID: cacheID,
+		TargetVideoPath: targetPath, TargetLangISO2: "pl",
+		ConfigOverrideJSON: wrapper,
+	})
+	if err != nil {
+		t.Fatalf("CreateSyncJob with override: %v", err)
+	}
+	if withOverride.ConfigOverrideJSON != wrapper {
+		t.Fatalf("returned override = %q, want %q", withOverride.ConfigOverrideJSON, wrapper)
+	}
+
+	plain, err := st.CreateSyncJob(ctx, SyncJobCreate{
+		VaultTrackID: trackID, TargetLibraryCacheID: cacheID,
+		TargetVideoPath: targetPath, TargetLangISO2: "pl",
+	})
+	if err != nil {
+		t.Fatalf("CreateSyncJob without override: %v", err)
+	}
+	if plain.ConfigOverrideJSON != "" {
+		t.Fatalf("plain override = %q, want empty", plain.ConfigOverrideJSON)
+	}
+	var stored sql.NullString
+	if err := st.DB.QueryRow(`SELECT config_override_json FROM sync_mux_jobs WHERE id = ?`, plain.ID).Scan(&stored); err != nil {
+		t.Fatalf("read plain column: %v", err)
+	}
+	if stored.Valid {
+		t.Fatalf("plain config_override_json = %q, want NULL", stored.String)
+	}
+
+	// Restart: the override is durable, not process state.
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	st = open()
+	defer st.Close()
+
+	rec, ok, err := st.SyncJobByID(ctx, withOverride.ID)
+	if err != nil || !ok {
+		t.Fatalf("SyncJobByID after restart = ok=%v err=%v", ok, err)
+	}
+	if rec.ConfigOverrideJSON != wrapper {
+		t.Errorf("override after restart = %q, want %q", rec.ConfigOverrideJSON, wrapper)
+	}
+	jobs, err := st.ListSyncJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListSyncJobs: %v", err)
+	}
+	var listed string
+	for _, job := range jobs {
+		if job.ID == withOverride.ID {
+			listed = job.ConfigOverrideJSON
+		}
+	}
+	if listed != wrapper {
+		t.Errorf("list override = %q, want %q", listed, wrapper)
+	}
+
+	// A legacy row (column NULL) reads as the automatic path.
+	if _, err := st.DB.Exec(`UPDATE sync_mux_jobs SET config_override_json = NULL WHERE id = ?`, withOverride.ID); err != nil {
+		t.Fatalf("null the override: %v", err)
+	}
+	legacy, ok, err := st.SyncJobByID(ctx, withOverride.ID)
+	if err != nil || !ok {
+		t.Fatalf("legacy read = ok=%v err=%v", ok, err)
+	}
+	if legacy.ConfigOverrideJSON != "" {
+		t.Errorf("legacy override = %q, want empty", legacy.ConfigOverrideJSON)
+	}
+}

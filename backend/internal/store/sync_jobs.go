@@ -136,6 +136,11 @@ type SyncJobRecord struct {
 	// row to ready_for_review. It is cleared on complete, hold, requeue, fail
 	// and abort.
 	PublishRequestedAt string
+	// ConfigOverrideJSON is the validated per-session override a Studio job was
+	// created with (migration 0022): {"sections":{…},"fields":[…]}. Empty means
+	// the job ran with the saved settings, which is byte-identical to a row
+	// written before the column existed.
+	ConfigOverrideJSON string
 	// DismissedAt records the operator's acknowledgement of a failed row
 	// (migration 0013). It is written only on a failed row and never cleared;
 	// empty means undismissed.
@@ -211,6 +216,9 @@ type SyncJobCreate struct {
 	// analysis park clears it and the mux still waits for Publish. It is
 	// meaningful on a startable row only, so a held intent refuses it.
 	Requested bool
+	// ConfigOverrideJSON is the validated session override wrapper; empty
+	// means the job uses the saved settings and the column stores NULL.
+	ConfigOverrideJSON string
 }
 
 // CreateSyncJob inserts a job and returns the persisted row. The status is
@@ -262,12 +270,14 @@ func (s *Store) CreateSyncJob(ctx context.Context, c SyncJobCreate) (SyncJobReco
 		INSERT INTO sync_mux_jobs
 		    (target_track_id, target_library_cache_id, target_video_path,
 		     target_lang_iso2, status, force_ignore_tag_filter, held_reason,
-		     origin_queue_id, start_gated, mux_requested_at)
+		     origin_queue_id, start_gated, mux_requested_at,
+		     config_override_json)
 		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?,
-		        CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END)`,
+		        CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END,
+		        NULLIF(?, ''))`,
 		c.VaultTrackID, c.TargetLibraryCacheID, c.TargetVideoPath,
 		c.TargetLangISO2, status, boolInt(c.ForceIgnoreTagFilter), heldReason, origin,
-		boolInt(c.StartGated), boolInt(c.Requested))
+		boolInt(c.StartGated), boolInt(c.Requested), c.ConfigOverrideJSON)
 	if err != nil {
 		return SyncJobRecord{}, fmt.Errorf("store: insert sync job: %w", err)
 	}
@@ -311,6 +321,7 @@ const syncJobColumns = `
 	       COALESCE(j.origin_queue_id, 0),
 	       COALESCE(j.mux_requested_at, ''), COALESCE(j.dismissed_at, ''),
 	       COALESCE(j.publish_requested_at, ''),
+	       COALESCE(j.config_override_json, ''),
 	       COALESCE(j.detected_fps_ratio, 1.0), COALESCE(j.speed_mode, 'none'),
 	       COALESCE(j.start_gated, 0),
 	       m.title, COALESCE(m.year, 0), m.media_type,
@@ -332,6 +343,7 @@ func scanSyncJob(scanner interface{ Scan(...any) error }) (SyncJobRecord, error)
 		&rec.AnalysisSource, &rec.AnalysisFallback,
 		&rec.ForceIgnoreTagFilter, &rec.HeldReason, &rec.OriginQueueID,
 		&rec.MuxRequestedAt, &rec.DismissedAt, &rec.PublishRequestedAt,
+		&rec.ConfigOverrideJSON,
 		&rec.DetectedFPSRatio, &rec.SpeedMode, &rec.StartGated,
 		&rec.MediaTitle, &year, &rec.MediaType,
 		&season, &episode)

@@ -779,7 +779,7 @@ func TestAnalysisPolicyDefaultsLegacyPreferOriginal(t *testing.T) {
 		settings.KeyLanguagesPolicy, legacy); err != nil {
 		t.Fatalf("insert legacy languages.policy: %v", err)
 	}
-	policy, _, _, _ := f.svc.analysisPolicy(ctx)
+	policy, _, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 	if !policy.PreferOriginalLanguage {
 		t.Error("analysisPolicy: PreferOriginalLanguage = false for a legacy row, want true")
 	}
@@ -792,7 +792,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
-	if _, cfg, _, _ := f.svc.analysisPolicy(ctx); cfg.ParallelCheckpoints != 1 {
+	if _, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{}); cfg.ParallelCheckpoints != 1 {
 		t.Fatalf("seeded parallel_checkpoints = %d, want 1", cfg.ParallelCheckpoints)
 	}
 
@@ -803,7 +803,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 		settings.KeySyncDefaults, legacy); err != nil {
 		t.Fatalf("insert legacy sync.defaults: %v", err)
 	}
-	_, cfg, _, _ := f.svc.analysisPolicy(ctx)
+	_, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 	if cfg.ParallelCheckpoints != 1 {
 		t.Errorf("legacy row parallel_checkpoints = %d, want 1", cfg.ParallelCheckpoints)
 	}
@@ -819,7 +819,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 		settings.KeySyncDefaults, stored); err != nil {
 		t.Fatalf("insert stored sync.defaults: %v", err)
 	}
-	_, cfg, _, _ = f.svc.analysisPolicy(ctx)
+	_, cfg, _, _, _ = f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 	if cfg.ParallelCheckpoints != 5 {
 		t.Errorf("stored parallel_checkpoints = %d, want 5", cfg.ParallelCheckpoints)
 	}
@@ -834,7 +834,7 @@ func TestAnalysisPolicyAnalysisSource(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
-	if _, cfg, _, _ := f.svc.analysisPolicy(ctx); cfg.AnalysisSource != settings.DefaultAnalysisSource {
+	if _, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{}); cfg.AnalysisSource != settings.DefaultAnalysisSource {
 		t.Fatalf("seeded analysis_source = %q, want %q", cfg.AnalysisSource, settings.DefaultAnalysisSource)
 	}
 
@@ -855,7 +855,7 @@ func TestAnalysisPolicyAnalysisSource(t *testing.T) {
 				settings.KeySyncDefaults, tc.row); err != nil {
 				t.Fatalf("insert sync.defaults %s: %v", tc.row, err)
 			}
-			_, cfg, _, _ := f.svc.analysisPolicy(ctx)
+			_, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 			if cfg.AnalysisSource != tc.want {
 				t.Errorf("cfg.AnalysisSource = %q, want %q for row %s", cfg.AnalysisSource, tc.want, tc.row)
 			}
@@ -879,7 +879,7 @@ func TestAnalysisPolicyReadsStrategy(t *testing.T) {
 		t.Fatalf("insert sync.strategy: %v", err)
 	}
 
-	_, cfg, _, _ := f.svc.analysisPolicy(ctx)
+	_, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 	want := []analyze.Technique{
 		{ID: analyze.TechniqueWaveform, Enabled: true, When: analyze.WhenAlways, MinConfidence: 0.1, MinMatchZ: 5},
 		{ID: analyze.TechniqueMFCC, Enabled: true, When: analyze.WhenBelowConfidence, MinConfidence: 0.2, MinMatchZ: 8},
@@ -913,7 +913,7 @@ func TestAnalysisPolicyFallsBackToDefaultOnGarbage(t *testing.T) {
 				settings.KeySyncStrategy, tc.row); err != nil {
 				t.Fatalf("insert sync.strategy %s: %v", tc.row, err)
 			}
-			_, cfg, _, _ := f.svc.analysisPolicy(ctx)
+			_, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 			if !reflect.DeepEqual(cfg.Strategy, analyze.DefaultStrategy()) {
 				t.Fatalf("cfg.Strategy = %+v for row %s, want the shipped default", cfg.Strategy, tc.row)
 			}
@@ -934,7 +934,7 @@ func TestAnalysisPolicyDropsAnUnknownTechniqueOnly(t *testing.T) {
 		settings.KeySyncStrategy, row); err != nil {
 		t.Fatalf("insert sync.strategy: %v", err)
 	}
-	_, cfg, _, _ := f.svc.analysisPolicy(ctx)
+	_, cfg, _, _, _ := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
 	if len(cfg.Strategy.Techniques) != 1 {
 		t.Fatalf("cfg.Strategy.Techniques = %+v, want only the known entry", cfg.Strategy.Techniques)
 	}
@@ -947,7 +947,7 @@ func TestAnalysisPolicyDropsAnUnknownTechniqueOnly(t *testing.T) {
 // shipped default reaches the config unchanged.
 func TestAnalysisPolicySeededStrategyIsTheDefault(t *testing.T) {
 	f := newFixture(t)
-	_, cfg, _, _ := f.svc.analysisPolicy(context.Background())
+	_, cfg, _, _, _ := f.svc.analysisPolicy(context.Background(), store.SyncJobRecord{})
 	if want := settings.Preset(analyze.PresetMaximumAccuracy); !reflect.DeepEqual(cfg.Strategy, want) {
 		t.Fatalf("seeded cfg.Strategy = %+v, want %+v", cfg.Strategy, want)
 	}
@@ -2317,4 +2317,264 @@ func TestJobListAndDetailCarryMediaLabel(t *testing.T) {
 		t.Fatalf("decode completed job detail: %v", err)
 	}
 	check("completed detail", finished)
+}
+
+// syncDefaultsBody builds a complete sync.defaults section from the shipped
+// defaults, after mutate edits it. A section has to be complete to validate, so
+// an override that changes one field still sends the whole section.
+func syncDefaultsBody(t *testing.T, mutate func(map[string]any)) string {
+	t.Helper()
+	blob, err := json.Marshal(settings.Defaults("")[settings.KeySyncDefaults])
+	if err != nil {
+		t.Fatalf("marshal shipped sync.defaults: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(blob, &m); err != nil {
+		t.Fatalf("decode shipped sync.defaults: %v", err)
+	}
+	mutate(m)
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("encode sync.defaults: %v", err)
+	}
+	return string(out)
+}
+
+// overrideWrapperBody is the stored wrapper a job carries when it changed the
+// given sections; the fields list is left to the test.
+func overrideWrapperBody(t *testing.T, sections map[string]json.RawMessage) string {
+	t.Helper()
+	blob, err := json.Marshal(struct {
+		Sections map[string]json.RawMessage `json:"sections"`
+		Fields   []string                   `json:"fields"`
+	}{Sections: sections, Fields: []string{}})
+	if err != nil {
+		t.Fatalf("encode override wrapper: %v", err)
+	}
+	return string(blob)
+}
+
+func countSyncJobs(t *testing.T, f *fixture) int {
+	t.Helper()
+	var n int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&n); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	return n
+}
+
+// TestCreateJobConfigOverride pins the create contract: only the two analysis
+// sections are overridable, each is validated by the settings validator, a
+// section equal to automatic is dropped, the stored wrapper names every leaf
+// that differed, and a refused override inserts nothing.
+func TestCreateJobConfigOverride(t *testing.T) {
+	q := newQueueFixture(t)
+
+	differing := syncDefaultsBody(t, func(m map[string]any) {
+		m["max_offset_sec"] = 120
+		m["checkpoint_positions_pct"] = []int{10, 25, 40, 55, 70, 90}
+	})
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d,"config_override":{"sync.defaults":%s}}`,
+		q.trackID, q.libID, differing)
+	rec := postJob(t, q.mux, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("override create = %d %s, want 201", rec.Code, rec.Body)
+	}
+	var info JobInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+		t.Fatalf("decode created job: %v", err)
+	}
+	if len(info.ConfigOverride) == 0 {
+		t.Fatal("created job carries no config_override, want the stored wrapper")
+	}
+	var wrapper struct {
+		Sections map[string]json.RawMessage `json:"sections"`
+		Fields   []string                   `json:"fields"`
+	}
+	if err := json.Unmarshal(info.ConfigOverride, &wrapper); err != nil {
+		t.Fatalf("decode stored override: %v", err)
+	}
+	if _, ok := wrapper.Sections[settings.KeySyncDefaults]; !ok {
+		t.Errorf("stored sections = %v, want sync.defaults", wrapper.Sections)
+	}
+	wantFields := []string{"sync.defaults.checkpoint_positions_pct", "sync.defaults.max_offset_sec"}
+	if !reflect.DeepEqual(wrapper.Fields, wantFields) {
+		t.Errorf("stored fields = %v, want %v", wrapper.Fields, wantFields)
+	}
+
+	// A section equal to the automatic row is dropped; with nothing left the
+	// column stores NULL and the job reads as automatic.
+	automatic, ok, err := q.settings.Get(context.Background(), settings.KeySyncDefaults)
+	if err != nil || !ok {
+		t.Fatalf("read automatic sync.defaults = ok=%v err=%v", ok, err)
+	}
+	same := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d,"config_override":{"sync.defaults":%s}}`,
+		q.trackID, q.libID, automatic)
+	sameRec := postJob(t, q.mux, same)
+	if sameRec.Code != http.StatusCreated {
+		t.Fatalf("equal-override create = %d %s, want 201", sameRec.Code, sameRec.Body)
+	}
+	var sameInfo JobInfo
+	if err := json.Unmarshal(sameRec.Body.Bytes(), &sameInfo); err != nil {
+		t.Fatalf("decode equal-override job: %v", err)
+	}
+	if len(sameInfo.ConfigOverride) != 0 {
+		t.Errorf("equal override stored %s, want none", sameInfo.ConfigOverride)
+	}
+	var stored sql.NullString
+	if err := q.db.DB.QueryRow(`SELECT config_override_json FROM sync_mux_jobs WHERE id = ?`, sameInfo.ID).Scan(&stored); err != nil {
+		t.Fatalf("read stored override: %v", err)
+	}
+	if stored.Valid {
+		t.Errorf("equal override column = %q, want NULL", stored.String)
+	}
+
+	before := countSyncJobs(t, q.fixture)
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"unknown section", `{"sync.nope":{}}`, "sync.nope"},
+		{"protected section", `{"auth.session_key":{}}`, "auth.session_key"},
+		{"invalid value", `{"sync.defaults":` + syncDefaultsBody(t, func(m map[string]any) { m["parallel_checkpoints"] = 0 }) + `}`, "parallel_checkpoints"},
+		{"non-object", `{"sync.defaults":[1]}`, "sync.defaults"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d,"config_override":%s}`,
+				q.trackID, q.libID, tc.body)
+			rec := postJob(t, q.mux, body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("create = %d %s, want 400", rec.Code, rec.Body)
+			}
+			if !strings.Contains(rec.Body.String(), tc.want) {
+				t.Errorf("body = %s, want it to name %q", rec.Body, tc.want)
+			}
+		})
+	}
+	if after := countSyncJobs(t, q.fixture); after != before {
+		t.Errorf("refused overrides inserted %d rows, want none", after-before)
+	}
+}
+
+// TestCreateJobConfigOverrideSettingsReadFails pins the error path: a settings
+// read that fails leaves the automatic section unknown, so the create fails
+// instead of diffing the override against a fallback section the job would not
+// run with. Substituting settings.Defaults would be worse than useless here —
+// its strategy is the maximum-accuracy preset while analysisPolicy falls back
+// to the analyzer's legacy balanced baseline, so on a transient read error an
+// explicit override would diff as a no-op, be dropped, and the job would run
+// the very section the operator overrode.
+func TestCreateJobConfigOverrideSettingsReadFails(t *testing.T) {
+	q := newQueueFixture(t)
+
+	// A settings store over a closed database: Get reports a read error rather
+	// than "no saved row".
+	broken, err := store.Open(filepath.Join(t.TempDir(), "broken"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := broken.Close(); err != nil {
+		t.Fatalf("close broken store: %v", err)
+	}
+	q.svc.settings = settings.New(broken.DB)
+
+	balanced := settings.StrategyOptions(settings.Preset(analyze.PresetBalanced))
+	section, err := json.Marshal(balanced)
+	if err != nil {
+		t.Fatalf("marshal sync.strategy: %v", err)
+	}
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d,"config_override":{"sync.strategy":%s}}`,
+		q.trackID, q.libID, section)
+
+	before := countSyncJobs(t, q.fixture)
+	rec := postJob(t, q.mux, body)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("create with unreadable settings = %d %s, want 500", rec.Code, rec.Body)
+	}
+	if after := countSyncJobs(t, q.fixture); after != before {
+		t.Errorf("failed create inserted %d rows, want none", after-before)
+	}
+}
+
+// TestAnalysisPolicyConfigOverride pins the merge: a stored section replaces the
+// saved one whole while the setting stays untouched, an empty column is
+// byte-identical to the settings-only path, and a malformed stored override is
+// a clear error rather than a silent fallback.
+func TestAnalysisPolicyConfigOverride(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	global := syncDefaultsBody(t, func(m map[string]any) { m["parallel_checkpoints"] = 2 })
+	if err := f.settings.Set(ctx, settings.KeySyncDefaults, json.RawMessage(global)); err != nil {
+		t.Fatalf("set sync.defaults: %v", err)
+	}
+
+	_, cfg, _, _, err := f.svc.analysisPolicy(ctx, store.SyncJobRecord{})
+	if err != nil {
+		t.Fatalf("automatic policy: %v", err)
+	}
+	if cfg.ParallelCheckpoints != 2 {
+		t.Fatalf("automatic parallel_checkpoints = %d, want 2", cfg.ParallelCheckpoints)
+	}
+
+	override := syncDefaultsBody(t, func(m map[string]any) {
+		m["parallel_checkpoints"] = 6
+		m["analysis_source"] = analyze.AnalysisSourceFull
+	})
+	rec := store.SyncJobRecord{ConfigOverrideJSON: overrideWrapperBody(t, map[string]json.RawMessage{
+		settings.KeySyncDefaults: json.RawMessage(override),
+	})}
+	_, cfg, _, _, err = f.svc.analysisPolicy(ctx, rec)
+	if err != nil {
+		t.Fatalf("override policy: %v", err)
+	}
+	if cfg.ParallelCheckpoints != 6 {
+		t.Errorf("override parallel_checkpoints = %d, want 6", cfg.ParallelCheckpoints)
+	}
+	if cfg.AnalysisSource != analyze.AnalysisSourceFull {
+		t.Errorf("override analysis_source = %q, want full", cfg.AnalysisSource)
+	}
+
+	// The global setting is unchanged: an override is job-scoped.
+	var stored settings.SyncDefaults
+	raw, ok, err := f.settings.Get(ctx, settings.KeySyncDefaults)
+	if err != nil || !ok {
+		t.Fatalf("re-read sync.defaults = ok=%v err=%v", ok, err)
+	}
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatalf("decode sync.defaults: %v", err)
+	}
+	if stored.ParallelCheckpoints != 2 {
+		t.Errorf("saved parallel_checkpoints = %d after an override, want 2", stored.ParallelCheckpoints)
+	}
+
+	// A strategy override replaces the seeded maximum-accuracy strategy.
+	balanced := balancedStrategyBody(t)
+	strategyRec := store.SyncJobRecord{ConfigOverrideJSON: overrideWrapperBody(t, map[string]json.RawMessage{
+		settings.KeySyncStrategy: json.RawMessage(balanced),
+	})}
+	_, cfg, _, _, err = f.svc.analysisPolicy(ctx, strategyRec)
+	if err != nil {
+		t.Fatalf("strategy override policy: %v", err)
+	}
+	if want := settings.Preset(analyze.PresetBalanced); !reflect.DeepEqual(cfg.Strategy, want) {
+		t.Errorf("override strategy = %+v, want balanced", cfg.Strategy)
+	}
+
+	malformed := store.SyncJobRecord{ConfigOverrideJSON: `{"sections":{"sync.defaults":"not an object"}}`}
+	if _, _, _, _, err := f.svc.analysisPolicy(ctx, malformed); err == nil ||
+		!strings.Contains(err.Error(), "config_override") {
+		t.Fatalf("malformed override error = %v, want one naming config_override", err)
+	}
+}
+
+// SettingsStrategyBody is the balanced preset section as a settings row.
+func balancedStrategyBody(t *testing.T) string {
+	t.Helper()
+	blob, err := json.Marshal(settings.Preset(analyze.PresetBalanced))
+	if err != nil {
+		t.Fatalf("marshal balanced strategy: %v", err)
+	}
+	return string(blob)
 }

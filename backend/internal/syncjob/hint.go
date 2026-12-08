@@ -148,7 +148,10 @@ func (s *Service) analysisInputs(ctx context.Context, rec store.SyncJobRecord, s
 		vaultTracks = append(vaultTracks, trackAudioTrack(sib, len(vaultTracks)))
 	}
 
-	policy, cfg, filterName, lowpassExpr := s.analysisPolicy(ctx)
+	policy, cfg, filterName, lowpassExpr, err := s.analysisPolicy(ctx, rec)
+	if err != nil {
+		return analysisInputs{}, err
+	}
 	resolved := reflang.Resolve(targetTracks, vaultTracks, policy, lib.OriginalLanguageISO2)
 	if len(resolved.Pairs) == 0 {
 		return analysisInputs{}, fmt.Errorf("syncjob: no reference strategy: %s", resolved.Reason)
@@ -509,7 +512,11 @@ func (s *Service) handleHint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "film_time_ms must not be negative")
 		return
 	}
-	_, cfg, _, _ := s.analysisPolicy(r.Context())
+	_, cfg, _, _, err := s.analysisPolicy(r.Context(), rec)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	// Two-sided comparison, never |shift|: negating math.MinInt64 would leave
 	// it negative and slip past an absolute-value bound.
 	if max := int64(cfg.MaxOffsetSec) * 1000; max > 0 && (req.DonorShiftMS > max || req.DonorShiftMS < -max) {

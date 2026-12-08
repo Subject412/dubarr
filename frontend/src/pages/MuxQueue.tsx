@@ -446,6 +446,10 @@ export function MuxQueuePage() {
       <PageHeader
         title="Mux Queue"
         description="Every sync job that has not finished, plus any failed job until it is dismissed. In Manual mode a job waits for Start sync: starting a queued row analyses it and muxes a muxable report, and starting a ready row runs only the mux. The row leaves the queue when it is done. The mode applies at approval: a job approved while Manual stays start-gated until you start it, even after you switch to Automatic."
+        status={{
+          label: `${items.length} waiting`,
+          tone: items.length > 0 ? 'accent' : 'neutral',
+        }}
         mode={
           <ProcessModeSwitch
             section="mux.options"
@@ -455,18 +459,15 @@ export function MuxQueuePage() {
             pending={gate.isPending || !queue.isSuccess}
           />
         }
-        actions={
-          <>
-            <Badge tone={items.length > 0 ? 'accent' : 'neutral'}>{items.length} waiting</Badge>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void queue.refetch()}
-              disabled={queue.isFetching}
-            >
-              {queue.isFetching ? 'Refreshing…' : 'Refresh'}
-            </Button>
-          </>
+        primaryAction={
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void queue.refetch()}
+            disabled={queue.isFetching}
+          >
+            {queue.isFetching ? 'Refreshing…' : 'Refresh'}
+          </Button>
         }
       />
 

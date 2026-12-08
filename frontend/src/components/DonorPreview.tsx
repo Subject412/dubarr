@@ -465,7 +465,7 @@ export function TrackPreviewPlayer({
                 onChange={(event) => seek(Number(event.currentTarget.value))}
                 aria-label={`Seek within preview of track ${index} (${label})`}
                 aria-valuetext={`${formatClock(session.positionMs)} of ${formatClock(session.excerptMs)}`}
-                className="h-1 w-40 accent-accent-500"
+                className="h-1 w-40 accent-accent-500 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               />
               <span
                 data-testid={`donor-preview-clock-${index}`}

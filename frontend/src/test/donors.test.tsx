@@ -3598,6 +3598,8 @@ describe('donor track preview (#467)', () => {
     const back = within(row).getByRole('button', { name: 'Back 30 seconds' })
     expect(back).toHaveAttribute('aria-disabled', 'true')
     expect(back).not.toHaveAttribute('disabled')
+    // Blocked still reads as blocked: the class list carries the dimmed look.
+    expect(back.className).toContain('aria-disabled:opacity-60')
     await user.click(within(row).getByRole('button', { name: 'Forward 30 seconds' }))
 
     await waitFor(() => {

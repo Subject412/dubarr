@@ -9,13 +9,16 @@ import { Alert, Button, Input, Spinner } from './ui'
 export function BrowseModal({
   open,
   initialPath,
-  title = 'Choose a directory',
+  title = 'File Browser',
+  ariaLabel,
   onClose,
   onSelect,
 }: {
   open: boolean
   initialPath?: string
   title?: string
+  /** The dialog's accessible name; defaults to the visible title. */
+  ariaLabel?: string
   onClose: () => void
   onSelect: (path: string) => void
 }) {
@@ -38,7 +41,7 @@ export function BrowseModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-label={ariaLabel ?? title}
         className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-ink-700 bg-ink-900 shadow-2xl"
       >
         <header className="flex items-center justify-between border-b border-ink-800 px-5 py-3">

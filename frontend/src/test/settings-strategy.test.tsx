@@ -183,6 +183,13 @@ describe('matching techniques settings (#82)', () => {
     expect(within(card).getByTestId('strategy-preset')).toHaveTextContent(
       'Maximum accuracy (default)',
     )
+    // The preset note says what a press replaces, so a staged preset is not
+    // mistaken for a list-only change.
+    expect(
+      within(card).getByText(
+        /A preset press replaces the matching steps and its own piecewise block in this draft\./,
+      ),
+    ).toBeInTheDocument()
 
     // The two thresholds stay behind the Advanced disclosure, with the shipped
     // values, so a correct default costs the operator no decisions (D11). Two
@@ -215,7 +222,7 @@ describe('matching techniques settings (#82)', () => {
     )
 
     // Both steps are on, so both step disclosures are offered. The piecewise
-    // block has its own Advanced (the shipped section switches it on since
+    // block has its own Show Advanced (the shipped section switches it on since
     // #329), so scope to the two step rows.
     const piecewiseAdvanced = within(card).getByTestId('strategy-piecewise-advanced')
     const disclosures = within(card)
@@ -589,7 +596,11 @@ describe('piecewise settings (#84)', () => {
     await user.click(toggle)
     expect(toggle).toHaveAttribute('aria-checked', 'true')
 
-    await user.click(within(block).getByRole('button', { name: 'Advanced' }))
+    await user.click(within(block).getByRole('button', { name: 'Show Advanced' }))
+    expect(within(block).getByRole('button', { name: 'Hide Advanced' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    )
     for (const knob of PIECEWISE_KNOBS) {
       expect(within(block).getByLabelText(knob.label)).toHaveValue(knob.value)
     }
@@ -609,7 +620,7 @@ describe('piecewise settings (#84)', () => {
       'aria-checked',
       'true',
     )
-    await user.click(within(block).getByRole('button', { name: 'Advanced' }))
+    await user.click(within(block).getByRole('button', { name: 'Show Advanced' }))
     const cap = within(block).getByLabelText('At most how many segments')
     await user.clear(cap)
     await user.type(cap, '8')

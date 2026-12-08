@@ -406,7 +406,8 @@ export function StrategyEditor({
         <p className="text-xs text-zinc-500">
           Fast and Balanced also set the checkpoint positions in Sync defaults. Saving after a
           preset press writes both in one go, so the starting point and the positions cannot
-          disagree; Maximum accuracy leaves the positions alone.
+          disagree; Maximum accuracy leaves the positions alone. A preset press replaces the
+          matching steps and its own piecewise block in this draft.
         </p>
       </div>
 
@@ -669,7 +670,7 @@ export function StrategyEditor({
               aria-expanded={openPiecewise}
               onClick={() => setOpenPiecewise((current) => !current)}
             >
-              {openPiecewise ? 'Hide advanced' : 'Advanced'}
+              {openPiecewise ? 'Hide Advanced' : 'Show Advanced'}
             </Button>
             {!openPiecewise && piecewiseSummary}
           </div>

@@ -2366,6 +2366,21 @@ describe('inline settings helpers (#352, #355)', () => {
     )
   })
 
+  it('opens the browser from a field under the shared File Browser title', async () => {
+    const user = userEvent.setup()
+    mockFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const field = screen.getByLabelText('Watch folder').closest('div') as HTMLElement
+    await user.click(within(field).getByRole('button', { name: 'Open file browser' }))
+
+    const dialog = await screen.findByRole('dialog')
+    // One stable title, while the accessible name still names the field.
+    expect(within(dialog).getByRole('heading', { name: 'File Browser' })).toBeInTheDocument()
+    expect(dialog).toHaveAccessibleName('Select Watch folder')
+  })
+
   it('moves the piecewise explanation into the toggle description', async () => {
     mockHelperFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
@@ -2381,5 +2396,26 @@ describe('inline settings helpers (#352, #355)', () => {
     ).toBeInTheDocument()
     // One line, not a paragraph beside the switch.
     expect(within(piecewise).getAllByText(/stops lining up and shifts each part/)).toHaveLength(1)
+  })
+})
+
+describe('save control vocabulary (#353)', () => {
+  it('reads No Changes when clean and Save when dirty, both clickable', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Storage paths' })).toBeInTheDocument()
+
+    const save = screen.getByLabelText('Save Storage paths')
+    expect(save).toHaveTextContent('No Changes')
+    expect(save).toBeEnabled()
+
+    await user.type(screen.getByLabelText('Watch folder'), '/new')
+    expect(save).toHaveTextContent('Save')
+    expect(save).toBeEnabled()
+
+    await user.click(save)
+    await waitFor(() => expect(save).toHaveTextContent('No Changes'))
+    expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
   })
 })

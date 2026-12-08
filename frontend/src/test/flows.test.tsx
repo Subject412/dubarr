@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -180,6 +180,18 @@ describe('directory browser errors (IMP-2d)', () => {
     renderWithProviders(<BrowseModal open onClose={() => {}} onSelect={() => {}} />)
 
     expect(await screen.findByText(message)).toBeInTheDocument()
+  })
+
+  it('titles the dialog File Browser without losing the error state', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ error: 'permission denied' }, 403)),
+    )
+    renderWithProviders(<BrowseModal open onClose={() => {}} onSelect={() => {}} />)
+
+    const dialog = screen.getByRole('dialog', { name: 'File Browser' })
+    expect(within(dialog).getByRole('heading', { name: 'File Browser' })).toBeInTheDocument()
+    expect(await within(dialog).findByText('permission denied')).toBeInTheDocument()
   })
 })
 

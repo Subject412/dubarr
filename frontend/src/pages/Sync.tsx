@@ -1400,7 +1400,7 @@ function SessionSettings({
     effective.analysisSource !== (automatic.defaults.analysis_source ?? 'windows')
   const anyDiffers = strategyDiffers || piecewiseDiffers || positionsDiffers || sourceDiffers
   const piecewiseEnabled = effective.strategy.piecewise?.enabled ?? false
-  const shownPreset = effectivePreset(effective.strategy)
+  const shownPreset = effectivePreset(effective.strategy, automatic.strategy)
 
   return (
     <Card
@@ -1863,20 +1863,24 @@ function sessionOverride(
 }
 
 /**
- * The name this section actually is, not the label it was given. The server
- * derives `custom` from the whole section, so a piecewise edit that outlives a
- * preset reset must not leave the button claiming the starting point.
+ * The name this section actually is, not the label it was given. Derived from
+ * the content both ways: a stored `custom` that reads back as a preset (a
+ * piecewise toggle turned off and on again) must name that preset, and a preset
+ * label over an edited block must read `custom`. A section equal to the
+ * automatic one names the automatic label — that is what the job will run.
  */
-function effectivePreset(strategy: SyncStrategy): string {
-  const preset = strategy.preset
-  if (preset !== 'fast' && preset !== 'balanced' && preset !== 'maximum_accuracy') return preset
-  const canonical = {
-    techniques: PRESET_TECHNIQUES[preset](),
-    piecewise: PRESET_PIECEWISE[preset](),
+function effectivePreset(strategy: SyncStrategy, automatic: SyncStrategy): string {
+  for (const name of PRESET_NAMES) {
+    if (
+      sameValue(strategy.techniques, PRESET_TECHNIQUES[name]()) &&
+      sameValue(strategy.piecewise, PRESET_PIECEWISE[name]())
+    ) {
+      return name
+    }
   }
-  return sameValue(strategy.techniques, canonical.techniques) &&
-    sameValue(strategy.piecewise, canonical.piecewise)
-    ? preset
+  return sameValue(strategy.techniques, automatic.techniques) &&
+    sameValue(strategy.piecewise, automatic.piecewise)
+    ? automatic.preset
     : 'custom'
 }
 

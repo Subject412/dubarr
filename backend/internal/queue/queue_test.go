@@ -31,6 +31,10 @@ type harness struct {
 	// a test can prove a state was answered without a probe.
 	probeCalls int
 	probeJSON  string
+	// probeJSONForPath answers per input path, so a test can give the donor and
+	// the matched target different stream layouts. nil means probeJSON for
+	// every path.
+	probeJSONForPath func(path string) string
 	// seq keeps the vault paths seedSyncJob writes unique per test: audio_tracks
 	// .file_path is UNIQUE.
 	seq int
@@ -54,6 +58,33 @@ const undProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"st
  {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"10.0","bit_rate":"640000","tags":{"language":"und"}},
  {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"eng","title":"English"}}
 ]}`
+
+// videoOnlyProbeJSON is a file with a video stream and no audio at all: the
+// matched target #516 refuses before a donor is extracted. probe.MediaInfo
+// .Tracks is audio-only, so this is exactly "no audio tracks".
+const videoOnlyProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"}
+]}`
+
+// probeTargetVideoOnly makes the matched target file probe as video-only while
+// the donor keeps harnessProbeJSON. Approve, auto-accept and upgrade preview
+// share approveTarget, so all three see the same fake.
+func (h *harness) probeTargetVideoOnly(t *testing.T, queueID int64) {
+	t.Helper()
+	var targetPath string
+	if err := h.db.QueryRow(
+		`SELECT alc.target_file_path FROM arr_library_cache alc
+		 JOIN import_queue iq ON iq.matched_library_cache_id = alc.id
+		 WHERE iq.id = ?`, queueID).Scan(&targetPath); err != nil {
+		t.Fatalf("read target path: %v", err)
+	}
+	h.probeJSONForPath = func(path string) string {
+		if path == targetPath {
+			return videoOnlyProbeJSON
+		}
+		return harnessProbeJSON
+	}
+}
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
@@ -80,8 +111,15 @@ func newHarness(t *testing.T) *harness {
 	h.prober = probe.New(probe.Dependencies{
 		FFprobePath: "ffprobe",
 		LookPath:    func(string) (string, error) { return "ffprobe", nil },
-		Run: func(context.Context, string, ...string) ([]byte, error) {
+		Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			h.probeCalls++
+			if h.probeJSONForPath != nil {
+				path := ""
+				if len(args) > 0 {
+					path = args[len(args)-1]
+				}
+				return []byte(h.probeJSONForPath(path)), nil
+			}
 			return []byte(h.probeJSON), nil
 		},
 		CacheSize: -1,
@@ -1328,6 +1366,35 @@ func TestApproveRejectsMissingTargetFile(t *testing.T) {
 	}
 	if vaultRows != 0 {
 		t.Errorf("vault_media rows = %d, want 0", vaultRows)
+	}
+}
+
+// TestApproveRefusesTargetWithoutAudio is #516 at the write boundary: a
+// matched target whose file has no audio cannot align a dub, so approve is a
+// 409 with the shared sentence before the donor is probed or consumed.
+func TestApproveRefusesTargetWithoutAudio(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	h.probeTargetVideoOnly(t, id)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve video-only target = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); got != targetNoAudioRefusal {
+		t.Errorf("refusal = %q, want %q", got, targetNoAudioRefusal)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	if selection := h.selectedTracks(t, id); len(selection) != 0 {
+		t.Errorf("selection = %+v, want none", selection)
+	}
+	// Exactly one read: the target's. The donor is not probed because the
+	// refusal happens before probeDonor.
+	if h.probeCalls != 1 {
+		t.Errorf("probe calls = %d, want only the target probe", h.probeCalls)
 	}
 }
 

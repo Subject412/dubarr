@@ -1743,6 +1743,58 @@ func TestAutoAcceptApprovesThreeTimesYes(t *testing.T) {
 	}
 }
 
+// useProbeForPath replaces the donor probe with one that answers per input
+// path, so a test can make the matched target video-only while the donor keeps
+// its audio. #516's gate refusal needs both shapes in one run.
+func (h *identifyHarness) useProbeForPath(t *testing.T, body func(path string) string) {
+	t.Helper()
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			path := ""
+			if len(args) > 0 {
+				path = args[len(args)-1]
+			}
+			return []byte(body(path)), nil
+		},
+		CacheSize: -1,
+	})
+}
+
+// TestAutoAcceptSkipsTargetWithoutAudio is #516 inside the gate: an exact movie
+// whose target file has no audio is left for the operator, never consumed. The
+// target probe refuses before the donor is extracted.
+func TestAutoAcceptSkipsTargetWithoutAudio(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	var targetPath string
+	if err := h.db.QueryRow(
+		`SELECT target_file_path FROM arr_library_cache WHERE id = ?`, cacheID).Scan(&targetPath); err != nil {
+		t.Fatalf("read target path: %v", err)
+	}
+	h.useProbeForPath(t, func(path string) string {
+		if path == targetPath {
+			return videoOnlyProbeJSON
+		}
+		return polishOnlyProbeJSON
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" {
+		t.Errorf("status = %q, want the video-only target left pending", got.Status)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted = true, want no approval for a target without audio")
+	}
+}
+
 // TestAutoAcceptSkipsWhenTargetHasLanguage pins the target's half of the gap:
 // the target already carries Polish, so there is nothing to fill.
 func TestAutoAcceptSkipsWhenTargetHasLanguage(t *testing.T) {
@@ -1968,13 +2020,18 @@ func TestAutoAcceptRaceWithManualRejectLeavesRowRejected(t *testing.T) {
 	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
 	st := &store.Store{DB: h.db}
 	// The probe is the gate's first write-adjacent step after the summary read,
-	// so rejecting there lands exactly in the race window.
+	// so rejecting there lands exactly in the race window. #516 added a target
+	// probe before the donor's, so the reject happens once, on the first read.
+	rejected := false
 	h.svc.prober = probe.New(probe.Dependencies{
 		FFprobePath: "ffprobe",
 		LookPath:    func(string) (string, error) { return "ffprobe", nil },
 		Run: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-			if err := st.RejectImportCandidate(ctx, queueID); err != nil {
-				t.Errorf("manual reject: %v", err)
+			if !rejected {
+				rejected = true
+				if err := st.RejectImportCandidate(ctx, queueID); err != nil {
+					t.Errorf("manual reject: %v", err)
+				}
 			}
 			return []byte(polishOnlyProbeJSON), nil
 		},

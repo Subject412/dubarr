@@ -461,6 +461,30 @@ func TestUpgradePreviewAcceptsEpisodeTarget(t *testing.T) {
 	}
 }
 
+// TestUpgradePreviewRefusesTargetWithoutAudio keeps #516 on the upgrade path:
+// the preview shares approveTarget, so a video-only target is a 409 with the
+// same sentence and nothing is written.
+func TestUpgradePreviewRefusesTargetWithoutAudio(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	u.probeTargetVideoOnly(t, id)
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview video-only target = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); got != targetNoAudioRefusal {
+		t.Errorf("refusal = %q, want %q", got, targetNoAudioRefusal)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+	if u.probeCalls != 1 {
+		t.Errorf("probe calls = %d, want only the target probe", u.probeCalls)
+	}
+}
+
 // TestUpgradePreviewRefusesMultiEpisodeDonor keeps the multi-episode rule on the
 // upgrade path too: one replacement names one target, so the preview is a 409
 // with the listing's own sentence, before the donor is probed.

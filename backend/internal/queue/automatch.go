@@ -799,7 +799,7 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 	// The same cheap target resolution the HTTP approval runs, before the probe:
 	// a vanished cache row, a non-movie target or a missing target refuses
 	// without reading the donor.
-	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{})
+	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{}, watchProbeTimeout)
 	if err != nil {
 		slog.Default().Debug("queue auto-accept: target refused, leaving the row pending",
 			"component", "queue", "queue_id", queueRowID, "error", err)

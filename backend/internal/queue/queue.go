@@ -349,7 +349,7 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheID, target, err := s.approveTarget(ctx, summary, req)
+	cacheID, target, err := s.approveTarget(ctx, summary, req, approveProbeTimeout)
 	if err != nil {
 		writeApproveError(w, err)
 		return
@@ -396,13 +396,21 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 // reads one rule rather than two.
 const multiEpisodeDonorRefusal = "This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it."
 
-// approveTarget is the cheap half of an approval: resolve the effective library
-// cache id, read the matched target and refuse the cases the page already
-// parks (a multi-episode donor, a media type the queue cannot mux, a target that
-// is not a regular file). It is split out so the HTTP handler can refuse those
-// before paying an ffprobe, and the gate can evaluate them before its probe; the
-// errors are the shared typed refusals.
-func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest) (int64, store.LibraryTarget, error) {
+// targetNoAudioRefusal is the one sentence approve, auto-accept and the upgrade
+// preview use for a matched target whose file has no audio track (#516). Such a
+// target cannot align a dub, and consuming the donor would only discover that
+// after extraction, so the boundary refuses before anything is written.
+const targetNoAudioRefusal = "The matched target file has no audio tracks; dubarr cannot align a dub to a video-only target. Replace the target or refresh the library."
+
+// approveTarget is the shared approval boundary: the cheap refusals the listing
+// already parks (a multi-episode donor, no matched target, a media type the
+// queue cannot mux, a target that is not a regular file) plus the target's own
+// audio probe. It is split out so the HTTP handler, the auto-accept gate and the
+// upgrade preview refuse the same rows with the same typed errors; the probe
+// happens after every cheap refusal, so a missing target or a parked donor never
+// pays an ffprobe. timeout is the caller's budget: an operator's request may
+// wait approveProbeTimeout, while the gate uses the listing's watchProbeTimeout.
+func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest, targetTimeout time.Duration) (int64, store.LibraryTarget, error) {
 	// One approval names one target file, so a parse that named several
 	// episodes is refused before any read. This holds even for a row the
 	// operator matched by hand.
@@ -437,6 +445,19 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 	// helper keeps the approve boundary and the projection from disagreeing.
 	if !isRegularFile(target.TargetPath) {
 		return 0, store.LibraryTarget{}, approveConflictf("The matched target file is missing; refresh the library.")
+	}
+	// The file's own streams are the last word: the arr mirror's audio list can
+	// be stale, so a target the listing believes has audio but that is actually
+	// video-only is refused here, before the donor is extracted (#516). A probe
+	// failure is a conflict the operator can retry, not a 500.
+	probeCtx, cancel := context.WithTimeout(ctx, targetTimeout)
+	defer cancel()
+	targetMedia, err := s.prober.Probe(probeCtx, target.TargetPath)
+	if err != nil {
+		return 0, store.LibraryTarget{}, approveConflictf("the matched target file could not be probed")
+	}
+	if len(targetMedia.Tracks) == 0 {
+		return 0, store.LibraryTarget{}, approveConflictf(targetNoAudioRefusal)
 	}
 	return cacheID, target, nil
 }
@@ -1071,27 +1092,14 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if summary.Status != string(store.ImportPendingApproval) {
 		return upgradePreview{}, "", approveConflictf("queue item is no longer pending approval")
 	}
-	// One replacement names one target file, the same rule approve enforces;
-	// refuse it before reading the target or probing the donor.
-	if summary.ParsedMultiEpisode {
-		return upgradePreview{}, "", approveConflictf(multiEpisodeDonorRefusal)
-	}
-	cacheID := summary.MatchedLibraryCacheID
-	if cacheID == 0 {
-		return upgradePreview{}, "", approveConflictf("no matched library target")
-	}
-	target, targetFound, err := s.store.LibraryTargetByID(ctx, cacheID)
+	// One replacement names one target file and needs a target with audio, the
+	// same boundary approve enforces: the multi-episode rule, the matched cache
+	// row, the media type, the missing file and the target's audio probe all
+	// live in approveTarget, so the 409 text cannot drift between the two
+	// endpoints.
+	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{}, approveProbeTimeout)
 	if err != nil {
-		return upgradePreview{}, "", fmt.Errorf("queue: read library target %d: %w", cacheID, err)
-	}
-	if !targetFound {
-		return upgradePreview{}, "", approveNotFoundf("library target not found")
-	}
-	if target.MediaType != "movie" && target.MediaType != "episode" {
-		return upgradePreview{}, "", approveConflictf("the matched library row has a media type the queue cannot mux")
-	}
-	if !isRegularFile(target.TargetPath) {
-		return upgradePreview{}, "", approveConflictf("The matched target file is missing; refresh the library.")
+		return upgradePreview{}, "", err
 	}
 	media, err := s.probeDonor(ctx, summary, approveProbeTimeout)
 	if err != nil {

@@ -152,9 +152,7 @@ function heldReasonText(status: string, reason?: string): string {
   const code = (reason ?? '').trim()
   const cancelled = status === 'cancelled'
   if (!code) {
-    return cancelled
-      ? 'Cancelled before the job started.'
-      : 'Waiting — Dubarr did not report a reason.'
+    return cancelled ? 'Cancelled.' : 'Waiting — Dubarr did not report a reason.'
   }
   return heldReasonCopy[code] ?? `${cancelled ? 'Cancelled' : 'Waiting'}: ${code}`
 }

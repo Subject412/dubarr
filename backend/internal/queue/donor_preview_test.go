@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -109,6 +110,25 @@ func previewURL(id int64, stream int) string {
 	return fmt.Sprintf("/api/queue/%d/tracks/%d/audio", id, stream)
 }
 
+// firstByteRecorder records a response and closes started on the first body
+// write, so a cancellation test can wait for audio instead of racing the
+// handler's first read.
+type firstByteRecorder struct {
+	*httptest.ResponseRecorder
+	started chan struct{}
+	once    sync.Once
+}
+
+func newFirstByteRecorder() *firstByteRecorder {
+	return &firstByteRecorder{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{})}
+}
+
+func (r *firstByteRecorder) Write(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.ResponseRecorder.Write(p)
+}
+
+// doPreview runs the request and returns the finished recorder.
 func doPreview(h *harness, method, path string, ctx context.Context, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, nil)
 	if ctx != nil {
@@ -785,20 +805,26 @@ func TestDonorPreviewCancellationKillsProcess(t *testing.T) {
 	_, id := h.seedWatchCandidate(t, watchDir, "donor.mkv", 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	rec := newFirstByteRecorder()
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- doPreview(h, http.MethodGet, previewURL(id, 1), ctx, nil)
+		req := httptest.NewRequest(http.MethodGet, previewURL(id, 1), nil).WithContext(ctx)
+		h.mux.ServeHTTP(rec, req)
+		done <- rec.ResponseRecorder
 	}()
 	waitPreview(t, "the preview to take its slot", func() bool { return h.previewOpen() == 1 })
-	waitPreview(t, "the fake process to record its pid", func() bool {
-		_, err := os.Stat(fake.pid)
-		return err == nil
-	})
+	// The pid exists before the fake echoes its first byte, so cancelling on it
+	// races the handler's first read. Wait for the byte the assertion is about.
+	select {
+	case <-rec.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview never wrote its first byte")
+	}
 	cancel()
 	select {
-	case rec := <-done:
-		if rec.Code != http.StatusOK {
-			t.Errorf("cancelled stream code = %d, want the already-sent 200", rec.Code)
+	case got := <-done:
+		if got.Code != http.StatusOK {
+			t.Errorf("cancelled stream code = %d, want the already-sent 200", got.Code)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled preview handler did not return")

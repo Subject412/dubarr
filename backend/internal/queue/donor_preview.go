@@ -402,22 +402,32 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 	case head = <-first:
 	case <-timer.C:
 		_ = cmd.Process.Kill()
-		<-first
-		cancel()
-		_ = cmd.Wait()
-		slog.Default().Debug("queue: donor preview timed out before the first byte",
-			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
-			"stderr", stderr.String())
-		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
-		return
+		// The kill races the first read: bytes the process already wrote stay
+		// in the pipe, so a chunk in hand is audio that exists. Serve it
+		// instead of failing a stream the deadline merely interrupted.
+		head = <-first
+		if len(head.data) == 0 {
+			cancel()
+			_ = cmd.Wait()
+			slog.Default().Debug("queue: donor preview timed out before the first byte",
+				"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
+				"stderr", stderr.String())
+			writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+			return
+		}
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
-		<-first
-		_ = cmd.Wait()
-		slog.Default().Debug("queue: donor preview cancelled before the first byte",
-			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
-		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
-		return
+		// A cancellation that races the first read is not a transcode failure:
+		// select picks arbitrarily among ready cases, so without this check a
+		// stream whose first byte had already arrived could still answer 500.
+		head = <-first
+		if len(head.data) == 0 {
+			_ = cmd.Wait()
+			slog.Default().Debug("queue: donor preview cancelled before the first byte",
+				"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
+			writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+			return
+		}
 	}
 
 	if len(head.data) == 0 {

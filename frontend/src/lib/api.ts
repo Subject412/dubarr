@@ -1016,6 +1016,8 @@ export type ApproveQueueOptions = {
 export type VaultItem = {
   id: number
   title: string
+  /** The media year; absent from a pre-#498 backend, so the pair guard treats it as unknown. */
+  year?: number
   media_type: 'movie' | 'series'
   season_number: number | null
   episode_number: number | null

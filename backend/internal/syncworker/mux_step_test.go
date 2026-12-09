@@ -300,6 +300,40 @@ func TestRequestMarkerStartsMuxAndRestages(t *testing.T) {
 	}
 }
 
+// TestMuxRefusesMismatchedPairBeforeStaging is #498 at the worker: the row may
+// have been created before the server guard, or its target may have changed
+// while it waited. The identity check runs before the transcode plan and any
+// staging, so the job fails terminally and the muxer is never called.
+func TestMuxRefusesMismatchedPairBeforeStaging(t *testing.T) {
+	r := newRig(t) // Automatic: the parked job's mux is selected without a request.
+	jobID := r.newJob(t)
+	parkForMux(t, r, jobID, stableReport())
+
+	if _, err := r.store.DB.Exec(
+		`UPDATE arr_library_cache SET title = 'Shrek 2', year = 2004 WHERE id = ?`,
+		r.libID); err != nil {
+		t.Fatalf("retitle library %d: %v", r.libID, err)
+	}
+
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, &fakeExecutor{}, mx, &fakeRescanner{})
+	processPass(t, w)
+
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux calls = %d, want 0 for a mismatched pair", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobFailed {
+		t.Fatalf("status = %q (%s), want failed", rec.Status, rec.ErrorMessage)
+	}
+	if !strings.Contains(rec.ErrorMessage, "different titles") {
+		t.Fatalf("error_message = %q, want the different-titles sentence", rec.ErrorMessage)
+	}
+	if _, err := os.Stat(filepath.Join(r.workDir, "jobs", strconv.FormatInt(jobID, 10))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging should not exist for a refused pair, stat err = %v", err)
+	}
+}
+
 // group 4: a requested job whose recorded report is not muxable fails with the
 // existing ErrUnmuxableVerdict sentence (including review_reason) and never
 // reaches the muxer.

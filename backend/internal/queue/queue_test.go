@@ -1370,6 +1370,45 @@ func TestApproveReusesExistingVaultTrack(t *testing.T) {
 	}
 }
 
+// TestApproveRefusesReferenceReuse pins #507's boundary: a reference-only vault
+// row is a legal timing reference but never a mux source, so approve refuses the
+// reuse with the Replace pointer and writes nothing. The row stays pending.
+func TestApproveRefusesReferenceReuse(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+	if _, err := h.db.Exec(
+		`UPDATE audio_tracks SET track_role = 'reference' WHERE id = ?`, vault["pl"]); err != nil {
+		t.Fatalf("mark vault track reference: %v", err)
+	}
+	var before string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, id).Scan(&before); err != nil {
+		t.Fatalf("read selection before: %v", err)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve reference reuse = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "reference-only") || !strings.Contains(body, "Replace") {
+		t.Errorf("response %s does not name the reference-only row and the Replace flow", body)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	var after string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, id).Scan(&after); err != nil {
+		t.Fatalf("read selection after: %v", err)
+	}
+	if after != before {
+		t.Errorf("selected_exports_json = %q, want unchanged %q", after, before)
+	}
+}
+
 func TestApproveArchiveOnly(t *testing.T) {
 	h := newHarness(t)
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["pl","en"]`)

@@ -283,6 +283,8 @@ func TestISO639TableIntegrity(t *testing.T) {
 		}
 		if entry.iso2B == "" {
 			t.Errorf("%q has empty ISO 639-2/B code", iso1)
+		} else if len(entry.iso2B) != 3 {
+			t.Errorf("%q ISO 639-2/B code %q is not three letters", iso1, entry.iso2B)
 		}
 		if entry.name == "" {
 			t.Errorf("%q has empty language name", iso1)

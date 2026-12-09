@@ -403,6 +403,208 @@ func TestTranscodeFailsWhenVerificationCannotRun(t *testing.T) {
 	}
 }
 
+// TestResolvePlanLayout: an Opus plan with no explicit layout substitutes the
+// canonical same-count layout only when the probed source layout is one libopus
+// cannot encode. Everything else keeps the argv exactly as it was (#495).
+func TestResolvePlanLayout(t *testing.T) {
+	tests := []struct {
+		name     string
+		plan     Plan
+		probed   string
+		channels int
+		want     string
+		wantErr  string
+	}{
+		{"side 5.1 becomes 5.1", Plan{Codec: CodecOpus}, "5.1(side)", 6, "5.1", ""},
+		{"5.0 side becomes 5.0", Plan{Codec: CodecOpus}, "5.0(side)", 5, "5.0", ""},
+		{"6.0 becomes 5.1", Plan{Codec: CodecOpus}, "6.0", 6, "5.1", ""},
+		{"7.0 becomes 6.1", Plan{Codec: CodecOpus}, "7.0", 7, "6.1", ""},
+		{"7.1 wide becomes 7.1", Plan{Codec: CodecOpus}, "7.1(wide)", 8, "7.1", ""},
+		{"7.1 wide-side becomes 7.1", Plan{Codec: CodecOpus}, "7.1(wide-side)", 8, "7.1", ""},
+		{"4.0 becomes quad", Plan{Codec: CodecOpus}, "4.0", 4, "quad", ""},
+		{"supported layout is untouched", Plan{Codec: CodecOpus}, "5.1", 6, "", ""},
+		{"stereo is untouched", Plan{Codec: CodecOpus}, "stereo", 2, "", ""},
+		{"unknown source layout is untouched", Plan{Codec: CodecOpus}, "", 6, "", ""},
+		{"non-opus keeps the source layout", Plan{Codec: CodecAAC}, "5.1(side)", 6, "", ""},
+		{"explicit supported layout is honoured", Plan{Codec: CodecOpus, ChannelLayout: "stereo"}, "5.1(side)", 6, "stereo", ""},
+		{"explicit unencodable layout is refused", Plan{Codec: CodecOpus, ChannelLayout: "5.1(side)"}, "5.1", 6, "", "libopus"},
+		{"no same-count opus layout", Plan{Codec: CodecOpus}, "7.1.4", 12, "", "12"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolvePlanLayout(tc.plan, tc.probed, tc.channels)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("resolvePlanLayout = %+v, want an error naming %q", got, tc.wantErr)
+				}
+				if !errors.Is(err, ErrInvalidPlan) {
+					t.Fatalf("error %v is not ErrInvalidPlan", err)
+				}
+				for _, want := range []string{tc.wantErr, "libopus"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error %q does not mention %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolvePlanLayout: %v", err)
+			}
+			if got.ChannelLayout != tc.want {
+				t.Fatalf("resolved layout = %q, want %q", got.ChannelLayout, tc.want)
+			}
+		})
+	}
+}
+
+// side51Fixture writes a 6-channel 5.1(side) FLAC track in Matroska, the shape
+// a lossless vault track has when it was extracted from a 5.1(side) source. The
+// intermediate WAV carries the channel mask ffprobe needs; FLAC stores it, so
+// the .mka probes as 5.1(side) exactly like the reproduction in #495.
+func side51Fixture(t *testing.T, dir, name, layout string, seconds int) string {
+	t.Helper()
+	wav := filepath.Join(dir, "fixture.wav")
+	out := filepath.Join(dir, name)
+	if o, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:duration=%d:sample_rate=48000", seconds),
+		"-af", "aformat=channel_layouts="+layout, "-c:a", "pcm_s16le", wav).CombinedOutput(); err != nil {
+		t.Fatalf("build fixture wav: %v: %s", err, o)
+	}
+	if o, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-i", wav, "-c:a", "flac", out).CombinedOutput(); err != nil {
+		t.Fatalf("build fixture mka: %v: %s", err, o)
+	}
+	return out
+}
+
+// TestTranscodeOpusNormalisesSideLayout is #495's acceptance: the default Opus
+// rule (codec + bitrate, no layout) must encode a real 5.1(side) track as
+// six-channel Opus 5.1 in the same one pass, leaving the input untouched.
+func TestTranscodeOpusNormalisesSideLayout(t *testing.T) {
+	requireTools(t)
+	dir := t.TempDir()
+	src := side51Fixture(t, dir, "side51.mka", "5.1(side)", 4)
+	out := filepath.Join(dir, "out.mka")
+	before := hashFile(t, src)
+
+	tr := New(Dependencies{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res, err := tr.Transcode(ctx, Request{
+		Input: src, Output: out,
+		Plan:             Plan{RuleIndex: 0, Codec: CodecOpus, BitrateBPS: 128000},
+		SourceChannels:   6,
+		SourceDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("Transcode(opus, 5.1(side)): %v", err)
+	}
+	if res.Codec != "opus" || res.Channels != 6 || res.ChannelLayout != "5.1" {
+		t.Fatalf("result = %+v, want opus 6 channels 5.1", res)
+	}
+	joined := strings.Join(res.Command, " ")
+	for _, want := range []string{"-af aformat=channel_layouts=5.1", "-c:a libopus"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("argv %v missing %q", res.Command, want)
+		}
+	}
+	if strings.Count(joined, "-i ") != 1 || strings.Count(joined, "-c:a") != 1 {
+		t.Fatalf("normalisation must stay one encode pass: %v", res.Command)
+	}
+	if after := hashFile(t, src); after != before {
+		t.Fatalf("input hash changed: %s -> %s", before, after)
+	}
+}
+
+// TestTranscodeOpusKeepsSupportedLayoutUntouched: a source already in an Opus
+// layout must produce the argv it did before #495 — no aformat filter.
+func TestTranscodeOpusKeepsSupportedLayoutUntouched(t *testing.T) {
+	requireTools(t)
+	dir := t.TempDir()
+	src := side51Fixture(t, dir, "plain51.mka", "5.1", 3)
+	out := filepath.Join(dir, "out.mka")
+
+	res, err := New(Dependencies{}).Transcode(context.Background(), Request{
+		Input: src, Output: out,
+		Plan:             Plan{RuleIndex: 0, Codec: CodecOpus, BitrateBPS: 128000},
+		SourceChannels:   6,
+		SourceDurationMS: 3000,
+	})
+	if err != nil {
+		t.Fatalf("Transcode(opus, 5.1): %v", err)
+	}
+	if strings.Contains(strings.Join(res.Command, " "), "aformat=") {
+		t.Fatalf("supported layout must not add a layout filter: %v", res.Command)
+	}
+	if res.Channels != 6 || res.ChannelLayout != "5.1" {
+		t.Fatalf("result = %+v, want 6 channels 5.1", res)
+	}
+}
+
+// TestTranscodeOpusLayoutFromProbedInput uses the fake probe to model a
+// 5.1(side) input and a >8-channel one without invoking ffprobe: the first
+// resolves to 5.1 in the argv, the second fails with a readable ErrInvalidPlan
+// instead of an ffmpeg banner.
+func TestTranscodeOpusLayoutFromProbedInput(t *testing.T) {
+	t.Run("side becomes 5.1", func(t *testing.T) {
+		tool := &fakeTool{probeMS: 6000, channels: 6, channelLayout: "5.1(side)", codec: "opus"}
+		tr := New(Dependencies{FFmpegPath: "/fake/ffmpeg", FFprobePath: "/fake/ffprobe", Run: tool.run})
+		if _, err := tr.Transcode(context.Background(), Request{
+			Input:  "/work/dub.mka",
+			Output: t.TempDir() + "/out.mka",
+			Plan:   Plan{Codec: CodecOpus, BitrateBPS: 128000},
+		}); err != nil {
+			t.Fatalf("Transcode: %v", err)
+		}
+		calls := tool.ffmpegCalls()
+		if len(calls) != 1 {
+			t.Fatalf("ffmpeg invocations = %d, want 1: %v", len(calls), calls)
+		}
+		for _, want := range []string{"aformat=channel_layouts=5.1", "-c:a libopus"} {
+			if !strings.Contains(calls[0], want) {
+				t.Fatalf("argv %q missing %q", calls[0], want)
+			}
+		}
+	})
+
+	t.Run("too many channels", func(t *testing.T) {
+		tool := &fakeTool{probeMS: 6000, channels: 12, channelLayout: "7.1.4"}
+		tr := New(Dependencies{FFmpegPath: "/fake/ffmpeg", FFprobePath: "/fake/ffprobe", Run: tool.run})
+		_, err := tr.Transcode(context.Background(), Request{
+			Input:  "/work/dub.mka",
+			Output: t.TempDir() + "/out.mka",
+			Plan:   Plan{Codec: CodecOpus, BitrateBPS: 128000},
+		})
+		if !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("Transcode = %v, want ErrInvalidPlan", err)
+		}
+		if !strings.Contains(err.Error(), "12 channels") || !strings.Contains(err.Error(), "libopus") {
+			t.Fatalf("error %q does not name libopus and the channel count", err)
+		}
+		if calls := tool.ffmpegCalls(); len(calls) != 0 {
+			t.Fatalf("an unencodable plan still invoked ffmpeg: %v", calls)
+		}
+	})
+}
+
+// TestTranscodeOpusRejectsExplicitUnencodableLayout: validation catches this at
+// save time, so the encode path must refuse it defensively, before any tool.
+func TestTranscodeOpusRejectsExplicitUnencodableLayout(t *testing.T) {
+	tool := &fakeTool{probeMS: 6000, channels: 6, channelLayout: "5.1(side)"}
+	tr := New(Dependencies{FFmpegPath: "/fake/ffmpeg", FFprobePath: "/fake/ffprobe", Run: tool.run})
+	_, err := tr.Transcode(context.Background(), Request{
+		Input:  "/work/dub.mka",
+		Output: t.TempDir() + "/out.mka",
+		Plan:   Plan{Codec: CodecOpus, ChannelLayout: "5.1(side)"},
+	})
+	if !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("Transcode = %v, want ErrInvalidPlan", err)
+	}
+	if calls := tool.ffmpegCalls(); len(calls) != 0 {
+		t.Fatalf("an unencodable explicit layout still invoked ffmpeg: %v", calls)
+	}
+}
+
 func hashFile(t *testing.T, path string) string {
 	t.Helper()
 	f, err := os.Open(path)

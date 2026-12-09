@@ -1881,6 +1881,13 @@ func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string,
 		return "", 0, fmt.Errorf("syncworker: job %d transcode (%s): %w", jobID, label, err)
 	}
 	w.logf("syncworker: job %d transcoded %s to %s (%d ch, %d bps)", jobID, label, res.Codec, res.Channels, res.BitrateBPS)
+	// libopus cannot encode layouts outside its mapping family 1, so the
+	// transcode substitutes the canonical same-count layout (5.1(side) → 5.1,
+	// #495). The stored track still says 5.1(side); say what was applied.
+	if res.ChannelLayout != "" && track.Channels != "" && !strings.EqualFold(res.ChannelLayout, track.Channels) {
+		w.logf("syncworker: job %d transcode: channel layout %s normalised to %s for %s",
+			jobID, track.Channels, res.ChannelLayout, res.Codec)
+	}
 	return res.Path, res.TrimmedMS, nil
 }
 

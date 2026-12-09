@@ -387,6 +387,14 @@ type fakeTool struct {
 	// byPath overrides the duration for one path, so a test can make the dub
 	// longer than the cut track rendered from it.
 	byPath map[string]int64
+	// channels and channelLayout describe the probed audio stream. Both are
+	// optional: channels defaults to the layout's count (2 without one) and an
+	// empty layout reports none, so existing tests keep their probe.
+	channels      int
+	channelLayout string
+	// codec is the probed codec_name; empty reports flac, what the existing
+	// tests encode to.
+	codec string
 }
 
 func (f *fakeTool) run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -398,9 +406,20 @@ func (f *fakeTool) run(_ context.Context, name string, args ...string) ([]byte, 
 				ms = override
 			}
 		}
+		channels := f.channels
+		if channels == 0 && f.channelLayout != "" {
+			channels = LayoutChannels[f.channelLayout]
+		}
+		if channels == 0 {
+			channels = 2
+		}
+		codec := f.codec
+		if codec == "" {
+			codec = "flac"
+		}
 		return []byte(fmt.Sprintf(
-			`{"streams":[{"codec_name":"flac","codec_type":"audio","channels":2,"duration":"%.3f"}],"format":{}}`,
-			float64(ms)/1000)), nil
+			`{"streams":[{"codec_name":%q,"codec_type":"audio","channels":%d,"channel_layout":%q,"duration":"%.3f"}],"format":{}}`,
+			codec, channels, f.channelLayout, float64(ms)/1000)), nil
 	}
 	// ffmpeg: the output path is the last argv element.
 	if len(args) == 0 {

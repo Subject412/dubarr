@@ -120,11 +120,15 @@ type Request struct {
 
 // Result describes a successful encode.
 type Result struct {
-	Path       string
-	Codec      string
-	Channels   int
-	BitrateBPS int
-	DurationMS int64
+	Path     string
+	Codec    string
+	Channels int
+	// ChannelLayout is the layout the output actually carries, as probed. It
+	// can differ from the request when libopus normalised a layout it cannot
+	// encode (5.1(side) → 5.1, #495); logs use it to make that visible.
+	ChannelLayout string
+	BitrateBPS    int
+	DurationMS    int64
 	// TrimmedMS is the measured amount the encode removed when Request.TrimMS
 	// was folded into it; 0 means nothing was cut (a fitting dub, a stale cut,
 	// or a segmented render).
@@ -207,6 +211,16 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 	if outChannels == 0 {
 		outChannels = src.Channels
 	}
+	// libopus rejects layouts outside its mapping family 1. Resolve the layout
+	// here, before any argv is written, so a 5.1(side) source is normalised to
+	// 5.1 inside this same single pass instead of failing at the encoder
+	// (#495). The requested channel count is unchanged, so Verify's channel
+	// check and the mux contract stay as they were.
+	resolved, err := resolvePlanLayout(plan, src.ChannelLayout, outChannels)
+	if err != nil {
+		return Result{}, err
+	}
+	plan = resolved
 
 	// The cut is stated on the output timeline, so express the input's length
 	// on that timeline before deciding whether anything overhangs: a
@@ -234,6 +248,7 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 	}
 	buildReq := req
 	buildReq.TrimMS = trimMS
+	buildReq.Plan = plan
 
 	build := BuildArgs
 	if len(req.Segments) > 0 {
@@ -293,14 +308,53 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 		}
 	}
 	return Result{
-		Path:       req.Output,
-		Codec:      got.Codec,
-		Channels:   got.Channels,
-		BitrateBPS: got.BitrateBPS,
-		DurationMS: got.DurationMS,
-		TrimmedMS:  trimmedMS,
-		Command:    append([]string{ffmpeg}, args...),
+		Path:          req.Output,
+		Codec:         got.Codec,
+		Channels:      got.Channels,
+		ChannelLayout: got.ChannelLayout,
+		BitrateBPS:    got.BitrateBPS,
+		DurationMS:    got.DurationMS,
+		TrimmedMS:     trimmedMS,
+		Command:       append([]string{ffmpeg}, args...),
 	}, nil
+}
+
+// resolvePlanLayout settles the output layout for one encode. An explicit
+// `then.channel_layout` is honoured (validateRule proves it is encodable); an
+// Opus plan with no layout substitutes the canonical same-count layout only
+// when the probed source layout is one libopus cannot encode. A supported or
+// unknown source layout leaves the plan untouched, so the argv stays
+// byte-identical for every case that worked before (#495).
+func resolvePlanLayout(p Plan, probedLayout string, channels int) (Plan, error) {
+	if p.ChannelLayout != "" {
+		// validateRule already refuses this; re-check so a plan built in code
+		// or read from a hand-edited row cannot reach the encoder.
+		if p.Codec == CodecOpus && !opusChannelLayouts[p.ChannelLayout] {
+			return p, fmt.Errorf("%w: then.channel_layout %q cannot be encoded by libopus; use one of %s",
+				ErrInvalidPlan, p.ChannelLayout, opusLayoutList)
+		}
+		return p, nil
+	}
+	if p.Codec != CodecOpus {
+		return p, nil
+	}
+	srcLayout := strings.ToLower(strings.TrimSpace(probedLayout))
+	if srcLayout == "" || opusChannelLayouts[srcLayout] {
+		return p, nil
+	}
+	count := channels
+	if count == 0 {
+		count = LayoutChannels[srcLayout]
+	}
+	layout, ok := opusLayout(count)
+	if !ok {
+		return p, fmt.Errorf(
+			"%w: libopus cannot encode the probed %q layout (%d channels) and has no layout of that size; "+
+				"set then.channels to 8 or fewer, or then.channel_layout to one of %s",
+			ErrInvalidPlan, srcLayout, count, opusLayoutList)
+	}
+	p.ChannelLayout = layout
+	return p, nil
 }
 
 // BuildArgs renders the single ffmpeg invocation. Exported so the single-pass
@@ -381,10 +435,14 @@ func streamMetadataArgs(args []string, langISO3, langISO2, title string) []strin
 
 // StreamInfo is the subset of ffprobe output verification needs.
 type StreamInfo struct {
-	Codec      string
-	Channels   int
-	BitrateBPS int
-	DurationMS int64
+	Codec    string
+	Channels int
+	// ChannelLayout is the ffprobe channel_layout name ("5.1(side)"), empty
+	// when the container states none. It drives the libopus normalisation in
+	// [resolvePlanLayout] and is reported back in Result.
+	ChannelLayout string
+	BitrateBPS    int
+	DurationMS    int64
 }
 
 // Expect is the contract an encoded stream must satisfy.
@@ -424,11 +482,12 @@ func Verify(got StreamInfo, want Expect) error {
 // probeStreamDoc is the ffprobe JSON subset used for verification.
 type probeStreamDoc struct {
 	Streams []struct {
-		CodecName string `json:"codec_name"`
-		CodecType string `json:"codec_type"`
-		Channels  int    `json:"channels"`
-		BitRate   string `json:"bit_rate"`
-		Duration  string `json:"duration"`
+		CodecName     string `json:"codec_name"`
+		CodecType     string `json:"codec_type"`
+		Channels      int    `json:"channels"`
+		ChannelLayout string `json:"channel_layout"`
+		BitRate       string `json:"bit_rate"`
+		Duration      string `json:"duration"`
 	} `json:"streams"`
 	Format struct {
 		Duration string `json:"duration"`
@@ -440,7 +499,7 @@ func (t *Transcoder) probe(ctx context.Context, bin, path string) (StreamInfo, e
 	ctx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
 	out, err := t.run(ctx, bin, "-v", "error",
-		"-show_entries", "stream=codec_name,codec_type,channels,bit_rate,duration:format=duration,bit_rate",
+		"-show_entries", "stream=codec_name,codec_type,channels,channel_layout,bit_rate,duration:format=duration,bit_rate",
 		"-of", "json", path)
 	if err != nil {
 		return StreamInfo{}, fmt.Errorf("%v: %s", err, firstLine(out))
@@ -456,6 +515,7 @@ func (t *Transcoder) probe(ctx context.Context, bin, path string) (StreamInfo, e
 		}
 		info.Codec = s.CodecName
 		info.Channels = s.Channels
+		info.ChannelLayout = strings.ToLower(strings.TrimSpace(s.ChannelLayout))
 		info.BitrateBPS = parseInt(s.BitRate)
 		info.DurationMS = int64(parseFloat(s.Duration) * 1000)
 		break

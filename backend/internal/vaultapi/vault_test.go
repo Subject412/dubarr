@@ -913,6 +913,29 @@ func TestListVaultReportsMissingFiles(t *testing.T) {
 	}
 }
 
+// TestVaultFileStatTreatsASymlinkAsMissing pins the Lstat rule: a symlink at
+// the stored path resolves under os.Stat but is not an archived track, and
+// Organise's Lstat already refuses it. The listing must report the same thing,
+// while a real regular file keeps its size.
+func TestVaultFileStatTreatsASymlinkAsMissing(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.mka")
+	if err := os.WriteFile(target, []byte("bytes"), 0o444); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	link := filepath.Join(dir, "link.mka")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if size, known, missing := vaultFileStat(target); missing || !known || size != int64(len("bytes")) {
+		t.Errorf("regular file = (size %d, known %t, missing %t), want its bytes", size, known, missing)
+	}
+	if size, known, missing := vaultFileStat(link); !missing || known || size != 0 {
+		t.Errorf("symlink = (size %d, known %t, missing %t), want missing", size, known, missing)
+	}
+}
+
 // TestVaultSetsReportMissingFiles pins #512's set half: /api/vault/sets flags a
 // member whose file is gone, and /api/vault/sets/anomalies lists it together
 // with a lost legacy row, without inventing a recorded conflict.

@@ -672,6 +672,30 @@ func TestPreviewReportsAVanishedUnchangedFile(t *testing.T) {
 	}
 }
 
+// TestPreviewMissingFileKeepsTheActionableReason pins that the missing-file
+// proof never hides the reason the operator can act on: a row with no arr
+// target whose file is also gone still reports no_arr_target, not missing_file.
+func TestPreviewMissingFileKeepsTheActionableReason(t *testing.T) {
+	h := newOrganiseHarness(t)
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	trackID, source := h.track(movieID, folder, "legacy.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	if err := os.Remove(source); err != nil {
+		t.Fatalf("remove %s: %v", source, err)
+	}
+
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s", status, body)
+	}
+	row := plan.Files[0]
+	if row.TrackID != trackID || row.Reason != reasonNoArrTarget {
+		t.Fatalf("row = %+v, want %q for a track with no arr target", row, reasonNoArrTarget)
+	}
+	if plan.Impact.Missing != 0 {
+		t.Fatalf("impact = %+v, want 0: the row reports no_arr_target, not missing_file", plan.Impact)
+	}
+}
+
 // TestPreviewMissingFileDoesNotBlockTheRestOfThePlan pins that a vanished file
 // is reported without withholding a plan id from the rows that can still move.
 func TestPreviewMissingFileDoesNotBlockTheRestOfThePlan(t *testing.T) {

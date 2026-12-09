@@ -1477,6 +1477,38 @@ func TestApproveRefusesMissingReuseVaultFile(t *testing.T) {
 	}
 }
 
+// TestVaultFileMissingDoesNotGuessWithoutAVaultDir pins that a relative stored
+// path with no configured vault_dir is not stat'ed against the process working
+// directory: Dubarr must not claim a loss it cannot prove. A vanished track row
+// gets its own sentence instead of an empty-path "file missing".
+func TestVaultFileMissingDoesNotGuessWithoutAVaultDir(t *testing.T) {
+	h := newHarness(t)
+	vault := h.seedVaultMovie(t, "Relative", 2026, "pl")
+	if _, err := h.db.Exec(
+		`UPDATE audio_tracks SET file_path = 'relative/absent.pl.mka' WHERE id = ?`,
+		vault["pl"]); err != nil {
+		t.Fatalf("write relative file_path: %v", err)
+	}
+	ctx := context.Background()
+
+	stored, missing, err := h.svc.vaultFileMissing(ctx, "", vault["pl"])
+	if err != nil {
+		t.Fatalf("vaultFileMissing = %v", err)
+	}
+	if missing || stored != "relative/absent.pl.mka" {
+		t.Fatalf("relative row with no vault_dir = (%q, missing=%v), want it left unproven", stored, missing)
+	}
+
+	_, missing, err = h.svc.vaultFileMissing(ctx, "", 999999)
+	var refusal *approveRefusal
+	if !errors.As(err, &refusal) || missing {
+		t.Fatalf("vanished row = (missing=%v, err=%v), want the named gone refusal", missing, err)
+	}
+	if !strings.Contains(refusal.message, "gone") {
+		t.Errorf("refusal = %q, want it to say the track is gone", refusal.message)
+	}
+}
+
 // TestApproveGateRefusesMissingReuseVaultFile proves the auto-accept path cannot
 // consume the row either: the gate calls the same approval core with its own
 // options, and the file guard is inside that core, so no status write happens.

@@ -74,8 +74,8 @@ type arrMetadataSource interface {
 //	202 {"accepted": true, "reread": "ok"}
 //	202 {"accepted": true, "reread": "failed", "reread_error": "..."}
 //	400 the {id} is not a positive integer
-//	404 the id names no cache row
-//	409 code "not_configured"   no secret store, no enabled instance, no key
+//	404 the id names no cache row (a removed instance's rows are not served)
+//	409 code "not_configured"   no secret store, no key
 //	502 code "rescan_failed"    arr refused the command or could not be reached
 func (s *Service) handleRescan(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
@@ -143,8 +143,9 @@ func (s *Service) handleRescan(w http.ResponseWriter, r *http.Request) {
 //
 //	202 {"accepted": true, "reread": "ok"}
 //	202 {"accepted": true, "reread": "failed", "reread_error": "..."}
-//	404 the id names no cached Sonarr series
-//	409 code "not_configured"   no secret store, no enabled instance, no key
+//	404 the id names no cached Sonarr series (a removed instance's series is
+//	    not served either)
+//	409 code "not_configured"   no secret store, no key
 //	502 code "rescan_failed"    Sonarr refused the command or could not be reached
 func (s *Service) handleSeriesRescan(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {

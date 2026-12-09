@@ -381,8 +381,10 @@ func vaultFolder(path string) string {
 
 // vaultFileStat is the one stat a listing row gets: it reports the archived
 // file's size and whether the file is provably missing from disk. missing is
-// true only when the resolved path was checked and os.Stat found no file
-// (fs.ErrNotExist) or found something that is not a regular file. An empty or
+// true only when the resolved path was checked and os.Lstat found no file
+// (fs.ErrNotExist) or found something that is not a regular file — including a
+// symlink, which is why this uses Lstat and not Stat, matching Organise's
+// classification of the same stored path. An empty or
 // unresolvable path (a relative row with no configured vault_dir, or an escape)
 // and a stat that failed for another reason (permission, I/O) are not a proven
 // loss: missing stays false and the size stays unknown. 0 is not the size of an
@@ -391,7 +393,7 @@ func vaultFileStat(path string) (size int64, sizeKnown bool, missing bool) {
 	if path == "" {
 		return 0, false, false
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return 0, false, errors.Is(err, fs.ErrNotExist)
 	}

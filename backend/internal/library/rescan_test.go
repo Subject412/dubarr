@@ -1041,20 +1041,21 @@ func TestLibraryRescanSeriesUnknownIsNotFound(t *testing.T) {
 	}
 }
 
-// TestLibraryRescanSeriesNotConfiguredIsConflict covers the series that exists
-// but cannot be rescanned: a disabled instance, and an API with no secret store.
-func TestLibraryRescanSeriesNotConfiguredIsConflict(t *testing.T) {
-	t.Run("disabled instance", func(t *testing.T) {
+// TestLibraryRescanSeriesRefusals covers a series that cannot be rescanned: a
+// removed instance's series is no longer served (404, like the hierarchy
+// reads), and an API with no secret store is 409.
+func TestLibraryRescanSeriesRefusals(t *testing.T) {
+	t.Run("removed instance", func(t *testing.T) {
 		env := newRescanEnv(t, true)
 		instanceID := env.instance("sonarr", "http://sonarr.invalid", "key", false)
 		env.episodeRow(instanceID, 3, 42, "The Expanse", "Dulcinea")
 
 		rec := env.post("/api/library/series/3/rescan")
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("disabled instance = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("removed instance = %d, want 404 (body %s)", rec.Code, rec.Body.String())
 		}
-		if body := decodeRescan(t, rec); body.Code != "not_configured" {
-			t.Errorf("code = %q, want not_configured", body.Code)
+		if body := decodeRescan(t, rec); body.Code != "not_found" {
+			t.Errorf("code = %q, want not_found", body.Code)
 		}
 	})
 

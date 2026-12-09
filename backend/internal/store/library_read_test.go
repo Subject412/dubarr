@@ -504,8 +504,6 @@ func TestLibraryMediaCountsMatchTheListTotals(t *testing.T) {
 	}
 }
 
-// TestListLibraryRejectsUnknownKindAndEligibility keeps bad filter values a
-// typed error instead of a silently empty page.
 // TestDisabledInstanceLeavesTheLibraryReads pins #511: a removed arr connection
 // leaves its arr_library_cache rows as provenance, but they must not be served.
 // The page, its total and a by-id read all drop the disabled instance's rows,
@@ -569,6 +567,8 @@ func TestDisabledInstanceLeavesTheLibraryReads(t *testing.T) {
 	}
 }
 
+// TestListLibraryRejectsUnknownKindAndEligibility keeps bad filter values a
+// typed error instead of a silently empty page.
 func TestListLibraryRejectsUnknownKindAndEligibility(t *testing.T) {
 	s, ctx, _, _ := libraryReadFixture(t)
 

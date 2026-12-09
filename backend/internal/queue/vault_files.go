@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -25,10 +26,17 @@ func (s *Service) vaultFileMissing(ctx context.Context, vaultDir string, trackID
 		return "", false, fmt.Errorf("queue: read vault track %d: %w", trackID, err)
 	}
 	if !found {
-		// The row the decision named is gone, so no file can back the reuse.
-		return "", true, nil
+		// The row the decision named is gone. That is not a missing file with
+		// an empty path: the track itself cannot back the reuse any more.
+		return "", false, approveConflictf("the vault track is gone; refresh the vault")
 	}
 	stored := strings.TrimSpace(track.FilePath)
+	if !filepath.IsAbs(stored) && vaultDir == "" {
+		// A relative row with no configured vault_dir cannot be resolved: stat
+		// would read the process working directory and claim a loss Dubarr
+		// cannot prove. The upgrade preview names the same settings gap.
+		return stored, false, nil
+	}
 	info, statErr := os.Stat(resolveVaultTrackPath(vaultDir, stored))
 	switch {
 	case statErr == nil:

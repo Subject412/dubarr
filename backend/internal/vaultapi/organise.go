@@ -713,24 +713,16 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 			source:        filepath.Clean(source),
 			displaySource: displaySource,
 		}
-		// Read the bytes before deciding where they belong. A row whose file is
-		// gone has no placement to classify: it is reported as missing and
-		// never offered as a move, counted unchanged, or given a destination.
-		// An empty stored path has nothing to stat and falls through; a
-		// permission error is not a proven loss and also falls through,
-		// leaving the existing source_missing refusal to apply.
+		// Read the bytes once. An empty stored path has nothing to stat; a
+		// permission error is not a proven loss. A symlink or a directory at
+		// the stored path is not an archived track, so it counts as missing —
+		// the same rule Organise's preflight applies.
+		missingFile := false
 		if row.FilePath != "" {
 			info, statErr := os.Lstat(f.source)
 			switch {
 			case errors.Is(statErr, os.ErrNotExist), statErr == nil && !info.Mode().IsRegular():
-				// A symlink or a directory at the stored path is not an
-				// archived track, so it is missing in the same sense.
-				f.skip = true
-				f.reason = reasonMissingFile
-				f.changed = false
-				f.rewrite = false
-				plan.files = append(plan.files, f)
-				continue
+				missingFile = true
 			case statErr == nil:
 				// One stat per row feeds both the missing proof and the
 				// size/mtime the plan hash covers.
@@ -738,6 +730,9 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 				f.mtimeNS = info.ModTime().UnixNano()
 			}
 		}
+		// The actionable refusal wins over the missing proof: a row with no
+		// arr target, outside the roots, or an invalid name keeps the reason
+		// the operator can act on, even when its file is also gone.
 		switch {
 		case rerr != nil:
 			return nil, &organiseFailure{
@@ -749,6 +744,14 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 		case failure != vaultpath.FailureNone:
 			f.skip = true
 			f.reason = string(failure)
+		case missingFile:
+			// A row whose file is gone has no placement to classify: it is
+			// reported as missing and never offered as a move, counted
+			// unchanged, or given a destination.
+			f.skip = true
+			f.reason = reasonMissingFile
+			f.changed = false
+			f.rewrite = false
 		default:
 			f.projectedFolder = projected.Folder
 			f.titleFolder = projected.TitleFolder

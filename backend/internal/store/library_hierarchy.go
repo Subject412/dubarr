@@ -272,7 +272,7 @@ func (s *Store) MovieByID(ctx context.Context, id int64) (MovieRow, error) {
 		return MovieRow{}, ErrLibraryItemNotFound
 	}
 	row, err := hierarchyMovieScan(s.DB.QueryRowContext(ctx,
-		hierarchyMovieColumns+` WHERE c.id = ? AND c.media_type = 'movie'`, id).Scan)
+		hierarchyMovieColumns+` WHERE c.id = ? AND c.media_type = 'movie' AND `+hierarchyInstanceEnabled, id).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MovieRow{}, fmt.Errorf("%w: %d", ErrLibraryItemNotFound, id)
 	}
@@ -386,6 +386,7 @@ func (s *Store) SeriesByID(ctx context.Context, seriesID int64, f HierarchyFilte
 	}
 	row, err := hierarchySeriesScan(s.DB.QueryRowContext(ctx,
 		hierarchySeriesAggregate(f)+` WHERE c.media_type = 'episode' AND c.series_id = ?
+		 AND `+hierarchyInstanceEnabled+`
 		 GROUP BY c.series_id`, seriesID).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SeriesRow{}, false, nil
@@ -423,6 +424,7 @@ func (s *Store) SeasonsForSeries(ctx context.Context, seriesID int64, f Hierarch
 		   FROM arr_library_cache c
 		  WHERE c.media_type = 'episode' AND c.series_id = ?
 		    AND c.season_number IS NOT NULL
+		    AND `+hierarchyInstanceEnabled+`
 		  GROUP BY c.season_number`+having+`
 		  ORDER BY c.season_number`, seriesID)
 	if err != nil {
@@ -464,7 +466,7 @@ func (s *Store) EpisodesForSeasonPage(ctx context.Context, seriesID int64, seaso
 }
 
 func (s *Store) episodesForSeason(ctx context.Context, seriesID int64, season int, f HierarchyFilter, limit, offset int) ([]EpisodeRow, error) {
-	clauses := []string{"c.media_type = 'episode'", "c.series_id = ?", "c.season_number = ?"}
+	clauses := []string{"c.media_type = 'episode'", "c.series_id = ?", "c.season_number = ?", hierarchyInstanceEnabled}
 	args := []any{seriesID, season}
 	if !f.IncludeUnmonitored {
 		clauses = append(clauses, "c.monitored = 1")
@@ -507,7 +509,7 @@ func (s *Store) episodesForSeason(ctx context.Context, seriesID int64, season in
 // report the real total even when the cap shortens the payload. It counts the
 // episodes the filter lists: monitored only while hiding unmonitored ones.
 func (s *Store) SeasonEpisodeCount(ctx context.Context, seriesID int64, season int, f HierarchyFilter) (int64, error) {
-	where := `c.media_type = 'episode' AND c.series_id = ? AND c.season_number = ?`
+	where := `c.media_type = 'episode' AND c.series_id = ? AND c.season_number = ? AND ` + hierarchyInstanceEnabled
 	args := []any{seriesID, season}
 	if !f.IncludeUnmonitored {
 		where += ` AND c.monitored = 1`

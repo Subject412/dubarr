@@ -857,10 +857,10 @@ export function SettingsPage() {
                   <NumberField
                     label="Max offset"
                     unit="s"
-                    min={0}
+                    min={1}
                     max={3600}
-                    hint="0–3600 s."
-                    boundsMessage="Max offset must be between 0 and 3600 seconds."
+                    hint="1–3600 s."
+                    boundsMessage="Max offset must be between 1 and 3600 seconds."
                     value={draft.max_offset_sec}
                     onChange={(max_offset_sec) => update({ max_offset_sec })}
                     help={settingsHelp('sync.defaults', 'max_offset_sec')}

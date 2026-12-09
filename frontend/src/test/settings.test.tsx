@@ -2509,12 +2509,12 @@ describe('units beside numeric inputs (#354)', () => {
 
     const sync = card('sync.defaults')
     const maxOffset = within(sync).getByLabelText('Max offset (s)')
-    expect(maxOffset).toHaveAttribute('min', '0')
+    expect(maxOffset).toHaveAttribute('min', '1')
     expect(maxOffset).toHaveAttribute('max', '3600')
     expect(unitOf(maxOffset)).toBe('s')
     // The visible label is shortened; only the accessible name carries the unit.
     expect(screen.getByText('Max offset', { selector: 'label' })).toBeInTheDocument()
-    expect(within(sync).getByText('0–3600 s.')).toBeInTheDocument()
+    expect(within(sync).getByText('1–3600 s.')).toBeInTheDocument()
 
     const window = within(sync).getByLabelText('Checkpoint window (s)')
     expect(window).toHaveAttribute('min', '1')
@@ -2563,11 +2563,13 @@ describe('units beside numeric inputs (#354)', () => {
 
     const sync = card('sync.defaults')
     const maxOffset = within(sync).getByLabelText('Max offset (s)')
+    expect(maxOffset).toHaveAttribute('min', '1')
+    expect(within(sync).getByText('1–3600 s.')).toBeInTheDocument()
     await user.clear(maxOffset)
     await user.type(maxOffset, '4000')
 
     expect(await within(sync).findByRole('alert')).toHaveTextContent(
-      'Max offset must be between 0 and 3600 seconds.',
+      'Max offset must be between 1 and 3600 seconds.',
     )
     // The refused entry stays visible; the draft keeps the last value it accepted.
     expect(maxOffset).toHaveValue(4000)
@@ -2580,5 +2582,23 @@ describe('units beside numeric inputs (#354)', () => {
       settings: Record<string, Record<string, unknown>>
     }
     expect(body.settings['sync.defaults'].max_offset_sec).toBe(400)
+  })
+
+  it('refuses 0 in Max offset, which is no longer a bound', async () => {
+    const user = userEvent.setup()
+    mockUnitsFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+    const sync = card('sync.defaults')
+    const maxOffset = within(sync).getByLabelText('Max offset (s)')
+    await user.clear(maxOffset)
+    await user.type(maxOffset, '0')
+
+    expect(await within(sync).findByRole('alert')).toHaveTextContent(
+      'Max offset must be between 1 and 3600 seconds.',
+    )
+    // The typed value stays visible; the draft keeps the last valid one.
+    expect(maxOffset).toHaveValue(0)
   })
 })

@@ -247,7 +247,13 @@ func (t *TargetTagFilter) UnmarshalJSON(data []byte) error {
 
 // SyncDefaults bounds the automatic offset search and sampling windows.
 type SyncDefaults struct {
-	MaxOffsetSec           int   `json:"max_offset_sec"`
+	// MaxOffsetSec is the accepted |offset| bound in seconds, 1..3600: the
+	// analyser searches a positive bound, so 0 is refused rather than read as
+	// "no limit".
+	MaxOffsetSec int `json:"max_offset_sec"`
+	// CheckpointPositionsPct is validated by analyze.ValidateCheckpointPositions
+	// — distinct positions in 1..99, at least two — the same function the job
+	// itself validates with.
 	CheckpointPositionsPct []int `json:"checkpoint_positions_pct"`
 	CheckpointWindowSec    int   `json:"checkpoint_window_sec"`
 	PreviewPositionsPct    []int `json:"preview_positions_pct"`
@@ -2163,13 +2169,21 @@ func validateVaultNaming(p *VaultNaming) error {
 }
 
 func validateSync(p *SyncDefaults) error {
-	if p.MaxOffsetSec < 0 || p.MaxOffsetSec > 3600 {
-		return errors.New("max_offset_sec must be 0..3600")
+	if p.MaxOffsetSec < 1 || p.MaxOffsetSec > 3600 {
+		return errors.New("max_offset_sec must be 1..3600")
 	}
-	if len(p.CheckpointPositionsPct) == 0 || len(p.PreviewPositionsPct) == 0 {
-		return errors.New("checkpoint and preview positions must not be empty")
+	// The checkpoint list is the analyser's domain, not a second opinion:
+	// settings accepts exactly what analyze.Config.validate accepts, so a
+	// save can never store a list that fails the job that reads it.
+	if err := analyze.ValidateCheckpointPositions(p.CheckpointPositionsPct); err != nil {
+		return fmt.Errorf("checkpoint_positions_pct: %w", err)
 	}
-	for _, pos := range append(append([]int{}, p.CheckpointPositionsPct...), p.PreviewPositionsPct...) {
+	// Preview positions are a different policy (the Sync Studio slices): they
+	// stay 0..100 and only need to be non-empty.
+	if len(p.PreviewPositionsPct) == 0 {
+		return errors.New("preview positions must not be empty")
+	}
+	for _, pos := range p.PreviewPositionsPct {
 		if pos < 0 || pos > 100 {
 			return fmt.Errorf("position %d must be 0..100", pos)
 		}

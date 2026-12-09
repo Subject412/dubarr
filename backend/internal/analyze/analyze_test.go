@@ -354,12 +354,53 @@ func TestAnalyzeEngineError(t *testing.T) {
 	}
 }
 
+// TestValidateCheckpointPositions is the one checkpoint domain both the
+// analyser and settings use: distinct positions in 1..99, at least two of them.
+// A one-point list has no x-variance, so its slope and r² mean nothing.
+func TestValidateCheckpointPositions(t *testing.T) {
+	cases := []struct {
+		name      string
+		positions []int
+		wantErr   string
+	}{
+		{"empty", []int{}, "empty"},
+		{"single point", []int{50}, "50"},
+		{"zero", []int{0, 50}, "0"},
+		{"hundred", []int{50, 100}, "100"},
+		{"negative", []int{-5, 50}, "-5"},
+		{"duplicate", []int{10, 10}, "10"},
+		{"duplicate later", []int{10, 10, 25}, "10"},
+		{"two in range", []int{1, 99}, ""},
+		{"three in range", []int{15, 50, 85}, ""},
+		{"shipped default", DefaultCheckpointPositionsPct, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCheckpointPositions(tc.positions)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheckpointPositions(%v) = %v, want nil", tc.positions, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ValidateCheckpointPositions(%v) = nil, want error naming %s", tc.positions, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheckpointPositions(%v) = %q, want message naming %s", tc.positions, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	cases := []Config{
-		{CheckpointPositionsPct: []int{0}, CheckpointWindowSec: 150, MaxOffsetSec: 180},
-		{CheckpointPositionsPct: []int{101}, CheckpointWindowSec: 150, MaxOffsetSec: 180},
-		{CheckpointPositionsPct: []int{10}, CheckpointWindowSec: 0, MaxOffsetSec: 180},
-		{CheckpointPositionsPct: []int{10}, CheckpointWindowSec: 150, MaxOffsetSec: 0},
+		{CheckpointPositionsPct: []int{0, 50}, CheckpointWindowSec: 150, MaxOffsetSec: 180},
+		{CheckpointPositionsPct: []int{101, 50}, CheckpointWindowSec: 150, MaxOffsetSec: 180},
+		{CheckpointPositionsPct: []int{10, 10}, CheckpointWindowSec: 150, MaxOffsetSec: 180},
+		{CheckpointPositionsPct: []int{10}, CheckpointWindowSec: 150, MaxOffsetSec: 180},
+		{CheckpointPositionsPct: []int{10, 50}, CheckpointWindowSec: 0, MaxOffsetSec: 180},
+		{CheckpointPositionsPct: []int{10, 50}, CheckpointWindowSec: 150, MaxOffsetSec: 0},
 	}
 	for i, c := range cases {
 		if err := c.validate(); err == nil {

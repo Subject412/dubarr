@@ -126,6 +126,99 @@ func TestSeedDefaults(t *testing.T) {
 	}
 }
 
+// TestSyncDefaultsCheckpointPositions pins the analyser's domain at the settings
+// seam and asserts the two owners agree: every list validateSync accepts must
+// pass analyze.ValidateCheckpointPositions, so a settings-accepted list can
+// never fail a job later (#515, #510).
+func TestSyncDefaultsCheckpointPositions(t *testing.T) {
+	base := Defaults("/data")[KeySyncDefaults].(SyncDefaults)
+
+	cases := []struct {
+		name      string
+		positions []int
+		wantErr   string
+	}{
+		{"shipped default", base.CheckpointPositionsPct, ""},
+		{"two in range", []int{1, 99}, ""},
+		{"three in range", []int{15, 50, 85}, ""},
+		{"empty", []int{}, "checkpoint_positions_pct"},
+		{"single point", []int{50}, "checkpoint_positions_pct"},
+		{"zero", []int{0, 50}, "checkpoint_positions_pct"},
+		{"hundred", []int{50, 100}, "checkpoint_positions_pct"},
+		{"duplicate", []int{10, 10}, "checkpoint_positions_pct"},
+		{"duplicate later", []int{10, 10, 25}, "checkpoint_positions_pct"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := base
+			sd.CheckpointPositionsPct = tc.positions
+			err := validateSync(&sd)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateSync(%v) = %v, want nil", tc.positions, err)
+				}
+				// Cross-seam: settings accepted it, so the analyser must too.
+				if err := analyze.ValidateCheckpointPositions(sd.CheckpointPositionsPct); err != nil {
+					t.Fatalf("settings accepted %v but analyze rejects it: %v", tc.positions, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validateSync(%v) = nil, want error naming %s", tc.positions, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateSync(%v) = %q, want message naming %s", tc.positions, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestSyncDefaultsMaxOffsetBounds closes 0 as a silent "use the compiled 180"
+// (#515): the engine takes a positive bound, so the setting is 1..3600.
+func TestSyncDefaultsMaxOffsetBounds(t *testing.T) {
+	base := Defaults("/data")[KeySyncDefaults].(SyncDefaults)
+	for _, sec := range []int{0, -1, 3601} {
+		sd := base
+		sd.MaxOffsetSec = sec
+		err := validateSync(&sd)
+		if err == nil {
+			t.Errorf("validateSync accepted max_offset_sec=%d", sec)
+			continue
+		}
+		if !strings.Contains(err.Error(), "max_offset_sec must be 1..3600") {
+			t.Errorf("validateSync(max_offset_sec=%d) = %q, want the 1..3600 message", sec, err)
+		}
+	}
+	for _, sec := range []int{1, 180, 3600} {
+		sd := base
+		sd.MaxOffsetSec = sec
+		if err := validateSync(&sd); err != nil {
+			t.Errorf("validateSync rejected max_offset_sec=%d: %v", sec, err)
+		}
+	}
+}
+
+// TestSyncDefaultsPreviewPositionsKeepTheirDomain pins that the checkpoint rule
+// did not leak into the preview list: preview positions stay 0..100 and only
+// need to be non-empty.
+func TestSyncDefaultsPreviewPositionsKeepTheirDomain(t *testing.T) {
+	base := Defaults("/data")[KeySyncDefaults].(SyncDefaults)
+	for _, positions := range [][]int{{0}, {50}, {0, 100}} {
+		sd := base
+		sd.PreviewPositionsPct = positions
+		if err := validateSync(&sd); err != nil {
+			t.Errorf("validateSync rejected preview positions %v: %v", positions, err)
+		}
+	}
+	for _, positions := range [][]int{{}, {101}} {
+		sd := base
+		sd.PreviewPositionsPct = positions
+		if err := validateSync(&sd); err == nil {
+			t.Errorf("validateSync accepted preview positions %v", positions)
+		}
+	}
+}
+
 // TestArrProductOptionsDefaultsHideAndPoll pins the shipped shape of the two
 // per-product sections (ADR: one product, one card): each product polls every
 // 300 s and hides unmonitored items by default, and the retired shared
@@ -1142,7 +1235,7 @@ func TestSetRejectsWhitespaceKeys(t *testing.T) {
 	if err := s.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	payload := json.RawMessage(`{"max_offset_sec":240,"checkpoint_positions_pct":[10],"checkpoint_window_sec":150,"preview_positions_pct":[10],"preview_window_sec":60}`)
+	payload := json.RawMessage(`{"max_offset_sec":240,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10],"preview_window_sec":60}`)
 	for _, key := range []string{" " + KeySyncDefaults, KeySyncDefaults + " ", "	" + KeySyncDefaults + "\n", ""} {
 		if err := s.Set(ctx, key, payload); err == nil {
 			t.Errorf("Set(%q) accepted a key with surrounding whitespace", key)

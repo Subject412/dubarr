@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1328,6 +1329,81 @@ func TestSettingsServesParallelCheckpoints(t *testing.T) {
 	}
 	if got := served().ParallelCheckpoints; got != 4 {
 		t.Errorf("a rejected write changed parallel_checkpoints to %d", got)
+	}
+}
+
+// A checkpoint list or max offset the analyser would refuse cannot be stored:
+// the save is a 400 naming the field and the stored row keeps what it held
+// (#515, #510). The list here is one the settings validator accepts and
+// analyze.Config.validate does not, which is the drift this closes.
+func TestSettingsPutRejectsUnanalysableSyncDefaults(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	served := func() settings.SyncDefaults {
+		t.Helper()
+		env := h.getSettings()
+		raw, ok := env.Settings[settings.KeySyncDefaults]
+		if !ok {
+			t.Fatal("GET /api/settings dropped sync.defaults")
+		}
+		var sd settings.SyncDefaults
+		if err := json.Unmarshal(raw, &sd); err != nil {
+			t.Fatalf("decode sync.defaults: %v (%s)", err, raw)
+		}
+		return sd
+	}
+	section := func() map[string]any {
+		return map[string]any{
+			"max_offset_sec":           180,
+			"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
+			"checkpoint_window_sec":    150,
+			"preview_positions_pct":    []int{10, 25, 50, 75, 90},
+			"preview_window_sec":       60,
+			"parallel_checkpoints":     2,
+		}
+	}
+
+	before := served()
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"single checkpoint", func(s map[string]any) { s["checkpoint_positions_pct"] = []int{50} }, "checkpoint_positions_pct"},
+		{"duplicate checkpoint", func(s map[string]any) { s["checkpoint_positions_pct"] = []int{10, 10, 25} }, "checkpoint_positions_pct"},
+		{"checkpoint out of range", func(s map[string]any) { s["checkpoint_positions_pct"] = []int{0, 50} }, "checkpoint_positions_pct"},
+		{"zero max offset", func(s map[string]any) { s["max_offset_sec"] = 0 }, "max_offset_sec must be 1..3600"},
+		{"max offset above bound", func(s map[string]any) { s["max_offset_sec"] = 3601 }, "max_offset_sec must be 1..3600"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := section()
+			tc.mutate(body)
+			code, out := h.do(http.MethodPut, "/api/settings", map[string]any{
+				"settings": map[string]any{settings.KeySyncDefaults: body},
+			})
+			if code != http.StatusBadRequest {
+				t.Fatalf("PUT /api/settings = %d: %s", code, out)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("PUT body %s does not carry %q", out, tc.want)
+			}
+			after := served()
+			if after.MaxOffsetSec != before.MaxOffsetSec ||
+				!reflect.DeepEqual(after.CheckpointPositionsPct, before.CheckpointPositionsPct) {
+				t.Errorf("a rejected write changed sync.defaults: %+v", after)
+			}
+		})
+	}
+
+	// The shipped section itself must still save: the narrowing may not refuse
+	// the defaults it was written around.
+	code, out := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeySyncDefaults: section()},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT of the shipped sync.defaults = %d: %s", code, out)
 	}
 }
 

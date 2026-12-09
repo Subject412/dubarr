@@ -1876,6 +1876,22 @@ func validateStorage(p *StoragePaths) error {
 			return err
 		}
 	}
+	// #513: the scanner reads watch_dir, so a separate-mode mux that writes
+	// into it re-ingests dubarr's own output as a fresh source. The mux worker
+	// repeats both checks on the EvalSymlinks-resolved paths; this lexical
+	// comparison catches the obvious misconfiguration at save time.
+	if p.WatchDir != "" && p.OutputDir != "" {
+		if pathWithin(filepath.Clean(p.WatchDir), filepath.Clean(p.OutputDir)) {
+			return errors.New("storage.paths.output_dir must not be the watch folder or inside it (storage.paths.watch_dir)")
+		}
+	}
+	// The temp folder is the same hazard: staged copies under watch_dir become
+	// import candidates mid-job.
+	if p.WatchDir != "" && p.WorkDir != "" {
+		if pathWithin(filepath.Clean(p.WatchDir), filepath.Clean(p.WorkDir)) {
+			return errors.New("storage.paths.work_dir must not be the watch folder or inside it (storage.paths.watch_dir)")
+		}
+	}
 	return nil
 }
 

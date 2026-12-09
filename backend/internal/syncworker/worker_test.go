@@ -889,6 +889,55 @@ func TestProcessOnceSeparateModeRejectsVaultOutputDir(t *testing.T) {
 	}
 }
 
+// TestProcessOnceSeparateModeRejectsWatchOutputDir is the worker-side #513
+// guard: a settings row edited straight in SQLite cannot make the muxer write
+// inside the watch tree, where the scanner would re-ingest dubarr's own output
+// as a new source. Settings refuses this lexically on save; this is the
+// canonical (EvalSymlinks) repeat at mux time.
+func TestProcessOnceSeparateModeRejectsWatchOutputDir(t *testing.T) {
+	r := newRig(t)
+	setStoragePaths(t, r.settings, settings.StoragePaths{
+		WorkDir: r.workDir, VaultDir: filepath.Join(t.TempDir(), "vault"), OutputDir: "",
+	})
+	// Bypass settings.Set so the worker's own guard is what rejects the row,
+	// mimicking a settings row edited directly in SQLite.
+	watchDir := t.TempDir()
+	outDir := filepath.Join(watchDir, "deliver")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	raw, err := json.Marshal(settings.StoragePaths{
+		WatchDir: watchDir, WorkDir: r.workDir,
+		VaultDir: filepath.Join(t.TempDir(), "vault"), OutputDir: outDir,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := r.store.DB.Exec(
+		`UPDATE settings SET value = ? WHERE key = ?`, string(raw), settings.KeyStoragePaths,
+	); err != nil {
+		t.Fatalf("write storage.paths row: %v", err)
+	}
+	setMuxOptions(t, r.settings, settings.MuxOptions{
+		OutputMode:  settings.MuxOutputSeparate,
+		ProcessMode: settings.MuxProcessAutomatic,
+	})
+
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+	mx := &fakeMuxer{}
+	w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+
+	processPass(t, w)
+	if len(mx.jobs) != 0 {
+		t.Fatalf("Mux ran with an output dir inside the watch tree: %+v", mx.jobs)
+	}
+	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
+	if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "watch") {
+		t.Errorf("status/message = %q/%q, want failed mentioning the watch folder", rec.Status, rec.ErrorMessage)
+	}
+}
+
 // TestProcessOnceSeparateModeRequiresExistingOutputDir fails before mux when
 // the configured directory is missing or unset.
 func TestProcessOnceSeparateModeRequiresExistingOutputDir(t *testing.T) {

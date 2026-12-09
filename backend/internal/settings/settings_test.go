@@ -1568,9 +1568,9 @@ func TestLanguagesPolicyLegacyNamesRefusedOnWriteAndServedOnRead(t *testing.T) {
 }
 
 // TestStorageOutputDirValidation pins the settings-API side of the
-// storage.paths.output_dir guard (ADR-0011): absolute only, and never the vault
-// or a directory inside it (ADR-0002). The mux worker repeats the check on the
-// EvalSymlinks-resolved paths.
+// storage.paths.output_dir guard (ADR-0011): absolute only, never the vault or a
+// directory inside it (ADR-0002), and never the watch tree it is scanned from
+// (#513). The mux worker repeats both checks on the EvalSymlinks-resolved paths.
 func TestStorageOutputDirValidation(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
@@ -1578,16 +1578,30 @@ func TestStorageOutputDirValidation(t *testing.T) {
 		t.Fatalf("Seed: %v", err)
 	}
 	cases := []struct {
-		name    string
-		dir     string
-		wantErr bool
+		name     string
+		dir      string
+		wantErr  bool
+		mentions []string
 	}{
-		{name: "sibling root", dir: "/outputs", wantErr: false},
-		{name: "empty", dir: "", wantErr: false},
+		{name: "sibling root", dir: "/outputs"},
+		{name: "sibling of watch", dir: "/watch-output"},
+		{name: "empty", dir: ""},
 		{name: "relative", dir: "outputs", wantErr: true},
 		{name: "vault itself", dir: "/vault", wantErr: true},
 		{name: "inside vault", dir: "/vault/mux", wantErr: true},
 		{name: "vault with trailing slash", dir: "/vault/", wantErr: true},
+		{
+			name: "watch itself", dir: "/watch", wantErr: true,
+			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "inside watch", dir: "/watch/deliver", wantErr: true,
+			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "watch with trailing slash", dir: "/watch/", wantErr: true,
+			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1604,6 +1618,69 @@ func TestStorageOutputDirValidation(t *testing.T) {
 			}
 			if !tc.wantErr && err != nil {
 				t.Fatalf("Set(%q): %v", tc.dir, err)
+			}
+			for _, want := range tc.mentions {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %s", err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestStorageWorkDirValidation is the sibling table for #513: the temp folder
+// is refused inside the watch tree for the same reason the output folder is —
+// staged copies and muxed files would be scanned back in as new sources.
+func TestStorageWorkDirValidation(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	cases := []struct {
+		name     string
+		dir      string
+		wantErr  bool
+		mentions []string
+	}{
+		{name: "sibling root", dir: "/work"},
+		{name: "sibling of watch", dir: "/watch-work"},
+		{name: "empty", dir: ""},
+		{name: "relative", dir: "work", wantErr: true},
+		{name: "vault itself", dir: "/vault", wantErr: true},
+		{
+			name: "watch itself", dir: "/watch", wantErr: true,
+			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "inside watch", dir: "/watch/tmp", wantErr: true,
+			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "watch with trailing slash", dir: "/watch/", wantErr: true,
+			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(StoragePaths{
+				WatchDir: "/watch", VaultDir: "/vault", WorkDir: tc.dir,
+				OutputDir: "/outputs",
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			err = s.Set(ctx, KeyStoragePaths, raw)
+			if tc.wantErr && err == nil {
+				t.Fatalf("Set accepted work_dir %q", tc.dir)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Set(%q): %v", tc.dir, err)
+			}
+			for _, want := range tc.mentions {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %s", err, want)
+				}
 			}
 		})
 	}

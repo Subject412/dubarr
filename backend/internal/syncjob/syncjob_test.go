@@ -1336,15 +1336,17 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 // does, because its mux is the Studio's Publish. In Automatic an ungated
 // queue-origin queued or ready row is the worker's, while a start-gated row
 // keeps its click because the mode switch never released it. can_dismiss is
-// exactly an undismissed failed row.
+// exactly an undismissed failed row. can_cancel is the transition table's move
+// to cancelled, so it is true on queued and held and false everywhere else on
+// this fixture.
 func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 	q := newQueueFixture(t)
 	manualQueued := q.seed(t, store.SyncJobQueued)
 	manualReady := q.seed(t, store.SyncJobReadyForReview)
-	_ = q.seed(t, store.SyncJobHeld)
-	_ = q.seed(t, store.SyncJobAnalyzing)
-	_ = q.seed(t, store.SyncJobMuxing)
-	_ = q.seed(t, store.SyncJobFailed)
+	held := q.seed(t, store.SyncJobHeld)
+	analyzing := q.seed(t, store.SyncJobAnalyzing)
+	muxing := q.seed(t, store.SyncJobMuxing)
+	failed := q.seed(t, store.SyncJobFailed)
 	automaticQueued := q.seedAutomatic(t, store.SyncJobQueued)
 	automaticReady := q.seedAutomatic(t, store.SyncJobReadyForReview)
 	gatedAutomaticQueued := q.seedOrigin(t, store.SyncJobQueued, true, true)
@@ -1364,6 +1366,22 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		}
 		if item.CanDismiss != (item.State == string(store.SyncJobFailed)) {
 			t.Errorf("%s can_dismiss = %v", item.State, item.CanDismiss)
+		}
+		wantCancel := store.CanTransitionSyncJob(
+			store.SyncJobStatus(item.State), store.SyncJobCancelled)
+		if item.CanCancel != wantCancel {
+			t.Errorf("%s (%d) can_cancel = %v, want %v (the table's move)",
+				item.State, item.ID, item.CanCancel, wantCancel)
+		}
+	}
+	for _, id := range []int64{manualQueued, held, automaticQueued} {
+		if !queueItemByID(t, q.mux, id).CanCancel {
+			t.Errorf("job %d can_cancel = false, want true (queued/held source)", id)
+		}
+	}
+	for _, id := range []int64{analyzing, muxing, failed} {
+		if queueItemByID(t, q.mux, id).CanCancel {
+			t.Errorf("job %d can_cancel = true, want false (no move to cancelled)", id)
 		}
 	}
 	if got := queueItemByID(t, q.mux, manualReady); !strings.Contains(got.StateReason, "Publish") {
@@ -1434,9 +1452,11 @@ func queueItemByID(t *testing.T, mux *http.ServeMux, id int64) queuePayloadItem 
 }
 
 // TestMuxQueueReviewRowCarriesTheHandOff is the read model of a parked review
-// row: can_hint/can_cancel exactly on needs_review, can_start still false there,
-// the anchor checkpoint, the hint count and newest shift, and the report's own
-// review reason. A ready_for_review row keeps its old shape.
+// row: can_hint is exactly needs_review, can_cancel is true here because review
+// is a cancel source (but false on a ready row, which has no move to cancelled),
+// can_start stays false there, and the row carries the anchor checkpoint, the
+// hint count and newest shift, and the report's own review reason. A
+// ready_for_review row keeps its old shape.
 func TestMuxQueueReviewRowCarriesTheHandOff(t *testing.T) {
 	q := newQueueFixture(t)
 	review := q.seed(t, store.SyncJobNeedsReview)

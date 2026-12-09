@@ -187,9 +187,7 @@ export function SetupPage() {
       // Resolves immediately when nothing was typed; a real save rejection is
       // already rendered on the offending card.
       await arrSaveDrafts.current?.()
-      // Advance only from the step the save started on: a late resolution must
-      // not move a step the operator already left.
-      setStep((current) => (current === 3 ? 4 : current))
+      setStep(4)
     } catch {
       // Stay on step 3; the card names the field or the failure.
     } finally {

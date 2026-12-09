@@ -607,10 +607,13 @@ func hintInfo(hint store.SyncHint) HintInfo {
 	}
 }
 
-// handleCancel dismisses a job in review: needs_review → cancelled. The store's
-// cancel reasons predate review, so a dismissal records the withdrawal of
-// intent; the status is what the caller acts on. Anything not in review is a
-// 409 and an unknown id a 404.
+// handleCancel withdraws a job the operator no longer wants: queued, held and
+// needs_review all move to terminal cancelled, anything else is a 409 with no
+// write. "Dismiss" is only the review row's name for the same move, so the
+// route speaks the cancel verb even when it refuses (#519). Legality is the
+// transition table's: the pre-check asks CanTransitionSyncJob and the store's
+// guarded write stays the authority, so a row that moves underneath us is a
+// 409 too. An unknown id is a 404.
 func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "sync job store is not configured")
@@ -629,17 +632,17 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "sync job not found")
 		return
 	}
-	if rec.Status != store.SyncJobNeedsReview {
-		writeError(w, http.StatusConflict, "only a job in review can be dismissed")
+	if !store.CanTransitionSyncJob(rec.Status, store.SyncJobCancelled) {
+		writeError(w, http.StatusConflict, "only a queued, held or needs-review job can be cancelled")
 		return
 	}
-	cancelled, err := s.store.CancelSyncJob(r.Context(), id, store.CancelReasonRejection)
+	cancelled, err := s.store.CancelSyncJob(r.Context(), id, store.CancelReasonOperator)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not cancel the sync job")
 		return
 	}
 	if !cancelled {
-		writeError(w, http.StatusConflict, "the job is no longer waiting for review")
+		writeError(w, http.StatusConflict, "the job changed state before it could be cancelled")
 		return
 	}
 	s.dropPreview(id)

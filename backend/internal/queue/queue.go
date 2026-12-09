@@ -105,8 +105,9 @@ type Service struct {
 //	POST /api/queue/{id}/reject     pending_approval -> ignored
 //	POST /api/queue/{id}/dismiss    failed -> failed with dismissed_at set, so
 //	                                the donor list stops showing it
-//	POST /api/queue/{id}/requeue    extracting -> pending_approval, so the
-//	                                extraction can be approved again
+//	POST /api/queue/{id}/requeue    extracting -> pending_approval, or
+//	                                ignored -> pending_approval (restore),
+//	                                so the donor can be approved again
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
@@ -785,16 +786,18 @@ func (s *Service) handleDismiss(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportFailed)})
 }
 
-// handleRequeue withdraws an approved extraction before it finishes:
-// extracting -> pending_approval, so the operator can approve the row again
-// with a different selection. The old selection is overwritten by that next
-// approval; requeue itself only moves the status.
+// handleRequeue returns a row to the approval queue. Two events share the
+// route: Requeue withdraws an approved extraction before it finishes
+// (extracting -> pending_approval), and Restore recovers a rejected candidate
+// (ignored -> pending_approval). The old selection is overwritten by the next
+// approval; the route itself only moves the status.
 //
 // A row that is already pending_approval is answered 200 with its status and
-// no write: requeue asks for a row in the approval queue, and the row already
-// is one (the transition table has no pending -> pending move). completed,
-// failed and ignored are terminal and answer 409 with the row left in its
-// current status; an unknown id is a 404.
+// no write: the transition table has no pending -> pending move. completed and
+// failed are terminal and answer 409 with the row left in its current status;
+// an unknown id is a 404. A restore that loses a race to another status is a
+// 409 naming the rejection, and a requeue that loses its extraction is a 409
+// naming the finished extraction.
 func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
@@ -814,15 +817,35 @@ func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queue item not found")
 		return
 	}
-	if summary.Status == string(store.ImportPendingApproval) {
+	switch store.ImportStatus(summary.Status) {
+	case store.ImportPendingApproval:
 		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: summary.Status})
 		return
-	}
-	if err := s.store.RequeueImportCandidate(r.Context(), id); err != nil {
-		writeQueueMutationError(w, err, "could not update the queue item")
+	case store.ImportIgnored:
+		if err := s.store.RestoreImportCandidate(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrImportCandidateState) {
+				// The row left ignored between the read and the guarded
+				// restore: the rejection it asked to recover is gone.
+				writeError(w, http.StatusConflict, "queue item is no longer rejected")
+				return
+			}
+			writeQueueMutationError(w, err, "could not update the queue item")
+			return
+		}
+		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
+		return
+	case store.ImportExtracting:
+		if err := s.store.RequeueImportCandidate(r.Context(), id); err != nil {
+			writeQueueMutationError(w, err, "could not update the queue item")
+			return
+		}
+		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
+		return
+	default:
+		// completed and failed have already left the queue for good.
+		writeError(w, http.StatusConflict, "queue item has already finished extracting")
 		return
 	}
-	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
 }
 
 // upgradeOldTrack is the archived audio an upgrade would replace: the

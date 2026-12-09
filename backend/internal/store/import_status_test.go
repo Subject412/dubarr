@@ -16,6 +16,7 @@ func legalImportMoves() [][2]ImportStatus {
 		{ImportExtracting, ImportPendingApproval}, // Requeue before finish
 		{ImportExtracting, ImportCompleted},       // extraction succeeded
 		{ImportExtracting, ImportFailed},          // extraction failed
+		{ImportIgnored, ImportPendingApproval},    // Restore returns it to approval
 	}
 }
 
@@ -76,7 +77,6 @@ func TestImportTransitionTableRefusesNamedIllegalMoves(t *testing.T) {
 		{"self move scanning", ImportScanning, ImportScanning},
 		{"revive failed", ImportFailed, ImportPendingApproval},
 		{"revive completed", ImportCompleted, ImportExtracting},
-		{"revive ignored", ImportIgnored, ImportPendingApproval},
 		{"leave scanning", ImportScanning, ImportPendingApproval},
 		{"unknown source", ImportStatus("bogus"), ImportPendingApproval},
 		{"unknown target", ImportPendingApproval, ImportStatus("bogus")},
@@ -121,9 +121,10 @@ func TestImportStatusesAreDeclared(t *testing.T) {
 }
 
 // TestImportTerminalStatusesHaveNoMoves pins the terminal set and the unused
-// scanning state: none of them admits any outgoing move.
+// scanning state: none of them admits any outgoing move. A rejected row is not
+// terminal: Restore is its one declared move.
 func TestImportTerminalStatusesHaveNoMoves(t *testing.T) {
-	for _, status := range []ImportStatus{ImportScanning, ImportCompleted, ImportIgnored, ImportFailed} {
+	for _, status := range []ImportStatus{ImportScanning, ImportCompleted, ImportFailed} {
 		t.Run(string(status), func(t *testing.T) {
 			moves := importTransitions[status]
 			if len(moves) != 0 {
@@ -143,7 +144,7 @@ func TestImportTerminalStatusesHaveNoMoves(t *testing.T) {
 func TestImportStatusSources(t *testing.T) {
 	want := map[ImportStatus][]ImportStatus{
 		ImportScanning:        nil,
-		ImportPendingApproval: {ImportExtracting},
+		ImportPendingApproval: {ImportExtracting, ImportIgnored},
 		ImportExtracting:      {ImportPendingApproval},
 		ImportCompleted:       {ImportExtracting},
 		ImportIgnored:         {ImportPendingApproval},
@@ -225,6 +226,20 @@ func TestImportTransitionClause(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestImportMoveClause pins the narrowed guard the two reopen events share.
+// The target status has two sources, so each named method must pass the single
+// source it represents rather than the derived target-wide clause.
+func TestImportMoveClause(t *testing.T) {
+	clause, args := importMoveClause("status", []ImportStatus{ImportIgnored})
+	if clause != "status IN (?)" || len(args) != 1 || args[0] != any(string(ImportIgnored)) {
+		t.Fatalf("importMoveClause = %q %v, want status IN (?) [%q]", clause, args, ImportIgnored)
+	}
+	clause, args = importMoveClause("status", nil)
+	if clause != "1 = 0" || len(args) != 0 {
+		t.Fatalf("empty importMoveClause = %q %v, want no admission", clause, args)
 	}
 }
 

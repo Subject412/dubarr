@@ -784,12 +784,13 @@ func TestRequeueQueueItem(t *testing.T) {
 		t.Errorf("selection after re-approve = %+v, want one entry", got)
 	}
 
-	// Terminal statuses are a conflict and the row stays terminal.
+	// Terminal statuses are a conflict and the row stays terminal. A rejected
+	// row is not terminal: TestRequeueRestoresRejectedRow covers its restore.
 	terminal := map[string]int64{}
-	for _, status := range []string{"completed", "failed", "ignored"} {
+	for _, status := range []string{"completed", "failed"} {
 		terminal[status] = h.insertCandidate(t, "/watch/"+status+".mkv", status, 1)
 	}
-	for _, status := range []string{"completed", "failed", "ignored"} {
+	for _, status := range []string{"completed", "failed"} {
 		rowID := terminal[status]
 		rec := h.postJSON(t, "/api/queue/"+itoa(rowID)+"/requeue", "")
 		if rec.Code != http.StatusConflict {
@@ -802,6 +803,45 @@ func TestRequeueQueueItem(t *testing.T) {
 
 	if rec := h.postJSON(t, "/api/queue/4242/requeue", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("requeue unknown = %d, want 404", rec.Code)
+	}
+}
+
+// TestRequeueRestoresRejectedRow is #503: requeue on a rejected row is not a
+// conflict. Restore returns it to pending_approval, and the operator can then
+// approve the candidate again.
+func TestRequeueRestoresRejectedRow(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/reject", ""); rec.Code != http.StatusOK {
+		t.Fatalf("reject = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.queueStatus(t, id); got != "ignored" {
+		t.Fatalf("status after reject = %q, want ignored", got)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/requeue", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("requeue rejected = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response transitionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode requeue response: %v", err)
+	}
+	if response.ID != id || response.Status != "pending_approval" {
+		t.Errorf("requeue response = %+v, want id %d status pending_approval", response, id)
+	}
+	if got := h.queueStatus(t, id); got != "pending_approval" {
+		t.Fatalf("status after restore = %q, want pending_approval", got)
+	}
+
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve after restore = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.queueStatus(t, id); got != "extracting" {
+		t.Errorf("status after re-approve = %q, want extracting", got)
 	}
 }
 

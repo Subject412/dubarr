@@ -852,18 +852,39 @@ func (s *Store) RejectImportCandidate(ctx context.Context, id int64) error {
 // again, and a later Approve overwrites the withdrawn selection.
 //
 // A refused requeue names the domain the row is stuck in rather than one fixed
-// sentinel: an approval-side row (pending_approval or ignored) reports
-// ErrImportCandidateState, an extracting or terminal row ErrImportExtractionState.
+// sentinel: a pending_approval row reports ErrImportCandidateState, an
+// extracting or terminal row ErrImportExtractionState. A rejected row is not a
+// requeue source at all — Restore is its own event — so this method's narrowed
+// guard refuses it instead of reopening it.
 //
 // The requeue also drops the auto_accepted member: the badge records one
 // approval, and a row back in the queue has no approval to show.
 func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
-	if err := assertImportMove(ImportExtracting, ImportPendingApproval); err != nil {
-		return fmt.Errorf("store: requeue import candidate %d: %w", id, err)
+	return s.reopenImportCandidate(ctx, id, ImportExtracting, importStateMissFromStatus)
+}
+
+// RestoreImportCandidate returns a rejected candidate to the approval queue:
+// ignored -> pending_approval. Restore is the recovery from a rejection, so an
+// ignored row is not terminal; the narrowed guard admits only an ignored row,
+// and a pending, extracting or finished row reports ErrImportCandidateState
+// rather than a silent success.
+func (s *Store) RestoreImportCandidate(ctx context.Context, id int64) error {
+	return s.reopenImportCandidate(ctx, id, ImportIgnored, fixedImportStateMiss(ErrImportCandidateState))
+}
+
+// reopenImportCandidate is the shared body of the two moves back into the
+// approval queue. from names the one status the event may move, so the guarded
+// UPDATE admits that source alone even though pending_approval has two sources
+// in the transition table. The withdrawn approval's durable columns (replace
+// set, retire choice and attempt progress) are cleared, and the auto_accepted
+// badge is dropped from the document.
+func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from ImportStatus, miss importStateMiss) error {
+	if err := assertImportMove(from, ImportPendingApproval); err != nil {
+		return fmt.Errorf("store: reopen import candidate %d from %s: %w", id, from, err)
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: begin import candidate %d requeue: %w", id, err)
+		return fmt.Errorf("store: begin import candidate %d reopen from %s: %w", id, from, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
@@ -876,7 +897,7 @@ func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("store: read import candidate %d: %w", id, err)
 	}
-	// A requeued row has no approval, so it also has no whole-set upgrade
+	// A reopened row has no approval, so it also has no whole-set upgrade
 	// intent: clear both durable approval columns as well as the badge. Leaving
 	// them behind would make the next approval inherit a set and a
 	// retire_missing choice the operator never made. The withdrawn attempt's
@@ -889,17 +910,17 @@ func (s *Store) RequeueImportCandidate(ctx context.Context, id int64) error {
 		// A corrupt document must not wedge the queue: withdrawing the
 		// approval is the operator's recovery, so the status move still runs
 		// and only the badge removal is skipped.
-		slog.Default().Warn("store: requeue leaving a malformed parsed_raw_json untouched",
-			"component", "store", "queue_id", id, "error", err)
+		slog.Default().Warn("store: reopen leaving a malformed parsed_raw_json untouched",
+			"component", "store", "queue_id", id, "from", string(from), "error", err)
 	} else if docSet != "" {
 		set += ", " + docSet
 		setArgs = docArgs
 	}
-	if err := transitionImportRow(ctx, tx, id, ImportPendingApproval, importStateMissFromStatus, set, setArgs...); err != nil {
+	if err := transitionImportRowFrom(ctx, tx, id, from, ImportPendingApproval, miss, set, setArgs...); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: commit import candidate %d requeue: %w", id, err)
+		return fmt.Errorf("store: commit import candidate %d reopen from %s: %w", id, from, err)
 	}
 	return nil
 }
@@ -1057,6 +1078,15 @@ func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to
 	return transitionImportRowWhere(ctx, q, id, to, miss, "", nil, set, setArgs...)
 }
 
+// transitionImportRowFrom performs one move into to whose guard is narrowed to
+// a single declared source. Two events share a target status (Requeue and
+// Restore both land on pending_approval), so each named method admits only its
+// own source rather than every source the table names.
+func transitionImportRowFrom(ctx context.Context, q importQueueQuerier, id int64, from, to ImportStatus, miss importStateMiss, set string, setArgs ...any) error {
+	clause, guardArgs := importMoveClause("status", []ImportStatus{from})
+	return transitionImportRowGuarded(ctx, q, id, to, miss, clause, guardArgs, "", nil, set, setArgs...)
+}
+
 // transitionImportRowWhere is transitionImportRow with one extra WHERE
 // predicate, for a move whose legality also depends on a row fact other than
 // status (the gate's exact-match evidence). A zero-row write is classified
@@ -1064,6 +1094,13 @@ func transitionImportRow(ctx context.Context, q importQueueQuerier, id int64, to
 // otherwise miss wraps the current status.
 func transitionImportRowWhere(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, miss importStateMiss, extraWhere string, extraArgs []any, set string, setArgs ...any) error {
 	clause, guardArgs := importTransitionClause("status", to)
+	return transitionImportRowGuarded(ctx, q, id, to, miss, clause, guardArgs, extraWhere, extraArgs, set, setArgs...)
+}
+
+// transitionImportRowGuarded runs one status UPDATE with the caller-supplied
+// source predicate. The clause and its args are always derived from a named
+// transition or an explicit source list, never from caller input.
+func transitionImportRowGuarded(ctx context.Context, q importQueueQuerier, id int64, to ImportStatus, miss importStateMiss, clause string, guardArgs []any, extraWhere string, extraArgs []any, set string, setArgs ...any) error {
 	assignments := "status = ?"
 	args := []any{string(to)}
 	if set != "" {

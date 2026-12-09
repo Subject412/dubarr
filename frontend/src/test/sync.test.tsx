@@ -2253,6 +2253,28 @@ describe('Studio session overrides (#340)', () => {
     expect(screen.getByTestId('sync-reset-all')).toBeDisabled()
   })
 
+  it('renders the tag gate as enforced and never reads the retired toggle (#504)', async () => {
+    const user = userEvent.setup()
+    stubOverrides({
+      settings: {
+        settings: {
+          ...savedSyncSettings.settings,
+          'target.tag_filter': {
+            ...savedSyncSettings.settings['target.tag_filter'],
+            enforce_tag_filter: false,
+          },
+        },
+      },
+    })
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+
+    const readout = await screen.findByTestId('sync-session-readonly')
+    expect(readout).toHaveTextContent('Tag gate: enforced')
+    expect(readout).not.toHaveTextContent('not enforced')
+  })
+
   it('chips an edited preset, resets one field, and resets all', async () => {
     const user = userEvent.setup()
     stubOverrides()

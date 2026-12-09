@@ -1525,7 +1525,7 @@ function SessionSettings({
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-800 pt-3">
               <p data-testid="sync-session-readonly" className="text-xs text-zinc-500">
-                Tag gate: {tagFilter.enforce_tag_filter ? 'enforced' : 'not enforced'} ·{' '}
+                Tag gate: enforced ·{' '}
                 {tagFilter.required_filename_tags.length} required filename tag
                 {tagFilter.required_filename_tags.length === 1 ? '' : 's'} · Transcode rules:{' '}
                 {audio.rules.length} rule{audio.rules.length === 1 ? '' : 's'} · Output:{' '}

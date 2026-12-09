@@ -1589,7 +1589,7 @@ func TestStorageOutputDirValidation(t *testing.T) {
 		{name: "relative", dir: "outputs", wantErr: true},
 		{name: "vault itself", dir: "/vault", wantErr: true},
 		{name: "inside vault", dir: "/vault/mux", wantErr: true},
-		{name: "vault with trailing slash", dir: "/vault/", wantErr: true},
+		{name: "output_dir is the vault with a trailing slash", dir: "/vault/", wantErr: true},
 		{
 			name: "watch itself", dir: "/watch", wantErr: true,
 			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
@@ -1599,7 +1599,7 @@ func TestStorageOutputDirValidation(t *testing.T) {
 			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
 		},
 		{
-			name: "watch with trailing slash", dir: "/watch/", wantErr: true,
+			name: "output_dir is the watch tree with a trailing slash", dir: "/watch/", wantErr: true,
 			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
 		},
 	}
@@ -1657,7 +1657,7 @@ func TestStorageWorkDirValidation(t *testing.T) {
 			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
 		},
 		{
-			name: "watch with trailing slash", dir: "/watch/", wantErr: true,
+			name: "work_dir is the watch tree with a trailing slash", dir: "/watch/", wantErr: true,
 			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
 		},
 	}

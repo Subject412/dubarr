@@ -391,6 +391,19 @@ func TestSettingsPutRefusesRetiredExportMode(t *testing.T) {
 	if code, body := put(policy); code != http.StatusOK {
 		t.Fatalf("PUT languages.policy = %d: %s", code, body)
 	}
+	// GET strips the retired key from every row, so the post-condition has to
+	// read the raw bytes: a refused PUT must not rewrite the stored policy at all.
+	rawPolicy := func() string {
+		t.Helper()
+		var stored string
+		if err := h.db.QueryRow(
+			`SELECT value FROM settings WHERE key = ?`, settings.KeyLanguagesPolicy,
+		).Scan(&stored); err != nil {
+			t.Fatalf("read stored languages.policy: %v", err)
+		}
+		return stored
+	}
+	before := rawPolicy()
 	policy["export_mode"] = "all"
 	code, body := put(policy)
 	if code != http.StatusBadRequest {
@@ -399,8 +412,8 @@ func TestSettingsPutRefusesRetiredExportMode(t *testing.T) {
 	if !strings.Contains(string(body), "export_mode") {
 		t.Errorf("PUT body %s does not name export_mode", body)
 	}
-	if served := h.getSettings().Settings[settings.KeyLanguagesPolicy]; strings.Contains(string(served), "export_mode") {
-		t.Errorf("refused PUT changed the stored policy: %s", served)
+	if after := rawPolicy(); after != before {
+		t.Errorf("refused PUT rewrote the stored policy:\n before %s\n after  %s", before, after)
 	}
 }
 
@@ -1451,9 +1464,22 @@ func TestSettingsPutRefusesRetiredPreviewWindow(t *testing.T) {
 		"checkpoint_window_sec":    150,
 		"preview_positions_pct":    []int{10, 25, 50, 75, 90},
 		"parallel_checkpoints":     settings.DefaultParallelCheckpoints,
-		"preview_window_sec":       60,
 	}
 	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeySyncDefaults: section},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT sync.defaults = %d: %s", code, body)
+	}
+	var before string
+	if err := h.db.QueryRow(
+		`SELECT value FROM settings WHERE key = ?`, settings.KeySyncDefaults,
+	).Scan(&before); err != nil {
+		t.Fatalf("read stored sync.defaults: %v", err)
+	}
+
+	section["preview_window_sec"] = 60
+	code, body = h.do(http.MethodPut, "/api/settings", map[string]any{
 		"settings": map[string]any{settings.KeySyncDefaults: section},
 	})
 	if code != http.StatusBadRequest {
@@ -1461,6 +1487,17 @@ func TestSettingsPutRefusesRetiredPreviewWindow(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "preview_window_sec") {
 		t.Errorf("PUT body %s does not name preview_window_sec", body)
+	}
+	// GET strips the key from the section, so only the raw row proves the
+	// refused write left the saved defaults untouched.
+	var after string
+	if err := h.db.QueryRow(
+		`SELECT value FROM settings WHERE key = ?`, settings.KeySyncDefaults,
+	).Scan(&after); err != nil {
+		t.Fatalf("read stored sync.defaults after refusal: %v", err)
+	}
+	if after != before {
+		t.Errorf("refused PUT rewrote sync.defaults:\n before %s\n after  %s", before, after)
 	}
 }
 

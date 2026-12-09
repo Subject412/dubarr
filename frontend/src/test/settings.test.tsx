@@ -2582,7 +2582,7 @@ describe('units beside numeric inputs (#354)', () => {
 
   it('refuses 0 in Max offset, which is no longer a bound', async () => {
     const user = userEvent.setup()
-    mockUnitsFetch()
+    const fetchMock = mockUnitsFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
 
@@ -2596,6 +2596,18 @@ describe('units beside numeric inputs (#354)', () => {
     )
     // The typed value stays visible; the draft keeps the last valid one.
     expect(maxOffset).toHaveValue(0)
+
+    // A save must not carry the refused 0: the draft still holds what the
+    // appliance stores, exactly as the 4000 case above pins.
+    await user.click(sectionSaveButton('Sync defaults'))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as {
+      settings: Record<string, Record<string, unknown>>
+    }
+    expect(body.settings['sync.defaults'].max_offset_sec).toBe(180)
   })
 })
 

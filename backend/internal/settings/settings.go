@@ -1878,8 +1878,9 @@ func validateStorage(p *StoragePaths) error {
 	}
 	// #513: the scanner reads watch_dir, so a separate-mode mux that writes
 	// into it re-ingests dubarr's own output as a fresh source. The mux worker
-	// repeats both checks on the EvalSymlinks-resolved paths; this lexical
-	// comparison catches the obvious misconfiguration at save time.
+	// re-checks output_dir against the watch tree on the EvalSymlinks-resolved
+	// paths; this lexical comparison catches the obvious misconfiguration at
+	// save time.
 	if p.WatchDir != "" && p.OutputDir != "" {
 		if pathWithin(filepath.Clean(p.WatchDir), filepath.Clean(p.OutputDir)) {
 			return errors.New("storage.paths.output_dir must not be the watch folder or inside it (storage.paths.watch_dir)")
@@ -2257,8 +2258,8 @@ func validateSync(p *SyncDefaults) error {
 	// A present 0 is rejected rather than read as "absent": UnmarshalJSON only
 	// defaults a value the row does not carry, and an operator who typed 0 must
 	// be told it is out of range instead of silently getting 1.
-	if p.ParallelCheckpoints < 1 || p.ParallelCheckpoints > 8 {
-		return errors.New("parallel_checkpoints must be 1..8")
+	if p.ParallelCheckpoints < 1 || p.ParallelCheckpoints > analyze.MaxParallelCheckpoints {
+		return fmt.Errorf("parallel_checkpoints must be 1..%d", analyze.MaxParallelCheckpoints)
 	}
 	// "" is the compiled default, not an error: a legacy row that reaches here
 	// without the key (absent resolves in UnmarshalJSON) or a client that sends

@@ -121,6 +121,7 @@ function MuxQueueRow({
   onStart,
   onDismissFailed,
   onDismissReview,
+  onCancelJob,
   onOpenBench,
   onCopy,
 }: {
@@ -133,10 +134,13 @@ function MuxQueueRow({
   onStart: () => void
   onDismissFailed: () => void
   onDismissReview: () => void
+  onCancelJob: () => void
   onOpenBench: (opener: HTMLButtonElement) => void
   onCopy: (label: string, value: string) => void
 }) {  const navigate = useNavigate()
-  const [confirmDismiss, setConfirmDismiss] = useState(false)
+  // Which destructive action is asking for confirmation, so the dialog's title
+  // and labels follow the menu item that was clicked (#500 #508).
+  const [confirmAction, setConfirmAction] = useState<'cancel' | 'dismiss' | null>(null)
   const state = stateBadge(item.state)
   const elapsed =
     item.state === 'muxing' || item.state === 'analyzing' ? elapsedLabel(item.updated_at) : null
@@ -150,7 +154,18 @@ function MuxQueueRow({
       label: 'Dismiss',
       destructive: true,
       disabled: pending,
-      onSelect: () => setConfirmDismiss(true),
+      onSelect: () => setConfirmAction('dismiss'),
+    })
+  } else if (item.can_cancel) {
+    // #500 #508: the server's `can_cancel` says the table admits a move to
+    // cancelled from this status, so a queued or held row can be withdrawn
+    // exactly where Dismiss sits on a review row.
+    menuItems.push({
+      id: 'cancel',
+      label: 'Cancel',
+      destructive: true,
+      disabled: pending,
+      onSelect: () => setConfirmAction('cancel'),
     })
   }
   if (item.target_path) {
@@ -293,16 +308,29 @@ function MuxQueueRow({
         </p>
       )}
       <ConfirmDialog
-        open={confirmDismiss}
+        open={confirmAction === 'dismiss'}
         title={`Withdraw ${title} · job #${item.id}?`}
         description="The job leaves the queue and its audio is not muxed."
         confirmLabel="Dismiss"
         busy={pending}
         onConfirm={() => {
-          setConfirmDismiss(false)
+          setConfirmAction(null)
           onDismissReview()
         }}
-        onCancel={() => setConfirmDismiss(false)}
+        onCancel={() => setConfirmAction(null)}
+      />
+      <ConfirmDialog
+        open={confirmAction === 'cancel'}
+        title={`Cancel ${title} · job #${item.id}?`}
+        description="The job leaves the queue and its audio is not muxed."
+        confirmLabel="Cancel job"
+        cancelLabel="Keep job"
+        busy={pending}
+        onConfirm={() => {
+          setConfirmAction(null)
+          onCancelJob()
+        }}
+        onCancel={() => setConfirmAction(null)}
       />
     </li>
   )
@@ -572,6 +600,7 @@ export function MuxQueuePage() {
                   }
                   onDismissFailed={() => dismiss.mutate(item.id)}
                   onDismissReview={() => cancel.mutate(item.id)}
+                  onCancelJob={() => cancel.mutate(item.id)}
                   onOpenBench={(opener) => {
                     benchOpenerRef.current = opener
                     setBenchId(item.id)

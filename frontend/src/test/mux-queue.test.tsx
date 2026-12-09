@@ -69,6 +69,7 @@ const heldItem = queueItem({
   state_reason:
     'Waiting for tags — the job starts by itself once the target carries the required filename tags.',
   can_start: false,
+  can_cancel: true,
 })
 /** A queued row in Automatic: the worker claims it without a click. */
 const queuedItem = queueItem({
@@ -79,6 +80,7 @@ const queuedItem = queueItem({
   precision_ms: 0,
   state_reason: 'Waiting to be analysed.',
   can_start: false,
+  can_cancel: true,
 })
 /** A queued row in Manual (#311): it waits for Start analysis. */
 const manualQueuedItem = queueItem({
@@ -89,6 +91,7 @@ const manualQueuedItem = queueItem({
   precision_ms: 0,
   state_reason: 'Not started. Start the sync when you are ready.',
   can_start: true,
+  can_cancel: true,
   manual: true,
 })
 /**
@@ -1077,7 +1080,7 @@ describe('Mux Queue review rows (#253)', () => {
           : items,
       onCancel: () => ({
         status: 409,
-        body: { error: 'only a job in review can be dismissed' },
+        body: { error: 'the job changed state before it could be cancelled' },
       }),
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -1108,6 +1111,91 @@ describe('Mux Queue review rows (#253)', () => {
     const row = await screen.findByTestId('mux-row-7')
     expect(within(row).getByText('Muxing shortly')).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Mux now' })).toBeNull()
+  })
+})
+
+describe('Mux Queue cancel for queued and held (#500 #508)', () => {
+  it('cancels a held job from the row menu after a confirm', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = muxFetch({
+      items: [heldItem],
+      onMutation: (url, items) =>
+        url.endsWith('/cancel') ? items.filter((item) => item.id !== 10) : items,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-10')
+    await user.click(within(row).getByRole('button', { name: 'More actions' }))
+    await user.click(within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Cancel' }))
+
+    const confirm = await screen.findByRole('dialog', { name: /Cancel Minions and Monsters/ })
+    expect(
+      within(confirm).getByText('The job leaves the queue and its audio is not muxed.'),
+    ).toBeInTheDocument()
+    // Nothing is sent until the operator confirms.
+    expect(calls).toEqual([])
+    await user.click(within(confirm).getByRole('button', { name: 'Cancel job' }))
+
+    await waitFor(() => expect(screen.queryByTestId('mux-row-10')).toBeNull())
+    expect(calls).toEqual(['POST /api/sync/jobs/10/cancel'])
+  })
+
+  it('cancels an automatic queued job and keeps Start beside Cancel in Manual', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = muxFetch({
+      items: [queuedItem, manualQueuedItem],
+      onMutation: (url, items) =>
+        url.endsWith('/cancel') ? items.filter((item) => item.id !== 11) : items,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    // Automatic: the worker claims it, so no Start — but the operator can still
+    // withdraw it.
+    const auto = await screen.findByTestId('mux-row-11')
+    expect(
+      within(auto).queryByRole('button', { name: /Start sync|Start analysis/ }),
+    ).toBeNull()
+    await user.click(within(auto).getByRole('button', { name: 'More actions' }))
+    await user.click(within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Cancel' }))
+    const confirm = await screen.findByRole('dialog', { name: /Cancel Minions and Monsters/ })
+    expect(calls).toEqual([])
+    await user.click(within(confirm).getByRole('button', { name: 'Cancel job' }))
+    await waitFor(() => expect(screen.queryByTestId('mux-row-11')).toBeNull())
+    expect(calls).toEqual(['POST /api/sync/jobs/11/cancel'])
+
+    // Manual (#508): the Start primary stays, and the menu still offers Cancel.
+    const manual = screen.getByTestId('mux-row-14')
+    expect(within(manual).getByRole('button', { name: 'Start analysis' })).toBeInTheDocument()
+    await user.click(within(manual).getByRole('button', { name: 'More actions' }))
+    expect(
+      within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Cancel' }),
+    ).toBeInTheDocument()
+  })
+
+  it('offers no Cancel where the status has no move to cancelled, and review keeps Dismiss', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = muxFetch({
+      items: [analyzingItem, muxingEpisode, readyItem, failedItem, reviewItem],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    for (const id of [12, 8, 7, 9]) {
+      const row = await screen.findByTestId(`mux-row-${id}`)
+      await user.click(within(row).getByRole('button', { name: 'More actions' }))
+      const menu = await screen.findByRole('menu')
+      expect(within(menu).queryByRole('menuitem', { name: 'Cancel' })).toBeNull()
+      await user.keyboard('{Escape}')
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    }
+
+    const review = screen.getByTestId('mux-row-13')
+    await user.click(within(review).getByRole('button', { name: 'More actions' }))
+    const menu = await screen.findByRole('menu')
+    expect(within(menu).getByRole('menuitem', { name: 'Dismiss' })).toBeInTheDocument()
+    expect(within(menu).queryByRole('menuitem', { name: 'Cancel' })).toBeNull()
   })
 })
 

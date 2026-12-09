@@ -250,9 +250,6 @@ func TestHintRouteGuards(t *testing.T) {
 	if rec := h.postHint(queued, valid); rec.Code != http.StatusConflict {
 		t.Errorf("hint on queued job = %d, want 409", rec.Code)
 	}
-	if rec := h.cancel(queued); rec.Code != http.StatusConflict {
-		t.Errorf("cancel of queued job = %d, want 409", rec.Code)
-	}
 	listed := h.getHints(queued)
 	if listed.Code != http.StatusOK {
 		t.Fatalf("hints of a queued job = %d, want 200", listed.Code)
@@ -829,6 +826,60 @@ func TestCancelRouteDismissesReview(t *testing.T) {
 	hints, err := h.f.db.ListSyncHints(context.Background(), review)
 	if err != nil || len(hints) != 1 {
 		t.Errorf("hints after cancel = %d/%v, want the history kept", len(hints), err)
+	}
+}
+
+// TestCancelRouteWithdrawsCancellableJobs is the route's status matrix: the
+// three sources the transition table declares for cancelled are withdrawn with
+// a 200 and the row read back, every other status is a 409 that names the
+// cancel verb (never dismiss) and writes nothing. Legality is
+// store.CanTransitionSyncJob, not a second list in the handler.
+func TestCancelRouteWithdrawsCancellableJobs(t *testing.T) {
+	h := newHintHarness(t)
+
+	for _, status := range []store.SyncJobStatus{
+		store.SyncJobQueued, store.SyncJobHeld, store.SyncJobNeedsReview,
+	} {
+		id := h.newJob(status)
+		rec := h.cancel(id)
+		if rec.Code != http.StatusOK {
+			t.Errorf("cancel(%s) = %d %s, want 200", status, rec.Code, rec.Body)
+			continue
+		}
+		var payload struct {
+			ID    int64  `json:"id"`
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode cancel(%s): %v", status, err)
+		}
+		if payload.ID != id || payload.State != string(store.SyncJobCancelled) {
+			t.Errorf("cancel(%s) response = %+v, want id %d state cancelled", status, payload, id)
+		}
+		if got := h.job(id).Status; got != store.SyncJobCancelled {
+			t.Errorf("cancel(%s) left status %q, want cancelled", status, got)
+		}
+	}
+
+	for _, status := range []store.SyncJobStatus{
+		store.SyncJobAnalyzing, store.SyncJobReadyForReview, store.SyncJobMuxing,
+		store.SyncJobCompleted, store.SyncJobFailed, store.SyncJobCancelled,
+	} {
+		id := h.newJob(status)
+		rec := h.cancel(id)
+		if rec.Code != http.StatusConflict {
+			t.Errorf("cancel(%s) = %d %s, want 409", status, rec.Code, rec.Body)
+		}
+		body := strings.ToLower(rec.Body.String())
+		if !strings.Contains(body, "cancelled") {
+			t.Errorf("cancel(%s) body %q does not name the cancel verb", status, rec.Body)
+		}
+		if strings.Contains(body, "dismiss") {
+			t.Errorf("cancel(%s) body %q says dismiss", status, rec.Body)
+		}
+		if got := h.job(id).Status; got != status {
+			t.Errorf("refused cancel(%s) changed status to %q", status, got)
+		}
 	}
 }
 

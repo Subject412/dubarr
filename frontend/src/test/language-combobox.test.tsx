@@ -218,6 +218,27 @@ describe('LanguageCombobox (#322)', () => {
     expect(selected()).toBe('de')
   })
 
+  it('filters on the two-letter code alone and stores it', async () => {
+    vi.stubGlobal('fetch', languagesFetch())
+    const user = userEvent.setup()
+    renderWithProviders(<Harness />)
+
+    const input = screen.getByRole('combobox', { name: 'Language' })
+    await user.type(input, 'pl')
+
+    // "pl" is Polish's ISO 639-1 code and appears in no other row's name,
+    // iso3 or /B alias, so the two-letter query admits exactly one option.
+    expect(await screen.findByRole('option', { name: 'Polish (pol)' })).toBeInTheDocument()
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+    expect(screen.queryByRole('option', { name: /English/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /German/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /French/ })).not.toBeInTheDocument()
+    expect(selected()).toBe('')
+
+    await user.keyboard('{Enter}')
+    expect(selected()).toBe('pl')
+  })
+
   it('selects the highlighted option with ArrowDown and Enter', async () => {
     vi.stubGlobal('fetch', languagesFetch())
     const user = userEvent.setup()

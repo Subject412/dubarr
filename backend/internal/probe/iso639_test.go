@@ -296,4 +296,39 @@ func TestISO639TableIntegrity(t *testing.T) {
 			}
 		}
 	}
+
+	// Three-letter tokens are the table's code namespace: each row claims its
+	// ISO 639-2/B code, its explicit ISO 639-3 override and its three-letter
+	// aliases — the same tokens init registers in iso1ByCode. A token claimed
+	// by two rows would leave ParseLanguage resolving by Go map order, so a
+	// hand-edited override must never collide with another row's code.
+	codes := make([]string, 0, len(iso639Table))
+	for iso1 := range iso639Table {
+		codes = append(codes, iso1)
+	}
+	sort.Strings(codes)
+	claims := make(map[string]string, 3*len(codes))
+	claim := func(token, iso1 string) {
+		if len(token) != 3 {
+			return
+		}
+		if owner, ok := claims[token]; ok && owner != iso1 {
+			t.Errorf("three-letter token %q is claimed by both %q and %q", token, owner, iso1)
+			return
+		}
+		claims[token] = iso1
+	}
+	for _, iso1 := range codes {
+		entry := iso639Table[iso1]
+		claim(entry.iso2B, iso1)
+		if entry.iso3 != "" {
+			if entry.iso3 == entry.iso2B {
+				t.Errorf("%q iso3 override %q repeats its own ISO 639-2/B code; leave iso3 empty and derive it", iso1, entry.iso3)
+			}
+			claim(entry.iso3, iso1)
+		}
+		for _, alias := range entry.aliases {
+			claim(alias, iso1)
+		}
+	}
 }

@@ -199,9 +199,10 @@ func (s *Service) handleSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleLogin verifies a password and starts a session. Failures are identical
-// for unknown users and bad passwords, and both the caller address and the
-// account are throttled before the user lookup so a locked caller never learns
-// anything from timing or error shape.
+// for unknown users and bad passwords, and the client address is throttled
+// before the user lookup so a locked caller never learns anything from timing or
+// error shape. There is no account-wide lock: failures against a username only
+// count against the client that sent them.
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -213,9 +214,9 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	username := strings.TrimSpace(req.Username)
-	keys := []throttleKey{clientThrottleKey(r), accountThrottleKey(username)}
+	key := clientThrottleKey(r)
 
-	until, locked, err := s.loginLocked(ctx, keys...)
+	until, locked, err := s.loginLocked(ctx, key)
 	if err != nil {
 		// The lock cannot be evaluated, so sign-in must fail closed; the real
 		// error stays in the log and never in the response body.
@@ -228,7 +229,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		s.eventLogger().Warn("login_throttled", "component", "auth",
 			"username", truncateUTF8(username, loginThrottleKeyMax),
-			"client", keys[0].key,
+			"client", key.key,
 			"retry_after_s", retry)
 		writeError(w, http.StatusTooManyRequests, "too many sign-in attempts")
 		return
@@ -249,10 +250,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if dummy := dummyPasswordHash(); dummy != "" {
 			_, _ = VerifyPassword(dummy, req.Password)
 		}
-		s.recordLoginFailure(ctx, keys...)
+		s.recordLoginFailure(ctx, key)
 		s.eventLogger().Info("login_failed", "component", "auth",
 			"username", truncateUTF8(username, loginThrottleKeyMax),
-			"client", keys[0].key,
+			"client", key.key,
 			"reason", "invalid_credentials")
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -263,10 +264,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	ok, err := VerifyPassword(hash, req.Password)
 	if err != nil || !ok {
-		s.recordLoginFailure(ctx, keys...)
+		s.recordLoginFailure(ctx, key)
 		s.eventLogger().Info("login_failed", "component", "auth",
 			"username", truncateUTF8(username, loginThrottleKeyMax),
-			"client", keys[0].key,
+			"client", key.key,
 			"reason", "invalid_credentials")
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -279,10 +280,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, r, value, expires)
-	s.clearLoginFailures(ctx, keys...)
+	s.clearLoginFailures(ctx, key)
 	s.eventLogger().Info("login_succeeded", "component", "auth",
 		"username", truncateUTF8(user.Username, loginThrottleKeyMax),
-		"client", keys[0].key)
+		"client", key.key)
 
 	writeJSON(w, http.StatusOK, user)
 }

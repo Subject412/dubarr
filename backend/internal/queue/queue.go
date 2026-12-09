@@ -383,6 +383,12 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 // reads one rule rather than two.
 const multiEpisodeDonorRefusal = "This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it."
 
+// referenceDubSourceRefusal is #507's approve sentence: a reference-only vault
+// row is a legal timing reference and never a mux source (ADR-0031). It carries
+// the same stem as the create and birth refusals, plus the flow that actually
+// installs the donor over its Vault Set.
+const referenceDubSourceRefusal = "vault track %d is reference-only and cannot be a mux source; use Replace to install this donor over its Vault Set"
+
 // approveTarget is the cheap half of an approval: resolve the effective library
 // cache id, read the matched target and refuse the cases the page already
 // parks (a multi-episode donor, a media type the queue cannot mux, a target that
@@ -520,6 +526,23 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		}
 		if !decision.Wanted {
 			return approveConflictf("donor track %d is not wanted (%s)", want.StreamIndex, decision.Reason)
+		}
+		// #507: a reuse points at an archived row that becomes the mux source.
+		// A reference-only row is kept for timing correlation and can never be
+		// staged as one (ADR-0031), so refuse here — before the approval write —
+		// whether the operator clicked or the gate chose. The row stays
+		// pending_approval instead of being extracted into a failed mux.
+		if decision.ReuseVaultTrackID > 0 {
+			reuse, found, err := s.store.VaultTrackByID(ctx, decision.ReuseVaultTrackID)
+			if err != nil {
+				return fmt.Errorf("queue: read reuse vault track %d: %w", decision.ReuseVaultTrackID, err)
+			}
+			if !found {
+				return approveConflictf("the vault track is gone; refresh the vault")
+			}
+			if reuse.TrackRole.Effective() == store.TrackRoleReference {
+				return approveConflictf(referenceDubSourceRefusal, reuse.ID)
+			}
 		}
 
 		selection = append(selection, store.ImportTrackSelection{

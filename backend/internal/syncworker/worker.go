@@ -847,6 +847,13 @@ func (w *Worker) confirmRate(ctx context.Context, rec store.SyncJobRecord, track
 		case rel <= rateSnapTolerance:
 			final = container
 		}
+	} else {
+		// Diagnostic only: with either side unknown there is no container ratio
+		// to check against, so the measured factor stands. A legacy vault row
+		// (source_fps = 0, written before ingest carried the donor rate) takes
+		// exactly this path.
+		w.logf("syncworker: job %d frame-rate cross-check skipped (target %.3f fps, donor %.3f fps); using the measured tempo %.5f",
+			rec.ID, targetFPS, donorFPS, measured)
 	}
 
 	if err := transcode.ValidateTempo(final); err != nil {
@@ -994,6 +1001,17 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool, published
 			w.logf("syncworker: job %d re-held (%s): its target is no longer eligible", id, reason)
 		}
 		return nil
+	}
+
+	// #498: a vault track and a library target from different titles are never
+	// muxed. This runs before the transcode plan and staging, so a row created
+	// before the server guard (or whose target changed while it waited) fails
+	// terminally instead of opening the container.
+	if ok, err := w.store.VaultTrackMatchesLibraryTarget(ctx, rec.TargetTrackID, rec.TargetLibraryCacheID); err != nil {
+		return atStage("identity", err)
+	} else if !ok {
+		return atStage("identity", fmt.Errorf("syncworker: job %d: vault track %d and library target %d are different titles",
+			id, rec.TargetTrackID, rec.TargetLibraryCacheID))
 	}
 
 	report, err := recordedReport(rec)

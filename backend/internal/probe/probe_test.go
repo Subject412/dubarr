@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -463,5 +464,141 @@ func TestProbeReturnsCopyOfCachedResult(t *testing.T) {
 	}
 	if second.Tracks[0].Title != "Dubbing" {
 		t.Errorf("cached Title = %q, want Dubbing (mutation leaked)", second.Tracks[0].Title)
+	}
+}
+
+// TestParseFrameRate pins the one rational parser both ingest and mux use.
+// The 240 fps bound is a plausibility guard, not a film limit: ffprobe states
+// container artefacts such as 90000/1 on some MPEG-TS streams, and a fabricated
+// rate would make the sync cross-check invent a disagreement.
+func TestParseFrameRate(t *testing.T) {
+	cases := []struct {
+		raw    string
+		want   float64
+		wantOK bool
+	}{
+		{"24000/1001", 24000.0 / 1001.0, true},
+		{"25", 25, true},
+		{"240/1", 240, true},
+		{"240.001", 0, false},
+		{"90000/1", 0, false},
+		{"0/0", 0, false},
+		{"1/0", 0, false},
+		{"N/A", 0, false},
+		{"", 0, false},
+		{"NaN/1", 0, false},
+		{"Inf/1", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := ParseFrameRate(tc.raw)
+		if ok != tc.wantOK {
+			t.Errorf("ParseFrameRate(%q) ok = %v, want %v", tc.raw, ok, tc.wantOK)
+			continue
+		}
+		if ok && math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("ParseFrameRate(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// probeVideoJSON probes one hand-written ffprobe document through a file that
+// exists, and returns the parsed result. Each call builds its own Prober so the
+// LRU cache cannot serve a previous document.
+func probeVideoJSON(t *testing.T, payload string) *MediaInfo {
+	t.Helper()
+	p := New(Dependencies{Run: func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(payload), nil
+	}})
+	path := filepath.Join(t.TempDir(), "donor.mkv")
+	if err := os.WriteFile(path, []byte("media"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := p.Probe(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	return info
+}
+
+// TestProbeReadsTheFirstVideoFrameRate proves the ingest probe produces the
+// sequence an audio track is extracted from, in the same single ffprobe pass.
+func TestProbeReadsTheFirstVideoFrameRate(t *testing.T) {
+	info := probeVideoJSON(t, `{
+	  "streams": [
+	    {"index":0,"codec_name":"h264","codec_type":"video","avg_frame_rate":"25/1","r_frame_rate":"25/1"},
+	    {"index":1,"codec_name":"aac","codec_type":"audio","channels":2,"sample_rate":"48000"}
+	  ],
+	  "format":{"format_name":"matroska,webm","duration":"10.000000"}
+	}`)
+	if info.VideoFPS != 25 {
+		t.Errorf("VideoFPS = %v, want 25", info.VideoFPS)
+	}
+	if len(info.Tracks) != 1 {
+		t.Fatalf("audio tracks = %d, want 1", len(info.Tracks))
+	}
+	if info.Tracks[0].Index != 1 {
+		t.Errorf("audio stream index = %d, want 1 (video stream untouched)", info.Tracks[0].Index)
+	}
+}
+
+// TestProbeFrameRatePrefersAverage: the container's played clock wins over the
+// nominal rate.
+func TestProbeFrameRatePrefersAverage(t *testing.T) {
+	info := probeVideoJSON(t, `{"streams":[{"index":0,"codec_type":"video","avg_frame_rate":"24000/1001","r_frame_rate":"30/1"}]}`)
+	if want := 24000.0 / 1001.0; math.Abs(info.VideoFPS-want) > 1e-9 {
+		t.Errorf("VideoFPS = %v, want %v (avg_frame_rate)", info.VideoFPS, want)
+	}
+}
+
+// TestProbeFrameRateFallsBackToRaw: an unstated average rate falls back to
+// r_frame_rate rather than reading as no rate.
+func TestProbeFrameRateFallsBackToRaw(t *testing.T) {
+	info := probeVideoJSON(t, `{"streams":[{"index":0,"codec_type":"video","avg_frame_rate":"0/0","r_frame_rate":"25/1"}]}`)
+	if info.VideoFPS != 25 {
+		t.Errorf("VideoFPS = %v, want 25 (r_frame_rate)", info.VideoFPS)
+	}
+}
+
+// TestProbeFrameRateSkipsAttachedPictures: cover art is a video stream to
+// ffprobe but not the picture's clock, so it neither supplies a rate nor
+// consumes the "first real video" slot.
+func TestProbeFrameRateSkipsAttachedPictures(t *testing.T) {
+	t.Run("attached picture then real video", func(t *testing.T) {
+		info := probeVideoJSON(t, `{"streams":[
+		  {"index":0,"codec_type":"video","avg_frame_rate":"90000/1","r_frame_rate":"90000/1","disposition":{"attached_pic":1}},
+		  {"index":1,"codec_type":"video","avg_frame_rate":"25/1","r_frame_rate":"25/1","disposition":{"attached_pic":0}}
+		]}`)
+		if info.VideoFPS != 25 {
+			t.Errorf("VideoFPS = %v, want 25 from the real video stream", info.VideoFPS)
+		}
+	})
+	t.Run("attached picture only", func(t *testing.T) {
+		info := probeVideoJSON(t, `{"streams":[
+		  {"index":0,"codec_type":"video","avg_frame_rate":"25/1","r_frame_rate":"25/1","disposition":{"attached_pic":1}}
+		]}`)
+		if info.VideoFPS != 0 {
+			t.Errorf("VideoFPS = %v, want 0 (no real video stream)", info.VideoFPS)
+		}
+	})
+}
+
+// TestProbeFrameRateUnknownForNoVideoOrNoRate pins every "do not guess" case,
+// including a later rated video after an unrated first one: no scanning.
+func TestProbeFrameRateUnknownForNoVideoOrNoRate(t *testing.T) {
+	cases := map[string]string{
+		"audio only": `{"streams":[{"index":0,"codec_type":"audio","channels":2}]}`,
+		"unstated":   `{"streams":[{"index":0,"codec_type":"video","avg_frame_rate":"N/A","r_frame_rate":"N/A"}]}`,
+		"zero ratio": `{"streams":[{"index":0,"codec_type":"video","avg_frame_rate":"0/0","r_frame_rate":"0/0"}]}`,
+		"first unrated, later rated": `{"streams":[
+		  {"index":0,"codec_type":"video"},
+		  {"index":1,"codec_type":"video","avg_frame_rate":"25/1","r_frame_rate":"25/1"}
+		]}`,
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			if info := probeVideoJSON(t, payload); info.VideoFPS != 0 {
+				t.Errorf("VideoFPS = %v, want 0", info.VideoFPS)
+			}
+		})
 	}
 }

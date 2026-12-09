@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/dsp/mfcc"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
 	"github.com/Subject412/dubarr/backend/internal/probe"
@@ -386,6 +387,23 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "library target not found")
 		return
 	}
+	// #498: a vault track and a library target from different titles must never
+	// be paired. The check runs before the duplicate-language verdict so a
+	// mismatched target cannot pretend to decide it.
+	if matched, err := s.store.VaultTrackMatchesLibraryTarget(r.Context(), track.ID, lib.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not compare the vault track and the library target")
+		return
+	} else if !matched {
+		writeError(w, http.StatusConflict, differentTitleRefusal)
+		return
+	}
+	// #501: appending a second track in a language the target already carries
+	// publishes "success" without the requested dub. The mirror is the same
+	// source donor approval reads; the mux re-checks the live container.
+	if probe.HasLanguage(lib.AudioLanguages, track.LangISO2) {
+		writeError(w, http.StatusConflict, duplicateLanguageRefusal(track.LangISO2))
+		return
+	}
 	if err := eligibilityError(lib, req.ForceIgnoreTagFilter); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -409,6 +427,23 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, jobInfo(rec))
 }
+
+// duplicateLanguageRefusal is #501's create/publish sentence. The token is
+// donor.ReasonDuplicateLanguage: approval refuses the same condition under
+// the same verdict, so the operator reads one rule.
+func duplicateLanguageRefusal(code string) string {
+	name := probe.LanguageName(code)
+	if name == "" {
+		name = code
+	}
+	return fmt.Sprintf("target already carries %s; refusing to append a duplicate audio track (%s); replace the existing track from the Vault if it should be swapped",
+		name, donor.ReasonDuplicateLanguage)
+}
+
+// differentTitleRefusal is #498's create/publish sentence. Identity is the
+// reuse join's rule (store.VaultTrackMatchesLibraryTarget), not a second
+// heuristic: a mismatch means the pair names two different titles.
+const differentTitleRefusal = "the vault track and the library target are different titles; refusing to pair them"
 
 // eligibilityError enforces the Processing Gate verdict. Force (already checked
 // against settings by the caller) bypasses the gate only: a target with no
@@ -845,6 +880,32 @@ func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 	id, ok := syncJobID(w, r)
 	if !ok {
 		return
+	}
+	// #501: the mirror may have learned the language since the job was created
+	// (a sibling just published). Refuse before the marker so Publish never
+	// admits a second track; the mux still re-checks the live container.
+	rec, found, err := s.store.SyncJobByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the sync job")
+		return
+	}
+	if found {
+		// #498: the target row may have changed since creation, or the job may
+		// predate the create guard. Refuse a mismatched pair before the marker.
+		if matched, merr := s.store.VaultTrackMatchesLibraryTarget(r.Context(), rec.TargetTrackID, rec.TargetLibraryCacheID); merr != nil {
+			writeError(w, http.StatusInternalServerError, "could not compare the vault track and the library target")
+			return
+		} else if !matched {
+			writeError(w, http.StatusConflict, differentTitleRefusal)
+			return
+		}
+		if lib, ok, lerr := s.store.LibraryCacheJobTargetByID(r.Context(), rec.TargetLibraryCacheID); lerr != nil {
+			writeError(w, http.StatusInternalServerError, "could not read the library target")
+			return
+		} else if ok && probe.HasLanguage(lib.AudioLanguages, rec.TargetLangISO2) {
+			writeError(w, http.StatusConflict, duplicateLanguageRefusal(rec.TargetLangISO2))
+			return
+		}
 	}
 	if err := s.store.RequestSyncJobPublish(r.Context(), id); err != nil {
 		switch {

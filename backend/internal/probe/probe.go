@@ -145,7 +145,13 @@ type MediaInfo struct {
 	// malformed value never becomes 0.
 	StartTime      time.Duration `json:"-"`
 	StartTimeKnown bool          `json:"-"`
-	Tracks         []AudioTrack  `json:"audio_tracks"`
+	// VideoFPS is the donor picture's frame rate: the first real video
+	// stream's avg_frame_rate, else its r_frame_rate. 0 means unknown — no
+	// video stream, no stated rate, or an implausible one — never a guess. It
+	// feeds ADR-0032's container cross-check and stays out of every API
+	// payload, like StartTime.
+	VideoFPS float64      `json:"-"`
+	Tracks   []AudioTrack `json:"audio_tracks"`
 }
 
 // TrackDuration returns the duration of the audio track whose container-wide
@@ -361,12 +367,16 @@ type ffprobeDoc struct {
 		ChannelLayout string `json:"channel_layout"`
 		// BitRate/SampleRate accept either JSON form: ffprobe prints them as
 		// quoted strings, while hand-written fixtures often use bare numbers.
-		BitRate     ffprobeNumber     `json:"bit_rate"`
-		SampleRate  ffprobeNumber     `json:"sample_rate"`
-		Duration    string            `json:"duration"`
-		StartTime   ffprobeNumber     `json:"start_time"`
-		Tags        map[string]string `json:"tags"`
-		Disposition map[string]int    `json:"disposition"`
+		BitRate    ffprobeNumber `json:"bit_rate"`
+		SampleRate ffprobeNumber `json:"sample_rate"`
+		Duration   string        `json:"duration"`
+		StartTime  ffprobeNumber `json:"start_time"`
+		// Frame rate fields are rationals ("24000/1001") on video streams;
+		// ffprobeNumber keeps either JSON form.
+		AvgFrameRate ffprobeNumber     `json:"avg_frame_rate"`
+		RFrameRate   ffprobeNumber     `json:"r_frame_rate"`
+		Tags         map[string]string `json:"tags"`
+		Disposition  map[string]int    `json:"disposition"`
 	} `json:"streams"`
 	Format struct {
 		FormatName string        `json:"format_name"`
@@ -392,7 +402,19 @@ func parseFFprobe(path string, raw []byte) (*MediaInfo, error) {
 	}
 	info.StartTime, info.StartTimeKnown = parseSeconds(doc.Format.StartTime)
 
+	videoSeen := false
 	for _, s := range doc.Streams {
+		if strings.EqualFold(s.CodecType, "video") {
+			// Attached pictures (cover art, thumbnails) are video streams to
+			// ffprobe but are not the picture's clock. The first real video
+			// stream owns the answer, and a later one is never consulted even
+			// when the first states nothing: that would be a second guess.
+			if !videoSeen && s.Disposition["attached_pic"] == 0 {
+				videoSeen = true
+				info.VideoFPS = firstParsedFrameRate(s.AvgFrameRate, s.RFrameRate)
+			}
+			continue
+		}
 		if !strings.EqualFold(s.CodecType, "audio") {
 			continue
 		}
@@ -439,6 +461,62 @@ func parseSeconds(raw ffprobeNumber) (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(math.Round(sec * float64(time.Second))), true
+}
+
+// maxFrameRate bounds a plausible picture rate. It is a guard against
+// container artefacts such as r_frame_rate "90000/1" on some MPEG-TS streams,
+// not a film limit: a fabricated rate would make ADR-0032's cross-check invent
+// a disagreement the picture does not have, so anything outside this range is
+// unknown.
+const maxFrameRate = 240
+
+// ParseFrameRate reads an ffprobe rational such as "24000/1001"; a plain number
+// is accepted too. ok=false means unknown rather than a rate: empty, "N/A", a
+// zero denominator, non-finite values and anything outside 0 < fps <=
+// maxFrameRate are rejected. This is the one parser both the ingest probe and
+// the target-side mux probe use, so their ratio compares the same quantities.
+func ParseFrameRate(raw string) (float64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "N/A") {
+		return 0, false
+	}
+	num, den, hasDen := strings.Cut(raw, "/")
+	if !hasDen {
+		n, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return plausibleFrameRate(n)
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	d, err := strconv.ParseFloat(strings.TrimSpace(den), 64)
+	if err != nil || d == 0 || math.IsNaN(d) || math.IsInf(d, 0) {
+		return 0, false
+	}
+	return plausibleFrameRate(n / d)
+}
+
+func plausibleFrameRate(fps float64) (float64, bool) {
+	if fps <= 0 || fps > maxFrameRate {
+		return 0, false
+	}
+	return fps, true
+}
+
+// firstParsedFrameRate prefers the container's average rate (the clock it says
+// it played at) over the nominal r_frame_rate, and returns 0 when neither
+// stream field is usable.
+func firstParsedFrameRate(avg, raw ffprobeNumber) float64 {
+	if fps, ok := ParseFrameRate(string(avg)); ok {
+		return fps
+	}
+	if fps, ok := ParseFrameRate(string(raw)); ok {
+		return fps
+	}
+	return 0
 }
 
 // parsePositiveInt parses an optional numeric field ("" or "N/A" -> 0). A

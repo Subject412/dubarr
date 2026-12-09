@@ -993,6 +993,17 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool, published
 		return nil
 	}
 
+	// #498: a vault track and a library target from different titles are never
+	// muxed. This runs before the transcode plan and staging, so a row created
+	// before the server guard (or whose target changed while it waited) fails
+	// terminally instead of opening the container.
+	if ok, err := w.store.VaultTrackMatchesLibraryTarget(ctx, rec.TargetTrackID, rec.TargetLibraryCacheID); err != nil {
+		return atStage("identity", err)
+	} else if !ok {
+		return atStage("identity", fmt.Errorf("syncworker: job %d: vault track %d and library target %d are different titles",
+			id, rec.TargetTrackID, rec.TargetLibraryCacheID))
+	}
+
 	report, err := recordedReport(rec)
 	if err != nil {
 		return atStage("report", err)

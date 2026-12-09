@@ -535,6 +535,36 @@ func (s *Store) VaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64) 
 	return out, nil
 }
 
+// mediaIdentityPredicate is the reuse join's media identity: the clause that
+// says a vault_media row (vm) and an arr_library_cache row (alc) describe the
+// same title. It is shared with VaultTrackMatchesLibraryTarget so selection and
+// refusal cannot drift: a movie matches by tmdb, else tvdb, else title+year; an
+// episode matches its series by tvdb, else tmdb, else title.
+const mediaIdentityPredicate = `
+		  (alc.media_type = 'movie' AND vm.media_type = 'movie' AND (
+		     (COALESCE(alc.tmdb_id, 0) > 0 AND vm.tmdb_id = alc.tmdb_id)
+		     OR (COALESCE(alc.tmdb_id, 0) = 0 AND COALESCE(alc.tvdb_id, 0) > 0 AND vm.tvdb_id = alc.tvdb_id)
+		     OR (COALESCE(alc.tmdb_id, 0) = 0 AND COALESCE(alc.tvdb_id, 0) = 0
+		         AND vm.title = alc.title COLLATE NOCASE
+		         AND COALESCE(vm.year, 0) = COALESCE(alc.year, 0))
+		  ))
+		  OR
+		  (alc.media_type = 'episode' AND vm.media_type = 'series' AND (
+		     (COALESCE(alc.tvdb_id, 0) > 0 AND vm.tvdb_id = alc.tvdb_id)
+		     OR (COALESCE(alc.tvdb_id, 0) = 0 AND COALESCE(alc.tmdb_id, 0) > 0 AND vm.tmdb_id = alc.tmdb_id)
+		     OR (COALESCE(alc.tvdb_id, 0) = 0 AND COALESCE(alc.tmdb_id, 0) = 0
+		         AND vm.title = alc.title COLLATE NOCASE)
+		  ))`
+
+// audioTrackCoordinatesPredicate is the reuse join's track coordinates: a movie
+// track has no season/episode; an episode track matches the cache row's exact
+// season and episode.
+const audioTrackCoordinatesPredicate = `((alc.media_type = 'movie'
+		        AND at.season_number IS NULL AND at.episode_number IS NULL)
+		       OR (alc.media_type = 'episode'
+		           AND at.season_number = alc.season_number
+		           AND at.episode_number = alc.episode_number))`
+
 // readVaultTracksForLibraryIDs runs the batched read for one chunk of ids and
 // merges the rows into out.
 //
@@ -554,27 +584,9 @@ func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int
 	query := `
 		SELECT alc.id, at.lang_iso2, at.id
 		FROM arr_library_cache alc
-		JOIN vault_media vm ON
-		  (alc.media_type = 'movie' AND vm.media_type = 'movie' AND (
-		     (COALESCE(alc.tmdb_id, 0) > 0 AND vm.tmdb_id = alc.tmdb_id)
-		     OR (COALESCE(alc.tmdb_id, 0) = 0 AND COALESCE(alc.tvdb_id, 0) > 0 AND vm.tvdb_id = alc.tvdb_id)
-		     OR (COALESCE(alc.tmdb_id, 0) = 0 AND COALESCE(alc.tvdb_id, 0) = 0
-		         AND vm.title = alc.title COLLATE NOCASE
-		         AND COALESCE(vm.year, 0) = COALESCE(alc.year, 0))
-		  ))
-		  OR
-		  (alc.media_type = 'episode' AND vm.media_type = 'series' AND (
-		     (COALESCE(alc.tvdb_id, 0) > 0 AND vm.tvdb_id = alc.tvdb_id)
-		     OR (COALESCE(alc.tvdb_id, 0) = 0 AND COALESCE(alc.tmdb_id, 0) > 0 AND vm.tmdb_id = alc.tmdb_id)
-		     OR (COALESCE(alc.tvdb_id, 0) = 0 AND COALESCE(alc.tmdb_id, 0) = 0
-		         AND vm.title = alc.title COLLATE NOCASE)
-		  ))
+		JOIN vault_media vm ON (` + mediaIdentityPredicate + `)
 		JOIN audio_tracks at ON at.vault_media_id = vm.id
-		  AND ((alc.media_type = 'movie'
-		        AND at.season_number IS NULL AND at.episode_number IS NULL)
-		       OR (alc.media_type = 'episode'
-		           AND at.season_number = alc.season_number
-		           AND at.episode_number = alc.episode_number))
+		  AND ` + audioTrackCoordinatesPredicate + `
 		LEFT JOIN vault_sets vs ON vs.id = at.set_id
 		WHERE alc.id IN (` + placeholders(len(cacheIDs)) + `)
 		  AND (vs.state = 'active'
@@ -609,6 +621,33 @@ func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int
 		return fmt.Errorf("store: iterate vault tracks for library ids: %w", err)
 	}
 	return nil
+}
+
+// VaultTrackMatchesLibraryTarget reports whether the archived track and the
+// arr_library_cache row describe the same media. It is the reuse join's
+// identity rule as a boolean: a movie by tmdb, else tvdb, else title+year; an
+// episode by series tvdb, else tmdb, else title, and the same season/episode.
+// Unknown ids answer false, nil.
+func (s *Store) VaultTrackMatchesLibraryTarget(ctx context.Context, vaultTrackID, libraryCacheID int64) (bool, error) {
+	if vaultTrackID <= 0 || libraryCacheID <= 0 {
+		return false, nil
+	}
+	var one int
+	err := s.DB.QueryRowContext(ctx, `
+		SELECT 1
+		FROM audio_tracks at
+		JOIN vault_media vm ON vm.id = at.vault_media_id
+		JOIN arr_library_cache alc ON alc.id = ? AND (`+mediaIdentityPredicate+`)
+		WHERE at.id = ? AND `+audioTrackCoordinatesPredicate,
+		libraryCacheID, vaultTrackID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: compare vault track %d with library cache %d: %w",
+			vaultTrackID, libraryCacheID, err)
+	}
+	return true, nil
 }
 
 // VaultTracksForTarget is the single-title convenience over the batched read,

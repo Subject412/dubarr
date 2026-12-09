@@ -387,6 +387,16 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "library target not found")
 		return
 	}
+	// #498: a vault track and a library target from different titles must never
+	// be paired. The check runs before the duplicate-language verdict so a
+	// mismatched target cannot pretend to decide it.
+	if matched, err := s.store.VaultTrackMatchesLibraryTarget(r.Context(), track.ID, lib.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not compare the vault track and the library target")
+		return
+	} else if !matched {
+		writeError(w, http.StatusConflict, differentTitleRefusal)
+		return
+	}
 	// #501: appending a second track in a language the target already carries
 	// publishes "success" without the requested dub. The mirror is the same
 	// source donor approval reads; the mux re-checks the live container.
@@ -429,6 +439,11 @@ func duplicateLanguageRefusal(code string) string {
 	return fmt.Sprintf("target already carries %s; refusing to append a duplicate audio track (%s); replace the existing track from the Vault if it should be swapped",
 		name, donor.ReasonDuplicateLanguage)
 }
+
+// differentTitleRefusal is #498's create/publish sentence. Identity is the
+// reuse join's rule (store.VaultTrackMatchesLibraryTarget), not a second
+// heuristic: a mismatch means the pair names two different titles.
+const differentTitleRefusal = "the vault track and the library target are different titles; refusing to pair them"
 
 // eligibilityError enforces the Processing Gate verdict. Force (already checked
 // against settings by the caller) bypasses the gate only: a target with no
@@ -873,6 +888,15 @@ func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
+		// #498: the target row may have changed since creation, or the job may
+		// predate the create guard. Refuse a mismatched pair before the marker.
+		if matched, merr := s.store.VaultTrackMatchesLibraryTarget(r.Context(), rec.TargetTrackID, rec.TargetLibraryCacheID); merr != nil {
+			writeError(w, http.StatusInternalServerError, "could not compare the vault track and the library target")
+			return
+		} else if !matched {
+			writeError(w, http.StatusConflict, differentTitleRefusal)
+			return
+		}
 		if lib, ok, lerr := s.store.LibraryCacheJobTargetByID(r.Context(), rec.TargetLibraryCacheID); lerr != nil {
 			writeError(w, http.StatusInternalServerError, "could not read the library target")
 			return

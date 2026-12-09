@@ -78,8 +78,15 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
-// insertLibrary creates an arr instance + library row and returns its id.
+// insertLibrary creates an arr instance + library row and returns its id. It
+// keeps the title/year insertMedia archives so every existing create test
+// describes one title; the titled variant seeds a deliberate mismatch.
 func insertLibrary(t *testing.T, db *sql.DB, targetPath, eligibility, originalLang string) int64 {
+	t.Helper()
+	return insertLibraryTitled(t, db, "Fixture", 2020, targetPath, eligibility, originalLang, `["eng"]`)
+}
+
+func insertLibraryTitled(t *testing.T, db *sql.DB, title string, year int, targetPath, eligibility, originalLang, langsJSON string) int64 {
 	t.Helper()
 	res, err := db.Exec(`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
 		VALUES ('test', 'radarr', 'http://localhost', X'00', '0000')`)
@@ -88,10 +95,10 @@ func insertLibrary(t *testing.T, db *sql.DB, targetPath, eligibility, originalLa
 	}
 	instanceID, _ := res.LastInsertId()
 	res, err = db.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		(arr_instance_id, media_type, external_item_id, title, year, original_language_iso2,
 		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 1, 'Fixture', ?, ?, ?, ?, '["eng"]')`,
-		instanceID, originalLang, targetPath, eligibility, eligibility == "eligible")
+		VALUES (?, 'movie', 1, ?, ?, ?, ?, ?, ?, ?)`,
+		instanceID, title, year, originalLang, targetPath, eligibility, eligibility == "eligible", langsJSON)
 	if err != nil {
 		t.Fatalf("insert library: %v", err)
 	}
@@ -142,8 +149,13 @@ func insertTrackWithRole(t *testing.T, db *sql.DB, mediaID int64, group, lang, p
 
 func insertMedia(t *testing.T, st *store.Store) int64 {
 	t.Helper()
+	return insertMediaTitled(t, st, "Fixture", 2020)
+}
+
+func insertMediaTitled(t *testing.T, st *store.Store, title string, year int) int64 {
+	t.Helper()
 	id, err := st.EnsureVaultMedia(context.Background(), store.VaultMediaRecord{
-		MediaType: "movie", Title: "Fixture", Year: 2020, FolderPath: t.TempDir(),
+		MediaType: "movie", Title: title, Year: year, FolderPath: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatalf("EnsureVaultMedia: %v", err)
@@ -294,6 +306,47 @@ func TestCreateJobRefusesDuplicateTargetLanguage(t *testing.T) {
 	body = fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, other)
 	if rec := postJob(t, f.mux, body); rec.Code != http.StatusCreated {
 		t.Fatalf("non-duplicate create = %d %s, want 201", rec.Code, rec.Body)
+	}
+}
+
+// TestCreateJobRefusesMismatchedPair is #498 at creation: a vault track and a
+// library target from different titles must never be paired. The check is the
+// reuse join's identity rule, so a title+year match still creates; only the
+// mismatch is refused, and no job row is written.
+func TestCreateJobRefusesMismatchedPair(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "pl.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-1", "pl", trackPath)
+
+	mismatch := insertLibraryTitled(t, f.db.DB, "Shrek 2", 2004,
+		filepath.Join(dir, "shrek2.mkv"), "eligible", "eng", `["eng"]`)
+
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, mismatch)
+	rec := postJob(t, f.mux, body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched create = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "different titles") {
+		t.Errorf("mismatched create body = %s, want the different-titles sentence", rec.Body)
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
+	}
+
+	match := insertLibraryTitled(t, f.db.DB, "Fixture", 2020,
+		filepath.Join(dir, "fixture.mkv"), "eligible", "eng", `["eng"]`)
+	body = fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, match)
+	if rec := postJob(t, f.mux, body); rec.Code != http.StatusCreated {
+		t.Fatalf("matching create = %d %s, want 201", rec.Code, rec.Body)
 	}
 }
 
@@ -1895,6 +1948,48 @@ func TestPublishRefusesDuplicateTargetLanguage(t *testing.T) {
 	setAudioLanguages(t, q.db.DB, q.libID, `["eng"]`)
 	if rec := post(); rec.Code != http.StatusAccepted {
 		t.Fatalf("publish after clearing the duplicate = %d %s, want 202", rec.Code, rec.Body)
+	}
+}
+
+// TestPublishRefusesMismatchedPair is #498 at Publish: the target row may have
+// changed since the job was created (or the job predates the create guard).
+// A mismatched pair answers 409 before the marker, so the mux is never
+// admitted; aligning the row again restores the ordinary 202 path.
+func TestPublishRefusesMismatchedPair(t *testing.T) {
+	q := newQueueFixture(t)
+	jobID := q.seed(t, store.SyncJobReadyForReview)
+	q.wireWorker(t)
+
+	retitle := func(title string, year int) {
+		t.Helper()
+		if _, err := q.db.DB.Exec(
+			`UPDATE arr_library_cache SET title = ?, year = ? WHERE id = ?`,
+			title, year, q.libID); err != nil {
+			t.Fatalf("retitle library %d: %v", q.libID, err)
+		}
+	}
+	post := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(jobID, 10)+"/publish", nil))
+		return recorder
+	}
+
+	retitle("Shrek 2", 2004)
+	rec := post()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched publish = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "different titles") {
+		t.Errorf("mismatched publish body = %s, want the different-titles sentence", rec.Body)
+	}
+	if got := jobRecByID(q, jobID); got.PublishRequestedAt != "" {
+		t.Errorf("refused publish set publish_requested_at = %q", got.PublishRequestedAt)
+	}
+
+	retitle("Fixture", 2020)
+	if rec := post(); rec.Code != http.StatusAccepted {
+		t.Fatalf("publish after aligning the pair = %d %s, want 202", rec.Code, rec.Body)
 	}
 }
 

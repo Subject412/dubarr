@@ -25,6 +25,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/extract"
 	"github.com/Subject412/dubarr/backend/internal/library"
 	"github.com/Subject412/dubarr/backend/internal/naming"
+	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/queue"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -1225,6 +1226,33 @@ func (r *extractRig) seedApprovedDonor(t *testing.T, donorPath, title string, ye
 	return r.seedApprovedDonorAssigned(t, donorPath, title, year, nil)
 }
 
+// rigTargetProbeJSON is #516's matched-target answer for the rig's plain-text
+// target stubs. They exist to satisfy the regular-file check and are not media
+// files, so the fixture stands in for a target video carrying one audio track.
+const rigTargetProbeJSON = `{"format":{"format_name":"matroska","duration":"600.0"},"streams":[
+ {"index":0,"codec_type":"audio","codec_name":"eac3","channels":6,"channel_layout":"5.1","duration":"600.0","tags":{"language":"eng"}}]}`
+
+// approveProber is the prober the rig wires into queue.RegisterRoutes through
+// the same queue.Dependencies.Prober seam main.go uses. Approval now probes the
+// matched target as well as the donor (#516); the fixtures build real donor MKVs
+// but a plain-text target stub, so the donor goes to the host ffprobe and only
+// targetPath gets the canned one-audio-track answer. A blanket canned probe
+// would hide a real donor's tracks, and a real probe on the stub would refuse
+// the row as unprobeable.
+func (r *extractRig) approveProber(targetPath string) *probe.Prober {
+	return probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[len(args)-1] == targetPath {
+				return []byte(rigTargetProbeJSON), nil
+			}
+			return exec.CommandContext(ctx, name, args...).Output()
+		},
+		CacheSize: -1,
+	})
+}
+
 // seedApprovedDonorAssigned is seedApprovedDonor with the operator's language
 // assignments, sent as the listing's ?assign query and confirmed in the approve
 // body the way the Donors page does after a track is named.
@@ -1280,6 +1308,7 @@ func (r *extractRig) seedApprovedDonorAssigned(t *testing.T, donorPath, title st
 	queue.RegisterRoutes(mux, queue.Dependencies{
 		DB:           r.store.DB,
 		Settings:     r.settings,
+		Prober:       r.approveProber(targetPath),
 		RequireAdmin: func(h http.Handler) http.Handler { return h },
 	})
 	var id int64

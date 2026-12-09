@@ -13,6 +13,7 @@ const items = [
     episode_number: null,
     filename: 'Shrek.2001.pl.mka',
     file_size: 20 * 1024 * 1024,
+    missing: false,
     sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
     language: 'pl',
     language_iso3: 'pol',
@@ -36,6 +37,7 @@ const items = [
     episode_number: 2,
     filename: 'Minions.S01E02.pl.mka',
     file_size: 1024,
+    missing: false,
     sha256: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
     language: 'pl',
     variant: 'dubbing',
@@ -132,6 +134,28 @@ describe('vault page', () => {
     expect(badge).toHaveTextContent('Reference only')
     // The archival row carries no reference badge.
     expect(within(within(group).getByTestId('vault-item-8')).queryByText('Reference only')).toBeNull()
+  })
+
+  it('marks a missing file on its row and in the summary', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vaultFetch({
+        items: [{ ...items[0], missing: true, file_size: null }, items[1]],
+        missing: 1,
+      }),
+    )
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const group = await openRootGroup()
+    const lost = within(group).getByTestId('vault-item-7')
+    expect(
+      within(lost).getByTitle('The archived file is missing from disk.'),
+    ).toHaveTextContent('File missing')
+    // A present row carries no missing badge.
+    expect(within(within(group).getByTestId('vault-item-8')).queryByText('File missing')).toBeNull()
+
+    const summary = screen.getByTestId('vault-location-summary')
+    expect(summary).toHaveTextContent('1 track is missing from disk and cannot be muxed.')
   })
 
   it('shows a count badge', async () => {

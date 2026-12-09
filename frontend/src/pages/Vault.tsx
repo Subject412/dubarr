@@ -411,6 +411,8 @@ export function VaultPage() {
   const conflictsLost = anomalies.isError && !anomalies.data
   const detailReadLost = setsDetailLost || conflictsLost
   const runRows = runs.data?.items ?? []
+  const missing = vault.data?.missing ?? 0
+  const missingMembers = anomalies.data?.missing ?? []
   const needsOrganise = vault.data?.needs_organise ?? 0
   const noArrTarget = vault.data?.no_arr_target ?? 0
   const outsideMediaRoots = vault.data?.outside_media_roots ?? 0
@@ -765,11 +767,17 @@ export function VaultPage() {
         busy={apply.isPending}
       />
 
-      {(needsOrganise > 0 || noArrTarget > 0 || outsideMediaRoots > 0) && (
+      {(missing > 0 || needsOrganise > 0 || noArrTarget > 0 || outsideMediaRoots > 0) && (
         <div
           data-testid="vault-location-summary"
           className="mt-5 space-y-1 rounded-xl border border-ink-800 bg-ink-900 px-4 py-3 text-sm text-zinc-300"
         >
+          {missing > 0 && (
+            <p>
+              {missing} {missing === 1 ? 'track is' : 'tracks are'} missing from disk and cannot be
+              muxed.
+            </p>
+          )}
           {needsOrganise > 0 && (
             <p>
               {needsOrganise} {needsOrganise === 1 ? 'track needs' : 'tracks need'} organising.
@@ -821,13 +829,33 @@ export function VaultPage() {
       )}
 
       {anomalies.data &&
-        (anomalies.data.conflicts.length > 0 || anomalies.data.mixed_sets.length > 0) && (
+        (anomalies.data.conflicts.length > 0 ||
+          anomalies.data.mixed_sets.length > 0 ||
+          missingMembers.length > 0) && (
           <div className="mt-5" data-testid="vault-set-anomalies">
             <Card
               title="Vault set conflicts"
               description="Pre-existing groups that mix donors, titles or episodes, and duplicate members from before Vault Sets. This is a report only: nothing here is rewritten. Re-extract the donor to replace a set cleanly."
             >
               <div className="space-y-3 text-sm text-zinc-300">
+                {missingMembers.length > 0 && (
+                  <div>
+                    <p className="text-xs uppercase tracking-wider text-zinc-500">
+                      Missing files ({missingMembers.length})
+                    </p>
+                    <ul className="mt-1">
+                      {missingMembers.map((member) => (
+                        <li key={member.id} className="py-1 text-xs">
+                          <span className="text-zinc-200">
+                            {member.language}
+                            {member.variant !== 'standard' ? ` · ${member.variant}` : ''}
+                          </span>
+                          <span className="ml-2 font-mono text-zinc-500">{member.path}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {anomalies.data.mixed_sets.length > 0 && (
                   <div>
                     <p className="text-xs uppercase tracking-wider text-zinc-500">

@@ -1024,6 +1024,11 @@ export type VaultItem = {
   filename: string
   /** Null when the stored path cannot be resolved or the file cannot be stat'ed. */
   file_size: number | null
+  /**
+   * The archived file was checked and is gone from disk (or is not a regular
+   * file). An unresolvable path is never reported missing.
+   */
+  missing: boolean
   sha256: string
   language: string
   language_iso3?: string
@@ -1059,6 +1064,8 @@ export type VaultItem = {
 
 export type VaultResponse = {
   items: VaultItem[]
+  /** Tracks whose archived file is proven missing from disk. */
+  missing: number
   /** Tracks whose projected path differs from where the file is. */
   needs_organise: number
   no_arr_target: number
@@ -1086,6 +1093,8 @@ export type VaultSetMemberItem = {
   source_release_name: string
   path: string
   sha256: string
+  /** The member's archived file is proven missing from disk. */
+  missing: boolean
   /** `reference` tracks are timing references only, never a mux source. */
   track_role: 'archival' | 'reference'
 }
@@ -1140,6 +1149,8 @@ export type VaultSetConflictItem = {
 export type VaultSetAnomaliesResponse = {
   conflicts: VaultSetConflictItem[]
   mixed_sets: VaultSetItem[]
+  /** Members and legacy rows whose archived file is proven missing from disk. */
+  missing: VaultSetMemberItem[]
 }
 
 /** Which archived tracks a rename plan covers (#47). */

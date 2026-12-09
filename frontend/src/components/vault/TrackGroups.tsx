@@ -71,6 +71,13 @@ function TrackRow({
             donor {item.source_release_name}
           </p>
         )}
+        {item.missing && (
+          <p className="mt-1">
+            <span title="The archived file is missing from disk.">
+              <Badge tone="danger">File missing</Badge>
+            </span>
+          </p>
+        )}
       </td>
       <td className="px-4 py-3 align-top">
         <p className="truncate text-sm text-zinc-200" title={item.title}>
@@ -149,6 +156,7 @@ function SetHeaderRow({
   folder: string
   columns: number
 }) {
+  const missing = group.items.filter((item) => item.missing).length
   return (
     <tr
       data-testid={`vault-set-${folder === '' ? 'root' : folder}::${group.key}`}
@@ -171,6 +179,11 @@ function SetHeaderRow({
             <Badge tone={setStateTone(group.state)}>{group.stateLabel || group.state}</Badge>
           )}
           <span className="text-[11px] text-zinc-500">{memberCount(group.items.length)}</span>
+          {missing > 0 && (
+            <span title="These files are missing from disk and cannot be muxed.">
+              <Badge tone="warning">{missing} missing</Badge>
+            </span>
+          )}
           {group.mixed && (
             <span title={group.mixedDimensions.join(', ')}>
               <Badge tone="warning">Mixed set</Badge>

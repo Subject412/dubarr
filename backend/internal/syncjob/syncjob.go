@@ -183,7 +183,7 @@ type Service struct {
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
 //	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
 //	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
-//	POST /api/sync/jobs/{id}/cancel  dismiss a job in review (200)
+//	POST /api/sync/jobs/{id}/cancel  cancel a queued, held or needs-review job (200)
 //	GET  /api/sync/jobs/{id}/preview a scene manifest for a job in review
 //	POST /api/sync/jobs/{id}/preview/scene generate another candidate window
 //	GET  /api/sync/jobs/{id}/preview/{scene}/{file} a sample, byte-ranged
@@ -570,8 +570,10 @@ type MuxQueueItem struct {
 	// claimed by the worker and offers no click.
 	CanStart   bool `json:"can_start"`
 	CanDismiss bool `json:"can_dismiss"`
-	// CanHint and CanCancel are the review hand-off: both true exactly on
-	// needs_review, where Start is not offered and Dismiss does not apply.
+	// CanHint is the review hand-off: true exactly on needs_review, where Start
+	// is not offered and Dismiss does not apply. CanCancel is the transition
+	// table's move to cancelled — queued, held and needs_review today — so the
+	// queue offers Cancel exactly where the route would accept it.
 	CanHint   bool `json:"can_hint"`
 	CanCancel bool `json:"can_cancel"`
 	// AnchorFilmTimeMS is the report checkpoint the bench should open at (its
@@ -713,7 +715,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		CanStart:           canStart(job, manual),
 		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
 		CanHint:            job.Status == store.SyncJobNeedsReview,
-		CanCancel:          job.Status == store.SyncJobNeedsReview,
+		CanCancel:          store.CanTransitionSyncJob(job.Status, store.SyncJobCancelled),
 		AnchorFilmTimeMS:   job.AnchorFilmTimeMS,
 		HintCount:          job.HintCount,
 		LastHintMS:         job.LastHintMS,

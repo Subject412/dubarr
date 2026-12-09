@@ -344,6 +344,64 @@ func TestReconcileReplacementsNeedsAttentionOnMissingFinal(t *testing.T) {
 	}
 }
 
+// newMissingOldReplacementDetail records a prepared restore whose old file was
+// already absent: there is no trash link to restore, so a missing destination is
+// a clean rollback rather than needs_attention.
+func newMissingOldReplacementDetail(t *testing.T) string {
+	t.Helper()
+	raw, err := json.Marshal(store.VaultReplacementDetail{
+		Codec:              "eac3",
+		Channels:           "2.0",
+		ChannelCount:       2,
+		BitrateBPS:         1536000,
+		SampleRate:         48000,
+		DurationMS:         11620,
+		SourceReleaseName:  "Better.Release.PL.mkv",
+		SourceCodec:        "flac",
+		SourceChannelCount: 8,
+		OldFileMissing:     true,
+	})
+	if err != nil {
+		t.Fatalf("marshal replacement detail: %v", err)
+	}
+	return string(raw)
+}
+
+// TestReconcileReplacementsMissingOldFileRollsBack covers the crash window of a
+// restore over an absent file: neither the old bytes nor the new bytes are at
+// the destination, and no trash link exists, so the row finishes rolled_back.
+func TestReconcileReplacementsMissingOldFileRollsBack(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes removed before the restore"))
+	if err := os.Remove(old.Path); err != nil {
+		t.Fatalf("remove final: %v", err)
+	}
+
+	trashRel := ".trash/20261130T120000Z-1-old.pl.mka"
+	id := h.prepareReplacement(t, old, trashRel, digestOf([]byte("never landed")), newMissingOldReplacementDetail(t))
+	if err := h.writer.ReconcileReplacements(h.ctx); err != nil {
+		t.Fatalf("ReconcileReplacements: %v", err)
+	}
+
+	rec, _ := replacementStatus(t, h, id)
+	if rec.Status != store.VaultReplacementRolledBack {
+		t.Fatalf("replacement after reconcile = %+v, want rolled_back", rec)
+	}
+	if rec.Detail == "" {
+		t.Error("rolled_back row has no detail for the operator")
+	}
+	if _, err := os.Lstat(old.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("reconciliation created a destination out of nothing: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(h.vault, filepath.FromSlash(trashRel))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("reconciliation claimed a trash entry that never existed: %v", err)
+	}
+	track, found, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil || !found || track.SHA256 != old.SHA256 {
+		t.Errorf("track after rollback = %+v (found %v, err %v), want the recorded old digest", track, found, err)
+	}
+}
+
 // TestReconcileReplacementsNeedsAttentionOnIncompleteDetail pins the rule that
 // only complete metadata finishes a roll-forward: valid JSON missing codec,
 // channels or a positive channel count must not overwrite audio_tracks, while a

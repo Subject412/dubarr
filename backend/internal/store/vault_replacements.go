@@ -197,6 +197,12 @@ type VaultReplacementDetail struct {
 	// prepared-row shape.
 	NewSetID     int64  `json:"new_set_id,omitempty"`
 	NewGroupUUID string `json:"new_group_uuid,omitempty"`
+	// OldFileMissing records a restore over a destination that was already
+	// absent when the replacement was prepared: there were no old bytes to move
+	// to the Vault Trash, so a missing destination is a clean rollback rather
+	// than needs_attention (ADR-0015, #512). It is detail-only: the audit table
+	// carries the digests, not this fact.
+	OldFileMissing bool `json:"old_file_missing,omitempty"`
 }
 
 // VaultTrackUpdate is the metadata written to audio_tracks when a replacement

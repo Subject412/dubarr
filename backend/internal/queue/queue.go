@@ -25,6 +25,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/extract"
+	"github.com/Subject412/dubarr/backend/internal/httpsec"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -156,7 +157,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))
 	mux.Handle("POST /api/queue/{id}/upgrade", admin(svc.handleUpgradeApply))
-	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", admin(svc.handleDonorPreview))
+	// The donor audio is an <audio>/<video> src, so a cross-site browser caller
+	// is refused before auth runs (#489).
+	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", httpsec.SameOriginOnly(admin(svc.handleDonorPreview)))
 	return svc
 }
 

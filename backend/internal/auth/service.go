@@ -244,7 +244,12 @@ func bearerToken(header string) (string, bool) {
 
 // setSessionCookie writes the hardened session cookie. Secure is set only for
 // TLS requests so the appliance also works on a plain-HTTP LAN install;
-// SameSite=Lax plus the absence of state-changing GETs covers CSRF.
+// SameSite=Strict is the primary CSRF defence for the two state-changing GETs
+// (#489), which carry their own same-origin gate as a second layer.
+//
+// A top-level navigation from another site arrives without the cookie, but the
+// document is static and the SPA authenticates with same-origin fetches after
+// load, so the session is still recognised and no visible logout occurs (D3).
 func (s *Service) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, expires time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
@@ -252,7 +257,7 @@ func (s *Service) setSessionCookie(w http.ResponseWriter, r *http.Request, value
 		Path:     "/",
 		Expires:  expires,
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 		Secure:   r.TLS != nil,
 	})
 }
@@ -265,7 +270,7 @@ func (s *Service) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 		Secure:   r.TLS != nil,
 	})
 }

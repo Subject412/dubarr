@@ -292,8 +292,8 @@ func TestLoginSetsHardenedCookie(t *testing.T) {
 	if !ck.HttpOnly {
 		t.Error("session cookie is not HttpOnly")
 	}
-	if ck.SameSite != http.SameSiteLaxMode {
-		t.Errorf("session cookie SameSite = %v, want Lax", ck.SameSite)
+	if ck.SameSite != http.SameSiteStrictMode {
+		t.Errorf("session cookie SameSite = %v, want Strict", ck.SameSite)
 	}
 	if ck.Path != "/" {
 		t.Errorf("session cookie Path = %q, want /", ck.Path)
@@ -666,5 +666,38 @@ func TestTokenListRequiresAuth(t *testing.T) {
 	code, body, _ := c.do(http.MethodGet, "/api/auth/tokens", nil)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("anon token list: %d %s, want 401", code, body)
+	}
+}
+
+// TestSessionCookiesAreSameSiteStrict pins D3 on both helpers: the login cookie
+// and the logout clearer. Strict is the primary CSRF defence for the two
+// state-changing GETs (#489); the same-origin gate is the second layer.
+func TestSessionCookiesAreSameSiteStrict(t *testing.T) {
+	svc := &Service{}
+	cases := map[string]func(http.ResponseWriter, *http.Request){
+		"set": func(w http.ResponseWriter, r *http.Request) {
+			svc.setSessionCookie(w, r, "value", time.Now().Add(time.Hour))
+		},
+		"clear": svc.clearSessionCookie,
+	}
+	for name, write := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			write(rec, httptest.NewRequest(http.MethodPost, "http://example.test/api/auth/logout", nil))
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatalf("Set-Cookie count = %d, want 1", len(cookies))
+			}
+			ck := cookies[0]
+			if ck.Name != sessionCookieName {
+				t.Errorf("cookie name = %q, want %q", ck.Name, sessionCookieName)
+			}
+			if ck.SameSite != http.SameSiteStrictMode {
+				t.Errorf("SameSite = %v, want Strict", ck.SameSite)
+			}
+			if !ck.HttpOnly {
+				t.Error("cookie is not HttpOnly")
+			}
+		})
 	}
 }

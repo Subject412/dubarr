@@ -6,7 +6,63 @@
 // feature package would leave the SPA and the other API packages unprotected.
 package httpsec
 
-import "net/http"
+import (
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// crossOriginBlockedBody is the 403 body returned by SameOriginOnly. It is a
+// constant so the route tests and the SPA's error handling agree on the text.
+const crossOriginBlockedBody = `{"error":"cross-origin request blocked"}`
+
+// SameOriginOnly rejects a cross-site browser caller before the wrapped handler
+// does any work. It is the CSRF defence for the two state-changing GETs that
+// cannot become POST: the donor audio <audio>/<video> src and the Sync Studio
+// preview manifest (issue #489).
+//
+// The rules, in order:
+//   - A request carrying Authorization is exempt. A browser cannot attach that
+//     header cross-origin, and CSRF does not apply to a non-cookie credential.
+//   - A present Sec-Fetch-Site must be "same-origin" or "none" (address bar).
+//     "same-site" (a sibling subdomain) and "cross-site" are rejected.
+//   - A present Origin must parse and its host must equal r.Host, port
+//     included. Origin: null and a malformed value fail that test.
+//   - Neither header present is allowed: curl and pre-2020 browsers cannot send
+//     them, and SameSite=Strict on the session cookie is the primary defence.
+//
+// Referrer-Policy: no-referrer removes Referer as a fallback signal, which is
+// why only these two headers are consulted.
+func SameOriginOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" && !sameOriginRequest(r) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(crossOriginBlockedBody))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOriginRequest reports whether the browser-supplied fetch metadata proves
+// the request came from this origin. Absent headers pass; see SameOriginOnly.
+func sameOriginRequest(r *http.Request) bool {
+	switch site := r.Header.Get("Sec-Fetch-Site"); site {
+	case "", "same-origin", "none":
+	default:
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
 
 const (
 	// headerCSP is the Content-Security-Policy response header.

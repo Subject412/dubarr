@@ -146,3 +146,91 @@ func TestCSPRefusesInlineScripts(t *testing.T) {
 		t.Fatalf("script-src carries no pinned hash: %v", sources)
 	}
 }
+
+// TestSameOriginOnlyAllowsSameOriginAndAbsentHeaders is the compatibility half
+// of D2: the SPA, curl and pre-2020 browsers must keep working, and a Bearer
+// request is exempt because a browser cannot attach that header cross-origin.
+func TestSameOriginOnlyAllowsSameOriginAndAbsentHeaders(t *testing.T) {
+	reached := false
+	h := httpsec.SameOriginOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"absent", nil},
+		{"same-origin", map[string]string{"Sec-Fetch-Site": "same-origin"}},
+		{"none (address bar)", map[string]string{"Sec-Fetch-Site": "none"}},
+		{"matching origin", map[string]string{"Origin": "http://example.test"}},
+		{"bearer exemption", map[string]string{
+			"Authorization":  "Bearer secret",
+			"Sec-Fetch-Site": "cross-site",
+			"Origin":         "https://evil.test",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reached = false
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/api/x", nil)
+			for name, value := range tc.headers {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if !reached {
+				t.Fatalf("%s: handler not reached (status %d, body %s)", tc.name, rec.Code, rec.Body.String())
+			}
+			if rec.Code != http.StatusNoContent {
+				t.Errorf("%s: status = %d, want 204", tc.name, rec.Code)
+			}
+		})
+	}
+}
+
+// TestSameOriginOnlyRejectsCrossSite pins every rejection D2 names: a
+// subdomain (same-site) is not same-origin, Origin: null is rejected, and a
+// port mismatch on r.Host is rejected.
+func TestSameOriginOnlyRejectsCrossSite(t *testing.T) {
+	reached := false
+	h := httpsec.SameOriginOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+	}))
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"cross-site", map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{"same-site subdomain", map[string]string{"Sec-Fetch-Site": "same-site"}},
+		{"null origin", map[string]string{"Origin": "null"}},
+		{"foreign origin", map[string]string{"Origin": "https://evil.test"}},
+		{"origin port mismatch", map[string]string{"Origin": "http://example.test:8443"}},
+		{"malformed origin", map[string]string{"Origin": "://nope"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reached = false
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/api/x", nil)
+			for name, value := range tc.headers {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if reached {
+				t.Errorf("%s: handler reached, want blocked", tc.name)
+			}
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s: status = %d, want 403", tc.name, rec.Code)
+			}
+			if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Errorf("%s: Content-Type = %q, want application/json", tc.name, got)
+			}
+			if got := strings.TrimSpace(rec.Body.String()); got != `{"error":"cross-origin request blocked"}` {
+				t.Errorf("%s: body = %q", tc.name, got)
+			}
+		})
+	}
+}

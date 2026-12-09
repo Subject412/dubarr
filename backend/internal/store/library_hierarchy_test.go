@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 )
@@ -167,6 +168,47 @@ func TestListMoviesPaginatesAndCountsWholeSet(t *testing.T) {
 	}
 	if total != 250 || len(rows) != 0 {
 		t.Fatalf("page 6 = %d rows / total %d, want 0/250", len(rows), total)
+	}
+}
+
+// TestHierarchyPageBoundsBoundedOffset pins that a page whose offset would
+// overflow int is clamped to the largest representable offset (an empty page in
+// SQLite) instead of wrapping negative, which SQLite reads as OFFSET 0 and
+// answers with page 1. The largest page that still fits must stay exact.
+func TestHierarchyPageBoundsBoundedOffset(t *testing.T) {
+	cases := []struct {
+		name       string
+		page       int
+		pageSize   int
+		wantLimit  int
+		wantOffset int
+	}{
+		// Absent pageSize defaults to 50 before the guard runs.
+		{"huge page, default size", math.MaxInt, 0, LibraryPageDefaultLimit, math.MaxInt},
+		// Oversized pageSize clamps to 200 before the guard runs.
+		{"huge page, oversized size", math.MaxInt, 100000, LibraryPageMaxLimit, math.MaxInt},
+		{"overflowing page", math.MaxInt/50 + 2, 50, 50, math.MaxInt},
+		{"page overflows at the clamped size", math.MaxInt / 50, 200, 200, math.MaxInt},
+		// The largest page that still fits must keep its exact offset.
+		{"largest fitting page stays exact", math.MaxInt/50 + 1, 50, 50,
+			(math.MaxInt/50 + 1 - 1) * 50},
+		{"largest fitting page at the clamped size", math.MaxInt/LibraryPageMaxLimit + 1, 100000,
+			LibraryPageMaxLimit, (math.MaxInt/LibraryPageMaxLimit + 1 - 1) * LibraryPageMaxLimit},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			limit, offset := hierarchyPageBounds(tc.page, tc.pageSize,
+				LibraryPageDefaultLimit, LibraryPageMaxLimit)
+			if limit != tc.wantLimit {
+				t.Fatalf("limit = %d, want %d", limit, tc.wantLimit)
+			}
+			if offset != tc.wantOffset {
+				t.Fatalf("offset = %d, want %d", offset, tc.wantOffset)
+			}
+			if offset < 0 {
+				t.Fatalf("offset = %d, want a non-negative offset", offset)
+			}
+		})
 	}
 }
 

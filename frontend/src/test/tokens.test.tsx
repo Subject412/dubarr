@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { TokensPage } from '../pages/Tokens'
@@ -104,6 +104,79 @@ describe('token management', () => {
     await waitFor(() => {
       expect(screen.queryByText('dub_NEWTOKENsecretvalue')).not.toBeInTheDocument()
     })
+  })
+
+  it('creates exactly one token when the form is submitted twice before the request settles', async () => {
+    const user = userEvent.setup()
+    let resolvePost: (() => void) | undefined
+    const rows: TokenRow[] = [...SAMPLE]
+    const fetchMock = tokenFetch(SAMPLE, {
+      '/api/auth/tokens': (init) => {
+        if (isMethod(init, 'GET')) return jsonResponse({ tokens: rows })
+        const body = JSON.parse(String(init?.body)) as { name: string }
+        return new Promise<Response>((resolve) => {
+          resolvePost = () => {
+            const created = {
+              id: 99,
+              name: body.name,
+              prefix: 'dub_NEWTOKEN',
+              created_at: '2026-01-02 10:30:00',
+              last_used_at: null,
+              token: 'dub_NEWTOKENsecretvalue',
+            }
+            rows.push(created)
+            resolve(jsonResponse(created, 201))
+          }
+        })
+      },
+    })
+    renderWithProviders(<TokensPage />)
+
+    const input = await screen.findByLabelText('Token name')
+    await user.type(input, 'laptop')
+    const form = input.closest('form')
+    expect(form).not.toBeNull()
+
+    fireEvent.submit(form!)
+    fireEvent.submit(form!)
+
+    const postCalls = () =>
+      fetchMock.mock.calls.filter(([, init]) => isMethod(init as RequestInit, 'POST'))
+    await waitFor(() => expect(postCalls()).toHaveLength(1), { timeout: 2000 })
+
+    const button = screen.getByRole('button', { name: /creating/i })
+    expect(button).toBeDisabled()
+
+    await waitFor(() => expect(resolvePost).toBeDefined(), { timeout: 2000 })
+    resolvePost!()
+
+    const callout = await screen.findByRole('status', { name: /new api token/i }, { timeout: 2000 })
+    expect(within(callout).getByText('dub_NEWTOKENsecretvalue')).toBeInTheDocument()
+    expect(postCalls()).toHaveLength(1)
+    expect(screen.getAllByRole('status', { name: /new api token/i })).toHaveLength(1)
+  })
+
+  it('shows a required-name error and posts nothing for a blank name', async () => {
+    const user = userEvent.setup()
+    const fetchMock = tokenFetch(SAMPLE)
+    renderWithProviders(<TokensPage />)
+
+    const input = await screen.findByLabelText('Token name')
+    await user.type(input, '   ')
+    const form = input.closest('form')
+    expect(form).not.toBeNull()
+
+    fireEvent.submit(form!)
+
+    expect(await screen.findByRole('alert', {}, { timeout: 2000 })).toHaveTextContent(
+      'Token name is required',
+    )
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => isMethod(init as RequestInit, 'POST')),
+    ).toHaveLength(0)
+
+    await user.type(input, 'cli')
+    expect(screen.queryByText('Token name is required')).not.toBeInTheDocument()
   })
 
   it('revokes a token after confirmation', async () => {

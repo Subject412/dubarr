@@ -576,13 +576,17 @@ const audioTrackCoordinatesPredicate = `((alc.media_type = 'movie'
 // every detached row from it is legacy and excluded — keyed on provenance, not
 // on the set row's title/episode, because migration 0017 may place the one set
 // of a title-crossing group at another title or episode.
+//
+// Role outranks age for one language: an archival row is preferred over a
+// newer reference sibling (#507), because approve refuses a reference as a mux
+// source while the archival row is a legal reuse.
 func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int64, out map[int64]map[string]int64) error {
 	args := make([]any, 0, len(cacheIDs))
 	for _, id := range cacheIDs {
 		args = append(args, id)
 	}
 	query := `
-		SELECT alc.id, at.lang_iso2, at.id
+		SELECT alc.id, at.lang_iso2, at.id, COALESCE(at.track_role, 'archival')
 		FROM arr_library_cache alc
 		JOIN vault_media vm ON (` + mediaIdentityPredicate + `)
 		JOIN audio_tracks at ON at.vault_media_id = vm.id
@@ -600,13 +604,17 @@ func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int
 	}
 	defer rows.Close()
 
+	// roleOf mirrors out per language so the preference needs no type ripple:
+	// the public map stays lang -> id.
+	roleOf := make(map[int64]map[string]TrackRole, len(cacheIDs))
 	for rows.Next() {
 		var (
 			cacheID int64
 			lang    string
 			trackID int64
+			rawRole string
 		)
-		if err := rows.Scan(&cacheID, &lang, &trackID); err != nil {
+		if err := rows.Scan(&cacheID, &lang, &trackID, &rawRole); err != nil {
 			return fmt.Errorf("store: scan vault track for library ids: %w", err)
 		}
 		langs := out[cacheID]
@@ -614,8 +622,19 @@ func (s *Store) readVaultTracksForLibraryIDs(ctx context.Context, cacheIDs []int
 			langs = make(map[string]int64)
 			out[cacheID] = langs
 		}
-		// Rows are ordered by id, so a later row is the newer track.
-		langs[lang] = trackID
+		roles := roleOf[cacheID]
+		if roles == nil {
+			roles = make(map[string]TrackRole)
+			roleOf[cacheID] = roles
+		}
+		role := TrackRole(rawRole).Effective()
+		// Rows are ordered by id, so a later row is the newer track, except
+		// that an archival row outranks a newer reference for the same
+		// language.
+		if _, ok := langs[lang]; !ok || (roles[lang] != TrackRoleArchival && role == TrackRoleArchival) {
+			langs[lang] = trackID
+			roles[lang] = role
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("store: iterate vault tracks for library ids: %w", err)

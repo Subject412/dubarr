@@ -683,6 +683,51 @@ func TestVaultTracksForLibraryIDs(t *testing.T) {
 	}
 }
 
+// TestVaultTracksForLibraryIDsPrefersArchival pins #507's selection half: a
+// newer reference row must not shadow an older archival sibling for the same
+// language, because approve refuses the reference while a legal reuse exists.
+func TestVaultTracksForLibraryIDsPrefersArchival(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	libraryID := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
+	mediaID := vaultFixture(t, s, ctx, "movie", 0, 0, "Kraina Lodu", 2000)
+
+	insert := func(role TrackRole) int64 {
+		t.Helper()
+		res, err := s.DB.ExecContext(ctx,
+			`INSERT INTO audio_tracks
+			 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count, track_role)
+			 VALUES (?, 'g', 'pl', ?, 'sha', 'eac3', '5.1', 6, ?)`,
+			mediaID, fmt.Sprintf("/vault/Kraina Lodu.pl.%s.mka", role), string(role))
+		if err != nil {
+			t.Fatalf("insert %s audio_track: %v", role, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("%s audio_track id: %v", role, err)
+		}
+		return id
+	}
+	archivalID := insert(TrackRoleArchival)
+	referenceID := insert(TrackRoleReference)
+	if archivalID >= referenceID {
+		t.Fatalf("fixture ids = archival %d, reference %d; the reference must be the newer row", archivalID, referenceID)
+	}
+
+	got, err := s.VaultTracksForLibraryIDs(ctx, []int64{libraryID})
+	if err != nil {
+		t.Fatalf("VaultTracksForLibraryIDs: %v", err)
+	}
+	if got[libraryID]["pl"] != archivalID {
+		t.Errorf("pl reuse id = %d, want archival %d (the newer reference %d must not shadow it)",
+			got[libraryID]["pl"], archivalID, referenceID)
+	}
+}
+
 // TestVaultTracksForLibraryIDsChunks pins the 300-id chunk boundary: a 300th
 // and 301st id are answered from the second chunk instead of being dropped when
 // the IN list is split, so a page can never hit SQLite's variable ceiling.

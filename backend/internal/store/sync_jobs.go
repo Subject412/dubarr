@@ -603,13 +603,15 @@ func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool,
 
 // CancelSyncJob cancels a job by id; the table admits queued, held and
 // needs_review, so a running job is left to the worker and cancelled stays
-// terminal. needs_review is cancellable because dismissing the review is the
-// operator withdrawing the intent (ADR-0030).
+// terminal. The sources are syncJobStatusSources(SyncJobCancelled), so the
+// write widens or narrows with syncJobTransitions and cannot drift from it.
+// needs_review is cancellable because dismissing the review is the operator
+// withdrawing the intent (ADR-0030).
 func (s *Store) CancelSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validCancelReason(reason) {
 		return false, fmt.Errorf("store: cancel sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued, SyncJobHeld, SyncJobNeedsReview}, SyncJobCancelled, "held_reason = ?", reason)
+	return s.transitionSyncJob(ctx, id, syncJobStatusSources(SyncJobCancelled), SyncJobCancelled, "held_reason = ?", reason)
 }
 
 // CancelSyncJobsByOrigin cancels every queued, held or needs_review job created

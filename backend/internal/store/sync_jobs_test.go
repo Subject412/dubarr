@@ -1112,9 +1112,11 @@ func TestHoldSyncJobGuardsTransitions(t *testing.T) {
 	}
 }
 
-// TestCancelSyncJobGuardsTransitions pins that cancellation is only ever a
-// queued|held transition: a running job is left to the worker, and a terminal
-// row stays terminal.
+// TestCancelSyncJobGuardsTransitions pins that cancellation admits exactly the
+// table's moves into cancelled: queued, held and needs_review today; a running
+// job is left to the worker, and a terminal row stays terminal. The hand-written
+// matrix is the independent check; the derived half below ties the write to
+// syncJobStatusSources so the two cannot drift in either direction.
 func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(dir)
@@ -1169,11 +1171,45 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 				if got.Status != tc.status {
 					t.Errorf("status = %q, want it unchanged at %q", got.Status, tc.status)
 				}
+				if got.HeldReason != "" {
+					t.Errorf("refused cancel wrote held_reason %q, want it untouched", got.HeldReason)
+				}
 				return
 			}
 			if got.Status != SyncJobCancelled || got.HeldReason != CancelReasonRejection {
 				t.Errorf("cancelled job = status %q reason %q, want cancelled/cancelled_by_rejection",
 					got.Status, got.HeldReason)
+			}
+		})
+	}
+
+	// Derived half: the table, not this test's matrix, decides the legal set.
+	// Every source it returns must be admitted and every other status refused,
+	// so narrowing or widening the transition table cannot leave the write
+	// behind (or ahead of) it.
+	sources := syncJobStatusSources(SyncJobCancelled)
+	for _, status := range allSyncJobStatuses() {
+		t.Run("derived/"+string(status), func(t *testing.T) {
+			job := newJob(status)
+			cancelled, err := st.CancelSyncJob(ctx, job.ID, CancelReasonRejection)
+			if err != nil {
+				t.Fatalf("CancelSyncJob: %v", err)
+			}
+			want := slices.Contains(sources, status)
+			if cancelled != want {
+				t.Fatalf("CancelSyncJob from %q = %v, want %v (sources %v)",
+					status, cancelled, want, sources)
+			}
+			got := mustJob(t, st, job.ID)
+			if want {
+				if got.Status != SyncJobCancelled {
+					t.Errorf("status = %q, want cancelled", got.Status)
+				}
+				return
+			}
+			if got.Status != status || got.HeldReason != "" {
+				t.Errorf("refused cancel left status %q reason %q, want %q with no reason",
+					got.Status, got.HeldReason, status)
 			}
 		})
 	}

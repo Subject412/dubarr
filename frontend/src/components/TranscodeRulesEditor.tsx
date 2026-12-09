@@ -36,7 +36,34 @@ const LAYOUTS = [
 ]
 
 function newRule(): TranscodeRule {
-  return { enabled: true, when: { source_codecs: [] }, then: { codec: 'opus' } }
+  // Created disabled: an unconditioned rule would otherwise re-encode every
+  // injected track. The operator enables it after setting its conditions.
+  return { enabled: false, when: { source_codecs: [] }, then: { codec: 'opus' } }
+}
+
+/**
+ * True when a rule's `when` carries no effective condition, which the engine
+ * treats as "match every track". Blank strings and cleared (null/NaN) numeric
+ * fields count as absent, so the warning cannot disappear on a half-typed value.
+ */
+function matchesEveryTrack(when: Partial<TranscodeRule['when']> | undefined): boolean {
+  if (!when) return true
+  if ((when.source_codecs ?? []).some((codec) => codec.trim() !== '')) return false
+  const texts = [
+    when.source_codec_regex,
+    when.channel_layout,
+    when.lang_iso2,
+    when.variant,
+  ]
+  if (texts.some((text) => typeof text === 'string' && text.trim() !== '')) return false
+  const numbers = [
+    when.min_bitrate_bps,
+    when.max_bitrate_bps,
+    when.channel_count,
+    when.sample_rate,
+  ]
+  if (numbers.some((value) => typeof value === 'number' && !Number.isNaN(value))) return false
+  return true
 }
 
 // pruneActions keeps the action payload valid when the output codec changes:
@@ -212,6 +239,14 @@ export function TranscodeRulesEditor({
                 </Button>
               </div>
             </div>
+
+            {matchesEveryTrack(rule.when) && (
+              <p data-testid={`rule-${n}-catch-all`} className="text-xs text-amber-300">
+                {rule.enabled
+                  ? 'This rule has no conditions, so it matches every track and re-encodes all injected audio.'
+                  : 'This rule has no conditions yet; once enabled it will match every track.'}
+              </p>
+            )}
 
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-3">

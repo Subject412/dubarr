@@ -81,7 +81,7 @@ type HistoryPage[T any] struct {
 // code; a code this build does not know still gets a sentence, never the code.
 var cancelReasonSentences = map[string]string{
 	store.CancelReasonRejection:   "Cancelled because the import approval was rejected.",
-	store.CancelReasonOperator:    "Cancelled by the operator before the job started.",
+	store.CancelReasonOperator:    "Cancelled by the operator.",
 	store.HeldReasonTargetChanged: "Cancelled because the target file changed.",
 }
 

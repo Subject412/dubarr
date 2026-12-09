@@ -352,6 +352,50 @@ func (s *Service) releasePreview(id int64) {
 	}
 }
 
+// previewChunk is one read of the preview's stdout. A chunk with no bytes and
+// an error is the process ending without audio.
+type previewChunk struct {
+	data []byte
+	err  error
+}
+
+// previewStop names why the first-chunk wait ended. None means a chunk is
+// served, whatever else happened first.
+type previewStop int
+
+const (
+	previewStopNone previewStop = iota
+	previewStopDeadline
+	previewStopCancelled
+)
+
+// awaitPreviewFirstChunk waits for the first stdout chunk, the deadline, or the
+// request ending. A kill races the read and select picks arbitrarily among
+// ready cases, so a stop drains the reader once instead of discarding it: bytes
+// the process already wrote stay in the pipe, and a chunk in hand is audio that
+// exists. The stop is none whenever that chunk is served, so the caller writes
+// the 200 it has already earned.
+func awaitPreviewFirstChunk(ctx context.Context, deadline <-chan time.Time, first <-chan previewChunk, kill func()) (previewChunk, previewStop) {
+	select {
+	case head := <-first:
+		return head, previewStopNone
+	case <-deadline:
+		kill()
+		head := <-first
+		if len(head.data) > 0 {
+			return head, previewStopNone
+		}
+		return head, previewStopDeadline
+	case <-ctx.Done():
+		kill()
+		head := <-first
+		if len(head.data) > 0 {
+			return head, previewStopNone
+		}
+		return head, previewStopCancelled
+	}
+}
+
 // streamPreview transcodes and writes the excerpt. The headers are written only
 // after the first chunk arrives, so a failure before audio is a JSON error
 // rather than a truncated 200.
@@ -384,50 +428,31 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 		return
 	}
 
-	type chunk struct {
-		data []byte
-		err  error
-	}
-	first := make(chan chunk, 1)
+	first := make(chan previewChunk, 1)
 	go func() {
 		buffer := make([]byte, previewFirstChunk)
 		n, readErr := stdout.Read(buffer)
-		first <- chunk{data: buffer[:n], err: readErr}
+		first <- previewChunk{data: buffer[:n], err: readErr}
 	}()
 
 	timer := time.NewTimer(s.previewFirstByte)
 	defer timer.Stop()
-	var head chunk
-	select {
-	case head = <-first:
-	case <-timer.C:
-		_ = cmd.Process.Kill()
-		// The kill races the first read: bytes the process already wrote stay
-		// in the pipe, so a chunk in hand is audio that exists. Serve it
-		// instead of failing a stream the deadline merely interrupted.
-		head = <-first
-		if len(head.data) == 0 {
-			cancel()
-			_ = cmd.Wait()
-			slog.Default().Debug("queue: donor preview timed out before the first byte",
-				"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
-				"stderr", stderr.String())
-			writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
-			return
-		}
-	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		// A cancellation that races the first read is not a transcode failure:
-		// select picks arbitrarily among ready cases, so without this check a
-		// stream whose first byte had already arrived could still answer 500.
-		head = <-first
-		if len(head.data) == 0 {
-			_ = cmd.Wait()
-			slog.Default().Debug("queue: donor preview cancelled before the first byte",
-				"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
-			writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
-			return
-		}
+	head, stop := awaitPreviewFirstChunk(ctx, timer.C, first, func() { _ = cmd.Process.Kill() })
+	switch stop {
+	case previewStopDeadline:
+		cancel()
+		_ = cmd.Wait()
+		slog.Default().Debug("queue: donor preview timed out before the first byte",
+			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
+			"stderr", stderr.String())
+		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+		return
+	case previewStopCancelled:
+		_ = cmd.Wait()
+		slog.Default().Debug("queue: donor preview cancelled before the first byte",
+			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
+		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+		return
 	}
 
 	if len(head.data) == 0 {

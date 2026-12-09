@@ -795,6 +795,58 @@ func TestDonorPreviewFirstByteTimeout(t *testing.T) {
 	}
 }
 
+// TestPreviewFirstChunkServesInHandBytes proves a stop that races the first
+// read still serves the chunk the process wrote. The chunk is delivered through
+// kill, because that is the real order: the bytes are already in the pipe when
+// the stop fires. A none stop is the handler's 200-with-chunk path; a
+// deadline/cancelled stop would have been the 500.
+func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
+	const audio = "PREVIEWONE\n"
+	// deliver models the reader's pending read returning the bytes the process
+	// wrote before the kill, which is what the drain must find.
+	deliver := func(first chan previewChunk) func() {
+		return func() {
+			first <- previewChunk{data: []byte(audio)}
+		}
+	}
+
+	t.Run("cancelled request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		kill := deliver(first)
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, func() { kills++; kill() })
+		if stop != previewStopNone {
+			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not failed", stop)
+		}
+		if string(head.data) != audio {
+			t.Fatalf("served %q, want the in-hand chunk %q", head.data, audio)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+	})
+
+	t.Run("deadline expired", func(t *testing.T) {
+		deadline := make(chan time.Time, 1)
+		deadline <- time.Now()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		kill := deliver(first)
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, func() { kills++; kill() })
+		if stop != previewStopNone {
+			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not failed", stop)
+		}
+		if string(head.data) != audio {
+			t.Fatalf("served %q, want the in-hand chunk %q", head.data, audio)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+	})
+}
+
 // TestDonorPreviewCancellationKillsProcess proves a cancelled request kills the
 // preview process, Wait reaps it, and the slot is released.
 func TestDonorPreviewCancellationKillsProcess(t *testing.T) {

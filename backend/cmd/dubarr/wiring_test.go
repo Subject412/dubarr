@@ -1611,6 +1611,7 @@ func TestVaultHookReplacesTheChosenTrackInPlace(t *testing.T) {
 	// A plain selection archives a new row; the second pass replaces it.
 	oldContent := "old ac3 polish dub"
 	first := track
+	first.SourceFPS = 25
 	first.Path = stage("old.pl.mka", oldContent)
 	job.SelectedTracks = []store.ImportTrackSelection{{StreamIndex: 5, LangISO2: "pl"}}
 	if err := hook(ctx, job, []extract.StagedTrack{first}); err != nil {
@@ -1640,6 +1641,9 @@ func TestVaultHookReplacesTheChosenTrackInPlace(t *testing.T) {
 
 	newContent := "better ac3 polish dub"
 	second := track
+	// The replacement donor's rate must land on the kept row; the old donor's 25
+	// must not survive the swap.
+	second.SourceFPS = 24
 	second.Path = stage("new.pl.mka", newContent)
 	job.SelectedTracks = []store.ImportTrackSelection{{
 		StreamIndex: 5, LangISO2: "pl", ReplaceVaultTrackID: oldID,
@@ -1654,6 +1658,7 @@ func TestVaultHookReplacesTheChosenTrackInPlace(t *testing.T) {
 		gotID   int64
 		gotPath string
 		gotSHA  string
+		gotFPS  float64
 	)
 	if err := st.DB.QueryRowContext(ctx, `SELECT count(*) FROM audio_tracks`).Scan(&trackCnt); err != nil {
 		t.Fatalf("count audio_tracks: %v", err)
@@ -1662,11 +1667,14 @@ func TestVaultHookReplacesTheChosenTrackInPlace(t *testing.T) {
 		t.Fatalf("audio_tracks rows after the replacement = %d, want the same row", trackCnt)
 	}
 	if err := st.DB.QueryRowContext(ctx,
-		`SELECT id, file_path, sha256 FROM audio_tracks`).Scan(&gotID, &gotPath, &gotSHA); err != nil {
+		`SELECT id, file_path, sha256, source_fps FROM audio_tracks`).Scan(&gotID, &gotPath, &gotSHA, &gotFPS); err != nil {
 		t.Fatalf("read the replaced track: %v", err)
 	}
 	if gotID != oldID || gotPath != oldPath {
 		t.Errorf("replacement row = (%d, %q), want the kept identity (%d, %q)", gotID, gotPath, oldID, oldPath)
+	}
+	if gotFPS != 24 {
+		t.Errorf("replaced source_fps = %v, want the new donor's 24 (not the old row's 25)", gotFPS)
 	}
 	if gotSHA != wantNewSHA {
 		t.Errorf("track sha256 = %s, want the new bytes' digest %s", gotSHA, wantNewSHA)
@@ -1721,6 +1729,62 @@ func TestVaultHookReplacesTheChosenTrackInPlace(t *testing.T) {
 	}
 	if string(oldBytes) != oldContent {
 		t.Errorf("trash holds %q, want the previous bytes", oldBytes)
+	}
+}
+
+// TestVaultHookPersistsTheDonorFrameRate is #509's persistence half: extraction
+// carries the donor's video rate on every staged track, and the composition
+// root must hand it to the writer so ADR-0032's container cross-check is not
+// skipped on every real row. This fails while the hook drops the value and the
+// row keeps 0.
+func TestVaultHookPersistsTheDonorFrameRate(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL.mkv")
+	want := 24000.0 / 1001.0
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 0, Language: "pol", Variant: "standard",
+		Path:  r.stage(t, "new.pl.mka", "polish dub"),
+		Codec: "ac3", Channels: "2.0", ChannelCount: 2,
+		SourceFPS: want, Duration: time.Second,
+	}}
+	job := r.job(store.ImportTrackSelection{StreamIndex: 0, LangISO2: "pl"})
+	if err := r.hook(r.ctx, job, tracks); err != nil {
+		t.Fatalf("vault hook: %v", err)
+	}
+	var got float64
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT source_fps FROM audio_tracks ORDER BY id DESC LIMIT 1`).Scan(&got); err != nil {
+		t.Fatalf("read source_fps: %v", err)
+	}
+	if math.Abs(got-want) > 1e-12 {
+		t.Errorf("source_fps = %.16f, want %.16f", got, want)
+	}
+}
+
+// TestVaultHookPersistsAnUnknownFrameRateAsZero pins the no-guess rule: a donor
+// with no usable rate stores 0, never NULL, so reads and the cross-check see
+// the documented unknown value.
+func TestVaultHookPersistsAnUnknownFrameRateAsZero(t *testing.T) {
+	r := newVaultHookRig(t, "Shrek (2001) PL.mkv")
+	tracks := []extract.StagedTrack{{
+		StreamIndex: 0, Language: "pol", Variant: "standard",
+		Path:  r.stage(t, "new.pl.mka", "polish dub"),
+		Codec: "ac3", Channels: "2.0", ChannelCount: 2,
+		Duration: time.Second,
+	}}
+	job := r.job(store.ImportTrackSelection{StreamIndex: 0, LangISO2: "pl"})
+	if err := r.hook(r.ctx, job, tracks); err != nil {
+		t.Fatalf("vault hook: %v", err)
+	}
+	var got sql.NullFloat64
+	if err := r.st.DB.QueryRowContext(r.ctx,
+		`SELECT source_fps FROM audio_tracks ORDER BY id DESC LIMIT 1`).Scan(&got); err != nil {
+		t.Fatalf("read source_fps: %v", err)
+	}
+	if !got.Valid {
+		t.Fatal("source_fps is NULL, want the stored 0")
+	}
+	if got.Float64 != 0 {
+		t.Errorf("source_fps = %v, want 0", got.Float64)
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/extract"
+	"github.com/Subject412/dubarr/backend/internal/httpsec"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -164,7 +165,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))
 	mux.Handle("POST /api/queue/{id}/upgrade", admin(svc.handleUpgradeApply))
-	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", admin(svc.handleDonorPreview))
+	// The donor audio is an <audio>/<video> src, so a cross-site browser caller
+	// is refused before auth runs (#489).
+	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", httpsec.SameOriginOnly(admin(svc.handleDonorPreview)))
 	return svc
 }
 
@@ -427,6 +430,12 @@ func inFlightMemberName(langISO2 string) string {
 	return langISO2
 }
 
+// referenceDubSourceRefusal is #507's approve sentence: a reference-only vault
+// row is a legal timing reference and never a mux source (ADR-0031). It carries
+// the same stem as the create and birth refusals, plus the flow that actually
+// installs the donor over its Vault Set.
+const referenceDubSourceRefusal = "vault track %d is reference-only and cannot be a mux source; use Replace to install this donor over its Vault Set"
+
 // approveTarget is the shared approval boundary: the cheap refusals the listing
 // already parks (a multi-episode donor, no matched target, a media type the
 // queue cannot mux, a target that is not a regular file) plus the target's own
@@ -598,6 +607,23 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		}
 		if !decision.Wanted {
 			return approveConflictf("donor track %d is not wanted (%s)", want.StreamIndex, decision.Reason)
+		}
+		// #507: a reuse points at an archived row that becomes the mux source.
+		// A reference-only row is kept for timing correlation and can never be
+		// staged as one (ADR-0031), so refuse here — before the approval write —
+		// whether the operator clicked or the gate chose. The row stays
+		// pending_approval instead of being extracted into a failed mux.
+		if decision.ReuseVaultTrackID > 0 {
+			reuse, found, err := s.store.VaultTrackByID(ctx, decision.ReuseVaultTrackID)
+			if err != nil {
+				return fmt.Errorf("queue: read reuse vault track %d: %w", decision.ReuseVaultTrackID, err)
+			}
+			if !found {
+				return approveConflictf("the vault track is gone; refresh the vault")
+			}
+			if reuse.TrackRole.Effective() == store.TrackRoleReference {
+				return approveConflictf(referenceDubSourceRefusal, reuse.ID)
+			}
 		}
 
 		selection = append(selection, store.ImportTrackSelection{

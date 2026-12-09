@@ -224,9 +224,9 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 	}
 	instanceID, _ := res.LastInsertId()
 	res, err = st.DB.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		(arr_instance_id, media_type, external_item_id, title, year, original_language_iso2,
 		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 7, 'Movie', 'eng', ?, 'eligible', 1, '["eng"]')`,
+		VALUES (?, 'movie', 7, 'Movie', 2020, 'eng', ?, 'eligible', 1, '["eng"]')`,
 		instanceID, target)
 	if err != nil {
 		t.Fatalf("insert library: %v", err)
@@ -365,11 +365,10 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 // completes through the real worker and mux step. Before the fix the dense
 // planner's refusal propagated as a failed job.
 //
-// The waveform engine is the rig's stub: the fixture's donor is 1.2 s shorter
-// than its target, so a real correlation would trip the short-window tripwire
-// and test the window fallback instead of this one. The planner, the window
-// slicer with real ffmpeg decodes, syncjob and the worker are the production
-// ones; the subject here is the plan fallback, not correlation quality.
+// The waveform engine is the rig's stub (`loopEngine`): this test sets the
+// offset and match quality directly, so the subject stays the dense-plan-short
+// fallback rather than correlation quality. The planner, the window slicer
+// with real ffmpeg decodes, syncjob and the worker are the production ones.
 func TestProcessOnceShortFilmRunsTheOrdinaryPlan(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not on PATH")
@@ -668,9 +667,9 @@ func newHintLoopRig(t *testing.T) *hintLoopRig {
 	}
 	instanceID, _ := res.LastInsertId()
 	res, err = st.DB.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		(arr_instance_id, media_type, external_item_id, title, year, original_language_iso2,
 		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 7, 'Movie', 'eng', ?, 'eligible', 1, '["eng"]')`,
+		VALUES (?, 'movie', 7, 'Movie', 2020, 'eng', ?, 'eligible', 1, '["eng"]')`,
 		instanceID, target)
 	if err != nil {
 		t.Fatalf("insert library: %v", err)

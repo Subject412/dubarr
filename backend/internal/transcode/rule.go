@@ -97,6 +97,67 @@ var LayoutChannels = map[string]int{
 	"hexadecagonal":  16,
 }
 
+// opusChannelLayouts is the set of layouts libopus (Opus mapping family 1) can
+// encode. It is narrower than [LayoutChannels]: ffmpeg's generic table also
+// carries "5.1(side)", "6.0", "7.0" and the "(wide)" variants, which libopus
+// rejects with "Invalid channel layout … for specified mapping family" (#495).
+// The table is documented here, not derived from the encoder, because the
+// restriction belongs to this one codec: AAC, FLAC and PCM accept the wider set.
+var opusChannelLayouts = map[string]bool{
+	"mono":   true,
+	"stereo": true,
+	"3.0":    true,
+	"quad":   true,
+	"5.0":    true,
+	"5.1":    true,
+	"6.1":    true,
+	"7.1":    true,
+}
+
+// opusLayoutList is the operator-facing enumeration in validation and plan
+// errors; it is the set above, in channel-count order.
+const opusLayoutList = "mono, stereo, 3.0, quad, 5.0, 5.1, 6.1, 7.1"
+
+// opusLayout returns the canonical Opus layout for a channel count. ok=false
+// means libopus has no mapping-family-1 layout of that size (more than 8
+// channels), so the caller must fail rather than silently downmix.
+func opusLayout(channels int) (string, bool) {
+	switch channels {
+	case 1:
+		return "mono", true
+	case 2:
+		return "stereo", true
+	case 3:
+		return "3.0", true
+	case 4:
+		return "quad", true
+	case 5:
+		return "5.0", true
+	case 6:
+		return "5.1", true
+	case 7:
+		return "6.1", true
+	case 8:
+		return "7.1", true
+	default:
+		return "", false
+	}
+}
+
+// canonicalLayout is the layout to encode `channels` into with `codec` when a
+// rule sets only `then.channels`: the codec's own canonical name — `quad`, not
+// `4.0`, for Opus — so the chosen count is also a layout its encoder accepts.
+// It returns "" when the codec has no canonical layout for that count, which
+// leaves the plan to inherit the source layout as before.
+func canonicalLayout(codec string, channels int) string {
+	if encoders[codec] == "libopus" {
+		if layout, ok := opusLayout(channels); ok {
+			return layout
+		}
+	}
+	return DefaultLayout(channels)
+}
+
 // DefaultLayout is ffmpeg's conventional layout for a channel count, used when
 // a rule sets `channels` without a layout name (and when a probed track has a
 // channel count but no layout).
@@ -358,6 +419,13 @@ func validateRule(r *Rule) error {
 		if t.Channels != nil && *t.Channels != want {
 			return fmt.Errorf("then.channels %d contradicts channel_layout %q (%d channels)", *t.Channels, t.ChannelLayout, want)
 		}
+		// libopus only exposes mapping family 1, so a known-but-wider ffmpeg
+		// layout ("5.1(side)", "6.0", "7.1(wide)") would fail inside ffmpeg.
+		// Refuse it here, where the operator can still fix the rule (#495).
+		if t.Codec == CodecOpus && !opusChannelLayouts[t.ChannelLayout] {
+			return fmt.Errorf("then.channel_layout %q cannot be encoded by libopus; use one of %s",
+				t.ChannelLayout, opusLayoutList)
+		}
 	}
 	if t.Channels != nil && (*t.Channels < 1 || *t.Channels > 8) {
 		return fmt.Errorf("then.channels must be 1..8, got %d", *t.Channels)
@@ -482,7 +550,7 @@ func planFor(index int, r Rule) Plan {
 		p.ChannelLayout = r.Then.ChannelLayout
 		p.Channels = LayoutChannels[r.Then.ChannelLayout]
 	} else if p.Channels > 0 {
-		p.ChannelLayout = DefaultLayout(p.Channels)
+		p.ChannelLayout = canonicalLayout(p.Codec, p.Channels)
 	}
 	if r.Then.SampleRate != nil {
 		p.SampleRate = *r.Then.SampleRate

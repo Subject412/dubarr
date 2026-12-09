@@ -1874,6 +1874,58 @@ func TestAutoAcceptSkipsWhenVaultHasLanguage(t *testing.T) {
 	}
 }
 
+// TestAutoAcceptLeavesReferenceReusePending pins #507 at the gate's choke point:
+// the gate read the vault before the probe (no pl), so the donor looks like a
+// fresh target-and-vault fill; the reference row appears before approve's own
+// vault read. Approve refuses the reuse and the gate leaves the row pending
+// instead of writing a 200 that a later extraction would fail.
+func TestAutoAcceptLeavesReferenceReusePending(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	inserted := false
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			if !inserted {
+				inserted = true
+				res, err := h.db.Exec(
+					`INSERT INTO vault_media (media_type, title, year, tmdb_id, vault_folder_path)
+					 VALUES ('movie', 'Shrek', 2001, 808, '/vault')`)
+				if err != nil {
+					t.Errorf("insert vault_media: %v", err)
+				} else if mediaID, err := res.LastInsertId(); err != nil {
+					t.Errorf("vault_media id: %v", err)
+				} else if _, err := h.db.Exec(
+					`INSERT INTO audio_tracks
+					 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count, track_role)
+					 VALUES (?, 'g', 'pl', '/vault/Shrek.pl.mka', 'sha', 'eac3', '5.1', 6, 'reference')`,
+					mediaID); err != nil {
+					t.Errorf("insert reference audio track: %v", err)
+				}
+			}
+			return []byte(polishOnlyProbeJSON), nil
+		},
+		CacheSize: -1,
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, queueID).Scan(&raw); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	if raw != "" && raw != "[]" {
+		t.Errorf("selected_exports_json = %q, want no selection written", raw)
+	}
+}
+
 // TestAutoAcceptSkipsWhenTargetLanguagesUnknown pins the refusal to guess: with
 // no target audio report the gate cannot prove the gap, so it does not approve.
 func TestAutoAcceptSkipsWhenTargetLanguagesUnknown(t *testing.T) {

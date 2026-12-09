@@ -486,9 +486,9 @@ describe('first-run wizard arr step (optional)', () => {
     await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
 
     await user.click(screen.getByRole('button', { name: 'Continue' }))
-    // Nothing can change step while the save is in flight: Continue reports
-    // that it is working and both step transitions are closed. (The leave-later
-    // exit is covered by its own tests below.)
+    // Continue reports that it is working and both step transitions are closed
+    // while the save is in flight. (The leave-later exit is covered by its own
+    // tests below.)
     expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
     const back = screen.getByRole('button', { name: 'Back' })
     const skip = screen.getByRole('button', { name: 'Skip for now' })
@@ -502,8 +502,8 @@ describe('first-run wizard arr step (optional)', () => {
 
     await act(async () => releaseTest())
 
-    // The save that resolved advances from the step the operator stayed on; it
-    // never moves a step the operator already left.
+    // The save resolves while the wizard is still mounted, so it advances to
+    // the next step.
     expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
     expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(1)
   })
@@ -548,8 +548,8 @@ describe('first-run wizard arr step (optional)', () => {
 
     await act(async () => releaseTest())
 
-    // The late resolution must not bring the wizard back on a later step. (The
-    // step guard is belt-and-braces here: leaving already unmounts the page.)
+    // The late resolution must not bring the wizard back on a later step:
+    // leaving unmounted the panel and the page, so there is no step to move.
     expect(screen.getByText('Library placeholder')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Ready to go' })).toBeNull()
     await waitFor(() =>
@@ -718,6 +718,86 @@ describe('first-run wizard arr step (optional)', () => {
     const sonarr = await sonarrCard()
     expect(sonarr.getByRole('button', { name: 'Test' })).toBeInTheDocument()
     expect(sonarr.getByRole('button', { name: 'Save' })).toBeInTheDocument()
+  })
+
+  it('closes both cards’ Save buttons while the wizard save is running', async () => {
+    let releaseTest: () => void = () => {}
+    const testGate = new Promise<void>((resolve) => {
+      releaseTest = resolve
+    })
+    mockArrFetch({ testGate })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    const sonarr = await sonarrCard()
+    await user.type(radarr.getByLabelText('Base URL'), 'http://radarr.local:7878')
+    await user.type(radarr.getByLabelText('API Key'), 'abcd1234-secret')
+    // Held before Continue, because the Radarr card relabels its own Save while
+    // the aggregate save runs.
+    const radarrSave = radarr.getByRole('button', { name: 'Save' })
+    const sonarrSave = sonarr.getByRole('button', { name: 'Save' })
+
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
+    // The untouched Sonarr card cannot start a second write either.
+    expect(radarrSave).toBeDisabled()
+    expect(sonarrSave).toBeDisabled()
+
+    await act(async () => releaseTest())
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+  })
+
+  it('saves an enabled-only edit on a stored connection', async () => {
+    const fetchMock = mockArrFetch({
+      instances: [
+        {
+          kind: 'radarr',
+          base_url: 'http://192.168.1.5:7878',
+          enabled: true,
+          api_key: '********abcd',
+        },
+      ],
+    })
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await waitFor(() =>
+      expect(radarr.getByLabelText('Base URL')).toHaveValue('http://192.168.1.5:7878'),
+    )
+    await user.click(radarr.getByRole('switch', { name: 'Enabled' }))
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+    const puts = putsTo(fetchMock, '/api/settings/arr/radarr')
+    expect(puts).toHaveLength(1)
+    // The stored key is reused, so there is nothing to ping and no key to send.
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    expect(JSON.parse(String(puts[0][1]?.body))).toEqual({
+      base_url: 'http://192.168.1.5:7878',
+      enabled: false,
+    })
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+  })
+
+  it('skips an enabled-only flip on an unconfigured card', async () => {
+    const fetchMock = mockArrFetch()
+    renderWithProviders(<SetupPage />, { route: '/setup' })
+    const user = await reachArrStep()
+
+    const radarr = await radarrCard()
+    await user.click(radarr.getByRole('switch', { name: 'Enabled' }))
+    await user.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await screen.findByRole('heading', { name: 'Ready to go' })).toBeInTheDocument()
+    expect(putsTo(fetchMock, '/api/settings/arr/radarr')).toHaveLength(0)
+    expect(putsTo(fetchMock, '/api/settings/arr/sonarr')).toHaveLength(0)
+    expect(postsTo(fetchMock, '/api/settings/arr/radarr/test')).toHaveLength(0)
+    expect(postsTo(fetchMock, '/api/settings/arr/sonarr/test')).toHaveLength(0)
+    // There is no connection to validate, so the flip must not surface a
+    // blank-URL error that blocks the wizard.
+    expect(screen.queryByText(/Base URL must start with/)).toBeNull()
   })
 })
 

@@ -960,3 +960,49 @@ func TestDonorPreviewNoAudioTracks(t *testing.T) {
 		t.Fatalf("video-only = %d %s, want 404", rec.Code, rec.Body.String())
 	}
 }
+
+// TestDonorPreviewRejectsCrossSite pins #489 at the route, HEAD included: the
+// gate runs before auth and before ffmpeg, so a cross-site <audio>/<video> src
+// gets 403 and spawns nothing. Same-origin, no-header and Bearer callers keep
+// the old behaviour.
+func TestDonorPreviewRejectsCrossSite(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			fake := newFakeFFmpeg(t, "echo FAKEAUDIO")
+			h := newPreviewHarness(t, fake)
+			watchDir := t.TempDir()
+			h.setWatchDir(t, watchDir)
+			_, id := h.seedWatchCandidate(t, watchDir, "Madagascar.2005.TrueHD.Atmos.mkv", 1)
+
+			blocked := []map[string]string{
+				{"Sec-Fetch-Site": "cross-site"},
+				{"Sec-Fetch-Site": "same-site"},
+				{"Origin": "https://evil.test"},
+			}
+			for _, headers := range blocked {
+				rec := doPreview(h, method, previewURL(id, 1), nil, headers)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%v: status = %d, body %s, want 403", headers, rec.Code, rec.Body.String())
+				}
+				if got := strings.TrimSpace(rec.Body.String()); got != `{"error":"cross-origin request blocked"}` {
+					t.Fatalf("%v: 403 body = %q", headers, got)
+				}
+			}
+			if fake.didRun() {
+				t.Fatal("cross-site preview spawned ffmpeg")
+			}
+
+			allowed := []map[string]string{
+				nil,
+				{"Sec-Fetch-Site": "same-origin"},
+				{"Authorization": "Bearer token", "Sec-Fetch-Site": "cross-site"},
+			}
+			for _, headers := range allowed {
+				rec := doPreview(h, method, previewURL(id, 1), nil, headers)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%v: status = %d, body %s, want 200", headers, rec.Code, rec.Body.String())
+				}
+			}
+		})
+	}
+}

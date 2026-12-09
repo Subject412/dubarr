@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Subject412/dubarr/backend/internal/store"
+	"github.com/Subject412/dubarr/backend/internal/vaultpath"
 )
 
 // RenameRequest is one verified same-directory rename of an already published
@@ -94,7 +95,7 @@ func (w *Writer) RenameVerified(ctx context.Context, req RenameRequest) error {
 		return fmt.Errorf("%w: rename target %q resolves to %s, outside %s",
 			ErrInvalidRequest, req.ToPath, to, vaultDir)
 	}
-	if filepath.Dir(from) != filepath.Dir(to) {
+	if !vaultpath.SameDirectory(from, to) {
 		return fmt.Errorf("%w: %q and %q are in different folders; a rename is same-directory only",
 			ErrInvalidRequest, track.FilePath, req.ToPath)
 	}

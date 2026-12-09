@@ -8,7 +8,13 @@ import { SETTINGS_HELP } from '../lib/settings-help'
 import { TAG_FILTER_REGEX_EXAMPLE, tagListHint } from '../lib/tag-filter-hint'
 import { SettingsPage } from '../pages/Settings'
 import { SetupPage } from '../pages/Setup'
-import { jsonResponse, isMethod, renderWithProviders, sectionSaveButton } from '../test/helpers'
+import {
+  jsonResponse,
+  isMethod,
+  libraryRootsResponse,
+  renderWithProviders,
+  sectionSaveButton,
+} from '../test/helpers'
 
 // Capture the props Settings hands PageHeader: the deprecated `actions` alias and
 // `primaryAction` render identically, so only the prop itself proves which is used.
@@ -2591,4 +2597,158 @@ describe('units beside numeric inputs (#354)', () => {
     // The typed value stays visible; the draft keeps the last valid one.
     expect(maxOffset).toHaveValue(0)
   })
+})
+
+// #492: every numeric Settings control goes through the shared NumberField, so
+// a cleared box must not survive into a save as a blank the appliance does not
+// hold (or a silent 0). Blur restores the last committed value, and Save sends
+// what the field now displays. The table names each control so a regression in
+// one card cannot hide behind the others.
+describe('a cleared numeric field restores the committed value (#492)', () => {
+  const stored = {
+    'sync.defaults': {
+      max_offset_sec: 180,
+      checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
+      checkpoint_window_sec: 150,
+      preview_positions_pct: [10, 25, 50, 75, 90],
+      parallel_checkpoints: 2,
+      analysis_source: 'windows',
+      lowpass_filter: 'current',
+    },
+    'watch.options': {
+      scan_interval_sec: 60,
+      stability_check_interval_sec: 6,
+      process_mode: 'manual',
+    },
+    'arr.radarr.options': { poll_interval_sec: 60, hide_unmonitored_movies: true },
+    'arr.sonarr.options': { poll_interval_sec: 300, hide_unmonitored_episodes: true },
+  }
+
+  function mockNumericFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/settings/arr')) return jsonResponse({ instances: [] })
+      if (url.includes('/api/library/roots')) return jsonResponse(libraryRootsResponse())
+      if (url.includes('/api/settings')) return jsonResponse({ settings: stored })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  const cases = [
+    {
+      control: 'Max offset',
+      message: 'Max offset is required',
+      label: 'Max offset (s)',
+      cardKey: 'sync.defaults',
+      save: 'Sync defaults',
+      section: 'sync.defaults',
+      field: 'max_offset_sec',
+      committed: 180,
+    },
+    {
+      control: 'Checkpoint window',
+      message: 'Checkpoint window is required',
+      label: 'Checkpoint window (s)',
+      cardKey: 'sync.defaults',
+      save: 'Sync defaults',
+      section: 'sync.defaults',
+      field: 'checkpoint_window_sec',
+      committed: 150,
+    },
+    {
+      control: 'Parallel checkpoints',
+      message: 'Parallel checkpoints is required',
+      label: 'Parallel checkpoints',
+      cardKey: 'sync.defaults',
+      save: 'Sync defaults',
+      section: 'sync.defaults',
+      field: 'parallel_checkpoints',
+      committed: 2,
+    },
+    {
+      control: 'Scan interval',
+      message: 'Scan interval is required',
+      label: 'Scan interval (s)',
+      cardKey: 'watch.options',
+      save: 'Watch options',
+      section: 'watch.options',
+      field: 'scan_interval_sec',
+      committed: 60,
+    },
+    {
+      control: 'Stability check interval',
+      message: 'Stability check interval is required',
+      label: 'Stability check interval (s)',
+      cardKey: 'watch.options',
+      save: 'Watch options',
+      section: 'watch.options',
+      field: 'stability_check_interval_sec',
+      committed: 6,
+    },
+    {
+      control: 'Radarr Poll interval',
+      message: 'Poll interval (s) is required',
+      label: 'Poll interval (s)',
+      cardKey: 'arr.radarr',
+      save: null,
+      section: 'arr.radarr.options',
+      field: 'poll_interval_sec',
+      committed: 60,
+    },
+    {
+      control: 'Sonarr Poll interval',
+      message: 'Poll interval (s) is required',
+      label: 'Poll interval (s)',
+      cardKey: 'arr.sonarr',
+      save: null,
+      section: 'arr.sonarr.options',
+      field: 'poll_interval_sec',
+      committed: 300,
+    },
+  ] as const
+
+  it.each(cases)(
+    'keeps $control committed when the box is cleared and blurred',
+    async ({ label, message, cardKey, save, section, field, committed }) => {
+      const user = userEvent.setup()
+      const fetchMock = mockNumericFetch()
+      renderWithProviders(<SettingsPage />, { route: '/settings' })
+      expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+      const scope = document.getElementById(settingsSectionId(cardKey))
+      expect(scope).not.toBeNull()
+      const cardElement = scope as HTMLElement
+
+      const input = within(cardElement).getByLabelText(label)
+      expect(input).toHaveValue(committed)
+
+      // Clearing must say so, not silently look acceptable.
+      await user.clear(input)
+      expect(input).toHaveValue(null)
+      expect(within(cardElement).getByText(message)).toBeInTheDocument()
+
+      // Blur restores the value the appliance holds; the error goes with it.
+      await user.tab()
+      expect(input).toHaveValue(committed)
+      expect(within(cardElement).queryByText(message)).toBeNull()
+
+      // Save sends the re-rendered value, never a blank and never 0.
+      const saveButton = save
+        ? sectionSaveButton(save, cardElement)
+        : within(cardElement).getByRole('button', { name: 'Save options' })
+      await user.click(saveButton)
+      await waitFor(() =>
+        expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+      )
+      const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+      const body = JSON.parse(String(put?.[1]?.body)) as {
+        settings: Record<string, Record<string, unknown>>
+      }
+      expect(body.settings[section][field]).toBe(committed)
+      expect(body.settings[section][field]).not.toBe(0)
+      expect(input).toHaveValue(committed)
+    },
+  )
 })

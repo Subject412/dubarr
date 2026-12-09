@@ -199,7 +199,9 @@ func (s *Service) handleSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleLogin verifies a password and starts a session. Failures are identical
-// for unknown users and bad passwords.
+// for unknown users and bad passwords, and both the caller address and the
+// account are throttled before the user lookup so a locked caller never learns
+// anything from timing or error shape.
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -210,13 +212,34 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	username := strings.TrimSpace(req.Username)
+	keys := []throttleKey{clientThrottleKey(r), accountThrottleKey(username)}
+
+	until, locked, err := s.loginLocked(ctx, keys...)
+	if err != nil {
+		// The lock cannot be evaluated, so sign-in must fail closed; the real
+		// error stays in the log and never in the response body.
+		s.eventLogger().Error("login_throttle_error", "component", "auth", "error", err)
+		writeError(w, http.StatusInternalServerError, "could not complete sign-in")
+		return
+	}
+	if locked {
+		retry := retryAfterSeconds(until, s.clock().UTC())
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		s.eventLogger().Warn("login_throttled", "component", "auth",
+			"username", truncateUTF8(username, loginThrottleKeyMax),
+			"client", keys[0].key,
+			"retry_after_s", retry)
+		writeError(w, http.StatusTooManyRequests, "too many sign-in attempts")
+		return
+	}
+
 	var (
-		user     User
-		hash     string
-		isAdmin  any
-		username = strings.TrimSpace(req.Username)
+		user    User
+		hash    string
+		isAdmin any
 	)
-	err := s.db.QueryRowContext(ctx,
+	err = s.db.QueryRowContext(ctx,
 		`SELECT id, username, password_hash, is_admin FROM users WHERE username = ?`, username,
 	).Scan(&user.ID, &user.Username, &hash, &isAdmin)
 
@@ -226,6 +249,11 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if dummy := dummyPasswordHash(); dummy != "" {
 			_, _ = VerifyPassword(dummy, req.Password)
 		}
+		s.recordLoginFailure(ctx, keys...)
+		s.eventLogger().Info("login_failed", "component", "auth",
+			"username", truncateUTF8(username, loginThrottleKeyMax),
+			"client", keys[0].key,
+			"reason", "invalid_credentials")
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	case err != nil:
@@ -235,6 +263,11 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	ok, err := VerifyPassword(hash, req.Password)
 	if err != nil || !ok {
+		s.recordLoginFailure(ctx, keys...)
+		s.eventLogger().Info("login_failed", "component", "auth",
+			"username", truncateUTF8(username, loginThrottleKeyMax),
+			"client", keys[0].key,
+			"reason", "invalid_credentials")
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -246,6 +279,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, r, value, expires)
+	s.clearLoginFailures(ctx, keys...)
+	s.eventLogger().Info("login_succeeded", "component", "auth",
+		"username", truncateUTF8(user.Username, loginThrottleKeyMax),
+		"client", keys[0].key)
 
 	writeJSON(w, http.StatusOK, user)
 }

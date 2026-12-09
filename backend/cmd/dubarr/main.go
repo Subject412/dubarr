@@ -345,6 +345,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		SessionTTL:       sessionTTL,
 		KeyringAvailable: sec.KeyringAvailable,
 		KeySourceChanged: sec.KeySourceChanged,
+		Logger:           logger.Logger(),
 	})
 
 	api.RegisterRoutes(mux, api.Dependencies{

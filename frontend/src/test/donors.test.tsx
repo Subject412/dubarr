@@ -3391,7 +3391,7 @@ describe('donor track preview (#467)', () => {
         '/api/queue/7/tracks/1/audio?from_ms=0&to_ms=30000',
       ),
     )
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveTextContent(
+    expect(within(row).getByTestId('donor-preview-status-1')).toHaveTextContent(
       'Loading preview…',
     )
 
@@ -3404,6 +3404,31 @@ describe('donor track preview (#467)', () => {
     fireEvent.timeUpdate(audio)
     expect(within(row).getByTestId('donor-preview-clock-1')).toHaveTextContent('0:12 / 0:30')
     expect(within(row).getByTestId('donor-preview-clock-1')).not.toHaveTextContent('Infinity')
+  })
+
+  it('keeps one status region mounted and toggles its text', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+
+    // The region is mounted already populated: it is the live region for this
+    // row's whole session, not a node created when the descriptor lands.
+    const status = await within(row).findByTestId('donor-preview-status-1')
+    expect(status).toHaveAttribute('role', 'status')
+    expect(status).toHaveTextContent('Loading preview…')
+
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    expect(within(row).getByTestId('donor-preview-status-1')).toBe(status)
+    expect(status).not.toHaveTextContent('Loading preview…')
+    expect(status).toHaveTextContent('Preview ready.')
   })
 
   it('moves the single player to another track and stops the first', async () => {
@@ -3834,7 +3859,8 @@ describe('donor track preview (#467)', () => {
 
     const alert = await within(row).findByTestId('donor-preview-error-1')
     expect(alert).toHaveTextContent('Playback could not start; press play again.')
-    expect(within(row).queryByTestId('donor-preview-loading-1')).not.toBeInTheDocument()
+    // The live region stays mounted but is silent, so the alert is not spoken twice.
+    expect(within(row).getByTestId('donor-preview-status-1').textContent).toBe('')
   })
 
   it('ignores a stale media error from the previous src when another track opens', async () => {
@@ -3962,7 +3988,7 @@ describe('donor track preview (#467)', () => {
     // reported: the loading state must not disable the node under the caret.
     fireEvent.click(forward)
 
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
+    expect(within(row).getByTestId('donor-preview-status-1')).toHaveAttribute('role', 'status')
     expect(forward).not.toHaveAttribute('disabled')
     expect(forward).toHaveAttribute('aria-disabled', 'true')
     expect(forward).toHaveFocus()
@@ -3972,7 +3998,7 @@ describe('donor track preview (#467)', () => {
     // window where a second press must be refused by the handler.
     release()
     await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=30000'))
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
+    expect(within(row).getByTestId('donor-preview-status-1')).toHaveAttribute('role', 'status')
 
     fireEvent.click(forward)
     expect(forward).toHaveFocus()

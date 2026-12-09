@@ -87,6 +87,13 @@ func (h *harness) probeTargetVideoOnly(t *testing.T, queueID int64) {
 }
 
 func newHarness(t *testing.T) *harness {
+	return newHarnessWithDeps(t, nil)
+}
+
+// newHarnessWithDeps is newHarness with the chance to set Dependencies fields
+// before RegisterRoutes copies them into the Service, so a test exercises the
+// same wiring production uses instead of assigning svc fields afterwards.
+func newHarnessWithDeps(t *testing.T, mutate func(*Dependencies)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(dir)
@@ -124,14 +131,18 @@ func newHarness(t *testing.T) *harness {
 		},
 		CacheSize: -1,
 	})
-	h.svc = RegisterRoutes(h.mux, Dependencies{
+	deps := Dependencies{
 		DB:       st.DB,
 		Settings: settingsStore,
 		Prober:   h.prober,
 		RequireAdmin: func(h http.Handler) http.Handler {
 			return h
 		},
-	})
+	}
+	if mutate != nil {
+		mutate(&deps)
+	}
+	h.svc = RegisterRoutes(h.mux, deps)
 	return h
 }
 

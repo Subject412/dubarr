@@ -417,6 +417,12 @@ export function TrackPreviewPlayer({
   const label = trackName(track)
   const groupLabel = `Preview of track ${index} (${label})`
   const loading = session.phase === 'loading'
+  const statusText =
+    session.phase === 'loading'
+      ? 'Loading preview…'
+      : session.phase === 'error'
+        ? ''
+        : 'Preview ready.'
   const lastFrom = session.trackMs > 0 ? Math.max(0, session.trackMs - session.excerptMs) : 0
   // Busy and out-of-window are exposed with `aria-disabled`, never `disabled`:
   // these are the controls the operator activates, and disabling a focused one
@@ -428,15 +434,15 @@ export function TrackPreviewPlayer({
     <tr data-testid={`donor-preview-player-${index}`}>
       <td colSpan={columns} className="py-2">
         <div role="group" aria-label={groupLabel} className="flex flex-col gap-2">
-          {session.phase === 'loading' && (
-            <p
-              role="status"
-              data-testid={`donor-preview-loading-${index}`}
-              className="text-xs text-zinc-400"
-            >
-              Loading preview…
-            </p>
-          )}
+          <p
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid={`donor-preview-status-${index}`}
+            className={statusText ? 'text-xs text-zinc-400' : 'sr-only'}
+          >
+            {statusText}
+          </p>
           {session.phase === 'error' && (
             <div
               role="alert"

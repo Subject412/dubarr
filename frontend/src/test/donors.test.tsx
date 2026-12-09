@@ -406,8 +406,19 @@ const rejectedFile = {
     id: 10,
     status: 'ignored',
     state: 'rejected',
-    state_reason: 'Rejected.',
+    state_reason: 'Rejected; restore it to review the donor again.',
     tracks: [],
+  },
+}
+
+/** The rejected row after Restore: pending again, as the requeue route answers. */
+const restoredRejectedFile = {
+  ...rejectedFile,
+  candidate: {
+    ...rejectedFile.candidate,
+    status: 'pending_approval',
+    state: 'not_identified',
+    state_reason: 'Not identified yet.',
   },
 }
 
@@ -1545,14 +1556,30 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(requeueMenu).getByRole('menuitem', { name: 'Return to review' })).toBeEnabled()
     await user.keyboard('{Escape}')
 
-    for (const [id, label] of [
-      [9, 'Completed'],
-      [10, 'Rejected'],
-    ] as const) {
-      const row = await screen.findByTestId(`donor-item-${id}`)
-      expect(within(row).getByTestId('donor-state')).toHaveTextContent(label)
-      expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+    const completed = await screen.findByTestId('donor-item-9')
+    expect(within(completed).getByTestId('donor-state')).toHaveTextContent('Completed')
+    expect(within(completed).queryByRole('button')).not.toBeInTheDocument()
+
+    const failedGroup = await screen.findByTestId('donors-group-failed')
+    const rejectedGroup = await screen.findByTestId('donors-group-rejected')
+    expect(rejectedGroup).toContainElement(screen.getByTestId('donor-item-10'))
+    // Rejected comes after Failed in document order.
+    expect(
+      failedGroup.compareDocumentPosition(rejectedGroup) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    const rejected = screen.getByTestId('donor-item-10')
+    expect(within(rejected).getByTestId('donor-state')).toHaveTextContent('Rejected')
+    expect(within(rejected).getByTestId('donor-state-reason')).toHaveTextContent(
+      'Rejected; restore it to review the donor again.',
+    )
+    expect(within(rejected).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    const rejectMenu = await openRowMenu(user, rejected)
+    expect(within(rejectMenu).getByRole('menuitem', { name: 'Restore to review' })).toBeEnabled()
+    for (const name of ['Approve', 'Reject', 'Dismiss', 'Return to review']) {
+      expect(within(rejectMenu).queryByRole('menuitem', { name })).not.toBeInTheDocument()
     }
+    await user.keyboard('{Escape}')
 
     const failed = await screen.findByTestId('donor-item-14')
     expect(within(failed).getByTestId('donor-state')).toHaveTextContent('Failed')
@@ -1564,6 +1591,32 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(
       within(failMenu).queryByRole('menuitem', { name: 'Return to review' }),
     ).not.toBeInTheDocument()
+  })
+
+  it('restores a rejected donor to the approval queue', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile, rejectedFile],
+      filesAfterRequeue: [readyFile, restoredRejectedFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const rejectedGroup = await screen.findByTestId('donors-group-rejected')
+    const rejected = within(rejectedGroup).getByTestId('donor-item-10')
+    expect(within(rejected).getByTestId('donor-state')).toHaveTextContent('Rejected')
+    expect(screen.getByText('1 waiting · 0 processing · 1 rejected')).toBeInTheDocument()
+
+    const menu = await openRowMenu(user, rejected)
+    expect(within(menu).queryByRole('menuitem', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(within(menu).queryByRole('menuitem', { name: 'Dismiss' })).not.toBeInTheDocument()
+    await user.click(within(menu).getByRole('menuitem', { name: 'Restore to review' }))
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/10/requeue', 'POST')).toHaveLength(1))
+    const waiting = await screen.findByTestId('donors-group-waiting')
+    await waitFor(() => expect(within(waiting).getByTestId('donor-item-10')).toBeInTheDocument())
+    expect(screen.queryByTestId('donors-group-rejected')).not.toBeInTheDocument()
+    expect(screen.getByText('2 waiting · 0 processing')).toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -1674,6 +1727,7 @@ describe('donor queue separates processing from waiting (#335)', () => {
     expect(processing).toContainElement(screen.getByTestId('donor-item-15'))
     expect(waiting).toContainElement(screen.getByTestId('donor-item-7'))
     expect(screen.queryByTestId('donors-group-failed')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('donors-group-rejected')).not.toBeInTheDocument()
     // Processing comes first in document order.
     expect(
       processing.compareDocumentPosition(waiting) & Node.DOCUMENT_POSITION_FOLLOWING,

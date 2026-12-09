@@ -77,18 +77,21 @@ function extractionStageLabel(stage?: string): string {
   return (stage && stageLabel[stage]) || 'Starting'
 }
 
-type DonorGroup = 'processing' | 'waiting' | 'failed'
+type DonorGroup = 'processing' | 'waiting' | 'failed' | 'rejected'
 
 /**
  * Which section a row belongs to (#335). Processing is the queue's own work in
  * flight — an extracting row and the completed row still inside the server's
- * grace window. Failed is work that needs an acknowledgement; everything else,
- * including a file the scanner has not recorded, is waiting on the operator.
+ * grace window. Failed is work that needs an acknowledgement; a rejected row is
+ * still restorable while its file is on disk, so it gets its own section rather
+ * than reading as ordinary waiting work. Everything else, including a file the
+ * scanner has not recorded, is waiting on the operator.
  */
 function groupOf(file: WatchFile): DonorGroup {
   const status = file.candidate?.status
   if (status === 'extracting' || status === 'completed') return 'processing'
   if (status === 'failed') return 'failed'
+  if (status === 'ignored') return 'rejected'
   return 'waiting'
 }
 
@@ -250,6 +253,14 @@ function showsDismiss(state: DonorState): boolean {
  */
 function showsRequeue(status: string): boolean {
   return status === 'extracting'
+}
+
+/**
+ * A rejected row is recoverable: Restore puts it back into `pending_approval`
+ * through the same requeue route, and the next listing offers review again.
+ */
+function showsRestore(status: string): boolean {
+  return status === 'ignored'
 }
 
 /** Per-track verdict labels, keyed by the server's closed reason vocabulary. */
@@ -1372,6 +1383,15 @@ function DonorRow({
       onSelect: requeue,
     })
   }
+  if (candidate && showsRestore(candidate.status)) {
+    menuItems.push({
+      id: 'restore',
+      label: requeueing ? 'Restoring…' : 'Restore to review',
+      disabled: busy,
+      title: 'Return this rejected donor to the approval queue.',
+      onSelect: requeue,
+    })
+  }
 
   return (
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
@@ -1845,7 +1865,7 @@ function DonorRow({
           <ConfirmDialog
             open={confirmReject}
             title="Reject this donor?"
-            description="The row leaves the queue as rejected; the file stays in the Watch Folder."
+            description="The row leaves the queue as rejected; the file stays in the Watch Folder. You can restore it later from the Rejected section."
             confirmLabel="Reject donor"
             busy={rejecting}
             onCancel={() => setConfirmReject(false)}
@@ -1940,20 +1960,22 @@ function DonorsPageContent() {
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
   const items = files.data?.items ?? []
-  // Three sections in the order the operator can act on them (#335): the
-  // queue's own work first, then the decisions waiting for a person, then the
-  // failures that stay until acknowledged.
+  // Four sections in the order the operator can act on them (#335): the queue's
+  // own work first, then the decisions waiting for a person, then failures that
+  // stay until acknowledged, and last the rejected rows that can be restored.
   const processingFiles = items.filter((file) => groupOf(file) === 'processing')
   const waitingFiles = items.filter((file) => groupOf(file) === 'waiting')
   const failedFiles = items.filter((file) => groupOf(file) === 'failed')
+  const rejectedFiles = items.filter((file) => groupOf(file) === 'rejected')
   const groups: Array<{ key: DonorGroup; heading: string; files: WatchFile[] }> = [
     { key: 'processing', heading: 'Processing', files: processingFiles },
     { key: 'waiting', heading: 'Waiting', files: waitingFiles },
     { key: 'failed', heading: 'Failed', files: failedFiles },
+    { key: 'rejected', heading: 'Rejected', files: rejectedFiles },
   ]
   const statusLabel = `${waitingFiles.length} waiting · ${processingFiles.length} processing${
     failedFiles.length > 0 ? ` · ${failedFiles.length} failed` : ''
-  }`
+  }${rejectedFiles.length > 0 ? ` · ${rejectedFiles.length} rejected` : ''}`
   // The Refresh button is the operator's: a background invalidation refetches
   // the listing behind it, but only a click owns its disabled state and label.
   const [refreshing, setRefreshing] = useState(false)

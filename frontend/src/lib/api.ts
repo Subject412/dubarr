@@ -2512,8 +2512,10 @@ export const api = {
   /**
    * Withdraws an approved extraction before it finishes: `extracting` returns
    * to `pending_approval`, and the server clears `auto_accepted` so an
-   * auto-accepted donor comes back to the operator's review. The match evidence
-   * survives — it describes the match, not the approval.
+   * auto-accepted donor comes back to the operator's review. The same route is
+   * the restore path for a rejected row: `ignored` returns to
+   * `pending_approval`. The match evidence survives — it describes the match,
+   * not the approval.
    */
   requeueQueueItem: (id: number) =>
     request<QueueTransition>(`/api/queue/${id}/requeue`, { method: 'POST' }),

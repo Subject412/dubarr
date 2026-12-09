@@ -30,6 +30,7 @@ function track(overrides: Partial<VaultItem> = {}): VaultItem {
     expected_path: '',
     location_state: 'in_place',
     path_shape: 'relative',
+    track_role: 'archival',
     ...overrides,
   }
 }

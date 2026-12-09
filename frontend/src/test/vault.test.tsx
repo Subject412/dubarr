@@ -112,6 +112,28 @@ describe('vault page', () => {
     expect(within(known).getByText('1.0 KiB')).toBeInTheDocument()
   })
 
+  it('marks a reference track as reference only', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vaultFetch({
+        items: [
+          { ...items[0], track_role: 'reference' },
+          { ...items[1], track_role: 'archival' },
+        ],
+      }),
+    )
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const group = await openRootGroup()
+    const reference = within(group).getByTestId('vault-item-7')
+    const badge = within(reference).getByTitle(
+      'Kept only as a timing reference; it is never a mux source.',
+    )
+    expect(badge).toHaveTextContent('Reference only')
+    // The archival row carries no reference badge.
+    expect(within(within(group).getByTestId('vault-item-8')).queryByText('Reference only')).toBeNull()
+  })
+
   it('shows a count badge', async () => {
     vi.stubGlobal('fetch', vaultFetch())
     renderWithProviders(<VaultPage />, { route: '/vault' })

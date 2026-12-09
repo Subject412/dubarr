@@ -33,6 +33,7 @@ function track(overrides: Partial<VaultItem> = {}): VaultItem {
     set_id: null,
     set_state: '',
     set_donor: '',
+    track_role: 'archival',
     ...overrides,
   }
 }
@@ -52,6 +53,7 @@ function member(overrides: Partial<VaultSetMemberItem> = {}): VaultSetMemberItem
     source_release_name: 'Shrek.2001.PL.DUB.mkv',
     path: 'Shrek (2001)/Shrek.2001.pl.mka',
     sha256: 'deadbeef',
+    track_role: 'archival',
     ...overrides,
   }
 }

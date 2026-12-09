@@ -1639,9 +1639,14 @@ function ExecutePanel({
   const search = useLibrarySearch(debounced, includeSpecials)
   const create = useCreateSyncJob()
   const tooShort = debounced.trim().length < 2
+  const selected = vault.data?.items.find((item) => item.id === vaultTrackId)
+  // A reference track is a timing reference only (ADR-0031). The option is
+  // disabled, but a stale selection must not submit either.
+  const selectedIsReference = selected?.track_role === 'reference'
 
   const execute = () => {
     if (vaultTrackId == null || libraryTarget == null) return
+    if (selected?.track_role === 'reference') return
     const body = {
       vault_track_id: vaultTrackId,
       target_library_cache_id: libraryTarget.id,
@@ -1666,8 +1671,13 @@ function ExecutePanel({
           >
             <option value="">Select a vault track…</option>
             {(vault.data?.items ?? []).map((item) => (
-              <option key={item.id} value={item.id}>
+              <option
+                key={item.id}
+                value={item.id}
+                disabled={item.track_role === 'reference'}
+              >
                 #{item.id} · {item.title} · {item.language}
+                {item.track_role === 'reference' ? ' · reference only — not a mux source' : ''}
               </option>
             ))}
           </select>
@@ -1747,7 +1757,7 @@ function ExecutePanel({
         <Button
           data-testid="sync-execute"
           onClick={execute}
-          disabled={vaultTrackId == null || libraryTarget == null || create.isPending}
+          disabled={vaultTrackId == null || libraryTarget == null || selectedIsReference || create.isPending}
         >
           {create.isPending ? 'Queuing…' : 'Execute sync'}
         </Button>

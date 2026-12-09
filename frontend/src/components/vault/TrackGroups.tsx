@@ -84,6 +84,11 @@ function TrackRow({
         <div className="flex flex-wrap gap-1">
           <Badge tone="accent">{item.language}</Badge>
           {item.variant !== 'standard' && <Badge tone="neutral">{item.variant}</Badge>}
+          {item.track_role === 'reference' && (
+            <span title="Kept only as a timing reference; it is never a mux source.">
+              <Badge tone="neutral">Reference only</Badge>
+            </span>
+          )}
         </div>
       </td>
       <td className="px-4 py-3 align-top">

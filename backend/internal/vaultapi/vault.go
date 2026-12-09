@@ -169,6 +169,9 @@ type VaultItem struct {
 	// and the file is absent (or not a regular file). An unresolvable path or a
 	// stat that failed for another reason stays false.
 	Missing bool `json:"missing"`
+	// TrackRole is "archival" or "reference" (ADR-0031). A reference track is a
+	// timing reference only and never a mux source; a legacy row reads archival.
+	TrackRole string `json:"track_role"`
 }
 
 type listResponse struct {
@@ -293,6 +296,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			SetGroupUUID:      row.SetGroupUUID,
 			SetState:          string(row.SetState),
 			SetDonorLabel:     row.SetDonorLabel,
+			TrackRole:         string(row.TrackRole.Effective()),
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -417,6 +421,9 @@ type VaultSetMemberItem struct {
 	// Missing is true when the member's resolved file is proven gone from disk
 	// (fs.ErrNotExist or a non-regular file); an unresolvable path is not.
 	Missing bool `json:"missing"`
+	// TrackRole is "archival" or "reference" (ADR-0031); a legacy row reads
+	// archival and a reference track is never a mux source.
+	TrackRole string `json:"track_role"`
 }
 
 // VaultSetItem is one Vault Set with its members and the dimensions on which
@@ -607,6 +614,7 @@ func vaultSetMemberItem(rec store.VaultTrackRecord, vaultDir string) VaultSetMem
 		ImportQueueID:     rec.ImportQueueID,
 		SourceReleaseName: rec.SourceReleaseName,
 		SHA256:            rec.SHA256,
+		TrackRole:         string(rec.TrackRole.Effective()),
 	}
 	if rec.FilePath != "" {
 		item.Path = displayVaultPath(vaultDir, rec.FilePath)

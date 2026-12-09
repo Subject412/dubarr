@@ -1048,6 +1048,11 @@ export type VaultItem = {
   set_state?: string
   /** The donor release the set came from; "" when the set has no label. */
   set_donor?: string
+  /**
+   * The persisted track role (ADR-0031). `reference` is a timing reference only
+   * and never a mux source; a legacy row reads `archival`.
+   */
+  track_role: 'archival' | 'reference'
 }
 
 export type VaultResponse = {
@@ -1079,6 +1084,8 @@ export type VaultSetMemberItem = {
   source_release_name: string
   path: string
   sha256: string
+  /** `reference` tracks are timing references only, never a mux source. */
+  track_role: 'archival' | 'reference'
 }
 
 /**

@@ -32,7 +32,20 @@ const (
 	// Throttle scopes, matching the CHECK constraint on login_throttle.
 	throttleScopeClient  = "client"
 	throttleScopeAccount = "account"
+	// throttleWriteTimeout bounds a throttle write that has been detached from
+	// the request, so a wedged database cannot leak a goroutine per login.
+	throttleWriteTimeout = 2 * time.Second
 )
+
+// throttleWriteContext detaches a throttle write from the request's
+// cancellation. When a client half-closes its socket the server cancels the
+// request context; running the record/clear on r.Context() would then fail with
+// "context canceled" and the failure would never be counted, letting an attacker
+// bypass the lockout while still receiving the 401. The deadline still bounds
+// the write so a hung database cannot hold the handler forever.
+func throttleWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), throttleWriteTimeout)
+}
 
 // throttleKey names one bucket: a caller address or a normalised username.
 type throttleKey struct {
@@ -110,8 +123,12 @@ func (s *Service) loginLocked(ctx context.Context, keys ...throttleKey) (time.Ti
 }
 
 // recordLoginFailure increments every bucket and prunes expired rows. A write
-// failure is logged and never changes the caller's 401.
+// failure is logged and never changes the caller's 401. The write runs detached
+// from the caller's context (see throttleWriteContext) so a disconnecting client
+// cannot suppress the count.
 func (s *Service) recordLoginFailure(ctx context.Context, keys ...throttleKey) {
+	ctx, cancel := throttleWriteContext(ctx)
+	defer cancel()
 	now := s.clock().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -138,6 +155,12 @@ func (s *Service) recordLoginFailure(ctx context.Context, keys ...throttleKey) {
 // recordThrottleFailure applies one failure to one bucket inside tx: a stale
 // counter decays first, then increments, then arms the lock when the threshold
 // is reached.
+//
+// The SELECT→UPSERT read-modify-write is atomic because store.Open pins the
+// pool to a single connection (SetMaxOpenConns(1)) and this function only runs
+// inside a transaction that holds it. Every throttle writer in the process is
+// therefore serialised, so two concurrent failures cannot both read the same
+// counter and write back the same increment.
 func recordThrottleFailure(ctx context.Context, tx *sql.Tx, k throttleKey, now time.Time) error {
 	var (
 		failures int
@@ -180,8 +203,12 @@ func recordThrottleFailure(ctx context.Context, tx *sql.Tx, k throttleKey, now t
 	return err
 }
 
-// clearLoginFailures deletes every bucket for a successful sign-in.
+// clearLoginFailures deletes every bucket for a successful sign-in. Like
+// recordLoginFailure it runs detached from the request context, so a client that
+// disconnects mid-request cannot leave stale counters behind.
 func (s *Service) clearLoginFailures(ctx context.Context, keys ...throttleKey) {
+	ctx, cancel := throttleWriteContext(ctx)
+	defer cancel()
 	for _, k := range keys {
 		if _, err := s.db.ExecContext(ctx,
 			`DELETE FROM login_throttle WHERE scope = ? AND key = ?`, k.scope, k.key,

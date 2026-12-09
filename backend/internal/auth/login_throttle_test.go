@@ -395,6 +395,76 @@ func TestLoginThrottleConcurrentFailures(t *testing.T) {
 	}
 }
 
+// TestRecordLoginFailureCountsAfterClientDisconnect proves the record path is
+// detached from the request cancellation: a cancelled context — what the server
+// hands the handler when the client half-closes its socket — must still
+// increment the bucket, twice over.
+func TestRecordLoginFailureCountsAfterClientDisconnect(t *testing.T) {
+	_, svc, st := newThrottleServer(t, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the client is already gone
+
+	key := throttleKey{scope: throttleScopeClient, key: "203.0.113.9"}
+	svc.recordLoginFailure(ctx, key)
+	if failures, _ := throttleRow(t, st.DB, key.scope, key.key); failures != 1 {
+		t.Fatalf("cancelled context recorded %d failures, want 1", failures)
+	}
+	svc.recordLoginFailure(ctx, key)
+	if failures, _ := throttleRow(t, st.DB, key.scope, key.key); failures != 2 {
+		t.Fatalf("second cancelled failure = %d, want 2", failures)
+	}
+}
+
+// TestClearLoginFailuresSurvivesCancelledContext pins the same detachment on the
+// clear path, so a disconnecting client cannot leave a stale counter behind.
+func TestClearLoginFailuresSurvivesCancelledContext(t *testing.T) {
+	_, svc, st := newThrottleServer(t, nil)
+
+	key := throttleKey{scope: throttleScopeAccount, key: "admin"}
+	svc.recordLoginFailure(context.Background(), key)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	svc.clearLoginFailures(ctx, key)
+
+	var failures int
+	err := st.DB.QueryRow(
+		`SELECT failures FROM login_throttle WHERE scope = ? AND key = ?`, key.scope, key.key,
+	).Scan(&failures)
+	if err != sql.ErrNoRows {
+		t.Fatalf("cleared row still present (failures=%d, err=%v)", failures, err)
+	}
+}
+
+// TestLoginThrottleHoldsWhenClientDisconnects walks the whole lockout on
+// cancelled contexts and then shows a live caller still gets the 429 with
+// Retry-After: counting a disconnecting attacker is exactly what arms the lock.
+func TestLoginThrottleHoldsWhenClientDisconnects(t *testing.T) {
+	srv, svc, _ := newThrottleServer(t, nil)
+	c := newThrottleClient(t, srv.URL, srv)
+	c.setupAdmin()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	account := accountThrottleKey("admin")
+	for i := 0; i < loginFailureThreshold; i++ {
+		svc.recordLoginFailure(ctx, account)
+	}
+
+	code, body, resp := badLogin(c, "admin", "correct horse battery")
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("login after disconnected failures: %d %s, want 429", code, body)
+	}
+	retry, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil || retry < 1 {
+		t.Fatalf("Retry-After = %q, want a positive integer", resp.Header.Get("Retry-After"))
+	}
+	if !strings.Contains(string(body), "too many sign-in attempts") {
+		t.Fatalf("unexpected throttle body: %s", body)
+	}
+}
+
 // TestLoginThrottleLogsEventsWithoutSecrets captures the service log and pins
 // that neither the password nor hash material ever reaches it.
 func TestLoginThrottleLogsEventsWithoutSecrets(t *testing.T) {

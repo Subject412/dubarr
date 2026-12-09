@@ -1232,9 +1232,9 @@ func (s *Store) SetSyncJobOutputPath(ctx context.Context, id int64, path string)
 }
 
 // LibraryCacheJobTarget is the arr library row a sync job needs: the target
-// video path, its gate verdict, the original language for reference resolution
-// and the arr metadata (tag labels + canonical root folder, ADR-0009) the gate
-// re-check consumes.
+// video path, its gate verdict, the original language for reference resolution,
+// the audio languages the target already carries (#501) and the arr metadata
+// (tag labels + canonical root folder, ADR-0009) the gate re-check consumes.
 type LibraryCacheJobTarget struct {
 	ID                   int64
 	TargetFilePath       string
@@ -1242,6 +1242,7 @@ type LibraryCacheJobTarget struct {
 	MatchesTargetTags    bool
 	OriginalLanguageISO2 string
 	MediaType            string
+	AudioLanguages       []string
 	ArrTagLabels         []string
 	RootFolderPath       string
 }
@@ -1256,13 +1257,15 @@ func (s *Store) LibraryCacheJobTargetByID(ctx context.Context, id int64) (Librar
 		orig   sql.NullString
 		root   sql.NullString
 		labels string
+		audios string
 	)
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT id, target_file_path, eligibility_status, matches_target_tags,
 		       original_language_iso2, media_type,
-		       COALESCE(arr_tag_labels_json, '[]'), COALESCE(root_folder_path, '')
+		       COALESCE(arr_tag_labels_json, '[]'), COALESCE(root_folder_path, ''),
+		       COALESCE(audio_languages_json, '[]')
 		FROM arr_library_cache WHERE id = ?`, id).
-		Scan(&rec.ID, &target, &elig, &rec.MatchesTargetTags, &orig, &rec.MediaType, &labels, &root)
+		Scan(&rec.ID, &target, &elig, &rec.MatchesTargetTags, &orig, &rec.MediaType, &labels, &root, &audios)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LibraryCacheJobTarget{}, false, nil
 	}
@@ -1273,6 +1276,10 @@ func (s *Store) LibraryCacheJobTargetByID(ctx context.Context, id int64) (Librar
 	rec.EligibilityStatus = elig.String
 	rec.OriginalLanguageISO2 = orig.String
 	rec.RootFolderPath = root.String
+	rec.AudioLanguages, err = decodeAudioLanguages(audios)
+	if err != nil {
+		return LibraryCacheJobTarget{}, false, err
+	}
 	// Legacy rows carry '[]' from the column default; a malformed snapshot is
 	// reported rather than treated as untagged, because that would silently
 	// change an arr gate verdict.

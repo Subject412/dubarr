@@ -245,6 +245,22 @@ func ISO639_1(raw string) string {
 	return lang.Code
 }
 
+// HasLanguage reports whether languages already carries want, comparing
+// every entry through ISO639_1 so a 3-letter container tag ("pol") answers
+// a 2-letter vault code ("pl"). An empty or unresolvable want never matches.
+func HasLanguage(languages []string, want string) bool {
+	target := ISO639_1(want)
+	if target == "" {
+		return false
+	}
+	for _, language := range languages {
+		if ISO639_1(language) == target {
+			return true
+		}
+	}
+	return false
+}
+
 // ISO639_2B normalises the same inputs as ISO639_1 to the bibliographic
 // ISO 639-2/B code (eng, pol, ger, fre, cze, chi, gre, ...). Absent or
 // unrecognised languages become "und"; only a language in the table resolves.

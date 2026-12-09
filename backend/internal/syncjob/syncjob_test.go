@@ -245,6 +245,58 @@ func TestCreateJobRefusesReferenceVaultTrack(t *testing.T) {
 	}
 }
 
+// setAudioLanguages rewrites the arr mirror's audio snapshot so a test can put
+// the job's language on the target without probing a real file.
+func setAudioLanguages(t *testing.T, db *sql.DB, libraryID int64, raw string) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE arr_library_cache SET audio_languages_json = ? WHERE id = ?`, raw, libraryID); err != nil {
+		t.Fatalf("set library %d audio languages: %v", libraryID, err)
+	}
+}
+
+// TestCreateJobRefusesDuplicateTargetLanguage is #501 at creation: a Studio job
+// whose target already carries the requested language must not append a second
+// track. The mirror answers with a 3-letter tag, the vault with a 2-letter one;
+// the shared comparison still sees one language and no job row is written.
+func TestCreateJobRefusesDuplicateTargetLanguage(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "pl.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-1", "pl", trackPath)
+
+	duplicate := insertLibrary(t, f.db.DB, filepath.Join(dir, "duplicate.mkv"), "eligible", "eng")
+	setAudioLanguages(t, f.db.DB, duplicate, `["pol"]`)
+
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, duplicate)
+	rec := postJob(t, f.mux, body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate-language create = %d %s, want 409", rec.Code, rec.Body)
+	}
+	for _, want := range []string{"duplicate_language", "Polish"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("duplicate-language create body = %s, want %q", rec.Body, want)
+		}
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
+	}
+
+	// A target carrying a different language keeps the existing 201 path.
+	other := insertLibrary(t, f.db.DB, filepath.Join(dir, "other.mkv"), "eligible", "eng")
+	body = fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, other)
+	if rec := postJob(t, f.mux, body); rec.Code != http.StatusCreated {
+		t.Fatalf("non-duplicate create = %d %s, want 201", rec.Code, rec.Body)
+	}
+}
+
 // TestTrackAudioTrackCommentaryNeverSelected guards the vault -> probe mapping:
 // a commentary variant must carry Disposition.Comment so reflang never picks it
 // as a reference donor, even when it is the highest-quality sibling.
@@ -1807,6 +1859,42 @@ func TestPublishRouteTruthTable(t *testing.T) {
 	}
 	if rec := post(999999); rec.Code != http.StatusNotFound {
 		t.Errorf("publish of an unknown job = %d, want 404", rec.Code)
+	}
+}
+
+// TestPublishRefusesDuplicateTargetLanguage is #501 at Publish: the mirror
+// already carries the job's language, so the manual mux is refused before the
+// marker is written. Clearing the duplicate proves the normal 202 path is
+// untouched.
+func TestPublishRefusesDuplicateTargetLanguage(t *testing.T) {
+	q := newQueueFixture(t)
+	jobID := q.seed(t, store.SyncJobReadyForReview)
+	q.wireWorker(t)
+	setAudioLanguages(t, q.db.DB, q.libID, `["pl"]`)
+
+	post := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(jobID, 10)+"/publish", nil))
+		return recorder
+	}
+
+	rec := post()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate-language publish = %d %s, want 409", rec.Code, rec.Body)
+	}
+	for _, want := range []string{"duplicate_language", "Polish"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("duplicate-language publish body = %s, want %q", rec.Body, want)
+		}
+	}
+	if got := jobRecByID(q, jobID); got.PublishRequestedAt != "" {
+		t.Errorf("refused publish set publish_requested_at = %q", got.PublishRequestedAt)
+	}
+
+	setAudioLanguages(t, q.db.DB, q.libID, `["eng"]`)
+	if rec := post(); rec.Code != http.StatusAccepted {
+		t.Fatalf("publish after clearing the duplicate = %d %s, want 202", rec.Code, rec.Body)
 	}
 }
 

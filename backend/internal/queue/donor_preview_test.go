@@ -812,7 +812,7 @@ func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
 		first := make(chan previewChunk, 1)
 		first <- previewChunk{data: []byte(audio)}
 		kills := 0
-		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, func() { kills++ })
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, time.Second, func() { kills++ })
 		if stop != previewStopNone {
 			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not failed", stop)
 		}
@@ -830,7 +830,7 @@ func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
 		first := make(chan previewChunk, 1)
 		first <- previewChunk{data: []byte(audio)}
 		kills := 0
-		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, func() { kills++ })
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, time.Second, func() { kills++ })
 		if stop != previewStopNone {
 			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not truncated", stop)
 		}
@@ -841,6 +841,53 @@ func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
 			t.Errorf("kill calls = %d, want the in-hand chunk served without killing", kills)
 		}
 	})
+	t.Run("chunk delivered by the kill", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		// The reader's pending read returns the bytes the process wrote before
+		// the kill: select may pick the cancellation first, and the drain must
+		// still find the chunk and serve it.
+		kill := func() { kills++; first <- previewChunk{data: []byte(audio)} }
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, time.Second, kill)
+		if stop != previewStopNone {
+			t.Fatalf("stop = %v, want none: a drained chunk must be served, not failed", stop)
+		}
+		if string(head.data) != audio {
+			t.Fatalf("served %q, want the drained chunk %q", head.data, audio)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+	})
+}
+
+// TestPreviewFirstChunkDrainBoundExpires proves a drain that never gets its
+// chunk gives up after the bound and takes the stop's failure answer, so a
+// stuck child cannot pin the handler and its preview slot.
+func TestPreviewFirstChunkDrainBoundExpires(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	first := make(chan previewChunk, 1)
+	start := time.Now()
+	head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, 5*time.Millisecond, func() {})
+	if stop != previewStopCancelled {
+		t.Fatalf("stop = %v, want cancelled when the drain never yields", stop)
+	}
+	if len(head.data) != 0 {
+		t.Fatalf("served %q bytes from a drain that never yielded", head.data)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drain took %v, want it bounded by the configured 5ms", elapsed)
+	}
+	code, _ := previewStopFailure(stop)
+	if code != http.StatusInternalServerError {
+		t.Errorf("answer = %d, want 500", code)
+	}
+	if code, _ := previewStopFailure(previewStop(99)); code != http.StatusInternalServerError {
+		t.Errorf("unknown stop answer = %d, want 500 rather than a zero status", code)
+	}
 }
 
 // TestPreviewFirstChunkFailsWithoutBytes proves the stop answer the fix
@@ -870,7 +917,7 @@ func TestPreviewFirstChunkFailsWithoutBytes(t *testing.T) {
 		first := make(chan previewChunk, 1)
 		kills := 0
 		kill := feedEOF(first)
-		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, func() { kills++; kill() })
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, time.Second, func() { kills++; kill() })
 		if stop != previewStopDeadline {
 			t.Fatalf("stop = %v, want deadline", stop)
 		}
@@ -886,7 +933,7 @@ func TestPreviewFirstChunkFailsWithoutBytes(t *testing.T) {
 		first := make(chan previewChunk, 1)
 		kills := 0
 		kill := feedEOF(first)
-		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, func() { kills++; kill() })
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, time.Second, func() { kills++; kill() })
 		if stop != previewStopCancelled {
 			t.Fatalf("stop = %v, want cancelled", stop)
 		}

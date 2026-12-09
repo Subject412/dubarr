@@ -891,6 +891,100 @@ func TestProcessOnceSeparateModeRejectsVaultOutputDir(t *testing.T) {
 	}
 }
 
+// TestProcessOnceSeparateModeRejectsWatchOutputDir is the worker-side #513
+// guard: a settings row edited straight in SQLite cannot make the muxer write
+// inside the watch tree, where the scanner would re-ingest dubarr's own output
+// as a new source. Settings refuses this lexically on save; this is the
+// canonical (EvalSymlinks) repeat at mux time, so a symlink on either side must
+// not slip past the comparison.
+func TestProcessOnceSeparateModeRejectsWatchOutputDir(t *testing.T) {
+	cases := []struct {
+		name string
+		// paths returns the watch_dir and output_dir to store.
+		paths func(t *testing.T) (string, string)
+	}{
+		{
+			name: "output dir inside the watch tree",
+			paths: func(t *testing.T) (string, string) {
+				watchDir := t.TempDir()
+				outDir := filepath.Join(watchDir, "deliver")
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				return watchDir, outDir
+			},
+		},
+		{
+			name: "watch_dir is a symlink to the real tree",
+			paths: func(t *testing.T) (string, string) {
+				realWatch := t.TempDir()
+				outDir := filepath.Join(realWatch, "deliver")
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				link := filepath.Join(t.TempDir(), "watch-link")
+				if err := os.Symlink(realWatch, link); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				return link, outDir
+			},
+		},
+		{
+			name: "output_dir is a symlink into the real watch tree",
+			paths: func(t *testing.T) (string, string) {
+				watchDir := t.TempDir()
+				realOut := filepath.Join(watchDir, "deliver")
+				if err := os.MkdirAll(realOut, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				link := filepath.Join(t.TempDir(), "output-link")
+				if err := os.Symlink(realOut, link); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				return watchDir, link
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			watchDir, outDir := tc.paths(t)
+			// Bypass settings.Set so the worker's own guard is what rejects the
+			// row, mimicking a settings row edited directly in SQLite.
+			raw, err := json.Marshal(settings.StoragePaths{
+				WatchDir: watchDir, WorkDir: r.workDir,
+				VaultDir: filepath.Join(t.TempDir(), "vault"), OutputDir: outDir,
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if _, err := r.store.DB.Exec(
+				`UPDATE settings SET value = ? WHERE key = ?`, string(raw), settings.KeyStoragePaths,
+			); err != nil {
+				t.Fatalf("write storage.paths row: %v", err)
+			}
+			setMuxOptions(t, r.settings, settings.MuxOptions{
+				OutputMode:  settings.MuxOutputSeparate,
+				ProcessMode: settings.MuxProcessAutomatic,
+			})
+
+			jobID := r.newJob(t)
+			r.stage(t, jobID)
+			mx := &fakeMuxer{}
+			w := newWorker(t, r, &fakeExecutor{report: stableReport()}, mx, &fakeRescanner{})
+
+			processPass(t, w)
+			if len(mx.jobs) != 0 {
+				t.Fatalf("Mux ran with an output dir inside the watch tree: %+v", mx.jobs)
+			}
+			rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
+			if rec.Status != store.SyncJobFailed || !strings.Contains(rec.ErrorMessage, "watch") {
+				t.Errorf("status/message = %q/%q, want failed mentioning the watch folder", rec.Status, rec.ErrorMessage)
+			}
+		})
+	}
+}
+
 // TestProcessOnceSeparateModeRequiresExistingOutputDir fails before mux when
 // the configured directory is missing or unset.
 func TestProcessOnceSeparateModeRequiresExistingOutputDir(t *testing.T) {

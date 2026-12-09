@@ -139,9 +139,6 @@ type LanguagesPolicy struct {
 	// PreferOriginalLanguage makes the arr original the first-choice reference.
 	// Off keeps it available as an ordinary reference candidate.
 	PreferOriginalLanguage bool `json:"prefer_original_language"`
-	// ExportMode is "rule_based" (only policy-selected tracks) or "all". It is
-	// retained for compatibility and is no longer read by donor selection.
-	ExportMode string `json:"export_mode"`
 }
 
 // DefaultLanguagesPolicy returns the shipped languages policy. It is the single
@@ -154,16 +151,30 @@ func DefaultLanguagesPolicy() LanguagesPolicy {
 		ReferenceLanguages:      []string{"en", "org"},
 		OriginalLanguageFromArr: true,
 		PreferOriginalLanguage:  true,
-		ExportMode:              "rule_based",
 	}
 }
 
-// UnmarshalJSON makes an absent prefer_original_language mean true. Legacy rows
-// written before the key existed predate the settled upgrade default; plain
-// decoding would read them as false and silently flip the operator's policy.
-// An explicit false is preserved. Unknown fields stay rejected like every other
-// section decoded by normalize.
+// UnmarshalJSON refuses the retired export_mode by name before the strict
+// decode: donor selection is rule-based and no consumer ever read "all", so a
+// stored knob could only disagree with the policy (ADR-0005). It also makes an
+// absent prefer_original_language mean true: legacy rows written before the key
+// existed predate the settled upgrade default, so plain decoding would read
+// them as false and silently flip the operator's policy. An explicit false is
+// preserved. Unknown fields stay rejected like every other section decoded by
+// normalize.
 func (p *LanguagesPolicy) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	// Case-insensitive: encoding/json matches object keys to struct fields
+	// that way, so every spelling of the retired key has to be refused, not
+	// just the canonical one.
+	for name := range fields {
+		if strings.EqualFold(name, "export_mode") {
+			return errors.New("export_mode is no longer a setting: donor selection is rule-based and every donor track follows donor_languages (ADR-0005); remove the key")
+		}
+	}
 	type plain LanguagesPolicy
 	aux := struct {
 		*plain
@@ -248,11 +259,19 @@ func (t *TargetTagFilter) UnmarshalJSON(data []byte) error {
 
 // SyncDefaults bounds the automatic offset search and sampling windows.
 type SyncDefaults struct {
-	MaxOffsetSec           int   `json:"max_offset_sec"`
+	// MaxOffsetSec is the accepted |offset| bound in seconds, 1..3600: the
+	// analyser searches a positive bound, so 0 is refused rather than read as
+	// "no limit".
+	MaxOffsetSec int `json:"max_offset_sec"`
+	// CheckpointPositionsPct is validated by analyze.ValidateCheckpointPositions
+	// — distinct positions in 1..99, at least two — the same function the job
+	// itself validates with.
 	CheckpointPositionsPct []int `json:"checkpoint_positions_pct"`
 	CheckpointWindowSec    int   `json:"checkpoint_window_sec"`
 	PreviewPositionsPct    []int `json:"preview_positions_pct"`
-	PreviewWindowSec       int   `json:"preview_window_sec"`
+	// Preview slices are a fixed six-minute window (ADR-0030); the retired
+	// preview_window_sec is refused by [SyncDefaults.UnmarshalJSON] and
+	// stripped on read by [serveable].
 	// ParallelCheckpoints is how many checkpoints one sync job analyses at
 	// the same time (1..8; see analyze.MaxParallelCheckpoints for the engine's
 	// hard bound). Absent in a row written before the key existed, which
@@ -286,7 +305,10 @@ const DefaultAnalysisSource = analyze.AnalysisSourceWindows
 // existed.
 const DefaultParallelCheckpoints = 1
 
-// UnmarshalJSON makes an absent parallel_checkpoints mean
+// UnmarshalJSON refuses the retired preview_window_sec by name before the
+// strict decode: preview slices are a fixed six-minute window (ADR-0030), so a
+// stored knob could only disagree with the Preview Sample. It also makes an
+// absent parallel_checkpoints mean
 // [DefaultParallelCheckpoints], an absent analysis_source mean
 // [DefaultAnalysisSource] and an absent lowpass_filter mean
 // [syncband.Default]. Legacy rows written before the keys existed must
@@ -300,6 +322,18 @@ const DefaultParallelCheckpoints = 1
 // distinguishable at the boundary (validateSync accepts "" as the compiled
 // default and normalize materialises it before storing).
 func (s *SyncDefaults) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	// Case-insensitive: encoding/json matches object keys to struct fields
+	// that way, so every spelling of the retired key has to be refused, not
+	// just the canonical one.
+	for name := range fields {
+		if strings.EqualFold(name, "preview_window_sec") {
+			return errors.New("preview_window_sec is no longer a setting: preview slices are a fixed six-minute window (ADR-0030); remove the key")
+		}
+	}
 	type plain SyncDefaults
 	aux := struct {
 		*plain
@@ -727,7 +761,6 @@ func Defaults(dataDir string) map[string]any {
 			CheckpointPositionsPct: []int{10, 25, 40, 55, 70, 85},
 			CheckpointWindowSec:    150,
 			PreviewPositionsPct:    []int{10, 25, 50, 75, 90},
-			PreviewWindowSec:       60,
 			ParallelCheckpoints:    DefaultParallelCheckpoints,
 			AnalysisSource:         DefaultAnalysisSource,
 			LowpassFilter:          syncband.Default,
@@ -1007,8 +1040,9 @@ func (s *Store) legacyArrOptionsSeed(ctx context.Context, key string) (json.RawM
 // directly, so absence has to be materialized as the agreed default here too.
 //
 // It also canonicalises sections that lost a field: storage.paths,
-// languages.policy, security.options, mux.options and vault.naming must not keep
-// serving a retired key from a row stored before it was deleted.
+// languages.policy, security.options, mux.options, vault.naming and
+// sync.defaults must not keep serving a retired key from a row stored before it
+// was deleted.
 func serveable(key, value string) json.RawMessage {
 	raw := json.RawMessage(value)
 	switch key {
@@ -1025,11 +1059,13 @@ func serveable(key, value string) json.RawMessage {
 		}
 		translateLegacyLanguagesPolicy(fields)
 		// A row written before exclude_commentary was retired still carries it
-		// (commentary and untagged tracks are always refused now), and the
-		// strict decode below would reject the row and serve it raw. Drop the
-		// key under every spelling; the stored row is left untouched.
+		// (commentary and untagged tracks are always refused now), and one
+		// written before export_mode was retired carries that too. The strict
+		// decode below would reject either row and serve it raw. Drop both
+		// keys under every spelling; the stored row is left untouched.
 		for name := range fields {
-			if strings.EqualFold(name, retiredPolicyKeyCommentary) {
+			if strings.EqualFold(name, retiredPolicyKeyCommentary) ||
+				strings.EqualFold(name, retiredPolicyKeyExportMode) {
 				delete(fields, name)
 			}
 		}
@@ -1135,13 +1171,32 @@ func serveable(key, value string) json.RawMessage {
 		// the complete section, so the API never hands the UI a section whose
 		// missing key it would then persist back as "".
 		//
+		// A row written before preview_window_sec was retired (ADR-0030) still
+		// carries it, and SyncDefaults.UnmarshalJSON refuses it by name, so the
+		// key is dropped under every spelling before decoding. Re-marshalling
+		// then guarantees the API never serves a setting that no longer
+		// exists. The stored row is left untouched.
+		//
 		// A hand-edited or imported unknown lowpass_filter is served as the
 		// shipped band: the SPA has no control to repair it, and every save
 		// would otherwise be refused by validateSync. The write path still
 		// rejects an unknown value, so this is a read-time repair only. The
 		// stored row is left untouched.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return raw // a malformed legacy row keeps its raw bytes
+		}
+		for name := range fields {
+			if strings.EqualFold(name, "preview_window_sec") {
+				delete(fields, name)
+			}
+		}
+		cleaned, err := json.Marshal(fields)
+		if err != nil {
+			return raw
+		}
 		var p SyncDefaults
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := json.Unmarshal(cleaned, &p); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes
 		}
 		if _, ok := syncband.Expr(p.LowpassFilter); !ok {
@@ -1283,6 +1338,10 @@ const (
 	// and untagged tracks are always refused, so the toggle read nothing and
 	// left the payload. It is only ever read from a stored row.
 	retiredPolicyKeyCommentary = "exclude_commentary"
+	// retiredPolicyKeyExportMode selected "rule_based" or "all". Donor selection
+	// is rule-based and no consumer ever read "all", so the knob left the
+	// payload (ADR-0005). It is only ever read from a stored row.
+	retiredPolicyKeyExportMode = "export_mode"
 )
 
 // defaultDonorLanguages is the donor group a fresh install ships. It is the
@@ -1847,6 +1906,23 @@ func validateStorage(p *StoragePaths) error {
 			return err
 		}
 	}
+	// #513: the scanner reads watch_dir, so a separate-mode mux that writes
+	// into it re-ingests dubarr's own output as a fresh source. The mux worker
+	// re-checks output_dir against the watch tree on the EvalSymlinks-resolved
+	// paths; this lexical comparison catches the obvious misconfiguration at
+	// save time.
+	if p.WatchDir != "" && p.OutputDir != "" {
+		if pathWithin(filepath.Clean(p.WatchDir), filepath.Clean(p.OutputDir)) {
+			return errors.New("storage.paths.output_dir must not be the watch folder or inside it (storage.paths.watch_dir)")
+		}
+	}
+	// The temp folder is the same hazard: staged copies under watch_dir become
+	// import candidates mid-job.
+	if p.WatchDir != "" && p.WorkDir != "" {
+		if pathWithin(filepath.Clean(p.WatchDir), filepath.Clean(p.WorkDir)) {
+			return errors.New("storage.paths.work_dir must not be the watch folder or inside it (storage.paths.watch_dir)")
+		}
+	}
 	return nil
 }
 
@@ -1951,12 +2027,6 @@ func validateLanguages(p *LanguagesPolicy) error {
 		if !donor[code] {
 			return fmt.Errorf(`reference language %q is not in donor_languages; add %q to Donor languages or remove it from Reference languages`, code, code)
 		}
-	}
-
-	switch p.ExportMode {
-	case "rule_based", "all":
-	default:
-		return errors.New(`export_mode must be "rule_based" or "all"`)
 	}
 	return nil
 }
@@ -2193,13 +2263,21 @@ func validateVaultNaming(p *VaultNaming) error {
 }
 
 func validateSync(p *SyncDefaults) error {
-	if p.MaxOffsetSec < 0 || p.MaxOffsetSec > 3600 {
-		return errors.New("max_offset_sec must be 0..3600")
+	if p.MaxOffsetSec < 1 || p.MaxOffsetSec > 3600 {
+		return errors.New("max_offset_sec must be 1..3600")
 	}
-	if len(p.CheckpointPositionsPct) == 0 || len(p.PreviewPositionsPct) == 0 {
-		return errors.New("checkpoint and preview positions must not be empty")
+	// The checkpoint list is the analyser's domain, not a second opinion:
+	// settings accepts exactly what analyze.Config.validate accepts, so a
+	// save can never store a list that fails the job that reads it.
+	if err := analyze.ValidateCheckpointPositions(p.CheckpointPositionsPct); err != nil {
+		return fmt.Errorf("checkpoint_positions_pct: %w", err)
 	}
-	for _, pos := range append(append([]int{}, p.CheckpointPositionsPct...), p.PreviewPositionsPct...) {
+	// Preview positions are a different policy (the Sync Studio slices): they
+	// stay 0..100 and only need to be non-empty.
+	if len(p.PreviewPositionsPct) == 0 {
+		return errors.New("preview positions must not be empty")
+	}
+	for _, pos := range p.PreviewPositionsPct {
 		if pos < 0 || pos > 100 {
 			return fmt.Errorf("position %d must be 0..100", pos)
 		}
@@ -2207,14 +2285,11 @@ func validateSync(p *SyncDefaults) error {
 	if p.CheckpointWindowSec < 1 || p.CheckpointWindowSec > 600 {
 		return errors.New("checkpoint_window_sec must be 1..600")
 	}
-	if p.PreviewWindowSec < 1 || p.PreviewWindowSec > 600 {
-		return errors.New("preview_window_sec must be 1..600")
-	}
 	// A present 0 is rejected rather than read as "absent": UnmarshalJSON only
 	// defaults a value the row does not carry, and an operator who typed 0 must
 	// be told it is out of range instead of silently getting 1.
-	if p.ParallelCheckpoints < 1 || p.ParallelCheckpoints > 8 {
-		return errors.New("parallel_checkpoints must be 1..8")
+	if p.ParallelCheckpoints < 1 || p.ParallelCheckpoints > analyze.MaxParallelCheckpoints {
+		return fmt.Errorf("parallel_checkpoints must be 1..%d", analyze.MaxParallelCheckpoints)
 	}
 	// "" is the compiled default, not an error: a legacy row that reaches here
 	// without the key (absent resolves in UnmarshalJSON) or a client that sends

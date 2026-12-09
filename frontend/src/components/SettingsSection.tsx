@@ -242,30 +242,30 @@ export function NumberField({
   /** Rendered after the spinner; the accessible name carries it as `label (unit)`. */
   unit?: string
 }) {
-  const bounded = min !== undefined || max !== undefined
   const low = min ?? Number.NEGATIVE_INFINITY
   const high = max ?? Number.POSITIVE_INFINITY
-  // A bounded field keeps the operator's keystrokes locally so a partly typed
+  // The box keeps the operator's keystrokes locally so a partly typed, cleared
   // or refused value stays visible (clearing the box must not snap back to the
-  // previous number); only a value inside the bounds reaches the draft.
+  // previous number); only a value inside the bounds reaches the draft. There
+  // is no unchecked parse fallback: an empty box never becomes a silent 0.
   const [text, setText] = useState(String(value))
   const [error, setError] = useState('')
 
   // oxlint-disable react/set-state-in-effect
   useEffect(() => {
-    if (bounded) setText(String(value))
-  }, [bounded, value])
+    setText(String(value))
+  }, [value])
   // oxlint-enable react/set-state-in-effect
 
   const commit = (raw: string) => {
     setText(raw)
     if (raw.trim() === '') {
-      setError('')
+      setError(`${label} is required`)
       return
     }
     const next = Number.parseInt(raw, 10)
     if (Number.isNaN(next)) {
-      setError('')
+      setError(`${label} must be a number`)
       return
     }
     if (next < low || next > high) {
@@ -276,13 +276,23 @@ export function NumberField({
     onChange(next)
   }
 
+  // Save's mousedown blurs this box before its click is handled, so restoring
+  // here re-renders the value the appliance holds before the draft is sent
+  // (#492). A parseable entry keeps the existing out-of-range UX untouched.
+  const restore = () => {
+    if (text.trim() === '' || Number.isNaN(Number.parseInt(text, 10))) {
+      setText(String(value))
+      setError('')
+    }
+  }
+
   return (
     <Field
       label={label}
       hint={hint}
       help={help}
       htmlFor={undefined}
-      error={bounded ? error : undefined}
+      error={error}
       trailing={unit ? <span className="text-sm text-zinc-400">{unit}</span> : undefined}
     >
       <Input
@@ -290,12 +300,9 @@ export function NumberField({
         aria-label={unit ? `${label} (${unit})` : label}
         min={min}
         max={max}
-        value={bounded ? text : Number.isFinite(value) ? value : 0}
-        onChange={(event) =>
-          bounded
-            ? commit(event.target.value)
-            : onChange(Number.parseInt(event.target.value, 10) || 0)
-        }
+        value={text}
+        onChange={(event) => commit(event.target.value)}
+        onBlur={restore}
       />
     </Field>
   )

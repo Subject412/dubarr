@@ -76,7 +76,7 @@ func TestSeedDefaults(t *testing.T) {
 	if !reflect.DeepEqual(lp.ReferenceLanguages, []string{"en", "org"}) {
 		t.Errorf("reference languages = %v", lp.ReferenceLanguages)
 	}
-	if !lp.OriginalLanguageFromArr || !lp.PreferOriginalLanguage || lp.ExportMode != "rule_based" {
+	if !lp.OriginalLanguageFromArr || !lp.PreferOriginalLanguage {
 		t.Errorf("languages policy = %+v", lp)
 	}
 
@@ -91,7 +91,7 @@ func TestSeedDefaults(t *testing.T) {
 	}
 
 	sd := decode[SyncDefaults](t, all[KeySyncDefaults])
-	if sd.MaxOffsetSec != 180 || sd.CheckpointWindowSec != 150 || sd.PreviewWindowSec != 60 {
+	if sd.MaxOffsetSec != 180 || sd.CheckpointWindowSec != 150 {
 		t.Errorf("sync defaults = %+v", sd)
 	}
 	if len(sd.CheckpointPositionsPct) != 6 || sd.CheckpointPositionsPct[0] != 10 || sd.CheckpointPositionsPct[5] != 85 {
@@ -124,6 +124,99 @@ func TestSeedDefaults(t *testing.T) {
 	vo := decode[VaultOptions](t, all[KeyVaultOptions])
 	if vo.CompressReferences {
 		t.Errorf("vault.options = %+v, want compress_references false", vo)
+	}
+}
+
+// TestSyncDefaultsCheckpointPositions pins the analyser's domain at the settings
+// seam and asserts the two owners agree: every list validateSync accepts must
+// pass analyze.ValidateCheckpointPositions, so a settings-accepted list can
+// never fail a job later (#515, #510).
+func TestSyncDefaultsCheckpointPositions(t *testing.T) {
+	base := Defaults("/data")[KeySyncDefaults].(SyncDefaults)
+
+	cases := []struct {
+		name      string
+		positions []int
+		wantErr   string
+	}{
+		{"shipped default", base.CheckpointPositionsPct, ""},
+		{"two in range", []int{1, 99}, ""},
+		{"three in range", []int{15, 50, 85}, ""},
+		{"empty", []int{}, "checkpoint_positions_pct"},
+		{"single point", []int{50}, "checkpoint_positions_pct"},
+		{"zero", []int{0, 50}, "checkpoint_positions_pct"},
+		{"hundred", []int{50, 100}, "checkpoint_positions_pct"},
+		{"duplicate", []int{10, 10}, "checkpoint_positions_pct"},
+		{"duplicate later", []int{10, 10, 25}, "checkpoint_positions_pct"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := base
+			sd.CheckpointPositionsPct = tc.positions
+			err := validateSync(&sd)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateSync(%v) = %v, want nil", tc.positions, err)
+				}
+				// Cross-seam: settings accepted it, so the analyser must too.
+				if err := analyze.ValidateCheckpointPositions(sd.CheckpointPositionsPct); err != nil {
+					t.Fatalf("settings accepted %v but analyze rejects it: %v", tc.positions, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validateSync(%v) = nil, want error naming %s", tc.positions, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateSync(%v) = %q, want message naming %s", tc.positions, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestSyncDefaultsMaxOffsetBounds closes 0 as a silent "use the compiled 180"
+// (#515): the engine takes a positive bound, so the setting is 1..3600.
+func TestSyncDefaultsMaxOffsetBounds(t *testing.T) {
+	base := Defaults("/data")[KeySyncDefaults].(SyncDefaults)
+	for _, sec := range []int{0, -1, 3601} {
+		sd := base
+		sd.MaxOffsetSec = sec
+		err := validateSync(&sd)
+		if err == nil {
+			t.Errorf("validateSync accepted max_offset_sec=%d", sec)
+			continue
+		}
+		if !strings.Contains(err.Error(), "max_offset_sec must be 1..3600") {
+			t.Errorf("validateSync(max_offset_sec=%d) = %q, want the 1..3600 message", sec, err)
+		}
+	}
+	for _, sec := range []int{1, 180, 3600} {
+		sd := base
+		sd.MaxOffsetSec = sec
+		if err := validateSync(&sd); err != nil {
+			t.Errorf("validateSync rejected max_offset_sec=%d: %v", sec, err)
+		}
+	}
+}
+
+// TestSyncDefaultsPreviewPositionsKeepTheirDomain pins that the checkpoint rule
+// did not leak into the preview list: preview positions stay 0..100 and only
+// need to be non-empty.
+func TestSyncDefaultsPreviewPositionsKeepTheirDomain(t *testing.T) {
+	base := Defaults("/data")[KeySyncDefaults].(SyncDefaults)
+	for _, positions := range [][]int{{0}, {50}, {0, 100}} {
+		sd := base
+		sd.PreviewPositionsPct = positions
+		if err := validateSync(&sd); err != nil {
+			t.Errorf("validateSync rejected preview positions %v: %v", positions, err)
+		}
+	}
+	for _, positions := range [][]int{{}, {101}} {
+		sd := base
+		sd.PreviewPositionsPct = positions
+		if err := validateSync(&sd); err == nil {
+			t.Errorf("validateSync accepted preview positions %v", positions)
+		}
 	}
 }
 
@@ -485,7 +578,7 @@ func TestRoundtrip(t *testing.T) {
 	if err := s.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	in := `{"donor_languages":["pl","cs","en","de","org"],"target_languages":["pl","cs"],"reference_languages":["en","de"],"original_language_from_arr":false,"export_mode":"all"}`
+	in := `{"donor_languages":["pl","cs","en","de","org"],"target_languages":["pl","cs"],"reference_languages":["en","de"],"original_language_from_arr":false}`
 	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -496,8 +589,7 @@ func TestRoundtrip(t *testing.T) {
 	got := decode[LanguagesPolicy](t, out)
 	if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "cs", "en", "de", "org"}) ||
 		!reflect.DeepEqual(got.TargetLanguages, []string{"pl", "cs"}) ||
-		!reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "de"}) ||
-		got.ExportMode != "all" {
+		!reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "de"}) {
 		t.Fatalf("roundtrip mismatch: %+v", got)
 	}
 }
@@ -505,7 +597,7 @@ func TestRoundtrip(t *testing.T) {
 func TestLanguagesPolicyNormalizesReferenceTokens(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	in := `{"donor_languages":["pl","en","org"],"target_languages":["pl"],"reference_languages":["ORG","all","en"],"original_language_from_arr":true,"prefer_original_language":true,"export_mode":"rule_based"}`
+	in := `{"donor_languages":["pl","en","org"],"target_languages":["pl"],"reference_languages":["ORG","all","en"],"original_language_from_arr":true,"prefer_original_language":true}`
 	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
 		t.Fatalf("Set with reference tokens: %v", err)
 	}
@@ -545,7 +637,6 @@ func TestLanguageCodesAreNormalised(t *testing.T) {
 				DonorLanguages:     tt.in,
 				TargetLanguages:    tt.in,
 				ReferenceLanguages: tt.in,
-				ExportMode:         "rule_based",
 			})
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
@@ -576,7 +667,6 @@ func TestExistingISO639_1LanguagesAreUntouched(t *testing.T) {
 		DonorLanguages:     []string{"pl", "cs", "en", "org", "de"},
 		TargetLanguages:    []string{"pl", "cs"},
 		ReferenceLanguages: []string{"en", "org", "de"},
-		ExportMode:         "rule_based",
 	}
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -608,7 +698,6 @@ func TestUnknownLanguageIsRejectedWithTheForms(t *testing.T) {
 				DonorLanguages:     []string{raw},
 				TargetLanguages:    []string{raw},
 				ReferenceLanguages: []string{},
-				ExportMode:         "rule_based",
 			})
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
@@ -639,7 +728,6 @@ func TestRegionalTagSavesAsItsPrimarySubtag(t *testing.T) {
 		DonorLanguages:     []string{"pl-PL"},
 		TargetLanguages:    []string{"pl-PL"},
 		ReferenceLanguages: []string{},
-		ExportMode:         "rule_based",
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -661,7 +749,6 @@ func TestReservedReferenceTokensSurvive(t *testing.T) {
 		DonorLanguages:     []string{"pl", "org", "en"},
 		TargetLanguages:    []string{"pl"},
 		ReferenceLanguages: []string{"org", "all", "pol"},
-		ExportMode:         "rule_based",
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -699,7 +786,6 @@ func TestLanguagesPolicyTokenRules(t *testing.T) {
 			DonorLanguages:     []string{"pl", "en", "org"},
 			TargetLanguages:    []string{"pl", "org"},
 			ReferenceLanguages: []string{"en", "org"},
-			ExportMode:         "rule_based",
 		})
 		if err != nil {
 			t.Fatalf("Set: %v", err)
@@ -714,7 +800,6 @@ func TestLanguagesPolicyTokenRules(t *testing.T) {
 			DonorLanguages:     []string{"pl", "en", "org"},
 			TargetLanguages:    []string{"pl"},
 			ReferenceLanguages: []string{"all"},
-			ExportMode:         "rule_based",
 		})
 		if err != nil {
 			t.Fatalf("Set: %v", err)
@@ -730,7 +815,6 @@ func TestLanguagesPolicyTokenRules(t *testing.T) {
 				DonorLanguages:     []string{"pl", "all"},
 				TargetLanguages:    []string{"pl"},
 				ReferenceLanguages: []string{},
-				ExportMode:         "rule_based",
 			}
 			if group == "target" {
 				p.DonorLanguages = []string{"pl"}
@@ -751,7 +835,6 @@ func TestLanguagesPolicyTokenRules(t *testing.T) {
 			DonorLanguages:     []string{"POL", "eng"},
 			TargetLanguages:    []string{"pol"},
 			ReferenceLanguages: []string{"ENG"},
-			ExportMode:         "rule_based",
 		})
 		if err != nil {
 			t.Fatalf("Set: %v", err)
@@ -768,7 +851,6 @@ func TestLanguagesPolicyTokenRules(t *testing.T) {
 			DonorLanguages:     []string{"zzz"},
 			TargetLanguages:    []string{},
 			ReferenceLanguages: []string{},
-			ExportMode:         "rule_based",
 		})
 		if err == nil {
 			t.Fatal("Set accepted zzz")
@@ -791,8 +873,10 @@ func TestLegacyLanguagesPolicyServesNewFieldNames(t *testing.T) {
 	}
 
 	served := mustGet(t, s, ctx, KeyLanguagesPolicy)
-	if bytes.Contains(served, []byte("target_import_languages")) || bytes.Contains(served, []byte("extra_reference_languages")) {
-		t.Fatalf("served payload still names the retired keys: %s", served)
+	for _, retired := range []string{"target_import_languages", "extra_reference_languages", "export_mode"} {
+		if bytes.Contains(served, []byte(retired)) {
+			t.Fatalf("served payload still names the retired key %s: %s", retired, served)
+		}
 	}
 	got := decode[LanguagesPolicy](t, served)
 	if !reflect.DeepEqual(got.TargetLanguages, []string{"pl", "cs"}) {
@@ -828,7 +912,7 @@ func TestLegacyLanguagesPolicyServesNewFieldNames(t *testing.T) {
 func TestLegacyLanguagesPolicyPrefersNewNamesWhenBothExist(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	stored := `{"donor_languages":["pl","en"],"target_import_languages":["de"],"target_languages":["pl"],"reference_languages":["en"],"export_mode":"rule_based"}`
+	stored := `{"donor_languages":["pl","en"],"target_import_languages":["de"],"target_languages":["pl"],"reference_languages":["en"]}`
 	if _, err := s.DB().ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, KeyLanguagesPolicy, stored); err != nil {
 		t.Fatalf("insert row: %v", err)
 	}
@@ -857,7 +941,6 @@ func TestLanguagesPolicyValidationSubset(t *testing.T) {
 				DonorLanguages:     []string{"pl", "en"},
 				TargetLanguages:    []string{"pl", "de"},
 				ReferenceLanguages: []string{"en"},
-				ExportMode:         "rule_based",
 			},
 			wantSubs: []string{`target language "de" is not in donor_languages`, "Donor languages", "Target languages"},
 		},
@@ -867,7 +950,6 @@ func TestLanguagesPolicyValidationSubset(t *testing.T) {
 				DonorLanguages:     []string{"pl", "en"},
 				TargetLanguages:    []string{"pl"},
 				ReferenceLanguages: []string{"en", "de"},
-				ExportMode:         "rule_based",
 			},
 			wantSubs: []string{`reference language "de" is not in donor_languages`, "Donor languages", "Reference languages"},
 		},
@@ -877,7 +959,6 @@ func TestLanguagesPolicyValidationSubset(t *testing.T) {
 				DonorLanguages:     []string{"pl"},
 				TargetLanguages:    []string{"org"},
 				ReferenceLanguages: []string{},
-				ExportMode:         "rule_based",
 			},
 			wantSubs: []string{`target language "org" is not in donor_languages`},
 		},
@@ -916,7 +997,7 @@ func TestLanguagesPolicyDefaultsThreeGroups(t *testing.T) {
 	if !reflect.DeepEqual(p.ReferenceLanguages, []string{"en", "org"}) {
 		t.Errorf("reference languages = %v", p.ReferenceLanguages)
 	}
-	if !p.OriginalLanguageFromArr || !p.PreferOriginalLanguage || p.ExportMode != "rule_based" {
+	if !p.OriginalLanguageFromArr || !p.PreferOriginalLanguage {
 		t.Errorf("defaults = %+v", p)
 	}
 	seeded, ok := Defaults("")[KeyLanguagesPolicy].(LanguagesPolicy)
@@ -964,7 +1045,7 @@ func TestLanguagesPolicyRetiredExcludeCommentary(t *testing.T) {
 	if err := s.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	legacy := `{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],"original_language_from_arr":true,"prefer_original_language":true,"exclude_commentary":true,"export_mode":"rule_based"}`
+	legacy := `{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],"original_language_from_arr":true,"prefer_original_language":true,"exclude_commentary":true}`
 	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, legacy, KeyLanguagesPolicy); err != nil {
 		t.Fatalf("write legacy row: %v", err)
 	}
@@ -1016,6 +1097,142 @@ func TestLanguagesPolicyRetiredExcludeCommentary(t *testing.T) {
 	}
 }
 
+// TestLanguagesPolicyRetiredExportMode pins the retired export mode: donor
+// selection is rule-based and no consumer ever read "all", so the key left the
+// payload (ADR-0005). A row stored before it was deleted still loads, the key is
+// dropped before the API serves or exports it, the stored bytes stay untouched,
+// the served section saves, and a write that still sends it is refused naming
+// the field (#502).
+func TestLanguagesPolicyRetiredExportMode(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	legacy := `{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],"original_language_from_arr":true,"prefer_original_language":true,"export_mode":"all"}`
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, legacy, KeyLanguagesPolicy); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	served, ok, err := s.Get(ctx, KeyLanguagesPolicy)
+	if err != nil || !ok {
+		t.Fatalf("Get = %v ok=%v", err, ok)
+	}
+	if bytes.Contains(served, []byte(retiredPolicyKeyExportMode)) {
+		t.Errorf("served languages.policy still exposes the retired key: %s", served)
+	}
+	// The rest of the stored policy is served unchanged: retirement removes the
+	// knob, not the language groups donor selection reads.
+	got := decode[LanguagesPolicy](t, served)
+	if !reflect.DeepEqual(got.DonorLanguages, []string{"pl", "en", "org"}) ||
+		!reflect.DeepEqual(got.TargetLanguages, []string{"pl", "org"}) ||
+		!reflect.DeepEqual(got.ReferenceLanguages, []string{"en", "org"}) {
+		t.Errorf("served languages.policy = %+v, want the stored groups", got)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if bytes.Contains(all[KeyLanguagesPolicy], []byte(retiredPolicyKeyExportMode)) {
+		t.Errorf("All still exposes the retired key: %s", all[KeyLanguagesPolicy])
+	}
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if bytes.Contains(exp.Settings[KeyLanguagesPolicy], []byte(retiredPolicyKeyExportMode)) {
+		t.Errorf("Export still exposes the retired key: %s", exp.Settings[KeyLanguagesPolicy])
+	}
+
+	// Reading never rewrites the row.
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, KeyLanguagesPolicy).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row changed: %s", stored)
+	}
+
+	// The served section is still a valid body to save back.
+	if err := s.Set(ctx, KeyLanguagesPolicy, served); err != nil {
+		t.Errorf("served languages.policy no longer validates: %v", err)
+	}
+
+	// Every spelling of the retired key is refused, and the message names it.
+	for _, spelling := range []string{"export_mode", "Export_Mode"} {
+		body := fmt.Sprintf(`{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],%q:"all"}`, spelling)
+		if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(body)); err == nil {
+			t.Fatalf("Set accepted the retired %s field", spelling)
+		} else if !strings.Contains(err.Error(), "export_mode") {
+			t.Errorf("Set error %q should name export_mode (spelling %s)", err, spelling)
+		}
+	}
+}
+
+// TestSyncDefaultsRetiredPreviewWindow pins the retired preview window: ADR-0030
+// fixes the Preview Sample at six minutes, so the key left the payload. A row
+// stored before it was deleted still loads, the key is dropped before the API
+// serves it, the stored bytes stay untouched, the served section saves, and a
+// write that still sends it is refused naming the field (#505).
+func TestSyncDefaultsRetiredPreviewWindow(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	legacy := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows","lowpass_filter":"current"}`
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, legacy, KeySyncDefaults); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	served, ok, err := s.Get(ctx, KeySyncDefaults)
+	if err != nil || !ok {
+		t.Fatalf("Get = %v ok=%v", err, ok)
+	}
+	if bytes.Contains(served, []byte("preview_window_sec")) {
+		t.Errorf("served sync.defaults still exposes the retired key: %s", served)
+	}
+	if got := decode[SyncDefaults](t, served); got.CheckpointWindowSec != 150 {
+		t.Errorf("served sync.defaults = %+v, want the stored section", got)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if bytes.Contains(all[KeySyncDefaults], []byte("preview_window_sec")) {
+		t.Errorf("All still exposes the retired key: %s", all[KeySyncDefaults])
+	}
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if bytes.Contains(exp.Settings[KeySyncDefaults], []byte("preview_window_sec")) {
+		t.Errorf("Export still exposes the retired key: %s", exp.Settings[KeySyncDefaults])
+	}
+
+	// Reading never rewrites the row.
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, KeySyncDefaults).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row changed: %s", stored)
+	}
+
+	// The served section is still a valid body to save back.
+	if err := s.Set(ctx, KeySyncDefaults, served); err != nil {
+		t.Errorf("served sync.defaults no longer validates: %v", err)
+	}
+
+	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(legacy)); err == nil {
+		t.Fatal("Set accepted the retired preview_window_sec field")
+	} else if !strings.Contains(err.Error(), "preview_window_sec") {
+		t.Errorf("Set error %q should name preview_window_sec", err)
+	}
+}
+
 func TestSetRejectsUnknownAndProtectedKeys(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
@@ -1037,7 +1254,7 @@ func TestSetRejectsInvalidValues(t *testing.T) {
 	s := openStore(t)
 	cases := map[string]string{
 		KeyTargetTagFilter: `{"tag_match_mode":"SOMETIMES"}`,
-		KeyLanguagesPolicy: `{"export_mode":"whatever"}`,
+		KeyLanguagesPolicy: `{"target_languages":["de"]}`,
 		KeySyncDefaults:    `{"max_offset_sec":-5}`,
 		KeyWatchOptions:    `{"scan_interval_sec":0}`,
 		KeySecurityOptions: `{"allow_force_tag_override":"yes"}`,
@@ -1143,7 +1360,7 @@ func TestSetRejectsWhitespaceKeys(t *testing.T) {
 	if err := s.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	payload := json.RawMessage(`{"max_offset_sec":240,"checkpoint_positions_pct":[10],"checkpoint_window_sec":150,"preview_positions_pct":[10],"preview_window_sec":60}`)
+	payload := json.RawMessage(`{"max_offset_sec":240,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10]}`)
 	for _, key := range []string{" " + KeySyncDefaults, KeySyncDefaults + " ", "	" + KeySyncDefaults + "\n", ""} {
 		if err := s.Set(ctx, key, payload); err == nil {
 			t.Errorf("Set(%q) accepted a key with surrounding whitespace", key)
@@ -1198,7 +1415,7 @@ func TestExportWhitelistsKnownKeys(t *testing.T) {
 // legacyLanguagesPolicyJSON is a row written before prefer_original_language
 // existed. Absence must mean the agreed upgrade default (true), not Go's zero
 // value: Seed uses INSERT OR IGNORE and never backfills the row.
-const legacyLanguagesPolicyJSON = `{"target_import_languages":["pl"],"extra_reference_languages":["en","all"],"original_language_from_arr":true,"export_mode":"rule_based"}`
+const legacyLanguagesPolicyJSON = `{"target_import_languages":["pl"],"extra_reference_languages":["en","all"],"original_language_from_arr":true}`
 
 func insertLegacyLanguagesPolicy(t *testing.T, s *Store) {
 	t.Helper()
@@ -1240,7 +1457,7 @@ func TestLegacyLanguagesPolicyDefaultsPreferOriginalLanguage(t *testing.T) {
 
 	// Apply with a current-shape payload that omits the key: absence still
 	// means true, and the retired names are not part of the write contract.
-	current := `{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],"original_language_from_arr":true,"export_mode":"rule_based"}`
+	current := `{"donor_languages":["pl","en","org"],"target_languages":["pl","org"],"reference_languages":["en","org"],"original_language_from_arr":true}`
 	if err := s.Apply(ctx, map[string]json.RawMessage{KeyLanguagesPolicy: json.RawMessage(current)}); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
@@ -1259,7 +1476,7 @@ func TestLanguagesPolicyRetainsOriginalLanguageFromArrInResponses(t *testing.T) 
 	// A row written before the three-group policy: the read path translates it,
 	// and the retained compatibility key must survive that. Writes are
 	// current-shape only, so the row is seeded rather than saved through Set.
-	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["org"],"original_language_from_arr":false,"prefer_original_language":true,"export_mode":"rule_based"}`
+	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["org"],"original_language_from_arr":false,"prefer_original_language":true}`
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings (key, value) VALUES (?, ?)`, KeyLanguagesPolicy, legacy); err != nil {
 		t.Fatalf("insert legacy languages.policy: %v", err)
@@ -1292,7 +1509,7 @@ func TestLanguagesPolicyRetainsOriginalLanguageFromArrInResponses(t *testing.T) 
 func TestLanguagesPolicyExplicitFalseSurvivesRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	in := `{"donor_languages":["pl","en","org"],"target_languages":["pl"],"reference_languages":["en"],"original_language_from_arr":true,"prefer_original_language":false,"export_mode":"rule_based"}`
+	in := `{"donor_languages":["pl","en","org"],"target_languages":["pl"],"reference_languages":["en"],"original_language_from_arr":true,"prefer_original_language":false}`
 	if err := s.Set(ctx, KeyLanguagesPolicy, json.RawMessage(in)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -1307,7 +1524,7 @@ func TestLanguagesPolicyExplicitFalseSurvivesRoundTrip(t *testing.T) {
 func TestLanguagesPolicyLegacyNamesRefusedOnWriteAndServedOnRead(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
-	legacy := json.RawMessage(`{"target_import_languages":["pl","cs"],"extra_reference_languages":["en","all"],"original_language_from_arr":true,"export_mode":"rule_based"}`)
+	legacy := json.RawMessage(`{"target_import_languages":["pl","cs"],"extra_reference_languages":["en","all"],"original_language_from_arr":true}`)
 
 	// Set refuses the retired names, and the strict decoder names the field.
 	err := s.Set(ctx, KeyLanguagesPolicy, legacy)
@@ -1352,9 +1569,9 @@ func TestLanguagesPolicyLegacyNamesRefusedOnWriteAndServedOnRead(t *testing.T) {
 }
 
 // TestStorageOutputDirValidation pins the settings-API side of the
-// storage.paths.output_dir guard (ADR-0011): absolute only, and never the vault
-// or a directory inside it (ADR-0002). The mux worker repeats the check on the
-// EvalSymlinks-resolved paths.
+// storage.paths.output_dir guard (ADR-0011): absolute only, never the vault or a
+// directory inside it (ADR-0002), and never the watch tree it is scanned from
+// (#513). The mux worker repeats both checks on the EvalSymlinks-resolved paths.
 func TestStorageOutputDirValidation(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
@@ -1362,16 +1579,30 @@ func TestStorageOutputDirValidation(t *testing.T) {
 		t.Fatalf("Seed: %v", err)
 	}
 	cases := []struct {
-		name    string
-		dir     string
-		wantErr bool
+		name     string
+		dir      string
+		wantErr  bool
+		mentions []string
 	}{
-		{name: "sibling root", dir: "/outputs", wantErr: false},
-		{name: "empty", dir: "", wantErr: false},
+		{name: "sibling root", dir: "/outputs"},
+		{name: "sibling of watch", dir: "/watch-output"},
+		{name: "empty", dir: ""},
 		{name: "relative", dir: "outputs", wantErr: true},
 		{name: "vault itself", dir: "/vault", wantErr: true},
 		{name: "inside vault", dir: "/vault/mux", wantErr: true},
-		{name: "vault with trailing slash", dir: "/vault/", wantErr: true},
+		{name: "output_dir is the vault with a trailing slash", dir: "/vault/", wantErr: true},
+		{
+			name: "watch itself", dir: "/watch", wantErr: true,
+			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "inside watch", dir: "/watch/deliver", wantErr: true,
+			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "output_dir is the watch tree with a trailing slash", dir: "/watch/", wantErr: true,
+			mentions: []string{"storage.paths.output_dir", "storage.paths.watch_dir"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1388,6 +1619,69 @@ func TestStorageOutputDirValidation(t *testing.T) {
 			}
 			if !tc.wantErr && err != nil {
 				t.Fatalf("Set(%q): %v", tc.dir, err)
+			}
+			for _, want := range tc.mentions {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %s", err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestStorageWorkDirValidation is the sibling table for #513: the temp folder
+// is refused inside the watch tree for the same reason the output folder is —
+// staged copies and muxed files would be scanned back in as new sources.
+func TestStorageWorkDirValidation(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	cases := []struct {
+		name     string
+		dir      string
+		wantErr  bool
+		mentions []string
+	}{
+		{name: "sibling root", dir: "/work"},
+		{name: "sibling of watch", dir: "/watch-work"},
+		{name: "empty", dir: ""},
+		{name: "relative", dir: "work", wantErr: true},
+		{name: "vault itself", dir: "/vault", wantErr: true},
+		{
+			name: "watch itself", dir: "/watch", wantErr: true,
+			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "inside watch", dir: "/watch/tmp", wantErr: true,
+			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
+		},
+		{
+			name: "work_dir is the watch tree with a trailing slash", dir: "/watch/", wantErr: true,
+			mentions: []string{"storage.paths.work_dir", "storage.paths.watch_dir"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(StoragePaths{
+				WatchDir: "/watch", VaultDir: "/vault", WorkDir: tc.dir,
+				OutputDir: "/outputs",
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			err = s.Set(ctx, KeyStoragePaths, raw)
+			if tc.wantErr && err == nil {
+				t.Fatalf("Set accepted work_dir %q", tc.dir)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Set(%q): %v", tc.dir, err)
+			}
+			for _, want := range tc.mentions {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %s", err, want)
+				}
 			}
 		})
 	}
@@ -2392,7 +2686,7 @@ func TestAudioOptionsValidation(t *testing.T) {
 // explicit 0 would silently run one worker anyway.
 func TestSyncDefaultsParallelCheckpointsDecode(t *testing.T) {
 	const legacy = `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
-		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60}`
+		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90]}`
 
 	var absent SyncDefaults
 	if err := json.Unmarshal([]byte(legacy), &absent); err != nil {
@@ -2408,7 +2702,7 @@ func TestSyncDefaultsParallelCheckpointsDecode(t *testing.T) {
 	var zero SyncDefaults
 	zeroBody := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":0}`
+		`"parallel_checkpoints":0}`
 	if err := json.Unmarshal([]byte(zeroBody), &zero); err != nil {
 		t.Fatalf("unmarshal zero: %v", err)
 	}
@@ -2481,7 +2775,7 @@ func TestSetRejectsZeroParallelCheckpoints(t *testing.T) {
 	s := openStore(t)
 	body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":0}`
+		`"parallel_checkpoints":0}`
 	err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body))
 	if err == nil {
 		t.Fatal("Set accepted parallel_checkpoints=0")
@@ -2496,7 +2790,7 @@ func TestSyncDefaultsParallelCheckpointsRoundTrips(t *testing.T) {
 	s := openStore(t)
 	body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":5}`
+		`"parallel_checkpoints":5}`
 	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -2523,7 +2817,6 @@ func validSyncDefaults() SyncDefaults {
 		CheckpointPositionsPct: []int{10, 25, 40, 55, 70, 85},
 		CheckpointWindowSec:    150,
 		PreviewPositionsPct:    []int{10, 25, 50, 75, 90},
-		PreviewWindowSec:       60,
 		ParallelCheckpoints:    DefaultParallelCheckpoints,
 		AnalysisSource:         DefaultAnalysisSource,
 		LowpassFilter:          syncband.Default,
@@ -2533,7 +2826,7 @@ func validSyncDefaults() SyncDefaults {
 // legacySyncDefaults is the section exactly as every row written before
 // analysis_source (and parallel_checkpoints) existed carries it.
 const legacySyncDefaults = `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
-	`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60}`
+	`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90]}`
 
 // analysis_source follows the parallel_checkpoints contract: absent is the
 // compiled default (now the windowed mode, which falls back to a whole-track
@@ -2680,7 +2973,7 @@ func TestSetMaterialisesEmptyAnalysisSource(t *testing.T) {
 		legacySyncDefaults,
 		`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":""}`,
+			`"parallel_checkpoints":1,"analysis_source":""}`,
 	} {
 		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 			t.Fatalf("Set(%s): %v", body, err)
@@ -2703,7 +2996,7 @@ func TestSyncDefaultsAnalysisSourceRoundTrips(t *testing.T) {
 	s := openStore(t)
 	body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows"}`
+		`"parallel_checkpoints":1,"analysis_source":"windows"}`
 	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -2842,7 +3135,7 @@ func TestSyncDefaultsUnknownLowpassFilterServedAsDefault(t *testing.T) {
 	s := openStore(t)
 	stored := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+		`"parallel_checkpoints":1,"analysis_source":"windows",` +
 		`"lowpass_filter":"nope"}`
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
@@ -2892,7 +3185,7 @@ func TestSyncDefaultsLowpassFilterRoundTrips(t *testing.T) {
 	for _, name := range syncband.Names() {
 		body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"parallel_checkpoints":1,"analysis_source":"windows",` +
 			`"lowpass_filter":"` + name + `"}`
 		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 			t.Fatalf("Set(%q): %v", name, err)
@@ -2913,7 +3206,7 @@ func TestSetMaterialisesEmptyLowpassFilter(t *testing.T) {
 		legacySyncDefaults,
 		`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"parallel_checkpoints":1,"analysis_source":"windows",` +
 			`"lowpass_filter":""}`,
 	} {
 		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
@@ -2941,7 +3234,7 @@ func TestSetRejectsUnknownLowpassFilter(t *testing.T) {
 	for _, name := range []string{"nope", "Current", "highpass=f=4000"} {
 		body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"parallel_checkpoints":1,"analysis_source":"windows",` +
 			`"lowpass_filter":"` + name + `"}`
 		err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body))
 		if err == nil {
@@ -4254,7 +4547,7 @@ func TestNormalizeSection(t *testing.T) {
 	if _, err := NormalizeSection("auth.session_key", json.RawMessage(`{}`)); !errors.Is(err, ErrProtectedKey) {
 		t.Errorf("protected section = %v, want ErrProtectedKey", err)
 	}
-	bad := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10,25],"preview_window_sec":60,"parallel_checkpoints":0}`
+	bad := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10,25],"parallel_checkpoints":0}`
 	if _, err := NormalizeSection(KeySyncDefaults, json.RawMessage(bad)); !errors.Is(err, ErrInvalidValue) ||
 		!strings.Contains(err.Error(), "parallel_checkpoints") {
 		t.Errorf("invalid section = %v, want ErrInvalidValue naming parallel_checkpoints", err)

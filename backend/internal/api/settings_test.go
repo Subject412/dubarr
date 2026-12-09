@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -174,7 +175,6 @@ func TestSettingsGetPutRoundtrip(t *testing.T) {
 				"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
 				"checkpoint_window_sec":    150,
 				"preview_positions_pct":    []int{10, 25, 50, 75, 90},
-				"preview_window_sec":       60,
 			},
 		},
 	})
@@ -321,7 +321,6 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 		"reference_languages":        []string{"en", "org"},
 		"original_language_from_arr": true,
 		"prefer_original_language":   true,
-		"export_mode":                "rule_based",
 	}
 	if code, resp := put(body); code != http.StatusOK {
 		t.Fatalf("PUT languages.policy = %d: %s", code, resp)
@@ -347,7 +346,6 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 	legacy := map[string]any{
 		"target_import_languages":   []string{"pl"},
 		"extra_reference_languages": []string{"en"},
-		"export_mode":               "rule_based",
 	}
 	if code, resp := put(legacy); code != http.StatusBadRequest {
 		t.Fatalf("PUT retired languages.policy names = %d, want 400: %s", code, resp)
@@ -359,7 +357,6 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 		"target_languages":    []string{"pl", "org"},
 		"reference_languages": []string{"en"},
 		"exclude_commentary":  true,
-		"export_mode":         "rule_based",
 	}
 	if code, resp := put(retiredToggle); code != http.StatusBadRequest {
 		t.Fatalf("PUT retired exclude_commentary = %d, want 400: %s", code, resp)
@@ -368,6 +365,55 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 	}
 	if got := section(); len(got.ReferenceLanguages) != 1 || got.ReferenceLanguages[0] != "en" {
 		t.Fatalf("rejected PUT changed the stored policy: %+v", got)
+	}
+}
+
+// A write that still carries the retired export_mode is refused by name (#502):
+// donor selection is rule-based and no consumer ever read "all", so a save may
+// not re-introduce the setting (ADR-0005).
+func TestSettingsPutRefusesRetiredExportMode(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	put := func(p map[string]any) (int, []byte) {
+		t.Helper()
+		return h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{settings.KeyLanguagesPolicy: p},
+		})
+	}
+	policy := map[string]any{
+		"donor_languages":            []string{"pl", "en", "org"},
+		"target_languages":           []string{"pl", "org"},
+		"reference_languages":        []string{"en", "org"},
+		"original_language_from_arr": true,
+		"prefer_original_language":   true,
+	}
+	if code, body := put(policy); code != http.StatusOK {
+		t.Fatalf("PUT languages.policy = %d: %s", code, body)
+	}
+	// GET strips the retired key from every row, so the post-condition has to
+	// read the raw bytes: a refused PUT must not rewrite the stored policy at all.
+	rawPolicy := func() string {
+		t.Helper()
+		var stored string
+		if err := h.db.QueryRow(
+			`SELECT value FROM settings WHERE key = ?`, settings.KeyLanguagesPolicy,
+		).Scan(&stored); err != nil {
+			t.Fatalf("read stored languages.policy: %v", err)
+		}
+		return stored
+	}
+	before := rawPolicy()
+	policy["export_mode"] = "all"
+	code, body := put(policy)
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT with retired export_mode = %d: %s", code, body)
+	}
+	if !strings.Contains(string(body), "export_mode") {
+		t.Errorf("PUT body %s does not name export_mode", body)
+	}
+	if after := rawPolicy(); after != before {
+		t.Errorf("refused PUT rewrote the stored policy:\n before %s\n after  %s", before, after)
 	}
 }
 
@@ -1300,7 +1346,6 @@ func TestSettingsServesParallelCheckpoints(t *testing.T) {
 			"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
 			"checkpoint_window_sec":    150,
 			"preview_positions_pct":    []int{10, 25, 50, 75, 90},
-			"preview_window_sec":       60,
 			"parallel_checkpoints":     workers,
 		}
 	}
@@ -1328,6 +1373,131 @@ func TestSettingsServesParallelCheckpoints(t *testing.T) {
 	}
 	if got := served().ParallelCheckpoints; got != 4 {
 		t.Errorf("a rejected write changed parallel_checkpoints to %d", got)
+	}
+}
+
+// A checkpoint list or max offset the analyser would refuse cannot be stored:
+// the save is a 400 naming the field and the stored row keeps what it held
+// (#515, #510). The list here is one the settings validator accepts and
+// analyze.Config.validate does not, which is the drift this closes.
+func TestSettingsPutRejectsUnanalysableSyncDefaults(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	served := func() settings.SyncDefaults {
+		t.Helper()
+		env := h.getSettings()
+		raw, ok := env.Settings[settings.KeySyncDefaults]
+		if !ok {
+			t.Fatal("GET /api/settings dropped sync.defaults")
+		}
+		var sd settings.SyncDefaults
+		if err := json.Unmarshal(raw, &sd); err != nil {
+			t.Fatalf("decode sync.defaults: %v (%s)", err, raw)
+		}
+		return sd
+	}
+	section := func() map[string]any {
+		return map[string]any{
+			"max_offset_sec":           180,
+			"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
+			"checkpoint_window_sec":    150,
+			"preview_positions_pct":    []int{10, 25, 50, 75, 90},
+			"parallel_checkpoints":     2,
+		}
+	}
+
+	before := served()
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"single checkpoint", func(s map[string]any) { s["checkpoint_positions_pct"] = []int{50} }, "checkpoint_positions_pct"},
+		{"duplicate checkpoint", func(s map[string]any) { s["checkpoint_positions_pct"] = []int{10, 10, 25} }, "checkpoint_positions_pct"},
+		{"checkpoint out of range", func(s map[string]any) { s["checkpoint_positions_pct"] = []int{0, 50} }, "checkpoint_positions_pct"},
+		{"zero max offset", func(s map[string]any) { s["max_offset_sec"] = 0 }, "max_offset_sec must be 1..3600"},
+		{"max offset above bound", func(s map[string]any) { s["max_offset_sec"] = 3601 }, "max_offset_sec must be 1..3600"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := section()
+			tc.mutate(body)
+			code, out := h.do(http.MethodPut, "/api/settings", map[string]any{
+				"settings": map[string]any{settings.KeySyncDefaults: body},
+			})
+			if code != http.StatusBadRequest {
+				t.Fatalf("PUT /api/settings = %d: %s", code, out)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("PUT body %s does not carry %q", out, tc.want)
+			}
+			after := served()
+			if after.MaxOffsetSec != before.MaxOffsetSec ||
+				!reflect.DeepEqual(after.CheckpointPositionsPct, before.CheckpointPositionsPct) {
+				t.Errorf("a rejected write changed sync.defaults: %+v", after)
+			}
+		})
+	}
+
+	// The shipped section itself must still save: the narrowing may not refuse
+	// the defaults it was written around.
+	code, out := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeySyncDefaults: section()},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT of the shipped sync.defaults = %d: %s", code, out)
+	}
+}
+
+// A write that still carries the retired preview_window_sec is refused by name
+// (#505). GET strips the key from a legacy row, but a save is not allowed to
+// re-introduce a setting no consumer reads: preview slices stay a fixed
+// six-minute window (ADR-0030).
+func TestSettingsPutRefusesRetiredPreviewWindow(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	section := map[string]any{
+		"max_offset_sec":           180,
+		"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
+		"checkpoint_window_sec":    150,
+		"preview_positions_pct":    []int{10, 25, 50, 75, 90},
+		"parallel_checkpoints":     settings.DefaultParallelCheckpoints,
+	}
+	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeySyncDefaults: section},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT sync.defaults = %d: %s", code, body)
+	}
+	var before string
+	if err := h.db.QueryRow(
+		`SELECT value FROM settings WHERE key = ?`, settings.KeySyncDefaults,
+	).Scan(&before); err != nil {
+		t.Fatalf("read stored sync.defaults: %v", err)
+	}
+
+	section["preview_window_sec"] = 60
+	code, body = h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeySyncDefaults: section},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT with retired preview_window_sec = %d: %s", code, body)
+	}
+	if !strings.Contains(string(body), "preview_window_sec") {
+		t.Errorf("PUT body %s does not name preview_window_sec", body)
+	}
+	// GET strips the key from the section, so only the raw row proves the
+	// refused write left the saved defaults untouched.
+	var after string
+	if err := h.db.QueryRow(
+		`SELECT value FROM settings WHERE key = ?`, settings.KeySyncDefaults,
+	).Scan(&after); err != nil {
+		t.Fatalf("read stored sync.defaults after refusal: %v", err)
+	}
+	if after != before {
+		t.Errorf("refused PUT rewrote sync.defaults:\n before %s\n after  %s", before, after)
 	}
 }
 

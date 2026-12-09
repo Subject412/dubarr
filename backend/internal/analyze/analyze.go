@@ -558,13 +558,8 @@ func DefaultConfig() Config {
 }
 
 func (c Config) validate() error {
-	if len(c.CheckpointPositionsPct) == 0 {
-		return fmt.Errorf("analyze: checkpoint_positions_pct is empty")
-	}
-	for _, pct := range c.CheckpointPositionsPct {
-		if pct <= 0 || pct >= 100 {
-			return fmt.Errorf("analyze: checkpoint position %d%% out of range (0,100)", pct)
-		}
+	if err := ValidateCheckpointPositions(c.CheckpointPositionsPct); err != nil {
+		return fmt.Errorf("analyze: %w", err)
 	}
 	if c.CheckpointWindowSec <= 0 {
 		return fmt.Errorf("analyze: checkpoint_window_sec must be positive")

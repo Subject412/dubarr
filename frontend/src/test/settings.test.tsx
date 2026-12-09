@@ -8,7 +8,13 @@ import { SETTINGS_HELP } from '../lib/settings-help'
 import { TAG_FILTER_REGEX_EXAMPLE, tagListHint } from '../lib/tag-filter-hint'
 import { SettingsPage } from '../pages/Settings'
 import { SetupPage } from '../pages/Setup'
-import { jsonResponse, isMethod, renderWithProviders, sectionSaveButton } from '../test/helpers'
+import {
+  jsonResponse,
+  isMethod,
+  libraryRootsResponse,
+  renderWithProviders,
+  sectionSaveButton,
+} from '../test/helpers'
 
 // Capture the props Settings hands PageHeader: the deprecated `actions` alias and
 // `primaryAction` render identically, so only the prop itself proves which is used.
@@ -112,7 +118,6 @@ describe('settings section save', () => {
         target_languages: ['pl'],
         reference_languages: ['en'],
         original_language_from_arr: true,
-        export_mode: 'rule_based',
       },
       'target.tag_filter': {
         required_filename_tags: ['[ArcA310]'],
@@ -126,7 +131,7 @@ describe('settings section save', () => {
         checkpoint_positions_pct: [10],
         checkpoint_window_sec: 150,
         preview_positions_pct: [10],
-        preview_window_sec: 60,
+
       },
       'security.options': {
         allow_force_tag_override: false,
@@ -426,7 +431,6 @@ describe('languages policy (three groups, one card)', () => {
     reference_languages: ['en'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    export_mode: 'rule_based',
   }
 
   function mockLanguagesFetch(
@@ -1788,7 +1792,7 @@ describe('parallel checkpoints (U-DSP.8)', () => {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
+
     parallel_checkpoints: 1,
     analysis_source: 'full',
     lowpass_filter: 'current',
@@ -1908,7 +1912,7 @@ describe('analysis source (U-WIN.6)', () => {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
+
     parallel_checkpoints: 1,
     analysis_source: 'full',
     lowpass_filter: 'current',
@@ -1920,7 +1924,7 @@ describe('analysis source (U-WIN.6)', () => {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
+
     parallel_checkpoints: 1,
   }
 
@@ -2038,7 +2042,7 @@ describe('lowpass filter default (#255)', () => {
       checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
       checkpoint_window_sec: 150,
       preview_positions_pct: [10, 25, 50, 75, 90],
-      preview_window_sec: 60,
+
       parallel_checkpoints: 1,
       analysis_source: 'windows',
       lowpass_filter: 'bandreject_speech',
@@ -2196,7 +2200,6 @@ describe('setup wizard language help', () => {
         reference_languages: ['en'],
         original_language_from_arr: true,
         prefer_original_language: true,
-        export_mode: 'rule_based',
       },
     })
     renderWithProviders(<SetupPage />, { route: '/setup' })
@@ -2230,14 +2233,13 @@ describe('setup wizard language help', () => {
       ([, init]) => isMethod(init, 'PUT') && String(init?.body).includes('languages.policy'),
     )
     const policy = putSettingsBody(put?.[1])['languages.policy'] as Record<string, unknown>
-    // The wizard saves the whole section: three groups, export_mode, booleans.
+    // The wizard saves the whole section: three groups and the booleans.
     expect(policy).toEqual({
       donor_languages: ['pl', 'en', 'org'],
       target_languages: ['pl', 'org'],
       reference_languages: ['en', 'org'],
       original_language_from_arr: true,
       prefer_original_language: true,
-      export_mode: 'rule_based',
     })
     expect(policy).not.toHaveProperty('target_import_languages')
     expect(policy).not.toHaveProperty('extra_reference_languages')
@@ -2313,14 +2315,13 @@ describe('setup wizard language help', () => {
 describe('languages policy defaults', () => {
   it("mirrors the backend's three groups", () => {
     // settings.DefaultLanguagesPolicy(): donor pl,en,org; target pl,org;
-    // reference en,org; export_mode and the booleans unchanged.
+    // reference en,org; the booleans unchanged.
     expect(DEFAULT_SETTINGS['languages.policy']).toEqual({
       donor_languages: ['pl', 'en', 'org'],
       target_languages: ['pl', 'org'],
       reference_languages: ['en', 'org'],
       original_language_from_arr: true,
       prefer_original_language: true,
-      export_mode: 'rule_based',
     })
   })
 })
@@ -2576,7 +2577,7 @@ describe('units beside numeric inputs (#354)', () => {
       checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
       checkpoint_window_sec: 150,
       preview_positions_pct: [10, 25, 50, 75, 90],
-      preview_window_sec: 60,
+
       parallel_checkpoints: 2,
       analysis_source: 'windows',
       lowpass_filter: 'current',
@@ -2621,22 +2622,17 @@ describe('units beside numeric inputs (#354)', () => {
 
     const sync = card('sync.defaults')
     const maxOffset = within(sync).getByLabelText('Max offset (s)')
-    expect(maxOffset).toHaveAttribute('min', '0')
+    expect(maxOffset).toHaveAttribute('min', '1')
     expect(maxOffset).toHaveAttribute('max', '3600')
     expect(unitOf(maxOffset)).toBe('s')
     // The visible label is shortened; only the accessible name carries the unit.
     expect(screen.getByText('Max offset', { selector: 'label' })).toBeInTheDocument()
-    expect(within(sync).getByText('0–3600 s.')).toBeInTheDocument()
+    expect(within(sync).getByText('1–3600 s.')).toBeInTheDocument()
 
     const window = within(sync).getByLabelText('Checkpoint window (s)')
     expect(window).toHaveAttribute('min', '1')
     expect(window).toHaveAttribute('max', '600')
     expect(unitOf(window)).toBe('s')
-
-    const preview = within(sync).getByLabelText('Preview window (s)')
-    expect(preview).toHaveAttribute('min', '1')
-    expect(preview).toHaveAttribute('max', '600')
-    expect(unitOf(preview)).toBe('s')
 
     // Workers are a count, not seconds: no unit, and the hint states the bounds.
     const workers = within(sync).getByLabelText('Parallel checkpoints')
@@ -2675,11 +2671,13 @@ describe('units beside numeric inputs (#354)', () => {
 
     const sync = card('sync.defaults')
     const maxOffset = within(sync).getByLabelText('Max offset (s)')
+    expect(maxOffset).toHaveAttribute('min', '1')
+    expect(within(sync).getByText('1–3600 s.')).toBeInTheDocument()
     await user.clear(maxOffset)
     await user.type(maxOffset, '4000')
 
     expect(await within(sync).findByRole('alert')).toHaveTextContent(
-      'Max offset must be between 0 and 3600 seconds.',
+      'Max offset must be between 1 and 3600 seconds.',
     )
     // The refused entry stays visible; the draft keeps the last value it accepted.
     expect(maxOffset).toHaveValue(4000)
@@ -2693,4 +2691,188 @@ describe('units beside numeric inputs (#354)', () => {
     }
     expect(body.settings['sync.defaults'].max_offset_sec).toBe(400)
   })
+
+  it('refuses 0 in Max offset, which is no longer a bound', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockUnitsFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+    const sync = card('sync.defaults')
+    const maxOffset = within(sync).getByLabelText('Max offset (s)')
+    await user.clear(maxOffset)
+    await user.type(maxOffset, '0')
+
+    expect(await within(sync).findByRole('alert')).toHaveTextContent(
+      'Max offset must be between 1 and 3600 seconds.',
+    )
+    // The typed value stays visible; the draft keeps the last valid one.
+    expect(maxOffset).toHaveValue(0)
+
+    // A save must not carry the refused 0: the draft still holds what the
+    // appliance stores, exactly as the 4000 case above pins.
+    await user.click(sectionSaveButton('Sync defaults'))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+    )
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as {
+      settings: Record<string, Record<string, unknown>>
+    }
+    expect(body.settings['sync.defaults'].max_offset_sec).toBe(180)
+  })
+})
+
+// #492: every numeric Settings control goes through the shared NumberField, so
+// a cleared box must not survive into a save as a blank the appliance does not
+// hold (or a silent 0). Blur restores the last committed value, and Save sends
+// what the field now displays. The table names each control so a regression in
+// one card cannot hide behind the others.
+describe('a cleared numeric field restores the committed value (#492)', () => {
+  const stored = {
+    'sync.defaults': {
+      max_offset_sec: 180,
+      checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
+      checkpoint_window_sec: 150,
+      preview_positions_pct: [10, 25, 50, 75, 90],
+      parallel_checkpoints: 2,
+      analysis_source: 'windows',
+      lowpass_filter: 'current',
+    },
+    'watch.options': {
+      scan_interval_sec: 60,
+      stability_check_interval_sec: 6,
+      process_mode: 'manual',
+    },
+    'arr.radarr.options': { poll_interval_sec: 60, hide_unmonitored_movies: true },
+    'arr.sonarr.options': { poll_interval_sec: 300, hide_unmonitored_episodes: true },
+  }
+
+  function mockNumericFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/settings/arr')) return jsonResponse({ instances: [] })
+      if (url.includes('/api/library/roots')) return jsonResponse(libraryRootsResponse())
+      if (url.includes('/api/settings')) return jsonResponse({ settings: stored })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  const cases = [
+    {
+      control: 'Max offset',
+      message: 'Max offset is required',
+      label: 'Max offset (s)',
+      cardKey: 'sync.defaults',
+      save: 'Sync defaults',
+      section: 'sync.defaults',
+      field: 'max_offset_sec',
+      committed: 180,
+    },
+    {
+      control: 'Checkpoint window',
+      message: 'Checkpoint window is required',
+      label: 'Checkpoint window (s)',
+      cardKey: 'sync.defaults',
+      save: 'Sync defaults',
+      section: 'sync.defaults',
+      field: 'checkpoint_window_sec',
+      committed: 150,
+    },
+    {
+      control: 'Parallel checkpoints',
+      message: 'Parallel checkpoints is required',
+      label: 'Parallel checkpoints',
+      cardKey: 'sync.defaults',
+      save: 'Sync defaults',
+      section: 'sync.defaults',
+      field: 'parallel_checkpoints',
+      committed: 2,
+    },
+    {
+      control: 'Scan interval',
+      message: 'Scan interval is required',
+      label: 'Scan interval (s)',
+      cardKey: 'watch.options',
+      save: 'Watch options',
+      section: 'watch.options',
+      field: 'scan_interval_sec',
+      committed: 60,
+    },
+    {
+      control: 'Stability check interval',
+      message: 'Stability check interval is required',
+      label: 'Stability check interval (s)',
+      cardKey: 'watch.options',
+      save: 'Watch options',
+      section: 'watch.options',
+      field: 'stability_check_interval_sec',
+      committed: 6,
+    },
+    {
+      control: 'Radarr Poll interval',
+      message: 'Poll interval (s) is required',
+      label: 'Poll interval (s)',
+      cardKey: 'arr.radarr',
+      save: null,
+      section: 'arr.radarr.options',
+      field: 'poll_interval_sec',
+      committed: 60,
+    },
+    {
+      control: 'Sonarr Poll interval',
+      message: 'Poll interval (s) is required',
+      label: 'Poll interval (s)',
+      cardKey: 'arr.sonarr',
+      save: null,
+      section: 'arr.sonarr.options',
+      field: 'poll_interval_sec',
+      committed: 300,
+    },
+  ] as const
+
+  it.each(cases)(
+    'keeps $control committed when the box is cleared and blurred',
+    async ({ label, message, cardKey, save, section, field, committed }) => {
+      const user = userEvent.setup()
+      const fetchMock = mockNumericFetch()
+      renderWithProviders(<SettingsPage />, { route: '/settings' })
+      expect(await screen.findByRole('heading', { name: 'Sync defaults' })).toBeInTheDocument()
+
+      const scope = document.getElementById(settingsSectionId(cardKey))
+      expect(scope).not.toBeNull()
+      const cardElement = scope as HTMLElement
+
+      const input = within(cardElement).getByLabelText(label)
+      expect(input).toHaveValue(committed)
+
+      // Clearing must say so, not silently look acceptable.
+      await user.clear(input)
+      expect(input).toHaveValue(null)
+      expect(within(cardElement).getByText(message)).toBeInTheDocument()
+
+      // Blur restores the value the appliance holds; the error goes with it.
+      await user.tab()
+      expect(input).toHaveValue(committed)
+      expect(within(cardElement).queryByText(message)).toBeNull()
+
+      // Save sends the re-rendered value, never a blank and never 0.
+      const saveButton = save
+        ? sectionSaveButton(save, cardElement)
+        : within(cardElement).getByRole('button', { name: 'Save options' })
+      await user.click(saveButton)
+      await waitFor(() =>
+        expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true),
+      )
+      const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+      const body = JSON.parse(String(put?.[1]?.body)) as {
+        settings: Record<string, Record<string, unknown>>
+      }
+      expect(body.settings[section][field]).toBe(committed)
+      expect(body.settings[section][field]).not.toBe(0)
+      expect(input).toHaveValue(committed)
+    },
+  )
 })

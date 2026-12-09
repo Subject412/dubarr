@@ -94,7 +94,7 @@ function mockFetch({
       checkpoint_positions_pct: positions,
       checkpoint_window_sec: 150,
       preview_positions_pct: [10, 25, 50, 75, 90],
-      preview_window_sec: 60,
+
       parallel_checkpoints: 1,
       analysis_source: 'windows',
     },

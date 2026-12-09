@@ -947,7 +947,7 @@ func mustRead(t *testing.T, path string) []byte {
 func TestAnalysisPolicyDefaultsLegacyPreferOriginal(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["en"],"original_language_from_arr":true,"exclude_commentary":true,"export_mode":"rule_based"}`
+	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["en"],"original_language_from_arr":true,"exclude_commentary":true}`
 	if _, err := f.db.DB.ExecContext(ctx,
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
 		settings.KeyLanguagesPolicy, legacy); err != nil {
@@ -971,7 +971,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 	}
 
 	legacy := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
-		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60}`
+		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90]}`
 	if _, err := f.db.DB.ExecContext(ctx,
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
 		settings.KeySyncDefaults, legacy); err != nil {
@@ -987,7 +987,7 @@ func TestAnalysisPolicyParallelCheckpoints(t *testing.T) {
 
 	stored := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":5}`
+		`"parallel_checkpoints":5}`
 	if _, err := f.db.DB.ExecContext(ctx,
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
 		settings.KeySyncDefaults, stored); err != nil {

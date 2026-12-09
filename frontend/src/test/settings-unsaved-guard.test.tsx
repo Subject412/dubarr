@@ -22,7 +22,6 @@ const SETTINGS = {
     donor_languages: ['pl', 'en', 'de'],
     target_languages: ['pl'],
     reference_languages: ['en'],
-    export_mode: 'rule_based',
     prefer_original_language: true,
   },
 }

@@ -193,7 +193,6 @@ export const SETTINGS_LABELS: Readonly<
     donor_languages: 'Donor languages',
     target_languages: 'Target languages',
     reference_languages: 'Reference languages',
-    export_mode: 'Export mode',
     prefer_original_language: 'Prefer original language as reference',
   },
   'sync.defaults': {
@@ -201,7 +200,6 @@ export const SETTINGS_LABELS: Readonly<
     checkpoint_window_sec: 'Checkpoint window (s)',
     analysis_source: 'Analysis source',
     parallel_checkpoints: 'Parallel checkpoints',
-    preview_window_sec: 'Preview window (s)',
     checkpoint_positions_pct: 'Checkpoint positions',
   },
   'sync.strategy': {
@@ -272,9 +270,6 @@ export const SETTINGS_VALUE_LABELS: Readonly<
       replace: 'Replace the target in place',
       separate: 'Write to the mux output folder',
     },
-  },
-  'languages.policy': {
-    export_mode: { rule_based: 'Rule based', all: 'All tracks' },
   },
   'sync.strategy': {
     preset: PRESET_LABELS,

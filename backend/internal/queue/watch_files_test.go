@@ -576,7 +576,6 @@ func (h *harness) twoWantedLanguages(t *testing.T) (string, int64) {
 		DonorLanguages:     []string{"pl", "en"},
 		TargetLanguages:    []string{"pl", "en"},
 		ReferenceLanguages: []string{"en"},
-		ExportMode:         "rule_based",
 	})
 	path, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.MK.mkv", 1)
 	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)

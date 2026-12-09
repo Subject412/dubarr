@@ -393,7 +393,6 @@ func (h *harness) setReferencePolicy(t *testing.T, targets, references []string)
 		TargetLanguages:        targets,
 		ReferenceLanguages:     references,
 		PreferOriginalLanguage: false,
-		ExportMode:             "rule_based",
 	}
 	raw, err := json.Marshal(lp)
 	if err != nil {

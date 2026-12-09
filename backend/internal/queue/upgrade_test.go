@@ -942,7 +942,6 @@ func TestUpgradePreviewRefusesStreamsApproveWouldRefuse(t *testing.T) {
 			ReferenceLanguages:      []string{"pl"},
 			OriginalLanguageFromArr: true,
 			PreferOriginalLanguage:  true,
-			ExportMode:              "rule_based",
 		}
 		raw, err := json.Marshal(policy)
 		if err != nil {

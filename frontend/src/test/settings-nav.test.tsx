@@ -24,7 +24,6 @@ const SETTINGS = {
     target_languages: ['pl', 'org'],
     reference_languages: ['en', 'org'],
     original_language_from_arr: true,
-    export_mode: 'rule_based',
   },
   'target.tag_filter': {
     required_filename_tags: ['[ArcA310]'],
@@ -38,7 +37,7 @@ const SETTINGS = {
     checkpoint_positions_pct: [10, 25],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10],
-    preview_window_sec: 60,
+
   },
   'security.options': {
     allow_force_tag_override: false,

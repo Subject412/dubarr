@@ -1975,18 +1975,34 @@ func (w *Worker) outputDestination(ctx context.Context, opts settings.MuxOptions
 	// ADR-0002: never write into the Audio Vault. Compare canonical paths when
 	// the vault exists, and fall back to the cleaned lexical paths otherwise.
 	if strings.TrimSpace(paths.VaultDir) != "" {
-		vault := filepath.Clean(paths.VaultDir)
-		if abs, err := filepath.Abs(vault); err == nil {
-			vault = abs
-		}
-		if canonical, err := filepath.EvalSymlinks(vault); err == nil {
-			vault = canonical
-		}
-		if withinDir(vault, resolved) {
+		if withinDir(canonicalDir(paths.VaultDir), resolved) {
 			return "", "", fmt.Errorf("%w: %s is the vault folder or inside it", mux.ErrOutputDir, resolved)
 		}
 	}
+	// #513 defence in depth: a separate-mode mux must not write into the watch
+	// tree either, or the scanner re-ingests its own output. Settings refuses
+	// this lexically on save; a row edited directly in SQLite only reaches here.
+	if strings.TrimSpace(paths.WatchDir) != "" {
+		watch := canonicalDir(paths.WatchDir)
+		if withinDir(watch, resolved) {
+			return "", "", fmt.Errorf("%w: %s is the watch folder or inside it (storage.paths.watch_dir)", mux.ErrOutputDir, resolved)
+		}
+	}
 	return settings.MuxOutputSeparate, resolved, nil
+}
+
+// canonicalDir cleans, absolutises and (when it exists) EvalSymlinks-resolves a
+// configured root, so a comparison cannot be fooled by a symlinked watch or
+// vault folder. An unresolvable path stays at its cleaned absolute form.
+func canonicalDir(dir string) string {
+	path := filepath.Clean(strings.TrimSpace(dir))
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if canonical, err := filepath.EvalSymlinks(path); err == nil {
+		path = canonical
+	}
+	return path
 }
 
 // resolveOutputRoot canonicalizes and checks the separate-mode destination root.

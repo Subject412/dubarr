@@ -857,10 +857,10 @@ export function SettingsPage() {
                   <NumberField
                     label="Max offset"
                     unit="s"
-                    min={0}
+                    min={1}
                     max={3600}
-                    hint="0–3600 s."
-                    boundsMessage="Max offset must be between 0 and 3600 seconds."
+                    hint="1–3600 s."
+                    boundsMessage="Max offset must be between 1 and 3600 seconds."
                     value={draft.max_offset_sec}
                     onChange={(max_offset_sec) => update({ max_offset_sec })}
                     help={settingsHelp('sync.defaults', 'max_offset_sec')}
@@ -911,17 +911,8 @@ export function SettingsPage() {
                     hint="1–8 workers."
                     boundsMessage="parallel_checkpoints must be 1..8"
                   />
-                  <NumberField
-                    label="Preview window"
-                    unit="s"
-                    min={1}
-                    max={600}
-                    hint="1–600 s."
-                    boundsMessage="Preview window must be between 1 and 600 seconds."
-                    value={draft.preview_window_sec}
-                    onChange={(preview_window_sec) => update({ preview_window_sec })}
-                    help={settingsHelp('sync.defaults', 'preview_window_sec')}
-                  />
+                  {/* A retired preview window is intentionally absent: ADR-0030
+                    fixes the Preview Sample at six minutes. */}
                 </div>
                 {/* U09 (D-CKPT, shape B): the two percent lists are read back,
                     never edited. The stored values and their defaults are

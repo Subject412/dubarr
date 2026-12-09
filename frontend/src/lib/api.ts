@@ -1150,9 +1150,10 @@ export type VaultOrganiseScope = {
  * One row of the plan table: the file where it is now and where the arr layout
  * and naming template would put it. Both paths are vault-relative. `reason` is
  * the closed vocabulary (`folder_and_stem`, `folder_moved`, `stem_changed`,
- * `unchanged`, `path_shape`, `no_arr_target`, `outside_media_roots`); the UI
- * translates it and never parses prose. `skip` marks a row that is not a move:
- * no arr target, outside the roots, already in place, or a path-shape rewrite.
+ * `unchanged`, `path_shape`, `no_arr_target`, `outside_media_roots`,
+ * `missing_file`); the UI translates it and never parses prose. `skip` marks a
+ * row that is not a move: no arr target, outside the roots, already in place, a
+ * path-shape rewrite, or a file that is missing from disk.
  */
 export type VaultPlanFile = {
   track_id: number
@@ -1196,6 +1197,8 @@ export type VaultPlanImpact = {
   unchanged: number
   /** Rows that will not move (no arr target, outside the roots, already in place). */
   skipped: number
+  /** Rows whose stored file is proven gone; also counted in `skipped`. */
+  missing: number
   /** Legacy absolute rows whose stored path is rewritten relative without moving the file. */
   rewritten_paths: number
   /** Jobs referencing these tracks by id; a rename does not break them. */

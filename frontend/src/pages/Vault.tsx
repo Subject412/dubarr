@@ -84,6 +84,13 @@ function rowOutcome(file: VaultPlanFile): {
         detail:
           'The arr target is outside your media roots, so this track will not be moved. Add the folder in Settings → Radarr.',
       }
+    case 'missing_file':
+      return {
+        label: 'File missing',
+        tone: 'danger',
+        detail:
+          'The archived file is missing from disk. Nothing can be moved; re-extract or replace the audio.',
+      }
     case 'path_shape':
       return {
         label: 'Path only',
@@ -434,6 +441,7 @@ export function VaultPage() {
   const planFiles = plan?.files ?? []
   const rewrittenPaths = plan?.impact.rewritten_paths ?? 0
   const skippedTracks = plan?.impact.skipped ?? 0
+  const missingTracks = plan?.impact.missing ?? 0
   const groupedTrackIDs = new Set(planTitles.flatMap((title) => title.track_ids))
   const filesByTrack = new Map(planFiles.map((file) => [file.track_id, file]))
   const applyLabel = plan
@@ -441,15 +449,20 @@ export function VaultPage() {
       ? `Apply ${countRenames(plan.impact.renamed)}`
       : `Apply ${countRewrites(rewrittenPaths)}`
     : 'Apply changes'
+  // A plan with no work is a no-op whatever the server did with its id, so the
+  // no-op case is tested before "no plan_id means preview again" (#518).
+  const nothingToApply = Boolean(
+    plan && plan.conflicts.length === 0 && plan.impact.renamed === 0 && rewrittenPaths === 0,
+  )
   const blockedReason = !plan
     ? 'Preview first — nothing here is a plan yet.'
     : plan.conflicts.length > 0
       ? 'Fix the conflicts above first. Nothing can be applied while a name is unusable.'
-      : planId === undefined
-        ? // No plan_id means the server will not accept this plan: preview again.
-          'This preview cannot be applied. Press Preview changes again.'
-        : plan.impact.renamed === 0 && rewrittenPaths === 0
-          ? 'Nothing would move or be rewritten, so there is nothing to apply.'
+      : nothingToApply
+        ? 'Nothing would move or be rewritten, so there is nothing to apply.'
+        : planId === undefined
+          ? // No plan_id means the server will not accept this plan: preview again.
+            'This preview cannot be applied. Press Preview changes again.'
           : null
 
   const applyPlan = () => {
@@ -487,10 +500,10 @@ export function VaultPage() {
       ? 'Apply changes (preview first)'
       : plan.conflicts.length > 0
         ? 'Apply changes (fix conflicts first)'
-        : planId === undefined
-          ? 'Apply changes (preview again)'
-          : plan.impact.renamed === 0 && rewrittenPaths === 0
-            ? 'Apply changes (nothing to do)'
+        : nothingToApply
+          ? 'Apply changes (nothing to do)'
+          : planId === undefined
+            ? 'Apply changes (preview again)'
             : applyLabel
   const menuItems = [
     {
@@ -579,6 +592,12 @@ export function VaultPage() {
                   <p className="text-xs text-zinc-500">
                     {skippedTracks} {skippedTracks === 1 ? 'track is' : 'tracks are'} skipped: no arr
                     target, outside the media roots, or already at the projected path.
+                  </p>
+                )}
+                {missingTracks > 0 && (
+                  <p className="text-xs text-red-300">
+                    {missingTracks} {missingTracks === 1 ? 'file is' : 'files are'} missing from disk
+                    and cannot be moved; re-extract or replace the audio.
                   </p>
                 )}
                 {rewrittenPaths > 0 && (

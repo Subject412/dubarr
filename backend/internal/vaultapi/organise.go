@@ -98,6 +98,11 @@ const (
 	reasonPathShape     = "path_shape"
 	reasonNoArrTarget   = string(vaultpath.FailureNoTarget)
 	reasonOutsideRoots  = string(vaultpath.FailureOutsideRoots)
+	// reasonMissingFile is a proven loss: the row resolved to a path and the
+	// stat found nothing (or a non-regular file) there. Same spelling as the
+	// language-tag preview. A relative row with no vault dir cannot be
+	// resolved, so it is never claimed missing.
+	reasonMissingFile = "missing_file"
 )
 
 // warningSharedFolder names two titles that project into one folder. It is a
@@ -163,9 +168,13 @@ type PlanWarning struct {
 
 // PlanImpact is the operator-facing summary of what an apply would touch.
 type PlanImpact struct {
-	Renamed               int `json:"renamed"`
-	Unchanged             int `json:"unchanged"`
-	Skipped               int `json:"skipped"`
+	Renamed   int `json:"renamed"`
+	Unchanged int `json:"unchanged"`
+	Skipped   int `json:"skipped"`
+	// Missing counts rows whose stored file is proven gone. Such a row is
+	// also counted in Skipped: it stays where it is because there is nothing
+	// to move.
+	Missing               int `json:"missing"`
 	RewrittenPaths        int `json:"rewritten_paths"`
 	JobsReferencingTracks int `json:"jobs_referencing_tracks"`
 	// JobsBlocked is non-zero exactly when apply would be refused for a job in
@@ -704,6 +713,31 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 			source:        filepath.Clean(source),
 			displaySource: displaySource,
 		}
+		// Read the bytes before deciding where they belong. A row whose file is
+		// gone has no placement to classify: it is reported as missing and
+		// never offered as a move, counted unchanged, or given a destination.
+		// An empty stored path has nothing to stat and falls through; a
+		// permission error is not a proven loss and also falls through,
+		// leaving the existing source_missing refusal to apply.
+		if row.FilePath != "" {
+			info, statErr := os.Lstat(f.source)
+			switch {
+			case errors.Is(statErr, os.ErrNotExist), statErr == nil && !info.Mode().IsRegular():
+				// A symlink or a directory at the stored path is not an
+				// archived track, so it is missing in the same sense.
+				f.skip = true
+				f.reason = reasonMissingFile
+				f.changed = false
+				f.rewrite = false
+				plan.files = append(plan.files, f)
+				continue
+			case statErr == nil:
+				// One stat per row feeds both the missing proof and the
+				// size/mtime the plan hash covers.
+				f.size = info.Size()
+				f.mtimeNS = info.ModTime().UnixNano()
+			}
+		}
 		switch {
 		case rerr != nil:
 			return nil, &organiseFailure{
@@ -744,18 +778,6 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 		plan.files = append(plan.files, f)
 	}
 
-	for i := range plan.files {
-		f := &plan.files[i]
-		info, statErr := os.Lstat(f.source)
-		if statErr != nil || !info.Mode().IsRegular() {
-			// A symlink or a directory is not an archived track, even if the
-			// row says it is.
-			continue
-		}
-		f.size = info.Size()
-		f.mtimeNS = info.ModTime().UnixNano()
-	}
-
 	impact := PlanImpact{}
 	ids := make([]int64, 0, len(plan.files))
 	for _, f := range plan.files {
@@ -765,6 +787,9 @@ func (s *Service) buildPlan(ctx context.Context, scope organiseScope) (*organise
 		}
 		if f.skip {
 			impact.Skipped++
+		}
+		if f.reason == reasonMissingFile {
+			impact.Missing++
 		}
 		if f.reason == reasonUnchanged {
 			impact.Unchanged++

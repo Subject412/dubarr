@@ -630,6 +630,98 @@ func TestPreviewNoPlanIDWhenEverythingIsInPlace(t *testing.T) {
 	}
 }
 
+// TestPreviewReportsAVanishedUnchangedFile pins that a row whose bytes are gone
+// is reported as missing, not counted as unchanged: the operator has to see
+// that the audio cannot be muxed or moved (#512).
+func TestPreviewReportsAVanishedUnchangedFile(t *testing.T) {
+	h := newOrganiseHarness(t)
+	h.setNaming("{Title}", "{Title}")
+	movieID, folder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movieID, nil, nil)
+	trackID, absolute := h.track(movieID, folder, "Spirited Away.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	h.setStoredPath(trackID, h.rel(absolute))
+	if err := os.Remove(absolute); err != nil {
+		t.Fatalf("remove %s: %v", absolute, err)
+	}
+
+	status, plan, body := h.previewAll()
+	if status != http.StatusOK {
+		t.Fatalf("preview = %d %s", status, body)
+	}
+	if plan.PlanID != "" {
+		t.Fatalf("plan_id = %q, want absent: nothing can be moved", plan.PlanID)
+	}
+	if len(plan.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none for a missing row", plan.Conflicts)
+	}
+	if len(plan.Files) != 1 {
+		t.Fatalf("files = %d, want the missing row", len(plan.Files))
+	}
+	row := plan.Files[0]
+	if row.TrackID != trackID || !row.Skip || row.Changed || row.Destination != "" {
+		t.Fatalf("row = %+v, want a skipped missing row with no destination", row)
+	}
+	if row.Reason != reasonMissingFile {
+		t.Fatalf("reason = %q, want %q", row.Reason, reasonMissingFile)
+	}
+	if row.Conflict != nil {
+		t.Fatalf("conflict = %v, want null", *row.Conflict)
+	}
+	if plan.Impact.Missing != 1 || plan.Impact.Unchanged != 0 || plan.Impact.Skipped != 1 {
+		t.Fatalf("impact = %+v, want one missing row also counted as skipped", plan.Impact)
+	}
+}
+
+// TestPreviewMissingFileDoesNotBlockTheRestOfThePlan pins that a vanished file
+// is reported without withholding a plan id from the rows that can still move.
+func TestPreviewMissingFileDoesNotBlockTheRestOfThePlan(t *testing.T) {
+	h := newOrganiseHarness(t)
+	h.setNaming("{Title}", "{Title}")
+
+	movedID, movedFolder := h.media("movie", "Spirited Away", 2001, 129)
+	h.arrTarget(movedID, nil, nil)
+	movedTrack, _ := h.track(movedID, movedFolder, "legacy name.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+
+	missingID, missingFolder := h.media("movie", "My Neighbour Totoro", 1988, 8392)
+	h.arrTarget(missingID, nil, nil)
+	missingTrack, missingPath := h.track(missingID, missingFolder, "My Neighbour Totoro.pl.mka", "dubbing", "eac3", "5.1", "pl", nil, nil)
+	missingStored := h.rel(missingPath)
+	h.setStoredPath(missingTrack, missingStored)
+	if err := os.Remove(missingPath); err != nil {
+		t.Fatalf("remove %s: %v", missingPath, err)
+	}
+
+	plan := h.mustPreview()
+	byID := planFileByID(plan)
+	if row := byID[missingTrack]; row.Reason != reasonMissingFile || !row.Skip || row.Destination != "" {
+		t.Fatalf("missing row = %+v, want a skipped missing_file row", row)
+	}
+	if !byID[movedTrack].Changed {
+		t.Fatalf("movable row = %+v, want a move", byID[movedTrack])
+	}
+	if len(plan.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v, want none: a missing file is reported, not a conflict", plan.Conflicts)
+	}
+	if plan.Impact.Missing != 1 || plan.Impact.Renamed != 1 || plan.Impact.Unchanged != 0 {
+		t.Fatalf("impact = %+v, want one missing and one rename", plan.Impact)
+	}
+
+	status, body := h.apply(plan.PlanID)
+	if status != http.StatusOK {
+		t.Fatalf("apply = %d %s, want 200", status, body)
+	}
+	if _, err := os.Stat(h.abs(byID[movedTrack].Destination)); err != nil {
+		t.Fatalf("the movable file was not moved: %v", err)
+	}
+	paths := h.paths()
+	if got := paths[missingTrack]; got != missingStored {
+		t.Fatalf("missing row path = %q, want it untouched at %q", got, missingStored)
+	}
+	if got := paths[movedTrack]; got != byID[movedTrack].Destination {
+		t.Fatalf("moved row path = %q, want %q", got, byID[movedTrack].Destination)
+	}
+}
+
 // TestPreviewHashChangesWhenASkippedTargetAppears pins that the hash covers
 // every row, skipped rows included: an arr target that appears between preview
 // and apply makes the old plan stale instead of silently leaving the track

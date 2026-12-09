@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -783,12 +784,22 @@ func (h *harness) seedVaultMovie(t *testing.T, title string, year int, langs ...
 		t.Fatalf("vault_media id: %v", err)
 	}
 	ids := make(map[string]int64, len(langs))
-	for i, lang := range langs {
+	for _, lang := range langs {
+		h.seq++
+		trackPath := filepath.Join(h.media, "vault", title+"."+lang+"."+itoa(int64(h.seq))+".mka")
+		if err := os.MkdirAll(filepath.Dir(trackPath), 0o700); err != nil {
+			t.Fatalf("mkdir vault: %v", err)
+		}
+		// The file is real: approve stats a reused track and refuses a missing
+		// one (#512), so a fixture that only wrote the row would never approve.
+		if err := os.WriteFile(trackPath, []byte("vault"), 0o600); err != nil {
+			t.Fatalf("write vault track: %v", err)
+		}
 		res, err := h.db.Exec(
 			`INSERT INTO audio_tracks
 			 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count)
 			 VALUES (?, 'g', ?, ?, 'sha', 'eac3', '5.1', 6)`,
-			mediaID, lang, filepath.Join("/vault", title+"."+lang+".mka")+itoa(int64(i)))
+			mediaID, lang, trackPath)
 		if err != nil {
 			t.Fatalf("insert audio_track %s: %v", lang, err)
 		}
@@ -799,6 +810,16 @@ func (h *harness) seedVaultMovie(t *testing.T, title string, year int, langs ...
 		ids[lang] = id
 	}
 	return ids
+}
+
+// vaultTrackPath reads the stored file path of one audio_tracks row.
+func (h *harness) vaultTrackPath(t *testing.T, trackID int64) string {
+	t.Helper()
+	var path string
+	if err := h.db.QueryRow(`SELECT file_path FROM audio_tracks WHERE id = ?`, trackID).Scan(&path); err != nil {
+		t.Fatalf("read vault track %d path: %v", trackID, err)
+	}
+	return path
 }
 
 // donorSourcePath reads the donor path recorded for one queue row.
@@ -1367,6 +1388,85 @@ func TestApproveReusesExistingVaultTrack(t *testing.T) {
 	}
 	if !got[0].Mux {
 		t.Errorf("selection = %+v, want mux true", got[0])
+	}
+}
+
+// TestApproveRefusesMissingReuseVaultFile is #512's queue half: the vault still
+// maps the language to a track, so the decision stays "reuse", but the bytes
+// behind it are gone. Approve must refuse before any status write — naming the
+// language, the stored path and the repair route — so the row stays
+// pending_approval and a whole-set Replace can still reach it.
+func TestApproveRefusesMissingReuseVaultFile(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+	stored := h.vaultTrackPath(t, vault["pl"])
+	if err := os.Remove(stored); err != nil {
+		t.Fatalf("remove vault file: %v", err)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve missing vault file = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	body := errorMessage(t, rec)
+	for _, want := range []string{"pl", stored, "Replace audio"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("refusal %q does not name %q", body, want)
+		}
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	var jobs, vaultRows int
+	if err := h.db.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync_mux_jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want 0", jobs)
+	}
+	if err := h.db.QueryRow(`SELECT count(*) FROM vault_media`).Scan(&vaultRows); err != nil {
+		t.Fatalf("count vault_media: %v", err)
+	}
+	if vaultRows != 1 {
+		t.Errorf("vault_media rows = %d, want the one seeded set", vaultRows)
+	}
+}
+
+// TestApproveGateRefusesMissingReuseVaultFile proves the auto-accept path cannot
+// consume the row either: the gate calls the same approval core with its own
+// options, and the file guard is inside that core, so no status write happens.
+func TestApproveGateRefusesMissingReuseVaultFile(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+	if err := os.Remove(h.vaultTrackPath(t, vault["pl"])); err != nil {
+		t.Fatalf("remove vault file: %v", err)
+	}
+
+	summary, found, err := (&store.Store{DB: h.db}).ImportCandidateSummaryByID(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("ImportCandidateSummaryByID = (found=%v, err=%v)", found, err)
+	}
+	cacheID, target, err := h.svc.approveTarget(ctx, summary, approveRequest{})
+	if err != nil {
+		t.Fatalf("approveTarget: %v", err)
+	}
+	media, err := h.svc.probeDonor(ctx, summary, watchProbeTimeout)
+	if err != nil {
+		t.Fatalf("probeDonor: %v", err)
+	}
+	err = h.svc.approveCandidate(ctx, summary, target, cacheID, media,
+		approveRequest{Tracks: []approveTrack{{StreamIndex: 1, LangISO2: "pl"}}},
+		approveOptions{AutoAccepted: true, RequireExactMatch: true})
+	var refusal *approveRefusal
+	if !errors.As(err, &refusal) || !errors.Is(refusal.kind, errApproveConflict) {
+		t.Fatalf("gate approval = %v, want the missing-file conflict", err)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want the row left pending_approval", status)
 	}
 }
 

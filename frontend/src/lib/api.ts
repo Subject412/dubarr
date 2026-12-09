@@ -382,6 +382,8 @@ export type WatchFileTrack = {
   mux: boolean
   /** Non-zero when the vault already holds this language and the track is reused, not re-extracted. */
   reuse_vault_track_id: number
+  /** True when that reused vault file is gone from disk; approving it would be refused. */
+  reuse_vault_file_missing?: boolean
   target_has: boolean
   vault_has: boolean
   /** The closed server vocabulary: why the track is or is not wanted. */

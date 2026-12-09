@@ -27,9 +27,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -375,6 +377,22 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	// (ADR-0031): dubbing it means re-extracting the donor audio first.
 	if track.TrackRole.Effective() == store.TrackRoleReference {
 		writeError(w, http.StatusConflict, "vault track is reference-only and cannot be a mux source; re-extract the donor audio to dub it")
+		return
+	}
+	// The track row can outlive its file (a pruned vault, a restored database),
+	// and a job created against it can only fail at staging. Refuse before the
+	// row exists, naming the routes that repair it (#512).
+	trackPath, err := s.vaultTrackPath(r.Context(), track)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not resolve the vault track's file")
+		return
+	}
+	if info, statErr := os.Stat(trackPath); statErr != nil || !info.Mode().IsRegular() {
+		if statErr == nil || errors.Is(statErr, fs.ErrNotExist) {
+			writeError(w, http.StatusConflict, "the vault track's file is missing from disk; re-extract or replace it")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "could not read the vault track's file")
 		return
 	}
 	lib, ok, err := s.store.LibraryCacheJobTargetByID(r.Context(), req.TargetLibraryCacheID)

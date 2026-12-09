@@ -536,6 +536,37 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		return approveConflictf("select at least one donor track")
 	}
 
+	// A reuse needs the bytes it names. The vault row still maps the language, so
+	// the decision stays "reuse" — silently dropping it would make approval
+	// archive a new member and collide on the one-member-per-key set — but a file
+	// that is gone refuses the whole approval before any status write. The row
+	// stays pending_approval, so the whole-set Replace route can still repair it
+	// (#512). Auto-accept inherits the refusal: it calls this same core.
+	reuse := 0
+	for _, track := range selection {
+		if track.ReuseVaultTrackID > 0 {
+			reuse++
+		}
+	}
+	if reuse > 0 {
+		vaultDir, err := s.storageVaultDir(ctx)
+		if err != nil {
+			return err
+		}
+		for _, track := range selection {
+			if track.ReuseVaultTrackID <= 0 {
+				continue
+			}
+			stored, missing, err := s.vaultFileMissing(ctx, vaultDir, track.ReuseVaultTrackID)
+			if err != nil {
+				return err
+			}
+			if missing {
+				return vaultFileMissingRefusal(track.LangISO2, stored)
+			}
+		}
+	}
+
 	// The override is the operator's explicit "start now": it is recorded only
 	// when the settings allow forcing at all (security.options
 	// .allow_force_tag_override, ADR-0005), so a request cannot grant itself the

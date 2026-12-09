@@ -687,6 +687,53 @@ func TestWatchFilesAssignmentRecomputesTheDecision(t *testing.T) {
 	}
 }
 
+// TestWatchFilesMarksMissingReuseVaultFile is #512's listing half: the page
+// offers the reuse, so it must say the bytes are gone. One batched stat per page
+// marks the track whose file vanished and leaves a present one unflagged.
+func TestWatchFilesMarksMissingReuseVaultFile(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, id, cacheID)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
+
+	flagFor := func(streamIndex int) (bool, int64) {
+		t.Helper()
+		candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+		for _, track := range candidate.Tracks {
+			if track.StreamIndex == streamIndex {
+				return track.ReuseVaultFileMissing, track.ReuseVaultTrackID
+			}
+		}
+		t.Fatalf("stream %d is not listed (%+v)", streamIndex, candidate.Tracks)
+		return false, 0
+	}
+
+	// The Polish track is the reuse (the target already has English); its file
+	// is present, so the flag is false.
+	missing, reuseID := flagFor(1)
+	if reuseID != vault["pl"] {
+		t.Fatalf("reuse id = %d, want %d", reuseID, vault["pl"])
+	}
+	if missing {
+		t.Error("reuse_vault_file_missing = true, want false for a present file")
+	}
+
+	if err := os.Remove(h.vaultTrackPath(t, vault["pl"])); err != nil {
+		t.Fatalf("remove vault file: %v", err)
+	}
+	missing, _ = flagFor(1)
+	if !missing {
+		t.Error("reuse_vault_file_missing = false, want true for a removed file")
+	}
+	// A track the target already has is not a reuse, so it is never flagged.
+	if flagged, reuse := flagFor(2); flagged || reuse != 0 {
+		t.Errorf("en track = (missing=%v, reuse=%d), want an unflagged non-reuse", flagged, reuse)
+	}
+}
+
 // TestWatchFilesReportsNothingWanted proves the set difference can end with no
 // track to take, and the row says why instead of staying silent.
 func TestWatchFilesReportsNothingWanted(t *testing.T) {

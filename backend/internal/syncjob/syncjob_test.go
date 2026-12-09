@@ -245,6 +245,41 @@ func TestCreateJobRefusesReferenceVaultTrack(t *testing.T) {
 	}
 }
 
+// TestCreateJobRefusesMissingVaultTrackFile is #512's Studio half: a track row
+// whose file is gone cannot source a job, so create answers 409 before the row
+// is written and names the repair routes.
+func TestCreateJobRefusesMissingVaultTrackFile(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "gone.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-1", "pl", trackPath)
+	library := insertLibrary(t, f.db.DB, filepath.Join(dir, "target.mkv"), "eligible", "eng")
+	if err := os.Remove(trackPath); err != nil {
+		t.Fatal(err)
+	}
+
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, library)
+	rec := postJob(t, f.mux, body)
+	const want = "the vault track's file is missing from disk; re-extract or replace it"
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("missing vault file create = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("missing vault file create body = %s, want %q", rec.Body, want)
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
+	}
+}
+
 // TestTrackAudioTrackCommentaryNeverSelected guards the vault -> probe mapping:
 // a commentary variant must carry Disposition.Comment so reflang never picks it
 // as a reference donor, even when it is the highest-quality sibling.

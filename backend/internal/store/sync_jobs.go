@@ -35,6 +35,11 @@ const (
 	// CancelReasonRejection means the import_queue row was rejected, which
 	// cancels the intent approval created.
 	CancelReasonRejection = "cancelled_by_rejection"
+	// CancelReasonOperator means the operator withdrew the job from the Mux
+	// Queue before it started. It records a deliberate withdrawal, not a
+	// rejected import approval, so History and the job page do not blame the
+	// arrival row for the operator's choice.
+	CancelReasonOperator = "cancelled_by_operator"
 )
 
 // validHoldReason reports whether reason may be recorded by HoldSyncJob.
@@ -48,7 +53,8 @@ func validHoldReason(reason string) bool {
 
 // validCancelReason reports whether reason may be recorded by a cancellation.
 func validCancelReason(reason string) bool {
-	return reason == CancelReasonRejection || reason == HeldReasonTargetChanged
+	return reason == CancelReasonRejection || reason == CancelReasonOperator ||
+		reason == HeldReasonTargetChanged
 }
 
 // The speed vocabulary mirrors sync_mux_jobs.speed_mode's CHECK (migration
@@ -603,13 +609,15 @@ func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool,
 
 // CancelSyncJob cancels a job by id; the table admits queued, held and
 // needs_review, so a running job is left to the worker and cancelled stays
-// terminal. needs_review is cancellable because dismissing the review is the
-// operator withdrawing the intent (ADR-0030).
+// terminal. The sources are syncJobStatusSources(SyncJobCancelled), so the
+// write widens or narrows with syncJobTransitions and cannot drift from it.
+// needs_review is cancellable because dismissing the review is the operator
+// withdrawing the intent (ADR-0030).
 func (s *Store) CancelSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validCancelReason(reason) {
 		return false, fmt.Errorf("store: cancel sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued, SyncJobHeld, SyncJobNeedsReview}, SyncJobCancelled, "held_reason = ?", reason)
+	return s.transitionSyncJob(ctx, id, syncJobStatusSources(SyncJobCancelled), SyncJobCancelled, "held_reason = ?", reason)
 }
 
 // CancelSyncJobsByOrigin cancels every queued, held or needs_review job created
@@ -1232,9 +1240,9 @@ func (s *Store) SetSyncJobOutputPath(ctx context.Context, id int64, path string)
 }
 
 // LibraryCacheJobTarget is the arr library row a sync job needs: the target
-// video path, its gate verdict, the original language for reference resolution
-// and the arr metadata (tag labels + canonical root folder, ADR-0009) the gate
-// re-check consumes.
+// video path, its gate verdict, the original language for reference resolution,
+// the audio languages the target already carries (#501) and the arr metadata
+// (tag labels + canonical root folder, ADR-0009) the gate re-check consumes.
 type LibraryCacheJobTarget struct {
 	ID                   int64
 	TargetFilePath       string
@@ -1242,6 +1250,7 @@ type LibraryCacheJobTarget struct {
 	MatchesTargetTags    bool
 	OriginalLanguageISO2 string
 	MediaType            string
+	AudioLanguages       []string
 	ArrTagLabels         []string
 	RootFolderPath       string
 	// InstanceEnabled is false when the arr connection behind the row was
@@ -1259,15 +1268,17 @@ func (s *Store) LibraryCacheJobTargetByID(ctx context.Context, id int64) (Librar
 		orig   sql.NullString
 		root   sql.NullString
 		labels string
+		audios string
 	)
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT id, target_file_path, eligibility_status, matches_target_tags,
 		       original_language_iso2, media_type,
 		       COALESCE(arr_tag_labels_json, '[]'), COALESCE(root_folder_path, ''),
-		       `+libraryInstanceEnabledSQL+`
+		       `+libraryInstanceEnabledSQL+`,
+		       COALESCE(audio_languages_json, '[]')
 		FROM arr_library_cache WHERE id = ?`, id).
 		Scan(&rec.ID, &target, &elig, &rec.MatchesTargetTags, &orig, &rec.MediaType, &labels, &root,
-			&rec.InstanceEnabled)
+			&rec.InstanceEnabled, &audios)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LibraryCacheJobTarget{}, false, nil
 	}
@@ -1278,6 +1289,10 @@ func (s *Store) LibraryCacheJobTargetByID(ctx context.Context, id int64) (Librar
 	rec.EligibilityStatus = elig.String
 	rec.OriginalLanguageISO2 = orig.String
 	rec.RootFolderPath = root.String
+	rec.AudioLanguages, err = decodeAudioLanguages(audios)
+	if err != nil {
+		return LibraryCacheJobTarget{}, false, err
+	}
 	// Legacy rows carry '[]' from the column default; a malformed snapshot is
 	// reported rather than treated as untagged, because that would silently
 	// change an arr gate verdict.

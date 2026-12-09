@@ -16,6 +16,7 @@ import type {
   SyncReport,
   SyncStrategy,
   SyncTechnique,
+  VaultItem,
 } from '../lib/api'
 import { piecewiseCut } from '../lib/api'
 import {
@@ -145,15 +146,14 @@ const heldReasonCopy: Record<string, string> = {
   target_changed:
     'Waiting while the target is re-checked — the arrival row now points at a different file.',
   cancelled_by_rejection: 'Cancelled because the approval was rejected before the job started.',
+  cancelled_by_operator: 'Cancelled by the operator.',
 }
 
 function heldReasonText(status: string, reason?: string): string {
   const code = (reason ?? '').trim()
   const cancelled = status === 'cancelled'
   if (!code) {
-    return cancelled
-      ? 'Cancelled before the job started.'
-      : 'Waiting — Dubarr did not report a reason.'
+    return cancelled ? 'Cancelled.' : 'Waiting — Dubarr did not report a reason.'
   }
   return heldReasonCopy[code] ?? `${cancelled ? 'Cancelled' : 'Waiting'}: ${code}`
 }
@@ -1525,7 +1525,7 @@ function SessionSettings({
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-800 pt-3">
               <p data-testid="sync-session-readonly" className="text-xs text-zinc-500">
-                Tag gate: {tagFilter.enforce_tag_filter ? 'enforced' : 'not enforced'} ·{' '}
+                Tag gate: enforced ·{' '}
                 {tagFilter.required_filename_tags.length} required filename tag
                 {tagFilter.required_filename_tags.length === 1 ? '' : 's'} · Transcode rules:{' '}
                 {audio.rules.length} rule{audio.rules.length === 1 ? '' : 's'} · Output:{' '}
@@ -1623,6 +1623,34 @@ function SessionOverrideReport({ override }: { override?: SyncConfigOverride }) 
   )
 }
 
+/** The vault row named the way the #498 mismatch sentence needs it. */
+function vaultTargetLabel(item: VaultItem): string {
+  const base = item.year ? `${item.title} (${item.year})` : item.title
+  if (item.season_number == null || item.episode_number == null) return base
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${base} S${pad(item.season_number)}E${pad(item.episode_number)}`
+}
+
+/**
+ * #498: whether a vault track and a library target describe different media.
+ * Matches the server's reuse rule in spirit: the kind agrees (movie vs TV),
+ * the title agrees case-insensitively, the years agree when both sides carry
+ * one, and an episode's season/episode agree. A missing year only narrows the
+ * check to title/kind. This is an affordance; create and the mux refuse.
+ */
+function pairMismatch(track: VaultItem, target: LibrarySearchItem): boolean {
+  const trackKind = track.media_type === 'movie' ? 'movie' : 'tv'
+  const targetKind = target.media_type === 'movie' ? 'movie' : 'tv'
+  if (trackKind !== targetKind) return true
+  if (track.title.trim().toLowerCase() !== target.title.trim().toLowerCase()) return true
+  if (track.year != null && target.year != null && track.year !== target.year) return true
+  if (trackKind === 'tv') {
+    if ((track.season_number ?? null) !== (target.season_number ?? null)) return true
+    if ((track.episode_number ?? null) !== (target.episode_number ?? null)) return true
+  }
+  return false
+}
+
 function ExecutePanel({
   onCreated,
   override,
@@ -1639,14 +1667,16 @@ function ExecutePanel({
   const search = useLibrarySearch(debounced, includeSpecials)
   const create = useCreateSyncJob()
   const tooShort = debounced.trim().length < 2
-  const selected = vault.data?.items.find((item) => item.id === vaultTrackId)
+  const selectedTrack = (vault.data?.items ?? []).find((item) => item.id === vaultTrackId) ?? null
   // A reference track is a timing reference only (ADR-0031). The option is
   // disabled, but a stale selection must not submit either.
-  const selectedIsReference = selected?.track_role === 'reference'
+  const selectedIsReference = selectedTrack?.track_role === 'reference'
+  const mismatch =
+    selectedTrack != null && libraryTarget != null && pairMismatch(selectedTrack, libraryTarget)
 
   const execute = () => {
-    if (vaultTrackId == null || libraryTarget == null) return
-    if (selected?.track_role === 'reference') return
+    if (vaultTrackId == null || libraryTarget == null || mismatch) return
+    if (selectedIsReference) return
     const body = {
       vault_track_id: vaultTrackId,
       target_library_cache_id: libraryTarget.id,
@@ -1757,10 +1787,16 @@ function ExecutePanel({
         <Button
           data-testid="sync-execute"
           onClick={execute}
-          disabled={vaultTrackId == null || libraryTarget == null || selectedIsReference || create.isPending}
+          disabled={vaultTrackId == null || libraryTarget == null || mismatch || selectedIsReference || create.isPending}
         >
           {create.isPending ? 'Queuing…' : 'Execute sync'}
         </Button>
+        {mismatch && selectedTrack && (
+          <p data-testid="sync-pair-mismatch" className="w-full text-xs text-amber-400">
+            This library target is a different title; choose a target for{' '}
+            {vaultTargetLabel(selectedTrack)}.
+          </p>
+        )}
       </div>
     </Card>
   )

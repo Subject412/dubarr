@@ -95,14 +95,45 @@ func (f *fakeFFmpeg) didRun() bool {
 	return err == nil
 }
 
+// newPreviewHarness pins both preview dependencies through Dependencies, the
+// way production wires them, so the copy lines in RegisterRoutes are exercised.
 func newPreviewHarness(t *testing.T, ffmpeg *fakeFFmpeg) *harness {
 	t.Helper()
-	h := newHarness(t)
+	return newPreviewHarnessWithTimeout(t, ffmpeg, 2*time.Second)
+}
+
+// newPreviewHarnessWithTimeout is newPreviewHarness with a deterministic
+// no-bytes timeout for the hang-guard test.
+func newPreviewHarnessWithTimeout(t *testing.T, ffmpeg *fakeFFmpeg, d time.Duration) *harness {
+	t.Helper()
+	h := newHarnessWithDeps(t, func(deps *Dependencies) {
+		if ffmpeg != nil {
+			deps.FFmpegPath = ffmpeg.path
+		}
+		deps.PreviewFirstByteTimeout = d
+	})
 	h.probeJSON = previewProbeJSON
-	if ffmpeg != nil {
-		h.svc.ffmpegPath = ffmpeg.path
-	}
 	return h
+}
+
+// TestPreviewDependenciesAreCopied proves RegisterRoutes carries the preview
+// dependencies into the Service, so a preview cannot silently fall back to a
+// PATH lookup or the 10 s default in a test that pinned neither.
+func TestPreviewDependenciesAreCopied(t *testing.T) {
+	fake := newFakeFFmpeg(t, "echo FAKEAUDIO")
+	h := newPreviewHarnessWithTimeout(t, fake, 300*time.Millisecond)
+	if h.svc.ffmpegPath != fake.path {
+		t.Errorf("svc.ffmpegPath = %q, want %q", h.svc.ffmpegPath, fake.path)
+	}
+	if h.svc.previewFirstByte != 300*time.Millisecond {
+		t.Errorf("svc.previewFirstByte = %v, want 300ms", h.svc.previewFirstByte)
+	}
+
+	// A zero dependency keeps the shipped default rather than a zero timer.
+	def := newHarness(t)
+	if def.svc.previewFirstByte != previewFirstByteTimeout {
+		t.Errorf("default svc.previewFirstByte = %v, want %v", def.svc.previewFirstByte, previewFirstByteTimeout)
+	}
 }
 
 func previewURL(id int64, stream int) string {
@@ -363,6 +394,10 @@ func TestDonorPreviewUsesStoredPathAndOwnStreams(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("other row stream 5 = %d: %s", rec.Code, rec.Body.String())
 	}
+	// Stream 5 is that row's only audio track: its audio position is 0 but its
+	// container index is 5, so a position/index confusion mapped the wrong one.
+	argv = fake.argv(t)
+	wantSequence(t, argv, "-map", "0:5")
 }
 
 // TestDonorPreviewUnknownIDsAndStreams pins the parse and lookup refusals.
@@ -753,8 +788,7 @@ func previewProcessAlive(pid int) bool {
 // answered with an error before any headers.
 func TestDonorPreviewFirstByteTimeout(t *testing.T) {
 	fake := newFakeFFmpeg(t, "exec sleep 30")
-	h := newPreviewHarness(t, fake)
-	h.svc.previewFirstByte = 300 * time.Millisecond
+	h := newPreviewHarnessWithTimeout(t, fake, 300*time.Millisecond)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
 	_, id := h.seedWatchCandidate(t, watchDir, "donor.mkv", 1)
@@ -924,5 +958,51 @@ func TestDonorPreviewNoAudioTracks(t *testing.T) {
 	rec := doPreview(h, http.MethodGet, previewURL(id, 1), nil, nil)
 	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "donor track not found") {
 		t.Fatalf("video-only = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+}
+
+// TestDonorPreviewRejectsCrossSite pins #489 at the route, HEAD included: the
+// gate runs before auth and before ffmpeg, so a cross-site <audio>/<video> src
+// gets 403 and spawns nothing. Same-origin, no-header and Bearer callers keep
+// the old behaviour.
+func TestDonorPreviewRejectsCrossSite(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			fake := newFakeFFmpeg(t, "echo FAKEAUDIO")
+			h := newPreviewHarness(t, fake)
+			watchDir := t.TempDir()
+			h.setWatchDir(t, watchDir)
+			_, id := h.seedWatchCandidate(t, watchDir, "Madagascar.2005.TrueHD.Atmos.mkv", 1)
+
+			blocked := []map[string]string{
+				{"Sec-Fetch-Site": "cross-site"},
+				{"Sec-Fetch-Site": "same-site"},
+				{"Origin": "https://evil.test"},
+			}
+			for _, headers := range blocked {
+				rec := doPreview(h, method, previewURL(id, 1), nil, headers)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%v: status = %d, body %s, want 403", headers, rec.Code, rec.Body.String())
+				}
+				if got := strings.TrimSpace(rec.Body.String()); got != `{"error":"cross-origin request blocked"}` {
+					t.Fatalf("%v: 403 body = %q", headers, got)
+				}
+			}
+			if fake.didRun() {
+				t.Fatal("cross-site preview spawned ffmpeg")
+			}
+
+			allowed := []map[string]string{
+				nil,
+				{"Sec-Fetch-Site": "same-origin"},
+				{"Authorization": "Bearer token", "Sec-Fetch-Site": "cross-site"},
+			}
+			for _, headers := range allowed {
+				rec := doPreview(h, method, previewURL(id, 1), nil, headers)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%v: status = %d, body %s, want 200", headers, rec.Code, rec.Body.String())
+				}
+			}
+		})
 	}
 }

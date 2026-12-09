@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -285,6 +287,57 @@ func TestMoviesRouteClampsPageSize(t *testing.T) {
 		if body.Page != 1 || body.Total != 3 {
 			t.Fatalf("pageSize=%s page/total = %d/%d, want 1/3", raw, body.Page, body.Total)
 		}
+	}
+}
+
+// TestMoviesAndSeriesRoutesDoNotWrapHugePage pins that a page whose offset would
+// overflow int yields an empty 200 page, not page 1: the unclamped product wraps
+// negative and SQLite reads a negative OFFSET as 0.
+func TestMoviesAndSeriesRoutesDoNotWrapHugePage(t *testing.T) {
+	h := newHarness(t)
+	radarr := h.insertInstance(t, "Radarr", "radarr", true)
+	h.insertHierarchyMovie(t, radarr, 100, "Spirited Away", "", 2001)
+	sonarr := h.insertInstance(t, "Sonarr", "sonarr", true)
+	h.insertHierarchyEpisode(t, sonarr, 7, 1, 1, "The Office", "/media/tv/x.mkv", "eligible")
+
+	cases := []struct {
+		name string
+		path string
+		page int
+	}{
+		{"movies, huge page", "/api/library/movies?page=%s", math.MaxInt},
+		{"movies, overflowing size", "/api/library/movies?page=%s&pageSize=200",
+			math.MaxInt / 50},
+		{"series, huge page", "/api/library/series?page=%s", math.MaxInt},
+		{"series, overflowing size", "/api/library/series?page=%s&pageSize=200",
+			math.MaxInt / 50},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := fmt.Sprintf(tc.path, strconv.Itoa(tc.page))
+			rec := h.get(path)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200 (body %s)", path, rec.Code, rec.Body.String())
+			}
+			var body struct {
+				Page  int               `json:"page"`
+				Total int64             `json:"total"`
+				Items []json.RawMessage `json:"items"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode %s: %v (body %s)", path, err, rec.Body.String())
+			}
+			if len(body.Items) != 0 {
+				t.Fatalf("GET %s items = %d, want 0 (a wrapped offset re-served page 1)",
+					path, len(body.Items))
+			}
+			if body.Total != 1 {
+				t.Fatalf("GET %s total = %d, want 1", path, body.Total)
+			}
+			if body.Page != tc.page {
+				t.Fatalf("GET %s echoed page %d, want %d", path, body.Page, tc.page)
+			}
+		})
 	}
 }
 

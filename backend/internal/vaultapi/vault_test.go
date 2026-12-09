@@ -105,6 +105,7 @@ func (h *harness) seedTrack(t *testing.T, name, lang, codec, channels string, se
 type vaultItemJSON struct {
 	ID                int64  `json:"id"`
 	Title             string `json:"title"`
+	Year              int    `json:"year"`
 	MediaType         string `json:"media_type"`
 	SeasonNumber      *int   `json:"season_number"`
 	EpisodeNumber     *int   `json:"episode_number"`
@@ -224,6 +225,11 @@ func TestListVaultReturnsArchivedTracks(t *testing.T) {
 	item := body.Items[0]
 	if item.Title != "Shrek" || item.MediaType != "series" {
 		t.Errorf("media = %q/%q", item.Title, item.MediaType)
+	}
+	// #498: the Studio's pair guard compares the vault track's year with the
+	// library target's, so the listing carries it.
+	if item.Year != 2001 {
+		t.Errorf("year = %d, want 2001", item.Year)
 	}
 	if item.SeasonNumber == nil || *item.SeasonNumber != 1 || item.EpisodeNumber == nil || *item.EpisodeNumber != 2 {
 		t.Errorf("season/episode = %v/%v", item.SeasonNumber, item.EpisodeNumber)

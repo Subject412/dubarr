@@ -71,6 +71,7 @@ const vaultItems = [
   {
     id: 11,
     title: 'Shrek',
+    year: 2001,
     media_type: 'movie',
     season_number: null,
     episode_number: null,
@@ -87,7 +88,10 @@ const vaultItems = [
   },
 ]
 
-const libraryItems = [{ id: 7, title: 'Shrek', year: 2001, media_type: 'movie', original_language_iso2: 'en' }]
+const libraryItems = [
+  { id: 7, title: 'Shrek', year: 2001, media_type: 'movie', original_language_iso2: 'en' },
+  { id: 8, title: 'Shrek 2', year: 2004, media_type: 'movie', original_language_iso2: 'en' },
+]
 
 describe('sync studio', () => {
   it('lists active jobs newest first with state and verdict', async () => {
@@ -242,6 +246,62 @@ describe('sync studio', () => {
         ([input, init]) => isJobListRequest(String(input)) && isMethod(init, 'POST'),
       ),
     ).toBe(false)
+  })
+
+  // #498: a vault track and a library target from different titles must not
+  // pair. The client check is an affordance; the server refusal is the boundary.
+  it('disables Execute and explains a different-title target', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/vault')) return jsonResponse({ items: vaultItems })
+        if (url.includes('/api/imports/search-library')) {
+          return jsonResponse({ items: libraryItems })
+        }
+        if (isJobListRequest(url)) return jsonResponse({ items: [] })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await screen.findByText(/#11/)
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-8'))
+
+    expect(screen.getByTestId('sync-execute')).toBeDisabled()
+    expect(
+      screen.getByText(
+        'This library target is a different title; choose a target for Shrek (2001).',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('enables Execute for the matching title/year', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/vault')) return jsonResponse({ items: vaultItems })
+        if (url.includes('/api/imports/search-library')) {
+          return jsonResponse({ items: libraryItems })
+        }
+        if (isJobListRequest(url)) return jsonResponse({ items: [] })
+        return jsonResponse({ error: 'unexpected' }, 404)
+      }),
+    )
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await screen.findByText(/#11/)
+    await user.selectOptions(screen.getByLabelText('Vault track'), '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-7'))
+
+    expect(screen.getByTestId('sync-execute')).toBeEnabled()
+    expect(screen.queryByText(/different title/)).not.toBeInTheDocument()
   })
 
   // #304: a special is reachable from the sync target picker too, under the
@@ -2099,6 +2159,17 @@ describe('held jobs (#48)', () => {
     expect(reason).not.toHaveTextContent(/tags/i)
   })
 
+  it('states a cancel with no recorded reason without claiming when it happened', async () => {
+    const job = makeJob({ id: 52, status: 'cancelled', report: undefined })
+    stubJobList([job])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-52')
+    const copy = within(row).getByTestId('sync-job-cancelled-52')
+    expect(copy).toHaveTextContent(/^Cancelled\.$/)
+    expect(copy).not.toHaveTextContent(/before the job started/i)
+  })
+
   it('keeps a waiting job in the active list and offers no Held tab', async () => {
     const fetchMock = stubJobList([heldJob({ id: 61 })])
     renderWithProviders(<SyncPage />, { route: '/sync' })
@@ -2302,6 +2373,28 @@ describe('Studio session overrides (#340)', () => {
     expect(screen.queryByTestId('sync-diff-positions')).toBeNull()
     expect(screen.queryByTestId('sync-diff-analysis_source')).toBeNull()
     expect(screen.getByTestId('sync-reset-all')).toBeDisabled()
+  })
+
+  it('renders the tag gate as enforced and never reads the retired toggle (#504)', async () => {
+    const user = userEvent.setup()
+    stubOverrides({
+      settings: {
+        settings: {
+          ...savedSyncSettings.settings,
+          'target.tag_filter': {
+            ...savedSyncSettings.settings['target.tag_filter'],
+            enforce_tag_filter: false,
+          },
+        },
+      },
+    })
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    await user.click(screen.getByRole('tab', { name: 'Settings' }))
+
+    const readout = await screen.findByTestId('sync-session-readonly')
+    expect(readout).toHaveTextContent('Tag gate: enforced')
+    expect(readout).not.toHaveTextContent('not enforced')
   })
 
   it('chips an edited preset, resets one field, and resets all', async () => {

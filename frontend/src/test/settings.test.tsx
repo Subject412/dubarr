@@ -1537,14 +1537,14 @@ describe('audio transcode rules', () => {
     ],
   }
 
-  function mockAudioFetch(): ReturnType<typeof vi.fn> {
+  function mockAudioFetch(stored: Record<string, unknown> = {}): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/api/languages')) {
         return jsonResponse(AUDIO_LANGUAGES)
       }
       if (url.includes('/api/settings') && isMethod(init, 'GET')) {
-        return jsonResponse({ settings: {} })
+        return jsonResponse({ settings: stored })
       }
       if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
         return jsonResponse({ settings: {} })
@@ -1582,6 +1582,10 @@ describe('audio transcode rules', () => {
     expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Add rule' }))
+    // A new rule starts disabled; the operator enables it after setting conditions.
+    const ruleOne = screen.getByRole('switch', { name: 'Rule 1 enabled' })
+    expect(ruleOne).toHaveAttribute('aria-checked', 'false')
+    await user.click(ruleOne)
     await user.type(screen.getByLabelText('Add source codec'), 'pcm_s16le{Enter}')
     await user.type(screen.getByLabelText('Rule 1 bitrate (bps)'), '96000')
     await user.type(screen.getByLabelText('Rule 1 output channels'), '2')
@@ -1598,6 +1602,71 @@ describe('audio transcode rules', () => {
       when: { source_codecs: ['pcm_s16le'] },
       then: { codec: 'opus', bitrate_bps: 96000, channels: 2 },
     })
+  })
+
+  it('creates a rule disabled with a catch-all warning and saves it disabled', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockAudioFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Add rule' }))
+
+    const ruleOne = screen.getByRole('switch', { name: 'Rule 1 enabled' })
+    expect(ruleOne).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByTestId('rule-1-catch-all')).toHaveTextContent(
+      'This rule has no conditions yet; once enabled it will match every track.',
+    )
+
+    await user.click(screen.getByLabelText('Save Audio transcoding'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    expect(savedRules(fetchMock)[0]).toMatchObject({
+      enabled: false,
+      when: { source_codecs: [] },
+    })
+  })
+
+  it('keeps the catch-all warning while enabled with no conditions and hides it once one is set', async () => {
+    const user = userEvent.setup()
+    mockAudioFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Add rule' }))
+    await user.click(screen.getByRole('switch', { name: 'Rule 1 enabled' }))
+
+    const warning = () => screen.getByTestId('rule-1-catch-all')
+    expect(warning()).toHaveTextContent(
+      'This rule has no conditions, so it matches every track and re-encodes all injected audio.',
+    )
+
+    await user.type(screen.getByLabelText('Add source codec'), 'pcm_s16le{Enter}')
+    expect(screen.queryByTestId('rule-1-catch-all')).toBeNull()
+
+    await user.click(screen.getByLabelText('Remove pcm_s16le'))
+    expect(warning()).toHaveTextContent(
+      'This rule has no conditions, so it matches every track and re-encodes all injected audio.',
+    )
+  })
+
+  it('warns on a pre-existing enabled catch-all rule from the stored settings', async () => {
+    mockAudioFetch({
+      'audio.options': {
+        rules: [{ enabled: true, when: {}, then: { codec: 'opus' } }],
+      },
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    expect(await screen.findByTestId('rule-1-catch-all')).toHaveTextContent(
+      'This rule has no conditions, so it matches every track and re-encodes all injected audio.',
+    )
+    expect(screen.getByRole('switch', { name: 'Rule 1 enabled' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
   })
 
   it('strips incompatible action fields when the output codec changes', async () => {
@@ -1624,6 +1693,49 @@ describe('audio transcode rules', () => {
     for (const field of ['bitrate_bps', 'channels', 'channel_layout', 'sample_rate']) {
       expect(Object.prototype.hasOwnProperty.call(rule.then, field)).toBe(false)
     }
+  })
+
+  it('offers only layouts the output codec can encode and prunes one it cannot', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockAudioFetch({
+      'audio.options': {
+        rules: [
+          {
+            enabled: true,
+            when: { source_codecs: ['pcm_s16le'] },
+            // Saved before libopus's layout set was validated.
+            then: { codec: 'flac', channels: 4, channel_layout: '4.0' },
+          },
+        ],
+      },
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
+
+    const options = (label: string) =>
+      Array.from((screen.getByLabelText(label) as HTMLSelectElement).options, (option) => option.value)
+
+    // 2.1 is offered for codecs that accept it (FLAC here); 4 channel audio is
+    // named quad.
+    expect(options('Rule 1 output layout')).toContain('2.1')
+    expect(options('Rule 1 output layout')).toContain('quad')
+
+    // Switching to Opus drops the 4.0/2.1 layouts it cannot encode, but keeps
+    // the channel count the operator chose.
+    await user.selectOptions(screen.getByLabelText('Rule 1 output codec'), 'opus')
+    expect(options('Rule 1 output layout')).not.toContain('4.0')
+    expect(options('Rule 1 output layout')).not.toContain('2.1')
+    expect(options('Rule 1 output layout')).toContain('quad')
+
+    await user.click(screen.getByLabelText('Save Audio transcoding'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    const rule = savedRules(fetchMock)[0] as { then: Record<string, unknown> }
+    expect(rule.then.codec).toBe('opus')
+    expect(rule.then.channels).toBe(4)
+    expect(Object.prototype.hasOwnProperty.call(rule.then, 'channel_layout')).toBe(false)
   })
 
   it('stores the picked vocabulary language as its ISO 639-1 code', async () => {

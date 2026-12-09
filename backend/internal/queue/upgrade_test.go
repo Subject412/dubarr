@@ -461,6 +461,30 @@ func TestUpgradePreviewAcceptsEpisodeTarget(t *testing.T) {
 	}
 }
 
+// TestUpgradePreviewRefusesTargetWithoutAudio keeps #516 on the upgrade path:
+// the preview shares approveTarget, so a video-only target is a 409 with the
+// same sentence and nothing is written.
+func TestUpgradePreviewRefusesTargetWithoutAudio(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+	u.probeTargetVideoOnly(t, id)
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview video-only target = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); got != targetNoAudioRefusal {
+		t.Errorf("refusal = %q, want %q", got, targetNoAudioRefusal)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+	if u.probeCalls != 1 {
+		t.Errorf("probe calls = %d, want only the target probe", u.probeCalls)
+	}
+}
+
 // TestUpgradePreviewRefusesMultiEpisodeDonor keeps the multi-episode rule on the
 // upgrade path too: one replacement names one target, so the preview is a 409
 // with the listing's own sentence, before the donor is probed.
@@ -1475,4 +1499,112 @@ func TestUpgradePreviewHashCoversTheWholeSet(t *testing.T) {
 	if upgradePreviewHash(missing, stamp) == want {
 		t.Error("a changed missing list did not change the token")
 	}
+}
+
+// TestUpgradeApplySerialisesWithApproveForOneMember is #514 at the upgrade
+// boundary. The upgrade apply writes the same pending_approval -> extracting
+// move a plain approve does, so it takes the same mutex and runs the same
+// in-flight member guard: an upgrade and an approve for one target cannot both
+// reach extracting and dead-letter one of the rows.
+func TestUpgradeApplySerialisesWithApproveForOneMember(t *testing.T) {
+	// approveExtractsEn approves the second donor for English, the language the
+	// upgrade also proposes. The target already carries en, so this is the
+	// archive-only selection that still extracts a member.
+	approveExtractsEn := func(t *testing.T, u *upgradeFixture, id int64) {
+		t.Helper()
+		rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+			`{"tracks":[{"stream_index":2,"lang_iso2":"en"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("approve en donor = %d, body %s", rec.Code, rec.Body.String())
+		}
+		if status, _ := u.statusOf(t, id); status != "extracting" {
+			t.Fatalf("approved donor status = %q, want extracting", status)
+		}
+	}
+
+	// writeDonors gives every seeded candidate a donor file on disk: the
+	// upgrade preview stats and probes it before it can apply.
+	writeDonors := func(t *testing.T, u *upgradeFixture, ids []int64) {
+		t.Helper()
+		for _, id := range ids {
+			if err := os.WriteFile(u.donorSourcePath(t, id), []byte("donor"), 0o644); err != nil {
+				t.Fatalf("write donor %d: %v", id, err)
+			}
+		}
+	}
+
+	t.Run("an approve extracting a proposed member refuses the upgrade", func(t *testing.T) {
+		u := newUpgradeFixture(t)
+		_, ids := u.seedCandidatesForTarget(t, "Minions and Monsters (2026).mkv", "eligible",
+			"A.PL.DUB.mkv", "B.PL.DUB.mkv")
+		writeDonors(t, u, ids)
+		u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+		upgradeID, approveID := ids[0], ids[1]
+		approveExtractsEn(t, u, approveID)
+
+		preview := u.preview(t, upgradeID, "1")
+		rec := u.postJSON(t, "/api/queue/"+itoa(upgradeID)+"/upgrade", upgradeBody(preview))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("upgrade beside an extracting en = %d, want 409, body %s", rec.Code, rec.Body.String())
+		}
+		if msg := errorMessage(t, rec); !strings.Contains(msg, "already being extracted") ||
+			!strings.Contains(msg, "English") {
+			t.Errorf("refusal = %q, want the in-flight sentence naming English", msg)
+		}
+		if status, selection := u.statusOf(t, upgradeID); status != "pending_approval" || len(selection) != 0 {
+			t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+		}
+	})
+
+	t.Run("an upgrade extracting a proposed member refuses the approve", func(t *testing.T) {
+		u := newUpgradeFixture(t)
+		_, ids := u.seedCandidatesForTarget(t, "Minions and Monsters (2026).mkv", "eligible",
+			"A.PL.DUB.mkv", "B.PL.DUB.mkv")
+		writeDonors(t, u, ids)
+		u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+		upgradeID, approveID := ids[0], ids[1]
+
+		preview := u.preview(t, upgradeID, "1")
+		if rec := u.postJSON(t, "/api/queue/"+itoa(upgradeID)+"/upgrade", upgradeBody(preview)); rec.Code != http.StatusOK {
+			t.Fatalf("upgrade = %d, body %s", rec.Code, rec.Body.String())
+		}
+		rec := u.postJSON(t, "/api/queue/"+itoa(approveID)+"/approve",
+			`{"tracks":[{"stream_index":2,"lang_iso2":"en"}]}`)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("approve beside an extracting upgrade = %d, want 409, body %s", rec.Code, rec.Body.String())
+		}
+		if status, selection := u.statusOf(t, approveID); status != "pending_approval" || len(selection) != 0 {
+			t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+		}
+	})
+
+	// The replacement member is checked too: a language the upgrade installs
+	// into a slot it replaces is still a write, so a rival extracting it makes
+	// the upgrade wait. Only the asking row is excluded.
+	t.Run("the replaced language counts as an installed member", func(t *testing.T) {
+		u := newUpgradeFixture(t)
+		_, ids := u.seedCandidatesForTarget(t, "Minions and Monsters (2026).mkv", "eligible",
+			"A.PL.DUB.mkv", "B.PL.DUB.mkv")
+		writeDonors(t, u, ids)
+		u.seedVaultTrack(t, "pl", "Minions.pl.mka", "old-sha", []byte("old audio"))
+		upgradeID, rivalID := ids[0], ids[1]
+		if _, err := u.db.Exec(
+			`UPDATE import_queue SET status = 'extracting', selected_exports_json = ? WHERE id = ?`,
+			`[{"stream_index":1,"lang_iso2":"pl"}]`, rivalID); err != nil {
+			t.Fatalf("seed an extracting pl rival: %v", err)
+		}
+
+		preview := u.preview(t, upgradeID, "1")
+		rec := u.postJSON(t, "/api/queue/"+itoa(upgradeID)+"/upgrade", upgradeBody(preview))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("upgrade beside an extracting pl = %d, want 409, body %s", rec.Code, rec.Body.String())
+		}
+		if msg := errorMessage(t, rec); !strings.Contains(msg, "already being extracted") ||
+			!strings.Contains(msg, "Polish") {
+			t.Errorf("refusal = %q, want the in-flight sentence naming Polish", msg)
+		}
+		if status := u.queueStatus(t, upgradeID); status != "pending_approval" {
+			t.Errorf("upgrade row status = %q after refusal, want pending_approval", status)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"testing"
@@ -742,6 +743,51 @@ func TestVaultTracksForLibraryIDs(t *testing.T) {
 	}
 }
 
+// TestVaultTracksForLibraryIDsPrefersArchival pins #507's selection half: a
+// newer reference row must not shadow an older archival sibling for the same
+// language, because approve refuses the reference while a legal reuse exists.
+func TestVaultTracksForLibraryIDsPrefersArchival(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	libraryID := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
+	mediaID := vaultFixture(t, s, ctx, "movie", 0, 0, "Kraina Lodu", 2000)
+
+	insert := func(role TrackRole) int64 {
+		t.Helper()
+		res, err := s.DB.ExecContext(ctx,
+			`INSERT INTO audio_tracks
+			 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count, track_role)
+			 VALUES (?, 'g', 'pl', ?, 'sha', 'eac3', '5.1', 6, ?)`,
+			mediaID, fmt.Sprintf("/vault/Kraina Lodu.pl.%s.mka", role), string(role))
+		if err != nil {
+			t.Fatalf("insert %s audio_track: %v", role, err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("%s audio_track id: %v", role, err)
+		}
+		return id
+	}
+	archivalID := insert(TrackRoleArchival)
+	referenceID := insert(TrackRoleReference)
+	if archivalID >= referenceID {
+		t.Fatalf("fixture ids = archival %d, reference %d; the reference must be the newer row", archivalID, referenceID)
+	}
+
+	got, err := s.VaultTracksForLibraryIDs(ctx, []int64{libraryID})
+	if err != nil {
+		t.Fatalf("VaultTracksForLibraryIDs: %v", err)
+	}
+	if got[libraryID]["pl"] != archivalID {
+		t.Errorf("pl reuse id = %d, want archival %d (the newer reference %d must not shadow it)",
+			got[libraryID]["pl"], archivalID, referenceID)
+	}
+}
+
 // TestVaultTracksForLibraryIDsChunks pins the 300-id chunk boundary: a 300th
 // and 301st id are answered from the second chunk instead of being dropped when
 // the IN list is split, so a page can never hit SQLite's variable ceiling.
@@ -820,5 +866,122 @@ func TestVaultTracksForTargetDelegates(t *testing.T) {
 	}
 	if len(tracks) != 1 || tracks["pl"] == 0 {
 		t.Errorf("tracks = %+v", tracks)
+	}
+}
+
+// TestVaultTrackMatchesLibraryTarget pins the reuse join's identity rule as a
+// boolean: the same predicate must answer a movie by tmdb, else tvdb, else
+// title+year; an episode by series tvdb, else tmdb, else title, plus the exact
+// season/episode. Unknown ids are a plain false, not an error.
+func TestVaultTrackMatchesLibraryTarget(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	res, err := s.DB.ExecContext(ctx,
+		`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+		 VALUES ('main', 'radarr', 'http://radarr.invalid', x'00', '0000')`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, _ := res.LastInsertId()
+
+	insertMediaTrack := func(mediaType, title string, year int, tmdbID, tvdbID int64, season, episode sql.NullInt64) int64 {
+		t.Helper()
+		res, err := s.DB.ExecContext(ctx,
+			`INSERT INTO vault_media (media_type, title, year, tmdb_id, tvdb_id, vault_folder_path)
+			 VALUES (?, ?, ?, ?, ?, '/vault')`,
+			mediaType, title, year, nullableID(tmdbID), nullableID(tvdbID))
+		if err != nil {
+			t.Fatalf("insert vault_media %q: %v", title, err)
+		}
+		mediaID, _ := res.LastInsertId()
+		res, err = s.DB.ExecContext(ctx,
+			`INSERT INTO audio_tracks
+			 (vault_media_id, season_number, episode_number, group_uuid, lang_iso2,
+			  file_path, sha256, codec, channels, channel_count)
+			 VALUES (?, ?, ?, 'g', 'pl', ?, 'sha', 'eac3', '5.1', 6)`,
+			mediaID, season, episode, fmt.Sprintf("%s.%d-%d.pl.mka", title, season.Int64, episode.Int64))
+		if err != nil {
+			t.Fatalf("insert audio track %q: %v", title, err)
+		}
+		trackID, _ := res.LastInsertId()
+		return trackID
+	}
+
+	var (
+		noSeason  sql.NullInt64
+		noEpisode sql.NullInt64
+	)
+	tmdbTrack := insertMediaTrack("movie", "By TMDB", 2001, 501, 0, noSeason, noEpisode)
+	tvdbTrack := insertMediaTrack("movie", "By TVDB", 2002, 0, 77, noSeason, noEpisode)
+	titleTrack := insertMediaTrack("movie", "By Title", 2003, 0, 0, noSeason, noEpisode)
+	ep2Track := insertMediaTrack("series", "Show", 2000, 0, 88,
+		sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 2, Valid: true})
+	ep3Track := insertMediaTrack("series", "Show", 2000, 0, 88,
+		sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 3, Valid: true})
+	titleSeriesTrack := insertMediaTrack("series", "Title Show", 2000, 0, 0,
+		sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 4, Valid: true})
+
+	insertCache := func(mediaType, title string, year int, tmdbID, tvdbID int64, season, episode sql.NullInt64) int64 {
+		t.Helper()
+		res, err := s.DB.ExecContext(ctx,
+			`INSERT INTO arr_library_cache
+			 (arr_instance_id, media_type, external_item_id, title, year, tmdb_id, tvdb_id,
+			  season_number, episode_number, target_file_path, audio_languages_json, eligibility_status)
+			 VALUES (?, ?, (SELECT COALESCE(MAX(external_item_id), 0) + 1 FROM arr_library_cache),
+			         ?, ?, ?, ?, ?, ?, '', '[]', 'eligible')`,
+			instanceID, mediaType, title, year, nullableID(tmdbID), nullableID(tvdbID), season, episode)
+		if err != nil {
+			t.Fatalf("insert cache row %q: %v", title, err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+
+	tmdbCache := insertCache("movie", "Localized TMDB", 1999, 501, 0, noSeason, noEpisode)
+	tvdbCache := insertCache("movie", "Localized TVDB", 1999, 0, 77, noSeason, noEpisode)
+	titleCache := insertCache("movie", "By Title", 2003, 0, 0, noSeason, noEpisode)
+	yearOffCache := insertCache("movie", "By Title", 2004, 0, 0, noSeason, noEpisode)
+	ep2Cache := insertCache("episode", "Show", 2000, 0, 88,
+		sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 2, Valid: true})
+	ep3Cache := insertCache("episode", "Show", 2000, 0, 88,
+		sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 3, Valid: true})
+	titleSeriesCache := insertCache("episode", "Title Show", 2000, 0, 0,
+		sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 4, Valid: true})
+	episodeOfMovieTitle := insertCache("episode", "By Title", 2003, 0, 0,
+		sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 2, Valid: true})
+
+	cases := []struct {
+		name             string
+		trackID, cacheID int64
+		want             bool
+	}{
+		{"tmdb id wins over title and year", tmdbTrack, tmdbCache, true},
+		{"tvdb id fills an absent tmdb", tvdbTrack, tvdbCache, true},
+		{"title and year when no ids", titleTrack, titleCache, true},
+		{"year off with no ids", titleTrack, yearOffCache, false},
+		{"episode coordinates and series tvdb", ep2Track, ep2Cache, true},
+		{"different episode", ep2Track, ep3Cache, false},
+		{"episode track against another episode row", ep3Track, ep2Cache, false},
+		{"episode by title when ids absent", titleSeriesTrack, titleSeriesCache, true},
+		{"movie track against an episode row", titleTrack, episodeOfMovieTitle, false},
+		{"unknown track", 999999, tmdbCache, false},
+		{"unknown library row", tmdbTrack, 999999, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.VaultTrackMatchesLibraryTarget(ctx, tc.trackID, tc.cacheID)
+			if err != nil {
+				t.Fatalf("VaultTrackMatchesLibraryTarget(%d, %d): %v", tc.trackID, tc.cacheID, err)
+			}
+			if got != tc.want {
+				t.Errorf("VaultTrackMatchesLibraryTarget(%d, %d) = %v, want %v",
+					tc.trackID, tc.cacheID, got, tc.want)
+			}
+		})
 	}
 }

@@ -150,10 +150,14 @@ type Request struct {
 	// zero for an archival track and until ingest compression exists (P3).
 	SourceCodec        string
 	SourceChannelCount int
-	SourceFPS          float64
-	DurationMS         int64
-	SourceReleaseName  string
-	Notes              string
+	// SourceFPS is the donor video's frame rate (0 = unknown), the same value on
+	// every track archived from one donor. ADR-0032's cross-check compares the
+	// measured tempo against target_fps / SourceFPS. Unknown is written as 0,
+	// never NULL, and reads COALESCE it back to 0.
+	SourceFPS         float64
+	DurationMS        int64
+	SourceReleaseName string
+	Notes             string
 
 	// ReplaceTrackID is the audio_tracks row this write replaces in place
 	// (ADR-0015). 0 preserves the write-once archive path. When set, the

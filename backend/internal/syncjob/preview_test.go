@@ -580,3 +580,48 @@ func TestQueueCarriesPreviewStateForReviewRows(t *testing.T) {
 		}
 	}
 }
+
+// TestPreviewRejectsCrossSite pins #489 at the route: the same-origin gate runs
+// before auth and before the previewer, so a cross-site browser caller gets 403
+// without queuing an encode. Same-origin and no-header callers keep the old
+// 202 + Ensure behaviour.
+func TestPreviewRejectsCrossSite(t *testing.T) {
+	f := newPreviewFixture(t)
+	review := f.seed(t, store.SyncJobNeedsReview)
+	path := fmt.Sprintf("/api/sync/jobs/%d/preview", review)
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		status  int
+		ensure  int
+	}{
+		{"cross-site", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden, 0},
+		{"same-site", map[string]string{"Sec-Fetch-Site": "same-site"}, http.StatusForbidden, 0},
+		{"foreign origin", map[string]string{"Origin": "https://evil.test"}, http.StatusForbidden, 0},
+		{"same-origin", map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusAccepted, 1},
+		{"absent", nil, http.StatusAccepted, 1},
+		{"bearer", map[string]string{"Authorization": "Bearer token", "Sec-Fetch-Site": "cross-site"}, http.StatusAccepted, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.previewer.ensureCalls = nil
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			for key, value := range tc.headers {
+				req.Header.Set(key, value)
+			}
+			rec := httptest.NewRecorder()
+			f.mux.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, body %s, want %d", rec.Code, rec.Body.String(), tc.status)
+			}
+			if len(f.previewer.ensureCalls) != tc.ensure {
+				t.Fatalf("Ensure calls = %v, want %d", f.previewer.ensureCalls, tc.ensure)
+			}
+			if tc.status == http.StatusForbidden &&
+				rec.Body.String() != "{\"error\":\"cross-origin request blocked\"}" {
+				t.Errorf("403 body = %q", rec.Body.String())
+			}
+		})
+	}
+}

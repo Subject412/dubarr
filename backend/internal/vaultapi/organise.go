@@ -1000,7 +1000,7 @@ func classifyPlacement(name string, inside bool, stored, source, expected string
 		}
 		return reasonUnchanged, false, false
 	}
-	sameFolder := inside && filepath.Dir(name) == filepath.Dir(filepath.Clean(expected))
+	sameFolder := inside && vaultpath.SameDirectory(name, expected)
 	sameStem := filepath.Base(source) == filepath.Base(expected)
 	switch {
 	case !sameFolder && !sameStem:

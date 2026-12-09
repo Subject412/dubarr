@@ -25,6 +25,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/extract"
+	"github.com/Subject412/dubarr/backend/internal/httpsec"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -93,6 +94,13 @@ type Service struct {
 	// the same oldest window. Process-local by design (no migration): a restart
 	// resets it to the oldest row, which is the correct "start over" answer.
 	retryCursor atomic.Int64
+	// approveMu serialises approvals so two donors for one target and language
+	// cannot both reach extracting and collide on the vault member key (#514).
+	// It guards the read-modify-write in approveCandidate (the in-flight read,
+	// the vault read and the approval write), not the extraction worker: the
+	// worker's status moves are guarded transitions and need no lock. Process-
+	// local by design: SQLite is one appliance, so one process is the writer.
+	approveMu sync.Mutex
 }
 
 // RegisterRoutes mounts:
@@ -105,8 +113,9 @@ type Service struct {
 //	POST /api/queue/{id}/reject     pending_approval -> ignored
 //	POST /api/queue/{id}/dismiss    failed -> failed with dismissed_at set, so
 //	                                the donor list stops showing it
-//	POST /api/queue/{id}/requeue    extracting -> pending_approval, so the
-//	                                extraction can be approved again
+//	POST /api/queue/{id}/requeue    extracting -> pending_approval, or
+//	                                ignored -> pending_approval (restore),
+//	                                so the donor can be approved again
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
@@ -156,7 +165,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))
 	mux.Handle("POST /api/queue/{id}/upgrade", admin(svc.handleUpgradeApply))
-	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", admin(svc.handleDonorPreview))
+	// The donor audio is an <audio>/<video> src, so a cross-site browser caller
+	// is refused before auth runs (#489).
+	mux.Handle("GET /api/queue/{id}/tracks/{stream}/audio", httpsec.SameOriginOnly(admin(svc.handleDonorPreview)))
 	return svc
 }
 
@@ -199,7 +210,10 @@ type approveTrack struct {
 // explicit selection and there is no export-policy fallback. library_cache_id
 // supplies a manual match for a row the automatic parse could not identify, and
 // force_ignore_tag_filter carries the operator's "approve without waiting for
-// tags" intent (recorded only when the settings allow forcing).
+// tags" intent. When the flag is set and security.options
+// .allow_force_tag_override is off, handleApprove refuses the whole request with
+// 409 "force override disabled"; the approval core's own check is only
+// defence-in-depth.
 type approveRequest struct {
 	LibraryCacheID       int64          `json:"library_cache_id"`
 	Tracks               []approveTrack `json:"tracks"`
@@ -316,6 +330,16 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid library_cache_id")
 		return
 	}
+	// The flag requests the escape hatch; it does not grant it. With
+	// security.options.allow_force_tag_override off, refuse before any I/O with
+	// the same 409 sentence the Studio's job creation uses, rather than
+	// recording an approval that quietly dropped the flag. This check runs
+	// before the track check so a force request with no tracks answers the
+	// flag refusal, the Studio's precedence.
+	if req.ForceIgnoreTagFilter && !s.forceTagOverrideAllowed(r.Context()) {
+		writeError(w, http.StatusConflict, "force override disabled")
+		return
+	}
 	if len(req.Tracks) == 0 {
 		writeError(w, http.StatusConflict, "select at least one donor track")
 		return
@@ -336,7 +360,7 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheID, target, err := s.approveTarget(ctx, summary, req)
+	cacheID, target, err := s.approveTarget(ctx, summary, req, approveProbeTimeout)
 	if err != nil {
 		writeApproveError(w, err)
 		return
@@ -383,13 +407,44 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 // reads one rule rather than two.
 const multiEpisodeDonorRefusal = "This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it."
 
-// approveTarget is the cheap half of an approval: resolve the effective library
-// cache id, read the matched target and refuse the cases the page already
-// parks (a multi-episode donor, a media type the queue cannot mux, a target that
-// is not a regular file). It is split out so the HTTP handler can refuse those
-// before paying an ffprobe, and the gate can evaluate them before its probe; the
-// errors are the shared typed refusals.
-func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest) (int64, store.LibraryTarget, error) {
+// targetNoAudioRefusal is the one sentence approve, auto-accept and the upgrade
+// preview use for a matched target whose file has no audio track (#516). Such a
+// target cannot align a dub, and consuming the donor would only discover that
+// after extraction, so the boundary refuses before anything is written.
+const targetNoAudioRefusal = "The matched target file has no audio tracks; dubarr cannot align a dub to a video-only target. Replace the target or refresh the library."
+
+// inFlightMemberRefusal is the 409 for a donor whose language another queue row
+// is already extracting into the same target (#514). The second approval waits
+// instead of extracting a colliding vault member; once the first extraction
+// finishes, approving again finds the archived track and becomes the operator's
+// reuse/upgrade decision (ADR-0026, ADR-0028), not a second archive.
+const inFlightMemberRefusal = "A donor for %s is already being extracted for this target; wait for that extraction, then approve this one to replace the archived track."
+
+// inFlightMemberName renders the language a refusal names: the operator-facing
+// name when probe knows it, the raw ISO 639-1 code otherwise. Approve and the
+// upgrade apply share it so their 409 cannot drift apart.
+func inFlightMemberName(langISO2 string) string {
+	if name := probe.LanguageName(langISO2); name != "" {
+		return name
+	}
+	return langISO2
+}
+
+// referenceDubSourceRefusal is #507's approve sentence: a reference-only vault
+// row is a legal timing reference and never a mux source (ADR-0031). It carries
+// the same stem as the create and birth refusals, plus the flow that actually
+// installs the donor over its Vault Set.
+const referenceDubSourceRefusal = "vault track %d is reference-only and cannot be a mux source; use Replace to install this donor over its Vault Set"
+
+// approveTarget is the shared approval boundary: the cheap refusals the listing
+// already parks (a multi-episode donor, no matched target, a media type the
+// queue cannot mux, a target that is not a regular file) plus the target's own
+// audio probe. It is split out so the HTTP handler, the auto-accept gate and the
+// upgrade preview refuse the same rows with the same typed errors; the probe
+// happens after every cheap refusal, so a missing target or a parked donor never
+// pays an ffprobe. timeout is the caller's budget: an operator's request may
+// wait approveProbeTimeout, while the gate uses the listing's watchProbeTimeout.
+func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest, targetTimeout time.Duration) (int64, store.LibraryTarget, error) {
 	// One approval names one target file, so a parse that named several
 	// episodes is refused before any read. This holds even for a row the
 	// operator matched by hand.
@@ -431,6 +486,19 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 	if !isRegularFile(target.TargetPath) {
 		return 0, store.LibraryTarget{}, approveConflictf("The matched target file is missing; refresh the library.")
 	}
+	// The file's own streams are the last word: the arr mirror's audio list can
+	// be stale, so a target the listing believes has audio but that is actually
+	// video-only is refused here, before the donor is extracted (#516). A probe
+	// failure is a conflict the operator can retry, not a 500.
+	probeCtx, cancel := context.WithTimeout(ctx, targetTimeout)
+	defer cancel()
+	targetMedia, err := s.prober.Probe(probeCtx, target.TargetPath)
+	if err != nil {
+		return 0, store.LibraryTarget{}, approveConflictf("the matched target file could not be probed")
+	}
+	if len(targetMedia.Tracks) == 0 {
+		return 0, store.LibraryTarget{}, approveConflictf(targetNoAudioRefusal)
+	}
 	return cacheID, target, nil
 }
 
@@ -442,13 +510,32 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 // chooses. The caller supplies the target already resolved by approveTarget, so
 // the cheap refusals happen before any probe.
 //
+// It serialises on the vault member key (#514): under approveMu it reads the
+// languages other extracting rows are writing and re-reads the vault, then
+// refuses a selection that would extract a language another row already owns.
+// The order of those two reads is the guarantee, and the extraction worker is
+// deliberately outside the mutex.
+//
 // It does not re-read the row's status: the store's guarded pending_approval
 // UPDATE is the race arbiter, so a manual match, reject or approval that wins
 // meanwhile surfaces as errApproveConflict (or a store sentinel) and nothing is
 // written. Every refusal is typed so the HTTP layer keeps its 404/409/500 map
 // and the gate can log without inventing a status.
 func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCandidateSummary, target store.LibraryTarget, cacheID int64, media *probe.MediaInfo, req approveRequest, opts approveOptions) error {
+	s.approveMu.Lock()
+	defer s.approveMu.Unlock()
+
 	policy := s.languagesPolicy(ctx)
+	// Reading the in-flight set before the vault is the fix, not an
+	// implementation detail: a rival that completed before this read is visible
+	// as a member in the vault below, and a rival that completes after it is
+	// still extracting here. A rival cannot *start* extracting meanwhile,
+	// because starting is this same approval write under this same mutex — the
+	// whole-set upgrade apply takes it too (writeUpgradeApproval).
+	inFlight, err := s.store.ExtractingImportLanguages(ctx, cacheID, summary.ID)
+	if err != nil {
+		return fmt.Errorf("queue: read in-flight extractions for %d: %w", cacheID, err)
+	}
 	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
 	if err != nil {
 		return fmt.Errorf("queue: read vault tracks for %d: %w", cacheID, err)
@@ -527,6 +614,23 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		if !decision.Wanted {
 			return approveConflictf("donor track %d is not wanted (%s)", want.StreamIndex, decision.Reason)
 		}
+		// #507: a reuse points at an archived row that becomes the mux source.
+		// A reference-only row is kept for timing correlation and can never be
+		// staged as one (ADR-0031), so refuse here — before the approval write —
+		// whether the operator clicked or the gate chose. The row stays
+		// pending_approval instead of being extracted into a failed mux.
+		if decision.ReuseVaultTrackID > 0 {
+			reuse, found, err := s.store.VaultTrackByID(ctx, decision.ReuseVaultTrackID)
+			if err != nil {
+				return fmt.Errorf("queue: read reuse vault track %d: %w", decision.ReuseVaultTrackID, err)
+			}
+			if !found {
+				return approveConflictf("the vault track is gone; refresh the vault")
+			}
+			if reuse.TrackRole.Effective() == store.TrackRoleReference {
+				return approveConflictf(referenceDubSourceRefusal, reuse.ID)
+			}
+		}
 
 		selection = append(selection, store.ImportTrackSelection{
 			StreamIndex:       decision.Track.Index,
@@ -573,10 +677,26 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		}
 	}
 
-	// The override is the operator's explicit "start now": it is recorded only
-	// when the settings allow forcing at all (security.options
-	// .allow_force_tag_override, ADR-0005), so a request cannot grant itself the
-	// escape hatch.
+	// The vault member key is the language a selection extracts. A language
+	// another row is already extracting here would collide on that key and
+	// dead-letter one of the two rows, so the later approval waits with a named
+	// reason (#514). A reuse entry writes no member and is therefore no
+	// conflict; neither is a language only this row extracts.
+	for _, track := range selection {
+		if track.ReuseVaultTrackID != 0 {
+			continue
+		}
+		if rival, busy := inFlight[track.LangISO2]; busy && rival != summary.ID {
+			return approveConflictf(inFlightMemberRefusal, inFlightMemberName(track.LangISO2))
+		}
+	}
+
+	// The override is the operator's explicit "start now". Defence-in-depth: the
+	// HTTP handler already refuses a force request while
+	// security.options.allow_force_tag_override (ADR-0005) is off, and this core
+	// is shared with the auto-accept gate, which never sets force. Keeping the
+	// check here means a future caller cannot record an override the settings do
+	// not permit.
 	force := req.ForceIgnoreTagFilter && s.forceTagOverrideAllowed(ctx)
 	err = s.store.ApproveImportCandidate(ctx, summary.ID, store.ImportApproval{
 		Tracks:               selection,
@@ -786,16 +906,18 @@ func (s *Service) handleDismiss(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportFailed)})
 }
 
-// handleRequeue withdraws an approved extraction before it finishes:
-// extracting -> pending_approval, so the operator can approve the row again
-// with a different selection. The old selection is overwritten by that next
-// approval; requeue itself only moves the status.
+// handleRequeue returns a row to the approval queue. Two events share the
+// route: Requeue withdraws an approved extraction before it finishes
+// (extracting -> pending_approval), and Restore recovers a rejected candidate
+// (ignored -> pending_approval). The old selection is overwritten by the next
+// approval; the route itself only moves the status.
 //
 // A row that is already pending_approval is answered 200 with its status and
-// no write: requeue asks for a row in the approval queue, and the row already
-// is one (the transition table has no pending -> pending move). completed,
-// failed and ignored are terminal and answer 409 with the row left in its
-// current status; an unknown id is a 404.
+// no write: the transition table has no pending -> pending move. completed and
+// failed are terminal and answer 409 with the row left in its current status;
+// an unknown id is a 404. A restore that loses a race to another status is a
+// 409 naming the rejection, and a requeue that loses its extraction is a 409
+// naming the finished extraction.
 func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.store.DB == nil {
 		writeError(w, http.StatusServiceUnavailable, "queue store is not configured")
@@ -815,15 +937,35 @@ func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "queue item not found")
 		return
 	}
-	if summary.Status == string(store.ImportPendingApproval) {
+	switch store.ImportStatus(summary.Status) {
+	case store.ImportPendingApproval:
 		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: summary.Status})
 		return
-	}
-	if err := s.store.RequeueImportCandidate(r.Context(), id); err != nil {
-		writeQueueMutationError(w, err, "could not update the queue item")
+	case store.ImportIgnored:
+		if err := s.store.RestoreImportCandidate(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrImportCandidateState) {
+				// The row left ignored between the read and the guarded
+				// restore: the rejection it asked to recover is gone.
+				writeError(w, http.StatusConflict, "queue item is no longer rejected")
+				return
+			}
+			writeQueueMutationError(w, err, "could not update the queue item")
+			return
+		}
+		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
+		return
+	case store.ImportExtracting:
+		if err := s.store.RequeueImportCandidate(r.Context(), id); err != nil {
+			writeQueueMutationError(w, err, "could not update the queue item")
+			return
+		}
+		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
+		return
+	default:
+		// completed and failed have already left the queue for good.
+		writeError(w, http.StatusConflict, "queue item has already finished extracting")
 		return
 	}
-	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
 }
 
 // upgradeOldTrack is the archived audio an upgrade would replace: the
@@ -1057,21 +1199,55 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 			ReplaceVaultTrackID: proposed.ReplaceTrackID,
 		})
 	}
-	err = s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
+	err = s.writeUpgradeApproval(ctx, id, preview, selection, req.RetireMissing)
+	if err != nil {
+		writeUpgradeError(w, err, "could not update the queue item")
+		return
+	}
+	writeJSON(w, http.StatusOK, upgradeApplied{Approved: true, Replacing: true})
+}
+
+// writeUpgradeApproval performs the upgrade's guarded pending_approval ->
+// extracting write under approveMu, after the same in-flight member guard a
+// plain approve runs (#514). The lock is shared with approveCandidate, so the
+// upgrade's own comment holds for this path too: an upgrade apply and an
+// approve for one target cannot both reach extracting and dead-letter a row.
+// The extraction worker stays outside the mutex, as it is for approve.
+func (s *Service) writeUpgradeApproval(ctx context.Context, id int64, preview upgradePreview, selection []store.ImportTrackSelection, retireMissing bool) error {
+	s.approveMu.Lock()
+	defer s.approveMu.Unlock()
+
+	inFlight, err := s.store.ExtractingImportLanguages(ctx, preview.LibraryCacheID, id)
+	if err != nil {
+		return fmt.Errorf("queue: read in-flight extractions for %d: %w", preview.LibraryCacheID, err)
+	}
+	if err := guardUpgradeInFlight(inFlight, id, preview.Set.Proposed); err != nil {
+		return err
+	}
+	return s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
 		Tracks:         selection,
 		LibraryCacheID: preview.LibraryCacheID,
 		// A whole-set upgrade is always the operator's action: never badge it
 		// as automatic (the store writes the member only when this is true).
 		AutoAccepted:     false,
 		ReplaceSetID:     preview.Set.SetID,
-		RetireUnsupplied: req.RetireMissing,
+		RetireUnsupplied: retireMissing,
 		StartGated:       s.manualProcessMode(ctx),
 	})
-	if err != nil {
-		writeUpgradeError(w, err, "could not update the queue item")
-		return
+}
+
+// guardUpgradeInFlight is approveCandidate's member-key guard applied to the
+// languages a whole-set upgrade installs. Every proposed member is a write: a
+// replacement installs its language into the slot it replaces just as a new
+// member does, so replacements are checked too. Only the asking row is
+// excluded, and the caller holds approveMu across this read and the write.
+func guardUpgradeInFlight(inFlight map[string]int64, id int64, proposed []upgradeProposedTrack) error {
+	for _, track := range proposed {
+		if rival, busy := inFlight[track.Language]; busy && rival != id {
+			return approveConflictf(inFlightMemberRefusal, inFlightMemberName(track.Language))
+		}
 	}
-	writeJSON(w, http.StatusOK, upgradeApplied{Approved: true, Replacing: true})
+	return nil
 }
 
 // upgradePreviewFor derives the preview from current state. It is the one
@@ -1097,30 +1273,14 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	if summary.Status != string(store.ImportPendingApproval) {
 		return upgradePreview{}, "", approveConflictf("queue item is no longer pending approval")
 	}
-	// One replacement names one target file, the same rule approve enforces;
-	// refuse it before reading the target or probing the donor.
-	if summary.ParsedMultiEpisode {
-		return upgradePreview{}, "", approveConflictf(multiEpisodeDonorRefusal)
-	}
-	cacheID := summary.MatchedLibraryCacheID
-	if cacheID == 0 {
-		return upgradePreview{}, "", approveConflictf("no matched library target")
-	}
-	target, targetFound, err := s.store.LibraryTargetByID(ctx, cacheID)
+	// One replacement names one target file and needs a target with audio, the
+	// same boundary approve enforces: the multi-episode rule, the matched cache
+	// row, the media type, the missing file and the target's audio probe all
+	// live in approveTarget, so the 409 text cannot drift between the two
+	// endpoints.
+	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{}, approveProbeTimeout)
 	if err != nil {
-		return upgradePreview{}, "", fmt.Errorf("queue: read library target %d: %w", cacheID, err)
-	}
-	if !targetFound {
-		return upgradePreview{}, "", approveNotFoundf("library target not found")
-	}
-	if !target.InstanceEnabled {
-		return upgradePreview{}, "", approveConflictf(store.RemovedArrTargetRefusal)
-	}
-	if target.MediaType != "movie" && target.MediaType != "episode" {
-		return upgradePreview{}, "", approveConflictf("the matched library row has a media type the queue cannot mux")
-	}
-	if !isRegularFile(target.TargetPath) {
-		return upgradePreview{}, "", approveConflictf("The matched target file is missing; refresh the library.")
+		return upgradePreview{}, "", err
 	}
 	media, err := s.probeDonor(ctx, summary, approveProbeTimeout)
 	if err != nil {

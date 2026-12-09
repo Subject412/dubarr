@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/Subject412/dubarr/backend/internal/gate/status"
@@ -524,6 +525,11 @@ func (s *Store) SeasonEpisodeCount(ctx context.Context, seriesID int64, season i
 
 // hierarchyPageBounds normalises a 1-based page into LIMIT/OFFSET, clamping the
 // page size the same way the flat listing does.
+//
+// A page whose offset would overflow int is clamped to the largest representable
+// offset, so SQLite returns an empty page. Without the clamp the product wraps
+// negative and SQLite reads a negative OFFSET as 0, re-serving page 1 for a page
+// number far past the end.
 func hierarchyPageBounds(page, pageSize, defaultSize, maxSize int) (limit, offset int) {
 	if page < 1 {
 		page = 1
@@ -533,6 +539,9 @@ func hierarchyPageBounds(page, pageSize, defaultSize, maxSize int) (limit, offse
 	}
 	if pageSize > maxSize {
 		pageSize = maxSize
+	}
+	if page-1 > math.MaxInt/pageSize {
+		return pageSize, math.MaxInt
 	}
 	return pageSize, (page - 1) * pageSize
 }

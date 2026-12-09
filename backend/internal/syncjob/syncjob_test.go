@@ -78,8 +78,15 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
-// insertLibrary creates an arr instance + library row and returns its id.
+// insertLibrary creates an arr instance + library row and returns its id. It
+// keeps the title/year insertMedia archives so every existing create test
+// describes one title; the titled variant seeds a deliberate mismatch.
 func insertLibrary(t *testing.T, db *sql.DB, targetPath, eligibility, originalLang string) int64 {
+	t.Helper()
+	return insertLibraryTitled(t, db, "Fixture", 2020, targetPath, eligibility, originalLang, `["eng"]`)
+}
+
+func insertLibraryTitled(t *testing.T, db *sql.DB, title string, year int, targetPath, eligibility, originalLang, langsJSON string) int64 {
 	t.Helper()
 	res, err := db.Exec(`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
 		VALUES ('test', 'radarr', 'http://localhost', X'00', '0000')`)
@@ -88,10 +95,10 @@ func insertLibrary(t *testing.T, db *sql.DB, targetPath, eligibility, originalLa
 	}
 	instanceID, _ := res.LastInsertId()
 	res, err = db.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		(arr_instance_id, media_type, external_item_id, title, year, original_language_iso2,
 		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 1, 'Fixture', ?, ?, ?, ?, '["eng"]')`,
-		instanceID, originalLang, targetPath, eligibility, eligibility == "eligible")
+		VALUES (?, 'movie', 1, ?, ?, ?, ?, ?, ?, ?)`,
+		instanceID, title, year, originalLang, targetPath, eligibility, eligibility == "eligible", langsJSON)
 	if err != nil {
 		t.Fatalf("insert library: %v", err)
 	}
@@ -142,8 +149,13 @@ func insertTrackWithRole(t *testing.T, db *sql.DB, mediaID int64, group, lang, p
 
 func insertMedia(t *testing.T, st *store.Store) int64 {
 	t.Helper()
+	return insertMediaTitled(t, st, "Fixture", 2020)
+}
+
+func insertMediaTitled(t *testing.T, st *store.Store, title string, year int) int64 {
+	t.Helper()
 	id, err := st.EnsureVaultMedia(context.Background(), store.VaultMediaRecord{
-		MediaType: "movie", Title: "Fixture", Year: 2020, FolderPath: t.TempDir(),
+		MediaType: "movie", Title: title, Year: year, FolderPath: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatalf("EnsureVaultMedia: %v", err)
@@ -276,6 +288,99 @@ func TestCreateJobRefusesReferenceVaultTrack(t *testing.T) {
 	}
 	if jobs != 0 {
 		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
+	}
+}
+
+// setAudioLanguages rewrites the arr mirror's audio snapshot so a test can put
+// the job's language on the target without probing a real file.
+func setAudioLanguages(t *testing.T, db *sql.DB, libraryID int64, raw string) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE arr_library_cache SET audio_languages_json = ? WHERE id = ?`, raw, libraryID); err != nil {
+		t.Fatalf("set library %d audio languages: %v", libraryID, err)
+	}
+}
+
+// TestCreateJobRefusesDuplicateTargetLanguage is #501 at creation: a Studio job
+// whose target already carries the requested language must not append a second
+// track. The mirror answers with a 3-letter tag, the vault with a 2-letter one;
+// the shared comparison still sees one language and no job row is written.
+func TestCreateJobRefusesDuplicateTargetLanguage(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "pl.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-1", "pl", trackPath)
+
+	duplicate := insertLibrary(t, f.db.DB, filepath.Join(dir, "duplicate.mkv"), "eligible", "eng")
+	setAudioLanguages(t, f.db.DB, duplicate, `["pol"]`)
+
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, duplicate)
+	rec := postJob(t, f.mux, body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate-language create = %d %s, want 409", rec.Code, rec.Body)
+	}
+	for _, want := range []string{"duplicate_language", "Polish"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("duplicate-language create body = %s, want %q", rec.Body, want)
+		}
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
+	}
+
+	// A target carrying a different language keeps the existing 201 path.
+	other := insertLibrary(t, f.db.DB, filepath.Join(dir, "other.mkv"), "eligible", "eng")
+	body = fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, other)
+	if rec := postJob(t, f.mux, body); rec.Code != http.StatusCreated {
+		t.Fatalf("non-duplicate create = %d %s, want 201", rec.Code, rec.Body)
+	}
+}
+
+// TestCreateJobRefusesMismatchedPair is #498 at creation: a vault track and a
+// library target from different titles must never be paired. The check is the
+// reuse join's identity rule, so a title+year match still creates; only the
+// mismatch is refused, and no job row is written.
+func TestCreateJobRefusesMismatchedPair(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "pl.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-1", "pl", trackPath)
+
+	mismatch := insertLibraryTitled(t, f.db.DB, "Shrek 2", 2004,
+		filepath.Join(dir, "shrek2.mkv"), "eligible", "eng", `["eng"]`)
+
+	body := fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, mismatch)
+	rec := postJob(t, f.mux, body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched create = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "different titles") {
+		t.Errorf("mismatched create body = %s, want the different-titles sentence", rec.Body)
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Fatalf("sync_mux_jobs rows = %d, want none", jobs)
+	}
+
+	match := insertLibraryTitled(t, f.db.DB, "Fixture", 2020,
+		filepath.Join(dir, "fixture.mkv"), "eligible", "eng", `["eng"]`)
+	body = fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, match)
+	if rec := postJob(t, f.mux, body); rec.Code != http.StatusCreated {
+		t.Fatalf("matching create = %d %s, want 201", rec.Code, rec.Body)
 	}
 }
 
@@ -1405,15 +1510,17 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 // does, because its mux is the Studio's Publish. In Automatic an ungated
 // queue-origin queued or ready row is the worker's, while a start-gated row
 // keeps its click because the mode switch never released it. can_dismiss is
-// exactly an undismissed failed row.
+// exactly an undismissed failed row. can_cancel is the transition table's move
+// to cancelled, so it is true on queued and held and false everywhere else on
+// this fixture.
 func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 	q := newQueueFixture(t)
 	manualQueued := q.seed(t, store.SyncJobQueued)
 	manualReady := q.seed(t, store.SyncJobReadyForReview)
-	_ = q.seed(t, store.SyncJobHeld)
-	_ = q.seed(t, store.SyncJobAnalyzing)
-	_ = q.seed(t, store.SyncJobMuxing)
-	_ = q.seed(t, store.SyncJobFailed)
+	held := q.seed(t, store.SyncJobHeld)
+	analyzing := q.seed(t, store.SyncJobAnalyzing)
+	muxing := q.seed(t, store.SyncJobMuxing)
+	failed := q.seed(t, store.SyncJobFailed)
 	automaticQueued := q.seedAutomatic(t, store.SyncJobQueued)
 	automaticReady := q.seedAutomatic(t, store.SyncJobReadyForReview)
 	gatedAutomaticQueued := q.seedOrigin(t, store.SyncJobQueued, true, true)
@@ -1433,6 +1540,22 @@ func TestMuxQueueAdvertisesOnlyServableActions(t *testing.T) {
 		}
 		if item.CanDismiss != (item.State == string(store.SyncJobFailed)) {
 			t.Errorf("%s can_dismiss = %v", item.State, item.CanDismiss)
+		}
+		wantCancel := store.CanTransitionSyncJob(
+			store.SyncJobStatus(item.State), store.SyncJobCancelled)
+		if item.CanCancel != wantCancel {
+			t.Errorf("%s (%d) can_cancel = %v, want %v (the table's move)",
+				item.State, item.ID, item.CanCancel, wantCancel)
+		}
+	}
+	for _, id := range []int64{manualQueued, held, automaticQueued} {
+		if !queueItemByID(t, q.mux, id).CanCancel {
+			t.Errorf("job %d can_cancel = false, want true (queued/held source)", id)
+		}
+	}
+	for _, id := range []int64{analyzing, muxing, failed} {
+		if queueItemByID(t, q.mux, id).CanCancel {
+			t.Errorf("job %d can_cancel = true, want false (no move to cancelled)", id)
 		}
 	}
 	if got := queueItemByID(t, q.mux, manualReady); !strings.Contains(got.StateReason, "Publish") {
@@ -1503,9 +1626,11 @@ func queueItemByID(t *testing.T, mux *http.ServeMux, id int64) queuePayloadItem 
 }
 
 // TestMuxQueueReviewRowCarriesTheHandOff is the read model of a parked review
-// row: can_hint/can_cancel exactly on needs_review, can_start still false there,
-// the anchor checkpoint, the hint count and newest shift, and the report's own
-// review reason. A ready_for_review row keeps its old shape.
+// row: can_hint is exactly needs_review, can_cancel is true here because review
+// is a cancel source (but false on a ready row, which has no move to cancelled),
+// can_start stays false there, and the row carries the anchor checkpoint, the
+// hint count and newest shift, and the report's own review reason. A
+// ready_for_review row keeps its old shape.
 func TestMuxQueueReviewRowCarriesTheHandOff(t *testing.T) {
 	q := newQueueFixture(t)
 	review := q.seed(t, store.SyncJobNeedsReview)
@@ -1876,6 +2001,84 @@ func TestPublishRouteTruthTable(t *testing.T) {
 	}
 	if rec := post(999999); rec.Code != http.StatusNotFound {
 		t.Errorf("publish of an unknown job = %d, want 404", rec.Code)
+	}
+}
+
+// TestPublishRefusesDuplicateTargetLanguage is #501 at Publish: the mirror
+// already carries the job's language, so the manual mux is refused before the
+// marker is written. Clearing the duplicate proves the normal 202 path is
+// untouched.
+func TestPublishRefusesDuplicateTargetLanguage(t *testing.T) {
+	q := newQueueFixture(t)
+	jobID := q.seed(t, store.SyncJobReadyForReview)
+	q.wireWorker(t)
+	setAudioLanguages(t, q.db.DB, q.libID, `["pl"]`)
+
+	post := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(jobID, 10)+"/publish", nil))
+		return recorder
+	}
+
+	rec := post()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate-language publish = %d %s, want 409", rec.Code, rec.Body)
+	}
+	for _, want := range []string{"duplicate_language", "Polish"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("duplicate-language publish body = %s, want %q", rec.Body, want)
+		}
+	}
+	if got := jobRecByID(q, jobID); got.PublishRequestedAt != "" {
+		t.Errorf("refused publish set publish_requested_at = %q", got.PublishRequestedAt)
+	}
+
+	setAudioLanguages(t, q.db.DB, q.libID, `["eng"]`)
+	if rec := post(); rec.Code != http.StatusAccepted {
+		t.Fatalf("publish after clearing the duplicate = %d %s, want 202", rec.Code, rec.Body)
+	}
+}
+
+// TestPublishRefusesMismatchedPair is #498 at Publish: the target row may have
+// changed since the job was created (or the job predates the create guard).
+// A mismatched pair answers 409 before the marker, so the mux is never
+// admitted; aligning the row again restores the ordinary 202 path.
+func TestPublishRefusesMismatchedPair(t *testing.T) {
+	q := newQueueFixture(t)
+	jobID := q.seed(t, store.SyncJobReadyForReview)
+	q.wireWorker(t)
+
+	retitle := func(title string, year int) {
+		t.Helper()
+		if _, err := q.db.DB.Exec(
+			`UPDATE arr_library_cache SET title = ?, year = ? WHERE id = ?`,
+			title, year, q.libID); err != nil {
+			t.Fatalf("retitle library %d: %v", q.libID, err)
+		}
+	}
+	post := func() *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		q.mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost,
+			"/api/sync/jobs/"+strconv.FormatInt(jobID, 10)+"/publish", nil))
+		return recorder
+	}
+
+	retitle("Shrek 2", 2004)
+	rec := post()
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched publish = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "different titles") {
+		t.Errorf("mismatched publish body = %s, want the different-titles sentence", rec.Body)
+	}
+	if got := jobRecByID(q, jobID); got.PublishRequestedAt != "" {
+		t.Errorf("refused publish set publish_requested_at = %q", got.PublishRequestedAt)
+	}
+
+	retitle("Fixture", 2020)
+	if rec := post(); rec.Code != http.StatusAccepted {
+		t.Fatalf("publish after aligning the pair = %d %s, want 202", rec.Code, rec.Body)
 	}
 }
 

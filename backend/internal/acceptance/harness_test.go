@@ -415,6 +415,7 @@ func (h *harness) vaultHook(t *testing.T) extract.VaultHook {
 				Codec:             track.Codec,
 				Channels:          track.Channels,
 				ChannelCount:      track.ChannelCount,
+				SourceFPS:         track.SourceFPS,
 				DurationMS:        track.Duration.Milliseconds(),
 				SourceReleaseName: job.Filename,
 			}

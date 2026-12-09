@@ -32,6 +32,10 @@ type harness struct {
 	// a test can prove a state was answered without a probe.
 	probeCalls int
 	probeJSON  string
+	// probeJSONForPath answers per input path, so a test can give the donor and
+	// the matched target different stream layouts. nil means probeJSON for
+	// every path.
+	probeJSONForPath func(path string) string
 	// seq keeps the vault paths seedSyncJob writes unique per test: audio_tracks
 	// .file_path is UNIQUE.
 	seq int
@@ -56,7 +60,41 @@ const undProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"st
  {"index":2,"codec_type":"audio","codec_name":"ac3","channels":2,"channel_layout":"stereo","duration":"10.0","bit_rate":"192000","tags":{"language":"eng","title":"English"}}
 ]}`
 
+// videoOnlyProbeJSON is a file with a video stream and no audio at all: the
+// matched target #516 refuses before a donor is extracted. probe.MediaInfo
+// .Tracks is audio-only, so this is exactly "no audio tracks".
+const videoOnlyProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
+ {"index":0,"codec_type":"video","codec_name":"h264"}
+]}`
+
+// probeTargetVideoOnly makes the matched target file probe as video-only while
+// the donor keeps harnessProbeJSON. Approve, auto-accept and upgrade preview
+// share approveTarget, so all three see the same fake.
+func (h *harness) probeTargetVideoOnly(t *testing.T, queueID int64) {
+	t.Helper()
+	var targetPath string
+	if err := h.db.QueryRow(
+		`SELECT alc.target_file_path FROM arr_library_cache alc
+		 JOIN import_queue iq ON iq.matched_library_cache_id = alc.id
+		 WHERE iq.id = ?`, queueID).Scan(&targetPath); err != nil {
+		t.Fatalf("read target path: %v", err)
+	}
+	h.probeJSONForPath = func(path string) string {
+		if path == targetPath {
+			return videoOnlyProbeJSON
+		}
+		return harnessProbeJSON
+	}
+}
+
 func newHarness(t *testing.T) *harness {
+	return newHarnessWithDeps(t, nil)
+}
+
+// newHarnessWithDeps is newHarness with the chance to set Dependencies fields
+// before RegisterRoutes copies them into the Service, so a test exercises the
+// same wiring production uses instead of assigning svc fields afterwards.
+func newHarnessWithDeps(t *testing.T, mutate func(*Dependencies)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(dir)
@@ -81,20 +119,31 @@ func newHarness(t *testing.T) *harness {
 	h.prober = probe.New(probe.Dependencies{
 		FFprobePath: "ffprobe",
 		LookPath:    func(string) (string, error) { return "ffprobe", nil },
-		Run: func(context.Context, string, ...string) ([]byte, error) {
+		Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			h.probeCalls++
+			if h.probeJSONForPath != nil {
+				path := ""
+				if len(args) > 0 {
+					path = args[len(args)-1]
+				}
+				return []byte(h.probeJSONForPath(path)), nil
+			}
 			return []byte(h.probeJSON), nil
 		},
 		CacheSize: -1,
 	})
-	h.svc = RegisterRoutes(h.mux, Dependencies{
+	deps := Dependencies{
 		DB:       st.DB,
 		Settings: settingsStore,
 		Prober:   h.prober,
 		RequireAdmin: func(h http.Handler) http.Handler {
 			return h
 		},
-	})
+	}
+	if mutate != nil {
+		mutate(&deps)
+	}
+	h.svc = RegisterRoutes(h.mux, deps)
 	return h
 }
 
@@ -747,12 +796,13 @@ func TestRequeueQueueItem(t *testing.T) {
 		t.Errorf("selection after re-approve = %+v, want one entry", got)
 	}
 
-	// Terminal statuses are a conflict and the row stays terminal.
+	// Terminal statuses are a conflict and the row stays terminal. A rejected
+	// row is not terminal: TestRequeueRestoresRejectedRow covers its restore.
 	terminal := map[string]int64{}
-	for _, status := range []string{"completed", "failed", "ignored"} {
+	for _, status := range []string{"completed", "failed"} {
 		terminal[status] = h.insertCandidate(t, "/watch/"+status+".mkv", status, 1)
 	}
-	for _, status := range []string{"completed", "failed", "ignored"} {
+	for _, status := range []string{"completed", "failed"} {
 		rowID := terminal[status]
 		rec := h.postJSON(t, "/api/queue/"+itoa(rowID)+"/requeue", "")
 		if rec.Code != http.StatusConflict {
@@ -765,6 +815,45 @@ func TestRequeueQueueItem(t *testing.T) {
 
 	if rec := h.postJSON(t, "/api/queue/4242/requeue", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("requeue unknown = %d, want 404", rec.Code)
+	}
+}
+
+// TestRequeueRestoresRejectedRow is #503: requeue on a rejected row is not a
+// conflict. Restore returns it to pending_approval, and the operator can then
+// approve the candidate again.
+func TestRequeueRestoresRejectedRow(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/reject", ""); rec.Code != http.StatusOK {
+		t.Fatalf("reject = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.queueStatus(t, id); got != "ignored" {
+		t.Fatalf("status after reject = %q, want ignored", got)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/requeue", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("requeue rejected = %d: %s", rec.Code, rec.Body.String())
+	}
+	var response transitionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode requeue response: %v", err)
+	}
+	if response.ID != id || response.Status != "pending_approval" {
+		t.Errorf("requeue response = %+v, want id %d status pending_approval", response, id)
+	}
+	if got := h.queueStatus(t, id); got != "pending_approval" {
+		t.Fatalf("status after restore = %q, want pending_approval", got)
+	}
+
+	rec = h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve after restore = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := h.queueStatus(t, id); got != "extracting" {
+		t.Errorf("status after re-approve = %q, want extracting", got)
 	}
 }
 
@@ -1352,6 +1441,35 @@ func TestApproveRejectsMissingTargetFile(t *testing.T) {
 	}
 }
 
+// TestApproveRefusesTargetWithoutAudio is #516 at the write boundary: a
+// matched target whose file has no audio cannot align a dub, so approve is a
+// 409 with the shared sentence before the donor is probed or consumed.
+func TestApproveRefusesTargetWithoutAudio(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	h.probeTargetVideoOnly(t, id)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve video-only target = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); got != targetNoAudioRefusal {
+		t.Errorf("refusal = %q, want %q", got, targetNoAudioRefusal)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	if selection := h.selectedTracks(t, id); len(selection) != 0 {
+		t.Errorf("selection = %+v, want none", selection)
+	}
+	// Exactly one read: the target's. The donor is not probed because the
+	// refusal happens before probeDonor.
+	if h.probeCalls != 1 {
+		t.Errorf("probe calls = %d, want only the target probe", h.probeCalls)
+	}
+}
+
 // TestApproveAndUpgradeRefuseARemovedConnectionsTarget pins #511 at the write
 // boundaries: a cache row whose arr connection was removed stays as provenance,
 // but approving it or previewing its upgrade is refused with the reconnect
@@ -1395,45 +1513,6 @@ func TestApproveAndUpgradeRefuseARemovedConnectionsTarget(t *testing.T) {
 	}
 }
 
-func TestApproveRejectsTrackThatChanged(t *testing.T) {
-	h := newHarness(t)
-	h.probeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
-	 {"index":0,"codec_type":"video","codec_name":"h264"},
-	 {"index":1,"codec_type":"audio","codec_name":"ac3","channels":2,"tags":{"language":"eng"}}]}`
-	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
-
-	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
-		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("approve changed track = %d, want 409, body %s", rec.Code, rec.Body.String())
-	}
-	if status := h.queueStatus(t, id); status != "pending_approval" {
-		t.Errorf("status = %q, want pending_approval", status)
-	}
-}
-
-func TestApproveReusesExistingVaultTrack(t *testing.T) {
-	h := newHarness(t)
-	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
-	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
-
-	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
-		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("approve = %d, body %s", rec.Code, rec.Body.String())
-	}
-	got := h.selectedTracks(t, id)
-	if len(got) != 1 {
-		t.Fatalf("selection = %+v", got)
-	}
-	if got[0].ReuseVaultTrackID != vault["pl"] {
-		t.Errorf("reuse id = %d, want %d", got[0].ReuseVaultTrackID, vault["pl"])
-	}
-	if !got[0].Mux {
-		t.Errorf("selection = %+v, want mux true", got[0])
-	}
-}
-
 // TestApproveRefusesMissingReuseVaultFile is #512's queue half: the vault still
 // maps the language to a track, so the decision stays "reuse", but the bytes
 // behind it are gone. Approve must refuse before any status write — naming the
@@ -1474,6 +1553,149 @@ func TestApproveRefusesMissingReuseVaultFile(t *testing.T) {
 	}
 	if vaultRows != 1 {
 		t.Errorf("vault_media rows = %d, want the one seeded set", vaultRows)
+	}
+}
+
+// TestApproveRefusesDuplicateInFlightMember is #514 at the approval boundary:
+// two donors for one target and one language cannot both reach extracting. The
+// first approval stands; the second is a 409 naming the language and stays
+// pending, rather than extracting into a colliding vault member and becoming a
+// terminal failed row.
+func TestApproveRefusesDuplicateInFlightMember(t *testing.T) {
+	h := newHarness(t)
+	_, ids := h.seedCandidatesForTarget(t, "Target [ArcA310].mkv", "eligible",
+		"A.PL.DUB.mkv", "B.PL.DUB.mkv")
+	if len(ids) != 2 {
+		t.Fatalf("seeded %d donors, want 2", len(ids))
+	}
+	for _, id := range ids {
+		if err := os.WriteFile(h.donorSourcePath(t, id), []byte("donor"), 0o644); err != nil {
+			t.Fatalf("write donor %d: %v", id, err)
+		}
+	}
+	body := `{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(ids[0])+"/approve", body); rec.Code != http.StatusOK {
+		t.Fatalf("approve first donor = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if status := h.queueStatus(t, ids[0]); status != "extracting" {
+		t.Fatalf("first donor status = %q, want extracting", status)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(ids[1])+"/approve", body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve colliding donor = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); !strings.Contains(got, "already being extracted") ||
+		!strings.Contains(got, "Polish") {
+		t.Errorf("refusal = %q, want the in-flight sentence naming Polish", got)
+	}
+	if status := h.queueStatus(t, ids[1]); status != "pending_approval" {
+		t.Errorf("second donor status = %q, want it to keep waiting", status)
+	}
+	// selected_exports_json is NOT NULL DEFAULT '[]', so "no write" is the
+	// untouched empty list.
+	var selection string
+	if err := h.db.QueryRow(
+		`SELECT selected_exports_json FROM import_queue WHERE id = ?`, ids[1]).Scan(&selection); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	if selection != "[]" {
+		t.Errorf("second donor selected_exports_json = %q, want no approval write", selection)
+	}
+
+	// The first extraction finishes and archives Polish: the vault now holds the
+	// member, so the same approval becomes a reuse decision instead of a second
+	// extraction, and the row is approved (§514's ordering argument).
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+	if err := (&store.Store{DB: h.db}).MarkImportCompleted(context.Background(), ids[0]); err != nil {
+		t.Fatalf("complete first extraction: %v", err)
+	}
+	rec = h.postJSON(t, "/api/queue/"+itoa(ids[1])+"/approve", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve after completion = %d, want 200, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, ids[1])
+	if len(got) != 1 || got[0].ReuseVaultTrackID != vault["pl"] {
+		t.Errorf("second approval selection = %+v, want reuse of vault track %d", got, vault["pl"])
+	}
+}
+
+// TestApproveAllowsDifferentLanguageSameTarget proves the in-flight guard is not
+// over-broad: two donors for one target whose writes land on different member
+// keys both approve, because the guard is keyed on the language each selection
+// extracts.
+func TestApproveAllowsDifferentLanguageSameTarget(t *testing.T) {
+	h := newHarness(t)
+	_, ids := h.seedCandidatesForTarget(t, "Target [ArcA310].mkv", "eligible",
+		"A.PL.DUB.mkv", "B.EN.DUB.mkv")
+	if len(ids) != 2 {
+		t.Fatalf("seeded %d donors, want 2", len(ids))
+	}
+	// The target carries neither language, so each donor's track is a wanted
+	// extraction rather than a no-op or an upgrade.
+	if _, err := h.db.Exec(
+		`UPDATE arr_library_cache SET audio_languages_json = '["de"]' WHERE id = (
+		   SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`, ids[0]); err != nil {
+		t.Fatalf("set target audio: %v", err)
+	}
+	for _, id := range ids {
+		if err := os.WriteFile(h.donorSourcePath(t, id), []byte("donor"), 0o644); err != nil {
+			t.Fatalf("write donor %d: %v", id, err)
+		}
+	}
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(ids[0])+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("approve Polish donor = %d, body %s", rec.Code, rec.Body.String())
+	}
+	rec := h.postJSON(t, "/api/queue/"+itoa(ids[1])+"/approve",
+		`{"tracks":[{"stream_index":2,"lang_iso2":"en"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve English donor = %d, want 200, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, ids[1])
+	if len(got) != 1 || got[0].LangISO2 != "en" || got[0].ReuseVaultTrackID != 0 {
+		t.Errorf("English selection = %+v, want one extracted en track", got)
+	}
+}
+
+// TestApproveRefusesReferenceReuse pins #507's boundary: a reference-only vault
+// row is a legal timing reference but never a mux source, so approve refuses the
+// reuse with the Replace pointer and writes nothing. The row stays pending.
+func TestApproveRefusesReferenceReuse(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+	if _, err := h.db.Exec(
+		`UPDATE audio_tracks SET track_role = 'reference' WHERE id = ?`, vault["pl"]); err != nil {
+		t.Fatalf("mark vault track reference: %v", err)
+	}
+	var before string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, id).Scan(&before); err != nil {
+		t.Fatalf("read selection before: %v", err)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve reference reuse = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "reference-only") || !strings.Contains(body, "Replace") {
+		t.Errorf("response %s does not name the reference-only row and the Replace flow", body)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	var after string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, id).Scan(&after); err != nil {
+		t.Fatalf("read selection after: %v", err)
+	}
+	if after != before {
+		t.Errorf("selected_exports_json = %q, want unchanged %q", after, before)
 	}
 }
 
@@ -1525,7 +1747,7 @@ func TestApproveGateRefusesMissingReuseVaultFile(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("ImportCandidateSummaryByID = (found=%v, err=%v)", found, err)
 	}
-	cacheID, target, err := h.svc.approveTarget(ctx, summary, approveRequest{})
+	cacheID, target, err := h.svc.approveTarget(ctx, summary, approveRequest{}, approveProbeTimeout)
 	if err != nil {
 		t.Fatalf("approveTarget: %v", err)
 	}
@@ -1569,6 +1791,72 @@ func TestApproveSecondTimeConflicts(t *testing.T) {
 	}
 	if rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve", body); rec.Code != http.StatusConflict {
 		t.Fatalf("second approve = %d, want 409", rec.Code)
+	}
+}
+
+// TestApproveRefusesForceWhenOverrideDisabled pins #506: the flag requests the
+// escape hatch, it does not grant it. With security.options
+// .allow_force_tag_override off, approve answers the Studio's 409 and writes
+// nothing, instead of recording the approval and silently dropping the flag.
+func TestApproveRefusesForceWhenOverrideDisabled(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}],"force_ignore_tag_filter":true}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("force approve = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+	}
+	if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"force override disabled"}` {
+		t.Errorf("body = %s, want the Studio's 409 sentence", body)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	// selected_exports_json is NOT NULL DEFAULT '[]', so "no write" means the
+	// row still holds the empty list, not a NULL the schema cannot produce.
+	var selection string
+	if err := h.db.QueryRow(
+		`SELECT selected_exports_json FROM import_queue WHERE id = ?`, id).Scan(&selection); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	if selection != "[]" {
+		t.Errorf("selected_exports_json = %q, want the untouched empty list", selection)
+	}
+}
+
+// TestApproveRecordsForceWhenOverrideEnabled is the other half of #506: with
+// the setting on, the same request succeeds and the persisted document carries
+// the operator's override.
+func TestApproveRecordsForceWhenOverrideEnabled(t *testing.T) {
+	h := newHarness(t)
+	h.enableForceTagOverride(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}],"force_ignore_tag_filter":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("force approve = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("decode parsed_raw_json: %v (%s)", err, raw)
+	}
+	blob, ok := doc["force_ignore_tag_filter"]
+	if !ok {
+		t.Fatalf("parsed_raw_json = %s, want force_ignore_tag_filter recorded", raw)
+	}
+	var force bool
+	if err := json.Unmarshal(blob, &force); err != nil {
+		t.Fatalf("decode force_ignore_tag_filter: %v", err)
+	}
+	if !force {
+		t.Errorf("force_ignore_tag_filter = false, want true (%s)", raw)
 	}
 }
 

@@ -183,6 +183,52 @@ func TestSummaryExposesImportProgress(t *testing.T) {
 	}
 }
 
+// TestSummaryCarriesCreatedAt pins #497's row fact: the summary reports when the
+// row entered the queue, because ADR-0026's boundary compares it with the
+// settings row's write. A NULL created_at reads empty rather than as now.
+func TestSummaryCarriesCreatedAt(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+
+	if _, err := s.RecordImportCandidate(ctx, "/w/donor.mkv", "donor.mkv", 10); err != nil {
+		t.Fatalf("RecordImportCandidate: %v", err)
+	}
+	var id int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM import_queue WHERE source_file_path = '/w/donor.mkv'`).Scan(&id); err != nil {
+		t.Fatalf("read id: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET created_at = '2000-01-01 00:00:00' WHERE id = ?`, id); err != nil {
+		t.Fatalf("seed created_at: %v", err)
+	}
+
+	summary, ok, err := s.ImportCandidateSummaryByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("ImportCandidateSummaryByID = (ok=%v, err=%v)", ok, err)
+	}
+	if summary.CreatedAt != "2000-01-01 00:00:00" {
+		t.Errorf("CreatedAt = %q, want the stored timestamp", summary.CreatedAt)
+	}
+
+	// COALESCE keeps a NULL a real absence, not an invented time.
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET created_at = NULL WHERE id = ?`, id); err != nil {
+		t.Fatalf("null created_at: %v", err)
+	}
+	summary, ok, err = s.ImportCandidateSummaryByID(ctx, id)
+	if err != nil || !ok {
+		t.Fatalf("ImportCandidateSummaryByID after NULL = (ok=%v, err=%v)", ok, err)
+	}
+	if summary.CreatedAt != "" {
+		t.Errorf("CreatedAt = %q, want empty for a NULL column", summary.CreatedAt)
+	}
+}
+
 // TestImportCandidateMatchTargetIgnoresLegacyDonorGateVerdict pins approve's
 // pairing source: the donor path stored on the row must never become the target.
 func TestImportCandidateMatchTargetIgnoresLegacyDonorGateVerdict(t *testing.T) {

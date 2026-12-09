@@ -133,6 +133,7 @@ const (
 type VaultItem struct {
 	ID                int64  `json:"id"`
 	Title             string `json:"title"`
+	Year              int    `json:"year"`
 	MediaType         string `json:"media_type"`
 	SeasonNumber      *int   `json:"season_number"`
 	EpisodeNumber     *int   `json:"episode_number"`
@@ -272,6 +273,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		resp.Items = append(resp.Items, VaultItem{
 			ID:                row.ID,
 			Title:             row.Title,
+			Year:              row.Year,
 			MediaType:         row.MediaType,
 			SeasonNumber:      row.SeasonNumber,
 			EpisodeNumber:     row.EpisodeNumber,

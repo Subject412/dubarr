@@ -41,6 +41,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/dsp/mfcc"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
+	"github.com/Subject412/dubarr/backend/internal/httpsec"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/reflang"
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -222,7 +223,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
 	mux.Handle("GET /api/sync/jobs/{id}/hints", admin(svc.handleHints))
 	mux.Handle("POST /api/sync/jobs/{id}/cancel", admin(svc.handleCancel))
-	mux.Handle("GET /api/sync/jobs/{id}/preview", admin(svc.handlePreview))
+	// The preview manifest is a state-changing GET (it queues an encode), so a
+	// cross-site browser caller is refused before auth runs (#489).
+	mux.Handle("GET /api/sync/jobs/{id}/preview", httpsec.SameOriginOnly(admin(svc.handlePreview)))
 	mux.Handle("POST /api/sync/jobs/{id}/preview/scene", admin(svc.handlePreviewScene))
 	mux.Handle("GET /api/sync/jobs/{id}/preview/{scene}/{file}", admin(svc.handlePreviewMedia))
 	mux.Handle("GET /api/history/extractions", admin(svc.handleExtractionHistory))

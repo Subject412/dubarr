@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +27,22 @@ func fakeProber(found map[string]string, versions map[string]string) *Service {
 	}
 	version := func(_ context.Context, _ string, path string) (string, error) {
 		return versions[path], nil
+	}
+	return New(Dependencies{LookPath: lookPath, VersionCommand: version})
+}
+
+// countingProber is fakeProber with a probe counter, so the cache and
+// single-flight tests can assert how often the expensive version probe ran
+// instead of inferring it from latency. delay widens the probe window when a
+// test needs concurrent requests to overlap on a cold cache.
+func countingProber(calls *atomic.Int64, delay time.Duration) *Service {
+	lookPath := func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	version := func(_ context.Context, _ string, path string) (string, error) {
+		calls.Add(1)
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		return path + " version 1.2.3", nil
 	}
 	return New(Dependencies{LookPath: lookPath, VersionCommand: version})
 }
@@ -174,6 +193,10 @@ func TestHealthDetectsRealHostTools(t *testing.T) {
 	const attempts = 2
 	var tools map[string]toolBody
 	for attempt := 1; attempt <= attempts; attempt++ {
+		// The probe result is cached; drop it so a retry really re-probes.
+		svc.mu.Lock()
+		svc.cachedTools, svc.cachedAt = nil, time.Time{}
+		svc.mu.Unlock()
 		tools = probe()
 		complete := true
 		for name := range onPath {
@@ -275,6 +298,93 @@ func TestHealthDoesNotHangOnHungTool(t *testing.T) {
 		if tool["available"] != true || tool["version"] != "1.2.3" {
 			t.Errorf("%s = %v, want available with version 1.2.3", name, tool)
 		}
+	}
+}
+
+// TestProbeToolsCachesWithinTTL pins the cache contract: the first request
+// probes every tool once, a second request inside the TTL probes nothing and
+// still reports the same tool payload.
+func TestProbeToolsCachesWithinTTL(t *testing.T) {
+	var calls atomic.Int64
+	svc := countingProber(&calls, 0)
+	wantProbes := int64(len(svc.tools))
+
+	code, body, raw := getHealth(t, svc)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", code, raw)
+	}
+	if got := calls.Load(); got != wantProbes {
+		t.Fatalf("first request probes = %d, want %d", got, wantProbes)
+	}
+
+	_, body2, raw2 := getHealth(t, svc)
+	if got := calls.Load(); got != wantProbes {
+		t.Errorf("cache hit re-probed: probes = %d, want %d", got, wantProbes)
+	}
+	if !reflect.DeepEqual(body["tools"], body2["tools"]) {
+		t.Errorf("cached tools changed: %v then %v (second body %s)", body["tools"], body2["tools"], raw2)
+	}
+}
+
+// TestProbeToolsSingleFlight asserts that N concurrent requests against a cold
+// cache invoke the probe once per tool, not once per request: every other
+// caller must block on the mutex and then read the refreshed cache.
+func TestProbeToolsSingleFlight(t *testing.T) {
+	var calls atomic.Int64
+	svc := countingProber(&calls, 20*time.Millisecond)
+	wantProbes := int64(len(svc.tools))
+
+	const requests = 10
+	codes := make([]int, requests)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			mux := http.NewServeMux()
+			svc.RegisterRoutes(mux)
+			<-start
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+			codes[i] = rec.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("request %d status = %d, want 200", i, code)
+		}
+	}
+	if got := calls.Load(); got != wantProbes {
+		t.Errorf("probes = %d, want %d (one per tool across %d concurrent requests)", got, wantProbes, requests)
+	}
+}
+
+// TestProbeToolsRefreshesAfterTTL proves the cache actually expires: after the
+// TTL the next request pays the probe cost again.
+func TestProbeToolsRefreshesAfterTTL(t *testing.T) {
+	var calls atomic.Int64
+	svc := countingProber(&calls, 0)
+	svc.toolsTTL = 20 * time.Millisecond
+	perProbe := int64(len(svc.tools))
+
+	getHealth(t, svc)
+	if got := calls.Load(); got != perProbe {
+		t.Fatalf("first request probes = %d, want %d", got, perProbe)
+	}
+
+	getHealth(t, svc)
+	if got := calls.Load(); got != perProbe {
+		t.Fatalf("request inside TTL re-probed: probes = %d, want %d", got, perProbe)
+	}
+
+	time.Sleep(2*svc.toolsTTL + 20*time.Millisecond)
+	getHealth(t, svc)
+	if got := calls.Load(); got != 2*perProbe {
+		t.Errorf("probes after TTL = %d, want %d", got, 2*perProbe)
 	}
 }
 

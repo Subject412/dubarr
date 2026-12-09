@@ -842,9 +842,10 @@ export function useSubmitHint(): UseMutationResult<
 }
 
 /**
- * Dismisses a job in review (`needs_review → cancelled`). This is not the
- * failed-row acknowledgement: it withdraws a live job, so the queue and the
- * job detail are both re-read.
+ * Cancels a queued, held or review job (`→ cancelled`). On a review row the
+ * menu calls it Dismiss; the queued and held rows offer the same route as
+ * Cancel. This is not the failed-row acknowledgement: it withdraws a live job,
+ * so the queue and the job detail are both re-read.
  */
 export function useCancelSyncJob(): UseMutationResult<
   { id: number; state: string },

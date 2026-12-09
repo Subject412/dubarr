@@ -466,7 +466,7 @@ func referenceCompressExpectedAfter(cfg namingConfig, row store.VaultTrackPlanRo
 	}
 	current := filepath.Clean(row.FilePath)
 	expected = filepath.Clean(expected)
-	if expected == current || filepath.Dir(expected) != filepath.Dir(current) {
+	if expected == current || !vaultpath.SameDirectory(expected, current) {
 		return ""
 	}
 	return expected
@@ -778,7 +778,7 @@ func checkReferenceCompressTarget(cfg namingConfig, cand referenceCompressCandid
 	if !contained || dest == "" {
 		return nil
 	}
-	if filepath.Dir(dest) != filepath.Dir(cand.Path) {
+	if !vaultpath.SameDirectory(dest, cand.Path) {
 		return nil
 	}
 	if _, err := os.Lstat(dest); err == nil {
@@ -808,7 +808,7 @@ func (s *Service) expectedPathAfterCompression(ctx context.Context, cfg namingCo
 	}
 	current := filepath.Clean(row.FilePath)
 	expected = filepath.Clean(expected)
-	if expected == current || filepath.Dir(expected) != filepath.Dir(current) {
+	if expected == current || !vaultpath.SameDirectory(expected, current) {
 		return "", nil
 	}
 	return expected, nil

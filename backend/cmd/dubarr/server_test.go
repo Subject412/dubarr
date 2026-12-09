@@ -88,6 +88,38 @@ func TestEmbeddedSPAServesIndexAndFallsBack(t *testing.T) {
 	}
 }
 
+func TestSecurityHeadersOnSPAAndAPI(t *testing.T) {
+	srv := newTestServer(t)
+	h := srv.Handler()
+
+	for _, p := range []string{"/", "/api/health"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, rec.Code)
+		}
+		for name, want := range map[string]string{
+			"X-Content-Type-Options": "nosniff",
+			"X-Frame-Options":        "DENY",
+			"Referrer-Policy":        "no-referrer",
+		} {
+			if got := rec.Header().Get(name); got != want {
+				t.Errorf("GET %s: %s = %q, want %q", p, name, got, want)
+			}
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self' 'sha256-") {
+			t.Errorf("GET %s: CSP = %q, want a pinned inline-script hash", p, csp)
+		}
+		if strings.Contains(csp, "'unsafe-inline'") {
+			t.Errorf("GET %s: CSP allows 'unsafe-inline': %q", p, csp)
+		}
+		if got := rec.Header().Get("Permissions-Policy"); !strings.HasPrefix(got, "camera=()") {
+			t.Errorf("GET %s: Permissions-Policy = %q, want camera=() first", p, got)
+		}
+	}
+}
+
 func TestFullRouteFlow(t *testing.T) {
 	srv := newTestServer(t)
 	ctx, cancel := context.WithCancel(context.Background())

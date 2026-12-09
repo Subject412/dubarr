@@ -33,6 +33,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/extract"
 	"github.com/Subject412/dubarr/backend/internal/gate"
 	"github.com/Subject412/dubarr/backend/internal/health"
+	"github.com/Subject412/dubarr/backend/internal/httpsec"
 	"github.com/Subject412/dubarr/backend/internal/library"
 	"github.com/Subject412/dubarr/backend/internal/logs"
 	"github.com/Subject412/dubarr/backend/internal/mux"
@@ -344,6 +345,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 		SessionTTL:       sessionTTL,
 		KeyringAvailable: sec.KeyringAvailable,
 		KeySourceChanged: sec.KeySourceChanged,
+		Logger:           logger.Logger(),
 	})
 
 	api.RegisterRoutes(mux, api.Dependencies{
@@ -552,7 +554,7 @@ func newServerWithSecrets(cfg Config, secOpts secrets.Options) (*server, error) 
 	}
 	s.http = &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           mux,
+		Handler:           httpsec.SecurityHeaders(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
@@ -1788,8 +1790,9 @@ func defaultWatchOptions() settings.WatchOptions {
 	return opts
 }
 
-// Handler exposes the wired mux (used by tests and embed checks).
-func (s *server) Handler() http.Handler { return s.mux }
+// Handler exposes the server's handler — the root mux behind the security
+// header middleware — so tests exercise the same chain the listener serves.
+func (s *server) Handler() http.Handler { return s.http.Handler }
 
 // Close stops the HTTP server, the watch loop and releases the database handle.
 // It is safe to call more than once.

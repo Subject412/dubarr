@@ -1715,14 +1715,16 @@ describe('audio transcode rules', () => {
     const options = (label: string) =>
       Array.from((screen.getByLabelText(label) as HTMLSelectElement).options, (option) => option.value)
 
-    // 2.1 is never an output choice; 4 channel audio is named quad.
+    // 2.1 is offered for codecs that accept it (FLAC here); 4 channel audio is
+    // named quad.
+    expect(options('Rule 1 output layout')).toContain('2.1')
     expect(options('Rule 1 output layout')).toContain('quad')
-    expect(options('Rule 1 output layout')).not.toContain('2.1')
 
-    // Switching to Opus drops the 4.0 layout it cannot encode, but keeps the
-    // channel count the operator chose.
+    // Switching to Opus drops the 4.0/2.1 layouts it cannot encode, but keeps
+    // the channel count the operator chose.
     await user.selectOptions(screen.getByLabelText('Rule 1 output codec'), 'opus')
     expect(options('Rule 1 output layout')).not.toContain('4.0')
+    expect(options('Rule 1 output layout')).not.toContain('2.1')
     expect(options('Rule 1 output layout')).toContain('quad')
 
     await user.click(screen.getByLabelText('Save Audio transcoding'))

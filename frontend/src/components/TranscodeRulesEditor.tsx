@@ -41,7 +41,7 @@ const LAYOUTS = [
  * accept the wider set, so the `then` list is chosen per codec.
  */
 const OPUS_LAYOUTS = ['mono', 'stereo', '3.0', 'quad', '5.0', '5.1', '6.1', '7.1']
-const THEN_LAYOUTS = ['mono', 'stereo', '3.0', 'quad', '4.0', '5.0', '5.1', '6.1', '7.1']
+const THEN_LAYOUTS = ['mono', 'stereo', '2.1', '3.0', 'quad', '4.0', '5.0', '5.1', '6.1', '7.1']
 
 /** thenLayouts are the output layouts the selected codec can encode. */
 function thenLayouts(codec: TranscodeCodec | undefined): string[] {
@@ -100,7 +100,7 @@ function pruneActions(
   }
   // Keep any previously chosen channels/layout/sample rate only when they
   // still make sense; a layout the new codec cannot encode is dropped rather
-  // than saved for validateRule to refuse (2.1 anywhere, or 4.0 under libopus).
+  // than saved for validateRule to refuse (2.1 or 4.0 under libopus).
   next.channels = prev.channels
   const layouts = thenLayouts(codec)
   next.channel_layout =

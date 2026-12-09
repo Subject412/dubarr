@@ -18,7 +18,7 @@ import {
   type WatchFileTrack,
 } from '../lib/api'
 import { cn } from '../lib/cn'
-import { elapsedLabel } from '../lib/library'
+import { arrSettingsHref as arrKindSettingsHref, elapsedLabel } from '../lib/library'
 import { setStateLabel } from '../lib/vault'
 import {
   queryKeys,
@@ -77,18 +77,21 @@ function extractionStageLabel(stage?: string): string {
   return (stage && stageLabel[stage]) || 'Starting'
 }
 
-type DonorGroup = 'processing' | 'waiting' | 'failed'
+type DonorGroup = 'processing' | 'waiting' | 'failed' | 'rejected'
 
 /**
  * Which section a row belongs to (#335). Processing is the queue's own work in
  * flight — an extracting row and the completed row still inside the server's
- * grace window. Failed is work that needs an acknowledgement; everything else,
- * including a file the scanner has not recorded, is waiting on the operator.
+ * grace window. Failed is work that needs an acknowledgement; a rejected row is
+ * still restorable while its file is on disk, so it gets its own section rather
+ * than reading as ordinary waiting work. Everything else, including a file the
+ * scanner has not recorded, is waiting on the operator.
  */
 function groupOf(file: WatchFile): DonorGroup {
   const status = file.candidate?.status
   if (status === 'extracting' || status === 'completed') return 'processing'
   if (status === 'failed') return 'failed'
+  if (status === 'ignored') return 'rejected'
   return 'waiting'
 }
 
@@ -153,11 +156,15 @@ function identifyAvailable(candidate: WatchFileCandidate | null): boolean {
   return true
 }
 
-/** The settings card the "Fix connection" link opens. */
-function arrSettingsHref(candidate: WatchFileCandidate | null): string {
-  return candidate?.arr_kind === 'sonarr'
-    ? '/settings?section=arr.sonarr'
-    : '/settings?section=arr.radarr'
+/**
+ * Where the "Fix connection(s)" link goes: the one product card for a known
+ * kind, and the settings page itself when the row names neither. Both-failed and
+ * not-configured rows render both cards, so they must not land on Radarr's.
+ */
+function arrFixHref(candidate: WatchFileCandidate | null): string {
+  const kind = candidate?.arr_kind
+  if (kind === 'radarr' || kind === 'sonarr') return arrKindSettingsHref(kind)
+  return '/settings'
 }
 
 /**
@@ -252,6 +259,14 @@ function showsRequeue(status: string): boolean {
   return status === 'extracting'
 }
 
+/**
+ * A rejected row is recoverable: Restore puts it back into `pending_approval`
+ * through the same requeue route, and the next listing offers review again.
+ */
+function showsRestore(status: string): boolean {
+  return status === 'ignored'
+}
+
 /** Per-track verdict labels, keyed by the server's closed reason vocabulary. */
 const trackReasonLabel: Record<string, string> = {
   wanted_target_and_vault: 'Wanted · target and vault need it',
@@ -334,15 +349,27 @@ function fileTagged(track: WatchFileTrack): boolean {
 /**
  * The way out of a row whose donor policy admits no concrete language: without
  * it the picker has no option to offer, and a read-only row would show only
- * "Change language", which cannot resolve the policy.
+ * "Change language", which cannot resolve the policy. Two causes read
+ * differently: an empty policy is a configuration gap, while a non-empty one
+ * that resolves to nothing (`org` with no original language) already admits
+ * every language it can — only a title with a usable language will.
  */
-function EmptyPolicyHint({ streamIndex }: { streamIndex: number }) {
+function EmptyPolicyHint({
+  streamIndex,
+  configured,
+}: {
+  streamIndex: number
+  /** Whether `donor_languages` itself is non-empty. */
+  configured: boolean
+}) {
   return (
     <p
       data-testid={`track-language-policy-${streamIndex}`}
       className="max-w-48 text-[11px] text-zinc-400"
     >
-      No donor languages are configured.{' '}
+      {configured
+        ? 'The donor-language policy admits no language for this title.'
+        : 'No donor languages are configured.'}{' '}
       <Link
         to="/settings?section=languages.policy"
         className="underline underline-offset-2 hover:text-zinc-300"
@@ -364,6 +391,7 @@ function TrackLanguageCell({
   assignment,
   onAssign,
   allowedCodes,
+  policyConfigured,
   invalidLanguage,
 }: {
   track: WatchFileTrack
@@ -371,6 +399,8 @@ function TrackLanguageCell({
   onAssign: (streamIndex: number, language: string) => void
   /** The codes the donor policy admits; undefined leaves the vocabulary whole. */
   allowedCodes?: string[]
+  /** Whether `donor_languages` is non-empty, so the empty hint says which cause it is. */
+  policyConfigured: boolean
   /** The refused code, when this assignment is outside `donor_languages`. */
   invalidLanguage?: string
 }) {
@@ -427,7 +457,12 @@ function TrackLanguageCell({
             Change language
           </Button>
         )}
-        {policyEmpty && <EmptyPolicyHint streamIndex={track.stream_index} />}
+        {policyEmpty && (
+          <EmptyPolicyHint
+            streamIndex={track.stream_index}
+            configured={policyConfigured}
+          />
+        )}
       </div>
     )
   }
@@ -464,7 +499,12 @@ function TrackLanguageCell({
           </Link>
         </p>
       )}
-      {policyEmpty && <EmptyPolicyHint streamIndex={track.stream_index} />}
+      {policyEmpty && (
+        <EmptyPolicyHint
+          streamIndex={track.stream_index}
+          configured={policyConfigured}
+        />
+      )}
     </div>
   )
 }
@@ -483,6 +523,7 @@ function TrackTable({
   onAssign,
   onUpgrade,
   allowedCodes,
+  policyConfigured,
   invalidLanguages,
 }: {
   /** The queue row the preview route names; the descriptor acts on this row. */
@@ -496,6 +537,8 @@ function TrackTable({
   onUpgrade?: (track: WatchFileTrack) => void
   /** The admitted donor-policy codes; undefined leaves the picker unfiltered. */
   allowedCodes?: string[]
+  /** Whether `donor_languages` is non-empty, forwarded to each language cell. */
+  policyConfigured: boolean
   /** The refused language per stream index, so the cell renders its field error. */
   invalidLanguages?: Record<number, string>
 }) {
@@ -540,6 +583,7 @@ function TrackTable({
                       assignment={assignments[track.stream_index]}
                       onAssign={onAssign}
                       allowedCodes={allowedCodes}
+                      policyConfigured={policyConfigured}
                       invalidLanguage={invalidLanguages?.[track.stream_index]}
                     />
                   </td>
@@ -1103,6 +1147,9 @@ function DonorRow({
   }
   const missingLanguage = languageInfo.some((info) => info.gap)
   const allowedCodes = admitted ? Array.from(admitted) : undefined
+  // Whether the policy itself chose anything, which is what tells the empty
+  // picker's two sentences apart; an absent policy is not a configured one.
+  const policyConfigured = (donorLanguages?.length ?? 0) > 0
   const blockReason =
     candidate === null
       ? null
@@ -1372,6 +1419,15 @@ function DonorRow({
       onSelect: requeue,
     })
   }
+  if (candidate && showsRestore(candidate.status)) {
+    menuItems.push({
+      id: 'restore',
+      label: requeueing ? 'Restoring…' : 'Restore to review',
+      disabled: busy,
+      title: 'Return this rejected donor to the approval queue.',
+      onSelect: requeue,
+    })
+  }
 
   return (
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
@@ -1430,10 +1486,10 @@ function DonorRow({
                 </Button>
               ) : (
                 <Link
-                  to={arrSettingsHref(candidate)}
+                  to={arrFixHref(candidate)}
                   className="inline-flex items-center justify-center gap-2 rounded-lg border border-ink-600 bg-ink-700 px-3 py-1.5 text-sm font-medium text-zinc-100 transition-colors hover:bg-ink-600"
                 >
-                  Fix connection
+                  {candidate.arr_kind ? 'Fix connection' : 'Fix connections'}
                 </Link>
               )
             )}
@@ -1549,6 +1605,7 @@ function DonorRow({
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}
             allowedCodes={allowedCodes}
+            policyConfigured={policyConfigured}
             invalidLanguages={invalidLanguages}
           />
         )}
@@ -1833,6 +1890,7 @@ function DonorRow({
                     assignment={assignments[track.stream_index]}
                     onAssign={onAssign}
                     allowedCodes={allowedCodes}
+                    policyConfigured={policyConfigured}
                     invalidLanguage={invalidLanguages[track.stream_index]}
                   />
                 ))}
@@ -1845,7 +1903,7 @@ function DonorRow({
           <ConfirmDialog
             open={confirmReject}
             title="Reject this donor?"
-            description="The row leaves the queue as rejected; the file stays in the Watch Folder."
+            description="The row leaves the queue as rejected; the file stays in the Watch Folder. You can restore it later from the Rejected section."
             confirmLabel="Reject donor"
             busy={rejecting}
             onCancel={() => setConfirmReject(false)}
@@ -1940,20 +1998,22 @@ function DonorsPageContent() {
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
   const items = files.data?.items ?? []
-  // Three sections in the order the operator can act on them (#335): the
-  // queue's own work first, then the decisions waiting for a person, then the
-  // failures that stay until acknowledged.
+  // Four sections in the order the operator can act on them (#335): the queue's
+  // own work first, then the decisions waiting for a person, then failures that
+  // stay until acknowledged, and last the rejected rows that can be restored.
   const processingFiles = items.filter((file) => groupOf(file) === 'processing')
   const waitingFiles = items.filter((file) => groupOf(file) === 'waiting')
   const failedFiles = items.filter((file) => groupOf(file) === 'failed')
+  const rejectedFiles = items.filter((file) => groupOf(file) === 'rejected')
   const groups: Array<{ key: DonorGroup; heading: string; files: WatchFile[] }> = [
     { key: 'processing', heading: 'Processing', files: processingFiles },
     { key: 'waiting', heading: 'Waiting', files: waitingFiles },
     { key: 'failed', heading: 'Failed', files: failedFiles },
+    { key: 'rejected', heading: 'Rejected', files: rejectedFiles },
   ]
   const statusLabel = `${waitingFiles.length} waiting · ${processingFiles.length} processing${
     failedFiles.length > 0 ? ` · ${failedFiles.length} failed` : ''
-  }`
+  }${rejectedFiles.length > 0 ? ` · ${rejectedFiles.length} rejected` : ''}`
   // The Refresh button is the operator's: a background invalidation refetches
   // the listing behind it, but only a click owns its disabled state and label.
   const [refreshing, setRefreshing] = useState(false)

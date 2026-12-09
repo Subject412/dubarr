@@ -409,10 +409,10 @@ export type WatchFileCandidate = {
   state: DonorState
   state_reason: string
   /**
-   * How the media manager stood when the server read this row: `reachable` |
-   * `unchecked` | `not_configured` | `connection_failed` | `unknown`. Present
-   * only on a `not_identified` row; absent means "not diagnosed". It is a
-   * read-time diagnostic, not a donor state.
+   * The last recorded arr sync check for this row (may be stale until the next
+   * poll): `reachable` | `unchecked` | `not_configured` | `connection_failed` |
+   * `unknown`. Present only on a `not_identified` row; absent means "not
+   * diagnosed". It is a read-time diagnostic, not a donor state.
    */
   arr_status?: 'reachable' | 'unchecked' | 'not_configured' | 'connection_failed' | 'unknown'
   /** The one instance the sentence and the settings link are about; empty when both or neither apply. */
@@ -2519,8 +2519,10 @@ export const api = {
   /**
    * Withdraws an approved extraction before it finishes: `extracting` returns
    * to `pending_approval`, and the server clears `auto_accepted` so an
-   * auto-accepted donor comes back to the operator's review. The match evidence
-   * survives — it describes the match, not the approval.
+   * auto-accepted donor comes back to the operator's review. The same route is
+   * the restore path for a rejected row: `ignored` returns to
+   * `pending_approval`. The match evidence survives — it describes the match,
+   * not the approval.
    */
   requeueQueueItem: (id: number) =>
     request<QueueTransition>(`/api/queue/${id}/requeue`, { method: 'POST' }),

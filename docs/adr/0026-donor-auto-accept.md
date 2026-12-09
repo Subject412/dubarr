@@ -141,3 +141,18 @@ passes through the same gate as any other exact match. No fuzzy ranking,
 The sentence under **What this deliberately does not do** that forbids a lookup
 call is superseded for this match path only; the gate's no-lookup property
 stands.
+
+## Amendment — a post-switch retry may offer the gate (issue #497)
+
+The sentence "The gate runs once, on the match transition, and is never
+retried" described the ingest-only path. A row recorded in automatic mode can
+lose the ingest-time match to a concurrent arr refresh and be matched later by
+the retry pass; leaving it pending would make automatic mode silently decline a
+donor it should have taken. The retry pass therefore offers the same gate, with
+the gate's clauses unchanged, but only for a row created at or after the moment
+the current `automatic` setting was written (`watch.options` `updated_at`). A
+row queued before the switch stays matched-only: the backlog is still the
+operator's. A missing or unreadable setting timestamp is treated as backlog
+(fail-safe). A same-second row is treated as post-switch so a one-off race
+cannot strand it permanently; the one-second ambiguity is the accepted cost. A
+skip is logged with both timestamps.

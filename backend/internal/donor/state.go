@@ -46,7 +46,9 @@ const (
 	// StateFailed is import_queue.status = failed. Terminal in this slice: no
 	// requeue action exists yet.
 	StateFailed State = "failed"
-	// StateRejected is import_queue.status = ignored. Terminal.
+	// StateRejected is import_queue.status = ignored: the operator's
+	// withdrawal. It is not terminal; Restore returns the candidate to the
+	// approval queue.
 	StateRejected State = "rejected"
 )
 
@@ -71,14 +73,20 @@ func AllStates() []State { return append([]State(nil), allStates...) }
 
 // Terminal reports whether the state is final. A terminal state cannot be
 // re-entered or left; the store's guarded UPDATEs enforce the same rule.
+// StateRejected is excluded: a rejected candidate is recoverable through
+// Restore.
 func (s State) Terminal() bool {
 	switch s {
-	case StateCompleted, StateFailed, StateRejected:
+	case StateCompleted, StateFailed:
 		return true
 	default:
 		return false
 	}
 }
+
+// Restorable reports whether the operator may put this state back into the
+// approval queue. Only a rejected row carries that recovery.
+func (s State) Restorable() bool { return s == StateRejected }
 
 // Pending reports whether the state is a resting projection of a row that has
 // not been approved: every pending state can be rejected. StateNotPickedUp is

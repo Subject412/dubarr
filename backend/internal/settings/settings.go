@@ -50,6 +50,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/naming"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/secrets"
+	"github.com/Subject412/dubarr/backend/internal/store"
 	"github.com/Subject412/dubarr/backend/internal/syncband"
 	"github.com/Subject412/dubarr/backend/internal/transcode"
 )
@@ -868,6 +869,35 @@ func (s *Store) Get(ctx context.Context, key string) (json.RawMessage, bool, err
 		return nil, false, fmt.Errorf("settings: read %s: %w", key, err)
 	}
 	return serveable(key, value), true, nil
+}
+
+// GetWithUpdatedAt returns a section's stored JSON together with the time of its
+// last write. It exists for callers that need to know when a posture took
+// effect, not just what it says: ADR-0026's auto-approve boundary is the instant
+// automatic mode was last written (watch.options.updated_at).
+//
+// The time is zero when the row is missing (ok is false) or its updated_at is
+// not a timestamp this build can read. A caller must treat a zero time as
+// unknown and fail closed, never as "since forever".
+func (s *Store) GetWithUpdatedAt(ctx context.Context, key string) (json.RawMessage, time.Time, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, time.Time{}, false, ErrStoreUnavailable
+	}
+	if !isKnownKey(key) {
+		return nil, time.Time{}, false, fmt.Errorf("settings: %q is not a settings section: %w", key, ErrUnknownKey)
+	}
+	var value string
+	var updatedAt sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT value, COALESCE(updated_at, '') FROM settings WHERE key = ?`, key).Scan(&value, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, time.Time{}, false, nil
+	}
+	if err != nil {
+		return nil, time.Time{}, false, fmt.Errorf("settings: read %s: %w", key, err)
+	}
+	written, _ := store.ParseTimestamp(updatedAt.String)
+	return serveable(key, value), written, true, nil
 }
 
 // isArrProductOptionsKey reports whether key is one of the two per-product

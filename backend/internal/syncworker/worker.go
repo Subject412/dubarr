@@ -844,6 +844,13 @@ func (w *Worker) confirmRate(ctx context.Context, rec store.SyncJobRecord, track
 		case rel <= rateSnapTolerance:
 			final = container
 		}
+	} else {
+		// Diagnostic only: with either side unknown there is no container ratio
+		// to check against, so the measured factor stands. A legacy vault row
+		// (source_fps = 0, written before ingest carried the donor rate) takes
+		// exactly this path.
+		w.logf("syncworker: job %d frame-rate cross-check skipped (target %.3f fps, donor %.3f fps); using the measured tempo %.5f",
+			rec.ID, targetFPS, donorFPS, measured)
 	}
 
 	if err := transcode.ValidateTempo(final); err != nil {

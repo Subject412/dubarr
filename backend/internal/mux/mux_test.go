@@ -2155,6 +2155,23 @@ func TestVideoFrameRateNoVideoIsZero(t *testing.T) {
 	}
 }
 
+// TestVideoFrameRateRejectsAnImplausibleRate pins the shared plausibility bound
+// on the target side too: an MPEG-TS artefact such as 90000/1 is unknown, not a
+// rate that could fabricate a container disagreement. probe.ParseFrameRate owns
+// the rule; this test proves mux delegates to it.
+func TestVideoFrameRateRejectsAnImplausibleRate(t *testing.T) {
+	p := &frameRateProbe{payload: `{"streams":[{"avg_frame_rate":"90000/1","r_frame_rate":"90000/1"}]}`}
+	m := New(Dependencies{FfprobePath: "ffprobe", Run: p.run})
+
+	got, err := m.VideoFrameRate(context.Background(), "film.mkv")
+	if err != nil {
+		t.Fatalf("VideoFrameRate: %v", err)
+	}
+	if got != 0 {
+		t.Errorf("VideoFrameRate = %v, want 0 for an implausible rate", got)
+	}
+}
+
 // TestVideoFrameRateWrapsProbeFailure pins the error classification the worker
 // relies on: an invocation or decode failure wraps ErrTool and keeps the path.
 func TestVideoFrameRateWrapsProbeFailure(t *testing.T) {

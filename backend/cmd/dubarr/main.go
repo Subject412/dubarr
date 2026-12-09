@@ -1097,6 +1097,7 @@ func newVaultHook(writer *vault.Writer, st *store.Store, settingsStore *settings
 				SampleRate:         track.SampleRate,
 				SourceCodec:        track.SourceCodec,
 				SourceChannelCount: track.SourceChannelCount,
+				SourceFPS:          track.SourceFPS,
 				DurationMS:         track.Duration.Milliseconds(),
 				SourceReleaseName:  job.Filename,
 				ImportQueueID:      job.ID,

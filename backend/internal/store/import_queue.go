@@ -663,6 +663,11 @@ type ImportCandidateSummary struct {
 	// listing uses it for the completed grace window and the page for elapsed
 	// time.
 	UpdatedAt string
+	// CreatedAt is when the row entered the queue, stored as the schema's
+	// DATETIME text. ADR-0026's boundary compares it with watch.options' last
+	// write, so a row queued before automatic mode took effect stays the
+	// operator's. It is gate evidence, not API data: no route serves it.
+	CreatedAt string
 }
 
 // importCandidateSummarySelect is the column list and joins both summary reads
@@ -676,7 +681,8 @@ const importCandidateSummarySelect = `
 		       alc.audio_languages_json, alc.eligibility_status,
 		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, ''),
 		       COALESCE(iq.dismissed_at, ''), COALESCE(iq.stage, ''),
-		       COALESCE(iq.started_at, ''), COALESCE(iq.updated_at, '')
+		       COALESCE(iq.started_at, ''), COALESCE(iq.updated_at, ''),
+		       COALESCE(iq.created_at, '')
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
 
@@ -699,11 +705,12 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		stage              string
 		startedAt          string
 		updatedAt          string
+		createdAt          string
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
 		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage,
-		&dismissedAt, &stage, &startedAt, &updatedAt); err != nil {
+		&dismissedAt, &stage, &startedAt, &updatedAt, &createdAt); err != nil {
 		return ImportCandidateSummary{}, err
 	}
 	c.ParseConfidence = parseConfidence
@@ -712,6 +719,7 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 	c.Stage = stage
 	c.StartedAt = startedAt
 	c.UpdatedAt = updatedAt
+	c.CreatedAt = createdAt
 	c.Matched = matchedID.Valid
 	c.MatchedLibraryCacheID = matchedID.Int64
 	c.LibraryTitle = title.String

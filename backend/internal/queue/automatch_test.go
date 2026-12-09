@@ -1,14 +1,17 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -2156,13 +2159,51 @@ func TestAutoAcceptWritesAutoAcceptedBadge(t *testing.T) {
 	}
 }
 
-// TestRetryUnmatchedNeverAutoApproves pins the ingest-only contract: the retry
-// re-matches a row it would otherwise be entitled to gate, but the gate is not
-// reachable from that path, so the backlog stays for the operator.
-func TestRetryUnmatchedNeverAutoApproves(t *testing.T) {
+// captureQueueLog redirects slog to a buffer for one test, so a test can assert
+// that a refusal is explained with its evidence rather than silently dropped.
+func captureQueueLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+// setQueueRowCreatedAt rewrites one row's created_at, so a test can place a row
+// on either side of the automatic-mode boundary without waiting for a clock.
+func (h *identifyHarness) setQueueRowCreatedAt(t *testing.T, queueID int64, at string) {
+	t.Helper()
+	if _, err := h.db.Exec(`UPDATE import_queue SET created_at = ? WHERE id = ?`, at, queueID); err != nil {
+		t.Fatalf("set created_at: %v", err)
+	}
+}
+
+// watchOptionsWrittenAt returns the stored watch.options.updated_at, parsed.
+func (h *identifyHarness) watchOptionsWrittenAt(t *testing.T) time.Time {
+	t.Helper()
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(updated_at, '') FROM settings WHERE key = ?`,
+		settings.KeyWatchOptions).Scan(&raw); err != nil {
+		t.Fatalf("read watch.options updated_at: %v", err)
+	}
+	written, ok := store.ParseTimestamp(raw)
+	if !ok {
+		t.Fatalf("watch.options updated_at = %q is not parseable", raw)
+	}
+	return written
+}
+
+// TestRetryUnmatchedKeepsPreSwitchBacklog pins the #497 boundary on the retry
+// path: a row queued before automatic mode took effect is backlog, so the retry
+// may match it but must leave approval to the operator, and say why.
+func TestRetryUnmatchedKeepsPreSwitchBacklog(t *testing.T) {
 	h := newGateHarness(t)
 	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, "2000-01-01 00:00:00")
 	h.useProbe(t, polishOnlyProbeJSON)
+	logs := captureQueueLog(t)
 
 	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
 		t.Fatalf("RetryUnmatched: %v", err)
@@ -2172,7 +2213,79 @@ func TestRetryUnmatchedNeverAutoApproves(t *testing.T) {
 		t.Fatal("retry did not match the row; the test proves nothing")
 	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
-		t.Fatalf("status = %q auto = %v, want the retry to leave the row for the operator", got.Status, got.AutoAccepted)
+		t.Fatalf("status = %q auto = %v, want the pre-switch row left for the operator", got.Status, got.AutoAccepted)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "queued before automatic mode took effect") {
+		t.Errorf("skip was not logged:\n%s", out)
+	}
+	if !strings.Contains(out, `created_at="2000-01-01 00:00:00"`) {
+		t.Errorf("skip log lacks the row's timestamp:\n%s", out)
+	}
+	if !strings.Contains(out, "mode_since=") {
+		t.Errorf("skip log lacks the boundary:\n%s", out)
+	}
+}
+
+// TestRetryUnmatchedAutoAcceptsPostSwitchRow is #497's acceptance case: a row
+// queued after automatic mode took effect, matched only once the library pass
+// found the title, is approved by the retry just as ingest would have.
+func TestRetryUnmatchedAutoAcceptsPostSwitchRow(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, h.watchOptionsWrittenAt(t).Add(time.Second).Format("2006-01-02 15:04:05"))
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("row = status %q auto %v, want a post-switch row auto-accepted", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSameSecondRowIsPostSwitch pins the >= half of the boundary: a
+// row recorded in the same second the mode was written is eligible, so that
+// second's ingest is not stranded for ever. The cost is the documented
+// one-second backlog ambiguity.
+func TestAutoAcceptSameSecondRowIsPostSwitch(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, h.watchOptionsWrittenAt(t).Format("2006-01-02 15:04:05"))
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("row = status %q auto %v, want a same-second row auto-accepted", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsOpenBacklogEvenOnIngest pins the guard to the gate, not to
+// its caller: even the ingest entry point refuses a row recorded before the
+// mode took effect, so no path can approve backlog.
+func TestAutoAcceptSkipsOpenBacklogEvenOnIngest(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, "2000-01-01 00:00:00")
+	h.useProbe(t, polishOnlyProbeJSON)
+	logs := captureQueueLog(t)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("the gate's own match was not written; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want a pre-switch row left pending", got.Status, got.AutoAccepted)
+	}
+	if !strings.Contains(logs.String(), "queued before automatic mode took effect") {
+		t.Errorf("skip was not logged:\n%s", logs.String())
 	}
 }
 

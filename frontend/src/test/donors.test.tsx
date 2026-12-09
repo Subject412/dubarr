@@ -406,8 +406,19 @@ const rejectedFile = {
     id: 10,
     status: 'ignored',
     state: 'rejected',
-    state_reason: 'Rejected.',
+    state_reason: 'Rejected; restore it to review the donor again.',
     tracks: [],
+  },
+}
+
+/** The rejected row after Restore: pending again, as the requeue route answers. */
+const restoredRejectedFile = {
+  ...rejectedFile,
+  candidate: {
+    ...rejectedFile.candidate,
+    status: 'pending_approval',
+    state: 'not_identified',
+    state_reason: 'Not identified yet.',
   },
 }
 
@@ -1544,14 +1555,30 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(within(requeueMenu).getByRole('menuitem', { name: 'Return to review' })).toBeEnabled()
     await user.keyboard('{Escape}')
 
-    for (const [id, label] of [
-      [9, 'Completed'],
-      [10, 'Rejected'],
-    ] as const) {
-      const row = await screen.findByTestId(`donor-item-${id}`)
-      expect(within(row).getByTestId('donor-state')).toHaveTextContent(label)
-      expect(within(row).queryByRole('button')).not.toBeInTheDocument()
+    const completed = await screen.findByTestId('donor-item-9')
+    expect(within(completed).getByTestId('donor-state')).toHaveTextContent('Completed')
+    expect(within(completed).queryByRole('button')).not.toBeInTheDocument()
+
+    const failedGroup = await screen.findByTestId('donors-group-failed')
+    const rejectedGroup = await screen.findByTestId('donors-group-rejected')
+    expect(rejectedGroup).toContainElement(screen.getByTestId('donor-item-10'))
+    // Rejected comes after Failed in document order.
+    expect(
+      failedGroup.compareDocumentPosition(rejectedGroup) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    const rejected = screen.getByTestId('donor-item-10')
+    expect(within(rejected).getByTestId('donor-state')).toHaveTextContent('Rejected')
+    expect(within(rejected).getByTestId('donor-state-reason')).toHaveTextContent(
+      'Rejected; restore it to review the donor again.',
+    )
+    expect(within(rejected).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    const rejectMenu = await openRowMenu(user, rejected)
+    expect(within(rejectMenu).getByRole('menuitem', { name: 'Restore to review' })).toBeEnabled()
+    for (const name of ['Approve', 'Reject', 'Dismiss', 'Return to review']) {
+      expect(within(rejectMenu).queryByRole('menuitem', { name })).not.toBeInTheDocument()
     }
+    await user.keyboard('{Escape}')
 
     const failed = await screen.findByTestId('donor-item-14')
     expect(within(failed).getByTestId('donor-state')).toHaveTextContent('Failed')
@@ -1563,6 +1590,32 @@ describe('donor page states, tracks and explicit approval', () => {
     expect(
       within(failMenu).queryByRole('menuitem', { name: 'Return to review' }),
     ).not.toBeInTheDocument()
+  })
+
+  it('restores a rejected donor to the approval queue', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile, rejectedFile],
+      filesAfterRequeue: [readyFile, restoredRejectedFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const rejectedGroup = await screen.findByTestId('donors-group-rejected')
+    const rejected = within(rejectedGroup).getByTestId('donor-item-10')
+    expect(within(rejected).getByTestId('donor-state')).toHaveTextContent('Rejected')
+    expect(screen.getByText('1 waiting · 0 processing · 1 rejected')).toBeInTheDocument()
+
+    const menu = await openRowMenu(user, rejected)
+    expect(within(menu).queryByRole('menuitem', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(within(menu).queryByRole('menuitem', { name: 'Dismiss' })).not.toBeInTheDocument()
+    await user.click(within(menu).getByRole('menuitem', { name: 'Restore to review' }))
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/10/requeue', 'POST')).toHaveLength(1))
+    const waiting = await screen.findByTestId('donors-group-waiting')
+    await waitFor(() => expect(within(waiting).getByTestId('donor-item-10')).toBeInTheDocument())
+    expect(screen.queryByTestId('donors-group-rejected')).not.toBeInTheDocument()
+    expect(screen.getByText('2 waiting · 0 processing')).toBeInTheDocument()
   })
 
   it('says a file with no candidate is not picked up yet and offers no actions', async () => {
@@ -1673,6 +1726,7 @@ describe('donor queue separates processing from waiting (#335)', () => {
     expect(processing).toContainElement(screen.getByTestId('donor-item-15'))
     expect(waiting).toContainElement(screen.getByTestId('donor-item-7'))
     expect(screen.queryByTestId('donors-group-failed')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('donors-group-rejected')).not.toBeInTheDocument()
     // Processing comes first in document order.
     expect(
       processing.compareDocumentPosition(waiting) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -2762,6 +2816,7 @@ describe('donor track language assignment (#197)', () => {
 
     const row = await screen.findByTestId('donor-item-21')
     const hint = within(row).getByTestId('track-language-policy-1')
+    expect(hint).toHaveTextContent('No donor languages are configured.')
     expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
       'href',
       '/settings?section=languages.policy',
@@ -2769,6 +2824,25 @@ describe('donor track language assignment (#197)', () => {
     await user.click(within(row).getByLabelText('Language for track 1'))
     expect(await screen.findByRole('option', { name: 'Any language' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Polish (pol)' })).not.toBeInTheDocument()
+  })
+
+  it('says the policy resolves to nothing when donor languages are configured but unusable (#483)', async () => {
+    // `org` alone admits only the matched title's original language; this row
+    // has none, so the resolved set is empty while the policy is not.
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [untaggedFile], settings: settingsBody('manual', false, ['org']) }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const hint = within(row).getByTestId('track-language-policy-1')
+    expect(hint).toHaveTextContent('The donor-language policy admits no language for this title.')
+    expect(hint).not.toHaveTextContent('No donor languages are configured.')
+    expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
   })
 
   it('offers the same settings link on a read-only row when the policy admits nothing (#468)', async () => {
@@ -3202,7 +3276,7 @@ describe('compact donor row (#344)', () => {
 })
 
 describe('not-identified arr diagnosis (#463)', () => {
-  it('names a missing arr connection and links to the Radarr card', async () => {
+  it('names a missing arr connection and links to settings, not one product card', async () => {
     const file = {
       ...notIdentifiedFile,
       candidate: {
@@ -3221,8 +3295,8 @@ describe('not-identified arr diagnosis (#463)', () => {
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
       'No Radarr or Sonarr connection is set up or enabled',
     )
-    const fix = within(row).getByRole('link', { name: 'Fix connection' })
-    expect(fix).toHaveAttribute('href', '/settings?section=arr.radarr')
+    const fix = within(row).getByRole('link', { name: 'Fix connections' })
+    expect(fix).toHaveAttribute('href', '/settings')
     expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
 
     const menu = await openRowMenu(user, row)
@@ -3233,6 +3307,29 @@ describe('not-identified arr diagnosis (#463)', () => {
     await user.click(within(menu).getByRole('menuitem', { name: 'Match manually' }))
     expect(within(row).getByRole('textbox', { name: 'Search the arr library' })).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+  })
+
+  it('does not link only Radarr when both arr reads failed (#483)', async () => {
+    const file = {
+      ...notIdentifiedFile,
+      candidate: {
+        ...notIdentifiedFile.candidate,
+        state_reason:
+          'The Radarr and Sonarr connections failed. Check them in Settings → Radarr/Sonarr.',
+        arr_status: 'connection_failed',
+        arr_kind: '',
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [file] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'The Radarr and Sonarr connections failed',
+    )
+    const fix = within(row).getByRole('link', { name: 'Fix connections' })
+    expect(fix).toHaveAttribute('href', '/settings')
+    expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
   })
 
   it('names a failed Sonarr connection and links to the Sonarr card', async () => {
@@ -3336,7 +3433,7 @@ describe('donor track preview (#467)', () => {
         '/api/queue/7/tracks/1/audio?from_ms=0&to_ms=30000',
       ),
     )
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveTextContent(
+    expect(within(row).getByTestId('donor-preview-status-1')).toHaveTextContent(
       'Loading preview…',
     )
 
@@ -3349,6 +3446,31 @@ describe('donor track preview (#467)', () => {
     fireEvent.timeUpdate(audio)
     expect(within(row).getByTestId('donor-preview-clock-1')).toHaveTextContent('0:12 / 0:30')
     expect(within(row).getByTestId('donor-preview-clock-1')).not.toHaveTextContent('Infinity')
+  })
+
+  it('keeps one status region mounted and toggles its text', async () => {
+    const fetchMock = donorsFetch({ files: [readyFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await openTracks(user, row)
+    await user.click(within(row).getByRole('button', { name: 'Play preview of track 1 (pl)' }))
+
+    // The region is mounted already populated: it is the live region for this
+    // row's whole session, not a node created when the descriptor lands.
+    const status = await within(row).findByTestId('donor-preview-status-1')
+    expect(status).toHaveAttribute('role', 'status')
+    expect(status).toHaveTextContent('Loading preview…')
+
+    const audio = pageAudio()
+    await waitFor(() => expect(audio.getAttribute('src')).toContain('/tracks/1/audio'))
+    fireEvent.playing(audio)
+
+    expect(within(row).getByTestId('donor-preview-status-1')).toBe(status)
+    expect(status).not.toHaveTextContent('Loading preview…')
+    expect(status).toHaveTextContent('Preview ready.')
   })
 
   it('moves the single player to another track and stops the first', async () => {
@@ -3779,7 +3901,8 @@ describe('donor track preview (#467)', () => {
 
     const alert = await within(row).findByTestId('donor-preview-error-1')
     expect(alert).toHaveTextContent('Playback could not start; press play again.')
-    expect(within(row).queryByTestId('donor-preview-loading-1')).not.toBeInTheDocument()
+    // The live region stays mounted but is silent, so the alert is not spoken twice.
+    expect(within(row).getByTestId('donor-preview-status-1').textContent).toBe('')
   })
 
   it('ignores a stale media error from the previous src when another track opens', async () => {
@@ -3907,7 +4030,7 @@ describe('donor track preview (#467)', () => {
     // reported: the loading state must not disable the node under the caret.
     fireEvent.click(forward)
 
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
+    expect(within(row).getByTestId('donor-preview-status-1')).toHaveAttribute('role', 'status')
     expect(forward).not.toHaveAttribute('disabled')
     expect(forward).toHaveAttribute('aria-disabled', 'true')
     expect(forward).toHaveFocus()
@@ -3917,7 +4040,7 @@ describe('donor track preview (#467)', () => {
     // window where a second press must be refused by the handler.
     release()
     await waitFor(() => expect(audio.getAttribute('src')).toContain('from_ms=30000'))
-    expect(within(row).getByTestId('donor-preview-loading-1')).toHaveAttribute('role', 'status')
+    expect(within(row).getByTestId('donor-preview-status-1')).toHaveAttribute('role', 'status')
 
     fireEvent.click(forward)
     expect(forward).toHaveFocus()

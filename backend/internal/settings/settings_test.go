@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/naming"
@@ -4408,6 +4409,62 @@ func TestVaultNamingRetiredSeasonFolderCaseInsensitive(t *testing.T) {
 		if got := decode[VaultNaming](t, served); got.MovieTemplate != DefaultMovieTemplate {
 			t.Errorf("%s: served section = %+v", variant, got)
 		}
+	}
+}
+
+// TestGetWithUpdatedAt pins the read that ADR-0026's auto-approve boundary
+// needs: the section's bytes and the second it was last written, so a caller can
+// tell a posture that took effect now from one that was already in force.
+func TestGetWithUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+
+	// A missing row is a real absence: no value, no time, no guess.
+	if raw, at, ok, err := s.GetWithUpdatedAt(ctx, KeyWatchOptions); err != nil || ok || raw != nil || !at.IsZero() {
+		t.Fatalf("missing row = (%q, %v, ok=%v, err=%v), want nil/zero/false/nil", raw, at, ok, err)
+	}
+
+	// A missing row for an unknown key is a caller bug, not an absence.
+	if _, _, _, err := s.GetWithUpdatedAt(ctx, "not.a.section"); !errors.Is(err, ErrUnknownKey) {
+		t.Fatalf("unknown key err = %v, want ErrUnknownKey", err)
+	}
+
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	body, err := json.Marshal(WatchOptions{
+		ScanIntervalSec:           60,
+		StabilityCheckIntervalSec: 4,
+		ProcessMode:               WatchProcessAutomatic,
+	})
+	if err != nil {
+		t.Fatalf("marshal watch options: %v", err)
+	}
+	before := time.Now().UTC().Add(-time.Second)
+	if err := s.Set(ctx, KeyWatchOptions, body); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	raw, at, ok, err := s.GetWithUpdatedAt(ctx, KeyWatchOptions)
+	if err != nil || !ok {
+		t.Fatalf("GetWithUpdatedAt = ok=%v err=%v", ok, err)
+	}
+	if got := decode[WatchOptions](t, raw); got.ProcessMode != WatchProcessAutomatic {
+		t.Errorf("value = %+v, want the value just written", got)
+	}
+	if at.IsZero() || at.Before(before) || at.After(time.Now().UTC().Add(time.Second)) {
+		t.Errorf("updated_at = %v, want the moment of the write", at)
+	}
+
+	// The timestamp is the row's own, not the process clock: it round-trips the
+	// stored column (the driver may hand DATETIME back as RFC 3339 text).
+	var stored string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT updated_at FROM settings WHERE key = ?`, KeyWatchOptions).Scan(&stored); err != nil {
+		t.Fatalf("read stored timestamp: %v", err)
+	}
+	parsed, ok := store.ParseTimestamp(stored)
+	if !ok || !parsed.Equal(at) {
+		t.Errorf("stored updated_at = %q (parsed %v), read %v", stored, parsed, at)
 	}
 }
 

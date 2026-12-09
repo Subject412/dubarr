@@ -18,7 +18,9 @@ const (
 	// the schema CHECK admits it, and it has no moves in either direction.
 	ImportScanning ImportStatus = "scanning"
 	// ImportPendingApproval is the approval queue. Approve records intent
-	// (-> extracting) and Reject withdraws the candidate (-> ignored).
+	// (-> extracting) and Reject withdraws the candidate (-> ignored). Restore
+	// returns a withdrawn candidate to this queue, and Requeue returns an
+	// approved extraction that has not finished.
 	ImportPendingApproval ImportStatus = "pending_approval"
 	// ImportExtracting means an operator approved the track selection and the
 	// extraction worker owns the row. Requeue returns it to approval before it
@@ -26,7 +28,9 @@ const (
 	ImportExtracting ImportStatus = "extracting"
 	// ImportCompleted is terminal: the validated output is staged for the vault.
 	ImportCompleted ImportStatus = "completed"
-	// ImportIgnored is terminal: the operator rejected the candidate.
+	// ImportIgnored is the operator's withdrawal of a candidate. It is not
+	// terminal: Restore returns it to approval, which is the recovery from a
+	// mistaken rejection.
 	ImportIgnored ImportStatus = "ignored"
 	// ImportFailed is terminal: extraction dead-lettered the row with an error.
 	ImportFailed ImportStatus = "failed"
@@ -51,15 +55,17 @@ var importStatusOrder = []ImportStatus{
 var importTransitions = map[ImportStatus][]ImportStatus{
 	// No writer: the scanner records a row already decided.
 	ImportScanning: nil,
-	// Approve records intent; Reject withdraws it.
+	// Approve records intent; Reject withdraws it. A pending row is the target
+	// of both Requeue and Restore, but neither may move it: a self-move is not
+	// a transition.
 	ImportPendingApproval: {ImportExtracting, ImportIgnored},
 	// Requeue withdraws an approved extraction before it finishes; the worker
 	// records the outcome.
 	ImportExtracting: {ImportPendingApproval, ImportCompleted, ImportFailed},
 	// Terminal.
 	ImportCompleted: nil,
-	// Terminal.
-	ImportIgnored: nil,
+	// Restore returns a rejected candidate to approval.
+	ImportIgnored: {ImportPendingApproval},
 	// Terminal. Requeue never revives failed (ADR-0021).
 	ImportFailed: nil,
 }
@@ -105,13 +111,11 @@ func importStatusSources(to ImportStatus) []ImportStatus {
 	return sources
 }
 
-// importTransitionClause builds the SQL predicate guarding a move into to:
-// "<column> IN (?, …)" plus one arg per source status. column is a
-// package-internal constant, never caller input. A target with no sources
-// cannot be moved into, and an empty IN list is invalid SQL, so the predicate
-// is "1 = 0" with no args and admits nothing.
-func importTransitionClause(column string, to ImportStatus) (string, []any) {
-	sources := importStatusSources(to)
+// importMoveClause renders the SQL predicate for an exact source list, in the
+// order given. Every move into a target is guarded by importTransitionClause;
+// a named transition whose target has several sources uses this directly so
+// its guard admits only the source its event represents.
+func importMoveClause(column string, sources []ImportStatus) (string, []any) {
 	if len(sources) == 0 {
 		return "1 = 0", nil
 	}
@@ -122,6 +126,15 @@ func importTransitionClause(column string, to ImportStatus) (string, []any) {
 		args[i] = string(source)
 	}
 	return column + " IN (" + strings.Join(placeholders, ", ") + ")", args
+}
+
+// importTransitionClause builds the SQL predicate guarding any move into to:
+// "<column> IN (?, …)" plus one arg per source status. column is a
+// package-internal constant, never caller input. A target with no sources
+// cannot be moved into, and an empty IN list is invalid SQL, so the predicate
+// is "1 = 0" with no args and admits nothing.
+func importTransitionClause(column string, to ImportStatus) (string, []any) {
+	return importMoveClause(column, importStatusSources(to))
 }
 
 // importStatusEquals builds the SQL predicate "<column> = ?" plus status. It is

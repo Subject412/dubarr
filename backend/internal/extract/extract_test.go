@@ -90,10 +90,11 @@ type testDonorTrack struct {
 	channels int
 }
 
-// buildVideoDonor renders a tiny MPEG-4 video track and muxes it in front of
-// one PCM audio track per testDonorTrack with mkvmerge. This mirrors a real
-// donor shape: the video stream occupies container index 0, so ffprobe's audio
-// stream indices (1, 2, ...) no longer match mkvmerge's audio-only ids.
+// buildVideoDonor renders a tiny 25 fps MPEG-4 video track and muxes it in
+// front of one PCM audio track per testDonorTrack with mkvmerge. This mirrors a
+// real donor shape: the video stream occupies container index 0, so ffprobe's
+// audio stream indices (1, 2, ...) no longer match mkvmerge's audio-only ids.
+// The 25 fps rate is the donor operand the frame-rate ingest tests read.
 func buildVideoDonor(t *testing.T, dir, name string, tracks ...testDonorTrack) string {
 	t.Helper()
 	return buildTracksDonor(t, dir, name, true, tracks...)
@@ -129,7 +130,7 @@ func buildTracksDonor(t *testing.T, dir, name string, withVideo bool, tracks ...
 		ffmpeg := tool(t, "ffmpeg")
 		video := filepath.Join(dir, "video.mkv")
 		vid := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-			"-f", "lavfi", "-i", "testsrc=size=64x64:rate=5:duration=1",
+			"-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=1",
 			"-c:v", "mpeg4", "-an", video)
 		if outp, err := vid.CombinedOutput(); err != nil {
 			t.Fatalf("ffmpeg video fixture: %v: %s", err, outp)
@@ -476,6 +477,97 @@ func TestVaultHookReceivesProbedBitrateAndSampleRate(t *testing.T) {
 	if got.BitrateBPS <= 0 {
 		t.Errorf("BitrateBPS = %d, want a positive probed bitrate", got.BitrateBPS)
 	}
+}
+
+// TestVaultHookReceivesTheDonorFrameRate proves the ingest probe's video rate
+// travels to every staged track of the donor: ADR-0032's container cross-check
+// has no donor operand without it. buildVideoDonor renders at 25 fps.
+func TestVaultHookReceivesTheDonorFrameRate(t *testing.T) {
+	h := newHarness(t)
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with vault hook: %v", err)
+	}
+	donor := buildVideoDonor(t, t.TempDir(), "Frame Rate Donor.mkv",
+		testDonorTrack{lang: "pol", seconds: 1, channels: 1},
+		testDonorTrack{lang: "eng", seconds: 1, channels: 2},
+	)
+	id := h.seedExtracting(donor)
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) == 0 {
+		t.Fatal("vault hook got no tracks")
+	}
+	for _, track := range captured {
+		if track.SourceFPS != 25 {
+			t.Errorf("%s: SourceFPS = %v, want 25", track.Language, track.SourceFPS)
+		}
+	}
+}
+
+// TestExtractionLogsWhenTheDonorHasNoFrameRate pins the non-fatal degradation:
+// an audio-only donor still extracts, one debug line says the cross-check will
+// fall back to the measured factor, and every staged track carries no donor
+// rate — a guess here would silently feed the ADR-0032 cross-check.
+func TestExtractionLogsWhenTheDonorHasNoFrameRate(t *testing.T) {
+	h := newHarness(t)
+	var lines []string
+	var captured []StagedTrack
+	w, err := New(Dependencies{
+		Store:    h.db,
+		Settings: h.worker.settings,
+		DataDir:  h.data,
+		Prober:   h.worker.prober,
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
+			return nil
+		},
+		Logf: func(string, ...any) {},
+		Debugf: func(format string, args ...any) {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		},
+	})
+	if err != nil {
+		t.Fatalf("extract.New with debug capture: %v", err)
+	}
+	donor := buildAudioDonor(t, t.TempDir(), "Audio Only Donor.mkv",
+		testDonorTrack{lang: "pol", seconds: 0.1, channels: 1})
+	id := h.seedExtracting(donor)
+	if processed, err := w.ProcessOnce(h.ctx); err != nil || !processed {
+		t.Fatalf("ProcessOnce = (%v, %v), want (true, nil)", processed, err)
+	}
+	if status, msg := h.status(id); status != "completed" || msg != "" {
+		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) == 0 {
+		t.Fatal("vault hook got no tracks")
+	}
+	for _, track := range captured {
+		if track.SourceFPS != 0 {
+			t.Errorf("%s: SourceFPS = %v, want 0 (no donor rate to guess)", track.Language, track.SourceFPS)
+		}
+	}
+	for _, line := range lines {
+		if strings.Contains(line, "states no usable video frame rate") {
+			return
+		}
+	}
+	t.Fatalf("no frame-rate fallback debug line in %v", lines)
 }
 
 // TestExtractionStagesTheConfirmedLanguage proves the approved language travels

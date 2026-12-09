@@ -39,6 +39,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/donor"
@@ -77,11 +78,12 @@ const autoMatchRowCap = 25
 // AutoMatch tries to match one queue row automatically and does nothing when it
 // cannot prove a single exact candidate.
 //
-// It is the ingest entry: when this call writes a new exact match it offers the
-// row to the auto-accept gate (autoAccept). The gate is reached only from here,
-// never from RetryUnmatched, which calls matchCandidate directly: an install
-// switched to automatic later leaves its pre-existing backlog for the operator,
-// row by row (ADR-0026, ingest-only contract).
+// It serves two entries: ingest (AutoMatchPath/EnqueueAutoMatch) and the
+// library-pass retry (RetryUnmatched). When this call writes a new exact match
+// it offers the row to the auto-accept gate (autoAccept); the gate then applies
+// ADR-0026, including the rule that a row queued before the current automatic
+// mode took effect is backlog and stays the operator's, row by row (ADR-0026 as
+// amended).
 //
 // Preconditions, all re-checked from the row itself so the ingest hook and the
 // retry share one rule:
@@ -109,9 +111,10 @@ func (s *Service) AutoMatch(ctx context.Context, queueRowID int64) error {
 }
 
 // matchCandidate is the match half of AutoMatch: it writes at most one exact
-// match and reports whether this call wrote it. Callers that must never approve
-// (the library-pass retry) use it directly; the ingest path uses AutoMatch,
-// which offers the fresh match to the gate.
+// match and reports whether this call wrote it. The ingest path and the
+// library-pass retry both go through AutoMatch, which offers the fresh match to
+// the gate; a caller that must match without ever approving would use this
+// directly, and none does.
 func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched bool, err error) {
 	if s.store == nil || s.store.DB == nil {
 		return false, errors.New("queue: auto-match needs the queue store")
@@ -616,10 +619,12 @@ func (s *Service) drainAutoMatches(ctx context.Context, sourcePath string) {
 // idempotent: a matched row is no longer selected, and the matcher no-ops on a
 // row that gained a match meanwhile.
 //
-// It never auto-approves. A row it matches was queued before the operator
-// switched watch.options.process_mode to automatic, and that backlog is the
-// operator's to approve row by row (ADR-0026, ingest-only contract). It calls
-// matchCandidate directly, so the gate is unreachable from this path.
+// It may auto-approve, but only a row queued at or after the current automatic
+// mode took effect (ADR-0026 as amended): the boundary is the watch.options
+// row's last write, compared with the row's created_at, so the pre-switch
+// backlog stays the operator's to approve row by row. It calls AutoMatch, which
+// offers the fresh match to the gate; the gate then applies that boundary along
+// with every other clause.
 //
 // The window rotates. A process-local cursor remembers the last id visited, so
 // a permanently unmatchable old row (or a slow arr) cannot monopolise the cap
@@ -656,7 +661,7 @@ func (s *Service) RetryUnmatched(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if _, err := s.matchCandidate(ctx, id); err != nil {
+		if err := s.AutoMatch(ctx, id); err != nil {
 			slog.Default().Warn("queue auto-match: retry failed",
 				"component", "queue", "queue_id", id, "error", err)
 			errs = append(errs, fmt.Errorf("auto-match %d: %w", id, err))
@@ -754,8 +759,11 @@ func perfectMatch(row store.ImportCandidateSummary, identity donor.IdentityOutco
 	return wanted > 0
 }
 
-// autoAccept offers one just-matched row to the gate. It is called only from
-// AutoMatch on the transition that wrote the match, never from the retry.
+// autoAccept offers one just-matched row to the gate. It is reached from two
+// transitions that wrote the match: ingest (AutoMatch) and the post-switch
+// retry (RetryUnmatched → AutoMatch). The pre-switch backlog is protected by the
+// created_at/updated_at boundary below, not by keeping the retry away from the
+// gate (ADR-0026 as amended).
 //
 // Every failure is logged and leaves the row pending_approval: a transient
 // probe or store failure must not write an error into the row, and a gate that
@@ -789,7 +797,27 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		return
 	}
 
-	mode := s.watchProcessMode(ctx)
+	mode, since, known := s.watchProcessModeSince(ctx)
+	if mode == settings.WatchProcessAutomatic {
+		// #497: a row queued before automatic mode took effect is backlog, and
+		// the backlog belongs to the operator even when the retry finds it a
+		// perfect match. The boundary is watch.options' last write, which is the
+		// best persisted evidence of when the mode became automatic.
+		//
+		// created_at has one-second resolution, so a row recorded in the same
+		// second as the write is ambiguous. It is treated as post-switch
+		// (`!created.Before`), because the alternative strands that same-second
+		// ingest for ever: it would never be retried as eligible again. The
+		// cost is that a backlog row created in the switch second can approve.
+		// A non-automatic mode does not consult the boundary at all.
+		created, ok := store.ParseTimestamp(summary.CreatedAt)
+		if !ok || !known || created.Before(since) {
+			slog.Default().Info("queue auto-accept: skipped, queued before automatic mode took effect",
+				"component", "queue", "queue_id", queueRowID,
+				"created_at", summary.CreatedAt, "mode_since", since.UTC().Format(time.RFC3339))
+			return
+		}
+	}
 	if mode != settings.WatchProcessAutomatic {
 		slog.Default().Debug("queue auto-accept: skipped, process mode is not automatic",
 			"component", "queue", "queue_id", queueRowID, "mode", mode)
@@ -799,7 +827,7 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 	// The same cheap target resolution the HTTP approval runs, before the probe:
 	// a vanished cache row, a non-movie target or a missing target refuses
 	// without reading the donor.
-	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{})
+	cacheID, target, err := s.approveTarget(ctx, summary, approveRequest{}, watchProbeTimeout)
 	if err != nil {
 		slog.Default().Debug("queue auto-accept: target refused, leaving the row pending",
 			"component", "queue", "queue_id", queueRowID, "error", err)
@@ -862,23 +890,37 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		"component", "queue", "queue_id", queueRowID, "library_cache_id", cacheID)
 }
 
-// watchProcessMode reads watch.options.process_mode. A missing settings store, a
-// read or decode failure and any value but "automatic" all answer manual: the
-// fail-safe posture is never to auto-approve on a settings fault (ADR-0026).
+// watchProcessMode reads watch.options.process_mode. It is the thin wrapper for
+// paths that only need the posture; the auto-accept boundary needs the write
+// time too and calls watchProcessModeSince.
 func (s *Service) watchProcessMode(ctx context.Context) string {
+	mode, _, _ := s.watchProcessModeSince(ctx)
+	return mode
+}
+
+// watchProcessModeSince reads watch.options.process_mode together with the time
+// that row was last written. The time is the boundary ADR-0026's auto-approval
+// compares a queue row's created_at against: a row queued earlier is backlog.
+//
+// A missing settings store, a read or decode failure and any value but
+// "automatic" all answer manual with known=false: the fail-safe posture is never
+// to auto-approve on a settings fault. An unreadable timestamp is known=false
+// too, so a caller skips rather than treating "unknown" as "since forever".
+func (s *Service) watchProcessModeSince(ctx context.Context) (mode string, since time.Time, known bool) {
 	if s.settings == nil {
-		return settings.WatchProcessManual
+		return settings.WatchProcessManual, time.Time{}, false
 	}
-	raw, ok, err := s.settings.Get(ctx, settings.KeyWatchOptions)
+	raw, since, ok, err := s.settings.GetWithUpdatedAt(ctx, settings.KeyWatchOptions)
 	if err != nil || !ok {
-		return settings.WatchProcessManual
+		return settings.WatchProcessManual, time.Time{}, false
 	}
 	var opts settings.WatchOptions
 	if err := json.Unmarshal(raw, &opts); err != nil {
-		return settings.WatchProcessManual
+		return settings.WatchProcessManual, time.Time{}, false
 	}
+	known = !since.IsZero()
 	if opts.ProcessMode == settings.WatchProcessAutomatic {
-		return settings.WatchProcessAutomatic
+		return settings.WatchProcessAutomatic, since, known
 	}
-	return settings.WatchProcessManual
+	return settings.WatchProcessManual, since, known
 }

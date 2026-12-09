@@ -160,9 +160,9 @@ func newRigBase(t *testing.T, targetName string) *rigBase {
 	}
 	instanceID, _ := res.LastInsertId()
 	res, err = st.DB.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		(arr_instance_id, media_type, external_item_id, title, year, original_language_iso2,
 		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 7, 'Movie', 'eng', ?, 'eligible', 1, '["eng"]')`,
+		VALUES (?, 'movie', 7, 'Movie', 2020, 'eng', ?, 'eligible', 1, '["eng"]')`,
 		instanceID, target)
 	if err != nil {
 		t.Fatalf("insert library: %v", err)
@@ -607,8 +607,10 @@ func TestProcessOnceMuxFailureFailsJobAndCleansStaging(t *testing.T) {
 
 	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "mux: mkvmerge failed" {
-		t.Fatalf("status/message = %q/%q, want failed/first line", rec.Status, rec.ErrorMessage)
+	// A short multi-line reason is flattened and kept whole (#496): the stored
+	// text is no longer cut back to its first line.
+	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "mux: mkvmerge failed second line" {
+		t.Fatalf("status/message = %q/%q, want failed/flattened reason", rec.Status, rec.ErrorMessage)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging should be cleaned on failure, stat err = %v", err)
@@ -651,8 +653,8 @@ func TestProcessOnceExecuteErrorMarksFailed(t *testing.T) {
 
 	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "engine missing" {
-		t.Fatalf("status/message = %q/%q", rec.Status, rec.ErrorMessage)
+	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "engine missing stack" {
+		t.Fatalf("status/message = %q/%q, want failed/flattened reason", rec.Status, rec.ErrorMessage)
 	}
 }
 
@@ -3101,7 +3103,9 @@ func livePALFit(t *testing.T) analyze.LineFit {
 // TestConfirmRateSnapsAndFallsBack pins the target/donor cross-check: snap to
 // the container ratio within 0.2 %, keep the measured factor between 0.2 % and
 // 0.5 %, refuse anything further apart, and skip the check when a rate is
-// unknown.
+// unknown. The container ratio is targetFPS/donorFPS: the stored vault track
+// (source_fps) is the donor side, the target file's probe is the target side
+// (ADR-0032).
 func TestConfirmRateSnapsAndFallsBack(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -3113,9 +3117,13 @@ func TestConfirmRateSnapsAndFallsBack(t *testing.T) {
 		wantErr   bool
 	}{
 		{"snaps to the container", 0.9586, 24000.0 / 1001.0, 25, 24000.0 / 1001.0 / 25, store.SpeedModePALPitchRestore, false},
+		{"keeps a factor just outside the snap band", 0.9615, 24000.0 / 1001.0, 25, 0.9615, store.SpeedModePALPitchRestore, false},
 		{"keeps a measured factor between the bands", 0.9625, 24000.0 / 1001.0, 25, 0.9625, store.SpeedModePALPitchRestore, false},
+		{"refuses a factor just outside the keep band", 0.9645, 24000.0 / 1001.0, 25, 0, "", true},
 		{"refuses a disagreement above 0.5 percent", 0.99, 24000.0 / 1001.0, 25, 0, "", true},
 		{"uses the measured factor without frame rates", 0.97, 0, 0, 0.97, store.SpeedModePreservePitch, false},
+		{"keeps the measured factor with an unknown donor rate", 0.9586, 24000.0 / 1001.0, 0, 0.9586, store.SpeedModePALPitchRestore, false},
+		{"keeps the measured factor with an unknown target rate", 0.9586, 0, 25, 0.9586, store.SpeedModePALPitchRestore, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3150,6 +3158,55 @@ func TestConfirmRateSnapsAndFallsBack(t *testing.T) {
 	}
 }
 
+// TestConfirmRateLogsWhenARateIsUnknown pins the diagnostic the unknown path
+// emits: the cross-check is skipped, not failed, and the measured factor is
+// the one the encode will use.
+func TestConfirmRateLogsWhenARateIsUnknown(t *testing.T) {
+	cases := []struct {
+		name      string
+		targetFPS float64
+		donorFPS  float64
+	}{
+		{"donor unknown", 24000.0 / 1001.0, 0},
+		{"target unknown", 0, 25},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			var logs []string
+			w := newWorkerLogging(t, r, &fakeExecutor{}, &fakeMuxer{frameRate: tc.targetFPS}, &fakeRescanner{},
+				func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
+			rec := store.SyncJobRecord{ID: 4, TargetVideoPath: r.target}
+			track := store.VaultTrackRecord{SourceFPS: tc.donorFPS}
+			fit := &analyze.LineFit{Shape: analyze.ShapeDrift, TempoFactor: 0.9586,
+				SlopeMSPerSec: (1 - 0.9586) * 1000}
+
+			if err := w.confirmRate(context.Background(), rec, track, fit); err != nil {
+				t.Fatalf("confirmRate: %v", err)
+			}
+			if math.Abs(fit.TempoFactor-0.9586) > 1e-9 {
+				t.Fatalf("TempoFactor = %.9f, want the measured 0.9586", fit.TempoFactor)
+			}
+			var found string
+			for _, line := range logs {
+				if strings.Contains(line, "frame-rate cross-check skipped") {
+					found = line
+					break
+				}
+			}
+			if found == "" {
+				t.Fatalf("logs = %q, want the cross-check skip line", logs)
+			}
+			for _, want := range []string{"job 4", fmt.Sprintf("target %.3f fps", tc.targetFPS),
+				fmt.Sprintf("donor %.3f fps", tc.donorFPS), "using the measured tempo 0.95860"} {
+				if !strings.Contains(found, want) {
+					t.Errorf("log %q missing %q", found, want)
+				}
+			}
+		})
+	}
+}
+
 // TestSpeedModeFor pins the PAL distinction: 25 -> 23.976 is the PAL pitch
 // restore, a 24 -> 23.976 correction is not, and a factor-only fallback still
 // recognises the standard PAL factors.
@@ -3179,7 +3236,9 @@ func TestSpeedModeFor(t *testing.T) {
 // TestProcessOnceAppliesPALSnapInOneEncode is #312 end to end: the measured
 // 0.95859 is snapped to the container's 25 -> 23.976 ratio, one encode applies
 // it, the mux shifts by intercept/factor, and the row records the factor and
-// the PAL speed mode.
+// the PAL speed mode. The stored source_fps = 25 is the donor side and the
+// probed target is 24000/1001; swapping them gives 1.0427, which is outside
+// both bands, so this also pins ADR-0032's mapping.
 func TestProcessOnceAppliesPALSnapInOneEncode(t *testing.T) {
 	r := newRig(t)
 	setTrackSourceFPS(t, r, 25)
@@ -3231,6 +3290,45 @@ func TestProcessOnceAppliesPALSnapInOneEncode(t *testing.T) {
 	}
 	if stored.Fit == nil || math.Abs(stored.Fit.SlopeMSPerSec-40.9590410) > 1e-6 {
 		t.Fatalf("stored slope = %+v, want (1-0.95904)*1000 = 40.96 ms/s", stored.Fit)
+	}
+}
+
+// TestProcessOnceUnknownSourceFPSKeepsTheMeasuredFactor is the reused-row
+// regression: a vault track stored before ingest carried the donor rate has
+// source_fps = 0, so confirmRate has no donor side for targetFPS/donorFPS. The
+// measured factor stands, the factor-only PAL recognition still names it, and
+// the job completes instead of snapping to a fabricated container ratio.
+func TestProcessOnceUnknownSourceFPSKeepsTheMeasuredFactor(t *testing.T) {
+	r := newRig(t)
+	// Deliberately no setTrackSourceFPS: the rig's track is a pre-change row.
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{frameRate: 24000.0 / 1001.0}
+	tr := &fakeTranscoder{}
+	w := newWorker(t, r, &fakeExecutor{report: palRateReport()}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+	if len(tr.requests) != 1 {
+		t.Fatalf("Transcode calls = %d, want exactly 1", len(tr.requests))
+	}
+	const measured = 0.95859
+	if got := tr.requests[0].Plan.TempoFactor; math.Abs(got-measured) > 1e-9 {
+		t.Fatalf("plan tempo factor = %.9f, want the measured %.5f", got, measured)
+	}
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if math.Abs(rec.DetectedFPSRatio-measured) > 1e-9 {
+		t.Errorf("detected_fps_ratio = %.9f, want the measured %.5f", rec.DetectedFPSRatio, measured)
+	}
+	if rec.SpeedMode != store.SpeedModePALPitchRestore {
+		t.Errorf("speed_mode = %q, want %q (factor-only recognition)", rec.SpeedMode, store.SpeedModePALPitchRestore)
 	}
 }
 

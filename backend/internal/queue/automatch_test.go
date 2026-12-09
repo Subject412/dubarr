@@ -1,14 +1,17 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1743,6 +1746,94 @@ func TestAutoAcceptApprovesThreeTimesYes(t *testing.T) {
 	}
 }
 
+// TestAutoAcceptLeavesSecondSameLanguageDonorPending is #514 inside the gate: a
+// scan can match two donors for one target and language in a row, and the
+// second approval must wait rather than extract into a colliding vault member.
+// Neither row may become a failed one; the second stays for the operator.
+func TestAutoAcceptLeavesSecondSameLanguageDonorPending(t *testing.T) {
+	h := newGateHarness(t)
+	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 808})
+	first := h.seedCandidateWithTarget(t, "Shrek.2001.PL.DUB.A.mkv")
+	second := h.seedCandidateWithTarget(t, "Shrek.2001.PL.DUB.B.mkv")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	for _, id := range []int64{first, second} {
+		if err := h.svc.AutoMatch(context.Background(), id); err != nil {
+			t.Fatalf("AutoMatch(%d): %v", id, err)
+		}
+	}
+	if got := h.queueSummary(t, first); got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("first row = status %q auto %v, want extracting with the badge", got.Status, got.AutoAccepted)
+	}
+	got := h.queueSummary(t, second)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("second row = matched:%v confidence:%q, want it matched so the gate had a candidate",
+			got.Matched, got.ParseConfidence)
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Errorf("second row = status %q auto %v, want it waiting for the operator", got.Status, got.AutoAccepted)
+	}
+	var failed int
+	if err := h.db.QueryRow(`SELECT count(*) FROM import_queue WHERE status = 'failed'`).Scan(&failed); err != nil {
+		t.Fatalf("count failed rows: %v", err)
+	}
+	if failed != 0 {
+		t.Errorf("failed rows = %d, want the collision refused before any extraction", failed)
+	}
+}
+
+// useProbeForPath replaces the donor probe with one that answers per input
+// path, so a test can make the matched target video-only while the donor keeps
+// its audio. #516's gate refusal needs both shapes in one run.
+func (h *identifyHarness) useProbeForPath(t *testing.T, body func(path string) string) {
+	t.Helper()
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			path := ""
+			if len(args) > 0 {
+				path = args[len(args)-1]
+			}
+			return []byte(body(path)), nil
+		},
+		CacheSize: -1,
+	})
+}
+
+// TestAutoAcceptSkipsTargetWithoutAudio is #516 inside the gate: an exact movie
+// whose target file has no audio is left for the operator, never consumed. The
+// target probe refuses before the donor is extracted.
+func TestAutoAcceptSkipsTargetWithoutAudio(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, cacheID := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	var targetPath string
+	if err := h.db.QueryRow(
+		`SELECT target_file_path FROM arr_library_cache WHERE id = ?`, cacheID).Scan(&targetPath); err != nil {
+		t.Fatalf("read target path: %v", err)
+	}
+	h.useProbeForPath(t, func(path string) string {
+		if path == targetPath {
+			return videoOnlyProbeJSON
+		}
+		return polishOnlyProbeJSON
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("row was not matched; the test proves nothing")
+	}
+	if got.Status != "pending_approval" {
+		t.Errorf("status = %q, want the video-only target left pending", got.Status)
+	}
+	if got.AutoAccepted {
+		t.Error("auto_accepted = true, want no approval for a target without audio")
+	}
+}
+
 // TestAutoAcceptSkipsWhenTargetHasLanguage pins the target's half of the gap:
 // the target already carries Polish, so there is nothing to fill.
 func TestAutoAcceptSkipsWhenTargetHasLanguage(t *testing.T) {
@@ -1780,6 +1871,58 @@ func TestAutoAcceptSkipsWhenVaultHasLanguage(t *testing.T) {
 	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
 		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptLeavesReferenceReusePending pins #507 at the gate's choke point:
+// the gate read the vault before the probe (no pl), so the donor looks like a
+// fresh target-and-vault fill; the reference row appears before approve's own
+// vault read. Approve refuses the reuse and the gate leaves the row pending
+// instead of writing a 200 that a later extraction would fail.
+func TestAutoAcceptLeavesReferenceReusePending(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	inserted := false
+	h.svc.prober = probe.New(probe.Dependencies{
+		FFprobePath: "ffprobe",
+		LookPath:    func(string) (string, error) { return "ffprobe", nil },
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			if !inserted {
+				inserted = true
+				res, err := h.db.Exec(
+					`INSERT INTO vault_media (media_type, title, year, tmdb_id, vault_folder_path)
+					 VALUES ('movie', 'Shrek', 2001, 808, '/vault')`)
+				if err != nil {
+					t.Errorf("insert vault_media: %v", err)
+				} else if mediaID, err := res.LastInsertId(); err != nil {
+					t.Errorf("vault_media id: %v", err)
+				} else if _, err := h.db.Exec(
+					`INSERT INTO audio_tracks
+					 (vault_media_id, group_uuid, lang_iso2, file_path, sha256, codec, channels, channel_count, track_role)
+					 VALUES (?, 'g', 'pl', '/vault/Shrek.pl.mka', 'sha', 'eac3', '5.1', 6, 'reference')`,
+					mediaID); err != nil {
+					t.Errorf("insert reference audio track: %v", err)
+				}
+			}
+			return []byte(polishOnlyProbeJSON), nil
+		},
+		CacheSize: -1,
+	})
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want pending_approval and no badge", got.Status, got.AutoAccepted)
+	}
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(selected_exports_json, '') FROM import_queue WHERE id = ?`, queueID).Scan(&raw); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	if raw != "" && raw != "[]" {
+		t.Errorf("selected_exports_json = %q, want no selection written", raw)
 	}
 }
 
@@ -1966,13 +2109,18 @@ func TestAutoAcceptRaceWithManualRejectLeavesRowRejected(t *testing.T) {
 	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
 	st := &store.Store{DB: h.db}
 	// The probe is the gate's first write-adjacent step after the summary read,
-	// so rejecting there lands exactly in the race window.
+	// so rejecting there lands exactly in the race window. #516 added a target
+	// probe before the donor's, so the reject happens once, on the first read.
+	rejected := false
 	h.svc.prober = probe.New(probe.Dependencies{
 		FFprobePath: "ffprobe",
 		LookPath:    func(string) (string, error) { return "ffprobe", nil },
 		Run: func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
-			if err := st.RejectImportCandidate(ctx, queueID); err != nil {
-				t.Errorf("manual reject: %v", err)
+			if !rejected {
+				rejected = true
+				if err := st.RejectImportCandidate(ctx, queueID); err != nil {
+					t.Errorf("manual reject: %v", err)
+				}
 			}
 			return []byte(polishOnlyProbeJSON), nil
 		},
@@ -2061,13 +2209,51 @@ func TestAutoAcceptWritesAutoAcceptedBadge(t *testing.T) {
 	}
 }
 
-// TestRetryUnmatchedNeverAutoApproves pins the ingest-only contract: the retry
-// re-matches a row it would otherwise be entitled to gate, but the gate is not
-// reachable from that path, so the backlog stays for the operator.
-func TestRetryUnmatchedNeverAutoApproves(t *testing.T) {
+// captureQueueLog redirects slog to a buffer for one test, so a test can assert
+// that a refusal is explained with its evidence rather than silently dropped.
+func captureQueueLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
+}
+
+// setQueueRowCreatedAt rewrites one row's created_at, so a test can place a row
+// on either side of the automatic-mode boundary without waiting for a clock.
+func (h *identifyHarness) setQueueRowCreatedAt(t *testing.T, queueID int64, at string) {
+	t.Helper()
+	if _, err := h.db.Exec(`UPDATE import_queue SET created_at = ? WHERE id = ?`, at, queueID); err != nil {
+		t.Fatalf("set created_at: %v", err)
+	}
+}
+
+// watchOptionsWrittenAt returns the stored watch.options.updated_at, parsed.
+func (h *identifyHarness) watchOptionsWrittenAt(t *testing.T) time.Time {
+	t.Helper()
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT COALESCE(updated_at, '') FROM settings WHERE key = ?`,
+		settings.KeyWatchOptions).Scan(&raw); err != nil {
+		t.Fatalf("read watch.options updated_at: %v", err)
+	}
+	written, ok := store.ParseTimestamp(raw)
+	if !ok {
+		t.Fatalf("watch.options updated_at = %q is not parseable", raw)
+	}
+	return written
+}
+
+// TestRetryUnmatchedKeepsPreSwitchBacklog pins the #497 boundary on the retry
+// path: a row queued before automatic mode took effect is backlog, so the retry
+// may match it but must leave approval to the operator, and say why.
+func TestRetryUnmatchedKeepsPreSwitchBacklog(t *testing.T) {
 	h := newGateHarness(t)
 	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, "2000-01-01 00:00:00")
 	h.useProbe(t, polishOnlyProbeJSON)
+	logs := captureQueueLog(t)
 
 	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
 		t.Fatalf("RetryUnmatched: %v", err)
@@ -2077,7 +2263,79 @@ func TestRetryUnmatchedNeverAutoApproves(t *testing.T) {
 		t.Fatal("retry did not match the row; the test proves nothing")
 	}
 	if got.Status != "pending_approval" || got.AutoAccepted {
-		t.Fatalf("status = %q auto = %v, want the retry to leave the row for the operator", got.Status, got.AutoAccepted)
+		t.Fatalf("status = %q auto = %v, want the pre-switch row left for the operator", got.Status, got.AutoAccepted)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "queued before automatic mode took effect") {
+		t.Errorf("skip was not logged:\n%s", out)
+	}
+	if !strings.Contains(out, `created_at="2000-01-01 00:00:00"`) {
+		t.Errorf("skip log lacks the row's timestamp:\n%s", out)
+	}
+	if !strings.Contains(out, "mode_since=") {
+		t.Errorf("skip log lacks the boundary:\n%s", out)
+	}
+}
+
+// TestRetryUnmatchedAutoAcceptsPostSwitchRow is #497's acceptance case: a row
+// queued after automatic mode took effect, matched only once the library pass
+// found the title, is approved by the retry just as ingest would have.
+func TestRetryUnmatchedAutoAcceptsPostSwitchRow(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, h.watchOptionsWrittenAt(t).Add(time.Second).Format("2006-01-02 15:04:05"))
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.RetryUnmatched(context.Background()); err != nil {
+		t.Fatalf("RetryUnmatched: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("row = status %q auto %v, want a post-switch row auto-accepted", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSameSecondRowIsPostSwitch pins the >= half of the boundary: a
+// row recorded in the same second the mode was written is eligible, so that
+// second's ingest is not stranded for ever. The cost is the documented
+// one-second backlog ambiguity.
+func TestAutoAcceptSameSecondRowIsPostSwitch(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, h.watchOptionsWrittenAt(t).Format("2006-01-02 15:04:05"))
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("row = status %q auto %v, want a same-second row auto-accepted", got.Status, got.AutoAccepted)
+	}
+}
+
+// TestAutoAcceptSkipsOpenBacklogEvenOnIngest pins the guard to the gate, not to
+// its caller: even the ingest entry point refuses a row recorded before the
+// mode took effect, so no path can approve backlog.
+func TestAutoAcceptSkipsOpenBacklogEvenOnIngest(t *testing.T) {
+	h := newGateHarness(t)
+	queueID, _ := h.seedGateMovie(t, "Shrek.2001.PL.DUB.mkv")
+	h.setQueueRowCreatedAt(t, queueID, "2000-01-01 00:00:00")
+	h.useProbe(t, polishOnlyProbeJSON)
+	logs := captureQueueLog(t)
+
+	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched {
+		t.Fatal("the gate's own match was not written; the test proves nothing")
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Fatalf("status = %q auto = %v, want a pre-switch row left pending", got.Status, got.AutoAccepted)
+	}
+	if !strings.Contains(logs.String(), "queued before automatic mode took effect") {
+		t.Errorf("skip was not logged:\n%s", logs.String())
 	}
 }
 

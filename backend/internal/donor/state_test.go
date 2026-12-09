@@ -313,7 +313,13 @@ func TestStateActions(t *testing.T) {
 		if got, want := s.CanApprove(), s == StateReady; got != want {
 			t.Errorf("%q CanApprove() = %v, want %v", s, got, want)
 		}
-		pending := s != StateNotPickedUp && !s.Terminal() && s != StateApproved
+		if got, want := s.Restorable(), s == StateRejected; got != want {
+			t.Errorf("%q Restorable() = %v, want %v", s, got, want)
+		}
+		if got, want := s.Terminal(), s == StateCompleted || s == StateFailed; got != want {
+			t.Errorf("%q Terminal() = %v, want %v", s, got, want)
+		}
+		pending := s != StateNotPickedUp && !s.Terminal() && s != StateApproved && !s.Restorable()
 		if got := s.CanReject(); got != pending {
 			t.Errorf("%q CanReject() = %v, want %v", s, got, pending)
 		}

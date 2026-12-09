@@ -109,7 +109,7 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
   },
   'audio.options': {
     rules:
-      'Ordered, opt-in Transcode Rules. The first enabled rule whose conditions all match the PRE-TEMPO vault track is applied to a copy in the temp folder; with no rules the audio is copied losslessly and nothing is re-encoded.',
+      'Ordered, opt-in Transcode Rules. The first enabled rule whose conditions all match the PRE-TEMPO vault track is applied to a copy in the temp folder; with no rules the audio is copied losslessly and nothing is re-encoded. A new rule starts disabled and a rule with no conditions shows an inline warning, because it matches every track.',
     when_source_codecs:
       'Source codec names (ffmpeg codec_name values such as pcm_s16le or ac3). The track matches if its codec appears anywhere in this list; entries are compared case-insensitively.',
     when_source_codec_regex:
@@ -136,7 +136,7 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
       'Explicit ffmpeg output layout (stereo, 5.1, ...). Takes precedence over the channel count when both are set.',
     then_sample_rate: 'Output sample rate in Hz.',
     enabled:
-      'Disabled rules stay in the list but are never matched. Rules are evaluated top to bottom; move a rule up to give it priority.',
+      'Disabled rules stay in the list but are never matched. Rules are evaluated top to bottom; move a rule up to give it priority. A rule with no conditions matches every track, so enabling one re-encodes all injected audio.',
   },
   'watch.options': {
     scan_interval_sec:

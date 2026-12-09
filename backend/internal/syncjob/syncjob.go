@@ -38,8 +38,10 @@ import (
 	"time"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
+	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/dsp/mfcc"
 	"github.com/Subject412/dubarr/backend/internal/dsp/wav"
+	"github.com/Subject412/dubarr/backend/internal/httpsec"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 	"github.com/Subject412/dubarr/backend/internal/reflang"
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -183,7 +185,7 @@ type Service struct {
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
 //	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
 //	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
-//	POST /api/sync/jobs/{id}/cancel  dismiss a job in review (200)
+//	POST /api/sync/jobs/{id}/cancel  cancel a queued, held or needs-review job (200)
 //	GET  /api/sync/jobs/{id}/preview a scene manifest for a job in review
 //	POST /api/sync/jobs/{id}/preview/scene generate another candidate window
 //	GET  /api/sync/jobs/{id}/preview/{scene}/{file} a sample, byte-ranged
@@ -221,7 +223,9 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
 	mux.Handle("GET /api/sync/jobs/{id}/hints", admin(svc.handleHints))
 	mux.Handle("POST /api/sync/jobs/{id}/cancel", admin(svc.handleCancel))
-	mux.Handle("GET /api/sync/jobs/{id}/preview", admin(svc.handlePreview))
+	// The preview manifest is a state-changing GET (it queues an encode), so a
+	// cross-site browser caller is refused before auth runs (#489).
+	mux.Handle("GET /api/sync/jobs/{id}/preview", httpsec.SameOriginOnly(admin(svc.handlePreview)))
 	mux.Handle("POST /api/sync/jobs/{id}/preview/scene", admin(svc.handlePreviewScene))
 	mux.Handle("GET /api/sync/jobs/{id}/preview/{scene}/{file}", admin(svc.handlePreviewMedia))
 	mux.Handle("GET /api/history/extractions", admin(svc.handleExtractionHistory))
@@ -386,6 +390,23 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "library target not found")
 		return
 	}
+	// #498: a vault track and a library target from different titles must never
+	// be paired. The check runs before the duplicate-language verdict so a
+	// mismatched target cannot pretend to decide it.
+	if matched, err := s.store.VaultTrackMatchesLibraryTarget(r.Context(), track.ID, lib.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not compare the vault track and the library target")
+		return
+	} else if !matched {
+		writeError(w, http.StatusConflict, differentTitleRefusal)
+		return
+	}
+	// #501: appending a second track in a language the target already carries
+	// publishes "success" without the requested dub. The mirror is the same
+	// source donor approval reads; the mux re-checks the live container.
+	if probe.HasLanguage(lib.AudioLanguages, track.LangISO2) {
+		writeError(w, http.StatusConflict, duplicateLanguageRefusal(track.LangISO2))
+		return
+	}
 	if err := eligibilityError(lib, req.ForceIgnoreTagFilter); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -409,6 +430,23 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, jobInfo(rec))
 }
+
+// duplicateLanguageRefusal is #501's create/publish sentence. The token is
+// donor.ReasonDuplicateLanguage: approval refuses the same condition under
+// the same verdict, so the operator reads one rule.
+func duplicateLanguageRefusal(code string) string {
+	name := probe.LanguageName(code)
+	if name == "" {
+		name = code
+	}
+	return fmt.Sprintf("target already carries %s; refusing to append a duplicate audio track (%s); replace the existing track from the Vault if it should be swapped",
+		name, donor.ReasonDuplicateLanguage)
+}
+
+// differentTitleRefusal is #498's create/publish sentence. Identity is the
+// reuse join's rule (store.VaultTrackMatchesLibraryTarget), not a second
+// heuristic: a mismatch means the pair names two different titles.
+const differentTitleRefusal = "the vault track and the library target are different titles; refusing to pair them"
 
 // eligibilityError enforces the Processing Gate verdict. Force (already checked
 // against settings by the caller) bypasses the gate only: a target with no
@@ -570,8 +608,10 @@ type MuxQueueItem struct {
 	// claimed by the worker and offers no click.
 	CanStart   bool `json:"can_start"`
 	CanDismiss bool `json:"can_dismiss"`
-	// CanHint and CanCancel are the review hand-off: both true exactly on
-	// needs_review, where Start is not offered and Dismiss does not apply.
+	// CanHint is the review hand-off: true exactly on needs_review, where Start
+	// is not offered and Dismiss does not apply. CanCancel is the transition
+	// table's move to cancelled — queued, held and needs_review today — so the
+	// queue offers Cancel exactly where the route would accept it.
 	CanHint   bool `json:"can_hint"`
 	CanCancel bool `json:"can_cancel"`
 	// AnchorFilmTimeMS is the report checkpoint the bench should open at (its
@@ -713,7 +753,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		CanStart:           canStart(job, manual),
 		CanDismiss:         job.Status == store.SyncJobFailed && strings.TrimSpace(job.DismissedAt) == "",
 		CanHint:            job.Status == store.SyncJobNeedsReview,
-		CanCancel:          job.Status == store.SyncJobNeedsReview,
+		CanCancel:          store.CanTransitionSyncJob(job.Status, store.SyncJobCancelled),
 		AnchorFilmTimeMS:   job.AnchorFilmTimeMS,
 		HintCount:          job.HintCount,
 		LastHintMS:         job.LastHintMS,
@@ -843,6 +883,32 @@ func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 	id, ok := syncJobID(w, r)
 	if !ok {
 		return
+	}
+	// #501: the mirror may have learned the language since the job was created
+	// (a sibling just published). Refuse before the marker so Publish never
+	// admits a second track; the mux still re-checks the live container.
+	rec, found, err := s.store.SyncJobByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read the sync job")
+		return
+	}
+	if found {
+		// #498: the target row may have changed since creation, or the job may
+		// predate the create guard. Refuse a mismatched pair before the marker.
+		if matched, merr := s.store.VaultTrackMatchesLibraryTarget(r.Context(), rec.TargetTrackID, rec.TargetLibraryCacheID); merr != nil {
+			writeError(w, http.StatusInternalServerError, "could not compare the vault track and the library target")
+			return
+		} else if !matched {
+			writeError(w, http.StatusConflict, differentTitleRefusal)
+			return
+		}
+		if lib, ok, lerr := s.store.LibraryCacheJobTargetByID(r.Context(), rec.TargetLibraryCacheID); lerr != nil {
+			writeError(w, http.StatusInternalServerError, "could not read the library target")
+			return
+		} else if ok && probe.HasLanguage(lib.AudioLanguages, rec.TargetLangISO2) {
+			writeError(w, http.StatusConflict, duplicateLanguageRefusal(rec.TargetLangISO2))
+			return
+		}
 	}
 	if err := s.store.RequestSyncJobPublish(r.Context(), id); err != nil {
 		switch {

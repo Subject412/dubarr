@@ -69,10 +69,15 @@ type WatchFileCandidate struct {
 	// State/StateReason are the donor state and its short human sentence.
 	State       string `json:"state"`
 	StateReason string `json:"state_reason"`
-	// ArrStatus is how the media manager stood when this row was read:
-	// "reachable" | "unchecked" | "not_configured" | "connection_failed" |
-	// "unknown". It is a read-time diagnostic, not a donor state, and it gates
-	// the row's Identify control; an absent value means "not diagnosed".
+	// Restorable reports that the row is a rejected candidate the operator may
+	// put back into the approval queue. It is the one action a rejected donor
+	// offers; the page reads it instead of inferring an action from State.
+	Restorable bool `json:"restorable,omitempty"`
+	// ArrStatus is the last recorded arr sync check for this row (may be stale
+	// until the next poll): "reachable" | "unchecked" | "not_configured" |
+	// "connection_failed" | "unknown". It is a read-time diagnostic, not a donor
+	// state, and it gates the row's Identify control; an absent value means
+	// "not diagnosed".
 	ArrStatus string `json:"arr_status,omitempty"`
 	// ArrKind names the one instance the sentence/link is about, "" when both
 	// or neither apply.
@@ -135,8 +140,9 @@ type WatchFileItem struct {
 }
 
 // WatchFilesResponse is the donor listing: the watch folder's disk walk plus the
-// in-flight and undismissed-failed rows still owned by the queue. Configured is
-// false when storage.paths.watch_dir is blank; ScanError is a human sentence for
+// in-flight, undismissed-failed and restorable-rejected rows still owned by the
+// queue. Configured is false when storage.paths.watch_dir is blank; ScanError is
+// a human sentence for
 // a configured-but-unreadable root or a per-file warning, PolicyError is a human
 // sentence for an unreadable languages policy (the listing falls back to the
 // shipped defaults). Neither ever makes the request fail.
@@ -151,17 +157,18 @@ type WatchFilesResponse struct {
 // handleWatchFiles lists the work in the configured watch folder: every file
 // with no recorded row yet, joined to its import_queue candidate when one
 // exists, plus every row still in flight. A pending row is work the operator
-// must decide on; a failed row is work until dismissed; an extracting row and a
-// completed row within the grace window stay visible even after the source file
-// is gone, because the row is the truth about a job the queue already owns
-// (#196, #335).
+// must decide on; a rejected row whose donor file is still on disk is work the
+// operator may restore; a failed row is work until dismissed; an extracting row
+// and a completed row within the grace window stay visible even after the
+// source file is gone, because the row is the truth about a job the queue
+// already owns (#196, #335, #503).
 //
 // The listing walks the disk once, issues one SELECT for the candidate map and
 // one batched SELECT for the vault languages, and probes only a matched
 // single-episode row whose target is a regular file. It never scans, records,
 // updates or deletes a row. After the walk it synthesises one item for each
-// visible row the walk did not find; a pending row is never synthesised, so an
-// approvable donor whose file is gone cannot be offered.
+// visible row the walk did not find; a pending or rejected row is never
+// synthesised, so a donor whose file is gone cannot be approved or restored.
 //
 // The optional, repeatable `assign=<queue_id>:<stream_index>:<language>` query
 // recomputes the per-track decision with the operator's language assignments,
@@ -261,14 +268,15 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	// A row whose source file is gone is still work while the queue owns it:
 	// synthesise the item from the row so an in-flight extraction, a recent
-	// completion and an undismissed failure stay visible. A pending row is
-	// never synthesised: approving a file that is no longer there is not an
-	// action the page may offer.
+	// completion and an undismissed failure stay visible. A pending or rejected
+	// row is never synthesised: approving or restoring a file that is no longer
+	// there is not an action the page may offer.
 	for _, row := range rows {
 		if _, walked := listed[row.SourceFilePath]; walked {
 			continue
 		}
-		if !visibleImportRow(row, now) || store.ImportStatus(row.Status) == store.ImportPendingApproval {
+		status := store.ImportStatus(row.Status)
+		if !visibleImportRow(row, now) || status == store.ImportPendingApproval || status == store.ImportIgnored {
 			continue
 		}
 		items = append(items, WatchFileItem{
@@ -289,15 +297,16 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 const completedImportGrace = 30 * time.Second
 
 // visibleImportRow reports whether one queue row is work the donor listing
-// shows: a pending row the operator must decide on, an in-flight extraction, a
-// failed row they have not acknowledged yet, or a completed row still inside the
-// grace window. Every other status (ignored, the unused scanning) is absent, as
-// is a failed row that already carries dismissed_at. A completed row whose
+// shows: a pending row the operator must decide on, a rejected row they may
+// restore (the walk decides whether its file is still there), an in-flight
+// extraction, a failed row they have not acknowledged yet, or a completed row
+// still inside the grace window. The unused scanning status is absent, as is a
+// failed row that already carries dismissed_at. A completed row whose
 // updated_at is empty or unparseable is not visible: the grace fails closed, so
 // a legacy row can never resurrect.
 func visibleImportRow(row store.ImportCandidateSummary, now time.Time) bool {
 	switch store.ImportStatus(row.Status) {
-	case store.ImportPendingApproval, store.ImportExtracting:
+	case store.ImportPendingApproval, store.ImportIgnored, store.ImportExtracting:
 		return true
 	case store.ImportFailed:
 		return row.DismissedAt == ""
@@ -433,6 +442,7 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		Matched:              row.Matched,
 		State:                string(view.State),
 		StateReason:          view.Reason,
+		Restorable:           view.State.Restorable(),
 		LibraryTitle:         row.LibraryTitle,
 		Year:                 row.Year,
 		MediaType:            row.MediaType,
@@ -583,7 +593,7 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 		}
 		return "Failed."
 	case donor.StateRejected:
-		return "Rejected."
+		return "Rejected; restore it to review the donor again."
 	default:
 		// not_identified, and the UI-only not_picked_up a row never reaches.
 		return arr.notIdentifiedReason()

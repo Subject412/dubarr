@@ -35,8 +35,48 @@ const LAYOUTS = [
   '7.1',
 ]
 
+/**
+ * Output layouts libopus (mapping family 1) can encode: `quad` is the
+ * four-channel name, and 2.1/4.0 are refused by validateRule. The other codecs
+ * accept the wider set, so the `then` list is chosen per codec.
+ */
+const OPUS_LAYOUTS = ['mono', 'stereo', '3.0', 'quad', '5.0', '5.1', '6.1', '7.1']
+const THEN_LAYOUTS = ['mono', 'stereo', '2.1', '3.0', 'quad', '4.0', '5.0', '5.1', '6.1', '7.1']
+
+/** thenLayouts are the output layouts the selected codec can encode. */
+function thenLayouts(codec: TranscodeCodec | undefined): string[] {
+  return (codec ?? 'opus') === 'opus' ? OPUS_LAYOUTS : THEN_LAYOUTS
+}
+
 function newRule(): TranscodeRule {
-  return { enabled: true, when: { source_codecs: [] }, then: { codec: 'opus' } }
+  // Created disabled: an unconditioned rule would otherwise re-encode every
+  // injected track. The operator enables it after setting its conditions.
+  return { enabled: false, when: { source_codecs: [] }, then: { codec: 'opus' } }
+}
+
+/**
+ * True when a rule's `when` carries no effective condition, which the engine
+ * treats as "match every track". Blank strings and cleared (null/NaN) numeric
+ * fields count as absent, so the warning cannot disappear on a half-typed value.
+ */
+function matchesEveryTrack(when: Partial<TranscodeRule['when']> | undefined): boolean {
+  if (!when) return true
+  if ((when.source_codecs ?? []).some((codec) => codec.trim() !== '')) return false
+  const texts = [
+    when.source_codec_regex,
+    when.channel_layout,
+    when.lang_iso2,
+    when.variant,
+  ]
+  if (texts.some((text) => typeof text === 'string' && text.trim() !== '')) return false
+  const numbers = [
+    when.min_bitrate_bps,
+    when.max_bitrate_bps,
+    when.channel_count,
+    when.sample_rate,
+  ]
+  if (numbers.some((value) => typeof value === 'number' && !Number.isNaN(value))) return false
+  return true
 }
 
 // pruneActions keeps the action payload valid when the output codec changes:
@@ -59,9 +99,12 @@ function pruneActions(
     next.bitrate_bps = undefined
   }
   // Keep any previously chosen channels/layout/sample rate only when they
-  // still make sense; they are harmless for every re-encoding action.
+  // still make sense; a layout the new codec cannot encode is dropped rather
+  // than saved for validateRule to refuse (2.1 or 4.0 under libopus).
   next.channels = prev.channels
-  next.channel_layout = prev.channel_layout
+  const layouts = thenLayouts(codec)
+  next.channel_layout =
+    prev.channel_layout && layouts.includes(prev.channel_layout) ? prev.channel_layout : undefined
   next.sample_rate = prev.sample_rate
   return next
 }
@@ -213,6 +256,14 @@ export function TranscodeRulesEditor({
               </div>
             </div>
 
+            {matchesEveryTrack(rule.when) && (
+              <p data-testid={`rule-${n}-catch-all`} className="text-xs text-amber-300">
+                {rule.enabled
+                  ? 'This rule has no conditions, so it matches every track and re-encodes all injected audio.'
+                  : 'This rule has no conditions yet; once enabled it will match every track.'}
+              </p>
+            )}
+
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-3">
                 <span className="block text-sm font-medium text-zinc-300">If all of these match</span>
@@ -338,7 +389,7 @@ export function TranscodeRulesEditor({
                         onChange={(event) => updateThen(index, { channel_layout: event.target.value })}
                       >
                         <option value="">match channels</option>
-                        {LAYOUTS.map((layout) => (
+                        {thenLayouts(rule.then.codec).map((layout) => (
                           <option key={layout} value={layout}>
                             {layout}
                           </option>

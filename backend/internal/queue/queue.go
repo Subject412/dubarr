@@ -199,7 +199,10 @@ type approveTrack struct {
 // explicit selection and there is no export-policy fallback. library_cache_id
 // supplies a manual match for a row the automatic parse could not identify, and
 // force_ignore_tag_filter carries the operator's "approve without waiting for
-// tags" intent (recorded only when the settings allow forcing).
+// tags" intent. When the flag is set and security.options
+// .allow_force_tag_override is off, handleApprove refuses the whole request with
+// 409 "force override disabled"; the approval core's own check is only
+// defence-in-depth.
 type approveRequest struct {
 	LibraryCacheID       int64          `json:"library_cache_id"`
 	Tracks               []approveTrack `json:"tracks"`
@@ -314,6 +317,16 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.LibraryCacheID < 0 {
 		writeError(w, http.StatusBadRequest, "invalid library_cache_id")
+		return
+	}
+	// The flag requests the escape hatch; it does not grant it. With
+	// security.options.allow_force_tag_override off, refuse before any I/O with
+	// the same 409 sentence the Studio's job creation uses, rather than
+	// recording an approval that quietly dropped the flag. This check runs
+	// before the track check so a force request with no tracks answers the
+	// flag refusal, the Studio's precedence.
+	if req.ForceIgnoreTagFilter && !s.forceTagOverrideAllowed(r.Context()) {
+		writeError(w, http.StatusConflict, "force override disabled")
 		return
 	}
 	if len(req.Tracks) == 0 {
@@ -536,10 +549,12 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 		return approveConflictf("select at least one donor track")
 	}
 
-	// The override is the operator's explicit "start now": it is recorded only
-	// when the settings allow forcing at all (security.options
-	// .allow_force_tag_override, ADR-0005), so a request cannot grant itself the
-	// escape hatch.
+	// The override is the operator's explicit "start now". Defence-in-depth: the
+	// HTTP handler already refuses a force request while
+	// security.options.allow_force_tag_override (ADR-0005) is off, and this core
+	// is shared with the auto-accept gate, which never sets force. Keeping the
+	// check here means a future caller cannot record an override the settings do
+	// not permit.
 	force := req.ForceIgnoreTagFilter && s.forceTagOverrideAllowed(ctx)
 	err = s.store.ApproveImportCandidate(ctx, summary.ID, store.ImportApproval{
 		Tracks:               selection,

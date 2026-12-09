@@ -1397,6 +1397,72 @@ func TestApproveSecondTimeConflicts(t *testing.T) {
 	}
 }
 
+// TestApproveRefusesForceWhenOverrideDisabled pins #506: the flag requests the
+// escape hatch, it does not grant it. With security.options
+// .allow_force_tag_override off, approve answers the Studio's 409 and writes
+// nothing, instead of recording the approval and silently dropping the flag.
+func TestApproveRefusesForceWhenOverrideDisabled(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}],"force_ignore_tag_filter":true}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("force approve = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+	}
+	if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"force override disabled"}` {
+		t.Errorf("body = %s, want the Studio's 409 sentence", body)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+	// selected_exports_json is NOT NULL DEFAULT '[]', so "no write" means the
+	// row still holds the empty list, not a NULL the schema cannot produce.
+	var selection string
+	if err := h.db.QueryRow(
+		`SELECT selected_exports_json FROM import_queue WHERE id = ?`, id).Scan(&selection); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	if selection != "[]" {
+		t.Errorf("selected_exports_json = %q, want the untouched empty list", selection)
+	}
+}
+
+// TestApproveRecordsForceWhenOverrideEnabled is the other half of #506: with
+// the setting on, the same request succeeds and the persisted document carries
+// the operator's override.
+func TestApproveRecordsForceWhenOverrideEnabled(t *testing.T) {
+	h := newHarness(t)
+	h.enableForceTagOverride(t)
+	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}],"force_ignore_tag_filter":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("force approve = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var raw string
+	if err := h.db.QueryRow(
+		`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read parsed_raw_json: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("decode parsed_raw_json: %v (%s)", err, raw)
+	}
+	blob, ok := doc["force_ignore_tag_filter"]
+	if !ok {
+		t.Fatalf("parsed_raw_json = %s, want force_ignore_tag_filter recorded", raw)
+	}
+	var force bool
+	if err := json.Unmarshal(blob, &force); err != nil {
+		t.Fatalf("decode force_ignore_tag_filter: %v", err)
+	}
+	if !force {
+		t.Errorf("force_ignore_tag_filter = false, want true (%s)", raw)
+	}
+}
+
 func TestMatchReturnsDonorState(t *testing.T) {
 	h := newHarness(t)
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)

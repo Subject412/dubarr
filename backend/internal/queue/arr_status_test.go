@@ -30,6 +30,32 @@ func arrHealthUnchecked(kind string) store.ArrInstanceHealth {
 	return store.ArrInstanceHealth{Kind: kind}
 }
 
+// TestArrKindsPhrase pins the one phrase the plural sentences are worded from:
+// canonical order regardless of input order, a bare kind for one, and the
+// two-instance phrase otherwise. It is the helper's only test because it is the
+// helper's only job.
+func TestArrKindsPhrase(t *testing.T) {
+	tests := []struct {
+		name  string
+		kinds []string
+		want  string
+	}{
+		{name: "no kinds", kinds: nil, want: "Radarr and Sonarr"},
+		{name: "empty", kinds: []string{}, want: "Radarr and Sonarr"},
+		{name: "both kinds", kinds: []string{"radarr", "sonarr"}, want: "Radarr and Sonarr"},
+		{name: "both, input order reversed", kinds: []string{"sonarr", "radarr"}, want: "Radarr and Sonarr"},
+		{name: "sonarr only", kinds: []string{"sonarr"}, want: "Sonarr"},
+		{name: "radarr only", kinds: []string{"radarr"}, want: "Radarr"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := arrKindsPhrase(tt.kinds); got != tt.want {
+				t.Fatalf("arrKindsPhrase(%v) = %q, want %q", tt.kinds, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestClassifyArrAvailability is the read-time diagnosis table: no connection,
 // a disabled one, an enabled one we never asked, a reachable one, a failed one
 // with and without a classified cause, and the mixed edges. Kinds stay in

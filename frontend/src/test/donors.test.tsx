@@ -2817,6 +2817,7 @@ describe('donor track language assignment (#197)', () => {
 
     const row = await screen.findByTestId('donor-item-21')
     const hint = within(row).getByTestId('track-language-policy-1')
+    expect(hint).toHaveTextContent('No donor languages are configured.')
     expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
       'href',
       '/settings?section=languages.policy',
@@ -2824,6 +2825,25 @@ describe('donor track language assignment (#197)', () => {
     await user.click(within(row).getByLabelText('Language for track 1'))
     expect(await screen.findByRole('option', { name: 'Any language' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Polish (pol)' })).not.toBeInTheDocument()
+  })
+
+  it('says the policy resolves to nothing when donor languages are configured but unusable (#483)', async () => {
+    // `org` alone admits only the matched title's original language; this row
+    // has none, so the resolved set is empty while the policy is not.
+    vi.stubGlobal(
+      'fetch',
+      donorsFetch({ files: [untaggedFile], settings: settingsBody('manual', false, ['org']) }),
+    )
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const hint = within(row).getByTestId('track-language-policy-1')
+    expect(hint).toHaveTextContent('The donor-language policy admits no language for this title.')
+    expect(hint).not.toHaveTextContent('No donor languages are configured.')
+    expect(within(hint).getByRole('link', { name: 'Settings → Donor languages' })).toHaveAttribute(
+      'href',
+      '/settings?section=languages.policy',
+    )
   })
 
   it('offers the same settings link on a read-only row when the policy admits nothing (#468)', async () => {
@@ -3257,7 +3277,7 @@ describe('compact donor row (#344)', () => {
 })
 
 describe('not-identified arr diagnosis (#463)', () => {
-  it('names a missing arr connection and links to the Radarr card', async () => {
+  it('names a missing arr connection and links to settings, not one product card', async () => {
     const file = {
       ...notIdentifiedFile,
       candidate: {
@@ -3276,8 +3296,8 @@ describe('not-identified arr diagnosis (#463)', () => {
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
       'No Radarr or Sonarr connection is set up or enabled',
     )
-    const fix = within(row).getByRole('link', { name: 'Fix connection' })
-    expect(fix).toHaveAttribute('href', '/settings?section=arr.radarr')
+    const fix = within(row).getByRole('link', { name: 'Fix connections' })
+    expect(fix).toHaveAttribute('href', '/settings')
     expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
 
     const menu = await openRowMenu(user, row)
@@ -3288,6 +3308,29 @@ describe('not-identified arr diagnosis (#463)', () => {
     await user.click(within(menu).getByRole('menuitem', { name: 'Match manually' }))
     expect(within(row).getByRole('textbox', { name: 'Search the arr library' })).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: /Identify/ })).not.toBeInTheDocument()
+  })
+
+  it('does not link only Radarr when both arr reads failed (#483)', async () => {
+    const file = {
+      ...notIdentifiedFile,
+      candidate: {
+        ...notIdentifiedFile.candidate,
+        state_reason:
+          'The Radarr and Sonarr connections failed. Check them in Settings → Radarr/Sonarr.',
+        arr_status: 'connection_failed',
+        arr_kind: '',
+      },
+    }
+    vi.stubGlobal('fetch', donorsFetch({ files: [file] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-4')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'The Radarr and Sonarr connections failed',
+    )
+    const fix = within(row).getByRole('link', { name: 'Fix connections' })
+    expect(fix).toHaveAttribute('href', '/settings')
+    expect(within(row).queryByRole('link', { name: 'Fix connection' })).not.toBeInTheDocument()
   })
 
   it('names a failed Sonarr connection and links to the Sonarr card', async () => {

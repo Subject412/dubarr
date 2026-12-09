@@ -11,9 +11,10 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
-// arrReadiness is how the media manager stood for a not_identified row at read
-// time. It is a projection of settings.arr.connections plus arr_instances'
-// last sync verdict; nothing here dials arr or writes a row.
+// arrReadiness is the last recorded arr sync check for a not_identified row
+// (may be stale until the next poll). It is a projection of
+// settings.arr.connections plus arr_instances' last sync verdict; nothing here
+// dials arr or writes a row.
 type arrReadiness string
 
 const (
@@ -225,12 +226,12 @@ func (a arrAvailability) notIdentifiedReason() string {
 			}
 			return sentence + ". Check the " + label + " card in Settings → Radarr/Sonarr."
 		}
-		return "The Radarr and Sonarr connections failed. Check them in Settings → Radarr/Sonarr."
+		return "The " + arrKindsPhrase(a.Kinds) + " connections failed. Check them in Settings → Radarr/Sonarr."
 	case arrUnchecked:
 		if len(a.Kinds) == 1 {
 			return "The " + arrKindLabel(a.Kinds[0]) + " connection has not been checked yet; identify the release, or test it in Settings → Radarr/Sonarr."
 		}
-		return "The Radarr and Sonarr connections have not been checked yet; identify the release, or test them in Settings → Radarr/Sonarr."
+		return "The " + arrKindsPhrase(a.Kinds) + " connections have not been checked yet; identify the release, or test them in Settings → Radarr/Sonarr."
 	case arrUnknown:
 		return "dubarr could not read the arr connection state; check Settings → Radarr/Sonarr."
 	default:

@@ -18,7 +18,7 @@ import {
   type WatchFileTrack,
 } from '../lib/api'
 import { cn } from '../lib/cn'
-import { elapsedLabel } from '../lib/library'
+import { arrSettingsHref as arrKindSettingsHref, elapsedLabel } from '../lib/library'
 import { setStateLabel } from '../lib/vault'
 import {
   queryKeys,
@@ -156,11 +156,15 @@ function identifyAvailable(candidate: WatchFileCandidate | null): boolean {
   return true
 }
 
-/** The settings card the "Fix connection" link opens. */
-function arrSettingsHref(candidate: WatchFileCandidate | null): string {
-  return candidate?.arr_kind === 'sonarr'
-    ? '/settings?section=arr.sonarr'
-    : '/settings?section=arr.radarr'
+/**
+ * Where the "Fix connection(s)" link goes: the one product card for a known
+ * kind, and the settings page itself when the row names neither. Both-failed and
+ * not-configured rows render both cards, so they must not land on Radarr's.
+ */
+function arrFixHref(candidate: WatchFileCandidate | null): string {
+  const kind = candidate?.arr_kind
+  if (kind === 'radarr' || kind === 'sonarr') return arrKindSettingsHref(kind)
+  return '/settings'
 }
 
 /**
@@ -345,15 +349,27 @@ function fileTagged(track: WatchFileTrack): boolean {
 /**
  * The way out of a row whose donor policy admits no concrete language: without
  * it the picker has no option to offer, and a read-only row would show only
- * "Change language", which cannot resolve the policy.
+ * "Change language", which cannot resolve the policy. Two causes read
+ * differently: an empty policy is a configuration gap, while a non-empty one
+ * that resolves to nothing (`org` with no original language) already admits
+ * every language it can — only a title with a usable language will.
  */
-function EmptyPolicyHint({ streamIndex }: { streamIndex: number }) {
+function EmptyPolicyHint({
+  streamIndex,
+  configured,
+}: {
+  streamIndex: number
+  /** Whether `donor_languages` itself is non-empty. */
+  configured: boolean
+}) {
   return (
     <p
       data-testid={`track-language-policy-${streamIndex}`}
       className="max-w-48 text-[11px] text-zinc-400"
     >
-      No donor languages are configured.{' '}
+      {configured
+        ? 'The donor-language policy admits no language for this title.'
+        : 'No donor languages are configured.'}{' '}
       <Link
         to="/settings?section=languages.policy"
         className="underline underline-offset-2 hover:text-zinc-300"
@@ -375,6 +391,7 @@ function TrackLanguageCell({
   assignment,
   onAssign,
   allowedCodes,
+  policyConfigured,
   invalidLanguage,
 }: {
   track: WatchFileTrack
@@ -382,6 +399,8 @@ function TrackLanguageCell({
   onAssign: (streamIndex: number, language: string) => void
   /** The codes the donor policy admits; undefined leaves the vocabulary whole. */
   allowedCodes?: string[]
+  /** Whether `donor_languages` is non-empty, so the empty hint says which cause it is. */
+  policyConfigured: boolean
   /** The refused code, when this assignment is outside `donor_languages`. */
   invalidLanguage?: string
 }) {
@@ -438,7 +457,12 @@ function TrackLanguageCell({
             Change language
           </Button>
         )}
-        {policyEmpty && <EmptyPolicyHint streamIndex={track.stream_index} />}
+        {policyEmpty && (
+          <EmptyPolicyHint
+            streamIndex={track.stream_index}
+            configured={policyConfigured}
+          />
+        )}
       </div>
     )
   }
@@ -475,7 +499,12 @@ function TrackLanguageCell({
           </Link>
         </p>
       )}
-      {policyEmpty && <EmptyPolicyHint streamIndex={track.stream_index} />}
+      {policyEmpty && (
+        <EmptyPolicyHint
+          streamIndex={track.stream_index}
+          configured={policyConfigured}
+        />
+      )}
     </div>
   )
 }
@@ -494,6 +523,7 @@ function TrackTable({
   onAssign,
   onUpgrade,
   allowedCodes,
+  policyConfigured,
   invalidLanguages,
 }: {
   /** The queue row the preview route names; the descriptor acts on this row. */
@@ -507,6 +537,8 @@ function TrackTable({
   onUpgrade?: (track: WatchFileTrack) => void
   /** The admitted donor-policy codes; undefined leaves the picker unfiltered. */
   allowedCodes?: string[]
+  /** Whether `donor_languages` is non-empty, forwarded to each language cell. */
+  policyConfigured: boolean
   /** The refused language per stream index, so the cell renders its field error. */
   invalidLanguages?: Record<number, string>
 }) {
@@ -551,6 +583,7 @@ function TrackTable({
                       assignment={assignments[track.stream_index]}
                       onAssign={onAssign}
                       allowedCodes={allowedCodes}
+                      policyConfigured={policyConfigured}
                       invalidLanguage={invalidLanguages?.[track.stream_index]}
                     />
                   </td>
@@ -1114,6 +1147,9 @@ function DonorRow({
   }
   const missingLanguage = languageInfo.some((info) => info.gap)
   const allowedCodes = admitted ? Array.from(admitted) : undefined
+  // Whether the policy itself chose anything, which is what tells the empty
+  // picker's two sentences apart; an absent policy is not a configured one.
+  const policyConfigured = (donorLanguages?.length ?? 0) > 0
   const blockReason =
     candidate === null
       ? null
@@ -1450,10 +1486,10 @@ function DonorRow({
                 </Button>
               ) : (
                 <Link
-                  to={arrSettingsHref(candidate)}
+                  to={arrFixHref(candidate)}
                   className="inline-flex items-center justify-center gap-2 rounded-lg border border-ink-600 bg-ink-700 px-3 py-1.5 text-sm font-medium text-zinc-100 transition-colors hover:bg-ink-600"
                 >
-                  Fix connection
+                  {candidate.arr_kind ? 'Fix connection' : 'Fix connections'}
                 </Link>
               )
             )}
@@ -1569,6 +1605,7 @@ function DonorRow({
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}
             allowedCodes={allowedCodes}
+            policyConfigured={policyConfigured}
             invalidLanguages={invalidLanguages}
           />
         )}
@@ -1853,6 +1890,7 @@ function DonorRow({
                     assignment={assignments[track.stream_index]}
                     onAssign={onAssign}
                     allowedCodes={allowedCodes}
+                    policyConfigured={policyConfigured}
                     invalidLanguage={invalidLanguages[track.stream_index]}
                   />
                 ))}

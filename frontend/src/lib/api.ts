@@ -409,10 +409,10 @@ export type WatchFileCandidate = {
   state: DonorState
   state_reason: string
   /**
-   * How the media manager stood when the server read this row: `reachable` |
-   * `unchecked` | `not_configured` | `connection_failed` | `unknown`. Present
-   * only on a `not_identified` row; absent means "not diagnosed". It is a
-   * read-time diagnostic, not a donor state.
+   * The last recorded arr sync check for this row (may be stale until the next
+   * poll): `reachable` | `unchecked` | `not_configured` | `connection_failed` |
+   * `unknown`. Present only on a `not_identified` row; absent means "not
+   * diagnosed". It is a read-time diagnostic, not a donor state.
    */
   arr_status?: 'reachable' | 'unchecked' | 'not_configured' | 'connection_failed' | 'unknown'
   /** The one instance the sentence and the settings link are about; empty when both or neither apply. */

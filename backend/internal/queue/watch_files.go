@@ -73,10 +73,11 @@ type WatchFileCandidate struct {
 	// put back into the approval queue. It is the one action a rejected donor
 	// offers; the page reads it instead of inferring an action from State.
 	Restorable bool `json:"restorable,omitempty"`
-	// ArrStatus is how the media manager stood when this row was read:
-	// "reachable" | "unchecked" | "not_configured" | "connection_failed" |
-	// "unknown". It is a read-time diagnostic, not a donor state, and it gates
-	// the row's Identify control; an absent value means "not diagnosed".
+	// ArrStatus is the last recorded arr sync check for this row (may be stale
+	// until the next poll): "reachable" | "unchecked" | "not_configured" |
+	// "connection_failed" | "unknown". It is a read-time diagnostic, not a donor
+	// state, and it gates the row's Identify control; an absent value means
+	// "not diagnosed".
 	ArrStatus string `json:"arr_status,omitempty"`
 	// ArrKind names the one instance the sentence/link is about, "" when both
 	// or neither apply.

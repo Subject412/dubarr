@@ -7,7 +7,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -795,36 +797,30 @@ func TestDonorPreviewFirstByteTimeout(t *testing.T) {
 	}
 }
 
-// TestPreviewFirstChunkServesInHandBytes proves a stop that races the first
-// read still serves the chunk the process wrote. The chunk is delivered through
-// kill, because that is the real order: the bytes are already in the pipe when
-// the stop fires. A none stop is the handler's 200-with-chunk path; a
-// deadline/cancelled stop would have been the 500.
+// TestPreviewFirstChunkServesInHandBytes proves a stop serves the chunk the
+// process already wrote instead of killing a live transcode. The chunk is in
+// the reader's channel before the wait, so the deadline branch's pre-kill look
+// (and the cancellation branch's) must take it and leave the process alone. A
+// none stop is the handler's 200-with-chunk path; a deadline/cancelled stop
+// would have been the 500.
 func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
 	const audio = "PREVIEWONE\n"
-	// deliver models the reader's pending read returning the bytes the process
-	// wrote before the kill, which is what the drain must find.
-	deliver := func(first chan previewChunk) func() {
-		return func() {
-			first <- previewChunk{data: []byte(audio)}
-		}
-	}
 
 	t.Run("cancelled request", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		first := make(chan previewChunk, 1)
+		first <- previewChunk{data: []byte(audio)}
 		kills := 0
-		kill := deliver(first)
-		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, func() { kills++; kill() })
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, func() { kills++ })
 		if stop != previewStopNone {
 			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not failed", stop)
 		}
 		if string(head.data) != audio {
 			t.Fatalf("served %q, want the in-hand chunk %q", head.data, audio)
 		}
-		if kills != 1 {
-			t.Errorf("kill calls = %d, want the process killed once", kills)
+		if kills != 0 {
+			t.Errorf("kill calls = %d, want the in-hand chunk served without killing", kills)
 		}
 	})
 
@@ -832,18 +828,72 @@ func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
 		deadline := make(chan time.Time, 1)
 		deadline <- time.Now()
 		first := make(chan previewChunk, 1)
+		first <- previewChunk{data: []byte(audio)}
 		kills := 0
-		kill := deliver(first)
-		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, func() { kills++; kill() })
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, func() { kills++ })
 		if stop != previewStopNone {
-			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not failed", stop)
+			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not truncated", stop)
 		}
 		if string(head.data) != audio {
 			t.Fatalf("served %q, want the in-hand chunk %q", head.data, audio)
 		}
+		if kills != 0 {
+			t.Errorf("kill calls = %d, want the in-hand chunk served without killing", kills)
+		}
+	})
+}
+
+// TestPreviewFirstChunkFailsWithoutBytes proves the stop answer the fix
+// preserves: a wait that finds no chunk answers 500, not an empty 200. The EOF
+// is fed through kill, modelling the reader returning as the process dies.
+func TestPreviewFirstChunkFailsWithoutBytes(t *testing.T) {
+	feedEOF := func(first chan previewChunk) func() {
+		return func() { first <- previewChunk{err: io.EOF} }
+	}
+	wantFailure := func(t *testing.T, stop previewStop, head previewChunk) {
+		t.Helper()
+		code, message := previewStopFailure(stop)
+		if code != http.StatusInternalServerError || message != "the preview could not be transcoded" {
+			t.Errorf("answer = %d %q, want 500 naming the failed transcode", code, message)
+		}
+		if len(head.data) != 0 {
+			t.Errorf("served %q bytes after a failed wait", head.data)
+		}
+		if !errors.Is(head.err, io.EOF) {
+			t.Errorf("drained err = %v, want io.EOF", head.err)
+		}
+	}
+
+	t.Run("deadline expired", func(t *testing.T) {
+		deadline := make(chan time.Time, 1)
+		deadline <- time.Now()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		kill := feedEOF(first)
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, func() { kills++; kill() })
+		if stop != previewStopDeadline {
+			t.Fatalf("stop = %v, want deadline", stop)
+		}
 		if kills != 1 {
 			t.Errorf("kill calls = %d, want the process killed once", kills)
 		}
+		wantFailure(t, stop, head)
+	})
+
+	t.Run("cancelled request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		kill := feedEOF(first)
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, func() { kills++; kill() })
+		if stop != previewStopCancelled {
+			t.Fatalf("stop = %v, want cancelled", stop)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+		wantFailure(t, stop, head)
 	})
 }
 

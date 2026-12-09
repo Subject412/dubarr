@@ -369,30 +369,77 @@ const (
 	previewStopCancelled
 )
 
+// previewDrainBound bounds the post-kill drain of the reader's single send. A
+// child in uninterruptible sleep never closes its pipe, and the wait must not
+// pin the handler and its preview slot on that.
+const previewDrainBound = 2 * time.Second
+
 // awaitPreviewFirstChunk waits for the first stdout chunk, the deadline, or the
-// request ending. A kill races the read and select picks arbitrarily among
-// ready cases, so a stop drains the reader once instead of discarding it: bytes
-// the process already wrote stay in the pipe, and a chunk in hand is audio that
-// exists. The stop is none whenever that chunk is served, so the caller writes
-// the 200 it has already earned.
+// request ending. Both stop paths look at the reader once more before killing:
+// a chunk that has already arrived is audio that exists, and killing first
+// would answer 500 for a live transcode. On the deadline that look is the only
+// rescue, because a chunk found after the kill is discarded rather than written
+// as a truncated 200; on cancellation a post-kill chunk is still served, since
+// the stream has already proved it produces audio. Otherwise the caller's stop
+// answer applies, after a bounded drain so a child stuck in uninterruptible
+// sleep cannot pin the preview slot.
 func awaitPreviewFirstChunk(ctx context.Context, deadline <-chan time.Time, first <-chan previewChunk, kill func()) (previewChunk, previewStop) {
 	select {
 	case head := <-first:
 		return head, previewStopNone
 	case <-deadline:
-		kill()
-		head := <-first
-		if len(head.data) > 0 {
+		if head, ok := takePreviewChunk(first); ok {
 			return head, previewStopNone
 		}
+		kill()
+		head, _ := awaitPreviewDrain(first)
 		return head, previewStopDeadline
 	case <-ctx.Done():
+		if head, ok := takePreviewChunk(first); ok {
+			return head, previewStopNone
+		}
 		kill()
-		head := <-first
-		if len(head.data) > 0 {
+		head, ok := awaitPreviewDrain(first)
+		if ok && len(head.data) > 0 {
 			return head, previewStopNone
 		}
 		return head, previewStopCancelled
+	}
+}
+
+// takePreviewChunk reports the reader's chunk if it has already been sent.
+func takePreviewChunk(first <-chan previewChunk) (previewChunk, bool) {
+	select {
+	case head := <-first:
+		return head, true
+	default:
+		return previewChunk{}, false
+	}
+}
+
+// awaitPreviewDrain takes the reader's send after a kill, bounded so a stuck
+// child cannot hold the handler. Ok is false when the bound expires. The caller
+// decides whether the chunk is still usable; a chunk found after a kill cannot
+// be written on the deadline without truncating it.
+func awaitPreviewDrain(first <-chan previewChunk) (previewChunk, bool) {
+	timer := time.NewTimer(previewDrainBound)
+	defer timer.Stop()
+	select {
+	case head := <-first:
+		return head, true
+	case <-timer.C:
+		return previewChunk{}, false
+	}
+}
+
+// previewStopFailure is the operator-visible answer for a wait that ended
+// without a chunk: the 500 this preserves.
+func previewStopFailure(stop previewStop) (int, string) {
+	switch stop {
+	case previewStopDeadline, previewStopCancelled:
+		return http.StatusInternalServerError, "the preview could not be transcoded"
+	default:
+		return 0, ""
 	}
 }
 
@@ -410,6 +457,10 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpeg, previewArgs(plan)...)
+	// A killed child that will not exit (uninterruptible sleep) or that leaves a
+	// pipe open must not pin the handler and its preview slot past the drain's
+	// own bound; WaitDelay makes Wait give up on both.
+	cmd.WaitDelay = previewDrainBound
 	stderr := &boundedStderr{limit: previewStderrLimit, redact: plan.path}
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
@@ -445,13 +496,15 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 		slog.Default().Debug("queue: donor preview timed out before the first byte",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
 			"stderr", stderr.String())
-		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+		code, message := previewStopFailure(stop)
+		writeError(w, code, message)
 		return
 	case previewStopCancelled:
 		_ = cmd.Wait()
 		slog.Default().Debug("queue: donor preview cancelled before the first byte",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
-		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+		code, message := previewStopFailure(stop)
+		writeError(w, code, message)
 		return
 	}
 

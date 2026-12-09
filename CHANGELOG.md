@@ -7,7 +7,7 @@ pre-1.0, so it follows the 0.x reading of
 [docs/RELEASING.md](docs/RELEASING.md) for what a minor and patch release may
 change.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-09
 
 ### Sync
 
@@ -42,6 +42,127 @@ change.
   of that track, with ±30 s window shifts and the server's refusal shown inline.
   The preview is a read-only GET: it never writes the donor, the vault or the
   queue row, and language picks and row removal stop playback (#467).
+
+### Sync and mux
+
+- **A job can be withdrawn before it runs.** `POST /api/sync/jobs/{id}/cancel`
+  accepts a `queued` or `held` job as well as one in review, and the Mux Queue
+  offers Cancel on those rows. An operator cancel records its own reason, so
+  History no longer says the import approval was rejected (#500, #508, #519).
+- **The Studio and the mux refuse a pair that cannot be right.** A vault track
+  and library target from different titles, a language the target already
+  carries, and a reference-only track used as a dub source are all refused with
+  a named 409 — at create, at Publish and at the mux itself (#498, #501, #507).
+- **The measured tempo is cross-checked against the containers.** The donor
+  video's frame rate is recorded at ingest, so ADR-0032's snap/keep/fail
+  decision actually runs; rates outside 1–240 fps are treated as unknown
+  (#509).
+- **A failed ffmpeg or mkvmerge step reports the real cause.** The stored error
+  keeps the meaningful end of the tool output (bounded, redacted) instead of
+  only the first banner line (#496).
+- The Sync panel renders `Tag gate: enforced` as a constant rather than reading
+  the retired `enforce_tag_filter` key (#504).
+
+### Donors and the queue
+
+- **A rejected donor is recoverable.** Rejection is a declared move to
+  `pending_approval` again, the Donors page shows a Rejected group with a
+  Restore action, and the file stays visible while it exists (#503).
+- **A target with no audio is refused before the donor is consumed.** Approval,
+  auto-accept and the upgrade preview probe the matched file and answer a named
+  409 for a video-only target (#516).
+- **Two donors for one language can no longer collide.** Approvals are serialised
+  on the vault member key and re-read the vault after checking what a rival is
+  extracting; the second donor waits and stays pending instead of becoming a
+  failed extraction (#514).
+- **Automatic mode no longer strands a post-switch donor.** The retry matcher
+  offers a freshly matched row to the auto-accept gate when the row was created
+  after the current `automatic` setting was written; pre-switch backlog stays
+  matched-only (ADR-0026 amendment, #497).
+- **One contract for the force override.** Approve refuses a force request with
+  the Studio's 409 instead of answering 200 and dropping it, and reopening a
+  row clears stale force intent (#506).
+- **A vault file that vanished is never approved as a reuse.** Approval, the
+  upgrade preview and job creation refuse with the language, path and the
+  Replace action, and the donor listing flags `reuse_vault_file_missing` (#512).
+- The donor card's settings link, both-failed arr wording, empty-policy sentence
+  and freshness text are corrected, and the audio preview harness, argv
+  assertion and live region are tightened (#482, #483).
+
+### Vault
+
+- **Missing files are visible.** Vault items, set members and anomalies carry a
+  `missing` flag, the Vault page badges the row, adds a summary line and a
+  "Missing files" section, and Organise reports `missing_file` instead of
+  "unchanged". Replacing a track whose old file is already gone publishes the
+  new bytes, skips the Trash move it cannot perform and audits
+  `old_file_missing` (#512).
+- **Reference-only tracks are marked everywhere.** `track_role` is exposed, the
+  Studio selector disables a reference track with "reference only — not a mux
+  source", and the Vault page badges it (#520).
+- An already-organised vault now says "Nothing would move or be rewritten, so
+  there is nothing to apply." instead of asking for a preview that never changes
+  (#518).
+
+### Settings
+
+- **No accepted value can fail a job later.** Checkpoint positions are 1–99,
+  need at least two distinct entries and may not repeat; `max_offset_sec` is
+  1–3600 — one shared validator serves both the analyser and the settings API
+  (#510, #515).
+- **Two dead keys are retired.** `sync.defaults.preview_window_sec` and
+  `languages.policy.export_mode` are gone from the API, defaults and UI; a stored
+  row is served without them and a write that sends them is a 400 naming the key
+  (#502, #505).
+- **The store folder can no longer live inside the watch tree.** `output_dir`
+  and `work_dir` are refused there at save time, and the mux repeats the
+  canonical check, so a separate-mode mux cannot re-ingest its own output as a
+  donor (#513).
+- **Clearing a numeric field no longer saves a blank.** The field shows "… is
+  required", restores the stored value on blur and can never save a silent 0
+  (#492).
+
+### Audio transcoding
+
+- **A default Opus rule works on ordinary 5.1(side) material.** The layout is
+  normalised to the codec's canonical layout for the probed channel count in the
+  same pass; a layout with no Opus equivalent fails with a readable message.
+  Both the single-pass and the segmented render path are covered (#495).
+- **A new rule starts disabled**, and a rule with no conditions shows an inline
+  "matches every track" warning. The layout list is filtered per codec (#494).
+
+### Security and API
+
+- Security headers on the SPA and the API (CSP with a hash-pinned inline theme
+  script, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`,
+  `Permissions-Policy`); `no-store` on the authenticated JSON that lacked it;
+  a same-origin gate on the two state-changing GETs and `SameSite=Strict`
+  session cookies; a cached, single-flight health probe; and a login throttle
+  (5 failures, doubling lock up to 15 minutes, `Retry-After`, audit lines) whose
+  writes survive a client disconnect (#488, #489, #490, #491, #499).
+- A deleted arr connection now disables its instance and its library: health says
+  `enabled:false, configured:false`, and the library pages, search, matching,
+  approval, Studio creation and mux target lookup stop using it (#511).
+- A library `page` whose offset would overflow returns an empty page instead of
+  page 1 (#517).
+- **Create token** is guarded against a double submit and an empty name now shows
+  a visible error (#493).
+
+### Upgrade notes
+
+- **Migration 0023 adds `login_throttle`** (additive, applied automatically on
+  start). No existing data is rewritten.
+- **Two settings keys are retired.** `preview_window_sec` and `export_mode` are
+  stripped from a served row and refused on write; remove them from any scripted
+  settings payload.
+- **`output_dir` or `work_dir` inside the watch folder is now a 400.** Move the
+  output outside the watch tree.
+- **A refused force override is now a 409 on approve**, matching the Studio
+  route.
+- **Deleting an arr connection disables that library** until a connection is
+  configured again; previously the instance stayed enabled and muxable.
+- **Approval refuses a target with no audio, a reference-only reuse, a missing
+  vault file and a same-language extraction in flight** with named 409s.
 
 ## [0.10.0] - 2026-12-01
 

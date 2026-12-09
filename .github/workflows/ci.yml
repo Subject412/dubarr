@@ -56,7 +56,7 @@ jobs:
               break
             fi
             if [ "$attempt" = 2 ]; then
-              echo "::error::media tools failed to install twice; the Ubuntu archive mirror is stalled"
+              echo "::error::media tools failed to install on both attempts; inspect the apt-get output above for the cause"
               exit 1
             fi
             echo "::warning::media tools attempt ${attempt} failed; repairing dpkg and retrying once"

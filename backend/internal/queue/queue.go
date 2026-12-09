@@ -1285,7 +1285,9 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	memberMissing := make(map[int64]bool, len(members))
 	setMembers := make([]upgradeSetMember, 0, len(members))
 	for _, member := range members {
-		info, statErr := os.Stat(resolveVaultTrackPath(vaultDir, member.FilePath))
+		// Lstat, so a symlink here reads as missing exactly like the listing
+		// and Organise: the stored path must be the archived track itself.
+		info, statErr := os.Lstat(resolveVaultTrackPath(vaultDir, member.FilePath))
 		missing := statErr != nil || !info.Mode().IsRegular()
 		size := int64(0)
 		if !missing {

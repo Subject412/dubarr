@@ -408,17 +408,18 @@ func TestLibraryRescanUnknownItemIsNotFound(t *testing.T) {
 }
 
 // TestLibraryRescanNotConfiguredIsConflict covers the rows that exist but cannot
-// be rescanned: a row whose arr connection was removed (#511), and an API that
-// has no secret store.
+// be rescanned: a row whose arr connection was disabled (#511), which the item
+// route answers 404 for because a disabled instance's rows are not served, and
+// an API that has no secret store, which is the named not_configured 409.
 func TestLibraryRescanNotConfiguredIsConflict(t *testing.T) {
 	t.Run("disabled instance", func(t *testing.T) {
 		env := newRescanEnv(t, true)
 		instanceID := env.instance("radarr", "http://radarr.invalid", "key", false)
 		rowID := env.movieRow(instanceID, 7, "Shrek")
 
-		// A removed connection's rows are not served at all (#511), so the item
-		// route cannot resolve one. The named not_configured 409 still covers
-		// the series path, which resolves its instance by id.
+		// A disabled (including removed) connection's rows are not served at
+		// all (#511), so the route cannot resolve one and says 404, not the
+		// not_configured 409 that covers an unreadable configuration.
 		rec := env.post("/api/library/items/" + itoa(rowID) + "/rescan")
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("disabled instance = %d, want 404 (body %s)", rec.Code, rec.Body.String())

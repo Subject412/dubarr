@@ -13,11 +13,13 @@ import (
 
 // vaultFileMissing reports whether the file behind one reused vault track is
 // gone from disk. It reads the track row, resolves its stored path against
-// vaultDir (a legacy absolute path is used unchanged) and stat's it.
+// vaultDir (a legacy absolute path is used unchanged) and lstat's it.
 //
 // missing is true only for a file that does not exist or is not a regular file:
 // a permission or I/O failure is returned as an error, so a caller refuses the
-// operation instead of claiming the bytes are gone. The returned path is the
+// operation instead of claiming the bytes are gone. The stat is Lstat, not Stat,
+// so a symlink at the stored path is refused as missing — the same verdict as
+// vaultapi's listing (vaultFileStat) and Organise. The returned path is the
 // stored one — what the operator can match against the vault — not the resolved
 // absolute path.
 func (s *Service) vaultFileMissing(ctx context.Context, vaultDir string, trackID int64) (string, bool, error) {
@@ -37,7 +39,7 @@ func (s *Service) vaultFileMissing(ctx context.Context, vaultDir string, trackID
 		// cannot prove. The upgrade preview names the same settings gap.
 		return stored, false, nil
 	}
-	info, statErr := os.Stat(resolveVaultTrackPath(vaultDir, stored))
+	info, statErr := os.Lstat(resolveVaultTrackPath(vaultDir, stored))
 	switch {
 	case statErr == nil:
 		return stored, !info.Mode().IsRegular(), nil
@@ -59,7 +61,7 @@ func vaultFileMissingRefusal(language, storedPath string) error {
 		language, storedPath)
 }
 
-// missingReuseVaultFiles stats each distinct vault track the page could reuse
+// missingReuseVaultFiles lstats each distinct vault track the page could reuse
 // exactly once, so a listing costs one batched stat per page rather than one
 // per card. It reads storage.paths.vault_dir once; an unreadable settings row
 // leaves every track unflagged, because the flag is advice while approve

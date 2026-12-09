@@ -146,15 +146,14 @@ const heldReasonCopy: Record<string, string> = {
   target_changed:
     'Waiting while the target is re-checked — the arrival row now points at a different file.',
   cancelled_by_rejection: 'Cancelled because the approval was rejected before the job started.',
+  cancelled_by_operator: 'Cancelled by the operator.',
 }
 
 function heldReasonText(status: string, reason?: string): string {
   const code = (reason ?? '').trim()
   const cancelled = status === 'cancelled'
   if (!code) {
-    return cancelled
-      ? 'Cancelled before the job started.'
-      : 'Waiting — Dubarr did not report a reason.'
+    return cancelled ? 'Cancelled.' : 'Waiting — Dubarr did not report a reason.'
   }
   return heldReasonCopy[code] ?? `${cancelled ? 'Cancelled' : 'Waiting'}: ${code}`
 }

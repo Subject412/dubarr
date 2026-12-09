@@ -421,6 +421,11 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 		store.HeldReasonTargetChanged, changed); err != nil {
 		t.Fatalf("set target changed reason: %v", err)
 	}
+	operator := f.seed(t, store.SyncJobCancelled)
+	if _, err := f.db.DB.Exec(`UPDATE sync_mux_jobs SET held_reason = ? WHERE id = ?`,
+		store.CancelReasonOperator, operator); err != nil {
+		t.Fatalf("set operator reason: %v", err)
+	}
 	blank := f.seed(t, store.SyncJobCancelled)
 	manual := f.seed(t, store.SyncJobCompleted)
 
@@ -473,6 +478,10 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 	if item := byID[changed]; item.Reason == store.HeldReasonTargetChanged ||
 		item.Reason == byID[rejected].Reason || !strings.Contains(item.Reason, "changed") {
 		t.Errorf("target-changed mux reason = %q, want its own sentence", item.Reason)
+	}
+	if item := byID[operator]; item.Reason == store.CancelReasonOperator ||
+		item.Reason == byID[rejected].Reason || !strings.Contains(item.Reason, "operator") {
+		t.Errorf("operator-cancelled mux reason = %q, want its own sentence", item.Reason)
 	}
 	if item := byID[blank]; item.Reason != "Cancelled." {
 		t.Errorf("blank cancellation reason = %q, want %q", item.Reason, "Cancelled.")

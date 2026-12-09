@@ -2108,6 +2108,17 @@ describe('held jobs (#48)', () => {
     expect(reason).not.toHaveTextContent(/tags/i)
   })
 
+  it('states a cancel with no recorded reason without claiming when it happened', async () => {
+    const job = makeJob({ id: 52, status: 'cancelled', report: undefined })
+    stubJobList([job])
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const row = await screen.findByTestId('sync-job-row-52')
+    const copy = within(row).getByTestId('sync-job-cancelled-52')
+    expect(copy).toHaveTextContent(/^Cancelled\.$/)
+    expect(copy).not.toHaveTextContent(/before the job started/i)
+  })
+
   it('keeps a waiting job in the active list and offers no Held tab', async () => {
     const fetchMock = stubJobList([heldJob({ id: 61 })])
     renderWithProviders(<SyncPage />, { route: '/sync' })

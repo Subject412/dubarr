@@ -35,6 +35,11 @@ const (
 	// CancelReasonRejection means the import_queue row was rejected, which
 	// cancels the intent approval created.
 	CancelReasonRejection = "cancelled_by_rejection"
+	// CancelReasonOperator means the operator withdrew the job from the Mux
+	// Queue before it started. It records a deliberate withdrawal, not a
+	// rejected import approval, so History and the job page do not blame the
+	// arrival row for the operator's choice.
+	CancelReasonOperator = "cancelled_by_operator"
 )
 
 // validHoldReason reports whether reason may be recorded by HoldSyncJob.
@@ -48,7 +53,8 @@ func validHoldReason(reason string) bool {
 
 // validCancelReason reports whether reason may be recorded by a cancellation.
 func validCancelReason(reason string) bool {
-	return reason == CancelReasonRejection || reason == HeldReasonTargetChanged
+	return reason == CancelReasonRejection || reason == CancelReasonOperator ||
+		reason == HeldReasonTargetChanged
 }
 
 // The speed vocabulary mirrors sync_mux_jobs.speed_mode's CHECK (migration
@@ -603,13 +609,15 @@ func (s *Store) HoldSyncJob(ctx context.Context, id int64, reason string) (bool,
 
 // CancelSyncJob cancels a job by id; the table admits queued, held and
 // needs_review, so a running job is left to the worker and cancelled stays
-// terminal. needs_review is cancellable because dismissing the review is the
-// operator withdrawing the intent (ADR-0030).
+// terminal. The sources are syncJobStatusSources(SyncJobCancelled), so the
+// write widens or narrows with syncJobTransitions and cannot drift from it.
+// needs_review is cancellable because dismissing the review is the operator
+// withdrawing the intent (ADR-0030).
 func (s *Store) CancelSyncJob(ctx context.Context, id int64, reason string) (bool, error) {
 	if !validCancelReason(reason) {
 		return false, fmt.Errorf("store: cancel sync job %d: reason %q is not in the vocabulary", id, reason)
 	}
-	return s.transitionSyncJob(ctx, id, []SyncJobStatus{SyncJobQueued, SyncJobHeld, SyncJobNeedsReview}, SyncJobCancelled, "held_reason = ?", reason)
+	return s.transitionSyncJob(ctx, id, syncJobStatusSources(SyncJobCancelled), SyncJobCancelled, "held_reason = ?", reason)
 }
 
 // CancelSyncJobsByOrigin cancels every queued, held or needs_review job created

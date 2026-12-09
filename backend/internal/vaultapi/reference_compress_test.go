@@ -611,6 +611,97 @@ func TestReferenceCompressApplyRefusesACanonicalNameCollision(t *testing.T) {
 	}
 }
 
+// TestReferenceCompressApplyReportsPublishedBytesWhenTheRenameFails is the
+// partial-success branch: the compressed bytes are published and the row's
+// digest/codec are updated, but a name that appears after the pre-encode check
+// makes only the canonical rename fail. The result is a changed row with a
+// detail, never a failed compression.
+func TestReferenceCompressApplyReportsPublishedBytesWhenTheRenameFails(t *testing.T) {
+	h := newLanguageTagHarness(t)
+	trackID, oldRel, oldBytes := h.recordSevenOneReference(t)
+	oldAbs := filepath.Join(h.vaultDir, filepath.FromSlash(oldRel))
+	wantRel := strings.Replace(oldRel, "[Standard TRUEHD 7.1]", "[Standard OPUS 2.0]", 1)
+	if wantRel == oldRel {
+		t.Fatalf("the fixture name %q has no codec tokens to rename", oldRel)
+	}
+	wantAbs := filepath.Join(h.vaultDir, filepath.FromSlash(wantRel))
+
+	plan := h.previewReferences(t)
+	if plan.Candidates != 1 || plan.PlanID == "" {
+		t.Fatalf("preview = %+v, want one candidate", plan)
+	}
+
+	// The real encode runs, then the sentinel appears at the canonical name:
+	// the pre-encode check already passed, so only RenameVerified collides.
+	sentinel := []byte("collision")
+	h.svc.transcoder = transcode.New(transcode.Dependencies{
+		LookPath: func(name string) (string, error) { return name, nil },
+		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+			if err != nil {
+				return out, err
+			}
+			if name == "ffmpeg" {
+				if werr := os.WriteFile(wantAbs, sentinel, 0o644); werr != nil {
+					return nil, fmt.Errorf("write the rename collision: %w", werr)
+				}
+			}
+			return out, nil
+		}})
+
+	rec, resp := h.applyReferences(t, map[string]any{
+		"plan_id": plan.PlanID, "plan_hash": plan.PlanHash, "confirm": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(resp.Changed) != 1 || len(resp.Failed) != 0 {
+		t.Fatalf("apply = changed %+v failed %+v, want one changed row", resp.Changed, resp.Failed)
+	}
+	row := resp.Changed[0]
+	if row.TrackID != trackID || row.Path != oldRel || !row.Changed {
+		t.Errorf("changed row = %+v, want track %d at the old path %q", row, trackID, oldRel)
+	}
+	if !strings.Contains(row.Detail, "exists") {
+		t.Errorf("detail = %q, want the rename collision", row.Detail)
+	}
+
+	// The compressed bytes really were published at the old name.
+	published, err := os.ReadFile(oldAbs)
+	if err != nil {
+		t.Fatalf("read the old name: %v", err)
+	}
+	if bytes.Equal(published, oldBytes) {
+		t.Error("the old name still holds the pre-compression bytes")
+	}
+	digest, err := hashFile(oldAbs)
+	if err != nil {
+		t.Fatalf("hash the published file: %v", err)
+	}
+	track, found, err := h.st.VaultTrackByID(h.ctx, trackID)
+	if err != nil || !found {
+		t.Fatalf("VaultTrackByID = (found=%v, err=%v)", found, err)
+	}
+	if track.SHA256 != digest {
+		t.Errorf("row sha = %q, want the published %q", track.SHA256, digest)
+	}
+	if track.FilePath != oldRel {
+		t.Errorf("row path = %q, want the old name %q", track.FilePath, oldRel)
+	}
+	if !strings.EqualFold(track.Codec, "opus") || track.Channels != "2.0" {
+		t.Errorf("row codec = %q/%q, want opus/2.0", track.Codec, track.Channels)
+	}
+
+	// The canonical name still holds the sentinel: nothing overwrote it.
+	got, err := os.ReadFile(wantAbs)
+	if err != nil {
+		t.Fatalf("read the canonical name: %v", err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Error("the canonical name was overwritten")
+	}
+}
+
 // TestReferenceCompressApplyWithoutCodecTokensKeepsTheName is the no-op side:
 // a template that renders no codec-derived token compresses in place.
 func TestReferenceCompressApplyWithoutCodecTokensKeepsTheName(t *testing.T) {

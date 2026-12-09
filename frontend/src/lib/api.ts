@@ -1402,6 +1402,7 @@ export type SyncHeldReason =
   | 'missing_target'
   | 'target_changed'
   | 'cancelled_by_rejection'
+  | 'cancelled_by_operator'
 
 /** One technique's try at one checkpoint (`analyze.Attempt`). */
 export type SyncAttempt = {
@@ -1771,7 +1772,11 @@ export type MuxQueueItem = {
   can_dismiss: boolean
   /** Exactly `needs_review`: the row may take a hint (#253). */
   can_hint: boolean
-  /** Exactly `needs_review`: Dismiss cancels the job rather than acknowledging it. */
+  /**
+   * True exactly when the status has a declared move to cancelled — queued,
+   * held and needs_review today (#500 #508). The server derives it from the
+   * transition table, so it is the whole cancel affordance, not review-only.
+   */
   can_cancel: boolean
   /**
    * The film time (ms) the review row sends with a hint: the midpoint of the

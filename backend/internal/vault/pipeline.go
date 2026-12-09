@@ -527,30 +527,59 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(finalPath)
-	if err != nil {
-		return nil, fmt.Errorf("%w: stored file %s: %v", ErrIdentityMismatch, finalPath, err)
+	// #512: a restore may be the only way to bring back audio whose file was
+	// removed. A proven-absent destination is not an identity failure then:
+	// there are no old bytes to digest-check, link into the Trash or re-check
+	// under the lock. Every other stat failure is still refused, and nothing
+	// that exists is ever overwritten differently.
+	info, statErr := os.Stat(finalPath)
+	oldMissing := false
+	switch {
+	case statErr == nil:
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: stored path %s is not a regular file", ErrIdentityMismatch, finalPath)
+		}
+	case errors.Is(statErr, fs.ErrNotExist):
+		oldMissing = true
+		info = nil
+	default:
+		return nil, fmt.Errorf("%w: stored file %s: %v", ErrIdentityMismatch, finalPath, statErr)
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: stored path %s is not a regular file", ErrIdentityMismatch, finalPath)
-	}
-	oldDigest, err := fileSHA256(finalPath)
-	if err != nil {
-		return nil, fmt.Errorf("vault: hash replacement target %s: %w", finalPath, err)
-	}
-	if oldDigest != old.SHA256 {
-		return nil, fmt.Errorf("%w: stored file %s is sha256 %s, not the recorded %s",
-			ErrIdentityMismatch, finalPath, oldDigest, old.SHA256)
+	if !oldMissing {
+		oldDigest, err := fileSHA256(finalPath)
+		if err != nil {
+			return nil, fmt.Errorf("vault: hash replacement target %s: %w", finalPath, err)
+		}
+		if oldDigest != old.SHA256 {
+			return nil, fmt.Errorf("%w: stored file %s is sha256 %s, not the recorded %s",
+				ErrIdentityMismatch, finalPath, oldDigest, old.SHA256)
+		}
 	}
 
 	archiveDir := filepath.Dir(finalPath)
-	resolvedDir, err := filepath.EvalSymlinks(archiveDir)
+	resolvedDir, err := resolveExistingPath(archiveDir)
 	if err != nil {
 		return nil, fmt.Errorf("vault: resolve replacement folder %s: %w", archiveDir, err)
 	}
 	if !within(vaultDir, resolvedDir) {
 		return nil, fmt.Errorf("%w: replacement folder %q resolves to %s, outside %s",
 			ErrIdentityMismatch, old.FilePath, resolvedDir, vaultDir)
+	}
+	if oldMissing {
+		// The folder may have gone with the file. Create it before the temp copy
+		// and re-prove containment afterwards, the same rule new archives use
+		// (ADR-0024).
+		if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+			return nil, fmt.Errorf("vault: create replacement folder %s: %w", archiveDir, err)
+		}
+		resolvedDir, err = filepath.EvalSymlinks(archiveDir)
+		if err != nil {
+			return nil, fmt.Errorf("vault: resolve replacement folder %s: %w", archiveDir, err)
+		}
+		if !within(vaultDir, resolvedDir) {
+			return nil, fmt.Errorf("%w: replacement folder %q resolves to %s, outside %s",
+				ErrIdentityMismatch, old.FilePath, resolvedDir, vaultDir)
+		}
 	}
 
 	// The new bytes land in a temp beside the destination, so the publish is a
@@ -570,22 +599,29 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	trashDir := filepath.Join(vaultDir, filepath.Dir(filepath.FromSlash(trashRel)))
-	if err := os.MkdirAll(trashDir, 0o700); err != nil {
-		return nil, fmt.Errorf("vault: create trash folder %s: %w", trashDir, err)
+	// The audit always names the trash path it would have used. With no old
+	// bytes there is nothing to link, so the folder is not created and no stale
+	// link is claimed (#512).
+	trashPath := filepath.Join(vaultDir, filepath.FromSlash(trashRel))
+	resolvedTrashDir := ""
+	if !oldMissing {
+		trashDir := filepath.Join(vaultDir, filepath.Dir(filepath.FromSlash(trashRel)))
+		if err := os.MkdirAll(trashDir, 0o700); err != nil {
+			return nil, fmt.Errorf("vault: create trash folder %s: %w", trashDir, err)
+		}
+		if err := os.Chmod(trashDir, 0o700); err != nil {
+			return nil, fmt.Errorf("vault: secure trash folder %s: %w", trashDir, err)
+		}
+		resolvedTrashDir, err = filepath.EvalSymlinks(trashDir)
+		if err != nil {
+			return nil, fmt.Errorf("vault: resolve trash folder %s: %w", trashDir, err)
+		}
+		if !within(vaultDir, resolvedTrashDir) {
+			return nil, fmt.Errorf("%w: trash folder %q resolves to %s, outside %s",
+				ErrInvalidRequest, trashRel, resolvedTrashDir, vaultDir)
+		}
+		trashPath = filepath.Join(resolvedTrashDir, filepath.Base(filepath.FromSlash(trashRel)))
 	}
-	if err := os.Chmod(trashDir, 0o700); err != nil {
-		return nil, fmt.Errorf("vault: secure trash folder %s: %w", trashDir, err)
-	}
-	resolvedTrashDir, err := filepath.EvalSymlinks(trashDir)
-	if err != nil {
-		return nil, fmt.Errorf("vault: resolve trash folder %s: %w", trashDir, err)
-	}
-	if !within(vaultDir, resolvedTrashDir) {
-		return nil, fmt.Errorf("%w: trash folder %q resolves to %s, outside %s",
-			ErrInvalidRequest, trashRel, resolvedTrashDir, vaultDir)
-	}
-	trashPath := filepath.Join(resolvedTrashDir, filepath.Base(filepath.FromSlash(trashRel)))
 
 	storedFinal, err := filepath.Rel(vaultDir, finalPath)
 	if err != nil {
@@ -648,6 +684,7 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 		OldSetID:           oldSetID,
 		NewSetID:           newSetID,
 		NewGroupUUID:       newGroupUUID,
+		OldFileMissing:     oldMissing,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vault: encode replacement detail: %w", err)
@@ -691,48 +728,63 @@ func (w *Writer) writeReplacement(ctx context.Context, req Request, vaultDir, st
 	// check, the link and the rename, so a second replacement of the same track
 	// cannot pass the check on this attempt's trash name and later unlink the
 	// link this attempt created. linked records whether the link is ours; the
-	// abort path may only unlink one it created.
+	// abort path may only unlink one it created. A restore over an absent file
+	// has no link to take: it only proves the destination is still absent.
 	linked := false
 	w.mu.Lock()
-	// The digest was proven before the lock; prove the same file is still there
-	// now, so the link below captures exactly the bytes old_sha256 names. A
-	// competing replacement that swapped the destination between the pre-check
-	// and here makes this attempt refuse rather than record a false audit.
-	current, statErr := os.Stat(finalPath)
-	if statErr != nil || !os.SameFile(info, current) ||
-		current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
-		w.mu.Unlock()
-		w.finishReplacement(ctx, replacementID, store.VaultReplacementRolledBack,
-			"the stored file changed before the swap; nothing was touched", w.nowUTC())
-		if statErr != nil {
-			return nil, fmt.Errorf("%w: stored file %s changed before the swap: %v", ErrIdentityMismatch, finalPath, statErr)
+	if oldMissing {
+		switch _, statErr := os.Lstat(finalPath); {
+		case statErr == nil:
+			w.mu.Unlock()
+			w.finishReplacement(ctx, replacementID, store.VaultReplacementRolledBack,
+				"the stored file reappeared before the swap; nothing was touched", w.nowUTC())
+			return nil, fmt.Errorf("%w: stored file %s reappeared before the swap", ErrIdentityMismatch, finalPath)
+		case !errors.Is(statErr, fs.ErrNotExist):
+			w.mu.Unlock()
+			return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, statErr)
 		}
-		return nil, fmt.Errorf("%w: stored file %s changed before the swap", ErrIdentityMismatch, finalPath)
-	}
-	if err := checkDestinationFree(trashPath); err != nil {
-		w.mu.Unlock()
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
-	}
-	if err := w.linkFile(finalPath, trashPath); err != nil {
-		w.mu.Unlock()
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
-	}
-	linked = true
-	if err := syncDir(resolvedTrashDir); err != nil {
-		w.mu.Unlock()
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+	} else {
+		// The digest was proven before the lock; prove the same file is still
+		// there now, so the link below captures exactly the bytes old_sha256
+		// names. A competing replacement that swapped the destination between
+		// the pre-check and here makes this attempt refuse rather than record a
+		// false audit.
+		current, statErr := os.Stat(finalPath)
+		if statErr != nil || !os.SameFile(info, current) ||
+			current.Size() != info.Size() || !current.ModTime().Equal(info.ModTime()) {
+			w.mu.Unlock()
+			w.finishReplacement(ctx, replacementID, store.VaultReplacementRolledBack,
+				"the stored file changed before the swap; nothing was touched", w.nowUTC())
+			if statErr != nil {
+				return nil, fmt.Errorf("%w: stored file %s changed before the swap: %v", ErrIdentityMismatch, finalPath, statErr)
+			}
+			return nil, fmt.Errorf("%w: stored file %s changed before the swap", ErrIdentityMismatch, finalPath)
+		}
+		if err := checkDestinationFree(trashPath); err != nil {
+			w.mu.Unlock()
+			return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, err)
+		}
+		if err := w.linkFile(finalPath, trashPath); err != nil {
+			w.mu.Unlock()
+			return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, err)
+		}
+		linked = true
+		if err := syncDir(resolvedTrashDir); err != nil {
+			w.mu.Unlock()
+			return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, err)
+		}
 	}
 	err = w.renameFile(tempPath, finalPath)
 	w.mu.Unlock()
 	if err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, err)
 	}
 	published = true
 	if err := syncDir(archiveDir); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, err)
 	}
 	if err := os.Chmod(finalPath, 0o444); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, old.SHA256, digest, finalPath, trashPath, linked, oldMissing, err)
 	}
 
 	if err := w.store.CompleteVaultReplacement(ctx, replacementID, store.VaultTrackUpdate{
@@ -1062,8 +1114,10 @@ func (w *Writer) retirementAuditExists(ctx context.Context, trashRel string) (bo
 // abortReplacement compensates a failure after the audit row exists. It never
 // guesses: the destination digest decides. New bytes in place are left for boot
 // reconciliation; old bytes in place or an absent destination are rolled back;
-// anything unprovable becomes needs_attention.
-func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA, finalPath, trashPath string, linked bool, cause error) error {
+// anything unprovable becomes needs_attention. A destination that was already
+// missing when the replacement was prepared (oldMissing) has nothing to restore:
+// an absent destination is a clean rollback, not an operator problem (#512).
+func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA, finalPath, trashPath string, linked, oldMissing bool, cause error) error {
 	now := w.nowUTC()
 	digest, statErr := fileSHA256(finalPath)
 	switch {
@@ -1087,6 +1141,11 @@ func (w *Writer) abortReplacement(ctx context.Context, id int64, oldSHA, newSHA,
 		w.finishReplacement(ctx, id, store.VaultReplacementRolledBack, "rolled back before the swap", now)
 		return cause
 	case errors.Is(statErr, fs.ErrNotExist):
+		if oldMissing {
+			w.finishReplacement(ctx, id, store.VaultReplacementRolledBack,
+				"the previous file was already missing; nothing was touched", now)
+			return cause
+		}
 		if !linked {
 			w.needsAttention(ctx, id, "the destination is missing and this attempt has no trash link", now)
 			return cause
@@ -1142,7 +1201,9 @@ func sameOptionalInt(a, b *int) bool {
 }
 
 // resolveStoredTrackPath turns a stored audio_tracks.file_path into the
-// absolute destination, refusing anything that resolves outside VAULT_DIR.
+// absolute destination, refusing anything that resolves outside VAULT_DIR. The
+// leaf may be absent (a removed file, #512): only the ancestors that exist are
+// resolved, so the path stays the same file the row names.
 func resolveStoredTrackPath(vaultDir, stored string) (string, error) {
 	stored = strings.TrimSpace(stored)
 	if stored == "" {
@@ -1152,7 +1213,7 @@ func resolveStoredTrackPath(vaultDir, stored string) (string, error) {
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(vaultDir, filepath.FromSlash(stored))
 	}
-	resolved, err := filepath.EvalSymlinks(candidate)
+	resolved, err := resolveExistingPath(candidate)
 	if err != nil {
 		return "", fmt.Errorf("%w: stored track path %q: %v", ErrIdentityMismatch, stored, err)
 	}

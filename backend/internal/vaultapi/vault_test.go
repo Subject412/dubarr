@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
 
@@ -44,6 +45,24 @@ func (h *harness) request(method, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return rec
+}
+
+// withVaultDir configures storage.paths.vault_dir so a relative row resolves on
+// disk. The plain harness leaves it unset (rows are unresolvable).
+func (h *harness) withVaultDir(dir string) {
+	h.t.Helper()
+	ctx := context.Background()
+	ss := settings.New(h.db.DB)
+	if err := ss.Seed(ctx, h.t.TempDir()); err != nil {
+		h.t.Fatalf("settings.Seed: %v", err)
+	}
+	raw, err := json.Marshal(settings.StoragePaths{VaultDir: dir})
+	if err != nil {
+		h.t.Fatalf("marshal storage paths: %v", err)
+	}
+	if err := ss.Set(ctx, settings.KeyStoragePaths, raw); err != nil {
+		h.t.Fatalf("set storage.paths: %v", err)
+	}
 }
 
 // seedTrack archives one .mka on disk plus its vault_media + audio_tracks rows.
@@ -92,6 +111,7 @@ type vaultItemJSON struct {
 	EpisodeNumber     *int   `json:"episode_number"`
 	Filename          string `json:"filename"`
 	FileSize          *int64 `json:"file_size"`
+	Missing           bool   `json:"missing"`
 	SHA256            string `json:"sha256"`
 	Language          string `json:"language"`
 	Variant           string `json:"variant"`
@@ -107,7 +127,8 @@ type vaultItemJSON struct {
 }
 
 type vaultResponse struct {
-	Items []vaultItemJSON `json:"items"`
+	Items   []vaultItemJSON `json:"items"`
+	Missing int             `json:"missing"`
 }
 
 func decode(t *testing.T, rec *httptest.ResponseRecorder) vaultResponse {
@@ -291,6 +312,15 @@ func TestListVaultUnknownSizeAndFilenameWithoutAVaultDir(t *testing.T) {
 	if item.FileSize != nil {
 		t.Errorf("file_size = %d, want null", *item.FileSize)
 	}
+	if item.Missing {
+		t.Errorf("a relative row with no vault_dir is not a proven loss, got missing=true")
+	}
+	if body.Missing != 0 {
+		t.Errorf("envelope missing = %d, want 0 for an unresolvable row", body.Missing)
+	}
+	if !strings.Contains(rec.Body.String(), `"missing":false`) {
+		t.Errorf("body = %s, want missing:false present on the item", rec.Body.String())
+	}
 	if want := "Shrek (2001) [Dubbing EAC3 5.1].pl.mka"; item.Filename != want {
 		t.Errorf("filename = %q, want %q", item.Filename, want)
 	}
@@ -446,6 +476,7 @@ type vaultMemberJSON struct {
 	Variant       string `json:"variant"`
 	ImportQueueID int64  `json:"import_queue_id"`
 	Path          string `json:"path"`
+	Missing       bool   `json:"missing"`
 }
 
 type vaultSetsJSON struct {
@@ -465,7 +496,8 @@ type vaultAnomaliesJSON struct {
 		Detail     string `json:"detail"`
 		DetectedAt string `json:"detected_at"`
 	} `json:"conflicts"`
-	MixedSets []vaultSetJSON `json:"mixed_sets"`
+	MixedSets []vaultSetJSON    `json:"mixed_sets"`
+	Missing   []vaultMemberJSON `json:"missing"`
 }
 
 // seedSet writes one vault_sets row through the real store API.
@@ -790,6 +822,215 @@ func TestVaultSetReportsFoldConflictNamedCleanSet(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"resolved_at":""`) {
 		t.Errorf("empty resolved_at is omitted from the conflicts payload: %s", rec.Body.String())
+	}
+
+	after := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")
+	if before != after {
+		t.Errorf("the read-only report wrote to the database:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// TestListVaultReportsMissingFiles pins #512's listing half: the one stat each
+// row already gets reports a file that is gone, and a path that holds something
+// that is not a regular file, as missing. A present row stays present with its
+// size, and the envelope counts the proven losses.
+func TestListVaultReportsMissingFiles(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	vaultDir := t.TempDir()
+	h.withVaultDir(vaultDir)
+
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "movie", Title: "Shrek", Year: 2001, TMDBID: 129,
+		FolderPath: vaultDir,
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	payload := []byte("current dub bytes")
+	if err := os.WriteFile(filepath.Join(vaultDir, "present.pl.mka"), payload, 0o444); err != nil {
+		t.Fatalf("write present track: %v", err)
+	}
+	gonePath := filepath.Join(vaultDir, "gone.en.mka")
+	if err := os.WriteFile(gonePath, []byte("lost dub bytes"), 0o444); err != nil {
+		t.Fatalf("write gone track: %v", err)
+	}
+	if err := os.Remove(gonePath); err != nil {
+		t.Fatalf("remove gone track: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(vaultDir, "notafile.de.mka"), 0o755); err != nil {
+		t.Fatalf("mkdir at the stored path: %v", err)
+	}
+	for i, row := range []struct{ name, lang string }{
+		{"present.pl.mka", "pl"},
+		{"gone.en.mka", "en"},
+		{"notafile.de.mka", "de"},
+	} {
+		if _, err := h.db.RecordVaultTrack(ctx, store.VaultTrackRecord{
+			VaultMediaID: mediaID,
+			GroupUUID:    fmt.Sprintf("missing-group-%d", i),
+			LangISO2:     row.lang,
+			Variant:      "dubbing",
+			FilePath:     row.name,
+			SHA256:       strings.Repeat("ab", 32),
+			Codec:        "eac3",
+			Channels:     "5.1",
+			ChannelCount: 6,
+		}); err != nil {
+			t.Fatalf("RecordVaultTrack(%s): %v", row.name, err)
+		}
+	}
+
+	rec := h.request(http.MethodGet, "/api/vault")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	if body.Missing != 2 {
+		t.Errorf("envelope missing = %d, want 2: %s", body.Missing, rec.Body.String())
+	}
+	byLang := map[string]vaultItemJSON{}
+	for _, item := range body.Items {
+		byLang[item.Language] = item
+	}
+	if len(byLang) != 3 {
+		t.Fatalf("items = %d, want 3", len(byLang))
+	}
+	present := byLang["pl"]
+	if present.Missing {
+		t.Errorf("present row reported missing: %+v", present)
+	}
+	if present.FileSize == nil || *present.FileSize != int64(len(payload)) {
+		t.Errorf("present file_size = %v, want %d", present.FileSize, len(payload))
+	}
+	for _, lang := range []string{"en", "de"} {
+		lost := byLang[lang]
+		if !lost.Missing {
+			t.Errorf("%s row not reported missing: %+v", lang, lost)
+		}
+		if lost.FileSize != nil {
+			t.Errorf("%s file_size = %d, want null for a missing file", lang, *lost.FileSize)
+		}
+	}
+	for _, key := range []string{`"missing":true`, `"missing":2`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Errorf("body lacks %s: %s", key, rec.Body.String())
+		}
+	}
+}
+
+// TestVaultFileStatTreatsASymlinkAsMissing pins the Lstat rule: a symlink at
+// the stored path resolves under os.Stat but is not an archived track, and
+// Organise's Lstat already refuses it. The listing must report the same thing,
+// while a real regular file keeps its size.
+func TestVaultFileStatTreatsASymlinkAsMissing(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.mka")
+	if err := os.WriteFile(target, []byte("bytes"), 0o444); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	link := filepath.Join(dir, "link.mka")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if size, known, missing := vaultFileStat(target); missing || !known || size != int64(len("bytes")) {
+		t.Errorf("regular file = (size %d, known %t, missing %t), want its bytes", size, known, missing)
+	}
+	if size, known, missing := vaultFileStat(link); !missing || known || size != 0 {
+		t.Errorf("symlink = (size %d, known %t, missing %t), want missing", size, known, missing)
+	}
+}
+
+// TestVaultSetsReportMissingFiles pins #512's set half: /api/vault/sets flags a
+// member whose file is gone, and /api/vault/sets/anomalies lists it together
+// with a lost legacy row, without inventing a recorded conflict.
+func TestVaultSetsReportMissingFiles(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	vaultDir := t.TempDir()
+	h.withVaultDir(vaultDir)
+
+	mediaID, err := h.db.EnsureVaultMedia(ctx, store.VaultMediaRecord{
+		MediaType: "series", Title: "Shrek", Year: 2001, TVDBID: 42,
+		FolderPath: filepath.Join(vaultDir, "Shrek"),
+	})
+	if err != nil {
+		t.Fatalf("EnsureVaultMedia: %v", err)
+	}
+	season, episode := 1, 2
+	set := h.seedSet(t, "missing-group", mediaID, &season, &episode, "Donor A")
+	for _, rel := range []string{"set/pl.mka", "set/en.mka", "legacy/de.mka"} {
+		path := filepath.Join(vaultDir, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+		}
+		if err := os.WriteFile(path, []byte("dub bytes"), 0o444); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	h.seedMember(t, set.ID, mediaID, &season, &episode, "missing-group", "pl", "dubbing", "set/pl.mka")
+	h.seedMember(t, set.ID, mediaID, &season, &episode, "missing-group", "en", "dubbing", "set/en.mka")
+	legacyID := h.seedMember(t, 0, mediaID, &season, &episode, "missing-group", "de", "dubbing", "legacy/de.mka")
+	for _, rel := range []string{"set/pl.mka", "legacy/de.mka"} {
+		if err := os.Remove(filepath.Join(vaultDir, rel)); err != nil {
+			t.Fatalf("remove %s: %v", rel, err)
+		}
+	}
+
+	before := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")
+
+	rec := h.request(http.MethodGet, "/api/vault/sets")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault/sets = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var sets vaultSetsJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &sets); err != nil {
+		t.Fatalf("decode sets: %v (body %s)", err, rec.Body.String())
+	}
+	if len(sets.Sets) != 1 {
+		t.Fatalf("sets = %+v, want the one healthy set", sets.Sets)
+	}
+	members := map[string]vaultMemberJSON{}
+	for _, member := range sets.Sets[0].Members {
+		members[member.Language] = member
+	}
+	if !members["pl"].Missing {
+		t.Errorf("lost member = %+v, want missing", members["pl"])
+	}
+	if members["en"].Missing {
+		t.Errorf("present member = %+v, want not missing", members["en"])
+	}
+	if len(sets.Legacy) != 1 || !sets.Legacy[0].Missing {
+		t.Errorf("legacy = %+v, want the lost legacy row flagged", sets.Legacy)
+	}
+
+	rec = h.request(http.MethodGet, "/api/vault/sets/anomalies")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vault/sets/anomalies = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var anomalies vaultAnomaliesJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &anomalies); err != nil {
+		t.Fatalf("decode anomalies: %v (body %s)", err, rec.Body.String())
+	}
+	if len(anomalies.Conflicts) != 0 {
+		t.Errorf("conflicts = %+v, want none invented for a missing file", anomalies.Conflicts)
+	}
+	if len(anomalies.MixedSets) != 0 {
+		t.Errorf("mixed_sets = %+v, want none: the set is not mixed", anomalies.MixedSets)
+	}
+	if len(anomalies.Missing) != 2 {
+		t.Fatalf("missing = %+v, want the set member and the legacy row", anomalies.Missing)
+	}
+	missing := map[string]vaultMemberJSON{}
+	for _, member := range anomalies.Missing {
+		missing[member.Language] = member
+	}
+	if item := missing["pl"]; item.Path != filepath.Join("set", "pl.mka") || item.ID == 0 {
+		t.Errorf("missing pl member = %+v, want the lost set path", item)
+	}
+	if item := missing["de"]; item.ID != legacyID || item.Path != filepath.Join("legacy", "de.mka") {
+		t.Errorf("missing legacy = %+v, want track %d", item, legacyID)
 	}
 
 	after := dumpVaultTables(t, h.db.DB, "vault_sets", "audio_tracks", "vault_set_conflicts")

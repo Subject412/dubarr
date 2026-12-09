@@ -717,6 +717,110 @@ func TestWatchFilesAssignmentRecomputesTheDecision(t *testing.T) {
 	}
 }
 
+// TestWatchFilesMarksMissingReuseVaultFile is #512's listing half: the page
+// offers the reuse, so it must say the bytes are gone. One batched stat per page
+// marks the track whose file vanished and leaves a present one unflagged.
+func TestWatchFilesMarksMissingReuseVaultFile(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, id, cacheID)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl", "en")
+
+	flagFor := func(streamIndex int) (bool, int64) {
+		t.Helper()
+		candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+		for _, track := range candidate.Tracks {
+			if track.StreamIndex == streamIndex {
+				return track.ReuseVaultFileMissing, track.ReuseVaultTrackID
+			}
+		}
+		t.Fatalf("stream %d is not listed (%+v)", streamIndex, candidate.Tracks)
+		return false, 0
+	}
+
+	// The Polish track is the reuse (the target already has English); its file
+	// is present, so the flag is false.
+	missing, reuseID := flagFor(1)
+	if reuseID != vault["pl"] {
+		t.Fatalf("reuse id = %d, want %d", reuseID, vault["pl"])
+	}
+	if missing {
+		t.Error("reuse_vault_file_missing = true, want false for a present file")
+	}
+
+	if err := os.Remove(h.vaultTrackPath(t, vault["pl"])); err != nil {
+		t.Fatalf("remove vault file: %v", err)
+	}
+	missing, _ = flagFor(1)
+	if !missing {
+		t.Error("reuse_vault_file_missing = false, want true for a removed file")
+	}
+	// A track the target already has is not a reuse, so it is never flagged.
+	if flagged, reuse := flagFor(2); flagged || reuse != 0 {
+		t.Errorf("en track = (missing=%v, reuse=%d), want an unflagged non-reuse", flagged, reuse)
+	}
+}
+
+// TestReuseVaultFileSymlinkIsMissingEverywhere pins that the queue's two read
+// surfaces agree with vaultapi's listing and Organise on a symlink: a link at
+// the stored reuse path resolves under os.Stat but is not the archived track,
+// so the page flags it and approve refuses it with the missing-file sentence.
+func TestReuseVaultFileSymlinkIsMissingEverywhere(t *testing.T) {
+	h := newHarness(t)
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "Minions and Monsters 2026 PL.DUB.mkv", 1)
+	cacheID, _ := h.seedLibraryRow(t, "Minions and Monsters", 2026)
+	h.linkCandidate(t, id, cacheID)
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+
+	stored := h.vaultTrackPath(t, vault["pl"])
+	target := filepath.Join(t.TempDir(), "elsewhere.mka")
+	if err := os.WriteFile(target, []byte("vault"), 0o600); err != nil {
+		t.Fatalf("write symlink target: %v", err)
+	}
+	if err := os.Remove(stored); err != nil {
+		t.Fatalf("remove vault file: %v", err)
+	}
+	if err := os.Symlink(target, stored); err != nil {
+		t.Fatalf("symlink vault file: %v", err)
+	}
+
+	candidate := oneCandidate(t, decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files")))
+	listed := false
+	for _, track := range candidate.Tracks {
+		if track.StreamIndex != 1 {
+			continue
+		}
+		listed = true
+		if track.ReuseVaultTrackID != vault["pl"] || !track.ReuseVaultFileMissing {
+			t.Errorf("listing = (reuse %d, missing %v), want the symlinked reuse flagged",
+				track.ReuseVaultTrackID, track.ReuseVaultFileMissing)
+		}
+	}
+	if !listed {
+		t.Fatalf("stream 1 is not listed (%+v)", candidate.Tracks)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve symlinked vault file = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	body := errorMessage(t, rec)
+	for _, want := range []string{"pl", stored, "missing from disk"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("refusal %q does not name %q", body, want)
+		}
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval", status)
+	}
+}
+
 // TestWatchFilesReportsNothingWanted proves the set difference can end with no
 // track to take, and the row says why instead of staying silent.
 func TestWatchFilesReportsNothingWanted(t *testing.T) {

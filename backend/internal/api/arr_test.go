@@ -116,6 +116,19 @@ func (f *fakeArrSecrets) deletedKeys() []string {
 	return append([]string(nil), f.deletes...)
 }
 
+// fakeArrInstances is the instance-store seam: it records the kinds asked for
+// and can fail, so the delete ordering (disable first) is observable without
+// closing the database the settings read needs.
+type fakeArrInstances struct {
+	disabled []string
+	err      error
+}
+
+func (f *fakeArrInstances) DisableArrInstance(_ context.Context, kind string) error {
+	f.disabled = append(f.disabled, kind)
+	return f.err
+}
+
 type arrListResponse struct {
 	Instances []struct {
 		Kind    string `json:"kind"`
@@ -439,6 +452,92 @@ func TestArrDeleteToleratesAlreadyMissingSecret(t *testing.T) {
 	}
 	if res := h.listArr(); len(res.Instances) != 0 {
 		t.Fatalf("instances after retry delete = %+v", res.Instances)
+	}
+}
+
+// TestArrDeleteDisablesInstanceAndKeepsLibrary pins #511: removing a connection
+// leaves the arr_instances row disabled and every cached library row in place,
+// so the provenance survives while the library stops serving it.
+func TestArrDeleteDisablesInstanceAndKeepsLibrary(t *testing.T) {
+	h, sec := newArrHarness(t)
+	h.setupAdmin()
+	if code, body := h.do(http.MethodPut, "/api/settings/arr/radarr", map[string]any{
+		"base_url": "http://radarr:7878", "api_key": "abcdef-1234", "enabled": true,
+	}); code != http.StatusOK {
+		t.Fatalf("create = %d: %s", code, body)
+	}
+	res, err := h.db.Exec(`INSERT INTO arr_instances
+		(name, type, base_url, api_key_enc, api_key_last4, enabled)
+		VALUES ('Radarr', 'radarr', 'http://radarr:7878', x'00', '1234', 1)`)
+	if err != nil {
+		t.Fatalf("insert arr instance: %v", err)
+	}
+	instanceID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("instance id: %v", err)
+	}
+	if _, err := h.db.Exec(`INSERT INTO arr_library_cache
+		(arr_instance_id, media_type, external_item_id, title, target_file_path,
+		 eligibility_status, audio_languages_json)
+		VALUES (?, 'movie', 1, 'Shrek', '/media/shrek.mkv', 'eligible', '["en"]')`,
+		instanceID); err != nil {
+		t.Fatalf("insert library row: %v", err)
+	}
+
+	if code, body := h.do(http.MethodDelete, "/api/settings/arr/radarr", nil); code != http.StatusNoContent {
+		t.Fatalf("delete = %d: %s", code, body)
+	}
+
+	var enabled bool
+	if err := h.db.QueryRow(
+		`SELECT enabled FROM arr_instances WHERE id = ?`, instanceID).Scan(&enabled); err != nil {
+		t.Fatalf("read instance enabled: %v", err)
+	}
+	if enabled {
+		t.Error("instance still enabled after the connection was removed")
+	}
+	var cached int
+	if err := h.db.QueryRow(
+		`SELECT COUNT(*) FROM arr_library_cache WHERE arr_instance_id = ?`, instanceID).Scan(&cached); err != nil {
+		t.Fatalf("count cached rows: %v", err)
+	}
+	if cached != 1 {
+		t.Fatalf("cached rows after delete = %d, want the row kept", cached)
+	}
+	if res := h.listArr(); len(res.Instances) != 0 {
+		t.Fatalf("instances after delete = %+v", res.Instances)
+	}
+	if _, err := sec.Get("arr.radarr.api_key"); !errors.Is(err, secrets.ErrNotFound) {
+		t.Fatalf("secret survived delete: %v", err)
+	}
+}
+
+// TestArrDeleteDisablesInstanceBeforeSecret pins the order: a failing disable
+// answers 500 and changes nothing else, so the connection, its key and its row
+// are exactly as they were. It is the recoverable direction — a stale disabled
+// row is re-enabled by the next poll, a deleted key is not.
+func TestArrDeleteDisablesInstanceBeforeSecret(t *testing.T) {
+	h, svc, real := newArrHarnessWithSeam(t)
+	h.setupAdmin()
+	if code, body := h.do(http.MethodPut, "/api/settings/arr/radarr", map[string]any{
+		"base_url": "http://radarr:7878", "api_key": "abcdef-1234", "enabled": true,
+	}); code != http.StatusOK {
+		t.Fatalf("create = %d: %s", code, body)
+	}
+	fake := &fakeArrInstances{err: errors.New("database unavailable")}
+	svc.instances = fake
+
+	if code, body := h.do(http.MethodDelete, "/api/settings/arr/radarr", nil); code != http.StatusInternalServerError {
+		t.Fatalf("delete with failing disable = %d, want 500: %s", code, body)
+	}
+	if len(fake.disabled) != 1 || fake.disabled[0] != "radarr" {
+		t.Fatalf("disable attempts = %v, want radarr tried first", fake.disabled)
+	}
+	if res := h.listArr(); len(res.Instances) != 1 {
+		t.Fatalf("connection was dropped despite the failed disable: %+v", res.Instances)
+	}
+	if key, err := real.Get("arr.radarr.api_key"); err != nil || key != "abcdef-1234" {
+		t.Fatalf("secret changed despite the failed disable = %q, %v", key, err)
 	}
 }
 

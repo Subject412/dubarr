@@ -504,6 +504,69 @@ func TestLibraryMediaCountsMatchTheListTotals(t *testing.T) {
 	}
 }
 
+// TestDisabledInstanceLeavesTheLibraryReads pins #511: a removed arr connection
+// leaves its arr_library_cache rows as provenance, but they must not be served.
+// The page, its total and a by-id read all drop the disabled instance's rows,
+// while the enabled instance's rows are untouched.
+func TestDisabledInstanceLeavesTheLibraryReads(t *testing.T) {
+	s, ctx, radarr, sonarr := libraryReadFixture(t)
+
+	var episodeID int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM arr_library_cache WHERE arr_instance_id = ?`, sonarr).Scan(&episodeID); err != nil {
+		t.Fatalf("read sonarr row id: %v", err)
+	}
+	var movieID int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM arr_library_cache WHERE arr_instance_id = ? ORDER BY id LIMIT 1`, radarr).Scan(&movieID); err != nil {
+		t.Fatalf("read radarr row id: %v", err)
+	}
+
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_instances SET enabled = 0 WHERE id = ?`, sonarr); err != nil {
+		t.Fatalf("disable sonarr: %v", err)
+	}
+
+	page, err := s.ListLibrary(ctx, ListLibraryFilter{})
+	if err != nil {
+		t.Fatalf("ListLibrary: %v", err)
+	}
+	if page.Total != 4 || len(page.Items) != 4 {
+		t.Fatalf("page after disable = %d items / total %d, want 4/4 (radarr only)",
+			len(page.Items), page.Total)
+	}
+	for _, item := range page.Items {
+		if item.ArrInstanceID == sonarr {
+			t.Fatalf("disabled instance row %d still listed: %q", item.ID, item.Title)
+		}
+	}
+
+	if _, err := s.LibraryItemByID(ctx, episodeID); !errors.Is(err, ErrLibraryItemNotFound) {
+		t.Fatalf("LibraryItemByID(disabled row) error = %v, want ErrLibraryItemNotFound", err)
+	}
+	if _, err := s.LibraryItemByID(ctx, movieID); err != nil {
+		t.Fatalf("LibraryItemByID(enabled row) error = %v, want the row", err)
+	}
+
+	movies, series, err := s.LibraryMediaCounts(ctx)
+	if err != nil {
+		t.Fatalf("LibraryMediaCounts: %v", err)
+	}
+	if movies != 4 || series != 0 {
+		t.Fatalf("media counts after disable = %d movies / %d series, want 4/0", movies, series)
+	}
+
+	// The health read stays unfiltered: the disabled row is the provenance the
+	// health panel explains.
+	health, items, err := s.ArrLibraryHealth(ctx)
+	if err != nil {
+		t.Fatalf("ArrLibraryHealth: %v", err)
+	}
+	if len(health) != 2 || items != 5 {
+		t.Fatalf("health after disable = %d instances / %d items, want 2/5", len(health), items)
+	}
+}
+
 // TestListLibraryRejectsUnknownKindAndEligibility keeps bad filter values a
 // typed error instead of a silently empty page.
 func TestListLibraryRejectsUnknownKindAndEligibility(t *testing.T) {

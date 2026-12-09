@@ -380,6 +380,8 @@ export type WatchFileTrack = {
   mux: boolean
   /** Non-zero when the vault already holds this language and the track is reused, not re-extracted. */
   reuse_vault_track_id: number
+  /** True when that reused vault file is gone from disk; approving it would be refused. */
+  reuse_vault_file_missing?: boolean
   target_has: boolean
   vault_has: boolean
   /** The closed server vocabulary: why the track is or is not wanted. */
@@ -1022,6 +1024,11 @@ export type VaultItem = {
   filename: string
   /** Null when the stored path cannot be resolved or the file cannot be stat'ed. */
   file_size: number | null
+  /**
+   * The archived file was checked and is gone from disk (or is not a regular
+   * file). An unresolvable path is never reported missing.
+   */
+  missing: boolean
   sha256: string
   language: string
   language_iso3?: string
@@ -1048,10 +1055,17 @@ export type VaultItem = {
   set_state?: string
   /** The donor release the set came from; "" when the set has no label. */
   set_donor?: string
+  /**
+   * The persisted track role (ADR-0031). `reference` is a timing reference only
+   * and never a mux source; a legacy row reads `archival`.
+   */
+  track_role: 'archival' | 'reference'
 }
 
 export type VaultResponse = {
   items: VaultItem[]
+  /** Tracks whose archived file is proven missing from disk. */
+  missing: number
   /** Tracks whose projected path differs from where the file is. */
   needs_organise: number
   no_arr_target: number
@@ -1079,6 +1093,10 @@ export type VaultSetMemberItem = {
   source_release_name: string
   path: string
   sha256: string
+  /** The member's archived file is proven missing from disk. */
+  missing: boolean
+  /** `reference` tracks are timing references only, never a mux source. */
+  track_role: 'archival' | 'reference'
 }
 
 /**
@@ -1131,6 +1149,8 @@ export type VaultSetConflictItem = {
 export type VaultSetAnomaliesResponse = {
   conflicts: VaultSetConflictItem[]
   mixed_sets: VaultSetItem[]
+  /** Members and legacy rows whose archived file is proven missing from disk. */
+  missing: VaultSetMemberItem[]
 }
 
 /** Which archived tracks a rename plan covers (#47). */
@@ -1143,9 +1163,10 @@ export type VaultOrganiseScope = {
  * One row of the plan table: the file where it is now and where the arr layout
  * and naming template would put it. Both paths are vault-relative. `reason` is
  * the closed vocabulary (`folder_and_stem`, `folder_moved`, `stem_changed`,
- * `unchanged`, `path_shape`, `no_arr_target`, `outside_media_roots`); the UI
- * translates it and never parses prose. `skip` marks a row that is not a move:
- * no arr target, outside the roots, already in place, or a path-shape rewrite.
+ * `unchanged`, `path_shape`, `no_arr_target`, `outside_media_roots`,
+ * `missing_file`); the UI translates it and never parses prose. `skip` marks a
+ * row that is not a move: no arr target, outside the roots, already in place, a
+ * path-shape rewrite, or a file that is missing from disk.
  */
 export type VaultPlanFile = {
   track_id: number
@@ -1189,6 +1210,8 @@ export type VaultPlanImpact = {
   unchanged: number
   /** Rows that will not move (no arr target, outside the roots, already in place). */
   skipped: number
+  /** Rows whose stored file is proven gone; also counted in `skipped`. */
+  missing: number
   /** Legacy absolute rows whose stored path is rewritten relative without moving the file. */
   rewritten_paths: number
   /** Jobs referencing these tracks by id; a rename does not break them. */

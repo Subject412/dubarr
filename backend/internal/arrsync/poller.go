@@ -112,6 +112,11 @@ type LibraryStore interface {
 	// eligible. A pass is the epoch that refreshes the arr columns the gate
 	// reads, so it is also the moment a held job may become runnable.
 	ReleaseHeldJobs(ctx context.Context, nowEligible func(store.HeldJob) bool) (int, error)
+	// DisableUnconfiguredArrInstances disables every instance kind absent from
+	// the configured connections (#511). The pass owns `enabled`, so this is
+	// what stops an in-flight pass from re-enabling a row just after its
+	// connection was deleted.
+	DisableUnconfiguredArrInstances(ctx context.Context, kinds []string) error
 }
 
 // SecretStore is the subset of secrets.Service the poller uses: read the
@@ -384,6 +389,21 @@ func (p *Poller) syncKind(ctx context.Context, kind string) (Stats, error) {
 	conns, err := p.connections(ctx)
 	if err != nil {
 		return Stats{}, err
+	}
+
+	// Reconcile the instance rows to the configured section before selecting:
+	// a kind absent from arr.connections belongs to a removed connection, so
+	// its row is disabled before this pass can re-enable it. A configured but
+	// operator-disabled kind is still configured and is left alone — its
+	// ensureInstance writes the row's enabled value when it runs (#511).
+	configuredKinds := make([]string, 0, len(conns))
+	for _, conn := range conns {
+		configuredKinds = append(configuredKinds, conn.Kind)
+	}
+	if err := p.store.DisableUnconfiguredArrInstances(ctx, configuredKinds); err != nil {
+		// A maintenance write must not abort the pass: the selection below
+		// still only contacts configured kinds, so the library stays correct.
+		p.logf("arrsync: reconcile arr instances: %v", err)
 	}
 
 	// Select first so the start line can name how many instances the pass will

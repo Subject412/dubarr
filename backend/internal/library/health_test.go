@@ -50,6 +50,7 @@ type healthPayload struct {
 		Kind          string  `json:"kind"`
 		Name          string  `json:"name"`
 		Enabled       bool    `json:"enabled"`
+		Configured    bool    `json:"configured"`
 		LastSyncAt    *string `json:"last_sync_at"`
 		LastAttemptAt *string `json:"last_attempt_at"`
 		LastOK        *bool   `json:"last_ok"`
@@ -302,6 +303,37 @@ func TestLibraryHealthIncludesConfiguredButUnsynced(t *testing.T) {
 	}
 	if inst.ItemsSeen != 0 {
 		t.Errorf("items_seen = %d, want 0", inst.ItemsSeen)
+	}
+}
+
+// TestLibraryHealthReportsARemovedConnectionUnconfigured pins #511's health
+// shape: the delete leaves the arr_instances row disabled and drops the
+// arr.connections entry, so the entry is enabled:false, configured:false and
+// the frontend's existing "Disabled" pill tells the truth without a UI change.
+// The cache count stays: the rows are provenance.
+func TestLibraryHealthReportsARemovedConnectionUnconfigured(t *testing.T) {
+	h := newHarness(t)
+	id := h.insertInstance(t, "main", "radarr", true)
+	h.insertCacheRow(t, id, 1)
+	h.setArrConnections(t)
+	if _, err := h.db.DB.ExecContext(context.Background(),
+		`UPDATE arr_instances SET enabled = 0 WHERE id = ?`, id); err != nil {
+		t.Fatalf("disable instance: %v", err)
+	}
+
+	body := h.health(t)
+	if len(body.Instances) != 1 {
+		t.Fatalf("instances = %d, want 1 (%+v)", len(body.Instances), body.Instances)
+	}
+	inst := body.Instances[0]
+	if inst.Enabled {
+		t.Error("enabled = true, want false after the connection was removed")
+	}
+	if inst.Configured {
+		t.Error("configured = true, want false after the connection was removed")
+	}
+	if inst.ItemsSeen != 1 {
+		t.Errorf("items_seen = %d, want 1 (the cached provenance rows stay)", inst.ItemsSeen)
 	}
 }
 

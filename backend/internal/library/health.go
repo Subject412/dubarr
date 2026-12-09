@@ -24,9 +24,14 @@ import (
 // real (if blank) timestamp. LastError stays a string: "" legitimately means
 // "no error".
 type instanceHealth struct {
-	Kind          string  `json:"kind"`
-	Name          string  `json:"name"`
-	Enabled       bool    `json:"enabled"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	// Configured reports whether arr.connections still names this kind. A
+	// removed connection leaves its disabled row (enabled:false) with
+	// configured:false, so the frontend's Disabled pill is truthful without a
+	// UI change (#511).
+	Configured    bool    `json:"configured"`
 	LastSyncAt    *string `json:"last_sync_at"`
 	LastAttemptAt *string `json:"last_attempt_at"`
 	LastOK        *bool   `json:"last_ok"`
@@ -101,15 +106,24 @@ func (s *Service) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	instances := make([]instanceHealth, 0, len(rows))
+	// The configured set is read once: a store row is configured when the
+	// section still names its kind, which is what a removed connection is not.
+	configured := s.configuredConnections(r.Context())
+	configuredKinds := make(map[string]struct{}, len(configured))
+	for _, conn := range configured {
+		configuredKinds[conn.Kind] = struct{}{}
+	}
 	seen := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		seen[row.Kind] = struct{}{}
+		_, isConfigured := configuredKinds[row.Kind]
 		entry := instanceHealth{
-			Kind:      row.Kind,
-			Name:      row.Name,
-			Enabled:   row.Enabled,
-			LastError: row.LastError.String,
-			ItemsSeen: row.ItemsSeen,
+			Kind:       row.Kind,
+			Name:       row.Name,
+			Enabled:    row.Enabled,
+			Configured: isConfigured,
+			LastError:  row.LastError.String,
+			ItemsSeen:  row.ItemsSeen,
 		}
 		// NullString -> *string keeps "never happened" as JSON null; "" would
 		// be indistinguishable from a real blank value.
@@ -130,16 +144,17 @@ func (s *Service) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	// Configured-but-unsynced instances: every field describing an attempt
 	// stays at its zero value, which marshals as null/"" — exactly the
-	// never-attempted shape.
-	for _, conn := range s.configuredConnections(r.Context()) {
+	// never-attempted shape. These entries are configured by definition.
+	for _, conn := range configured {
 		if _, ok := seen[conn.Kind]; ok {
 			continue
 		}
 		seen[conn.Kind] = struct{}{}
 		instances = append(instances, instanceHealth{
-			Kind:    conn.Kind,
-			Name:    connectionDisplayName(conn.Kind),
-			Enabled: conn.Enabled,
+			Kind:       conn.Kind,
+			Name:       connectionDisplayName(conn.Kind),
+			Enabled:    conn.Enabled,
+			Configured: true,
 		})
 	}
 	// The store rows already arrive ordered by (kind, name); sorting the merged

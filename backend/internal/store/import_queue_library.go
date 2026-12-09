@@ -102,6 +102,20 @@ func splitLibrarySearchCoordinate(q string) (title string, coord *libraryCoordin
 	return rest, &libraryCoordinate{season: season, episode: episode}, true
 }
 
+// RemovedArrTargetRefusal is the named 409 for a library target whose arr
+// connection was removed (#511). The cache row stays as provenance, so the row
+// is still found; the repair is to reconnect the connection or choose another
+// target. One constant keeps the queue and sync-job boundaries saying the same
+// sentence.
+const RemovedArrTargetRefusal = "the library target belongs to an arr connection that was removed; reconnect it or choose another target"
+
+// libraryInstanceEnabledSQL filters arr_library_cache rows whose arr_instances
+// row is enabled. A disabled instance is a removed connection: its cached rows
+// stay for provenance but must never be searched, matched or approved. It is an
+// EXISTS clause so every read can use it without adding a join.
+const libraryInstanceEnabledSQL = `EXISTS (SELECT 1 FROM arr_instances ie
+	WHERE ie.id = arr_library_cache.arr_instance_id AND ie.enabled = 1)`
+
 // ListLibrarySearch returns up to LibrarySearchLimit arr_library_cache rows
 // whose title contains q (case-insensitive substring), ordered by title, year
 // and episode so repeated searches are stable.
@@ -146,6 +160,7 @@ func (s *Store) ListLibrarySearch(ctx context.Context, q string, includeSpecials
 	if !includeSpecials {
 		predicates = append(predicates, "(season_number IS NULL OR season_number <> 0)")
 	}
+	predicates = append(predicates, libraryInstanceEnabledSQL)
 	if len(predicates) == 0 {
 		return []LibrarySearchItem{}, nil
 	}
@@ -210,6 +225,10 @@ type LibraryTarget struct {
 	EpisodeNumber    *int
 	OriginalLanguage string
 	AudioLanguages   []string
+	// InstanceEnabled is false when the arr connection behind the row was
+	// removed. The row is still found (it is provenance); the caller refuses to
+	// act on it (#511).
+	InstanceEnabled bool
 }
 
 // LibraryTargetByID reads one arr_library_cache row in the shape approve needs.
@@ -225,10 +244,11 @@ func (s *Store) LibraryTargetByID(ctx context.Context, id int64) (LibraryTarget,
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT id, COALESCE(target_file_path, ''), media_type, title, COALESCE(year, 0),
 		       COALESCE(tmdb_id, 0), COALESCE(tvdb_id, 0), season_number, episode_number,
-		       COALESCE(original_language_iso2, ''), COALESCE(audio_languages_json, '[]')
+		       COALESCE(original_language_iso2, ''), COALESCE(audio_languages_json, '[]'),
+		       `+libraryInstanceEnabledSQL+`
 		FROM arr_library_cache WHERE id = ?`, id).
 		Scan(&target.ID, &target.TargetPath, &mediaType, &title, &year,
-			&tmdb, &tvdb, &season, &episode, &orig, &audios)
+			&tmdb, &tvdb, &season, &episode, &orig, &audios, &target.InstanceEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LibraryTarget{}, false, nil
 	}
@@ -407,6 +427,7 @@ func (s *Store) IdentifyCandidatePool(ctx context.Context, instanceID int64, med
 		WHERE (? = '' OR media_type = ?)
 		  AND (? = 0 OR arr_instance_id = ?)
 		  AND title LIKE ?`+likeEscapeSQL+`
+		  AND `+libraryInstanceEnabledSQL+`
 		ORDER BY title COLLATE NOCASE, year, id
 		LIMIT ?`, mediaType, mediaType, instanceID, instanceID, pattern, IdentifyPoolLimit)
 	if err != nil {
@@ -467,6 +488,7 @@ func (s *Store) ExactLibraryMatches(ctx context.Context, instanceID int64, media
 		WHERE title = ? COLLATE NOCASE
 		  AND (? = '' OR media_type = ?)
 		  AND (? = 0 OR arr_instance_id = ?)
+		  AND `+libraryInstanceEnabledSQL+`
 		ORDER BY id`, term, mediaType, mediaType, instanceID, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("store: exact library matches: %w", err)
@@ -648,6 +670,7 @@ func (s *Store) LibraryMatchesByArrIDs(ctx context.Context, instanceID int64, me
 		FROM arr_library_cache
 		WHERE media_type = ? AND `+predicate+`
 		  AND (? = 0 OR arr_instance_id = ?)
+		  AND `+libraryInstanceEnabledSQL+`
 		ORDER BY id`, append([]any{mediaType}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("store: match library by arr lookup ids: %w", err)
@@ -681,6 +704,7 @@ func (s *Store) libraryCandidatesMatching(ctx context.Context, instanceID int64,
 		FROM arr_library_cache
 		WHERE media_type = ? AND `+predicate+`
 		  AND (? = 0 OR arr_instance_id = ?)
+		  AND `+libraryInstanceEnabledSQL+`
 		ORDER BY id`, bind...)
 	if err != nil {
 		return nil, fmt.Errorf("store: match library by external id: %w", err)

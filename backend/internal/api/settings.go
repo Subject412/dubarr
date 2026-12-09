@@ -18,6 +18,7 @@ import (
 
 	"github.com/Subject412/dubarr/backend/internal/secrets"
 	"github.com/Subject412/dubarr/backend/internal/settings"
+	arrstore "github.com/Subject412/dubarr/backend/internal/store"
 )
 
 // Dependencies are the collaborators the settings API needs.
@@ -39,6 +40,9 @@ type Service struct {
 	store        *settings.Store
 	secrets      arrSecretStore
 	requireAdmin func(http.Handler) http.Handler
+	// instances is the arr_instances write seam: deleting a connection must
+	// disable its row (#511), and tests fail this write to prove the ordering.
+	instances arrInstanceStore
 }
 
 // RegisterRoutes mounts:
@@ -64,6 +68,11 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		sec = deps.Secrets
 	}
 	svc := &Service{store: store, secrets: sec, requireAdmin: deps.RequireAdmin}
+	if deps.DB != nil {
+		// The connection delete disables the arr_instances row; the settings
+		// store cannot write that table and the row must survive the delete.
+		svc.instances = &arrstore.Store{DB: deps.DB}
+	}
 
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {

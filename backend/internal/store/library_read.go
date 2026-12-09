@@ -175,7 +175,7 @@ func (s *Store) LibraryItemByID(ctx context.Context, id int64) (LibraryListItem,
 	if id <= 0 {
 		return LibraryListItem{}, ErrLibraryItemNotFound
 	}
-	rows, err := s.DB.QueryContext(ctx, libraryPageColumns+` WHERE c.id = ?`, id)
+	rows, err := s.DB.QueryContext(ctx, libraryPageColumns+` WHERE c.id = ? AND i.enabled = 1`, id)
 	if err != nil {
 		return LibraryListItem{}, fmt.Errorf("store: read library item %d: %w", id, err)
 	}
@@ -249,9 +249,12 @@ const libraryPageColumns = `
 	JOIN arr_instances i ON i.id = c.arr_instance_id`
 
 // libraryFilterSQL validates the filter and renders the shared WHERE clause so
-// the page and the count can never disagree.
+// the page and the count can never disagree. Every read serves enabled
+// instances only: a removed connection's rows stay as provenance and health,
+// never as library titles (#511). Both queries join arr_instances, so the
+// predicate is on the join alias.
 func libraryFilterSQL(f ListLibraryFilter) (string, []any, error) {
-	var clauses []string
+	clauses := []string{"i.enabled = 1"}
 	var args []any
 
 	switch f.Kind {
@@ -359,15 +362,19 @@ func (s *Store) ArrLibraryHealth(ctx context.Context) ([]ArrInstanceHealth, int6
 //
 // Both numbers come from the same table and definition as the tab totals
 // (/api/library/movies and /api/library/series), so the header and the tabs
-// cannot disagree. SQLite evaluates the boolean expressions as 0/1, and the
-// CASE inside COUNT(DISTINCT …) is what keeps a NULL series_id from counting as
-// a show: COUNT(DISTINCT) ignores NULL but the CASE makes that explicit rather
-// than relying on movies never carrying one.
+// cannot disagree. They also apply the same enabled-instance filter the pages
+// use: a removed connection's rows are provenance, not library size (#511).
+// SQLite evaluates the boolean expressions as 0/1, and the CASE inside
+// COUNT(DISTINCT …) is what keeps a NULL series_id from counting as a show:
+// COUNT(DISTINCT) ignores NULL but the CASE makes that explicit rather than
+// relying on movies never carrying one.
 func (s *Store) LibraryMediaCounts(ctx context.Context) (movies, series int64, err error) {
 	err = s.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(media_type = 'movie'), 0),
-		       COUNT(DISTINCT CASE WHEN media_type = 'episode' THEN series_id END)
-		 FROM arr_library_cache`).Scan(&movies, &series)
+		`SELECT COALESCE(SUM(c.media_type = 'movie'), 0),
+		       COUNT(DISTINCT CASE WHEN c.media_type = 'episode' THEN c.series_id END)
+		 FROM arr_library_cache c
+		 JOIN arr_instances i ON i.id = c.arr_instance_id
+		 WHERE i.enabled = 1`).Scan(&movies, &series)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: count library media: %w", err)
 	}

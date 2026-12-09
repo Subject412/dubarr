@@ -44,6 +44,11 @@ func (w *Writer) ReconcileReplacements(ctx context.Context) error {
 
 func (w *Writer) reconcileReplacement(ctx context.Context, vaultDir string, row store.VaultReplacementRecord) error {
 	now := w.nowUTC()
+	// The prepared detail carries what the audit table does not. It may be
+	// unreadable, which only matters when a roll-forward needs it; the
+	// missing-destination branch only reads OldFileMissing.
+	var detail store.VaultReplacementDetail
+	_ = json.Unmarshal([]byte(row.Detail), &detail)
 	finalPath, err := reconcilePath(vaultDir, row.FinalPath)
 	if err != nil {
 		w.needsAttention(ctx, row.ID, fmt.Sprintf("the final path is unusable: %v", err), now)
@@ -81,6 +86,15 @@ func (w *Writer) reconcileReplacement(ctx context.Context, vaultDir string, row 
 			"the old bytes are still at the destination", now)
 		return nil
 	case errors.Is(statErr, fs.ErrNotExist):
+		if detail.OldFileMissing {
+			// The old file was already gone when this replacement was
+			// prepared, so there is no trash link to restore. Nothing at the
+			// destination was touched: a clean rollback, never an operator
+			// problem (#512).
+			w.finishReplacement(ctx, row.ID, store.VaultReplacementRolledBack,
+				"the previous file was already missing; nothing was touched", now)
+			return nil
+		}
 		if _, err := os.Lstat(trashPath); err != nil {
 			w.needsAttention(ctx, row.ID, "the destination is missing and there is no trash link", now)
 			return nil

@@ -1,9 +1,94 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 )
+
+// TestHierarchySkipsDisabledInstances pins #511 at the hierarchy read: a
+// disabled instance's movies and series leave both the page and the count —
+// including the single-row and per-season readers — and re-enabling the row
+// brings them back. The predicates are EXISTS clauses so the count subqueries
+// (which drop the instance join) cannot disagree.
+func TestHierarchySkipsDisabledInstances(t *testing.T) {
+	s, ctx, sonarr := hierarchyStore(t)
+	radarr := libraryInstance(t, s, ctx, "Radarr", "radarr")
+
+	movieID := hierarchyMovie(t, s, ctx, radarr, 1, "Disabled Movie", "", 2001,
+		"/media/movies/one.mkv", EligibilityEligible)
+	hierarchyEpisode(t, s, ctx, sonarr, 10, 1, 1, "Disabled Series", 2025,
+		hierarchyEpisodeOpts{TargetFile: "/media/tv/s01e1.mkv"})
+
+	total, rows, err := s.ListMovies(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListMovies: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("movies before disable = %d/%d, want 1/1", total, len(rows))
+	}
+
+	for _, id := range []int64{radarr, sonarr} {
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE arr_instances SET enabled = 0 WHERE id = ?`, id); err != nil {
+			t.Fatalf("disable instance %d: %v", id, err)
+		}
+	}
+
+	total, rows, err = s.ListMovies(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListMovies (disabled): %v", err)
+	}
+	if total != 0 || len(rows) != 0 {
+		t.Fatalf("movies after disable = %d/%d, want 0/0", total, len(rows))
+	}
+	seriesTotal, seriesRows, err := s.ListSeries(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListSeries (disabled): %v", err)
+	}
+	if seriesTotal != 0 || len(seriesRows) != 0 {
+		t.Fatalf("series after disable = %d/%d, want 0/0", seriesTotal, len(seriesRows))
+	}
+
+	// The direct-URL readers apply the same predicate: a detail page reached by
+	// id must not serve a removed connection's title either.
+	if _, err := s.MovieByID(ctx, movieID); !errors.Is(err, ErrLibraryItemNotFound) {
+		t.Errorf("MovieByID(disabled) = %v, want ErrLibraryItemNotFound", err)
+	}
+	if _, found, err := s.SeriesByID(ctx, 10, HierarchyFilter{}); err != nil || found {
+		t.Errorf("SeriesByID(disabled) = found=%v err=%v, want not found", found, err)
+	}
+	if seasons, err := s.SeasonsForSeries(ctx, 10, HierarchyFilter{}); err != nil || len(seasons) != 0 {
+		t.Errorf("SeasonsForSeries(disabled) = %d seasons, err=%v; want 0", len(seasons), err)
+	}
+	if episodes, err := s.EpisodesForSeason(ctx, 10, 1, HierarchyFilter{}); err != nil || len(episodes) != 0 {
+		t.Errorf("EpisodesForSeason(disabled) = %d episodes, err=%v; want 0", len(episodes), err)
+	}
+	if count, err := s.SeasonEpisodeCount(ctx, 10, 1, HierarchyFilter{}); err != nil || count != 0 {
+		t.Errorf("SeasonEpisodeCount(disabled) = %d, err=%v; want 0", count, err)
+	}
+
+	// Re-enabling is the poller's next pass: the rows come back unchanged.
+	for _, id := range []int64{radarr, sonarr} {
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE arr_instances SET enabled = 1 WHERE id = ?`, id); err != nil {
+			t.Fatalf("re-enable instance %d: %v", id, err)
+		}
+	}
+	total, rows, err = s.ListMovies(ctx, HierarchyFilter{})
+	if err != nil {
+		t.Fatalf("ListMovies (re-enabled): %v", err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].Title != "Disabled Movie" {
+		t.Fatalf("movies after re-enable = %d/%d %+v, want the row back", total, len(rows), rows)
+	}
+	if movie, err := s.MovieByID(ctx, movieID); err != nil || movie.ID != movieID {
+		t.Errorf("MovieByID(re-enabled) = %+v, err=%v; want the row", movie, err)
+	}
+	if _, found, err := s.SeriesByID(ctx, 10, HierarchyFilter{}); err != nil || !found {
+		t.Errorf("SeriesByID(re-enabled) = found=%v err=%v, want the row", found, err)
+	}
+}
 
 // TestHierarchyFilterTruthTable pins the SQL filter at every level it touches:
 // both settings × {movie list, series list and detail, seasons, episode feed,

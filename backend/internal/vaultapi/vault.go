@@ -10,6 +10,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -164,6 +166,13 @@ type VaultItem struct {
 	SetGroupUUID  string `json:"set_group_uuid"`
 	SetState      string `json:"set_state"`
 	SetDonorLabel string `json:"set_donor"`
+	// Missing is a proof, not a guess: the stored path was resolved, stat'ed,
+	// and the file is absent (or not a regular file). An unresolvable path or a
+	// stat that failed for another reason stays false.
+	Missing bool `json:"missing"`
+	// TrackRole is "archival" or "reference" (ADR-0031). A reference track is a
+	// timing reference only and never a mux source; a legacy row reads archival.
+	TrackRole string `json:"track_role"`
 }
 
 type listResponse struct {
@@ -173,6 +182,8 @@ type listResponse struct {
 	NeedsOrganise     int `json:"needs_organise"`
 	NoArrTarget       int `json:"no_arr_target"`
 	OutsideMediaRoots int `json:"outside_media_roots"`
+	// Missing is the number of items whose archived file is proven gone.
+	Missing int `json:"missing"`
 }
 
 func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
@@ -241,8 +252,12 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var size *int64
-		if bytes, ok := fileSize(absolute); ok {
+		bytes, sizeKnown, missing := vaultFileStat(absolute)
+		if sizeKnown {
 			size = &bytes
+		}
+		if missing {
+			resp.Missing++
 		}
 		// An empty stored path cleans to "."; filepath.Base("") is "." too, so
 		// a row with no name must never render one.
@@ -264,6 +279,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			EpisodeNumber:     row.EpisodeNumber,
 			Filename:          filename,
 			FileSize:          size,
+			Missing:           missing,
 			SHA256:            row.SHA256,
 			Language:          row.LangISO2,
 			LanguageISO3:      row.LangISO3,
@@ -282,6 +298,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 			SetGroupUUID:      row.SetGroupUUID,
 			SetState:          string(row.SetState),
 			SetDonorLabel:     row.SetDonorLabel,
+			TrackRole:         string(row.TrackRole.Effective()),
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -364,19 +381,28 @@ func vaultFolder(path string) string {
 	return dir
 }
 
-// fileSize reports the archived file size. ok is false when the path is
-// unknown (a relative row with no vault_dir, or an escape) or cannot be
-// stat'ed (deleted, permission, dangling symlink): 0 is not the size of an
+// vaultFileStat is the one stat a listing row gets: it reports the archived
+// file's size and whether the file is provably missing from disk. missing is
+// true only when the resolved path was checked and os.Lstat found no file
+// (fs.ErrNotExist) or found something that is not a regular file — including a
+// symlink, which is why this uses Lstat and not Stat, matching Organise's
+// classification of the same stored path. An empty or
+// unresolvable path (a relative row with no configured vault_dir, or an escape)
+// and a stat that failed for another reason (permission, I/O) are not a proven
+// loss: missing stays false and the size stays unknown. 0 is not the size of an
 // existing .mka, and the listing must still render on a half-broken vault.
-func fileSize(path string) (int64, bool) {
+func vaultFileStat(path string) (size int64, sizeKnown bool, missing bool) {
 	if path == "" {
-		return 0, false
+		return 0, false, false
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
-		return 0, false
+		return 0, false, errors.Is(err, fs.ErrNotExist)
 	}
-	return info.Size(), true
+	if !info.Mode().IsRegular() {
+		return 0, false, true
+	}
+	return info.Size(), true, false
 }
 
 // VaultSetMemberItem is one member row of a set, or one detached pre-0017 row
@@ -396,6 +422,12 @@ type VaultSetMemberItem struct {
 	SourceReleaseName string `json:"source_release_name"`
 	Path              string `json:"path"`
 	SHA256            string `json:"sha256"`
+	// Missing is true when the member's resolved file is proven gone from disk
+	// (fs.ErrNotExist or a non-regular file); an unresolvable path is not.
+	Missing bool `json:"missing"`
+	// TrackRole is "archival" or "reference" (ADR-0031); a legacy row reads
+	// archival and a reference track is never a mux source.
+	TrackRole string `json:"track_role"`
 }
 
 // VaultSetItem is one Vault Set with its members and the dimensions on which
@@ -449,6 +481,9 @@ type VaultSetConflictItem struct {
 type VaultSetAnomaliesResponse struct {
 	Conflicts []VaultSetConflictItem `json:"conflicts"`
 	MixedSets []VaultSetItem         `json:"mixed_sets"`
+	// Missing lists the members and legacy rows whose archived file is gone. It
+	// is computed on read; no conflict row is invented for it.
+	Missing []VaultSetMemberItem `json:"missing"`
 }
 
 // handleListSets reports every set with the dimensions on which its members
@@ -500,15 +535,29 @@ func (s *Service) handleSetAnomalies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read vault sets")
 		return
 	}
+	legacy, err := s.store.ListLegacyVaultTracks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read legacy vault tracks")
+		return
+	}
 	vaultDir := s.listingConfig(r.Context()).vaultDir
 	resp := VaultSetAnomaliesResponse{
 		Conflicts: make([]VaultSetConflictItem, 0, len(conflicts)),
 		MixedSets: make([]VaultSetItem, 0),
+		Missing:   make([]VaultSetMemberItem, 0),
 	}
 	for _, conflict := range conflicts {
 		resp.Conflicts = append(resp.Conflicts, vaultSetConflictItem(conflict, vaultDir))
 	}
 	for _, listing := range listings {
+		// One projection, one stat per member: the same item carries the missing
+		// proof and the mixed flag.
+		setItem := vaultSetItem(listing, vaultDir)
+		for _, member := range setItem.Members {
+			if member.Missing {
+				resp.Missing = append(resp.Missing, member)
+			}
+		}
 		// A set is reported when its attached members disagree or when an
 		// unresolved mixed_group conflict names it: the conflict counts a
 		// detached duplicate the attached view cannot see, so filtering on
@@ -516,7 +565,12 @@ func (s *Service) handleSetAnomalies(w http.ResponseWriter, r *http.Request) {
 		if len(listing.MixedDimensions) == 0 && !listing.MixedGroupConflict {
 			continue
 		}
-		resp.MixedSets = append(resp.MixedSets, vaultSetItem(listing, vaultDir))
+		resp.MixedSets = append(resp.MixedSets, setItem)
+	}
+	for _, rec := range legacy {
+		if member := vaultSetMemberItem(rec, vaultDir); member.Missing {
+			resp.Missing = append(resp.Missing, member)
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -564,9 +618,11 @@ func vaultSetMemberItem(rec store.VaultTrackRecord, vaultDir string) VaultSetMem
 		ImportQueueID:     rec.ImportQueueID,
 		SourceReleaseName: rec.SourceReleaseName,
 		SHA256:            rec.SHA256,
+		TrackRole:         string(rec.TrackRole.Effective()),
 	}
 	if rec.FilePath != "" {
 		item.Path = displayVaultPath(vaultDir, rec.FilePath)
+		_, _, item.Missing = vaultFileStat(vaultpath.Resolve(vaultDir, rec.FilePath))
 	}
 	if rec.SetID > 0 {
 		setID := rec.SetID

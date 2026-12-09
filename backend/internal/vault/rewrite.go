@@ -239,27 +239,27 @@ func (w *Writer) RewriteVerified(ctx context.Context, req RewriteRequest) (*Rewr
 	}
 	if err := checkDestinationFree(trashPath); err != nil {
 		w.mu.Unlock()
-		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, false, err)
 	}
 	if err := w.linkFile(finalPath, trashPath); err != nil {
 		w.mu.Unlock()
-		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, false, err)
 	}
 	linked = true
 	if err := w.syncDir(resolvedTrashDir); err != nil {
 		w.mu.Unlock()
-		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, false, err)
 	}
 	err = w.renameFile(resolvedTemp, finalPath)
 	w.mu.Unlock()
 	if err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, false, err)
 	}
 	if err := w.syncDir(archiveDir); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, false, err)
 	}
 	if err := os.Chmod(finalPath, 0o444); err != nil {
-		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, err)
+		return nil, w.abortReplacement(ctx, replacementID, track.SHA256, digest, finalPath, trashPath, linked, false, err)
 	}
 
 	result := &RewriteResult{TrackID: track.ID, Path: finalPath, SHA256: digest, Size: tempInfo.Size()}

@@ -42,6 +42,13 @@ type arrSecretStore interface {
 	Delete(key string) error
 }
 
+// arrInstanceStore is the subset of store.Store the arr handlers write: deleting
+// a connection disables its arr_instances row (#511). Keeping it an interface
+// lets tests fail the disable and prove the ordering.
+type arrInstanceStore interface {
+	DisableArrInstance(ctx context.Context, kind string) error
+}
+
 // arrConnectionsMu serializes the read-modify-write of the arr.connections
 // section. Handlers load the section, mutate their instance and save it back;
 // without a lock two concurrent upserts (or an upsert racing a delete) would
@@ -249,6 +256,10 @@ func (s *Service) handleDeleteArr(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "arr settings are not configured")
 		return
 	}
+	if s.instances == nil {
+		writeError(w, http.StatusServiceUnavailable, "arr instance store is not configured")
+		return
+	}
 	kind := strings.ToLower(strings.TrimSpace(r.PathValue("kind")))
 	if !validArrKind(kind) {
 		writeError(w, http.StatusNotFound, "unknown arr kind")
@@ -275,10 +286,21 @@ func (s *Service) handleDeleteArr(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "arr connection not found")
 		return
 	}
-	// Remove the secret first. Delete is idempotent, so a retry after an
+	// Disable the instance first: the row is what the library reads and the
+	// poller consult, so it must stop being served before its key is dropped.
+	// If this fails nothing else changes and the operator can retry. Later
+	// failures are self-healing — the connection is still saved, so the
+	// poller's ensureInstance re-enables the row on its next pass — whereas a
+	// stale enabled row with a deleted key is not.
+	if err := s.instances.DisableArrInstance(r.Context(), kind); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not disable the arr instance")
+		return
+	}
+	// Remove the secret next. Delete is idempotent, so a retry after an
 	// interrupted attempt succeeds; dropping the key before the metadata means
 	// a later metadata failure leaves a connection that can be re-keyed, never
-	// orphaned key material with no listing to clean it up from.
+	// orphaned key material with no listing to clean it up from. The instance
+	// row and its arr_library_cache rows are never deleted: they are provenance.
 	if err := s.secrets.Delete(arrSecretKey(kind)); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not delete arr credentials")
 		return

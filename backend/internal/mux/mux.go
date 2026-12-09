@@ -344,10 +344,18 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 		}
 	}
 	// Baseline for the pre-rename validation: the Copy-on-Work bytes carry the
-	// target's own audio tracks.
-	beforeAudio, err := m.probeAudioCount(ctx, probeBin, workCopy)
+	// target's own audio tracks. The same probe reports their languages, so a
+	// target that already carries the job's language is refused here — before
+	// mkvmerge runs and before the temp is created (#501). Probing the copy
+	// rather than the library file keeps the verdict about the bytes this call
+	// actually works from; the caller's mirror may lag behind the container.
+	beforeAudio, langs, err := m.probeAudio(ctx, probeBin, workCopy)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: pre-mux probe of %s: %v", ErrTool, filepath.Base(workCopy), err)
+	}
+	if probe.HasLanguage(langs, job.TargetLangISO2) {
+		return Result{}, fmt.Errorf("%w: %s already carries %s",
+			ErrDuplicateLanguage, filepath.Base(target), job.TargetLangISO2)
 	}
 
 	// The temp is unique per job and reserved with O_EXCL, so two concurrent
@@ -724,41 +732,54 @@ func createTempBeside(target, tag string, perm os.FileMode) (string, *os.File, e
 	return "", nil, fmt.Errorf("%w: create temp in %s: no unique name after retries", ErrPublish, dir)
 }
 
-// probeAudioCount runs ffprobe and counts audio streams. Any non-zero exit is
-// a failure: unlike mkvmerge there is no warning exit worth accepting here.
-func (m *Muxer) probeAudioCount(ctx context.Context, bin, path string) (int, error) {
+// probeAudio runs ffprobe and reports how many audio streams path carries and
+// the language tag of each of them. Any non-zero exit is a failure: unlike
+// mkvmerge there is no warning exit worth accepting here. A stream with no
+// language tag contributes nothing to languages, so an unlabelled track never
+// matches a wanted language.
+func (m *Muxer) probeAudio(ctx context.Context, bin, path string) (int, []string, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 	out, err := m.run(ctx, bin, "-v", "error",
-		"-show_entries", "stream=codec_type", "-of", "json", path)
+		"-show_entries", "stream=codec_type:stream_tags=language", "-of", "json", path)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, fmt.Errorf("timed out after %s", m.timeout)
+			return 0, nil, fmt.Errorf("timed out after %s", m.timeout)
 		}
-		return 0, fmt.Errorf("%v: %s", err, tail(out))
+		return 0, nil, fmt.Errorf("%v: %s", err, tail(out))
 	}
 	var doc struct {
 		Streams []struct {
 			CodecType string `json:"codec_type"`
+			Tags      struct {
+				Language string `json:"language"`
+			} `json:"tags"`
 		} `json:"streams"`
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
-		return 0, fmt.Errorf("decode ffprobe output: %v", err)
+		return 0, nil, fmt.Errorf("decode ffprobe output: %v", err)
 	}
 	count := 0
+	var languages []string
 	for _, s := range doc.Streams {
-		if s.CodecType == "audio" {
-			count++
+		if s.CodecType != "audio" {
+			continue
+		}
+		count++
+		if s.Tags.Language != "" {
+			languages = append(languages, s.Tags.Language)
 		}
 	}
-	return count, nil
+	return count, languages, nil
 }
 
 // validatePublished re-probes the muxed temp before the atomic rename
 // (ADR-0004): ffprobe must succeed and exactly one audio track must have been
 // appended. A failure returns ErrPublish and leaves the original untouched.
+// The probe's languages are not consulted here: the append count is the
+// invariant, and the duplicate-language refusal ran before mkvmerge.
 func (m *Muxer) validatePublished(ctx context.Context, bin, path string, beforeAudio int) error {
-	got, err := m.probeAudioCount(ctx, bin, path)
+	got, _, err := m.probeAudio(ctx, bin, path)
 	if err != nil {
 		return fmt.Errorf("%w: post-mux probe of %s: %v", ErrPublish, filepath.Base(path), err)
 	}

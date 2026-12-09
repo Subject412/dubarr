@@ -334,3 +334,33 @@ func TestISO639TableIntegrity(t *testing.T) {
 		}
 	}
 }
+
+// TestHasLanguage is the single comparison rule #501 shares between create,
+// Publish and the mux: every entry and the wanted code normalise through
+// ISO639_1, so a 3-letter container tag answers a 2-letter vault code. An
+// empty or unresolvable want never matches.
+func TestHasLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		languages []string
+		want      string
+		match     bool
+	}{
+		{"2-letter entry", []string{"pl"}, "pl", true},
+		{"3-letter entry", []string{"pol"}, "pl", true},
+		{"3-letter want", []string{"pl"}, "pol", true},
+		{"BCP-47 entry", []string{"pl-PL"}, "pl", true},
+		{"name entry", []string{"Polish"}, "pl", true},
+		{"other language", []string{"en", "de"}, "pl", false},
+		{"no entries", nil, "pl", false},
+		{"undetermined entry", []string{"und", ""}, "und", false},
+		{"empty want", []string{"eng"}, "", false},
+		{"unresolvable want", []string{"eng"}, "zz", false},
+		{"unresolvable entry", []string{"zz"}, "zz", false},
+	} {
+		if got := HasLanguage(tc.languages, tc.want); got != tc.match {
+			t.Errorf("%s: HasLanguage(%q, %q) = %v, want %v",
+				tc.name, tc.languages, tc.want, got, tc.match)
+		}
+	}
+}

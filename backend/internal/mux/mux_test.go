@@ -524,6 +524,42 @@ func TestMuxPublishesAtomically(t *testing.T) {
 	}
 }
 
+// TestMuxRefusesDuplicateTargetLanguage pins #501's hard invariant: the mux
+// probes the live container and refuses to append a language it already
+// carries. The refusal happens after the Copy-on-Work copy but before the temp
+// exists and before mkvmerge runs, so the target's bytes are untouched and the
+// job staging (which owns the copy) is removed on the way out.
+func TestMuxRefusesDuplicateTargetLanguage(t *testing.T) {
+	h := newHarness(t)
+	job := h.job()
+	// The fixture target already carries an English track.
+	job.TargetLangISO2 = "eng"
+	job.Candidates = []Candidate{{TrackID: 1, LangISO2: "eng", Variant: "dubbing"}}
+	job.AudioPath = copyFixture(t, fixtureAudio, filepath.Join(h.work, "jobs", "42"), "synced.eng.mka")
+
+	beforeHash := sha256File(t, h.target)
+
+	_, err := New(Dependencies{}).Mux(context.Background(), job)
+	if !errors.Is(err, ErrDuplicateLanguage) {
+		t.Fatalf("Mux error = %v, want ErrDuplicateLanguage", err)
+	}
+	// The refusal names the file and the language, so the failed job explains
+	// itself without the operator reading the container.
+	for _, want := range []string{filepath.Base(h.target), "eng"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+
+	if got := sha256File(t, h.target); got != beforeHash {
+		t.Errorf("target sha256 = %s, want the original %s", got, beforeHash)
+	}
+	noTempsLeft(t, h.target)
+	if _, err := os.Stat(filepath.Join(h.work, "jobs", "42")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("job staging still present after the refusal: %v", err)
+	}
+}
+
 func TestExplicitTrackTitleOverridesDubMarker(t *testing.T) {
 	h := newHarness(t)
 	job := h.job()
@@ -1059,7 +1095,9 @@ func TestConcurrentMuxesOnDistinctTargetsPublishIndependently(t *testing.T) {
 // muxed one at a time into the same target, so the second publish copies a file
 // that already carries the first dub and must append its own without losing it.
 // The drain is sequential, so this — not a concurrent merge — is what
-// production relies on, and it must not regress.
+// production relies on, and it must not regress. The two dubs are different
+// languages because #501's mux guard refuses to append a language the target
+// already carries: composing two Polish tracks is the bug, not the workflow.
 func TestSequentialMuxesComposeTwoAudioTracks(t *testing.T) {
 	h := newHarness(t)
 	first := h.job()
@@ -1071,8 +1109,10 @@ func TestSequentialMuxesComposeTwoAudioTracks(t *testing.T) {
 	if err := os.MkdirAll(secondJobDir, 0o755); err != nil {
 		t.Fatalf("mkdir second job: %v", err)
 	}
-	second.audio = copyFixture(t, fixtureAudio, secondJobDir, "synced.pl.mka")
+	second.audio = copyFixture(t, fixtureAudio, secondJobDir, "synced.de.mka")
 	secondJob := second.job()
+	secondJob.TargetLangISO2 = "de"
+	secondJob.Candidates = []Candidate{{TrackID: 2, LangISO2: "de", Variant: "dubbing"}}
 	secondJob.TrackTitle = "SECOND DUB"
 
 	before := len(audioStreams(probeFile(t, h.target)))
@@ -1091,9 +1131,9 @@ func TestSequentialMuxesComposeTwoAudioTracks(t *testing.T) {
 	if got, want := len(audioStreams(doc)), before+2; got != want {
 		t.Fatalf("audio tracks = %d, want %d (the original plus both dubs)", got, want)
 	}
-	for _, title := range []string{"FIRST DUB", "SECOND DUB"} {
-		if _, ok := findAudio(doc, "pl", title); !ok {
-			t.Errorf("no pl/%s track in %+v; the earlier dub was lost", title, audioStreams(doc))
+	for _, want := range []struct{ lang, title string }{{"pl", "FIRST DUB"}, {"de", "SECOND DUB"}} {
+		if _, ok := findAudio(doc, want.lang, want.title); !ok {
+			t.Errorf("no %s/%s track in %+v; an earlier dub was lost", want.lang, want.title, audioStreams(doc))
 		}
 	}
 	noTempsLeft(t, h.target)

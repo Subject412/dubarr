@@ -116,9 +116,9 @@ func TestTranscodeRulePublishesRequestedStream(t *testing.T) {
 	}
 	instanceID, _ := res.LastInsertId()
 	res, err = st.DB.Exec(`INSERT INTO arr_library_cache
-		(arr_instance_id, media_type, external_item_id, title, original_language_iso2,
+		(arr_instance_id, media_type, external_item_id, title, year, original_language_iso2,
 		 target_file_path, eligibility_status, matches_target_tags, audio_languages_json)
-		VALUES (?, 'movie', 7, 'Movie', 'eng', ?, 'eligible', 1, '["eng"]')`, instanceID, target)
+		VALUES (?, 'movie', 7, 'Movie', 2020, 'eng', ?, 'eligible', 1, '["eng"]')`, instanceID, target)
 	if err != nil {
 		t.Fatalf("insert library row: %v", err)
 	}

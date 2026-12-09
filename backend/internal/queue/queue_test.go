@@ -1147,7 +1147,6 @@ func TestApproveRefusesADonorLanguageOutsideThePolicy(t *testing.T) {
 	h.setLanguagesPolicy(t, settings.LanguagesPolicy{
 		DonorLanguages:  []string{"pl"},
 		TargetLanguages: []string{"pl"},
-		ExportMode:      "rule_based",
 	})
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["en"]`)
 

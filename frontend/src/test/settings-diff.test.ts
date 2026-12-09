@@ -126,9 +126,6 @@ describe('formatSettingValue', () => {
     expect(
       formatSettingValue('separate', { section: 'mux.options', path: 'mux.output_mode' }),
     ).toBe('Write to the mux output folder')
-    expect(formatSettingValue('all', { section: 'languages.policy', path: 'export_mode' })).toBe(
-      'All tracks',
-    )
     expect(
       formatSettingValue('maximum_accuracy', { section: 'sync.strategy', path: 'preset' }),
     ).toBe('Maximum accuracy')

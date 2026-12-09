@@ -30,7 +30,6 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
     reference_languages: ['en', 'org'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    export_mode: 'rule_based',
   },
   'target.tag_filter': {
     required_filename_tags: [],
@@ -168,11 +167,10 @@ export function currentStoragePaths(
 
 /**
  * Completes a `languages.policy` section so the editors can only ever save the
- * whole section: donor_languages, target_languages, reference_languages,
- * export_mode and the booleans. A row served from before the three groups
- * existed may omit a group; seeding an absent key from the shipped default
- * keeps the save complete, while a present but empty list stays empty because
- * that is an operator choice.
+ * whole section: donor_languages, target_languages, reference_languages and the
+ * booleans. A row served from before the three groups existed may omit a group;
+ * seeding an absent key from the shipped default keeps the save complete, while
+ * a present but empty list stays empty because that is an operator choice.
  */
 export function withLanguageGroups(section: LanguagesPolicy): LanguagesPolicy {
   const fallback = DEFAULT_SETTINGS['languages.policy']
@@ -182,6 +180,5 @@ export function withLanguageGroups(section: LanguagesPolicy): LanguagesPolicy {
     donor_languages: served.donor_languages ?? fallback.donor_languages,
     target_languages: served.target_languages ?? fallback.target_languages,
     reference_languages: served.reference_languages ?? fallback.reference_languages,
-    export_mode: served.export_mode ?? fallback.export_mode,
   }
 }

@@ -773,7 +773,7 @@ func mustRead(t *testing.T, path string) []byte {
 func TestAnalysisPolicyDefaultsLegacyPreferOriginal(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["en"],"original_language_from_arr":true,"exclude_commentary":true,"export_mode":"rule_based"}`
+	legacy := `{"target_import_languages":["pl"],"extra_reference_languages":["en"],"original_language_from_arr":true,"exclude_commentary":true}`
 	if _, err := f.db.DB.ExecContext(ctx,
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
 		settings.KeyLanguagesPolicy, legacy); err != nil {

@@ -16,7 +16,6 @@ func policy() settings.LanguagesPolicy {
 		DonorLanguages:     []string{"pl", "en", "org"},
 		TargetLanguages:    []string{"pl", "org"},
 		ReferenceLanguages: []string{"en", "org"},
-		ExportMode:         "rule_based",
 	}
 }
 

@@ -84,7 +84,6 @@ export type LanguagesPolicy = {
   reference_languages: string[]
   original_language_from_arr: boolean
   prefer_original_language: boolean
-  export_mode: 'rule_based' | 'all'
 }
 
 /** Which sources the Processing Gate consults; active sources are AND-ed. */

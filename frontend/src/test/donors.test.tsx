@@ -774,7 +774,6 @@ function settingsBody(
               reference_languages: [],
               original_language_from_arr: false,
               prefer_original_language: false,
-              export_mode: 'rule_based',
             },
           }
         : {}),

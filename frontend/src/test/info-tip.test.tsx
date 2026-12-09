@@ -16,7 +16,6 @@ const SETTINGS = {
     target_languages: ['pl', 'org'],
     reference_languages: ['en', 'org'],
     original_language_from_arr: true,
-    export_mode: 'rule_based',
   },
   'target.tag_filter': {
     // `both` keeps the *arr criteria editors mounted: with `filename` the four

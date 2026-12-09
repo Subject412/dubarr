@@ -321,7 +321,6 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 		"reference_languages":        []string{"en", "org"},
 		"original_language_from_arr": true,
 		"prefer_original_language":   true,
-		"export_mode":                "rule_based",
 	}
 	if code, resp := put(body); code != http.StatusOK {
 		t.Fatalf("PUT languages.policy = %d: %s", code, resp)
@@ -347,7 +346,6 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 	legacy := map[string]any{
 		"target_import_languages":   []string{"pl"},
 		"extra_reference_languages": []string{"en"},
-		"export_mode":               "rule_based",
 	}
 	if code, resp := put(legacy); code != http.StatusBadRequest {
 		t.Fatalf("PUT retired languages.policy names = %d, want 400: %s", code, resp)
@@ -359,7 +357,6 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 		"target_languages":    []string{"pl", "org"},
 		"reference_languages": []string{"en"},
 		"exclude_commentary":  true,
-		"export_mode":         "rule_based",
 	}
 	if code, resp := put(retiredToggle); code != http.StatusBadRequest {
 		t.Fatalf("PUT retired exclude_commentary = %d, want 400: %s", code, resp)
@@ -368,6 +365,42 @@ func TestSettingsPutLanguagesPolicyRoundtrip(t *testing.T) {
 	}
 	if got := section(); len(got.ReferenceLanguages) != 1 || got.ReferenceLanguages[0] != "en" {
 		t.Fatalf("rejected PUT changed the stored policy: %+v", got)
+	}
+}
+
+// A write that still carries the retired export_mode is refused by name (#502):
+// donor selection is rule-based and no consumer ever read "all", so a save may
+// not re-introduce the setting (ADR-0005).
+func TestSettingsPutRefusesRetiredExportMode(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	put := func(p map[string]any) (int, []byte) {
+		t.Helper()
+		return h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{settings.KeyLanguagesPolicy: p},
+		})
+	}
+	policy := map[string]any{
+		"donor_languages":            []string{"pl", "en", "org"},
+		"target_languages":           []string{"pl", "org"},
+		"reference_languages":        []string{"en", "org"},
+		"original_language_from_arr": true,
+		"prefer_original_language":   true,
+	}
+	if code, body := put(policy); code != http.StatusOK {
+		t.Fatalf("PUT languages.policy = %d: %s", code, body)
+	}
+	policy["export_mode"] = "all"
+	code, body := put(policy)
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT with retired export_mode = %d: %s", code, body)
+	}
+	if !strings.Contains(string(body), "export_mode") {
+		t.Errorf("PUT body %s does not name export_mode", body)
+	}
+	if served := h.getSettings().Settings[settings.KeyLanguagesPolicy]; strings.Contains(string(served), "export_mode") {
+		t.Errorf("refused PUT changed the stored policy: %s", served)
 	}
 }
 

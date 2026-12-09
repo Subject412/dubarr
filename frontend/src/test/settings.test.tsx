@@ -112,7 +112,6 @@ describe('settings section save', () => {
         target_languages: ['pl'],
         reference_languages: ['en'],
         original_language_from_arr: true,
-        export_mode: 'rule_based',
       },
       'target.tag_filter': {
         required_filename_tags: ['[ArcA310]'],
@@ -426,7 +425,6 @@ describe('languages policy (three groups, one card)', () => {
     reference_languages: ['en'],
     original_language_from_arr: true,
     prefer_original_language: true,
-    export_mode: 'rule_based',
   }
 
   function mockLanguagesFetch(
@@ -2084,7 +2082,6 @@ describe('setup wizard language help', () => {
         reference_languages: ['en'],
         original_language_from_arr: true,
         prefer_original_language: true,
-        export_mode: 'rule_based',
       },
     })
     renderWithProviders(<SetupPage />, { route: '/setup' })
@@ -2118,14 +2115,13 @@ describe('setup wizard language help', () => {
       ([, init]) => isMethod(init, 'PUT') && String(init?.body).includes('languages.policy'),
     )
     const policy = putSettingsBody(put?.[1])['languages.policy'] as Record<string, unknown>
-    // The wizard saves the whole section: three groups, export_mode, booleans.
+    // The wizard saves the whole section: three groups and the booleans.
     expect(policy).toEqual({
       donor_languages: ['pl', 'en', 'org'],
       target_languages: ['pl', 'org'],
       reference_languages: ['en', 'org'],
       original_language_from_arr: true,
       prefer_original_language: true,
-      export_mode: 'rule_based',
     })
     expect(policy).not.toHaveProperty('target_import_languages')
     expect(policy).not.toHaveProperty('extra_reference_languages')
@@ -2201,14 +2197,13 @@ describe('setup wizard language help', () => {
 describe('languages policy defaults', () => {
   it("mirrors the backend's three groups", () => {
     // settings.DefaultLanguagesPolicy(): donor pl,en,org; target pl,org;
-    // reference en,org; export_mode and the booleans unchanged.
+    // reference en,org; the booleans unchanged.
     expect(DEFAULT_SETTINGS['languages.policy']).toEqual({
       donor_languages: ['pl', 'en', 'org'],
       target_languages: ['pl', 'org'],
       reference_languages: ['en', 'org'],
       original_language_from_arr: true,
       prefer_original_language: true,
-      export_mode: 'rule_based',
     })
   })
 })

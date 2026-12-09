@@ -138,9 +138,6 @@ type LanguagesPolicy struct {
 	// PreferOriginalLanguage makes the arr original the first-choice reference.
 	// Off keeps it available as an ordinary reference candidate.
 	PreferOriginalLanguage bool `json:"prefer_original_language"`
-	// ExportMode is "rule_based" (only policy-selected tracks) or "all". It is
-	// retained for compatibility and is no longer read by donor selection.
-	ExportMode string `json:"export_mode"`
 }
 
 // DefaultLanguagesPolicy returns the shipped languages policy. It is the single
@@ -153,16 +150,30 @@ func DefaultLanguagesPolicy() LanguagesPolicy {
 		ReferenceLanguages:      []string{"en", "org"},
 		OriginalLanguageFromArr: true,
 		PreferOriginalLanguage:  true,
-		ExportMode:              "rule_based",
 	}
 }
 
-// UnmarshalJSON makes an absent prefer_original_language mean true. Legacy rows
-// written before the key existed predate the settled upgrade default; plain
-// decoding would read them as false and silently flip the operator's policy.
-// An explicit false is preserved. Unknown fields stay rejected like every other
-// section decoded by normalize.
+// UnmarshalJSON refuses the retired export_mode by name before the strict
+// decode: donor selection is rule-based and no consumer ever read "all", so a
+// stored knob could only disagree with the policy (ADR-0005). It also makes an
+// absent prefer_original_language mean true: legacy rows written before the key
+// existed predate the settled upgrade default, so plain decoding would read
+// them as false and silently flip the operator's policy. An explicit false is
+// preserved. Unknown fields stay rejected like every other section decoded by
+// normalize.
 func (p *LanguagesPolicy) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	// Case-insensitive: encoding/json matches object keys to struct fields
+	// that way, so every spelling of the retired key has to be refused, not
+	// just the canonical one.
+	for name := range fields {
+		if strings.EqualFold(name, "export_mode") {
+			return errors.New("export_mode is no longer a setting: donor selection is rule-based and every donor track follows donor_languages (ADR-0005); remove the key")
+		}
+	}
 	type plain LanguagesPolicy
 	aux := struct {
 		*plain
@@ -1018,11 +1029,13 @@ func serveable(key, value string) json.RawMessage {
 		}
 		translateLegacyLanguagesPolicy(fields)
 		// A row written before exclude_commentary was retired still carries it
-		// (commentary and untagged tracks are always refused now), and the
-		// strict decode below would reject the row and serve it raw. Drop the
-		// key under every spelling; the stored row is left untouched.
+		// (commentary and untagged tracks are always refused now), and one
+		// written before export_mode was retired carries that too. The strict
+		// decode below would reject either row and serve it raw. Drop both
+		// keys under every spelling; the stored row is left untouched.
 		for name := range fields {
-			if strings.EqualFold(name, retiredPolicyKeyCommentary) {
+			if strings.EqualFold(name, retiredPolicyKeyCommentary) ||
+				strings.EqualFold(name, retiredPolicyKeyExportMode) {
 				delete(fields, name)
 			}
 		}
@@ -1295,6 +1308,10 @@ const (
 	// and untagged tracks are always refused, so the toggle read nothing and
 	// left the payload. It is only ever read from a stored row.
 	retiredPolicyKeyCommentary = "exclude_commentary"
+	// retiredPolicyKeyExportMode selected "rule_based" or "all". Donor selection
+	// is rule-based and no consumer ever read "all", so the knob left the
+	// payload (ADR-0005). It is only ever read from a stored row.
+	retiredPolicyKeyExportMode = "export_mode"
 )
 
 // defaultDonorLanguages is the donor group a fresh install ships. It is the
@@ -1963,12 +1980,6 @@ func validateLanguages(p *LanguagesPolicy) error {
 		if !donor[code] {
 			return fmt.Errorf(`reference language %q is not in donor_languages; add %q to Donor languages or remove it from Reference languages`, code, code)
 		}
-	}
-
-	switch p.ExportMode {
-	case "rule_based", "all":
-	default:
-		return errors.New(`export_mode must be "rule_based" or "all"`)
 	}
 	return nil
 }

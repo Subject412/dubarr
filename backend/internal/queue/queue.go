@@ -93,6 +93,13 @@ type Service struct {
 	// the same oldest window. Process-local by design (no migration): a restart
 	// resets it to the oldest row, which is the correct "start over" answer.
 	retryCursor atomic.Int64
+	// approveMu serialises approvals so two donors for one target and language
+	// cannot both reach extracting and collide on the vault member key (#514).
+	// It guards the read-modify-write in approveCandidate (the in-flight read,
+	// the vault read and the approval write), not the extraction worker: the
+	// worker's status moves are guarded transitions and need no lock. Process-
+	// local by design: SQLite is one appliance, so one process is the writer.
+	approveMu sync.Mutex
 }
 
 // RegisterRoutes mounts:
@@ -403,6 +410,13 @@ const multiEpisodeDonorRefusal = "This donor names more than one episode; it can
 // after extraction, so the boundary refuses before anything is written.
 const targetNoAudioRefusal = "The matched target file has no audio tracks; dubarr cannot align a dub to a video-only target. Replace the target or refresh the library."
 
+// inFlightMemberRefusal is the 409 for a donor whose language another queue row
+// is already extracting into the same target (#514). The second approval waits
+// instead of extracting a colliding vault member; once the first extraction
+// finishes, approving again finds the archived track and becomes the operator's
+// reuse/upgrade decision (ADR-0026, ADR-0028), not a second archive.
+const inFlightMemberRefusal = "A donor for %s is already being extracted for this target; wait for that extraction, then approve this one to replace the archived track."
+
 // approveTarget is the shared approval boundary: the cheap refusals the listing
 // already parks (a multi-episode donor, no matched target, a media type the
 // queue cannot mux, a target that is not a regular file) plus the target's own
@@ -471,13 +485,31 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 // chooses. The caller supplies the target already resolved by approveTarget, so
 // the cheap refusals happen before any probe.
 //
+// It serialises on the vault member key (#514): under approveMu it reads the
+// languages other extracting rows are writing and re-reads the vault, then
+// refuses a selection that would extract a language another row already owns.
+// The order of those two reads is the guarantee, and the extraction worker is
+// deliberately outside the mutex.
+//
 // It does not re-read the row's status: the store's guarded pending_approval
 // UPDATE is the race arbiter, so a manual match, reject or approval that wins
 // meanwhile surfaces as errApproveConflict (or a store sentinel) and nothing is
 // written. Every refusal is typed so the HTTP layer keeps its 404/409/500 map
 // and the gate can log without inventing a status.
 func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCandidateSummary, target store.LibraryTarget, cacheID int64, media *probe.MediaInfo, req approveRequest, opts approveOptions) error {
+	s.approveMu.Lock()
+	defer s.approveMu.Unlock()
+
 	policy := s.languagesPolicy(ctx)
+	// Reading the in-flight set before the vault is the fix, not an
+	// implementation detail: a rival that completed before this read is visible
+	// as a member in the vault below, and a rival that completes after it is
+	// still extracting here. A rival cannot *start* extracting meanwhile,
+	// because starting is this same approval write under this same mutex.
+	inFlight, err := s.store.ExtractingImportLanguages(ctx, cacheID, summary.ID)
+	if err != nil {
+		return fmt.Errorf("queue: read in-flight extractions for %d: %w", cacheID, err)
+	}
 	vault, err := s.store.VaultTracksForTarget(ctx, cacheID)
 	if err != nil {
 		return fmt.Errorf("queue: read vault tracks for %d: %w", cacheID, err)
@@ -569,6 +601,24 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 	}
 	if len(selection) == 0 {
 		return approveConflictf("select at least one donor track")
+	}
+
+	// The vault member key is the language a selection extracts. A language
+	// another row is already extracting here would collide on that key and
+	// dead-letter one of the two rows, so the later approval waits with a named
+	// reason (#514). A reuse entry writes no member and is therefore no
+	// conflict; neither is a language only this row extracts.
+	for _, track := range selection {
+		if track.ReuseVaultTrackID != 0 {
+			continue
+		}
+		if rival, busy := inFlight[track.LangISO2]; busy && rival != summary.ID {
+			name := probe.LanguageName(track.LangISO2)
+			if name == "" {
+				name = track.LangISO2
+			}
+			return approveConflictf(inFlightMemberRefusal, name)
+		}
 	}
 
 	// The override is the operator's explicit "start now". Defence-in-depth: the

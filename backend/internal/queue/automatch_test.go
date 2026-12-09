@@ -1743,6 +1743,42 @@ func TestAutoAcceptApprovesThreeTimesYes(t *testing.T) {
 	}
 }
 
+// TestAutoAcceptLeavesSecondSameLanguageDonorPending is #514 inside the gate: a
+// scan can match two donors for one target and language in a row, and the
+// second approval must wait rather than extract into a colliding vault member.
+// Neither row may become a failed one; the second stays for the operator.
+func TestAutoAcceptLeavesSecondSameLanguageDonorPending(t *testing.T) {
+	h := newGateHarness(t)
+	h.seedCacheRowWithIDs(t, "movie", "Shrek", 2001, 1, store.LibraryExternalID{TmdbID: 808})
+	first := h.seedCandidateWithTarget(t, "Shrek.2001.PL.DUB.A.mkv")
+	second := h.seedCandidateWithTarget(t, "Shrek.2001.PL.DUB.B.mkv")
+	h.useProbe(t, polishOnlyProbeJSON)
+
+	for _, id := range []int64{first, second} {
+		if err := h.svc.AutoMatch(context.Background(), id); err != nil {
+			t.Fatalf("AutoMatch(%d): %v", id, err)
+		}
+	}
+	if got := h.queueSummary(t, first); got.Status != "extracting" || !got.AutoAccepted {
+		t.Fatalf("first row = status %q auto %v, want extracting with the badge", got.Status, got.AutoAccepted)
+	}
+	got := h.queueSummary(t, second)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("second row = matched:%v confidence:%q, want it matched so the gate had a candidate",
+			got.Matched, got.ParseConfidence)
+	}
+	if got.Status != "pending_approval" || got.AutoAccepted {
+		t.Errorf("second row = status %q auto %v, want it waiting for the operator", got.Status, got.AutoAccepted)
+	}
+	var failed int
+	if err := h.db.QueryRow(`SELECT count(*) FROM import_queue WHERE status = 'failed'`).Scan(&failed); err != nil {
+		t.Fatalf("count failed rows: %v", err)
+	}
+	if failed != 0 {
+		t.Errorf("failed rows = %d, want the collision refused before any extraction", failed)
+	}
+}
+
 // useProbeForPath replaces the donor probe with one that answers per input
 // path, so a test can make the matched target video-only while the donor keeps
 // its audio. #516's gate refusal needs both shapes in one run.

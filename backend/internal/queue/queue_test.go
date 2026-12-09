@@ -1477,6 +1477,110 @@ func TestApproveReusesExistingVaultTrack(t *testing.T) {
 	}
 }
 
+// TestApproveRefusesDuplicateInFlightMember is #514 at the approval boundary:
+// two donors for one target and one language cannot both reach extracting. The
+// first approval stands; the second is a 409 naming the language and stays
+// pending, rather than extracting into a colliding vault member and becoming a
+// terminal failed row.
+func TestApproveRefusesDuplicateInFlightMember(t *testing.T) {
+	h := newHarness(t)
+	_, ids := h.seedCandidatesForTarget(t, "Target [ArcA310].mkv", "eligible",
+		"A.PL.DUB.mkv", "B.PL.DUB.mkv")
+	if len(ids) != 2 {
+		t.Fatalf("seeded %d donors, want 2", len(ids))
+	}
+	for _, id := range ids {
+		if err := os.WriteFile(h.donorSourcePath(t, id), []byte("donor"), 0o644); err != nil {
+			t.Fatalf("write donor %d: %v", id, err)
+		}
+	}
+	body := `{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(ids[0])+"/approve", body); rec.Code != http.StatusOK {
+		t.Fatalf("approve first donor = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if status := h.queueStatus(t, ids[0]); status != "extracting" {
+		t.Fatalf("first donor status = %q, want extracting", status)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(ids[1])+"/approve", body)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve colliding donor = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); !strings.Contains(got, "already being extracted") ||
+		!strings.Contains(got, "Polish") {
+		t.Errorf("refusal = %q, want the in-flight sentence naming Polish", got)
+	}
+	if status := h.queueStatus(t, ids[1]); status != "pending_approval" {
+		t.Errorf("second donor status = %q, want it to keep waiting", status)
+	}
+	// selected_exports_json is NOT NULL DEFAULT '[]', so "no write" is the
+	// untouched empty list.
+	var selection string
+	if err := h.db.QueryRow(
+		`SELECT selected_exports_json FROM import_queue WHERE id = ?`, ids[1]).Scan(&selection); err != nil {
+		t.Fatalf("read selection: %v", err)
+	}
+	if selection != "[]" {
+		t.Errorf("second donor selected_exports_json = %q, want no approval write", selection)
+	}
+
+	// The first extraction finishes and archives Polish: the vault now holds the
+	// member, so the same approval becomes a reuse decision instead of a second
+	// extraction, and the row is approved (§514's ordering argument).
+	vault := h.seedVaultMovie(t, "Minions and Monsters", 2026, "pl")
+	if err := (&store.Store{DB: h.db}).MarkImportCompleted(context.Background(), ids[0]); err != nil {
+		t.Fatalf("complete first extraction: %v", err)
+	}
+	rec = h.postJSON(t, "/api/queue/"+itoa(ids[1])+"/approve", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve after completion = %d, want 200, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, ids[1])
+	if len(got) != 1 || got[0].ReuseVaultTrackID != vault["pl"] {
+		t.Errorf("second approval selection = %+v, want reuse of vault track %d", got, vault["pl"])
+	}
+}
+
+// TestApproveAllowsDifferentLanguageSameTarget proves the in-flight guard is not
+// over-broad: two donors for one target whose writes land on different member
+// keys both approve, because the guard is keyed on the language each selection
+// extracts.
+func TestApproveAllowsDifferentLanguageSameTarget(t *testing.T) {
+	h := newHarness(t)
+	_, ids := h.seedCandidatesForTarget(t, "Target [ArcA310].mkv", "eligible",
+		"A.PL.DUB.mkv", "B.EN.DUB.mkv")
+	if len(ids) != 2 {
+		t.Fatalf("seeded %d donors, want 2", len(ids))
+	}
+	// The target carries neither language, so each donor's track is a wanted
+	// extraction rather than a no-op or an upgrade.
+	if _, err := h.db.Exec(
+		`UPDATE arr_library_cache SET audio_languages_json = '["de"]' WHERE id = (
+		   SELECT matched_library_cache_id FROM import_queue WHERE id = ?)`, ids[0]); err != nil {
+		t.Fatalf("set target audio: %v", err)
+	}
+	for _, id := range ids {
+		if err := os.WriteFile(h.donorSourcePath(t, id), []byte("donor"), 0o644); err != nil {
+			t.Fatalf("write donor %d: %v", id, err)
+		}
+	}
+
+	if rec := h.postJSON(t, "/api/queue/"+itoa(ids[0])+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("approve Polish donor = %d, body %s", rec.Code, rec.Body.String())
+	}
+	rec := h.postJSON(t, "/api/queue/"+itoa(ids[1])+"/approve",
+		`{"tracks":[{"stream_index":2,"lang_iso2":"en"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve English donor = %d, want 200, body %s", rec.Code, rec.Body.String())
+	}
+	got := h.selectedTracks(t, ids[1])
+	if len(got) != 1 || got[0].LangISO2 != "en" || got[0].ReuseVaultTrackID != 0 {
+		t.Errorf("English selection = %+v, want one extracted en track", got)
+	}
+}
+
 func TestApproveArchiveOnly(t *testing.T) {
 	h := newHarness(t)
 	id := h.seedCandidate(t, "Target [ArcA310].mkv", "eligible", `["pl","en"]`)

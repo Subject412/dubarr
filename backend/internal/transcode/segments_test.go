@@ -523,6 +523,41 @@ func TestSegmentedEncodeVerifiesAgainstTheTargetLength(t *testing.T) {
 	}
 }
 
+// TestSegmentedEncodeUsesTheResolvedPlanLayout: the piecewise render receives
+// the plan Transcode resolved, not the caller's raw one. An Opus rule with no
+// layout over a 5.1(side) source must carry the normalised 5.1 on every concat
+// branch, still in one pass (#495).
+func TestSegmentedEncodeUsesTheResolvedPlanLayout(t *testing.T) {
+	req := segmentedRequest()
+	req.Output = t.TempDir() + "/out.mka"
+	req.Plan = Plan{Codec: CodecOpus, BitrateBPS: 128000}
+	tool := &fakeTool{probeMS: 6000000, channels: 6, channelLayout: "5.1(side)", codec: "opus"}
+	tr := New(Dependencies{FFmpegPath: "/fake/ffmpeg", FFprobePath: "/fake/ffprobe", Run: tool.run})
+
+	res, err := tr.Transcode(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Transcode: %v", err)
+	}
+	joined := strings.Join(res.Command, " ")
+	// One branch per segment, each converting to the layout the probe resolved.
+	if got := strings.Count(joined, "aformat=sample_fmts=fltp:channel_layouts=5.1"); got != 2 {
+		t.Fatalf("argv has %d normalised branches, want 2: %v", got, res.Command)
+	}
+	if strings.Contains(joined, "5.1(side)") {
+		t.Fatalf("argv still carries the unencodable 5.1(side) layout: %v", res.Command)
+	}
+	// One input, one encode: the point of the piecewise render (ADR-0010).
+	if got := strings.Count(joined, "-i "); got != 1 {
+		t.Fatalf("argv has %d inputs, want 1: %v", got, res.Command)
+	}
+	if got := strings.Count(joined, "-c:a"); got != 1 {
+		t.Fatalf("argv has %d audio encoders, want 1: %v", got, res.Command)
+	}
+	if !strings.Contains(joined, "-c:a libopus") {
+		t.Fatalf("argv does not encode to libopus: %v", res.Command)
+	}
+}
+
 func TestSegmentedEncodeFailsWhenTheRenderIsShort(t *testing.T) {
 	req := segmentedRequest()
 	req.Output = t.TempDir() + "/out.mka"

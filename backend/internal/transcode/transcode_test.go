@@ -516,6 +516,41 @@ func TestTranscodeOpusNormalisesSideLayout(t *testing.T) {
 	}
 }
 
+// TestTranscodeOpusLayoutFollowsProbedChannels: the canonical layout is chosen
+// from the file ffprobe read, not from the stored channel count. Here the row
+// says 2 channels while the artifact is a 6-channel 5.1(side) track, so the
+// encode is asked for 5.1 — and Verify then surfaces the disagreement with the
+// stored count instead of the encode quietly downmixing to the stale one.
+func TestTranscodeOpusLayoutFollowsProbedChannels(t *testing.T) {
+	tool := &fakeTool{probeMS: 6000, channels: 6, channelLayout: "5.1(side)", codec: "opus"}
+	tr := New(Dependencies{FFmpegPath: "/fake/ffmpeg", FFprobePath: "/fake/ffprobe", Run: tool.run})
+
+	_, err := tr.Transcode(context.Background(), Request{
+		Input:          "/work/dub.mka",
+		Output:         t.TempDir() + "/out.mka",
+		Plan:           Plan{Codec: CodecOpus, BitrateBPS: 128000},
+		SourceChannels: 2,
+	})
+	if !errors.Is(err, ErrVerify) {
+		t.Fatalf("Transcode = %v, want ErrVerify for a stored count that disagrees with the probe", err)
+	}
+	if !strings.Contains(err.Error(), "6 channels, want 2") {
+		t.Fatalf("error %q does not report the probed 6 channels against the stored 2", err)
+	}
+	calls := tool.ffmpegCalls()
+	if len(calls) != 1 {
+		t.Fatalf("ffmpeg invocations = %d, want 1: %v", len(calls), calls)
+	}
+	for _, want := range []string{"aformat=channel_layouts=5.1", "-c:a libopus"} {
+		if !strings.Contains(calls[0], want) {
+			t.Fatalf("argv %q missing %q", calls[0], want)
+		}
+	}
+	if strings.Contains(calls[0], "channel_layouts=stereo") {
+		t.Fatalf("argv normalised the layout to the stored count, not the probed one: %s", calls[0])
+	}
+}
+
 // TestTranscodeOpusKeepsSupportedLayoutUntouched: a source already in an Opus
 // layout must produce the argv it did before #495 — no aformat filter.
 func TestTranscodeOpusKeepsSupportedLayoutUntouched(t *testing.T) {

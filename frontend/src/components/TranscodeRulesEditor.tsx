@@ -35,6 +35,19 @@ const LAYOUTS = [
   '7.1',
 ]
 
+/**
+ * Output layouts libopus (mapping family 1) can encode: `quad` is the
+ * four-channel name, and 2.1/4.0 are refused by validateRule. The other codecs
+ * accept the wider set, so the `then` list is chosen per codec.
+ */
+const OPUS_LAYOUTS = ['mono', 'stereo', '3.0', 'quad', '5.0', '5.1', '6.1', '7.1']
+const THEN_LAYOUTS = ['mono', 'stereo', '3.0', 'quad', '4.0', '5.0', '5.1', '6.1', '7.1']
+
+/** thenLayouts are the output layouts the selected codec can encode. */
+function thenLayouts(codec: TranscodeCodec | undefined): string[] {
+  return (codec ?? 'opus') === 'opus' ? OPUS_LAYOUTS : THEN_LAYOUTS
+}
+
 function newRule(): TranscodeRule {
   // Created disabled: an unconditioned rule would otherwise re-encode every
   // injected track. The operator enables it after setting its conditions.
@@ -86,9 +99,12 @@ function pruneActions(
     next.bitrate_bps = undefined
   }
   // Keep any previously chosen channels/layout/sample rate only when they
-  // still make sense; they are harmless for every re-encoding action.
+  // still make sense; a layout the new codec cannot encode is dropped rather
+  // than saved for validateRule to refuse (2.1 anywhere, or 4.0 under libopus).
   next.channels = prev.channels
-  next.channel_layout = prev.channel_layout
+  const layouts = thenLayouts(codec)
+  next.channel_layout =
+    prev.channel_layout && layouts.includes(prev.channel_layout) ? prev.channel_layout : undefined
   next.sample_rate = prev.sample_rate
   return next
 }
@@ -373,7 +389,7 @@ export function TranscodeRulesEditor({
                         onChange={(event) => updateThen(index, { channel_layout: event.target.value })}
                       >
                         <option value="">match channels</option>
-                        {LAYOUTS.map((layout) => (
+                        {thenLayouts(rule.then.codec).map((layout) => (
                           <option key={layout} value={layout}>
                             {layout}
                           </option>

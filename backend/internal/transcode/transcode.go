@@ -216,9 +216,16 @@ func (t *Transcoder) Transcode(ctx context.Context, req Request) (Result, error)
 	// libopus rejects layouts outside its mapping family 1. Resolve the layout
 	// here, before any argv is written, so a 5.1(side) source is normalised to
 	// 5.1 inside this same single pass instead of failing at the encoder
-	// (#495). The requested channel count is unchanged, so Verify's channel
-	// check and the mux contract stay as they were.
-	resolved, err := resolvePlanLayout(plan, src.ChannelLayout, outChannels)
+	// (#495). The canonical layout follows the layout ffprobe actually
+	// reported, so a stored channel count that disagrees with the file on disk
+	// surfaces in Verify below instead of quietly downmixing the encode to the
+	// stale count. The stored count is only a fallback for a probe that states
+	// no channel count at all.
+	probedChannels := src.Channels
+	if probedChannels == 0 {
+		probedChannels = channels
+	}
+	resolved, err := resolvePlanLayout(plan, src.ChannelLayout, probedChannels)
 	if err != nil {
 		return Result{}, err
 	}

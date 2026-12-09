@@ -1887,7 +1887,15 @@ func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string,
 	// libopus cannot encode layouts outside its mapping family 1, so the
 	// transcode substitutes the canonical same-count layout (5.1(side) → 5.1,
 	// #495). The stored track still says 5.1(side); say what was applied.
-	if res.ChannelLayout != "" && track.Channels != "" && !strings.EqualFold(res.ChannelLayout, track.Channels) {
+	//
+	// Only an Opus encode with no requested layout has anything substituted:
+	// every other codec reports whatever the source had, so a textual
+	// difference there is not a normalisation and must stay out of the log. A
+	// stored row with no layout says nothing, which is exactly when the
+	// substitution is worth reporting, so it is compared without an
+	// empty-string guard.
+	if plan.Codec == transcode.CodecOpus && plan.ChannelLayout == "" &&
+		res.ChannelLayout != "" && !strings.EqualFold(res.ChannelLayout, track.Channels) {
 		w.logf("syncworker: job %d transcode: channel layout %s normalised to %s for %s",
 			jobID, track.Channels, res.ChannelLayout, res.Codec)
 	}

@@ -1695,6 +1695,47 @@ describe('audio transcode rules', () => {
     }
   })
 
+  it('offers only layouts the output codec can encode and prunes one it cannot', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockAudioFetch({
+      'audio.options': {
+        rules: [
+          {
+            enabled: true,
+            when: { source_codecs: ['pcm_s16le'] },
+            // Saved before libopus's layout set was validated.
+            then: { codec: 'flac', channels: 4, channel_layout: '4.0' },
+          },
+        ],
+      },
+    })
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Audio transcoding' })).toBeInTheDocument()
+
+    const options = (label: string) =>
+      Array.from((screen.getByLabelText(label) as HTMLSelectElement).options, (option) => option.value)
+
+    // 2.1 is never an output choice; 4 channel audio is named quad.
+    expect(options('Rule 1 output layout')).toContain('quad')
+    expect(options('Rule 1 output layout')).not.toContain('2.1')
+
+    // Switching to Opus drops the 4.0 layout it cannot encode, but keeps the
+    // channel count the operator chose.
+    await user.selectOptions(screen.getByLabelText('Rule 1 output codec'), 'opus')
+    expect(options('Rule 1 output layout')).not.toContain('4.0')
+    expect(options('Rule 1 output layout')).toContain('quad')
+
+    await user.click(screen.getByLabelText('Save Audio transcoding'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    const rule = savedRules(fetchMock)[0] as { then: Record<string, unknown> }
+    expect(rule.then.codec).toBe('opus')
+    expect(rule.then.channels).toBe(4)
+    expect(Object.prototype.hasOwnProperty.call(rule.then, 'channel_layout')).toBe(false)
+  })
+
   it('stores the picked vocabulary language as its ISO 639-1 code', async () => {
     const user = userEvent.setup()
     const fetchMock = mockAudioFetch()

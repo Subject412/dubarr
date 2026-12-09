@@ -551,7 +551,11 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 		flusher.Flush()
 	}
 	if head.err == nil {
-		_, _ = io.Copy(w, stdout)
+		if s.copyPreviewStream(w, stdout) {
+			slog.Default().Debug("queue: donor preview stopped producing bytes",
+				"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
+				"stderr", stderr.String())
+		}
 	}
 	cancel()
 	waitErr := s.waitPreviewProcess(cmd)
@@ -559,6 +563,43 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 		slog.Default().Debug("queue: donor preview ended early",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
 			"stderr", stderr.String())
+	}
+}
+
+// copyPreviewStream streams the transcode to w, ending at EOF, a write error,
+// or a read that makes no progress within the drain bound. The bound matters
+// after the 200 as much as before it: a child that holds its pipe open without
+// writing (or sits in uninterruptible sleep) never delivers the EOF the context
+// kill was supposed to cause, and the handler and its preview slot would stay
+// pinned. Stalled reports that the bound, not EOF, ended the copy.
+func (s *Service) copyPreviewStream(w io.Writer, stdout io.Reader) (stalled bool) {
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	buffer := make([]byte, previewFirstChunk)
+	for {
+		done := make(chan readResult, 1)
+		go func() {
+			n, err := stdout.Read(buffer)
+			done <- readResult{data: buffer[:n], err: err}
+		}()
+		timer := time.NewTimer(s.previewDrain)
+		var result readResult
+		select {
+		case result = <-done:
+			timer.Stop()
+		case <-timer.C:
+			return true
+		}
+		if len(result.data) > 0 {
+			if _, err := w.Write(result.data); err != nil {
+				return false
+			}
+		}
+		if result.err != nil {
+			return false
+		}
 	}
 }
 

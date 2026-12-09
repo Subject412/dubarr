@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -976,6 +977,51 @@ func TestPreviewFirstChunkFailsWithoutBytes(t *testing.T) {
 		}
 		wantFailure(t, stop, head)
 	})
+}
+
+// TestWaitPreviewProcessBoundsAStuckChild proves the reap is bounded even when
+// Wait itself cannot return: the background child inherits stderr, so a plain
+// Wait waits for it to close the pipe. The bound must free the slot first.
+func TestWaitPreviewProcessBoundsAStuckChild(t *testing.T) {
+	svc := &Service{previewDrain: 50 * time.Millisecond}
+	cmd := exec.Command("sh", "-c", "sleep 5 & exit 0")
+	cmd.Stderr = &bytes.Buffer{}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	start := time.Now()
+	err := svc.waitPreviewProcess(cmd)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("bounded wait took %v, want it to give up after the 50ms bound", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("bounded wait = %v, want nil when the bound ends the wait", err)
+	}
+}
+
+// TestDonorPreviewStalledStreamReturns proves the post-200 copy is bounded too:
+// a fake that writes one chunk then holds its pipe open without closing must
+// not pin the handler, so the request ends near the drain bound.
+func TestDonorPreviewStalledStreamReturns(t *testing.T) {
+	fake := newFakeFFmpeg(t, "printf PREVIEWONE\nexec sleep 30")
+	h := newPreviewHarness(t, fake)
+	h.svc.previewDrain = 100 * time.Millisecond
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "donor.mkv", 1)
+
+	start := time.Now()
+	rec := doPreview(h, http.MethodGet, previewURL(id, 1), nil, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "PREVIEWONE" {
+		t.Fatalf("stalled stream = %d %q, want the already-started 200 with its chunk",
+			rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("stalled stream took %v, want it ended by the 100ms drain bound", elapsed)
+	}
+	if got := h.previewOpen(); got != 0 {
+		t.Errorf("previewOpen after the stalled stream = %d, want the slot released", got)
+	}
 }
 
 // TestDonorPreviewCancellationKillsProcess proves a cancelled request kills the

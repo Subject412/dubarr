@@ -365,11 +365,10 @@ func TestProcessOnceRunsRealExecuteMuxRescanChain(t *testing.T) {
 // completes through the real worker and mux step. Before the fix the dense
 // planner's refusal propagated as a failed job.
 //
-// The waveform engine is the rig's stub: the fixture's donor is 1.2 s shorter
-// than its target, so a real correlation would trip the short-window tripwire
-// and test the window fallback instead of this one. The planner, the window
-// slicer with real ffmpeg decodes, syncjob and the worker are the production
-// ones; the subject here is the plan fallback, not correlation quality.
+// The waveform engine is the rig's stub (`loopEngine`): this test sets the
+// offset and match quality directly, so the subject stays the dense-plan-short
+// fallback rather than correlation quality. The planner, the window slicer
+// with real ffmpeg decodes, syncjob and the worker are the production ones.
 func TestProcessOnceShortFilmRunsTheOrdinaryPlan(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not on PATH")

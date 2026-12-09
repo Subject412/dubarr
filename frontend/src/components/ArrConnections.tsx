@@ -43,6 +43,13 @@ const ARR_DEFAULT_PORT: Record<ArrConnectionKind, string> = { radarr: '7878', so
 type Notice = { tone: 'success' | 'danger'; text: string; diagnostics?: string | null }
 
 /**
+ * A card's report plus whether it edits a stored connection. Continue uses
+ * this to tell a real enabled-only save on an existing connection from the
+ * same flip on an unconfigured card, where there is nothing to enable.
+ */
+type ArrConnectionReport = SettingsChangeReport & { hasStoredConnection: boolean }
+
+/**
  * Whether Save must ping the draft before persisting it. Stored secrets are
  * never read or compared: a blank key field with an unchanged base URL means
  * the server reuses the saved key (so flipping `enabled` while the arr is down
@@ -61,15 +68,21 @@ function arrSaveNeedsTest(baseUrl: string, apiKey: string, storedBaseUrl?: strin
 function ArrConnectionCard({
   kind,
   connection,
+  savingDrafts = false,
   onDirtyChange,
 }: {
   kind: ArrConnectionKind
   connection?: ArrConnection
   /**
+   * True while the panel's aggregate Continue save is running; the card's own
+   * Save must not start a second write.
+   */
+  savingDrafts?: boolean
+  /**
    * Reports this card's diff and a save that rejects on failure, so Save and
    * leave can run the same validate → draft test → PUT sequence as the button.
    */
-  onDirtyChange?: (dirty: boolean, report: SettingsChangeReport) => void
+  onDirtyChange?: (dirty: boolean, report: ArrConnectionReport) => void
 }) {
   const label = arrKindLabel(kind)
   const port = ARR_DEFAULT_PORT[kind]
@@ -212,7 +225,7 @@ function ArrConnectionCard({
   }, [])
 
   const onSave = () => {
-    if (saveStep !== 'idle') return
+    if (savingDrafts || saveStep !== 'idle') return
     // The button renders the failure itself; only Save and leave needs the
     // rejection to stop the loop.
     void performSave().catch(() => {})
@@ -221,8 +234,13 @@ function ArrConnectionCard({
   // Report on every draft change — including the one that turns clean again —
   // so the page can aggregate this connection with its options form.
   useEffect(() => {
-    onDirtyChange?.(dirty, { key: `arr.${kind}`, diff, save: performSave })
-  }, [dirty, diff, kind, onDirtyChange, performSave])
+    onDirtyChange?.(dirty, {
+      key: `arr.${kind}`,
+      diff,
+      save: performSave,
+      hasStoredConnection: connection !== undefined,
+    })
+  }, [connection, dirty, diff, kind, onDirtyChange, performSave])
 
   const onTest = () => {
     setNotice(null)
@@ -377,7 +395,7 @@ function ArrConnectionCard({
           variant="secondary"
           size="sm"
           onClick={onSave}
-          disabled={saveStep !== 'idle' || save.isPending}
+          disabled={savingDrafts || saveStep !== 'idle' || save.isPending}
         >
           {saveStep === 'testing' ? 'Testing…' : saveStep === 'saving' ? 'Saving…' : 'Save'}
         </Button>
@@ -406,9 +424,12 @@ export function ArrConnectionsPanel({
 }) {
   const connections = useArrConnections()
   const [dirtyKinds, setDirtyKinds] = useState<ReadonlySet<ArrConnectionKind>>(() => new Set())
+  // True while Continue's aggregate save is running, so neither card can start
+  // a second write from its own Save button.
+  const [savingDrafts, setSavingDrafts] = useState(false)
   // The card's latest diff and save, kept so Continue can read it at click time
   // rather than at render time.
-  const reportsRef = useRef(new Map<ArrConnectionKind, SettingsChangeReport>())
+  const reportsRef = useRef(new Map<ArrConnectionKind, ArrConnectionReport>())
 
   // Whether Continue may still start the next product. The panel is mounted
   // only while step 3 is on screen, so unmounting it — including through the
@@ -437,7 +458,7 @@ export function ArrConnectionsPanel({
   }, [])
 
   const reportCard = useCallback(
-    (kind: ArrConnectionKind, dirty: boolean, report: SettingsChangeReport) => {
+    (kind: ArrConnectionKind, dirty: boolean, report: ArrConnectionReport) => {
       // A clean card has nothing to save; deleting the report is what makes a
       // saved card unreachable for the rest of this Continue pass.
       if (dirty) reportsRef.current.set(kind, report)
@@ -455,35 +476,43 @@ export function ArrConnectionsPanel({
           (kind) =>
             [
               kind,
-              (dirty: boolean, report: SettingsChangeReport) => reportCard(kind, dirty, report),
+              (dirty: boolean, report: ArrConnectionReport) => reportCard(kind, dirty, report),
             ] as const,
         ),
       ) as Record<
         ArrConnectionKind,
-        (dirty: boolean, report: SettingsChangeReport) => void
+        (dirty: boolean, report: ArrConnectionReport) => void
       >,
     [reportCard],
   )
 
   /**
    * Continue's save: every card holding a typed credential, in fixed product
-   * order. A report with no `base_url` and no `api_key` row is skipped — an
-   * empty card, a whitespace-only card, or an `enabled`-only flip is not a
-   * connection to add. The card's rejection is rethrown unchanged: it has
-   * already rendered the offending field or failure, and Continue stops there.
+   * order. A report is skipped when it has no `base_url` row, no `api_key` row,
+   * and either no `enabled` row or no stored connection: an empty or
+   * whitespace-only card and an `enabled`-only flip on an unconfigured card are
+   * not connections to add. An enabled flip on a stored connection is a save.
+   * The card's rejection is rethrown unchanged: it has already rendered the
+   * offending field or failure, and Continue stops there.
    * Between products the loop checks `liveRef`: once the operator has left the
    * step no further card is tested or saved.
    */
   const saveDrafts = useCallback(async () => {
-    for (const kind of ARR_KINDS) {
-      if (!liveRef.current) return
-      const report = reportsRef.current.get(kind)
-      if (!report) continue
-      const typed = report.diff.some(
-        (row) => row.path === 'base_url' || row.path === 'api_key',
-      )
-      if (!typed) continue
-      await report.save()
+    setSavingDrafts(true)
+    try {
+      for (const kind of ARR_KINDS) {
+        if (!liveRef.current) return
+        const report = reportsRef.current.get(kind)
+        if (!report) continue
+        const typed = report.diff.some(
+          (row) => row.path === 'base_url' || row.path === 'api_key',
+        )
+        const enabledOnly = report.diff.some((row) => row.path === 'enabled')
+        if (!typed && !(enabledOnly && report.hasStoredConnection)) continue
+        await report.save()
+      }
+    } finally {
+      setSavingDrafts(false)
     }
   }, [])
 
@@ -509,6 +538,7 @@ export function ArrConnectionsPanel({
             key={kind}
             kind={kind}
             connection={instances.find((candidate) => candidate.kind === kind)}
+            savingDrafts={savingDrafts}
             onDirtyChange={cardDirtyHandlers[kind]}
           />
         ))}

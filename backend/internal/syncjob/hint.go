@@ -636,7 +636,7 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "only a queued, held or needs-review job can be cancelled")
 		return
 	}
-	cancelled, err := s.store.CancelSyncJob(r.Context(), id, store.CancelReasonRejection)
+	cancelled, err := s.store.CancelSyncJob(r.Context(), id, store.CancelReasonOperator)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not cancel the sync job")
 		return

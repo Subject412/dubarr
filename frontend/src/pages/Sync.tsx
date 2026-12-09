@@ -145,6 +145,7 @@ const heldReasonCopy: Record<string, string> = {
   target_changed:
     'Waiting while the target is re-checked — the arrival row now points at a different file.',
   cancelled_by_rejection: 'Cancelled because the approval was rejected before the job started.',
+  cancelled_by_operator: 'Cancelled by the operator before the job started.',
 }
 
 function heldReasonText(status: string, reason?: string): string {

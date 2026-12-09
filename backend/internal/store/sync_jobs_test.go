@@ -1214,6 +1214,19 @@ func TestCancelSyncJobGuardsTransitions(t *testing.T) {
 		})
 	}
 
+	// The operator's own withdrawal records its own code, distinct from the
+	// queue-rejection path, so History can say who withdrew the job.
+	operatorJob := newJob(SyncJobQueued)
+	operatorCancelled, err := st.CancelSyncJob(ctx, operatorJob.ID, CancelReasonOperator)
+	if err != nil || !operatorCancelled {
+		t.Fatalf("CancelSyncJob(operator) = %v/%v, want true/nil", operatorCancelled, err)
+	}
+	if got := mustJob(t, st, operatorJob.ID); got.Status != SyncJobCancelled ||
+		got.HeldReason != CancelReasonOperator {
+		t.Errorf("operator cancel = status %q reason %q, want cancelled/cancelled_by_operator",
+			got.Status, got.HeldReason)
+	}
+
 	if _, err := st.CancelSyncJob(ctx, newJob(SyncJobQueued).ID, "because"); err == nil {
 		t.Error("CancelSyncJob accepted free-text reason")
 	}

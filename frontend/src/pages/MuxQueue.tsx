@@ -148,7 +148,7 @@ function MuxQueueRow({
     item.state === 'queued' && item.can_start ? 'Not started' : state.label
   const title = mediaLabel(item)
   const menuItems: MenuItem[] = []
-  if (item.state === 'needs_review') {
+  if (item.can_cancel && item.state === 'needs_review') {
     menuItems.push({
       id: 'dismiss',
       label: 'Dismiss',

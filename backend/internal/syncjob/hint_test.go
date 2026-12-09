@@ -859,6 +859,11 @@ func TestCancelRouteWithdrawsCancellableJobs(t *testing.T) {
 		if got := h.job(id).Status; got != store.SyncJobCancelled {
 			t.Errorf("cancel(%s) left status %q, want cancelled", status, got)
 		}
+		// The route records the operator's withdrawal, never the queue
+		// rejection code, so History does not blame the arrival row.
+		if got := h.job(id).HeldReason; got != store.CancelReasonOperator {
+			t.Errorf("cancel(%s) reason = %q, want %q", status, got, store.CancelReasonOperator)
+		}
 	}
 
 	for _, status := range []store.SyncJobStatus{

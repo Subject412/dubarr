@@ -35,6 +35,11 @@ const (
 	// CancelReasonRejection means the import_queue row was rejected, which
 	// cancels the intent approval created.
 	CancelReasonRejection = "cancelled_by_rejection"
+	// CancelReasonOperator means the operator withdrew the job from the Mux
+	// Queue before it started. It records a deliberate withdrawal, not a
+	// rejected import approval, so History and the job page do not blame the
+	// arrival row for the operator's choice.
+	CancelReasonOperator = "cancelled_by_operator"
 )
 
 // validHoldReason reports whether reason may be recorded by HoldSyncJob.
@@ -48,7 +53,8 @@ func validHoldReason(reason string) bool {
 
 // validCancelReason reports whether reason may be recorded by a cancellation.
 func validCancelReason(reason string) bool {
-	return reason == CancelReasonRejection || reason == HeldReasonTargetChanged
+	return reason == CancelReasonRejection || reason == CancelReasonOperator ||
+		reason == HeldReasonTargetChanged
 }
 
 // The speed vocabulary mirrors sync_mux_jobs.speed_mode's CHECK (migration

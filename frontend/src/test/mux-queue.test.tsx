@@ -132,6 +132,23 @@ const reviewItem = queueItem({
   preview_state: 'ready',
 })
 
+/**
+ * A review row the server says cannot move to cancelled. The flag is the gate:
+ * without it the row offers neither Dismiss nor Cancel.
+ */
+const reviewUncancellableItem = queueItem({
+  id: 33,
+  state: 'needs_review',
+  calculated_offset_ms: 1200,
+  verdict: 'unreliable',
+  precision_ms: 10,
+  state_reason:
+    'The engine is not confident. Align the donor by ear and submit a hint.',
+  can_start: false,
+  can_hint: true,
+  can_cancel: false,
+})
+
 /** A range miss parks like any other unsure verdict (#334). */
 const outOfRangeItem = queueItem({
   id: 32,
@@ -1177,7 +1194,14 @@ describe('Mux Queue cancel for queued and held (#500 #508)', () => {
   it('offers no Cancel where the status has no move to cancelled, and review keeps Dismiss', async () => {
     const user = userEvent.setup()
     const { fetchMock } = muxFetch({
-      items: [analyzingItem, muxingEpisode, readyItem, failedItem, reviewItem],
+      items: [
+        analyzingItem,
+        muxingEpisode,
+        readyItem,
+        failedItem,
+        reviewItem,
+        reviewUncancellableItem,
+      ],
     })
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<MuxQueuePage />)
@@ -1196,6 +1220,16 @@ describe('Mux Queue cancel for queued and held (#500 #508)', () => {
     const menu = await screen.findByRole('menu')
     expect(within(menu).getByRole('menuitem', { name: 'Dismiss' })).toBeInTheDocument()
     expect(within(menu).queryByRole('menuitem', { name: 'Cancel' })).toBeNull()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+
+    // A review row the server refuses to cancel offers no destructive action at
+    // all: Dismiss is gated on `can_cancel`, not on the state alone.
+    const blocked = screen.getByTestId('mux-row-33')
+    await user.click(within(blocked).getByRole('button', { name: 'More actions' }))
+    const blockedMenu = await screen.findByRole('menu')
+    expect(within(blockedMenu).queryByRole('menuitem', { name: 'Dismiss' })).toBeNull()
+    expect(within(blockedMenu).queryByRole('menuitem', { name: 'Cancel' })).toBeNull()
   })
 })
 

@@ -1400,6 +1400,7 @@ export type SyncHeldReason =
   | 'missing_target'
   | 'target_changed'
   | 'cancelled_by_rejection'
+  | 'cancelled_by_operator'
 
 /** One technique's try at one checkpoint (`analyze.Attempt`). */
 export type SyncAttempt = {

@@ -409,10 +409,10 @@ export type WatchFileCandidate = {
   state: DonorState
   state_reason: string
   /**
-   * How the media manager stood when the server read this row: `reachable` |
-   * `unchecked` | `not_configured` | `connection_failed` | `unknown`. Present
-   * only on a `not_identified` row; absent means "not diagnosed". It is a
-   * read-time diagnostic, not a donor state.
+   * The last recorded arr sync check for this row (may be stale until the next
+   * poll): `reachable` | `unchecked` | `not_configured` | `connection_failed` |
+   * `unknown`. Present only on a `not_identified` row; absent means "not
+   * diagnosed". It is a read-time diagnostic, not a donor state.
    */
   arr_status?: 'reachable' | 'unchecked' | 'not_configured' | 'connection_failed' | 'unknown'
   /** The one instance the sentence and the settings link are about; empty when both or neither apply. */
@@ -1016,6 +1016,8 @@ export type ApproveQueueOptions = {
 export type VaultItem = {
   id: number
   title: string
+  /** The media year; absent from a pre-#498 backend, so the pair guard treats it as unknown. */
+  year?: number
   media_type: 'movie' | 'series'
   season_number: number | null
   episode_number: number | null
@@ -1400,6 +1402,7 @@ export type SyncHeldReason =
   | 'missing_target'
   | 'target_changed'
   | 'cancelled_by_rejection'
+  | 'cancelled_by_operator'
 
 /** One technique's try at one checkpoint (`analyze.Attempt`). */
 export type SyncAttempt = {
@@ -1769,7 +1772,11 @@ export type MuxQueueItem = {
   can_dismiss: boolean
   /** Exactly `needs_review`: the row may take a hint (#253). */
   can_hint: boolean
-  /** Exactly `needs_review`: Dismiss cancels the job rather than acknowledging it. */
+  /**
+   * True exactly when the status has a declared move to cancelled — queued,
+   * held and needs_review today (#500 #508). The server derives it from the
+   * transition table, so it is the whole cancel affordance, not review-only.
+   */
   can_cancel: boolean
   /**
    * The film time (ms) the review row sends with a hint: the midpoint of the
@@ -2512,8 +2519,10 @@ export const api = {
   /**
    * Withdraws an approved extraction before it finishes: `extracting` returns
    * to `pending_approval`, and the server clears `auto_accepted` so an
-   * auto-accepted donor comes back to the operator's review. The match evidence
-   * survives — it describes the match, not the approval.
+   * auto-accepted donor comes back to the operator's review. The same route is
+   * the restore path for a rejected row: `ignored` returns to
+   * `pending_approval`. The match evidence survives — it describes the match,
+   * not the approval.
    */
   requeueQueueItem: (id: number) =>
     request<QueueTransition>(`/api/queue/${id}/requeue`, { method: 'POST' }),

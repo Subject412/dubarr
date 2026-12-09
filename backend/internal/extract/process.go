@@ -101,6 +101,11 @@ func (w *Worker) extractTracks(ctx context.Context, job store.ImportExtractionJo
 	}
 	w.debugf("extract: job %d probed donor %s: %d audio track(s), duration %v",
 		job.ID, donor, len(media.Tracks), media.Duration)
+	if media.VideoFPS > 0 {
+		w.debugf("extract: job %d donor video frame rate %g fps", job.ID, media.VideoFPS)
+	} else {
+		w.debugf("extract: job %d donor states no usable video frame rate; the sync cross-check will use the measured factor", job.ID)
+	}
 	tracks, err := selectTracks(job, extracts, media)
 	if err != nil {
 		return nil, err
@@ -239,6 +244,7 @@ func (w *Worker) extractSelected(ctx context.Context, job store.ImportExtraction
 			Role:               tracks[i].Role,
 			SourceCodec:        sourceCodec,
 			SourceChannelCount: sourceChannels,
+			SourceFPS:          media.VideoFPS,
 			Codec:              got.Codec,
 			Channels:           ChannelLayout(got),
 			ChannelCount:       got.Channels,

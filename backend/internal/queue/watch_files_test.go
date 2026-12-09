@@ -187,12 +187,11 @@ func TestWatchFilesListsDiskAndJoinsCandidates(t *testing.T) {
 	}
 }
 
-// TestWatchFilesHidesFinishedRows is #196: the listing shows work, not history.
-// An ignored row leaves its file out of the response entirely, while a pending
-// row is an item; a hidden file is absent rather than rendered as one the
-// scanner has not picked up. Extracting and a fresh completed row are visible
-// now (#335); their tests follow.
-func TestWatchFilesHidesFinishedRows(t *testing.T) {
+// TestWatchFilesListsRejectedRow is #196 as amended by #503: a rejected row
+// whose donor file is still on disk is listed, projected as rejected and
+// marked restorable, with no tracks and no probe. It is not absent: restore is
+// an action the page must offer.
+func TestWatchFilesListsRejectedRow(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
 	h.setWatchDir(t, watchDir)
@@ -201,23 +200,41 @@ func TestWatchFilesHidesFinishedRows(t *testing.T) {
 	pendingID := h.insertCandidate(t, pendingPath, "pending_approval", 1)
 
 	ignoredPath := writeWatchFile(t, watchDir, "ignored.mkv", 1)
-	h.insertCandidate(t, ignoredPath, "ignored", 1)
+	ignoredID := h.insertCandidate(t, ignoredPath, "ignored", 1)
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != 1 {
-		t.Fatalf("items = %+v, want only the pending row", body.Items)
+	if len(body.Items) != 2 {
+		t.Fatalf("items = %+v, want the pending and rejected rows", body.Items)
 	}
-	item := body.Items[0]
-	if item.Path != pendingPath {
-		t.Errorf("item path = %q, want the pending file %q", item.Path, pendingPath)
+	byPath := map[string]WatchFileItem{}
+	for _, item := range body.Items {
+		byPath[item.Path] = item
 	}
-	if item.Candidate == nil || item.Candidate.ID != pendingID || item.Candidate.Status != "pending_approval" {
-		t.Errorf("item candidate = %+v, want the pending row %d", item.Candidate, pendingID)
+	item, ok := byPath[pendingPath]
+	if !ok || item.Candidate == nil || item.Candidate.ID != pendingID || item.Candidate.Status != "pending_approval" {
+		t.Errorf("pending item = %+v, want the pending row %d", item, pendingID)
 	}
-	for _, listed := range body.Items {
-		if listed.Path == ignoredPath {
-			t.Error("an ignored row was listed; it is absent, not not-picked-up")
-		}
+	item, ok = byPath[ignoredPath]
+	if !ok || item.Candidate == nil {
+		t.Fatalf("rejected item = %+v, want the ignored row %d listed", item, ignoredID)
+	}
+	if item.Candidate.ID != ignoredID || item.Candidate.Status != "ignored" {
+		t.Errorf("rejected candidate = %+v, want id %d status ignored", item.Candidate, ignoredID)
+	}
+	if item.Candidate.State != string(donor.StateRejected) {
+		t.Errorf("rejected state = %q, want %q", item.Candidate.State, donor.StateRejected)
+	}
+	if item.Candidate.StateReason != "Rejected; restore it to review the donor again." {
+		t.Errorf("rejected reason = %q", item.Candidate.StateReason)
+	}
+	if !item.Candidate.Restorable {
+		t.Error("rejected candidate is not marked restorable")
+	}
+	if len(item.Candidate.Tracks) != 0 {
+		t.Errorf("rejected tracks = %v, want none", item.Candidate.Tracks)
+	}
+	if h.probeCalls != 0 {
+		t.Errorf("probe calls = %d, want none for a rejected row", h.probeCalls)
 	}
 }
 
@@ -246,8 +263,9 @@ func TestWatchFilesKeepsUnrecordedFile(t *testing.T) {
 }
 
 // TestWatchFilesCandidateStatuses lists the statuses that are work: a pending
-// row is joined and projected, while an ignored row and a completed row past the
-// grace window leave their files out of the listing entirely (#196).
+// row and a restorable rejection are joined and projected, while a completed
+// row past the grace window leaves its file out of the listing entirely (#196,
+// #503).
 func TestWatchFilesCandidateStatuses(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
@@ -257,28 +275,41 @@ func TestWatchFilesCandidateStatuses(t *testing.T) {
 	ignoredPath := writeWatchFile(t, watchDir, "ignored.mkv", 1)
 	pendingID := h.insertCandidate(t, pendingPath, "pending_approval", 1)
 	completedID := h.insertCandidate(t, completedPath, "completed", 1)
-	h.insertCandidate(t, ignoredPath, "ignored", 1)
+	ignoredID := h.insertCandidate(t, ignoredPath, "ignored", 1)
 	if _, err := h.db.Exec(
 		`UPDATE import_queue SET updated_at = datetime('now', '-1 hour') WHERE id = ?`, completedID); err != nil {
 		t.Fatalf("age the completed row: %v", err)
 	}
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != 1 {
-		t.Fatalf("items = %+v, want only the pending row", body.Items)
+	if len(body.Items) != 2 {
+		t.Fatalf("items = %+v, want the pending and rejected rows", body.Items)
 	}
-	item := body.Items[0]
-	if item.Path != pendingPath {
-		t.Fatalf("item path = %q, want %q", item.Path, pendingPath)
+	byPath := map[string]WatchFileItem{}
+	for _, item := range body.Items {
+		byPath[item.Path] = item
 	}
-	if item.Candidate == nil {
-		t.Fatalf("pending candidate = nil, want the joined row")
+	item, ok := byPath[pendingPath]
+	if !ok || item.Candidate == nil {
+		t.Fatalf("pending item = %+v, want the joined row", item)
 	}
 	if item.Candidate.ID != pendingID || item.Candidate.Status != "pending_approval" {
 		t.Errorf("candidate = %+v, want id %d status pending_approval", item.Candidate, pendingID)
 	}
 	if item.Candidate.State == "" || item.Candidate.StateReason == "" {
 		t.Errorf("candidate lacks a donor state: %+v", item.Candidate)
+	}
+	rejected, ok := byPath[ignoredPath]
+	if !ok || rejected.Candidate == nil || rejected.Candidate.ID != ignoredID {
+		t.Fatalf("rejected item = %+v, want the ignored row %d", rejected, ignoredID)
+	}
+	if rejected.Candidate.State != string(donor.StateRejected) || !rejected.Candidate.Restorable {
+		t.Errorf("rejected candidate = %+v, want a restorable rejected projection", rejected.Candidate)
+	}
+	for _, item := range body.Items {
+		if item.Path == completedPath {
+			t.Error("a completed row past the grace window was listed")
+		}
 	}
 }
 
@@ -958,9 +989,10 @@ func TestWatchFilesReportsDonorUnreadable(t *testing.T) {
 }
 
 // TestWatchFilesReportsPostApprovalStates is #196's counterpart, extended by
-// #335: an in-flight extraction, a just-completed row and an undismissed failure
-// are all work, while ignored leaves its file out. The failed row still projects
-// to its terminal state with no tracks and no action.
+// #335 and #503: an in-flight extraction, a just-completed row, an undismissed
+// failure and a restorable rejection are all work. The failed row still projects
+// to its terminal state with no tracks and no action; the rejected row is
+// restorable and likewise spends no probe.
 func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
@@ -987,15 +1019,22 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 	}
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
-	if len(body.Items) != 3 {
-		t.Fatalf("items = %+v, want extracting, completed and failed", body.Items)
+	if len(body.Items) != 4 {
+		t.Fatalf("items = %+v, want extracting, completed, failed and rejected", body.Items)
 	}
 	byPath := map[string]WatchFileItem{}
 	for _, item := range body.Items {
 		byPath[item.Path] = item
 	}
-	if _, ok := byPath[paths["ignored"]]; ok {
-		t.Error("an ignored row is listed")
+	rejected, ok := byPath[paths["ignored"]]
+	if !ok || rejected.Candidate == nil {
+		t.Fatalf("rejected row = %+v, want a candidate", rejected)
+	}
+	if rejected.Candidate.State != string(donor.StateRejected) || !rejected.Candidate.Restorable {
+		t.Errorf("rejected candidate = %+v, want a restorable rejected projection", rejected.Candidate)
+	}
+	if len(rejected.Candidate.Tracks) != 0 {
+		t.Errorf("rejected tracks = %v, want none", rejected.Candidate.Tracks)
 	}
 	extracting, ok := byPath[paths["extracting"]]
 	if !ok || extracting.Candidate == nil {
@@ -1038,9 +1077,10 @@ func TestWatchFilesReportsPostApprovalStates(t *testing.T) {
 }
 
 // TestVisibleImportRowGrace pins the pure visibility predicate with a fixed
-// clock: extracting is always visible, failed until dismissed, and completed
-// only inside the 30 s grace, failing closed on an empty or unparseable
-// timestamp so a legacy row can never resurrect.
+// clock: extracting is always visible, failed until dismissed, a rejected row is
+// visible while its file exists (the walk decides the file), and completed only
+// inside the 30 s grace, failing closed on an empty or unparseable timestamp so
+// a legacy row can never resurrect.
 func TestVisibleImportRowGrace(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	tests := []struct {
@@ -1060,7 +1100,7 @@ func TestVisibleImportRowGrace(t *testing.T) {
 		{name: "completed in the future is hidden", status: "completed", updated: "2026-01-02 03:05:00"},
 		{name: "completed with no timestamp is hidden", status: "completed"},
 		{name: "completed with an unparseable timestamp is hidden", status: "completed", updated: "not a time"},
-		{name: "ignored is hidden", status: "ignored"},
+		{name: "ignored is visible", status: "ignored", want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1078,8 +1118,9 @@ func TestVisibleImportRowGrace(t *testing.T) {
 
 // TestWatchFilesSynthesisesRowsWithoutFiles is #335's visibility contract: an
 // in-flight, just-completed and undismissed-failed row whose source file is gone
-// still appears, built from the row, while an approvable pending row without a
-// file is never offered. Once the completed grace expires it disappears.
+// still appears, built from the row, while an approvable pending row or a
+// restorable rejection without a file is never offered. Once the completed grace
+// expires it disappears.
 func TestWatchFilesSynthesisesRowsWithoutFiles(t *testing.T) {
 	h := newHarness(t)
 	watchDir := t.TempDir()
@@ -1098,6 +1139,7 @@ func TestWatchFilesSynthesisesRowsWithoutFiles(t *testing.T) {
 	}
 	completed := h.insertCandidate(t, filepath.Join(watchDir, "gone-completed.mkv"), "completed", 6)
 	h.insertCandidate(t, filepath.Join(watchDir, "gone-pending.mkv"), "pending_approval", 7)
+	h.insertCandidate(t, filepath.Join(watchDir, "gone-rejected.mkv"), "ignored", 5)
 
 	body := decodeWatchFiles(t, h.request(http.MethodGet, "/api/watch/files"))
 	if len(body.Items) != 3 {
@@ -1109,6 +1151,9 @@ func TestWatchFilesSynthesisesRowsWithoutFiles(t *testing.T) {
 	}
 	if _, ok := byPath[filepath.Join(watchDir, "gone-pending.mkv")]; ok {
 		t.Error("a pending row without a source file was synthesised; an approvable row must never be offered")
+	}
+	if _, ok := byPath[filepath.Join(watchDir, "gone-rejected.mkv")]; ok {
+		t.Error("a rejected row without a source file was synthesised; restore needs the donor file")
 	}
 
 	extractingItem, ok := byPath[filepath.Join(watchDir, "gone-extracting.mkv")]
@@ -1152,11 +1197,11 @@ func TestWatchFilesSynthesisesRowsWithoutFiles(t *testing.T) {
 }
 
 // TestWatchFilesDonorStates is the one table over every state the listing can
-// project: an unrecorded file, each pending projection and the one terminal
-// status it still lists (failed). It pins the state, its sentence, the actions
-// it offers and whether the listing had to probe, so the listing and
-// donor.Derive cannot drift apart. The post-approval statuses are pinned by
-// TestWatchFilesReportsPostApprovalStates, not repeated here.
+// project: an unrecorded file, each pending projection and the terminal statuses
+// it still lists (failed and a restorable rejection). It pins the state, its
+// sentence, the actions it offers and whether the listing had to probe, so the
+// listing and donor.Derive cannot drift apart. The post-approval statuses are
+// pinned by TestWatchFilesReportsPostApprovalStates, not repeated here.
 func TestWatchFilesDonorStates(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1275,6 +1320,10 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			wantReject: true,
 		},
 		{
+			name: "rejected is restorable and spends no probe", status: "ignored", matched: true,
+			wantState: donor.StateRejected, wantReason: "Rejected; restore it",
+		},
+		{
 			name: "failed is terminal", status: "failed", matched: true,
 			wantState: donor.StateFailed, wantReason: "ffmpeg exited 1",
 		},
@@ -1380,6 +1429,13 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			}
 			if state.CanReject() != tt.wantReject {
 				t.Errorf("%q CanReject() = %v, want %v", candidate.State, !tt.wantReject, tt.wantReject)
+			}
+			wantRestorable := tt.wantState == donor.StateRejected
+			if state.Restorable() != wantRestorable {
+				t.Errorf("%q Restorable() = %v, want %v", candidate.State, !wantRestorable, wantRestorable)
+			}
+			if candidate.Restorable != wantRestorable {
+				t.Errorf("candidate.Restorable = %v, want %v", candidate.Restorable, wantRestorable)
 			}
 			if h.probeCalls != tt.wantProbe {
 				t.Errorf("probe calls = %d, want %d", h.probeCalls, tt.wantProbe)

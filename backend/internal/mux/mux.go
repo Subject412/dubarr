@@ -22,6 +22,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/gate"
 	"github.com/Subject412/dubarr/backend/internal/probe"
+	"github.com/Subject412/dubarr/backend/internal/toolout"
 )
 
 // DefaultTimeout bounds one mkvmerge remux. Unlike probe/gate this is a bulk
@@ -344,10 +345,18 @@ func (m *Muxer) Mux(ctx context.Context, job Job) (Result, error) {
 		}
 	}
 	// Baseline for the pre-rename validation: the Copy-on-Work bytes carry the
-	// target's own audio tracks.
-	beforeAudio, err := m.probeAudioCount(ctx, probeBin, workCopy)
+	// target's own audio tracks. The same probe reports their languages, so a
+	// target that already carries the job's language is refused here — before
+	// mkvmerge runs and before the temp is created (#501). Probing the copy
+	// rather than the library file keeps the verdict about the bytes this call
+	// actually works from; the caller's mirror may lag behind the container.
+	beforeAudio, langs, err := m.probeAudio(ctx, probeBin, workCopy)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: pre-mux probe of %s: %v", ErrTool, filepath.Base(workCopy), err)
+	}
+	if probe.HasLanguage(langs, job.TargetLangISO2) {
+		return Result{}, fmt.Errorf("%w: %s already carries %s",
+			ErrDuplicateLanguage, filepath.Base(target), job.TargetLangISO2)
 	}
 
 	// The temp is unique per job and reserved with O_EXCL, so two concurrent
@@ -724,41 +733,54 @@ func createTempBeside(target, tag string, perm os.FileMode) (string, *os.File, e
 	return "", nil, fmt.Errorf("%w: create temp in %s: no unique name after retries", ErrPublish, dir)
 }
 
-// probeAudioCount runs ffprobe and counts audio streams. Any non-zero exit is
-// a failure: unlike mkvmerge there is no warning exit worth accepting here.
-func (m *Muxer) probeAudioCount(ctx context.Context, bin, path string) (int, error) {
+// probeAudio runs ffprobe and reports how many audio streams path carries and
+// the language tag of each of them. Any non-zero exit is a failure: unlike
+// mkvmerge there is no warning exit worth accepting here. A stream with no
+// language tag contributes nothing to languages, so an unlabelled track never
+// matches a wanted language.
+func (m *Muxer) probeAudio(ctx context.Context, bin, path string) (int, []string, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 	out, err := m.run(ctx, bin, "-v", "error",
-		"-show_entries", "stream=codec_type", "-of", "json", path)
+		"-show_entries", "stream=codec_type:stream_tags=language", "-of", "json", path)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, fmt.Errorf("timed out after %s", m.timeout)
+			return 0, nil, fmt.Errorf("timed out after %s", m.timeout)
 		}
-		return 0, fmt.Errorf("%v: %s", err, tail(out))
+		return 0, nil, fmt.Errorf("%v: %s", err, toolout.Tail(out))
 	}
 	var doc struct {
 		Streams []struct {
 			CodecType string `json:"codec_type"`
+			Tags      struct {
+				Language string `json:"language"`
+			} `json:"tags"`
 		} `json:"streams"`
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
-		return 0, fmt.Errorf("decode ffprobe output: %v", err)
+		return 0, nil, fmt.Errorf("decode ffprobe output: %v", err)
 	}
 	count := 0
+	var languages []string
 	for _, s := range doc.Streams {
-		if s.CodecType == "audio" {
-			count++
+		if s.CodecType != "audio" {
+			continue
+		}
+		count++
+		if s.Tags.Language != "" {
+			languages = append(languages, s.Tags.Language)
 		}
 	}
-	return count, nil
+	return count, languages, nil
 }
 
 // validatePublished re-probes the muxed temp before the atomic rename
 // (ADR-0004): ffprobe must succeed and exactly one audio track must have been
 // appended. A failure returns ErrPublish and leaves the original untouched.
+// The probe's languages are not consulted here: the append count is the
+// invariant, and the duplicate-language refusal ran before mkvmerge.
 func (m *Muxer) validatePublished(ctx context.Context, bin, path string, beforeAudio int) error {
-	got, err := m.probeAudioCount(ctx, bin, path)
+	got, _, err := m.probeAudio(ctx, bin, path)
 	if err != nil {
 		return fmt.Errorf("%w: post-mux probe of %s: %v", ErrPublish, filepath.Base(path), err)
 	}
@@ -851,11 +873,12 @@ func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) 
 
 // VideoFrameRate reports the target's picture rate from one ffprobe call:
 // avg_frame_rate first (the rate the container states it played at), then
-// r_frame_rate (the nominal rate). 0 with a nil error means the file has no
-// video stream or states no rate; the worker then skips its container
-// cross-check rather than failing a correction it measured itself. A probe or
-// decode failure wraps [ErrTool], the same classification as
-// [Muxer.FilmDurationMS].
+// r_frame_rate (the nominal rate), both through [probe.ParseFrameRate] so the
+// target and donor sides share one rule and one plausibility bound. 0 with a
+// nil error means the file has no video stream, states no rate, or states an
+// implausible one; the worker then skips its container cross-check rather than
+// failing a correction it measured itself. A probe or decode failure wraps
+// [ErrTool], the same classification as [Muxer.FilmDurationMS].
 func (m *Muxer) VideoFrameRate(ctx context.Context, path string) (float64, error) {
 	bin := m.ffprobePath
 	if bin == "" {
@@ -882,36 +905,13 @@ func (m *Muxer) VideoFrameRate(ctx context.Context, path string) (float64, error
 	if len(meta.Streams) == 0 {
 		return 0, nil
 	}
-	if fps, ok := parseRational(meta.Streams[0].AvgFrameRate); ok && fps > 0 {
+	if fps, ok := probe.ParseFrameRate(meta.Streams[0].AvgFrameRate); ok {
 		return fps, nil
 	}
-	if fps, ok := parseRational(meta.Streams[0].RFrameRate); ok && fps > 0 {
+	if fps, ok := probe.ParseFrameRate(meta.Streams[0].RFrameRate); ok {
 		return fps, nil
 	}
 	return 0, nil
-}
-
-// parseRational reads an ffprobe rational such as "24000/1001". A plain number
-// is accepted too, and "N/A", empty, a zero denominator and non-finite values
-// are unknown rather than a rate.
-func parseRational(raw string) (float64, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.EqualFold(raw, "N/A") {
-		return 0, false
-	}
-	num, den, ok := strings.Cut(raw, "/")
-	if !ok {
-		return parseFFprobeFloat(raw)
-	}
-	n, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
-	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
-		return 0, false
-	}
-	d, err := strconv.ParseFloat(strings.TrimSpace(den), 64)
-	if err != nil || d == 0 || math.IsNaN(d) || math.IsInf(d, 0) {
-		return 0, false
-	}
-	return n / d, true
 }
 
 // probe runs one ffprobe invocation under the mux hang guard. A non-zero exit
@@ -925,7 +925,7 @@ func (m *Muxer) probe(ctx context.Context, bin string, args ...string) ([]byte, 
 		if ctx.Err() != nil {
 			return out, fmt.Errorf("timed out after %s", m.timeout)
 		}
-		return out, fmt.Errorf("%v: %s", err, tail(out))
+		return out, fmt.Errorf("%v: %s", err, toolout.Tail(out))
 	}
 	return out, nil
 }
@@ -1135,7 +1135,7 @@ func (m *Muxer) invoke(ctx context.Context, bin string, args ...string) ([]byte,
 	if ctx.Err() != nil {
 		return out, fmt.Errorf("%w: timed out after %s", ErrTool, m.timeout)
 	}
-	return out, fmt.Errorf("%w: %v: %s", ErrTool, err, tail(out))
+	return out, fmt.Errorf("%w: %v: %s", ErrTool, err, toolout.Tail(out))
 }
 
 func execRun(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -1149,12 +1149,4 @@ func execRun(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return out, nil
 	}
 	return out, err
-}
-
-func tail(out []byte) string {
-	msg := strings.TrimSpace(string(out))
-	if len(msg) > 500 {
-		msg = msg[len(msg)-500:]
-	}
-	return msg
 }

@@ -283,6 +283,8 @@ func TestISO639TableIntegrity(t *testing.T) {
 		}
 		if entry.iso2B == "" {
 			t.Errorf("%q has empty ISO 639-2/B code", iso1)
+		} else if len(entry.iso2B) != 3 {
+			t.Errorf("%q ISO 639-2/B code %q is not three letters", iso1, entry.iso2B)
 		}
 		if entry.name == "" {
 			t.Errorf("%q has empty language name", iso1)
@@ -294,6 +296,71 @@ func TestISO639TableIntegrity(t *testing.T) {
 			if alias != lowerASCII(alias) {
 				t.Errorf("%q alias %q is not lower-case", iso1, alias)
 			}
+		}
+	}
+
+	// Three-letter tokens are the table's code namespace: each row claims its
+	// ISO 639-2/B code, its explicit ISO 639-3 override and its three-letter
+	// aliases — the same tokens init registers in iso1ByCode. A token claimed
+	// by two rows would leave ParseLanguage resolving by Go map order, so a
+	// hand-edited override must never collide with another row's code.
+	codes := make([]string, 0, len(iso639Table))
+	for iso1 := range iso639Table {
+		codes = append(codes, iso1)
+	}
+	sort.Strings(codes)
+	claims := make(map[string]string, 3*len(codes))
+	claim := func(token, iso1 string) {
+		if len(token) != 3 {
+			return
+		}
+		if owner, ok := claims[token]; ok && owner != iso1 {
+			t.Errorf("three-letter token %q is claimed by both %q and %q", token, owner, iso1)
+			return
+		}
+		claims[token] = iso1
+	}
+	for _, iso1 := range codes {
+		entry := iso639Table[iso1]
+		claim(entry.iso2B, iso1)
+		if entry.iso3 != "" {
+			if entry.iso3 == entry.iso2B {
+				t.Errorf("%q iso3 override %q repeats its own ISO 639-2/B code; leave iso3 empty and derive it", iso1, entry.iso3)
+			}
+			claim(entry.iso3, iso1)
+		}
+		for _, alias := range entry.aliases {
+			claim(alias, iso1)
+		}
+	}
+}
+
+// TestHasLanguage is the single comparison rule #501 shares between create,
+// Publish and the mux: every entry and the wanted code normalise through
+// ISO639_1, so a 3-letter container tag answers a 2-letter vault code. An
+// empty or unresolvable want never matches.
+func TestHasLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		languages []string
+		want      string
+		match     bool
+	}{
+		{"2-letter entry", []string{"pl"}, "pl", true},
+		{"3-letter entry", []string{"pol"}, "pl", true},
+		{"3-letter want", []string{"pl"}, "pol", true},
+		{"BCP-47 entry", []string{"pl-PL"}, "pl", true},
+		{"name entry", []string{"Polish"}, "pl", true},
+		{"other language", []string{"en", "de"}, "pl", false},
+		{"no entries", nil, "pl", false},
+		{"undetermined entry", []string{"und", ""}, "und", false},
+		{"empty want", []string{"eng"}, "", false},
+		{"unresolvable want", []string{"eng"}, "zz", false},
+		{"unresolvable entry", []string{"zz"}, "zz", false},
+	} {
+		if got := HasLanguage(tc.languages, tc.want); got != tc.match {
+			t.Errorf("%s: HasLanguage(%q, %q) = %v, want %v",
+				tc.name, tc.languages, tc.want, got, tc.match)
 		}
 	}
 }

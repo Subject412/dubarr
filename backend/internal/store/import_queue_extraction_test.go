@@ -124,6 +124,50 @@ func TestApproveImportCandidateRecordsExplicitTracks(t *testing.T) {
 	}
 }
 
+// TestRequeueDropsForceIntent pins #506 at the reopen boundary: the force flag
+// is the operator's choice for one approval, so a requeue drops it with the
+// auto_accepted badge. A reopened row approved without force must therefore
+// birth an unforced extraction, not inherit the withdrawn approval's override.
+func TestRequeueDropsForceIntent(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
+	id := ids["/w/candidate.mkv"]
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}
+
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{
+		Tracks:               tracks,
+		ForceIgnoreTagFilter: true,
+	}); err != nil {
+		t.Fatalf("forced approve: %v", err)
+	}
+	if err := s.RequeueImportCandidate(ctx, id); err != nil {
+		t.Fatalf("RequeueImportCandidate: %v", err)
+	}
+
+	var raw string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read reopened document: %v", err)
+	}
+	doc := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("reopened document is not a JSON object: %v (%s)", err, raw)
+	}
+	if _, ok := doc[forceJSONKey]; ok {
+		t.Fatalf("reopened document still carries %q: %s", forceJSONKey, raw)
+	}
+
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks}); err != nil {
+		t.Fatalf("unforced approve after requeue: %v", err)
+	}
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v), want a job", ok, err)
+	}
+	if job.ForceIgnoreTagFilter {
+		t.Errorf("reopened row birthed a forced job, want the operator's unforced approval")
+	}
+}
+
 func TestApproveImportCandidateRejectsEmptyTracks(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
@@ -610,6 +654,110 @@ func TestRequeueImportCandidate(t *testing.T) {
 	})
 }
 
+func TestRestoreImportCandidate(t *testing.T) {
+	t.Run("rejected row is restored and the withdrawn approval cleared", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "pending_approval"})
+		id := ids["/w/donor.mkv"]
+		if err := s.RejectImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RejectImportCandidate: %v", err)
+		}
+		setID, _ := seedUpgradeSet(t, s, ctx, "restore-old", [2]string{"pl", "standard"})
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET replace_set_id = ?, retire_unsupplied = 1,
+			 stage = ?, started_at = '2026-01-02 03:04:05',
+			 parsed_raw_json = '{"auto_accepted":true,"force_ignore_tag_filter":true}' WHERE id = ?`,
+			setID, string(ImportStageWritingVault), id); err != nil {
+			t.Fatalf("seed withdrawn approval: %v", err)
+		}
+
+		if err := s.RestoreImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RestoreImportCandidate: %v", err)
+		}
+		if status, _ := queueRow(t, s, ctx, id); status != string(ImportPendingApproval) {
+			t.Fatalf("status = %q, want %q", status, ImportPendingApproval)
+		}
+		if stage, startedAt := progressRow(t, s, ctx, id); stage != "" || startedAt != "" {
+			t.Errorf("progress = %q/%q after restore, want both cleared", stage, startedAt)
+		}
+		var (
+			storedSet    int64
+			storedRetire bool
+			raw          string
+		)
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COALESCE(replace_set_id, 0), retire_unsupplied, parsed_raw_json FROM import_queue WHERE id = ?`, id).
+			Scan(&storedSet, &storedRetire, &raw); err != nil {
+			t.Fatalf("read restored row: %v", err)
+		}
+		if storedSet != 0 || storedRetire {
+			t.Errorf("restored set/retire = %d/%v, want 0/false", storedSet, storedRetire)
+		}
+		doc := map[string]json.RawMessage{}
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("restored document is not a JSON object: %v (%s)", err, raw)
+		}
+		for _, key := range []string{autoAcceptedJSONKey, forceJSONKey} {
+			if _, ok := doc[key]; ok {
+				t.Errorf("restored document still carries %q: %s", key, raw)
+			}
+		}
+	})
+
+	for _, status := range []string{"pending_approval", "extracting", "completed", "failed"} {
+		t.Run("refused from "+status, func(t *testing.T) {
+			s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": status})
+			id := ids["/w/donor.mkv"]
+			if err := s.RestoreImportCandidate(ctx, id); !errors.Is(err, ErrImportCandidateState) {
+				t.Fatalf("error = %v, want ErrImportCandidateState", err)
+			}
+			if got, _ := queueRow(t, s, ctx, id); got != status {
+				t.Errorf("status = %q after refused restore, want %q", got, status)
+			}
+		})
+	}
+
+	t.Run("malformed document still moves", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "ignored"})
+		id := ids["/w/donor.mkv"]
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE import_queue SET parsed_raw_json = '{not json' WHERE id = ?`, id); err != nil {
+			t.Fatalf("seed malformed document: %v", err)
+		}
+		if err := s.RestoreImportCandidate(ctx, id); err != nil {
+			t.Fatalf("RestoreImportCandidate on a malformed document: %v", err)
+		}
+		if status, _ := queueRow(t, s, ctx, id); status != string(ImportPendingApproval) {
+			t.Fatalf("status = %q, want %q", status, ImportPendingApproval)
+		}
+		var raw string
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT parsed_raw_json FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+			t.Fatalf("read document: %v", err)
+		}
+		if raw != "{not json" {
+			t.Errorf("parsed_raw_json = %q, want the malformed document left untouched", raw)
+		}
+	})
+
+	t.Run("requeue still refuses an ignored row", func(t *testing.T) {
+		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "ignored"})
+		id := ids["/w/donor.mkv"]
+		if err := s.RequeueImportCandidate(ctx, id); !errors.Is(err, ErrImportCandidateState) {
+			t.Fatalf("error = %v, want ErrImportCandidateState", err)
+		}
+		if got, _ := queueRow(t, s, ctx, id); got != string(ImportIgnored) {
+			t.Errorf("status = %q after refused requeue, want %q", got, ImportIgnored)
+		}
+	})
+
+	t.Run("unknown id is not found", func(t *testing.T) {
+		s, ctx, _ := extractionFixture(t, nil)
+		if err := s.RestoreImportCandidate(ctx, 4242); !errors.Is(err, ErrImportCandidateNotFound) {
+			t.Fatalf("error = %v, want ErrImportCandidateNotFound", err)
+		}
+	})
+}
+
 func TestMarkImportCompleted(t *testing.T) {
 	t.Run("extracting row completes and clears the error", func(t *testing.T) {
 		s, ctx, ids := extractionFixture(t, map[string]string{"/w/donor.mkv": "extracting"})
@@ -741,6 +889,12 @@ func TestImportNamedMethodIllegalMoves(t *testing.T) {
 			name: "RequeueImportCandidate", source: ImportExtracting, refusal: importStateMissFromStatus,
 			call: func(ctx context.Context, s *Store, id int64) error {
 				return s.RequeueImportCandidate(ctx, id)
+			},
+		},
+		{
+			name: "RestoreImportCandidate", source: ImportIgnored, refusal: fixed(ErrImportCandidateState),
+			call: func(ctx context.Context, s *Store, id int64) error {
+				return s.RestoreImportCandidate(ctx, id)
 			},
 		},
 		{

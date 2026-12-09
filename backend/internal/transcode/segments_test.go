@@ -387,6 +387,14 @@ type fakeTool struct {
 	// byPath overrides the duration for one path, so a test can make the dub
 	// longer than the cut track rendered from it.
 	byPath map[string]int64
+	// channels and channelLayout describe the probed audio stream. Both are
+	// optional: channels defaults to the layout's count (2 without one) and an
+	// empty layout reports none, so existing tests keep their probe.
+	channels      int
+	channelLayout string
+	// codec is the probed codec_name; empty reports flac, what the existing
+	// tests encode to.
+	codec string
 }
 
 func (f *fakeTool) run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -398,9 +406,20 @@ func (f *fakeTool) run(_ context.Context, name string, args ...string) ([]byte, 
 				ms = override
 			}
 		}
+		channels := f.channels
+		if channels == 0 && f.channelLayout != "" {
+			channels = LayoutChannels[f.channelLayout]
+		}
+		if channels == 0 {
+			channels = 2
+		}
+		codec := f.codec
+		if codec == "" {
+			codec = "flac"
+		}
 		return []byte(fmt.Sprintf(
-			`{"streams":[{"codec_name":"flac","codec_type":"audio","channels":2,"duration":"%.3f"}],"format":{}}`,
-			float64(ms)/1000)), nil
+			`{"streams":[{"codec_name":%q,"codec_type":"audio","channels":%d,"channel_layout":%q,"duration":"%.3f"}],"format":{}}`,
+			codec, channels, f.channelLayout, float64(ms)/1000)), nil
 	}
 	// ffmpeg: the output path is the last argv element.
 	if len(args) == 0 {
@@ -501,6 +520,41 @@ func TestSegmentedEncodeVerifiesAgainstTheTargetLength(t *testing.T) {
 
 	if _, err := tr.Transcode(context.Background(), req); !errors.Is(err, ErrVerify) {
 		t.Fatalf("Transcode = %v, want ErrVerify for a render short of the target track", err)
+	}
+}
+
+// TestSegmentedEncodeUsesTheResolvedPlanLayout: the piecewise render receives
+// the plan Transcode resolved, not the caller's raw one. An Opus rule with no
+// layout over a 5.1(side) source must carry the normalised 5.1 on every concat
+// branch, still in one pass (#495).
+func TestSegmentedEncodeUsesTheResolvedPlanLayout(t *testing.T) {
+	req := segmentedRequest()
+	req.Output = t.TempDir() + "/out.mka"
+	req.Plan = Plan{Codec: CodecOpus, BitrateBPS: 128000}
+	tool := &fakeTool{probeMS: 6000000, channels: 6, channelLayout: "5.1(side)", codec: "opus"}
+	tr := New(Dependencies{FFmpegPath: "/fake/ffmpeg", FFprobePath: "/fake/ffprobe", Run: tool.run})
+
+	res, err := tr.Transcode(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Transcode: %v", err)
+	}
+	joined := strings.Join(res.Command, " ")
+	// One branch per segment, each converting to the layout the probe resolved.
+	if got := strings.Count(joined, "aformat=sample_fmts=fltp:channel_layouts=5.1"); got != 2 {
+		t.Fatalf("argv has %d normalised branches, want 2: %v", got, res.Command)
+	}
+	if strings.Contains(joined, "5.1(side)") {
+		t.Fatalf("argv still carries the unencodable 5.1(side) layout: %v", res.Command)
+	}
+	// One input, one encode: the point of the piecewise render (ADR-0010).
+	if got := strings.Count(joined, "-i "); got != 1 {
+		t.Fatalf("argv has %d inputs, want 1: %v", got, res.Command)
+	}
+	if got := strings.Count(joined, "-c:a"); got != 1 {
+		t.Fatalf("argv has %d audio encoders, want 1: %v", got, res.Command)
+	}
+	if !strings.Contains(joined, "-c:a libopus") {
+		t.Fatalf("argv does not encode to libopus: %v", res.Command)
 	}
 }
 

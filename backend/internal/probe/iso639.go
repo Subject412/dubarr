@@ -36,6 +36,15 @@ func (e langEntry) iso3Code() string {
 	return e.iso2B
 }
 
+// The explicit iso3 overrides in this table are hand-maintained from the
+// ISO 639-3 code set published by SIL International, the ISO 639-3
+// Registration Authority (https://iso639-3.sil.org/), matched to each row's
+// ISO 639-2/B code through the ISO 639-2 code-list concordance maintained by
+// the Library of Congress. Dubarr has no registry dependency, so
+// TestISO639TableIntegrity pins the invariants that keep the copy honest: an
+// override never repeats its own /B code, and no three-letter token is claimed
+// by two rows.
+//
 // iso639Table is keyed by ISO 639-1 code.
 var iso639Table = map[string]langEntry{
 	"af": {name: "afrikaans", iso2B: "afr"},
@@ -243,6 +252,22 @@ func ISO639_1(raw string) string {
 		return ""
 	}
 	return lang.Code
+}
+
+// HasLanguage reports whether languages already carries want, comparing
+// every entry through ISO639_1 so a 3-letter container tag ("pol") answers
+// a 2-letter vault code ("pl"). An empty or unresolvable want never matches.
+func HasLanguage(languages []string, want string) bool {
+	target := ISO639_1(want)
+	if target == "" {
+		return false
+	}
+	for _, language := range languages {
+		if ISO639_1(language) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // ISO639_2B normalises the same inputs as ISO639_1 to the bibliographic

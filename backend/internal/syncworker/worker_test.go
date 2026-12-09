@@ -607,8 +607,10 @@ func TestProcessOnceMuxFailureFailsJobAndCleansStaging(t *testing.T) {
 
 	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "mux: mkvmerge failed" {
-		t.Fatalf("status/message = %q/%q, want failed/first line", rec.Status, rec.ErrorMessage)
+	// A short multi-line reason is flattened and kept whole (#496): the stored
+	// text is no longer cut back to its first line.
+	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "mux: mkvmerge failed second line" {
+		t.Fatalf("status/message = %q/%q, want failed/flattened reason", rec.Status, rec.ErrorMessage)
 	}
 	if _, err := os.Stat(filepath.Dir(audio)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging should be cleaned on failure, stat err = %v", err)
@@ -651,8 +653,8 @@ func TestProcessOnceExecuteErrorMarksFailed(t *testing.T) {
 
 	processPass(t, w)
 	rec, _, _ := r.store.SyncJobByID(context.Background(), jobID)
-	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "engine missing" {
-		t.Fatalf("status/message = %q/%q", rec.Status, rec.ErrorMessage)
+	if rec.Status != store.SyncJobFailed || rec.ErrorMessage != "engine missing stack" {
+		t.Fatalf("status/message = %q/%q, want failed/flattened reason", rec.Status, rec.ErrorMessage)
 	}
 }
 

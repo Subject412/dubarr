@@ -238,6 +238,76 @@ func TestValidateOptions(t *testing.T) {
 	}
 }
 
+// TestValidateOpusChannelLayout pins the libopus set (#495): an explicit
+// `then.channel_layout` must be one Opus can encode, while the wider ffmpeg
+// table stays valid for every other codec and for source matching.
+func TestValidateOpusChannelLayout(t *testing.T) {
+	for _, layout := range []string{"mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1", "7.1"} {
+		o := Options{Rules: []Rule{{Then: Then{Codec: CodecOpus, ChannelLayout: layout}}}}
+		if err := ValidateOptions(&o); err != nil {
+			t.Errorf("ValidateOptions(opus %q) = %v, want nil", layout, err)
+		}
+	}
+	for _, layout := range []string{"2.1", "3.0(back)", "4.0", "5.0(side)", "5.1(side)", "6.0", "7.0", "7.1(wide)", "7.1(wide-side)"} {
+		o := Options{Rules: []Rule{{Then: Then{Codec: CodecOpus, ChannelLayout: layout}}}}
+		err := ValidateOptions(&o)
+		if err == nil {
+			t.Errorf("ValidateOptions(opus %q) accepted a layout libopus cannot encode", layout)
+			continue
+		}
+		if !errors.Is(err, ErrInvalidRule) {
+			t.Errorf("error %v for opus %q is not ErrInvalidRule", err, layout)
+		}
+		for _, want := range []string{"cannot be encoded by libopus", opusLayoutList} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q for opus %q does not mention %q", err, layout, want)
+			}
+		}
+	}
+	// The wider LayoutChannels table stays available to codecs that accept it.
+	if err := ValidateOptions(&Options{Rules: []Rule{{Then: Then{Codec: CodecFLAC, ChannelLayout: "5.1(side)"}}}}); err != nil {
+		t.Errorf("ValidateOptions(flac 5.1(side)) = %v, want nil", err)
+	}
+	// Source matching must keep accepting 5.1(side) (only `then` is restricted).
+	if err := ValidateOptions(&Options{Rules: []Rule{{When: When{ChannelLayout: "5.1(side)"}, Then: Then{Codec: CodecOpus}}}}); err != nil {
+		t.Errorf("ValidateOptions(when 5.1(side)) = %v, want nil", err)
+	}
+}
+
+// TestPlanForChoosesTheCodecCanonicalLayout: `then.channels` alone resolves to
+// a layout the chosen encoder accepts — `quad` for Opus, `4.0` for FLAC.
+func TestPlanForChoosesTheCodecCanonicalLayout(t *testing.T) {
+	tests := []struct {
+		codec    string
+		channels int
+		want     string
+	}{
+		{CodecOpus, 1, "mono"},
+		{CodecOpus, 2, "stereo"},
+		{CodecOpus, 3, "3.0"},
+		{CodecOpus, 4, "quad"},
+		{CodecOpus, 5, "5.0"},
+		{CodecOpus, 6, "5.1"},
+		{CodecOpus, 7, "6.1"},
+		{CodecOpus, 8, "7.1"},
+		{CodecFLAC, 3, "2.1"},
+		{CodecFLAC, 4, "4.0"},
+		{CodecAAC, 4, "4.0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.codec+"/"+tc.want, func(t *testing.T) {
+			rules := []Rule{{Enabled: true, Then: Then{Codec: tc.codec, Channels: intPtr(tc.channels)}}}
+			plan, ok := Match(rules, TrackMeta{Codec: "pcm_s16le"})
+			if !ok {
+				t.Fatal("expected a match")
+			}
+			if plan.ChannelLayout != tc.want || plan.Channels != tc.channels {
+				t.Fatalf("plan = %+v, want %s (%d channels)", plan, tc.want, tc.channels)
+			}
+		})
+	}
+}
+
 func TestValidateOptionsCanonicalisesAndCaps(t *testing.T) {
 	o := Options{Rules: []Rule{{Enabled: true, When: When{SourceCodecs: []string{" PCM_S16LE "}, SourceCodecRegex: `^pcm_`, ChannelLayout: " 5.1 ", LangISO2: " PL "}, Then: Then{Codec: " OPUS ", ChannelLayout: " Stereo "}}}}
 	if err := ValidateOptions(&o); err != nil {

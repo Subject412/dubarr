@@ -417,6 +417,16 @@ const targetNoAudioRefusal = "The matched target file has no audio tracks; dubar
 // reuse/upgrade decision (ADR-0026, ADR-0028), not a second archive.
 const inFlightMemberRefusal = "A donor for %s is already being extracted for this target; wait for that extraction, then approve this one to replace the archived track."
 
+// inFlightMemberName renders the language a refusal names: the operator-facing
+// name when probe knows it, the raw ISO 639-1 code otherwise. Approve and the
+// upgrade apply share it so their 409 cannot drift apart.
+func inFlightMemberName(langISO2 string) string {
+	if name := probe.LanguageName(langISO2); name != "" {
+		return name
+	}
+	return langISO2
+}
+
 // approveTarget is the shared approval boundary: the cheap refusals the listing
 // already parks (a multi-episode donor, no matched target, a media type the
 // queue cannot mux, a target that is not a regular file) plus the target's own
@@ -505,7 +515,8 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 	// implementation detail: a rival that completed before this read is visible
 	// as a member in the vault below, and a rival that completes after it is
 	// still extracting here. A rival cannot *start* extracting meanwhile,
-	// because starting is this same approval write under this same mutex.
+	// because starting is this same approval write under this same mutex — the
+	// whole-set upgrade apply takes it too (writeUpgradeApproval).
 	inFlight, err := s.store.ExtractingImportLanguages(ctx, cacheID, summary.ID)
 	if err != nil {
 		return fmt.Errorf("queue: read in-flight extractions for %d: %w", cacheID, err)
@@ -613,11 +624,7 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 			continue
 		}
 		if rival, busy := inFlight[track.LangISO2]; busy && rival != summary.ID {
-			name := probe.LanguageName(track.LangISO2)
-			if name == "" {
-				name = track.LangISO2
-			}
-			return approveConflictf(inFlightMemberRefusal, name)
+			return approveConflictf(inFlightMemberRefusal, inFlightMemberName(track.LangISO2))
 		}
 	}
 
@@ -1126,21 +1133,55 @@ func (s *Service) handleUpgradeApply(w http.ResponseWriter, r *http.Request) {
 			ReplaceVaultTrackID: proposed.ReplaceTrackID,
 		})
 	}
-	err = s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
+	err = s.writeUpgradeApproval(ctx, id, preview, selection, req.RetireMissing)
+	if err != nil {
+		writeUpgradeError(w, err, "could not update the queue item")
+		return
+	}
+	writeJSON(w, http.StatusOK, upgradeApplied{Approved: true, Replacing: true})
+}
+
+// writeUpgradeApproval performs the upgrade's guarded pending_approval ->
+// extracting write under approveMu, after the same in-flight member guard a
+// plain approve runs (#514). The lock is shared with approveCandidate, so the
+// upgrade's own comment holds for this path too: an upgrade apply and an
+// approve for one target cannot both reach extracting and dead-letter a row.
+// The extraction worker stays outside the mutex, as it is for approve.
+func (s *Service) writeUpgradeApproval(ctx context.Context, id int64, preview upgradePreview, selection []store.ImportTrackSelection, retireMissing bool) error {
+	s.approveMu.Lock()
+	defer s.approveMu.Unlock()
+
+	inFlight, err := s.store.ExtractingImportLanguages(ctx, preview.LibraryCacheID, id)
+	if err != nil {
+		return fmt.Errorf("queue: read in-flight extractions for %d: %w", preview.LibraryCacheID, err)
+	}
+	if err := guardUpgradeInFlight(inFlight, id, preview.Set.Proposed); err != nil {
+		return err
+	}
+	return s.store.ApproveImportCandidate(ctx, id, store.ImportApproval{
 		Tracks:         selection,
 		LibraryCacheID: preview.LibraryCacheID,
 		// A whole-set upgrade is always the operator's action: never badge it
 		// as automatic (the store writes the member only when this is true).
 		AutoAccepted:     false,
 		ReplaceSetID:     preview.Set.SetID,
-		RetireUnsupplied: req.RetireMissing,
+		RetireUnsupplied: retireMissing,
 		StartGated:       s.manualProcessMode(ctx),
 	})
-	if err != nil {
-		writeUpgradeError(w, err, "could not update the queue item")
-		return
+}
+
+// guardUpgradeInFlight is approveCandidate's member-key guard applied to the
+// languages a whole-set upgrade installs. Every proposed member is a write: a
+// replacement installs its language into the slot it replaces just as a new
+// member does, so replacements are checked too. Only the asking row is
+// excluded, and the caller holds approveMu across this read and the write.
+func guardUpgradeInFlight(inFlight map[string]int64, id int64, proposed []upgradeProposedTrack) error {
+	for _, track := range proposed {
+		if rival, busy := inFlight[track.Language]; busy && rival != id {
+			return approveConflictf(inFlightMemberRefusal, inFlightMemberName(track.Language))
+		}
 	}
-	writeJSON(w, http.StatusOK, upgradeApplied{Approved: true, Replacing: true})
+	return nil
 }
 
 // upgradePreviewFor derives the preview from current state. It is the one

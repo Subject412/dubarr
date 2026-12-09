@@ -124,6 +124,50 @@ func TestApproveImportCandidateRecordsExplicitTracks(t *testing.T) {
 	}
 }
 
+// TestRequeueDropsForceIntent pins #506 at the reopen boundary: the force flag
+// is the operator's choice for one approval, so a requeue drops it with the
+// auto_accepted badge. A reopened row approved without force must therefore
+// birth an unforced extraction, not inherit the withdrawn approval's override.
+func TestRequeueDropsForceIntent(t *testing.T) {
+	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
+	id := ids["/w/candidate.mkv"]
+	tracks := []ImportTrackSelection{{StreamIndex: 1, LangISO2: "pl"}}
+
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{
+		Tracks:               tracks,
+		ForceIgnoreTagFilter: true,
+	}); err != nil {
+		t.Fatalf("forced approve: %v", err)
+	}
+	if err := s.RequeueImportCandidate(ctx, id); err != nil {
+		t.Fatalf("RequeueImportCandidate: %v", err)
+	}
+
+	var raw string
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(parsed_raw_json, '') FROM import_queue WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read reopened document: %v", err)
+	}
+	doc := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("reopened document is not a JSON object: %v (%s)", err, raw)
+	}
+	if _, ok := doc[forceJSONKey]; ok {
+		t.Fatalf("reopened document still carries %q: %s", forceJSONKey, raw)
+	}
+
+	if err := s.ApproveImportCandidate(ctx, id, ImportApproval{Tracks: tracks}); err != nil {
+		t.Fatalf("unforced approve after requeue: %v", err)
+	}
+	job, ok, err := s.NextImportExtraction(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextImportExtraction = (ok=%v, err=%v), want a job", ok, err)
+	}
+	if job.ForceIgnoreTagFilter {
+		t.Errorf("reopened row birthed a forced job, want the operator's unforced approval")
+	}
+}
+
 func TestApproveImportCandidateRejectsEmptyTracks(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]
@@ -652,11 +696,10 @@ func TestRestoreImportCandidate(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 			t.Fatalf("restored document is not a JSON object: %v (%s)", err, raw)
 		}
-		if _, ok := doc[autoAcceptedJSONKey]; ok {
-			t.Errorf("restored document still carries %q: %s", autoAcceptedJSONKey, raw)
-		}
-		if _, ok := doc[forceJSONKey]; !ok {
-			t.Errorf("restored document dropped the withdrawn approval's %q: %s", forceJSONKey, raw)
+		for _, key := range []string{autoAcceptedJSONKey, forceJSONKey} {
+			if _, ok := doc[key]; ok {
+				t.Errorf("restored document still carries %q: %s", key, raw)
+			}
 		}
 	})
 

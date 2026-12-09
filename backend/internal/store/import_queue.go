@@ -884,8 +884,10 @@ func (s *Store) RestoreImportCandidate(ctx context.Context, id int64) error {
 // approval queue. from names the one status the event may move, so the guarded
 // UPDATE admits that source alone even though pending_approval has two sources
 // in the transition table. The withdrawn approval's durable columns (replace
-// set, retire choice and attempt progress) are cleared, and the auto_accepted
-// badge is dropped from the document.
+// set, retire choice and attempt progress) are cleared, and both JSON members
+// that record an approval — the auto_accepted badge and the force override —
+// are dropped from the document. The force intent is per approval (#506): a
+// reopened row has none, so a later unforced Approve cannot birth a forced job.
 func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from ImportStatus, miss importStateMiss) error {
 	if err := assertImportMove(from, ImportPendingApproval); err != nil {
 		return fmt.Errorf("store: reopen import candidate %d from %s: %w", id, from, err)
@@ -906,14 +908,15 @@ func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from Import
 		return fmt.Errorf("store: read import candidate %d: %w", id, err)
 	}
 	// A reopened row has no approval, so it also has no whole-set upgrade
-	// intent: clear both durable approval columns as well as the badge. Leaving
-	// them behind would make the next approval inherit a set and a
-	// retire_missing choice the operator never made. The withdrawn attempt's
-	// progress columns are cleared too: stage/started_at describe one attempt,
-	// and a pending row must never be served with an in-flight stage.
+	// intent: clear both durable approval columns as well as the badge and the
+	// force override. Leaving them behind would make the next approval inherit a
+	// set, a retire_missing choice or a tag-filter override the operator never
+	// made. The withdrawn attempt's progress columns are cleared too:
+	// stage/started_at describe one attempt, and a pending row must never be
+	// served with an in-flight stage.
 	set := "replace_set_id = NULL, retire_unsupplied = 0, stage = NULL, started_at = NULL"
 	setArgs := []any(nil)
-	docSet, docArgs, err := encodeWithoutJSONMember(id, raw, autoAcceptedJSONKey)
+	docSet, docArgs, err := encodeWithoutJSONMembers(id, raw, autoAcceptedJSONKey, forceJSONKey)
 	if err != nil {
 		// A corrupt document must not wedge the queue: withdrawing the
 		// approval is the operator's recovery, so the status move still runs
@@ -971,12 +974,12 @@ func clearIdentityMatchEvidence(id int64, raw sql.NullString) (string, []any, er
 	return "parsed_raw_json = ?", []any{string(encoded)}, nil
 }
 
-// encodeWithoutJSONMember removes one member from parsed_raw_json and returns
-// the SET fragment that writes the document back. A blank document or a missing
-// member yields an empty fragment, so the caller's UPDATE leaves the column
-// untouched; malformed JSON is an error rather than a silently discarded
-// document.
-func encodeWithoutJSONMember(id int64, raw sql.NullString, key string) (string, []any, error) {
+// encodeWithoutJSONMembers removes every named member from parsed_raw_json and
+// returns the SET fragment that writes the document back. A blank document or
+// none of the members present yields an empty fragment, so the caller's UPDATE
+// leaves the column untouched; malformed JSON is an error rather than a
+// silently discarded document.
+func encodeWithoutJSONMembers(id int64, raw sql.NullString, keys ...string) (string, []any, error) {
 	payload := strings.TrimSpace(raw.String)
 	if !raw.Valid || payload == "" || payload == "null" {
 		return "", nil, nil
@@ -985,10 +988,17 @@ func encodeWithoutJSONMember(id int64, raw sql.NullString, key string) (string, 
 	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
 		return "", nil, fmt.Errorf("store: import candidate %d: parsed_raw_json is not a JSON object: %w", id, err)
 	}
-	if _, ok := doc[key]; !ok {
+	present := false
+	for _, key := range keys {
+		if _, ok := doc[key]; !ok {
+			continue
+		}
+		delete(doc, key)
+		present = true
+	}
+	if !present {
 		return "", nil, nil
 	}
-	delete(doc, key)
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return "", nil, fmt.Errorf("store: encode import candidate %d document: %w", id, err)

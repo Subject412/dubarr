@@ -65,8 +65,11 @@ type Service struct {
 	requireAdmin    func(http.Handler) http.Handler
 	// ffmpegPath pins the preview's ffmpeg binary; empty resolves it on PATH.
 	// previewFirstByte is the no-bytes hang guard the preview enforces.
+	// previewDrain bounds both the post-kill read and the wait for the child to
+	// be reaped, so a stuck preview cannot pin the handler's slot.
 	ffmpegPath       string
 	previewFirstByte time.Duration
+	previewDrain     time.Duration
 	// previewMu guards the preview limiter: previewRows counts the streams
 	// held per queue row and previewOpen the process-wide total. Process-local
 	// by design: a restart can only help an appliance that was already
@@ -145,6 +148,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		requireAdmin:     deps.RequireAdmin,
 		ffmpegPath:       deps.FFmpegPath,
 		previewFirstByte: previewFirstByte,
+		previewDrain:     previewDrainTimeout,
 		previewRows:      make(map[int64]int),
 	}
 	admin := func(h http.HandlerFunc) http.Handler {

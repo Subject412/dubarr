@@ -7,13 +7,17 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -140,6 +144,25 @@ func previewURL(id int64, stream int) string {
 	return fmt.Sprintf("/api/queue/%d/tracks/%d/audio", id, stream)
 }
 
+// firstByteRecorder records a response and closes started on the first body
+// write, so a cancellation test can wait for audio instead of racing the
+// handler's first read.
+type firstByteRecorder struct {
+	*httptest.ResponseRecorder
+	started chan struct{}
+	once    sync.Once
+}
+
+func newFirstByteRecorder() *firstByteRecorder {
+	return &firstByteRecorder{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{})}
+}
+
+func (r *firstByteRecorder) Write(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.ResponseRecorder.Write(p)
+}
+
+// doPreview runs the request and returns the finished recorder.
 func doPreview(h *harness, method, path string, ctx context.Context, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, nil)
 	if ctx != nil {
@@ -809,6 +832,198 @@ func TestDonorPreviewFirstByteTimeout(t *testing.T) {
 	}
 }
 
+// TestPreviewFirstChunkServesInHandBytes proves a stop serves the chunk the
+// process already wrote instead of killing a live transcode. The chunk is in
+// the reader's channel before the wait, so the deadline branch's pre-kill look
+// (and the cancellation branch's) must take it and leave the process alone. A
+// none stop is the handler's 200-with-chunk path; a deadline/cancelled stop
+// would have been the 500.
+func TestPreviewFirstChunkServesInHandBytes(t *testing.T) {
+	const audio = "PREVIEWONE\n"
+
+	t.Run("cancelled request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		first := make(chan previewChunk, 1)
+		first <- previewChunk{data: []byte(audio)}
+		kills := 0
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, time.Second, func() { kills++ })
+		if stop != previewStopNone {
+			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not failed", stop)
+		}
+		if string(head.data) != audio {
+			t.Fatalf("served %q, want the in-hand chunk %q", head.data, audio)
+		}
+		if kills != 0 {
+			t.Errorf("kill calls = %d, want the in-hand chunk served without killing", kills)
+		}
+	})
+
+	t.Run("deadline expired", func(t *testing.T) {
+		deadline := make(chan time.Time, 1)
+		deadline <- time.Now()
+		first := make(chan previewChunk, 1)
+		first <- previewChunk{data: []byte(audio)}
+		kills := 0
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, time.Second, func() { kills++ })
+		if stop != previewStopNone {
+			t.Fatalf("stop = %v, want none: an in-hand chunk must be served, not truncated", stop)
+		}
+		if string(head.data) != audio {
+			t.Fatalf("served %q, want the in-hand chunk %q", head.data, audio)
+		}
+		if kills != 0 {
+			t.Errorf("kill calls = %d, want the in-hand chunk served without killing", kills)
+		}
+	})
+	t.Run("chunk delivered by the kill", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		// The reader's pending read returns the bytes the process wrote before
+		// the kill: select may pick the cancellation first, and the drain must
+		// still find the chunk and serve it.
+		kill := func() { kills++; first <- previewChunk{data: []byte(audio)} }
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, time.Second, kill)
+		if stop != previewStopNone {
+			t.Fatalf("stop = %v, want none: a drained chunk must be served, not failed", stop)
+		}
+		if string(head.data) != audio {
+			t.Fatalf("served %q, want the drained chunk %q", head.data, audio)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+	})
+}
+
+// TestPreviewFirstChunkDrainBoundExpires proves a drain that never gets its
+// chunk gives up after the bound and takes the stop's failure answer, so a
+// stuck child cannot pin the handler and its preview slot.
+func TestPreviewFirstChunkDrainBoundExpires(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	first := make(chan previewChunk, 1)
+	start := time.Now()
+	head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, 5*time.Millisecond, func() {})
+	if stop != previewStopCancelled {
+		t.Fatalf("stop = %v, want cancelled when the drain never yields", stop)
+	}
+	if len(head.data) != 0 {
+		t.Fatalf("served %q bytes from a drain that never yielded", head.data)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drain took %v, want it bounded by the configured 5ms", elapsed)
+	}
+	code, _ := previewStopFailure(stop)
+	if code != http.StatusInternalServerError {
+		t.Errorf("answer = %d, want 500", code)
+	}
+	if code, _ := previewStopFailure(previewStop(99)); code != http.StatusInternalServerError {
+		t.Errorf("unknown stop answer = %d, want 500 rather than a zero status", code)
+	}
+}
+
+// TestPreviewFirstChunkFailsWithoutBytes proves the stop answer the fix
+// preserves: a wait that finds no chunk answers 500, not an empty 200. The EOF
+// is fed through kill, modelling the reader returning as the process dies.
+func TestPreviewFirstChunkFailsWithoutBytes(t *testing.T) {
+	feedEOF := func(first chan previewChunk) func() {
+		return func() { first <- previewChunk{err: io.EOF} }
+	}
+	wantFailure := func(t *testing.T, stop previewStop, head previewChunk) {
+		t.Helper()
+		code, message := previewStopFailure(stop)
+		if code != http.StatusInternalServerError || message != "the preview could not be transcoded" {
+			t.Errorf("answer = %d %q, want 500 naming the failed transcode", code, message)
+		}
+		if len(head.data) != 0 {
+			t.Errorf("served %q bytes after a failed wait", head.data)
+		}
+		if !errors.Is(head.err, io.EOF) {
+			t.Errorf("drained err = %v, want io.EOF", head.err)
+		}
+	}
+
+	t.Run("deadline expired", func(t *testing.T) {
+		deadline := make(chan time.Time, 1)
+		deadline <- time.Now()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		kill := feedEOF(first)
+		head, stop := awaitPreviewFirstChunk(context.Background(), deadline, first, time.Second, func() { kills++; kill() })
+		if stop != previewStopDeadline {
+			t.Fatalf("stop = %v, want deadline", stop)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+		wantFailure(t, stop, head)
+	})
+
+	t.Run("cancelled request", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		first := make(chan previewChunk, 1)
+		kills := 0
+		kill := feedEOF(first)
+		head, stop := awaitPreviewFirstChunk(ctx, make(chan time.Time), first, time.Second, func() { kills++; kill() })
+		if stop != previewStopCancelled {
+			t.Fatalf("stop = %v, want cancelled", stop)
+		}
+		if kills != 1 {
+			t.Errorf("kill calls = %d, want the process killed once", kills)
+		}
+		wantFailure(t, stop, head)
+	})
+}
+
+// TestWaitPreviewProcessBoundsAStuckChild proves the reap is bounded even when
+// Wait itself cannot return: the background child inherits stderr, so a plain
+// Wait waits for it to close the pipe. The bound must free the slot first.
+func TestWaitPreviewProcessBoundsAStuckChild(t *testing.T) {
+	svc := &Service{previewDrain: 50 * time.Millisecond}
+	cmd := exec.Command("sh", "-c", "sleep 5 & exit 0")
+	cmd.Stderr = &bytes.Buffer{}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	start := time.Now()
+	err := svc.waitPreviewProcess(cmd)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("bounded wait took %v, want it to give up after the 50ms bound", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("bounded wait = %v, want nil when the bound ends the wait", err)
+	}
+}
+
+// TestDonorPreviewStalledStreamReturns proves the post-200 copy is bounded too:
+// a fake that writes one chunk then holds its pipe open without closing must
+// not pin the handler, so the request ends near the drain bound.
+func TestDonorPreviewStalledStreamReturns(t *testing.T) {
+	fake := newFakeFFmpeg(t, "printf PREVIEWONE\nexec sleep 30")
+	h := newPreviewHarness(t, fake)
+	h.svc.previewDrain = 100 * time.Millisecond
+	watchDir := t.TempDir()
+	h.setWatchDir(t, watchDir)
+	_, id := h.seedWatchCandidate(t, watchDir, "donor.mkv", 1)
+
+	start := time.Now()
+	rec := doPreview(h, http.MethodGet, previewURL(id, 1), nil, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "PREVIEWONE" {
+		t.Fatalf("stalled stream = %d %q, want the already-started 200 with its chunk",
+			rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("stalled stream took %v, want it ended by the 100ms drain bound", elapsed)
+	}
+	if got := h.previewOpen(); got != 0 {
+		t.Errorf("previewOpen after the stalled stream = %d, want the slot released", got)
+	}
+}
+
 // TestDonorPreviewCancellationKillsProcess proves a cancelled request kills the
 // preview process, Wait reaps it, and the slot is released.
 func TestDonorPreviewCancellationKillsProcess(t *testing.T) {
@@ -819,20 +1034,26 @@ func TestDonorPreviewCancellationKillsProcess(t *testing.T) {
 	_, id := h.seedWatchCandidate(t, watchDir, "donor.mkv", 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	rec := newFirstByteRecorder()
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- doPreview(h, http.MethodGet, previewURL(id, 1), ctx, nil)
+		req := httptest.NewRequest(http.MethodGet, previewURL(id, 1), nil).WithContext(ctx)
+		h.mux.ServeHTTP(rec, req)
+		done <- rec.ResponseRecorder
 	}()
 	waitPreview(t, "the preview to take its slot", func() bool { return h.previewOpen() == 1 })
-	waitPreview(t, "the fake process to record its pid", func() bool {
-		_, err := os.Stat(fake.pid)
-		return err == nil
-	})
+	// The pid exists before the fake echoes its first byte, so cancelling on it
+	// races the handler's first read. Wait for the byte the assertion is about.
+	select {
+	case <-rec.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview never wrote its first byte")
+	}
 	cancel()
 	select {
-	case rec := <-done:
-		if rec.Code != http.StatusOK {
-			t.Errorf("cancelled stream code = %d, want the already-sent 200", rec.Code)
+	case got := <-done:
+		if got.Code != http.StatusOK {
+			t.Errorf("cancelled stream code = %d, want the already-sent 200", got.Code)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled preview handler did not return")

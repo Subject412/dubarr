@@ -352,6 +352,120 @@ func (s *Service) releasePreview(id int64) {
 	}
 }
 
+// previewChunk is one read of the preview's stdout. A chunk with no bytes and
+// an error is the process ending without audio.
+type previewChunk struct {
+	data []byte
+	err  error
+}
+
+// previewStop names why the first-chunk wait ended. None means a chunk is
+// served, whatever else happened first.
+type previewStop int
+
+const (
+	previewStopNone previewStop = iota
+	previewStopDeadline
+	previewStopCancelled
+)
+
+// previewDrainTimeout bounds both the post-kill drain of the reader's single
+// send and the wait for the child to be reaped. A child in uninterruptible
+// sleep never closes its pipe and never exits, and the handler's preview slot
+// must not stay pinned on that.
+const previewDrainTimeout = 2 * time.Second
+
+// awaitPreviewFirstChunk waits for the first stdout chunk, the deadline, or the
+// request ending. Both stop paths look at the reader once more before killing:
+// a chunk that has already arrived is audio that exists, and killing first
+// would answer 500 for a live transcode. On the deadline that look is the only
+// rescue, because a chunk found after the kill is discarded rather than written
+// as a truncated 200; on cancellation a post-kill chunk is still served, since
+// the stream has already proved it produces audio. Otherwise the caller's stop
+// answer applies, after a bounded drain so a child stuck in uninterruptible
+// sleep cannot pin the preview slot.
+func awaitPreviewFirstChunk(ctx context.Context, deadline <-chan time.Time, first <-chan previewChunk, drain time.Duration, kill func()) (previewChunk, previewStop) {
+	select {
+	case head := <-first:
+		return head, previewStopNone
+	case <-deadline:
+		if head, ok := takePreviewChunk(first); ok {
+			return head, previewStopNone
+		}
+		kill()
+		head, _ := awaitPreviewDrain(first, drain)
+		return head, previewStopDeadline
+	case <-ctx.Done():
+		if head, ok := takePreviewChunk(first); ok {
+			return head, previewStopNone
+		}
+		kill()
+		head, ok := awaitPreviewDrain(first, drain)
+		if ok && len(head.data) > 0 {
+			return head, previewStopNone
+		}
+		return head, previewStopCancelled
+	}
+}
+
+// takePreviewChunk reports the reader's chunk if it has already been sent.
+func takePreviewChunk(first <-chan previewChunk) (previewChunk, bool) {
+	select {
+	case head := <-first:
+		return head, true
+	default:
+		return previewChunk{}, false
+	}
+}
+
+// awaitPreviewDrain takes the reader's send after a kill, bounded so a stuck
+// child cannot hold the handler. Ok is false when the bound expires. The caller
+// decides whether the chunk is still usable; a chunk found after a kill cannot
+// be written on the deadline without truncating it.
+func awaitPreviewDrain(first <-chan previewChunk, drain time.Duration) (previewChunk, bool) {
+	timer := time.NewTimer(drain)
+	defer timer.Stop()
+	select {
+	case head := <-first:
+		return head, true
+	case <-timer.C:
+		return previewChunk{}, false
+	}
+}
+
+// previewStopFailure is the operator-visible answer for a wait that ended
+// without a chunk. Only none is not a failure; every other stop, including one
+// added later without its own answer, is a 500 rather than a zero status
+// WriteHeader would panic on.
+func previewStopFailure(stop previewStop) (int, string) {
+	if stop == previewStopNone {
+		return http.StatusOK, ""
+	}
+	return http.StatusInternalServerError, "the preview could not be transcoded"
+}
+
+// waitPreviewProcess reaps the preview's child without letting it pin the
+// handler. cmd.Wait blocks in wait4 until the child exits, so a child in
+// uninterruptible sleep would hold the handler goroutine and its preview slot
+// no matter what WaitDelay says; waiting in a goroutine and bounding the wait
+// is what actually frees the slot. That goroutine leaks in the pathological
+// case, which is the accepted price. The returned error is nil when the bound
+// expired before the child was reaped.
+func (s *Service) waitPreviewProcess(cmd *exec.Cmd) error {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(s.previewDrain)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		slog.Default().Debug("queue: donor preview process did not exit within the drain bound",
+			"component", "queue")
+		return nil
+	}
+}
+
 // streamPreview transcodes and writes the excerpt. The headers are written only
 // after the first chunk arrives, so a failure before audio is a JSON error
 // rather than a truncated 200.
@@ -384,45 +498,38 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 		return
 	}
 
-	type chunk struct {
-		data []byte
-		err  error
-	}
-	first := make(chan chunk, 1)
+	first := make(chan previewChunk, 1)
 	go func() {
 		buffer := make([]byte, previewFirstChunk)
 		n, readErr := stdout.Read(buffer)
-		first <- chunk{data: buffer[:n], err: readErr}
+		first <- previewChunk{data: buffer[:n], err: readErr}
 	}()
 
 	timer := time.NewTimer(s.previewFirstByte)
 	defer timer.Stop()
-	var head chunk
-	select {
-	case head = <-first:
-	case <-timer.C:
-		_ = cmd.Process.Kill()
-		<-first
+	head, stop := awaitPreviewFirstChunk(ctx, timer.C, first, s.previewDrain, func() { _ = cmd.Process.Kill() })
+	switch stop {
+	case previewStopDeadline:
 		cancel()
-		_ = cmd.Wait()
+		_ = s.waitPreviewProcess(cmd)
 		slog.Default().Debug("queue: donor preview timed out before the first byte",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
 			"stderr", stderr.String())
-		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+		code, message := previewStopFailure(stop)
+		writeError(w, code, message)
 		return
-	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		<-first
-		_ = cmd.Wait()
+	case previewStopCancelled:
+		_ = s.waitPreviewProcess(cmd)
 		slog.Default().Debug("queue: donor preview cancelled before the first byte",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
-		writeError(w, http.StatusInternalServerError, "the preview could not be transcoded")
+		code, message := previewStopFailure(stop)
+		writeError(w, code, message)
 		return
 	}
 
 	if len(head.data) == 0 {
 		cancel()
-		_ = cmd.Wait()
+		_ = s.waitPreviewProcess(cmd)
 		code, message := previewFailure(stderr.String())
 		slog.Default().Debug("queue: donor preview failed before the first byte",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
@@ -435,7 +542,7 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(head.data); err != nil {
 		cancel()
-		_ = cmd.Wait()
+		_ = s.waitPreviewProcess(cmd)
 		slog.Default().Debug("queue: donor preview client went away",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream)
 		return
@@ -444,14 +551,55 @@ func (s *Service) streamPreview(w http.ResponseWriter, r *http.Request, plan pre
 		flusher.Flush()
 	}
 	if head.err == nil {
-		_, _ = io.Copy(w, stdout)
+		if s.copyPreviewStream(w, stdout) {
+			slog.Default().Debug("queue: donor preview stopped producing bytes",
+				"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
+				"stderr", stderr.String())
+		}
 	}
 	cancel()
-	waitErr := cmd.Wait()
+	waitErr := s.waitPreviewProcess(cmd)
 	if waitErr != nil {
 		slog.Default().Debug("queue: donor preview ended early",
 			"component", "queue", "queue_id", plan.queueID, "stream", plan.stream,
 			"stderr", stderr.String())
+	}
+}
+
+// copyPreviewStream streams the transcode to w, ending at EOF, a write error,
+// or a read that makes no progress within the drain bound. The bound matters
+// after the 200 as much as before it: a child that holds its pipe open without
+// writing (or sits in uninterruptible sleep) never delivers the EOF the context
+// kill was supposed to cause, and the handler and its preview slot would stay
+// pinned. Stalled reports that the bound, not EOF, ended the copy.
+func (s *Service) copyPreviewStream(w io.Writer, stdout io.Reader) (stalled bool) {
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	buffer := make([]byte, previewFirstChunk)
+	for {
+		done := make(chan readResult, 1)
+		go func() {
+			n, err := stdout.Read(buffer)
+			done <- readResult{data: buffer[:n], err: err}
+		}()
+		timer := time.NewTimer(s.previewDrain)
+		var result readResult
+		select {
+		case result = <-done:
+			timer.Stop()
+		case <-timer.C:
+			return true
+		}
+		if len(result.data) > 0 {
+			if _, err := w.Write(result.data); err != nil {
+				return false
+			}
+		}
+		if result.err != nil {
+			return false
+		}
 	}
 }
 

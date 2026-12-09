@@ -522,17 +522,20 @@ func TestVaultHookReceivesTheDonorFrameRate(t *testing.T) {
 }
 
 // TestExtractionLogsWhenTheDonorHasNoFrameRate pins the non-fatal degradation:
-// an audio-only donor still extracts, and one debug line says the cross-check
-// will fall back to the measured factor.
+// an audio-only donor still extracts, one debug line says the cross-check will
+// fall back to the measured factor, and every staged track carries no donor
+// rate — a guess here would silently feed the ADR-0032 cross-check.
 func TestExtractionLogsWhenTheDonorHasNoFrameRate(t *testing.T) {
 	h := newHarness(t)
 	var lines []string
+	var captured []StagedTrack
 	w, err := New(Dependencies{
 		Store:    h.db,
 		Settings: h.worker.settings,
 		DataDir:  h.data,
 		Prober:   h.worker.prober,
-		VaultHook: func(context.Context, store.ImportExtractionJob, []StagedTrack) error {
+		VaultHook: func(_ context.Context, _ store.ImportExtractionJob, tracks []StagedTrack) error {
+			captured = tracks
 			return nil
 		},
 		Logf: func(string, ...any) {},
@@ -551,6 +554,14 @@ func TestExtractionLogsWhenTheDonorHasNoFrameRate(t *testing.T) {
 	}
 	if status, msg := h.status(id); status != "completed" || msg != "" {
 		t.Fatalf("status = %q err %q, want completed", status, msg)
+	}
+	if len(captured) == 0 {
+		t.Fatal("vault hook got no tracks")
+	}
+	for _, track := range captured {
+		if track.SourceFPS != 0 {
+			t.Errorf("%s: SourceFPS = %v, want 0 (no donor rate to guess)", track.Language, track.SourceFPS)
+		}
 	}
 	for _, line := range lines {
 		if strings.Contains(line, "states no usable video frame rate") {

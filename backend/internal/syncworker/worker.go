@@ -21,7 +21,8 @@
 //
 //   - Execute failure, a mux failure, or a non-muxable verdict with nothing to
 //     review (no checkpoint offset, or a rejected piecewise plan): the job is
-//     marked failed with the first line of the reason, staging under
+//     marked failed with a bounded, redacted excerpt of the reason — the stage
+//     prefix plus the meaningful tail of the tool output — staging under
 //     {WORK_DIR}/jobs/{id}/ is removed and no mux is attempted.
 //   - A non-muxable verdict with at least one checkpoint offset (drifting,
 //     unreliable, out_of_range) parks at needs_review instead, where a hint
@@ -64,10 +65,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/arrrescan"
 	"github.com/Subject412/dubarr/backend/internal/gate"
+	"github.com/Subject412/dubarr/backend/internal/logs"
 	"github.com/Subject412/dubarr/backend/internal/mux"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
@@ -2061,16 +2064,27 @@ func failureStage(err error) string {
 	return "unknown"
 }
 
-// errorSummary trims an error to one storable line.
+// errorSummary shapes an error for sync_mux_jobs.error_message: one line,
+// redacted, and capped at 1000 bytes as a head+tail window rather than a head
+// only. The head keeps the stage prefix ("syncworker: job N transcode (rule
+// 1)"); the tail keeps the tool's cause, which is what the queue row needs to
+// be diagnosable (#496).
 func errorSummary(err error) string {
-	msg := strings.TrimSpace(err.Error())
-	if i := strings.IndexByte(msg, '\n'); i >= 0 {
-		msg = msg[:i]
-	}
-	msg = strings.Join(strings.Fields(msg), " ")
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	msg = logs.Redact(msg)
 	const limit = 1000
-	if len(msg) > limit {
-		msg = msg[:limit]
+	if len(msg) <= limit {
+		return msg
 	}
-	return msg
+	const head = 300
+	headEnd := head
+	for headEnd > 0 && !utf8.RuneStart(msg[headEnd]) {
+		headEnd--
+	}
+	tailLen := limit - headEnd - len("…")
+	tailStart := len(msg) - tailLen
+	for tailStart < len(msg) && !utf8.RuneStart(msg[tailStart]) {
+		tailStart++
+	}
+	return msg[:headEnd] + "…" + msg[tailStart:]
 }

@@ -2181,3 +2181,29 @@ func TestVideoFrameRateWrapsProbeFailure(t *testing.T) {
 		}
 	})
 }
+
+// TestInvokeErrorKeepsTheToolTail pins #496 at the mux wrapper: mkvmerge's
+// trailing Error line must survive into the stored reason.
+func TestInvokeErrorKeepsTheToolTail(t *testing.T) {
+	out := strings.Join([]string{
+		"mkvmerge v104.0 ('A better way') 64-bit",
+		"'in.mkv': Using the demultiplexer for the format 'Matroska'.",
+		"mkvmerge: Error: 'audio.flac' cannot be read: No such file or directory",
+	}, "\n")
+	m := New(Dependencies{
+		MKVMergePath: "mkvmerge",
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(out), errors.New("exit status 2")
+		},
+	})
+	_, err := m.invoke(context.Background(), "mkvmerge", "-o", "out.mkv")
+	if !errors.Is(err, ErrTool) {
+		t.Fatalf("invoke error = %v, want ErrTool", err)
+	}
+	if !strings.Contains(err.Error(), "cannot be read") {
+		t.Errorf("error %q should carry the mkvmerge cause", err)
+	}
+	if strings.Contains(err.Error(), "mkvmerge v104.0") {
+		t.Errorf("error %q should not lead with the banner", err)
+	}
+}

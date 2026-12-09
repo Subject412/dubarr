@@ -22,6 +22,7 @@ import (
 	"github.com/Subject412/dubarr/backend/internal/analyze"
 	"github.com/Subject412/dubarr/backend/internal/gate"
 	"github.com/Subject412/dubarr/backend/internal/probe"
+	"github.com/Subject412/dubarr/backend/internal/toolout"
 )
 
 // DefaultTimeout bounds one mkvmerge remux. Unlike probe/gate this is a bulk
@@ -735,7 +736,7 @@ func (m *Muxer) probeAudioCount(ctx context.Context, bin, path string) (int, err
 		if ctx.Err() != nil {
 			return 0, fmt.Errorf("timed out after %s", m.timeout)
 		}
-		return 0, fmt.Errorf("%v: %s", err, tail(out))
+		return 0, fmt.Errorf("%v: %s", err, toolout.Tail(out))
 	}
 	var doc struct {
 		Streams []struct {
@@ -925,7 +926,7 @@ func (m *Muxer) probe(ctx context.Context, bin string, args ...string) ([]byte, 
 		if ctx.Err() != nil {
 			return out, fmt.Errorf("timed out after %s", m.timeout)
 		}
-		return out, fmt.Errorf("%v: %s", err, tail(out))
+		return out, fmt.Errorf("%v: %s", err, toolout.Tail(out))
 	}
 	return out, nil
 }
@@ -1135,7 +1136,7 @@ func (m *Muxer) invoke(ctx context.Context, bin string, args ...string) ([]byte,
 	if ctx.Err() != nil {
 		return out, fmt.Errorf("%w: timed out after %s", ErrTool, m.timeout)
 	}
-	return out, fmt.Errorf("%w: %v: %s", ErrTool, err, tail(out))
+	return out, fmt.Errorf("%w: %v: %s", ErrTool, err, toolout.Tail(out))
 }
 
 func execRun(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -1149,12 +1150,4 @@ func execRun(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return out, nil
 	}
 	return out, err
-}
-
-func tail(out []byte) string {
-	msg := strings.TrimSpace(string(out))
-	if len(msg) > 500 {
-		msg = msg[len(msg)-500:]
-	}
-	return msg
 }

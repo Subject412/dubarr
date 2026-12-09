@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Subject412/dubarr/backend/internal/toolout"
 )
 
 // DefaultTimeout bounds one ffmpeg encode. Audio-only work is much cheaper than
@@ -156,7 +158,7 @@ func (t *Transcoder) EncoderAvailable(ctx context.Context, encoder string) (bool
 	// "Encoder libopus [libopus Opus]:".
 	known := strings.Contains(string(out), "Encoder "+encoder+" ")
 	if runErr != nil || !known {
-		return false, firstLine(out)
+		return false, toolout.Tail(out)
 	}
 	return true, ""
 }
@@ -502,7 +504,7 @@ func (t *Transcoder) probe(ctx context.Context, bin, path string) (StreamInfo, e
 		"-show_entries", "stream=codec_name,codec_type,channels,channel_layout,bit_rate,duration:format=duration,bit_rate",
 		"-of", "json", path)
 	if err != nil {
-		return StreamInfo{}, fmt.Errorf("%v: %s", err, firstLine(out))
+		return StreamInfo{}, fmt.Errorf("%v: %s", err, toolout.Tail(out))
 	}
 	var doc probeStreamDoc
 	if err := json.Unmarshal(out, &doc); err != nil {
@@ -567,7 +569,7 @@ func (t *Transcoder) invoke(ctx context.Context, bin string, args ...string) err
 	if ctx.Err() != nil {
 		return fmt.Errorf("%w: ffmpeg timed out after %s", ErrTool, t.timeout)
 	}
-	return fmt.Errorf("%w: ffmpeg: %v: %s", ErrTool, err, firstLine(out))
+	return fmt.Errorf("%w: ffmpeg: %v: %s", ErrTool, err, toolout.Tail(out))
 }
 
 func execRun(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -589,15 +591,4 @@ func parseFloat(s string) float64 {
 		return 0
 	}
 	return v
-}
-
-func firstLine(out []byte) string {
-	msg := strings.TrimSpace(string(out))
-	if i := strings.IndexByte(msg, '\n'); i >= 0 {
-		msg = msg[:i]
-	}
-	if len(msg) > 300 {
-		msg = msg[:300]
-	}
-	return msg
 }

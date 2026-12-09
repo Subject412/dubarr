@@ -627,3 +627,38 @@ func mustLookPath(t *testing.T, name string) string {
 	}
 	return path
 }
+
+// TestInvokeErrorKeepsTheToolTail pins #496 at the transcode wrapper: the
+// stored reason must be the cause ffmpeg printed, not the input banner.
+func TestInvokeErrorKeepsTheToolTail(t *testing.T) {
+	out := strings.Join([]string{
+		"Input #0, matroska,webm, from 'dub.mka':",
+		"  Duration: 01:00:00.00, start: 0.000000, bitrate: 1536 kb/s",
+		"  Stream #0:0(pol): Audio: pcm_s24le, 48000 Hz, 5.1(side), s32 (24 bit)",
+		"Stream mapping:",
+		"  Stream #0:0 -> #0:0 (pcm_s24le (native) -> opus (libopus))",
+		"Press [q] to stop, [?] for help",
+		"[aost#0:0/libopus] [enc:libopus] Could not open encoder before EOF",
+		"[aost#0:0/libopus] Task finished with error code: -22 (Invalid argument)",
+		"[aost#0:0/libopus] Terminating thread with return code -22 (Invalid argument)",
+		"Conversion failed!",
+	}, "\n")
+	tr := New(Dependencies{
+		FFmpegPath: "/fake/ffmpeg",
+		Run: func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(out), errors.New("exit status 234")
+		},
+	})
+	err := tr.invoke(context.Background(), "/fake/ffmpeg", "-i", "dub.mka")
+	if !errors.Is(err, ErrTool) {
+		t.Fatalf("invoke error = %v, want ErrTool", err)
+	}
+	for _, want := range []string{"Could not open encoder before EOF", "Invalid argument", "Conversion failed!"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should carry %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "Input #0") {
+		t.Errorf("error %q should not lead with the banner", err)
+	}
+}

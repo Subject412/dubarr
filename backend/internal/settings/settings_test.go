@@ -90,7 +90,7 @@ func TestSeedDefaults(t *testing.T) {
 	}
 
 	sd := decode[SyncDefaults](t, all[KeySyncDefaults])
-	if sd.MaxOffsetSec != 180 || sd.CheckpointWindowSec != 150 || sd.PreviewWindowSec != 60 {
+	if sd.MaxOffsetSec != 180 || sd.CheckpointWindowSec != 150 {
 		t.Errorf("sync defaults = %+v", sd)
 	}
 	if len(sd.CheckpointPositionsPct) != 6 || sd.CheckpointPositionsPct[0] != 10 || sd.CheckpointPositionsPct[5] != 85 {
@@ -1108,6 +1108,69 @@ func TestLanguagesPolicyRetiredExcludeCommentary(t *testing.T) {
 	}
 }
 
+// TestSyncDefaultsRetiredPreviewWindow pins the retired preview window: ADR-0030
+// fixes the Preview Sample at six minutes, so the key left the payload. A row
+// stored before it was deleted still loads, the key is dropped before the API
+// serves it, the stored bytes stay untouched, the served section saves, and a
+// write that still sends it is refused naming the field (#505).
+func TestSyncDefaultsRetiredPreviewWindow(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	legacy := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows","lowpass_filter":"current"}`
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, legacy, KeySyncDefaults); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	served, ok, err := s.Get(ctx, KeySyncDefaults)
+	if err != nil || !ok {
+		t.Fatalf("Get = %v ok=%v", err, ok)
+	}
+	if bytes.Contains(served, []byte("preview_window_sec")) {
+		t.Errorf("served sync.defaults still exposes the retired key: %s", served)
+	}
+	if got := decode[SyncDefaults](t, served); got.CheckpointWindowSec != 150 {
+		t.Errorf("served sync.defaults = %+v, want the stored section", got)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if bytes.Contains(all[KeySyncDefaults], []byte("preview_window_sec")) {
+		t.Errorf("All still exposes the retired key: %s", all[KeySyncDefaults])
+	}
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if bytes.Contains(exp.Settings[KeySyncDefaults], []byte("preview_window_sec")) {
+		t.Errorf("Export still exposes the retired key: %s", exp.Settings[KeySyncDefaults])
+	}
+
+	// Reading never rewrites the row.
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, KeySyncDefaults).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row changed: %s", stored)
+	}
+
+	// The served section is still a valid body to save back.
+	if err := s.Set(ctx, KeySyncDefaults, served); err != nil {
+		t.Errorf("served sync.defaults no longer validates: %v", err)
+	}
+
+	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(legacy)); err == nil {
+		t.Fatal("Set accepted the retired preview_window_sec field")
+	} else if !strings.Contains(err.Error(), "preview_window_sec") {
+		t.Errorf("Set error %q should name preview_window_sec", err)
+	}
+}
+
 func TestSetRejectsUnknownAndProtectedKeys(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)
@@ -1235,7 +1298,7 @@ func TestSetRejectsWhitespaceKeys(t *testing.T) {
 	if err := s.Seed(ctx, t.TempDir()); err != nil {
 		t.Fatalf("Seed: %v", err)
 	}
-	payload := json.RawMessage(`{"max_offset_sec":240,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10],"preview_window_sec":60}`)
+	payload := json.RawMessage(`{"max_offset_sec":240,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10]}`)
 	for _, key := range []string{" " + KeySyncDefaults, KeySyncDefaults + " ", "	" + KeySyncDefaults + "\n", ""} {
 		if err := s.Set(ctx, key, payload); err == nil {
 			t.Errorf("Set(%q) accepted a key with surrounding whitespace", key)
@@ -2484,7 +2547,7 @@ func TestAudioOptionsValidation(t *testing.T) {
 // explicit 0 would silently run one worker anyway.
 func TestSyncDefaultsParallelCheckpointsDecode(t *testing.T) {
 	const legacy = `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
-		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60}`
+		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90]}`
 
 	var absent SyncDefaults
 	if err := json.Unmarshal([]byte(legacy), &absent); err != nil {
@@ -2500,7 +2563,7 @@ func TestSyncDefaultsParallelCheckpointsDecode(t *testing.T) {
 	var zero SyncDefaults
 	zeroBody := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":0}`
+		`"parallel_checkpoints":0}`
 	if err := json.Unmarshal([]byte(zeroBody), &zero); err != nil {
 		t.Fatalf("unmarshal zero: %v", err)
 	}
@@ -2573,7 +2636,7 @@ func TestSetRejectsZeroParallelCheckpoints(t *testing.T) {
 	s := openStore(t)
 	body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":0}`
+		`"parallel_checkpoints":0}`
 	err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body))
 	if err == nil {
 		t.Fatal("Set accepted parallel_checkpoints=0")
@@ -2588,7 +2651,7 @@ func TestSyncDefaultsParallelCheckpointsRoundTrips(t *testing.T) {
 	s := openStore(t)
 	body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":5}`
+		`"parallel_checkpoints":5}`
 	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -2615,7 +2678,6 @@ func validSyncDefaults() SyncDefaults {
 		CheckpointPositionsPct: []int{10, 25, 40, 55, 70, 85},
 		CheckpointWindowSec:    150,
 		PreviewPositionsPct:    []int{10, 25, 50, 75, 90},
-		PreviewWindowSec:       60,
 		ParallelCheckpoints:    DefaultParallelCheckpoints,
 		AnalysisSource:         DefaultAnalysisSource,
 		LowpassFilter:          syncband.Default,
@@ -2625,7 +2687,7 @@ func validSyncDefaults() SyncDefaults {
 // legacySyncDefaults is the section exactly as every row written before
 // analysis_source (and parallel_checkpoints) existed carries it.
 const legacySyncDefaults = `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
-	`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],"preview_window_sec":60}`
+	`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90]}`
 
 // analysis_source follows the parallel_checkpoints contract: absent is the
 // compiled default (now the windowed mode, which falls back to a whole-track
@@ -2772,7 +2834,7 @@ func TestSetMaterialisesEmptyAnalysisSource(t *testing.T) {
 		legacySyncDefaults,
 		`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":""}`,
+			`"parallel_checkpoints":1,"analysis_source":""}`,
 	} {
 		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 			t.Fatalf("Set(%s): %v", body, err)
@@ -2795,7 +2857,7 @@ func TestSyncDefaultsAnalysisSourceRoundTrips(t *testing.T) {
 	s := openStore(t)
 	body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows"}`
+		`"parallel_checkpoints":1,"analysis_source":"windows"}`
 	if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -2934,7 +2996,7 @@ func TestSyncDefaultsUnknownLowpassFilterServedAsDefault(t *testing.T) {
 	s := openStore(t)
 	stored := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 		`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-		`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+		`"parallel_checkpoints":1,"analysis_source":"windows",` +
 		`"lowpass_filter":"nope"}`
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`,
@@ -2984,7 +3046,7 @@ func TestSyncDefaultsLowpassFilterRoundTrips(t *testing.T) {
 	for _, name := range syncband.Names() {
 		body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"parallel_checkpoints":1,"analysis_source":"windows",` +
 			`"lowpass_filter":"` + name + `"}`
 		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
 			t.Fatalf("Set(%q): %v", name, err)
@@ -3005,7 +3067,7 @@ func TestSetMaterialisesEmptyLowpassFilter(t *testing.T) {
 		legacySyncDefaults,
 		`{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"parallel_checkpoints":1,"analysis_source":"windows",` +
 			`"lowpass_filter":""}`,
 	} {
 		if err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body)); err != nil {
@@ -3033,7 +3095,7 @@ func TestSetRejectsUnknownLowpassFilter(t *testing.T) {
 	for _, name := range []string{"nope", "Current", "highpass=f=4000"} {
 		body := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25,40,55,70,85],` +
 			`"checkpoint_window_sec":150,"preview_positions_pct":[10,25,50,75,90],` +
-			`"preview_window_sec":60,"parallel_checkpoints":1,"analysis_source":"windows",` +
+			`"parallel_checkpoints":1,"analysis_source":"windows",` +
 			`"lowpass_filter":"` + name + `"}`
 		err := s.Set(ctx, KeySyncDefaults, json.RawMessage(body))
 		if err == nil {
@@ -4290,7 +4352,7 @@ func TestNormalizeSection(t *testing.T) {
 	if _, err := NormalizeSection("auth.session_key", json.RawMessage(`{}`)); !errors.Is(err, ErrProtectedKey) {
 		t.Errorf("protected section = %v, want ErrProtectedKey", err)
 	}
-	bad := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10,25],"preview_window_sec":60,"parallel_checkpoints":0}`
+	bad := `{"max_offset_sec":180,"checkpoint_positions_pct":[10,25],"checkpoint_window_sec":150,"preview_positions_pct":[10,25],"parallel_checkpoints":0}`
 	if _, err := NormalizeSection(KeySyncDefaults, json.RawMessage(bad)); !errors.Is(err, ErrInvalidValue) ||
 		!strings.Contains(err.Error(), "parallel_checkpoints") {
 		t.Errorf("invalid section = %v, want ErrInvalidValue naming parallel_checkpoints", err)

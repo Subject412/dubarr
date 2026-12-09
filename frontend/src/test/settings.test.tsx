@@ -126,7 +126,7 @@ describe('settings section save', () => {
         checkpoint_positions_pct: [10],
         checkpoint_window_sec: 150,
         preview_positions_pct: [10],
-        preview_window_sec: 60,
+
       },
       'security.options': {
         allow_force_tag_override: false,
@@ -1676,7 +1676,7 @@ describe('parallel checkpoints (U-DSP.8)', () => {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
+
     parallel_checkpoints: 1,
     analysis_source: 'full',
     lowpass_filter: 'current',
@@ -1796,7 +1796,7 @@ describe('analysis source (U-WIN.6)', () => {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
+
     parallel_checkpoints: 1,
     analysis_source: 'full',
     lowpass_filter: 'current',
@@ -1808,7 +1808,7 @@ describe('analysis source (U-WIN.6)', () => {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
+
     parallel_checkpoints: 1,
   }
 
@@ -1926,7 +1926,7 @@ describe('lowpass filter default (#255)', () => {
       checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
       checkpoint_window_sec: 150,
       preview_positions_pct: [10, 25, 50, 75, 90],
-      preview_window_sec: 60,
+
       parallel_checkpoints: 1,
       analysis_source: 'windows',
       lowpass_filter: 'bandreject_speech',
@@ -2464,7 +2464,7 @@ describe('units beside numeric inputs (#354)', () => {
       checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
       checkpoint_window_sec: 150,
       preview_positions_pct: [10, 25, 50, 75, 90],
-      preview_window_sec: 60,
+
       parallel_checkpoints: 2,
       analysis_source: 'windows',
       lowpass_filter: 'current',
@@ -2520,11 +2520,6 @@ describe('units beside numeric inputs (#354)', () => {
     expect(window).toHaveAttribute('min', '1')
     expect(window).toHaveAttribute('max', '600')
     expect(unitOf(window)).toBe('s')
-
-    const preview = within(sync).getByLabelText('Preview window (s)')
-    expect(preview).toHaveAttribute('min', '1')
-    expect(preview).toHaveAttribute('max', '600')
-    expect(unitOf(preview)).toBe('s')
 
     // Workers are a count, not seconds: no unit, and the hint states the bounds.
     const workers = within(sync).getByLabelText('Parallel checkpoints')

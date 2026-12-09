@@ -257,7 +257,9 @@ type SyncDefaults struct {
 	CheckpointPositionsPct []int `json:"checkpoint_positions_pct"`
 	CheckpointWindowSec    int   `json:"checkpoint_window_sec"`
 	PreviewPositionsPct    []int `json:"preview_positions_pct"`
-	PreviewWindowSec       int   `json:"preview_window_sec"`
+	// Preview slices are a fixed six-minute window (ADR-0030); the retired
+	// preview_window_sec is refused by [SyncDefaults.UnmarshalJSON] and
+	// stripped on read by [serveable].
 	// ParallelCheckpoints is how many checkpoints one sync job analyses at
 	// the same time (1..8; see analyze.MaxParallelCheckpoints for the engine's
 	// hard bound). Absent in a row written before the key existed, which
@@ -291,7 +293,10 @@ const DefaultAnalysisSource = analyze.AnalysisSourceWindows
 // existed.
 const DefaultParallelCheckpoints = 1
 
-// UnmarshalJSON makes an absent parallel_checkpoints mean
+// UnmarshalJSON refuses the retired preview_window_sec by name before the
+// strict decode: preview slices are a fixed six-minute window (ADR-0030), so a
+// stored knob could only disagree with the Preview Sample. It also makes an
+// absent parallel_checkpoints mean
 // [DefaultParallelCheckpoints], an absent analysis_source mean
 // [DefaultAnalysisSource] and an absent lowpass_filter mean
 // [syncband.Default]. Legacy rows written before the keys existed must
@@ -305,6 +310,18 @@ const DefaultParallelCheckpoints = 1
 // distinguishable at the boundary (validateSync accepts "" as the compiled
 // default and normalize materialises it before storing).
 func (s *SyncDefaults) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	// Case-insensitive: encoding/json matches object keys to struct fields
+	// that way, so every spelling of the retired key has to be refused, not
+	// just the canonical one.
+	for name := range fields {
+		if strings.EqualFold(name, "preview_window_sec") {
+			return errors.New("preview_window_sec is no longer a setting: preview slices are a fixed six-minute window (ADR-0030); remove the key")
+		}
+	}
 	type plain SyncDefaults
 	aux := struct {
 		*plain
@@ -732,7 +749,6 @@ func Defaults(dataDir string) map[string]any {
 			CheckpointPositionsPct: []int{10, 25, 40, 55, 70, 85},
 			CheckpointWindowSec:    150,
 			PreviewPositionsPct:    []int{10, 25, 50, 75, 90},
-			PreviewWindowSec:       60,
 			ParallelCheckpoints:    DefaultParallelCheckpoints,
 			AnalysisSource:         DefaultAnalysisSource,
 			LowpassFilter:          syncband.Default,
@@ -983,8 +999,9 @@ func (s *Store) legacyArrOptionsSeed(ctx context.Context, key string) (json.RawM
 // directly, so absence has to be materialized as the agreed default here too.
 //
 // It also canonicalises sections that lost a field: storage.paths,
-// languages.policy, security.options, mux.options and vault.naming must not keep
-// serving a retired key from a row stored before it was deleted.
+// languages.policy, security.options, mux.options, vault.naming and
+// sync.defaults must not keep serving a retired key from a row stored before it
+// was deleted.
 func serveable(key, value string) json.RawMessage {
 	raw := json.RawMessage(value)
 	switch key {
@@ -1111,13 +1128,32 @@ func serveable(key, value string) json.RawMessage {
 		// the complete section, so the API never hands the UI a section whose
 		// missing key it would then persist back as "".
 		//
+		// A row written before preview_window_sec was retired (ADR-0030) still
+		// carries it, and SyncDefaults.UnmarshalJSON refuses it by name, so the
+		// key is dropped under every spelling before decoding. Re-marshalling
+		// then guarantees the API never serves a setting that no longer
+		// exists. The stored row is left untouched.
+		//
 		// A hand-edited or imported unknown lowpass_filter is served as the
 		// shipped band: the SPA has no control to repair it, and every save
 		// would otherwise be refused by validateSync. The write path still
 		// rejects an unknown value, so this is a read-time repair only. The
 		// stored row is left untouched.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return raw // a malformed legacy row keeps its raw bytes
+		}
+		for name := range fields {
+			if strings.EqualFold(name, "preview_window_sec") {
+				delete(fields, name)
+			}
+		}
+		cleaned, err := json.Marshal(fields)
+		if err != nil {
+			return raw
+		}
 		var p SyncDefaults
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := json.Unmarshal(cleaned, &p); err != nil {
 			return raw // a malformed legacy row keeps its raw bytes
 		}
 		if _, ok := syncband.Expr(p.LowpassFilter); !ok {
@@ -2190,9 +2226,6 @@ func validateSync(p *SyncDefaults) error {
 	}
 	if p.CheckpointWindowSec < 1 || p.CheckpointWindowSec > 600 {
 		return errors.New("checkpoint_window_sec must be 1..600")
-	}
-	if p.PreviewWindowSec < 1 || p.PreviewWindowSec > 600 {
-		return errors.New("preview_window_sec must be 1..600")
 	}
 	// A present 0 is rejected rather than read as "absent": UnmarshalJSON only
 	// defaults a value the row does not carry, and an operator who typed 0 must

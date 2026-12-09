@@ -175,7 +175,6 @@ func TestSettingsGetPutRoundtrip(t *testing.T) {
 				"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
 				"checkpoint_window_sec":    150,
 				"preview_positions_pct":    []int{10, 25, 50, 75, 90},
-				"preview_window_sec":       60,
 			},
 		},
 	})
@@ -1301,7 +1300,6 @@ func TestSettingsServesParallelCheckpoints(t *testing.T) {
 			"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
 			"checkpoint_window_sec":    150,
 			"preview_positions_pct":    []int{10, 25, 50, 75, 90},
-			"preview_window_sec":       60,
 			"parallel_checkpoints":     workers,
 		}
 	}
@@ -1359,7 +1357,6 @@ func TestSettingsPutRejectsUnanalysableSyncDefaults(t *testing.T) {
 			"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
 			"checkpoint_window_sec":    150,
 			"preview_positions_pct":    []int{10, 25, 50, 75, 90},
-			"preview_window_sec":       60,
 			"parallel_checkpoints":     2,
 		}
 	}
@@ -1404,6 +1401,33 @@ func TestSettingsPutRejectsUnanalysableSyncDefaults(t *testing.T) {
 	})
 	if code != http.StatusOK {
 		t.Fatalf("PUT of the shipped sync.defaults = %d: %s", code, out)
+	}
+}
+
+// A write that still carries the retired preview_window_sec is refused by name
+// (#505). GET strips the key from a legacy row, but a save is not allowed to
+// re-introduce a setting no consumer reads: preview slices stay a fixed
+// six-minute window (ADR-0030).
+func TestSettingsPutRefusesRetiredPreviewWindow(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	section := map[string]any{
+		"max_offset_sec":           180,
+		"checkpoint_positions_pct": []int{10, 25, 40, 55, 70, 85},
+		"checkpoint_window_sec":    150,
+		"preview_positions_pct":    []int{10, 25, 50, 75, 90},
+		"parallel_checkpoints":     settings.DefaultParallelCheckpoints,
+		"preview_window_sec":       60,
+	}
+	code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+		"settings": map[string]any{settings.KeySyncDefaults: section},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT with retired preview_window_sec = %d: %s", code, body)
+	}
+	if !strings.Contains(string(body), "preview_window_sec") {
+		t.Errorf("PUT body %s does not name preview_window_sec", body)
 	}
 }
 

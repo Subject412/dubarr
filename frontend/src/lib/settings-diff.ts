@@ -201,7 +201,6 @@ export const SETTINGS_LABELS: Readonly<
     checkpoint_window_sec: 'Checkpoint window (s)',
     analysis_source: 'Analysis source',
     parallel_checkpoints: 'Parallel checkpoints',
-    preview_window_sec: 'Preview window (s)',
     checkpoint_positions_pct: 'Checkpoint positions',
   },
   'sync.strategy': {

@@ -48,7 +48,6 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
     checkpoint_positions_pct: [10, 25, 40, 55, 70, 85],
     checkpoint_window_sec: 150,
     preview_positions_pct: [10, 25, 50, 75, 90],
-    preview_window_sec: 60,
     parallel_checkpoints: 1,
     // Compiled default (settings.DefaultAnalysisSource): analyse 190 s windows
     // with a 2.0 s pre-roll, falling back to a whole-track decode when a window

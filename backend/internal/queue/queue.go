@@ -413,6 +413,12 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 	if !targetFound {
 		return 0, store.LibraryTarget{}, approveNotFoundf("library target not found")
 	}
+	// A removed arr connection leaves the cache row as provenance, so the row is
+	// found; acting on it would mux against a library dubarr no longer reads
+	// (#511). The sentence names the repair instead of a generic conflict.
+	if !target.InstanceEnabled {
+		return 0, store.LibraryTarget{}, approveConflictf(store.RemovedArrTargetRefusal)
+	}
 	if target.MediaType != "movie" && target.MediaType != "episode" {
 		// Defensive: arr_library_cache.media_type is CHECKed to these two, so
 		// this only catches a corrupt row. It is not a series refusal.
@@ -1106,6 +1112,9 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 	}
 	if !targetFound {
 		return upgradePreview{}, "", approveNotFoundf("library target not found")
+	}
+	if !target.InstanceEnabled {
+		return upgradePreview{}, "", approveConflictf(store.RemovedArrTargetRefusal)
 	}
 	if target.MediaType != "movie" && target.MediaType != "episode" {
 		return upgradePreview{}, "", approveConflictf("the matched library row has a media type the queue cannot mux")

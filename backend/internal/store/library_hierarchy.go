@@ -565,10 +565,17 @@ const hierarchyMovieColumns = `
 	FROM arr_library_cache c
 	JOIN arr_instances i ON i.id = c.arr_instance_id`
 
+// hierarchyInstanceEnabled keeps a removed connection's rows out of every
+// hierarchy query (#511). It is an EXISTS clause rather than a join predicate
+// because the count subqueries deliberately drop the arr_instances join: the
+// page and its total must agree on which rows exist.
+const hierarchyInstanceEnabled = `EXISTS (SELECT 1 FROM arr_instances ie
+	WHERE ie.id = c.arr_instance_id AND ie.enabled = 1)`
+
 // hierarchyMovieWhere renders the movie filters. Every predicate is on the c
 // alias, so the count query can drop the instance join.
 func hierarchyMovieWhere(f HierarchyFilter) (string, []any) {
-	clauses := []string{"c.media_type = 'movie'"}
+	clauses := []string{"c.media_type = 'movie'", hierarchyInstanceEnabled}
 	var args []any
 	if f.InstanceID > 0 {
 		clauses = append(clauses, "c.arr_instance_id = ?")
@@ -665,7 +672,7 @@ func hierarchySeriesAggregate(f HierarchyFilter) string {
 // carries the same title, so a WHERE match is the same set as matching the
 // aggregate.
 func hierarchySeriesWhere(f HierarchyFilter) (string, []any) {
-	clauses := []string{"c.media_type = 'episode'", "c.series_id IS NOT NULL"}
+	clauses := []string{"c.media_type = 'episode'", "c.series_id IS NOT NULL", hierarchyInstanceEnabled}
 	var args []any
 	if f.InstanceID > 0 {
 		clauses = append(clauses, "c.arr_instance_id = ?")

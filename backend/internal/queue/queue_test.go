@@ -1352,6 +1352,49 @@ func TestApproveRejectsMissingTargetFile(t *testing.T) {
 	}
 }
 
+// TestApproveAndUpgradeRefuseARemovedConnectionsTarget pins #511 at the write
+// boundaries: a cache row whose arr connection was removed stays as provenance,
+// but approving it or previewing its upgrade is refused with the reconnect
+// sentence instead of starting a job against a library dubarr no longer reads.
+func TestApproveAndUpgradeRefuseARemovedConnectionsTarget(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "Removed [ArcA310].mkv", "eligible", `["en"]`)
+	if _, err := h.db.Exec(
+		`UPDATE arr_instances SET enabled = 0 WHERE type = 'radarr'`); err != nil {
+		t.Fatalf("disable arr instance: %v", err)
+	}
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("approve removed instance = %d, want 409, body %s", rec.Code, rec.Body.String())
+	}
+	if got := errorMessage(t, rec); got != store.RemovedArrTargetRefusal {
+		t.Errorf("approve body = %q, want %q", got, store.RemovedArrTargetRefusal)
+	}
+	if status := h.queueStatus(t, id); status != "pending_approval" {
+		t.Errorf("status = %q, want pending_approval (nothing written)", status)
+	}
+	var jobs int
+	if err := h.db.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count sync_mux_jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want 0", jobs)
+	}
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/queue/"+itoa(id)+"/upgrade?stream_index=1", nil)
+	got := httptest.NewRecorder()
+	h.mux.ServeHTTP(got, req)
+	if got.Code != http.StatusConflict {
+		t.Fatalf("upgrade preview removed instance = %d, want 409, body %s", got.Code, got.Body.String())
+	}
+	if body := errorMessage(t, got); body != store.RemovedArrTargetRefusal {
+		t.Errorf("upgrade preview body = %q, want %q", body, store.RemovedArrTargetRefusal)
+	}
+}
+
 func TestApproveRejectsTrackThatChanged(t *testing.T) {
 	h := newHarness(t)
 	h.probeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[

@@ -404,6 +404,12 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "library target not found")
 		return
 	}
+	// A removed arr connection leaves the cache row as provenance; starting a
+	// job against it would mux a library dubarr no longer reads (#511).
+	if !lib.InstanceEnabled {
+		writeError(w, http.StatusConflict, store.RemovedArrTargetRefusal)
+		return
+	}
 	if err := eligibilityError(lib, req.ForceIgnoreTagFilter); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return

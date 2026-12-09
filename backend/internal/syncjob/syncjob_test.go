@@ -212,6 +212,40 @@ func TestCreateJobEligibilityGate(t *testing.T) {
 	}
 }
 
+// TestCreateJobRefusesATargetFromARemovedConnection pins #511 at job creation:
+// a cache row whose arr connection was removed is still found (it is
+// provenance) but cannot start a job, and the refusal lands before any job row.
+func TestCreateJobRefusesATargetFromARemovedConnection(t *testing.T) {
+	f := newFixture(t)
+	mediaID := insertMedia(t, f.db)
+	dir := t.TempDir()
+	trackPath := filepath.Join(dir, "pl.mka")
+	if err := os.WriteFile(trackPath, []byte("wav"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trackID := insertTrack(t, f.db.DB, mediaID, "group-1", "pl", trackPath)
+	libID := insertLibrary(t, f.db.DB, filepath.Join(dir, "target.mkv"), "eligible", "eng")
+	if _, err := f.db.DB.Exec(`UPDATE arr_instances SET enabled = 0`); err != nil {
+		t.Fatalf("disable arr instance: %v", err)
+	}
+
+	rec := postJob(t, f.mux,
+		fmt.Sprintf(`{"vault_track_id":%d,"target_library_cache_id":%d}`, trackID, libID))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("create with removed instance = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), store.RemovedArrTargetRefusal) {
+		t.Fatalf("create body = %s, want %q", rec.Body, store.RemovedArrTargetRefusal)
+	}
+	var jobs int
+	if err := f.db.DB.QueryRow(`SELECT count(*) FROM sync_mux_jobs`).Scan(&jobs); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if jobs != 0 {
+		t.Errorf("sync_mux_jobs rows = %d, want 0", jobs)
+	}
+}
+
 // TestCreateJobRefusesReferenceVaultTrack is P4 at job creation: a
 // reference-only row is legal as a timing reference but never as a mux source.
 // The manual Studio path and every approval reuse reach creation here, so the

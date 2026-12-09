@@ -301,8 +301,11 @@ func TestLibraryRootsUnreachableKeepsRecordedTabs(t *testing.T) {
 		env.instance("radarr", "http://radarr.invalid", "radarr-roots-secret", false)
 
 		radarr := decodeRoots(t, env.rootsGet()).Instances[0]
-		if !radarr.Configured || radarr.Reachable || !strings.Contains(radarr.Error, "disabled") {
-			t.Fatalf("radarr = configured %v reachable %v error %q, want configured and disabled",
+		// A removed connection leaves a disabled row: it is not configured, the
+		// arr is never read with a key that may already be gone, and the roots
+		// the mirror remembers are served as stale (#511).
+		if radarr.Configured || radarr.Reachable || radarr.Error != "" {
+			t.Fatalf("radarr = configured %v reachable %v error %q, want unconfigured and quiet",
 				radarr.Configured, radarr.Reachable, radarr.Error)
 		}
 	})

@@ -354,6 +354,53 @@ func TestSyncSkipsDisabledInstancesAndMissingKeys(t *testing.T) {
 	}
 }
 
+// TestSyncReconcilesInstancesToTheConfiguredConnections pins #511's poller
+// duty: a kind absent from arr.connections is disabled at the start of the pass
+// (an in-flight pass must not leave a removed connection's library served), and
+// re-saving a connection lets the next pass re-enable its row. A configured but
+// operator-disabled kind is untouched by the reconcile.
+func TestSyncReconcilesInstancesToTheConfiguredConnections(t *testing.T) {
+	r := newRig(t)
+	ctx := r.context()
+	for _, row := range []struct {
+		kind    string
+		enabled bool
+	}{
+		{"radarr", false}, // disabled by an earlier delete, being reconnected
+		{"sonarr", true},  // left enabled by a connection since removed
+	} {
+		if _, err := r.store.DB.ExecContext(ctx,
+			`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4, enabled)
+			 VALUES (?, ?, 'http://old.invalid', x'00', '0000', ?)`,
+			displayName(row.kind), row.kind, row.enabled); err != nil {
+			t.Fatalf("insert %s instance: %v", row.kind, err)
+		}
+	}
+	srv := radarrServer(t)
+	r.configure(settings.ArrConnection{Kind: "radarr", BaseURL: srv.URL, Enabled: true})
+	r.key("radarr", "key-radarr")
+
+	if _, err := r.newPoller(time.Minute).Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	enabled := func(kind string) bool {
+		t.Helper()
+		var on bool
+		if err := r.store.DB.QueryRowContext(ctx,
+			`SELECT enabled FROM arr_instances WHERE type = ?`, kind).Scan(&on); err != nil {
+			t.Fatalf("read %s enabled: %v", kind, err)
+		}
+		return on
+	}
+	if !enabled("radarr") {
+		t.Error("radarr row stayed disabled after the connection was saved again")
+	}
+	if enabled("sonarr") {
+		t.Error("sonarr row stayed enabled although its connection was removed")
+	}
+}
+
 // panickingStore fails the cache write with a panic, like a driver bug would.
 type panickingStore struct {
 	LibraryStore
@@ -370,6 +417,8 @@ func (p *panickingStore) SaveArrInstance(ctx context.Context, row store.ArrInsta
 }
 
 func (p *panickingStore) TouchArrInstanceSync(ctx context.Context, id int64) error { return nil }
+
+func (p *panickingStore) DisableUnconfiguredArrInstances(context.Context, []string) error { return nil }
 
 func (p *panickingStore) RecordArrInstanceSyncFailure(ctx context.Context, id int64, cause string) error {
 	return nil

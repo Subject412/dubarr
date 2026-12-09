@@ -91,12 +91,47 @@ const CONFLICTED_PLAN = {
 /** A clean plan the server will not accept for apply: no plan_id was issued. */
 const NO_PLAN_ID = { ...CLEAN_PLAN, plan_id: undefined, expires_at: undefined }
 
-/** A valid plan whose impact is empty, so there is nothing to do. */
+/**
+ * A clean, already-organised vault. The server sends no plan_id when nothing
+ * would move, which is the real no-op shape (#518).
+ */
 const NOTHING_TO_DO = {
   ...CLEAN_PLAN,
+  plan_id: undefined,
+  expires_at: undefined,
   files: [],
   titles: [],
   impact: { ...CLEAN_PLAN.impact, renamed: 0, unchanged: 2, rewritten_paths: 0 },
+}
+
+/** A vanished file: reported, never counted unchanged, and no destination. */
+const MISSING_FILE_PLAN = {
+  ...CLEAN_PLAN,
+  plan_id: undefined,
+  expires_at: undefined,
+  files: [
+    {
+      track_id: 9,
+      media_id: 5,
+      source: '/vault/My Neighbour Totoro (1988)/My Neighbour Totoro (1988).pl.mka',
+      destination: '',
+      changed: false,
+      skip: true,
+      reason: 'missing_file',
+      conflict: null,
+    },
+  ],
+  titles: [],
+  impact: {
+    renamed: 0,
+    unchanged: 0,
+    skipped: 1,
+    missing: 1,
+    rewritten_paths: 0,
+    jobs_referencing_tracks: 0,
+    jobs_blocked: 0,
+    library_rows_affected: 0,
+  },
 }
 
 type Handlers = {
@@ -198,7 +233,7 @@ describe('vault organise preview and apply (#47)', () => {
     ).toBeDisabled()
   })
 
-  it('names nothing to do when the plan changes nothing', async () => {
+  it('names nothing to do when the plan changes nothing (#518)', async () => {
     const user = userEvent.setup()
     mockOrganise({ preview: () => jsonResponse(NOTHING_TO_DO) })
     renderWithProviders(<VaultPage />, { route: '/vault' })
@@ -206,6 +241,31 @@ describe('vault organise preview and apply (#47)', () => {
     const previewMenu = await openVaultMenu(user)
     await user.click(within(previewMenu).getByRole('menuitem', { name: 'Preview changes' }))
     await screen.findByText(/will move and/)
+    expect(
+      screen.getByText('Nothing would move or be rewritten, so there is nothing to apply.'),
+    ).toBeInTheDocument()
+    const menu = await openVaultMenu(user)
+    expect(
+      within(menu).getByRole('menuitem', { name: 'Apply changes (nothing to do)' }),
+    ).toBeDisabled()
+  })
+
+  it('reports a file missing from disk instead of unchanged (#512)', async () => {
+    const user = userEvent.setup()
+    mockOrganise({ preview: () => jsonResponse(MISSING_FILE_PLAN) })
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    await runPreview(user)
+    expect(screen.getByText('File missing')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'The archived file is missing from disk. Nothing can be moved; re-extract or replace the audio.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/1 file is missing from disk and cannot be moved/)).toBeInTheDocument()
+    // A missing file is never described as already matching the pattern.
+    expect(screen.queryByText('Already matches the pattern.')).toBeNull()
+
     const menu = await openVaultMenu(user)
     expect(
       within(menu).getByRole('menuitem', { name: 'Apply changes (nothing to do)' }),

@@ -293,6 +293,9 @@ type VaultTrackListing struct {
 	// Legacy marks a pre-0017 row with no set. The vault list shows it in a
 	// separate group; it is never a reference, reuse or upgrade target.
 	Legacy bool
+	// TrackRole is the stored role (migration 0019, ADR-0031). A legacy row
+	// reads archival; only an explicit reference marks a timing-only track.
+	TrackRole TrackRole
 }
 
 // ListVaultTracks returns every archived audio track, newest first, with the
@@ -324,7 +327,8 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 		            LIMIT 1), '') AS imdb_id,
 		       COALESCE(t.set_id, 0),
 		       COALESCE(vs.group_uuid, ''), COALESCE(vs.state, ''),
-		       COALESCE(vs.donor_label, '')
+		       COALESCE(vs.donor_label, ''),
+		       COALESCE(t.track_role, 'archival')
 		  FROM audio_tracks t
 		  JOIN vault_media m ON m.id = t.vault_media_id
 		  LEFT JOIN vault_sets vs ON vs.id = t.set_id
@@ -357,7 +361,8 @@ func (s *Store) ListVaultTracks(ctx context.Context) ([]VaultTrackListing, error
 			&l.SourceReleaseName, &l.CreatedAt,
 			&l.ArrTargetPath, &l.ArrMediaFolderPath, &l.EpisodeTitle,
 			&l.TMDBID, &l.TVDBID, &l.IMDBID, &l.SetID,
-			&l.SetGroupUUID, &l.SetState, &l.SetDonorLabel); err != nil {
+			&l.SetGroupUUID, &l.SetState, &l.SetDonorLabel,
+			&l.TrackRole); err != nil {
 			return nil, fmt.Errorf("store: scan vault track: %w", err)
 		}
 		l.Legacy = l.SetID == 0

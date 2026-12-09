@@ -17,6 +17,7 @@ function track(overrides: Partial<VaultItem> = {}): VaultItem {
     episode_number: null,
     filename: 'Shrek.2001.pl.mka',
     file_size: 1024,
+    missing: false,
     sha256: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
     language: 'pl',
     variant: 'dubbing',
@@ -33,6 +34,7 @@ function track(overrides: Partial<VaultItem> = {}): VaultItem {
     set_id: null,
     set_state: '',
     set_donor: '',
+    track_role: 'archival',
     ...overrides,
   }
 }
@@ -52,6 +54,8 @@ function member(overrides: Partial<VaultSetMemberItem> = {}): VaultSetMemberItem
     source_release_name: 'Shrek.2001.PL.DUB.mkv',
     path: 'Shrek (2001)/Shrek.2001.pl.mka',
     sha256: 'deadbeef',
+    missing: false,
+    track_role: 'archival',
     ...overrides,
   }
 }
@@ -106,7 +110,14 @@ const SETS: VaultSetItem[] = [
 ]
 
 function vaultFetch(
-  overrides: { sets?: unknown; anomalies?: unknown; setsStatus?: number; anomaliesStatus?: number } = {},
+  overrides: {
+    items?: VaultItem[]
+    missing?: number
+    sets?: unknown
+    anomalies?: unknown
+    setsStatus?: number
+    anomaliesStatus?: number
+  } = {},
 ) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
@@ -127,7 +138,8 @@ function vaultFetch(
     }
     if (url.endsWith('/api/vault') && isMethod(init, 'GET')) {
       return jsonResponse({
-        items: ITEMS,
+        items: overrides.items ?? ITEMS,
+        missing: overrides.missing ?? 0,
         needs_organise: 0,
         no_arr_target: 0,
         outside_media_roots: 0,
@@ -263,6 +275,44 @@ describe('the vault page grouped by set', () => {
     expect(within(report).queryByRole('button')).toBeNull()
     expect(fetchMock.mock.calls.some(([, init]) => isMethod(init as RequestInit, 'POST'))).toBe(
       false,
+    )
+  })
+
+  it('marks a missing file on its row, set header and the report', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vaultFetch({
+        items: ITEMS.map((item) => (item.id === 1 ? { ...item, missing: true } : item)),
+        missing: 1,
+        anomalies: {
+          conflicts: [],
+          mixed_sets: [],
+          missing: [member({ id: 1 })],
+        },
+      }),
+    )
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const folder = await screen.findByTestId('vault-group-Shrek (2001)')
+    await user.click(within(folder).getByRole('button'))
+
+    const primary = within(folder).getByTestId('vault-set-Shrek (2001)::5')
+    expect(within(primary).getByText('1 missing')).toBeInTheDocument()
+    const other = within(folder).getByTestId('vault-set-Shrek (2001)::6')
+    expect(within(other).queryByText(/missing/)).toBeNull()
+
+    const lost = within(folder).getByTestId('vault-item-1')
+    expect(within(lost).getByTitle('The archived file is missing from disk.')).toHaveTextContent(
+      'File missing',
+    )
+    expect(within(within(folder).getByTestId('vault-item-2')).queryByText('File missing')).toBeNull()
+
+    const report = await screen.findByTestId('vault-set-anomalies')
+    expect(within(report).getByText('Missing files (1)')).toBeInTheDocument()
+    expect(within(report).getByText('Shrek (2001)/Shrek.2001.pl.mka')).toBeInTheDocument()
+    expect(screen.getByTestId('vault-location-summary')).toHaveTextContent(
+      '1 track is missing from disk and cannot be muxed.',
     )
   })
 

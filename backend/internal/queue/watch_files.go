@@ -45,8 +45,12 @@ type WatchFileTrack struct {
 	Wanted            bool   `json:"wanted"`
 	Mux               bool   `json:"mux"`
 	ReuseVaultTrackID int64  `json:"reuse_vault_track_id"`
-	TargetHas         bool   `json:"target_has"`
-	VaultHas          bool   `json:"vault_has"`
+	// ReuseVaultFileMissing reports that the reused vault track's file is gone
+	// from disk, so the reuse can only end in a refused approval. Approve
+	// refuses the same file; the flag lets the page say so first (#512).
+	ReuseVaultFileMissing bool `json:"reuse_vault_file_missing"`
+	TargetHas             bool `json:"target_has"`
+	VaultHas              bool `json:"vault_has"`
 	// Reason is the closed donor.Reason vocabulary; the UI labels it and never
 	// has to invent a sentence from track data.
 	Reason string `json:"reason"`
@@ -243,6 +247,10 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not read the vault tracks")
 		return
 	}
+	// One batched stat for the whole page: the vault read above already names
+	// every track a donor would reuse, so each distinct id is checked once and
+	// the per-track flag is set from the result (#512).
+	reuseMissing := s.missingReuseVaultFiles(r.Context(), vault)
 
 	items := make([]WatchFileItem, 0, len(files))
 	listed := make(map[string]struct{}, len(files))
@@ -262,7 +270,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: file.ModTime.UTC().Format(time.RFC3339),
 		}
 		if recorded {
-			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID], avail)
+			item.Candidate = s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], reuseMissing, assignments[row.ID], avail)
 		}
 		items = append(items, item)
 	}
@@ -284,7 +292,7 @@ func (s *Service) handleWatchFiles(w http.ResponseWriter, r *http.Request) {
 			Filename:   row.Filename,
 			FileSize:   row.FileSize,
 			ModifiedAt: store.FormatTimestampRFC3339(row.UpdatedAt),
-			Candidate:  s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], assignments[row.ID], avail),
+			Candidate:  s.watchFileCandidate(r.Context(), row, policy, vault[row.MatchedLibraryCacheID], reuseMissing, assignments[row.ID], avail),
 		})
 	}
 	resp.Items = items
@@ -431,8 +439,9 @@ type donorView struct {
 // watchFileCandidate projects one queue row onto the listing shape. assigned is
 // the operator's stream->language request for this row (empty when none was
 // sent); it only changes the rendered decision. arr is the diagnosis the
-// listing took once for the whole page.
-func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, assigned map[int]string, arr arrAvailability) *WatchFileCandidate {
+// listing took once for the whole page. reuseMissing is the page's one batched
+// stat of the vault tracks a donor could reuse, keyed by track id.
+func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, reuseMissing map[int64]bool, assigned map[int]string, arr arrAvailability) *WatchFileCandidate {
 	view := s.donorStateForAssigned(ctx, row, policy, vault, assigned, arr)
 	candidate := &WatchFileCandidate{
 		ID:                   row.ID,
@@ -470,6 +479,11 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 	if view.State == donor.StateNotIdentified {
 		candidate.ArrStatus = string(view.Arr.Readiness)
 		candidate.ArrKind = view.Arr.kind()
+	}
+	for i := range candidate.Tracks {
+		if id := candidate.Tracks[i].ReuseVaultTrackID; id > 0 {
+			candidate.Tracks[i].ReuseVaultFileMissing = reuseMissing[id]
+		}
 	}
 	return candidate
 }

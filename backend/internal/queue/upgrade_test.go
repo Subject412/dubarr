@@ -1118,6 +1118,77 @@ func TestUpgradePreviewListsTheWholeSet(t *testing.T) {
 	}
 }
 
+// TestUpgradePreviewAllowsAMissingClickedMember pins #512's restore path: when
+// the clicked member's bytes are already gone and the donor supplies that member,
+// the preview still opens, marks it missing, and the apply records the
+// replacement instead of refusing it.
+func TestUpgradePreviewAllowsAMissingClickedMember(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	_, ids := u.seedVaultSet(t, "restore", "pl")
+	gone := filepath.Join(u.vaultDir, "movies", "Minions.restore.pl.mka")
+	if err := os.Remove(gone); err != nil {
+		t.Fatalf("remove the archived file: %v", err)
+	}
+
+	preview := u.preview(t, id, "1")
+	if preview.Set == nil {
+		t.Fatal("preview.Set = nil, want the clicked member's set")
+	}
+	if len(preview.Set.Members) != 1 || preview.Set.Members[0].TrackID != ids["pl"] {
+		t.Fatalf("members = %+v, want the single pl member", preview.Set.Members)
+	}
+	if !preview.Set.Members[0].Missing {
+		t.Error("members[0].missing = false, want the gone file marked")
+	}
+	if preview.Set.Members[0].Size != 0 {
+		t.Errorf("members[0].size = %d, want 0 for an absent file", preview.Set.Members[0].Size)
+	}
+	if !preview.Set.Complete || len(preview.Set.Missing) != 0 {
+		t.Errorf("complete/missing = %v/%+v, want the donor to supply every member",
+			preview.Set.Complete, preview.Set.Missing)
+	}
+	if len(preview.Set.Proposed) == 0 || preview.Set.Proposed[0].ReplaceTrackID != ids["pl"] {
+		t.Errorf("proposed = %+v, want the clicked pl member replaced", preview.Set.Proposed)
+	}
+
+	rec := u.postJSON(t, "/api/queue/"+itoa(id)+"/upgrade", upgradeBody(preview))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply = %d, body %s, want 200", rec.Code, rec.Body.String())
+	}
+	status, selection := u.statusOf(t, id)
+	if status != "extracting" || len(selection) == 0 || selection[0].ReplaceVaultTrackID != ids["pl"] {
+		t.Errorf("status/selection = %q/%+v, want extracting with the pl replacement", status, selection)
+	}
+}
+
+// TestUpgradePreviewRefusesANonClickedMissingMember keeps the named refusal for
+// a member the donor also supplies: retiring or replacing a sibling whose bytes
+// are gone is not this phase's write.
+func TestUpgradePreviewRefusesANonClickedMissingMember(t *testing.T) {
+	u := newUpgradeFixture(t)
+	id := u.seedCandidate(t, "Minions and Monsters (2026).mkv", "eligible", `["en"]`)
+	u.seedVaultSet(t, "broken", "pl", "en")
+	gone := filepath.Join(u.vaultDir, "movies", "Minions.broken.en.mka")
+	if err := os.Remove(gone); err != nil {
+		t.Fatalf("remove the archived file: %v", err)
+	}
+
+	rec := u.request(http.MethodGet, "/api/queue/"+itoa(id)+"/upgrade?stream_index=1")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("preview = %d, body %s, want 409", rec.Code, rec.Body.String())
+	}
+	if msg := errorMessage(t, rec); !strings.Contains(msg, "en/standard") || !strings.Contains(msg, "missing") {
+		t.Errorf("error = %q, want it to name en/standard as missing", msg)
+	}
+	if status, selection := u.statusOf(t, id); status != "pending_approval" || len(selection) != 0 {
+		t.Errorf("after refusal: status=%q selection=%+v, want pending_approval and none", status, selection)
+	}
+	if _, err := os.Stat(gone); err == nil {
+		t.Error("the refusal recreated the missing member's file")
+	}
+}
+
 // TestUpgradePartialSetNamesTheMissingAndRetiresOnApproval pins the operator's
 // only two choices for a partial donor: a 409 naming the missing member, or an
 // explicit retire_missing that records the set and the retirement intent.

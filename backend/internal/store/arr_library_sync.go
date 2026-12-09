@@ -178,6 +178,39 @@ func (s *Store) SaveArrInstance(ctx context.Context, row ArrInstanceSyncRow) (in
 	return row.ID, nil
 }
 
+// DisableArrInstance marks the arr_instances row for one kind disabled. It is
+// idempotent and needs no API key: a delete must not require the key it is
+// about to drop. The row (and its arr_library_cache rows) stay as provenance;
+// only the library reads and the poller treat the instance as gone (#511).
+func (s *Store) DisableArrInstance(ctx context.Context, kind string) error {
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_instances SET enabled = 0 WHERE type = ?`, kind); err != nil {
+		return fmt.Errorf("store: disable arr instance %q: %w", kind, err)
+	}
+	return nil
+}
+
+// DisableUnconfiguredArrInstances disables every instance whose kind is absent
+// from kinds. The poller owns `enabled` for a configured kind, so this is the
+// maintenance write that closes the race where an in-flight pass re-enables a
+// row just after its connection was deleted. An empty kinds disables every row:
+// with no arr.connections entry there is no configured instance. Rows are never
+// deleted — they are the vault's provenance.
+func (s *Store) DisableUnconfiguredArrInstances(ctx context.Context, kinds []string) error {
+	query := `UPDATE arr_instances SET enabled = 0`
+	args := make([]any, 0, len(kinds))
+	if len(kinds) > 0 {
+		query += ` WHERE type NOT IN (` + placeholders(len(kinds)) + `)`
+		for _, kind := range kinds {
+			args = append(args, kind)
+		}
+	}
+	if _, err := s.DB.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("store: disable unconfigured arr instances: %w", err)
+	}
+	return nil
+}
+
 // SyncHealthCauseLimit caps how much of a failure cause is stored in
 // arr_instances.last_sync_error. A pathological error (a dumped response body,
 // a stack trace) must not bloat the row or the Library payload.

@@ -472,6 +472,12 @@ func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandida
 	if !targetFound {
 		return 0, store.LibraryTarget{}, approveNotFoundf("library target not found")
 	}
+	// A removed arr connection leaves the cache row as provenance, so the row is
+	// found; acting on it would mux against a library dubarr no longer reads
+	// (#511). The sentence names the repair instead of a generic conflict.
+	if !target.InstanceEnabled {
+		return 0, store.LibraryTarget{}, approveConflictf(store.RemovedArrTargetRefusal)
+	}
 	if target.MediaType != "movie" && target.MediaType != "episode" {
 		// Defensive: arr_library_cache.media_type is CHECKed to these two, so
 		// this only catches a corrupt row. It is not a series refusal.
@@ -642,6 +648,37 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 	}
 	if len(selection) == 0 {
 		return approveConflictf("select at least one donor track")
+	}
+
+	// A reuse needs the bytes it names. The vault row still maps the language, so
+	// the decision stays "reuse" — silently dropping it would make approval
+	// archive a new member and collide on the one-member-per-key set — but a file
+	// that is gone refuses the whole approval before any status write. The row
+	// stays pending_approval, so the whole-set Replace route can still repair it
+	// (#512). Auto-accept inherits the refusal: it calls this same core.
+	reuse := 0
+	for _, track := range selection {
+		if track.ReuseVaultTrackID > 0 {
+			reuse++
+		}
+	}
+	if reuse > 0 {
+		vaultDir, err := s.storageVaultDir(ctx)
+		if err != nil {
+			return err
+		}
+		for _, track := range selection {
+			if track.ReuseVaultTrackID <= 0 {
+				continue
+			}
+			stored, missing, err := s.vaultFileMissing(ctx, vaultDir, track.ReuseVaultTrackID)
+			if err != nil {
+				return err
+			}
+			if missing {
+				return vaultFileMissingRefusal(track.LangISO2, stored)
+			}
+		}
 	}
 
 	// The vault member key is the language a selection extracts. A language
@@ -974,7 +1011,9 @@ type upgradeAffectedTarget struct {
 const donorTrackVariant = "standard"
 
 // upgradeSetMember is one current member of the Vault Set the operator is
-// replacing: the row identity and digest every apply must still find.
+// replacing: the row identity and digest every apply must still find. Missing
+// reports a file that is gone from disk; it is a member fact, not the donor's
+// supply verdict (Set.Complete).
 type upgradeSetMember struct {
 	TrackID      int64  `json:"track_id"`
 	Language     string `json:"language"`
@@ -986,6 +1025,7 @@ type upgradeSetMember struct {
 	ChannelCount int    `json:"channel_count"`
 	BitrateBPS   int    `json:"bitrate_bps"`
 	Size         int64  `json:"size"`
+	Missing      bool   `json:"missing"`
 }
 
 // upgradeProposedTrack is one donor stream the upgrade would write into the new
@@ -1224,7 +1264,8 @@ func guardUpgradeInFlight(inFlight map[string]int64, id int64, proposed []upgrad
 // that left pending_approval, a multi-episode donor, a media type the queue
 // cannot mux, no matched target, a missing target file, an absent, untagged,
 // commentary, duplicate-language or policy-refused donor stream, no vault track
-// for the language, and a vault file that is no longer on disk.
+// for the language, and a vault file that is no longer on disk unless it is the
+// clicked member the donor restores over its absent path (#512).
 func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex int, languageOverride string) (upgradePreview, string, error) {
 	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
@@ -1405,15 +1446,25 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 
 	membersByKey := make(map[string]store.VaultTrackRecord, len(members))
 	memberSize := make(map[int64]int64, len(members))
+	memberMissing := make(map[int64]bool, len(members))
 	setMembers := make([]upgradeSetMember, 0, len(members))
 	for _, member := range members {
-		info, statErr := os.Stat(resolveVaultTrackPath(vaultDir, member.FilePath))
-		if statErr != nil || !info.Mode().IsRegular() {
-			return upgradePreview{}, "", approveConflictf(
-				"the vault file for %s/%s is missing; refresh the vault", member.LangISO2, member.Variant)
+		// Lstat, so a symlink here reads as missing exactly like the listing
+		// and Organise: the stored path must be the archived track itself.
+		info, statErr := os.Lstat(resolveVaultTrackPath(vaultDir, member.FilePath))
+		missing := statErr != nil || !info.Mode().IsRegular()
+		size := int64(0)
+		if !missing {
+			size = info.Size()
 		}
+		// A missing member is not refused here: the clicked member may be the
+		// one the donor restores over its absent path (#512). The check after
+		// the proposals names any member that is not that one.
 		membersByKey[vaultMemberKey(member.LangISO2, member.Variant)] = member
-		memberSize[member.ID] = info.Size()
+		memberSize[member.ID] = size
+		if missing {
+			memberMissing[member.ID] = true
+		}
 		setMembers = append(setMembers, upgradeSetMember{
 			TrackID:      member.ID,
 			Language:     member.LangISO2,
@@ -1424,7 +1475,8 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 			Channels:     member.Channels,
 			ChannelCount: member.ChannelCount,
 			BitrateBPS:   member.BitrateBPS,
-			Size:         info.Size(),
+			Size:         size,
+			Missing:      missing,
 		})
 	}
 
@@ -1492,6 +1544,22 @@ func (s *Service) upgradePreviewFor(ctx context.Context, id int64, streamIndex i
 			continue
 		}
 		add(d, 0)
+	}
+
+	// Only the clicked member the donor supplies may be missing: its new bytes
+	// are written over an absent path, with no Trash move. Any other missing
+	// member would still need its bytes to be retired or replaced, so it keeps
+	// the named refusal the preview gave before #512.
+	if len(memberMissing) > 0 {
+		tolerated := len(memberMissing) == 1 && memberMissing[old.ID] && replaced[old.ID]
+		if !tolerated {
+			for _, member := range setMembers {
+				if member.Missing {
+					return upgradePreview{}, "", approveConflictf(
+						"the vault file for %s/%s is missing; refresh the vault", member.Language, member.Variant)
+				}
+			}
+		}
 	}
 
 	// One mux slot, the same shared rule approve uses: the first proposed track

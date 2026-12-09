@@ -472,6 +472,66 @@ func TestLibraryTargetByID(t *testing.T) {
 	}
 }
 
+// TestDisabledInstanceIsNotASearchOrMatchTarget pins #511 across the manual and
+// automatic matching reads: once the instance behind a cache row is disabled,
+// the row is not offered by the manual search, not a candidate for automatic
+// matching, and its LibraryTarget says so instead of silently disappearing.
+func TestDisabledInstanceIsNotASearchOrMatchTarget(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	id := libraryFixture(t, s, ctx, "Kraina Lodu")[0]
+
+	if hits, err := s.ListLibrarySearch(ctx, "Kraina", false); err != nil || len(hits) != 1 {
+		t.Fatalf("search before disable = %d hits, err %v, want 1", len(hits), err)
+	}
+	if pool, err := s.IdentifyCandidatePool(ctx, 1, "movie", "Kraina"); err != nil || len(pool) != 1 {
+		t.Fatalf("candidate pool before disable = %d, err %v, want 1", len(pool), err)
+	}
+	if matches, err := s.ExactLibraryMatches(ctx, 1, "movie", "Kraina Lodu", 2000, 0, 0); err != nil || len(matches) != 1 {
+		t.Fatalf("exact matches before disable = %d, err %v, want 1", len(matches), err)
+	}
+
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_instances SET enabled = 0 WHERE type = 'radarr'`); err != nil {
+		t.Fatalf("disable instance: %v", err)
+	}
+
+	if hits, err := s.ListLibrarySearch(ctx, "Kraina", false); err != nil || len(hits) != 0 {
+		t.Fatalf("search after disable = %d hits, err %v, want 0", len(hits), err)
+	}
+	if pool, err := s.IdentifyCandidatePool(ctx, 1, "movie", "Kraina"); err != nil || len(pool) != 0 {
+		t.Fatalf("candidate pool after disable = %d, err %v, want 0", len(pool), err)
+	}
+	if matches, err := s.ExactLibraryMatches(ctx, 1, "movie", "Kraina Lodu", 2000, 0, 0); err != nil || len(matches) != 0 {
+		t.Fatalf("exact matches after disable = %d, err %v, want 0", len(matches), err)
+	}
+	if matches, err := s.MatchesByExternalID(ctx, 1, "movie", LibraryExternalID{TmdbID: 2000}); err != nil || len(matches) != 0 {
+		t.Fatalf("external id matches after disable = %d, err %v, want 0", len(matches), err)
+	}
+
+	// The row is still found — the caller decides how to refuse — but it says
+	// the instance is no longer enabled.
+	target, found, err := s.LibraryTargetByID(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("LibraryTargetByID after disable = (found=%v, err=%v), want the row", found, err)
+	}
+	if target.InstanceEnabled {
+		t.Error("LibraryTarget.InstanceEnabled = true, want false for a removed connection")
+	}
+
+	jobTarget, found, err := s.LibraryCacheJobTargetByID(ctx, id)
+	if err != nil || !found {
+		t.Fatalf("LibraryCacheJobTargetByID after disable = (found=%v, err=%v), want the row", found, err)
+	}
+	if jobTarget.InstanceEnabled {
+		t.Error("LibraryCacheJobTarget.InstanceEnabled = true, want false for a removed connection")
+	}
+}
+
 func TestSetImportCandidateApprovalRecordsMatch(t *testing.T) {
 	s, ctx, ids := extractionFixture(t, map[string]string{"/w/candidate.mkv": "pending_approval"})
 	id := ids["/w/candidate.mkv"]

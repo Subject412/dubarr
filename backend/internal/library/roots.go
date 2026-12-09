@@ -56,8 +56,9 @@ type LibraryRootsResponse struct {
 	Instances []instanceRoots `json:"instances"`
 }
 
-// instanceRoots is one kind's answer. Configured means an arr_instances row of
-// that kind exists; Reachable means RootFolders answered, and Error is the
+// instanceRoots is one kind's answer. Configured means an enabled
+// arr_instances row of that kind exists (a removed connection's disabled row
+// does not count, #511); Reachable means RootFolders answered, and Error is the
 // scrubbed cause when it did not. Roots is never null.
 type instanceRoots struct {
 	Kind       string      `json:"kind"`
@@ -130,6 +131,13 @@ func (s *Service) kindRoots(ctx context.Context, kind, productName, mediaType st
 	}
 	if !configured {
 		// Nothing to read: the mirror's roots still name the tabs, all stale.
+		out.Roots = staleRootEntries(cachePaths, titles)
+		return out, nil
+	}
+	if !instance.Enabled {
+		// A removed connection leaves the row disabled (#511). It is not
+		// configured, and the arr must not be read with a key that the delete
+		// already dropped; the recorded roots stay as stale tabs.
 		out.Roots = staleRootEntries(cachePaths, titles)
 		return out, nil
 	}

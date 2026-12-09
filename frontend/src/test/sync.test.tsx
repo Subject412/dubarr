@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
@@ -195,6 +195,57 @@ describe('sync studio', () => {
         start: true,
       })
     })
+  })
+
+  // #520: a reference track is shown so the role is discoverable, but it is
+  // never a mux source: the option is disabled and a stale selection cannot
+  // submit.
+  it('marks a reference vault track as not selectable and never submits it', async () => {
+    const user = userEvent.setup()
+    const archival = { ...vaultItems[0], track_role: 'archival' as const }
+    const reference = {
+      ...vaultItems[0],
+      id: 12,
+      title: 'Shrek reference',
+      track_role: 'reference' as const,
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/vault')) return jsonResponse({ items: [archival, reference] })
+      if (url.includes('/api/imports/search-library')) return jsonResponse({ items: libraryItems })
+      if (isJobListRequest(url) && isMethod(init, 'POST')) {
+        return jsonResponse(makeJob({ id: 9, status: 'queued', report: undefined }), 201)
+      }
+      if (isJobListRequest(url)) return jsonResponse({ items: [] })
+      return jsonResponse({ error: 'unexpected' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    const select = await screen.findByLabelText('Vault track')
+    const referenceOption = await within(select).findByRole('option', {
+      name: /#12 .*reference only — not a mux source/,
+    })
+    expect(referenceOption).toBeDisabled()
+    expect(within(select).getByRole('option', { name: /#11/ })).toBeEnabled()
+
+    // An archival track stays executable end to end.
+    await user.selectOptions(select, '11')
+    await user.type(screen.getByLabelText('Library target search'), 'Shrek')
+    await user.click(await screen.findByTestId('library-result-7'))
+    expect(screen.getByTestId('sync-execute')).toBeEnabled()
+
+    // A stale reference selection (a disabled option cannot be picked by hand,
+    // but a state can go stale) keeps Execute disabled and submits nothing.
+    fireEvent.change(select, { target: { value: '12' } })
+    const execute = screen.getByTestId('sync-execute')
+    expect(execute).toBeDisabled()
+    await user.click(execute)
+    expect(
+      fetchMock.mock.calls.some(
+        ([input, init]) => isJobListRequest(String(input)) && isMethod(init, 'POST'),
+      ),
+    ).toBe(false)
   })
 
   // #498: a vault track and a library target from different titles must not

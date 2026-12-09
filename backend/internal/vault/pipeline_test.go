@@ -1072,6 +1072,110 @@ func TestWriteReplacementMovesOldFileToTrashAndUpdatesRow(t *testing.T) {
 	assertNoTemps(t, h.vault)
 }
 
+// TestWriteReplacementSucceedsWhenTheOldFileIsAlreadyGone is #512's restore
+// path: the row still describes audio whose bytes are gone, so there is nothing
+// to move to the Trash and nothing to digest-check. The new bytes must still be
+// published atomically and the audit must say the old file was missing.
+func TestWriteReplacementSucceedsWhenTheOldFileIsAlreadyGone(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes that are already gone"))
+	if err := os.Remove(old.Path); err != nil {
+		t.Fatalf("remove the old file: %v", err)
+	}
+
+	newContent := []byte("replacement audio restored from a better donor")
+	staged := h.stage(2, "new-donor.pl.1.mka", newContent)
+	req := h.replacementRequest(staged, old.ID)
+	req.Codec = "eac3"
+	req.Channels = "2.0"
+	req.ChannelCount = 2
+	req.BitrateBPS = 1536000
+
+	entry, err := h.writer.Write(h.ctx, req)
+	if err != nil {
+		t.Fatalf("Write replacement with a missing old file: %v", err)
+	}
+	wantSum := sha256.Sum256(newContent)
+	wantSHA := hex.EncodeToString(wantSum[:])
+	if entry.ID != old.ID || entry.Path != old.Path || entry.SHA256 != wantSHA {
+		t.Errorf("entry = (%d, %q, %q), want (%d, %q, %q)",
+			entry.ID, entry.Path, entry.SHA256, old.ID, old.Path, wantSHA)
+	}
+
+	got, err := os.ReadFile(old.Path)
+	if err != nil || !bytes.Equal(got, newContent) {
+		t.Fatalf("final file = %q (err %v), want the new bytes", got, err)
+	}
+	if info, err := os.Stat(old.Path); err != nil || info.Mode().Perm() != 0o444 {
+		t.Errorf("final mode = %v (err %v), want 0444", info, err)
+	}
+
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "completed" || audit.TrackID != old.ID {
+		t.Errorf("audit row = %+v, want completed for the kept track", audit)
+	}
+	if audit.OldSHA256 != old.SHA256 || audit.NewSHA256 != wantSHA {
+		t.Errorf("audit digests = (%q, %q), want (%q, %q)",
+			audit.OldSHA256, audit.NewSHA256, old.SHA256, wantSHA)
+	}
+	var detail store.VaultReplacementDetail
+	if err := json.Unmarshal([]byte(audit.Detail), &detail); err != nil {
+		t.Fatalf("decode audit detail %q: %v", audit.Detail, err)
+	}
+	if !detail.OldFileMissing {
+		t.Error("audit detail does not record old_file_missing")
+	}
+	// No trash link is claimed or created for bytes that never existed.
+	if _, err := os.Lstat(filepath.Join(h.vault, filepath.FromSlash(audit.TrashPath))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a trash entry exists for a file that was already gone: %v", err)
+	}
+
+	track, found, err := h.db.VaultTrackByID(h.ctx, old.ID)
+	if err != nil || !found || track.SHA256 != wantSHA || track.Codec != "eac3" {
+		t.Errorf("track after restore = %+v (found %v, err %v), want the new digest", track, found, err)
+	}
+	if _, err := os.Stat(staged); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("staged file still present after the restore: %v", err)
+	}
+	assertNoTemps(t, h.vault)
+}
+
+// TestWriteReplacementMissingOldFileRenameFailureRollsBack pins the crash
+// window: with no old bytes to restore, a failed swap is a clean rollback, not
+// an operator problem.
+func TestWriteReplacementMissingOldFileRenameFailureRollsBack(t *testing.T) {
+	h := newHarness(t)
+	old := h.archiveOldTrack(t, []byte("old bytes that are already gone"))
+	if err := os.Remove(old.Path); err != nil {
+		t.Fatalf("remove the old file: %v", err)
+	}
+
+	staged := h.stage(2, "new-donor.pl.1.mka", []byte("new bytes that never land"))
+	h.writer.renameFile = func(_, _ string) error { return errors.New("injected rename failure") }
+
+	entry, err := h.writer.Write(h.ctx, h.replacementRequest(staged, old.ID))
+	if entry != nil || err == nil || !strings.Contains(err.Error(), "injected rename failure") {
+		t.Fatalf("Write = (%+v, %v), want the injected rename failure", entry, err)
+	}
+	audit := h.onlyReplacementAudit(t)
+	if audit.Status != "rolled_back" || audit.FinishedAt == "" {
+		t.Errorf("audit row = %+v, want rolled_back with finished_at", audit)
+	}
+	if !strings.Contains(audit.Detail, "already missing") {
+		t.Errorf("rollback detail = %q, want it to say the previous file was already missing", audit.Detail)
+	}
+	if _, err := os.Lstat(old.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a failed restore created a destination: %v", err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged file removed by the failed restore: %v", err)
+	}
+	if track, _, err := h.db.VaultTrackByID(h.ctx, old.ID); err != nil || track.SHA256 != old.SHA256 {
+		t.Errorf("track changed by the failed restore: %+v (err %v)", track, err)
+	}
+	assertNoTemps(t, h.vault)
+}
+
 func TestWriteReplacementRefusesIdentityMismatch(t *testing.T) {
 	h := newHarness(t)
 	oldContent := []byte("identity guard payload")

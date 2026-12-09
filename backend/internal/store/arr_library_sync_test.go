@@ -323,6 +323,71 @@ func TestArrInstanceByKindAndSave(t *testing.T) {
 	}
 }
 
+// TestDisableArrInstanceAndUnconfigured pins the two maintenance writes: one
+// disables a single kind idempotently, the other disables every kind absent
+// from the configured set (and everything when that set is empty). Rows are
+// kept, never deleted.
+func TestDisableArrInstanceAndUnconfigured(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	for _, kind := range []string{"radarr", "sonarr"} {
+		if _, err := s.DB.ExecContext(ctx,
+			`INSERT INTO arr_instances (name, type, base_url, api_key_enc, api_key_last4)
+			 VALUES (?, ?, 'http://x.invalid', x'00', '0000')`, kind, kind); err != nil {
+			t.Fatalf("insert %s: %v", kind, err)
+		}
+	}
+	enabled := func(kind string) bool {
+		var on bool
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT enabled FROM arr_instances WHERE type = ?`, kind).Scan(&on); err != nil {
+			t.Fatalf("read %s enabled: %v", kind, err)
+		}
+		return on
+	}
+
+	if err := s.DisableArrInstance(ctx, "radarr"); err != nil {
+		t.Fatalf("DisableArrInstance: %v", err)
+	}
+	if err := s.DisableArrInstance(ctx, "radarr"); err != nil {
+		t.Fatalf("DisableArrInstance (idempotent): %v", err)
+	}
+	if enabled("radarr") {
+		t.Error("radarr stayed enabled")
+	}
+	if !enabled("sonarr") {
+		t.Error("sonarr was disabled by a single-kind write")
+	}
+
+	// Only sonarr is configured: radarr stays disabled, sonarr is left alone.
+	if err := s.DisableUnconfiguredArrInstances(ctx, []string{"sonarr"}); err != nil {
+		t.Fatalf("DisableUnconfiguredArrInstances: %v", err)
+	}
+	if enabled("radarr") || !enabled("sonarr") {
+		t.Fatalf("after sonarr-only reconcile = radarr %v / sonarr %v, want false/true",
+			enabled("radarr"), enabled("sonarr"))
+	}
+
+	// An empty configured set disables every row.
+	if err := s.DisableUnconfiguredArrInstances(ctx, nil); err != nil {
+		t.Fatalf("DisableUnconfiguredArrInstances (empty): %v", err)
+	}
+	if enabled("radarr") || enabled("sonarr") {
+		t.Error("an empty configured set must disable every instance row")
+	}
+	var rows int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM arr_instances`).Scan(&rows); err != nil {
+		t.Fatalf("count instances: %v", err)
+	}
+	if rows != 2 {
+		t.Errorf("arr_instances rows = %d, want 2 (disabled, never deleted)", rows)
+	}
+}
+
 func TestSyncLibraryCacheRejectsUnknownMediaType(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {

@@ -1253,6 +1253,9 @@ type LibraryCacheJobTarget struct {
 	AudioLanguages       []string
 	ArrTagLabels         []string
 	RootFolderPath       string
+	// InstanceEnabled is false when the arr connection behind the row was
+	// removed (#511). The target is still found; job creation refuses it.
+	InstanceEnabled bool
 }
 
 // LibraryCacheJobTargetByID reads the sync-relevant columns of one
@@ -1271,9 +1274,11 @@ func (s *Store) LibraryCacheJobTargetByID(ctx context.Context, id int64) (Librar
 		SELECT id, target_file_path, eligibility_status, matches_target_tags,
 		       original_language_iso2, media_type,
 		       COALESCE(arr_tag_labels_json, '[]'), COALESCE(root_folder_path, ''),
+		       `+libraryInstanceEnabledSQL+`,
 		       COALESCE(audio_languages_json, '[]')
 		FROM arr_library_cache WHERE id = ?`, id).
-		Scan(&rec.ID, &target, &elig, &rec.MatchesTargetTags, &orig, &rec.MediaType, &labels, &root, &audios)
+		Scan(&rec.ID, &target, &elig, &rec.MatchesTargetTags, &orig, &rec.MediaType, &labels, &root,
+			&rec.InstanceEnabled, &audios)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LibraryCacheJobTarget{}, false, nil
 	}

@@ -81,11 +81,16 @@ type StagedTrack struct {
 	// off.
 	SourceCodec        string
 	SourceChannelCount int
-	Codec              string
-	Channels           string
-	ChannelCount       int
-	BitrateBPS         int
-	SampleRate         int
+	// SourceFPS is the donor video's frame rate, the same value on every track
+	// of one donor (0 = unknown). ADR-0032's cross-check compares the measured
+	// tempo against target_fps / source_fps; it is donor-level metadata, not a
+	// property of the staged audio.
+	SourceFPS    float64
+	Codec        string
+	Channels     string
+	ChannelCount int
+	BitrateBPS   int
+	SampleRate   int
 	// Duration is the measured packet span when available, else the probe
 	// estimate.
 	Duration time.Duration

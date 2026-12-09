@@ -24,7 +24,10 @@ tail flattened, so issue #312 shipped `calculated_offset_ms = -21693` and
    0.95904`, `24 / 25 = 0.96`, and so on). If the measured factor is within
    0.2 % of a standard ratio, snap to the exact value; if the two disagree by
    more than 0.5 %, the job fails rather than guessing. When a frame rate is
-   missing, the measured factor stands alone.
+   missing, the measured factor stands alone. The donor rate is read from the
+   first video stream that is not an attached picture (average rate, then real
+   rate); a value outside 1-240 fps is treated as missing rather than trusted,
+   and that bound is the only place a rate is refused.
 4. Apply the correction in one pass to the temp-folder dub copy, never to the
    vault and never to the video. Persist `detected_fps_ratio` (the applied
    factor) and `speed_mode` (`pal_pitch_restore` near a PAL ratio,

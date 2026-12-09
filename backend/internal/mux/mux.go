@@ -872,11 +872,12 @@ func (m *Muxer) FilmDurationMS(ctx context.Context, path string) (int64, error) 
 
 // VideoFrameRate reports the target's picture rate from one ffprobe call:
 // avg_frame_rate first (the rate the container states it played at), then
-// r_frame_rate (the nominal rate). 0 with a nil error means the file has no
-// video stream or states no rate; the worker then skips its container
-// cross-check rather than failing a correction it measured itself. A probe or
-// decode failure wraps [ErrTool], the same classification as
-// [Muxer.FilmDurationMS].
+// r_frame_rate (the nominal rate), both through [probe.ParseFrameRate] so the
+// target and donor sides share one rule and one plausibility bound. 0 with a
+// nil error means the file has no video stream, states no rate, or states an
+// implausible one; the worker then skips its container cross-check rather than
+// failing a correction it measured itself. A probe or decode failure wraps
+// [ErrTool], the same classification as [Muxer.FilmDurationMS].
 func (m *Muxer) VideoFrameRate(ctx context.Context, path string) (float64, error) {
 	bin := m.ffprobePath
 	if bin == "" {
@@ -903,36 +904,13 @@ func (m *Muxer) VideoFrameRate(ctx context.Context, path string) (float64, error
 	if len(meta.Streams) == 0 {
 		return 0, nil
 	}
-	if fps, ok := parseRational(meta.Streams[0].AvgFrameRate); ok && fps > 0 {
+	if fps, ok := probe.ParseFrameRate(meta.Streams[0].AvgFrameRate); ok {
 		return fps, nil
 	}
-	if fps, ok := parseRational(meta.Streams[0].RFrameRate); ok && fps > 0 {
+	if fps, ok := probe.ParseFrameRate(meta.Streams[0].RFrameRate); ok {
 		return fps, nil
 	}
 	return 0, nil
-}
-
-// parseRational reads an ffprobe rational such as "24000/1001". A plain number
-// is accepted too, and "N/A", empty, a zero denominator and non-finite values
-// are unknown rather than a rate.
-func parseRational(raw string) (float64, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.EqualFold(raw, "N/A") {
-		return 0, false
-	}
-	num, den, ok := strings.Cut(raw, "/")
-	if !ok {
-		return parseFFprobeFloat(raw)
-	}
-	n, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
-	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
-		return 0, false
-	}
-	d, err := strconv.ParseFloat(strings.TrimSpace(den), 64)
-	if err != nil || d == 0 || math.IsNaN(d) || math.IsInf(d, 0) {
-		return 0, false
-	}
-	return n / d, true
 }
 
 // probe runs one ffprobe invocation under the mux hang guard. A non-zero exit

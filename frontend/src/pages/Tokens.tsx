@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Alert, Badge, Button, Card, Field, Input, PageHeader, Spinner } from '../components/ui'
 import type { ApiToken, ApiTokenCreated } from '../lib/api'
@@ -75,17 +75,31 @@ export function TokensPage() {
   const createToken = useCreateToken()
   const revokeToken = useRevokeToken()
   const [name, setName] = useState('')
+  const [nameError, setNameError] = useState('')
   const [created, setCreated] = useState<ApiTokenCreated | null>(null)
   const [copied, setCopied] = useState(false)
+  const creating = useRef(false)
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    if (!name.trim()) return
-    createToken.mutate(name.trim(), {
+    // Two submit events can land before React commits the disabled attribute;
+    // the ref, not the button, is what makes one click mint one token.
+    if (creating.current) return
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setNameError('Token name is required')
+      return
+    }
+    creating.current = true
+    setNameError('')
+    createToken.mutate(trimmed, {
       onSuccess: (token) => {
         setCreated(token)
         setCopied(false)
         setName('')
+      },
+      onSettled: () => {
+        creating.current = false
       },
     })
   }
@@ -148,17 +162,21 @@ export function TokensPage() {
         <Card title="Create token" description="Name it after the machine or integration that will use it.">
           <form onSubmit={submit} className="flex flex-wrap items-end gap-3">
             <div className="min-w-56 flex-1">
-              <Field label="Token name" htmlFor="token-name">
+              <Field label="Token name" htmlFor="token-name" error={nameError}>
                 <Input
                   id="token-name"
                   value={name}
-                  onChange={(event) => setName(event.target.value)}
+                  onChange={(event) => {
+                    setName(event.target.value)
+                    setNameError('')
+                  }}
+                  aria-invalid={nameError !== '' || undefined}
                   placeholder="living-room-cli"
                   autoComplete="off"
                 />
               </Field>
             </div>
-            <Button type="submit" disabled={createToken.isPending || name.trim() === ''}>
+            <Button type="submit" disabled={createToken.isPending}>
               {createToken.isPending ? 'Creating…' : 'Create token'}
             </Button>
           </form>

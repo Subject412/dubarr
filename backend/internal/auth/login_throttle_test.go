@@ -67,6 +67,24 @@ func newThrottleServer(t *testing.T, logger *slog.Logger) (*httptest.Server, *Se
 	return srv, svc, st
 }
 
+// newThrottleServerAtPeer mounts the auth routes over an existing store and
+// rewrites every request's RemoteAddr, so two servers can stand in for two
+// clients connecting from distinct TCP peers.
+func newThrottleServerAtPeer(t *testing.T, st *store.Store, peer string) (*httptest.Server, *Service) {
+	t.Helper()
+	mux := http.NewServeMux()
+	svc := RegisterRoutes(mux, Dependencies{
+		DB:     st.DB,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = peer
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, svc
+}
+
 func newThrottleClient(t *testing.T, base string, srv *httptest.Server) *testClient {
 	t.Helper()
 	return &testClient{t: t, base: base, http: srv.Client()}
@@ -153,7 +171,7 @@ func TestLoginThrottleLockEscalates(t *testing.T) {
 			t.Fatalf("attempt %d: %d %s", i+1, code, body)
 		}
 	}
-	_, locked := throttleRow(t, svc.db, "account", "admin")
+	_, locked := throttleRow(t, svc.db, "client", "127.0.0.1")
 	first, err := parseTimeText(locked)
 	if err != nil {
 		t.Fatalf("parse first lock %q: %v", locked, err)
@@ -168,7 +186,7 @@ func TestLoginThrottleLockEscalates(t *testing.T) {
 	if code != http.StatusUnauthorized {
 		t.Fatalf("post-expiry failure: %d %s, want 401", code, body)
 	}
-	failures, locked := throttleRow(t, svc.db, "account", "admin")
+	failures, locked := throttleRow(t, svc.db, "client", "127.0.0.1")
 	if failures != loginFailureThreshold+1 {
 		t.Errorf("failures = %d, want %d", failures, loginFailureThreshold+1)
 	}
@@ -212,7 +230,7 @@ func TestLoginThrottlePersistsAcrossRestart(t *testing.T) {
 }
 
 // TestLoginThrottleExpiresAndClears proves a correct password after the lock
-// expiry signs in and deletes both buckets.
+// expiry signs in and deletes the client bucket.
 func TestLoginThrottleExpiresAndClears(t *testing.T) {
 	srv, svc, st := newThrottleServer(t, nil)
 	base := time.Now().UTC()
@@ -270,29 +288,183 @@ func TestLoginThrottleUnknownUserSameBody(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleCaseVariantsShareAccount covers "Admin"/"admin": the login
-// lookup stays case-sensitive, the throttle key does not.
-func TestLoginThrottleCaseVariantsShareAccount(t *testing.T) {
+// TestLoginThrottleUsernameIsNotAKey pins that no username is a throttle key:
+// case variants and unknown names all share the caller's client bucket, and no
+// account-wide row is ever written.
+func TestLoginThrottleUsernameIsNotAKey(t *testing.T) {
 	srv, _, st := newThrottleServer(t, nil)
 	c := newThrottleClient(t, srv.URL, srv)
 	c.setupAdmin()
 
-	for i := 0; i < loginFailureThreshold; i++ {
-		user := "admin"
-		if i%2 == 1 {
-			user = "Admin"
+	names := []string{"admin", "Admin", "ADMIN", "ghost", "admin"}
+	for i, name := range names {
+		if code, body, _ := badLogin(c, name, "wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d (%s): %d %s, want 401", i+1, name, code, body)
 		}
-		// "Admin" does not exist in the case-sensitive users table, so both
-		// spellings must still land in one account bucket.
-		if code, body, _ := badLogin(c, user, "wrong"); code != http.StatusUnauthorized {
-			t.Fatalf("attempt %d (%s): %d %s", i+1, user, code, body)
-		}
-	}
-	if failures, _ := throttleRow(t, st.DB, "account", "admin"); failures != loginFailureThreshold {
-		t.Errorf("account failures = %d, want %d on one shared row", failures, loginFailureThreshold)
 	}
 	if code, body, _ := badLogin(c, "admin", "correct horse battery"); code != http.StatusTooManyRequests {
-		t.Fatalf("case variant bypassed the lock: %d %s", code, body)
+		t.Fatalf("username variant bypassed the client lock: %d %s", code, body)
+	}
+	if failures, _ := throttleRow(t, st.DB, "client", "127.0.0.1"); failures != loginFailureThreshold {
+		t.Errorf("client failures = %d, want %d", failures, loginFailureThreshold)
+	}
+	var accounts int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM login_throttle WHERE scope = 'account'`).Scan(&accounts); err != nil {
+		t.Fatalf("count account rows: %v", err)
+	}
+	if accounts != 0 {
+		t.Errorf("account rows = %d, want 0 (no username is a key)", accounts)
+	}
+}
+
+// TestLoginThrottlePolicy pins the chosen policy as a table of ordered steps:
+// the client bucket is the only lock, a locked client is refused before
+// verification, failures during an active lock do not extend it, and a success
+// after expiry clears the row.
+func TestLoginThrottlePolicy(t *testing.T) {
+	srv, svc, st := newThrottleServer(t, nil)
+	base := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	clock := newFakeClock(base)
+	svc.now = clock.now
+
+	c := newThrottleClient(t, srv.URL, srv)
+	c.setupAdmin()
+
+	var (
+		failuresBefore int
+		lockedBefore   string
+	)
+	steps := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"five failures arm the client lock only", func(t *testing.T) {
+			for i := 1; i <= loginFailureThreshold; i++ {
+				if code, body, _ := badLogin(c, "admin", "wrong"); code != http.StatusUnauthorized {
+					t.Fatalf("attempt %d: %d %s, want 401", i, code, body)
+				}
+			}
+			failuresBefore, lockedBefore = throttleRow(t, st.DB, "client", "127.0.0.1")
+			if failuresBefore != loginFailureThreshold {
+				t.Fatalf("failures = %d, want %d", failuresBefore, loginFailureThreshold)
+			}
+			var accounts int
+			if err := st.DB.QueryRow(`SELECT COUNT(*) FROM login_throttle WHERE scope = 'account'`).Scan(&accounts); err != nil {
+				t.Fatalf("count account rows: %v", err)
+			}
+			if accounts != 0 {
+				t.Errorf("account rows = %d, want 0 (no account-wide lock)", accounts)
+			}
+			var clients int
+			if err := st.DB.QueryRow(`SELECT COUNT(*) FROM login_throttle WHERE scope = 'client'`).Scan(&clients); err != nil {
+				t.Fatalf("count client rows: %v", err)
+			}
+			if clients != 1 {
+				t.Errorf("client rows = %d, want 1", clients)
+			}
+		}},
+		{"sixth request is refused before verification and does not extend the lock", func(t *testing.T) {
+			// The password is correct and still gets 429: the gate runs before
+			// the user lookup, so nothing is verified.
+			code, body, resp := badLogin(c, "admin", "correct horse battery")
+			if code != http.StatusTooManyRequests {
+				t.Fatalf("during lock: %d %s, want 429", code, body)
+			}
+			if resp.Header.Get("Retry-After") == "" {
+				t.Error("429 response has no Retry-After header")
+			}
+			failuresAfter, lockedAfter := throttleRow(t, st.DB, "client", "127.0.0.1")
+			if failuresAfter != failuresBefore || lockedAfter != lockedBefore {
+				t.Errorf("failure during lock changed the row: (%d,%s) -> (%d,%s)",
+					failuresBefore, lockedBefore, failuresAfter, lockedAfter)
+			}
+		}},
+		{"failure immediately after expiry escalates", func(t *testing.T) {
+			clock.advance(loginLockBase + time.Second)
+			if code, body, _ := badLogin(c, "admin", "wrong"); code != http.StatusUnauthorized {
+				t.Fatalf("post-expiry failure: %d %s, want 401", code, body)
+			}
+			failures, locked := throttleRow(t, st.DB, "client", "127.0.0.1")
+			if failures != loginFailureThreshold+1 {
+				t.Errorf("failures = %d, want %d", failures, loginFailureThreshold+1)
+			}
+			second, err := parseTimeText(locked)
+			if err != nil {
+				t.Fatalf("parse escalated lock %q: %v", locked, err)
+			}
+			if want := clock.now().Add(2 * loginLockBase); !second.Equal(want) {
+				t.Errorf("escalated lock = %s, want %s", second, want)
+			}
+		}},
+		{"success after expiry clears the row", func(t *testing.T) {
+			clock.advance(2*loginLockBase + time.Second)
+			if code, body, _ := badLogin(c, "admin", "correct horse battery"); code != http.StatusOK {
+				t.Fatalf("after expiry: %d %s, want 200", code, body)
+			}
+			if n := countThrottleRows(t, st.DB); n != 0 {
+				t.Errorf("throttle rows after success = %d, want 0", n)
+			}
+		}},
+	}
+	for _, step := range steps {
+		t.Run(step.name, step.run)
+	}
+}
+
+// TestLoginThrottleOneClientCannotLockAnother is the #533 acceptance path: one
+// caller's failures lock only that caller's bucket, so the operator signs in
+// from a different peer immediately.
+func TestLoginThrottleOneClientCannotLockAnother(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	const (
+		attackerPeer = "198.51.100.23:40001"
+		operatorPeer = "203.0.113.7:40002"
+	)
+	attackerSrv, _ := newThrottleServerAtPeer(t, st, attackerPeer)
+	operatorSrv, _ := newThrottleServerAtPeer(t, st, operatorPeer)
+
+	operator := newThrottleClient(t, operatorSrv.URL, operatorSrv)
+	operator.setupAdmin()
+	attacker := newThrottleClient(t, attackerSrv.URL, attackerSrv)
+
+	for i := 1; i <= loginFailureThreshold; i++ {
+		if code, body, _ := badLogin(attacker, "admin", "wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("attacker attempt %d: %d %s, want 401", i, code, body)
+		}
+	}
+	if code, body, _ := badLogin(attacker, "admin", "correct horse battery"); code != http.StatusTooManyRequests {
+		t.Fatalf("attacker login: %d %s, want 429", code, body)
+	}
+
+	// The operator shares the store and the username but not the peer.
+	code, body, _ := badLogin(operator, "admin", "correct horse battery")
+	if code != http.StatusOK {
+		t.Fatalf("operator locked out by the attacker: %d %s, want 200", code, body)
+	}
+
+	// The attacker's own lock survives the operator's success.
+	if code, body, _ := badLogin(attacker, "admin", "correct horse battery"); code != http.StatusTooManyRequests {
+		t.Fatalf("attacker escaped the lock: %d %s, want 429", code, body)
+	}
+	failures, _ := throttleRow(t, st.DB, "client", "198.51.100.23")
+	if failures != loginFailureThreshold {
+		t.Errorf("attacker failures = %d, want %d", failures, loginFailureThreshold)
+	}
+	var operatorFailures int
+	err = st.DB.QueryRow(
+		`SELECT failures FROM login_throttle WHERE scope = 'client' AND key = '203.0.113.7'`,
+	).Scan(&operatorFailures)
+	if err != sql.ErrNoRows {
+		t.Errorf("operator row still present (failures=%d, err=%v), want it cleared", operatorFailures, err)
 	}
 }
 
@@ -307,7 +479,7 @@ func TestLoginThrottleRetryAfterRoundsUp(t *testing.T) {
 	for i := 0; i < loginFailureThreshold; i++ {
 		badLogin(c, "admin", "wrong")
 	}
-	_, locked := throttleRow(t, svc.db, "account", "admin")
+	_, locked := throttleRow(t, svc.db, "client", "127.0.0.1")
 	until, err := parseTimeText(locked)
 	if err != nil {
 		t.Fatalf("parse lock: %v", err)
@@ -387,7 +559,7 @@ func TestLoginThrottleConcurrentFailures(t *testing.T) {
 	}
 	wg.Wait()
 
-	if failures, _ := throttleRow(t, st.DB, "account", "admin"); failures != loginFailureThreshold {
+	if failures, _ := throttleRow(t, st.DB, "client", "127.0.0.1"); failures != loginFailureThreshold {
 		t.Fatalf("concurrent failures = %d, want %d", failures, loginFailureThreshold)
 	}
 	if code, body, _ := badLogin(c, "admin", "correct horse battery"); code != http.StatusTooManyRequests {
@@ -421,7 +593,7 @@ func TestRecordLoginFailureCountsAfterClientDisconnect(t *testing.T) {
 func TestClearLoginFailuresSurvivesCancelledContext(t *testing.T) {
 	_, svc, st := newThrottleServer(t, nil)
 
-	key := throttleKey{scope: throttleScopeAccount, key: "admin"}
+	key := throttleKey{scope: throttleScopeClient, key: "203.0.113.9"}
 	svc.recordLoginFailure(context.Background(), key)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -447,9 +619,11 @@ func TestLoginThrottleHoldsWhenClientDisconnects(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	account := accountThrottleKey("admin")
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	client := clientThrottleKey(req, nil)
 	for i := 0; i < loginFailureThreshold; i++ {
-		svc.recordLoginFailure(ctx, account)
+		svc.recordLoginFailure(ctx, client)
 	}
 
 	code, body, resp := badLogin(c, "admin", "correct horse battery")
@@ -530,14 +704,17 @@ func TestLoginThrottleDoesNotThrottleSetup(t *testing.T) {
 	}
 }
 
-// TestLoginThrottleUsernameTruncated pins the 64-byte key cap.
-func TestLoginThrottleUsernameTruncated(t *testing.T) {
-	key := accountThrottleKey(strings.Repeat("a", 200))
+// TestClientThrottleKeyTruncated pins the 64-byte cap on the one remaining
+// throttle key: the TCP client address.
+func TestClientThrottleKeyTruncated(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	r.RemoteAddr = strings.Repeat("a", 200)
+	key := clientThrottleKey(r, nil)
 	if len(key.key) != loginThrottleKeyMax {
-		t.Errorf("account key length = %d, want %d", len(key.key), loginThrottleKeyMax)
+		t.Errorf("client key length = %d, want %d", len(key.key), loginThrottleKeyMax)
 	}
-	if key.scope != "account" {
-		t.Errorf("scope = %q, want account", key.scope)
+	if key.scope != throttleScopeClient {
+		t.Errorf("scope = %q, want %q", key.scope, throttleScopeClient)
 	}
 }
 

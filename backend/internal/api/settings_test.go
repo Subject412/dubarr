@@ -996,6 +996,46 @@ func TestSettingsPutRejectsRetiredSecurityKeys(t *testing.T) {
 	}
 }
 
+// TestSettingsPutRejectsMalformedTrustedProxies pins the HTTP side of the
+// X-Forwarded-For trust anchor: a typo in the proxy list is a 400 naming the
+// field and the offending value, and nothing is stored, so a hand-written
+// entry can neither silently trust nothing nor widen the trusted network.
+func TestSettingsPutRejectsMalformedTrustedProxies(t *testing.T) {
+	h := newHarness(t)
+	h.setupAdmin()
+
+	for _, bad := range []string{"foo", "192.0.2.0/33", "2001:db8::/129", "", "192.0.2.1:8080"} {
+		code, body := h.do(http.MethodPut, "/api/settings", map[string]any{
+			"settings": map[string]any{
+				settings.KeySecurityOptions: map[string]any{
+					"trusted_proxies": []string{bad},
+				},
+			},
+		})
+		if code != http.StatusBadRequest {
+			t.Fatalf("PUT trusted_proxies=[%q] = %d, want 400: %s", bad, code, body)
+		}
+		wants := []string{"security.options", "trusted_proxies"}
+		if bad != "" {
+			wants = append(wants, bad)
+		}
+		for _, want := range wants {
+			if !bytes.Contains(body, []byte(want)) {
+				t.Errorf("400 body for %q does not name %s: %s", bad, want, body)
+			}
+		}
+	}
+
+	env := h.getSettings()
+	var sec settings.SecurityOptions
+	if err := json.Unmarshal(env.Settings[settings.KeySecurityOptions], &sec); err != nil {
+		t.Fatalf("decode security.options: %v", err)
+	}
+	if len(sec.TrustedProxies) != 0 {
+		t.Errorf("rejected writes stored trusted_proxies: %v", sec.TrustedProxies)
+	}
+}
+
 // TestSettingsSeedsLegacyArrOptionsIntoBothProducts pins the read path: a row
 // stored before arr.options was retired is no longer served under that key,
 // but seeds both per-product sections with its interval and the materialised

@@ -207,6 +207,13 @@ export type SyncStrategy = {
 
 export type SecurityOptions = {
   allow_force_tag_override: boolean
+  /**
+   * CIDRs whose TCP peer may set X-Forwarded-For for the login throttle
+   * (#533). Optional so fixtures written before the field existed still type;
+   * the server always serves `[]` when unset, and an empty list means the
+   * header is ignored.
+   */
+  trusted_proxies?: string[]
 }
 
 export type MuxOutputMode = 'replace' | 'separate'

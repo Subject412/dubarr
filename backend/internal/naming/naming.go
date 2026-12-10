@@ -588,11 +588,25 @@ func (t Template) Sample() string {
 // renders a legal stem for the sample track (which probes the reserved-name,
 // .mka-suffix and length rules for the literal parts).
 //
+// The pattern must be a file name, not a path: a separator anywhere is refused,
+// and a template that is only "." or ".." is refused too. Absolute POSIX, UNC
+// and drive shapes all contain a separator, so they are covered by the same
+// rule. The check is on the template text, before any token substitution: a
+// separator inside a *value* is cleaned by [CleanTitle] at render time and is
+// not a reason to refuse the pattern. Legacy stored templates are not
+// re-validated on read.
+//
 // It does not prove every *value* is legal — a 300-byte media title is a
 // per-file error at preview time, not a reason to refuse the pattern.
 func Validate(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return errors.New("the pattern must not be empty")
+	}
+	if strings.ContainsAny(raw, `/\`) {
+		return errors.New(`the pattern must be a file name, not a path: "/" and "\" are folder separators`)
+	}
+	if trimmed := strings.TrimSpace(raw); trimmed == "." || trimmed == ".." {
+		return errors.New(`the pattern must be a file name, not a path: "." and ".." are not file names`)
 	}
 	tmpl, err := Parse(raw)
 	if err != nil {

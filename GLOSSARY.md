@@ -335,3 +335,9 @@ dubarr would mux again once the tag appears. Eligibility can also come from arr
 tags on the title, not only from the filename (ADR-0005, ADR-0017).
 _Avoid_: quality tag, match tag
 
+
+### Access & security
+
+**Trusted proxy**:
+A source network listed in `security.options.trusted_proxies` whose connections may set the login throttle's client address from `X-Forwarded-For`. The key is the rightmost hop that is not itself a trusted proxy; any other peer ignores the header. Empty by default, which means the TCP peer is the client and no forwarded header is read (ADR-0033).
+_Avoid_: allowed proxy, frontend address

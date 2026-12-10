@@ -398,10 +398,95 @@ func TestValidateRejectsBlankAndAcceptsDefaults(t *testing.T) {
 	if err := Validate("   {Season:00}   "); err != nil {
 		t.Fatalf("Validate(season folder) = %v", err)
 	}
-	for _, raw := range []string{defaultMovieTemplate, defaultEpisodeTemplate} {
+	for _, raw := range []string{
+		defaultMovieTemplate,
+		defaultEpisodeTemplate,
+		"{Title} ({Year})",
+		"{Title} - S{Season:00}E{Episode:00}",
+		// Literal punctuation that a whole-template dot rule must not refuse.
+		"{Title}...",
+		"Movie..Extended",
+		"{Title}..{Year}",
+	} {
 		if err := Validate(raw); err != nil {
 			t.Fatalf("Validate(%q) = %v, want nil", raw, err)
 		}
+	}
+
+	// The guard is on the template text: a separator in a token *value* is
+	// cleaned at render time and is not a reason to refuse the pattern.
+	stem, err := mustParse(t, "{Title}").Render(Track{Title: "A/B"})
+	if err != nil {
+		t.Fatalf("Render({Title}, \"A/B\") = %v, want it cleaned", err)
+	}
+	if stem != "A B" {
+		t.Fatalf("stem = %q, want %q", stem, "A B")
+	}
+}
+
+// TestValidateRejectsPathTemplates pins #534's narrowed rule: the template's own
+// text is a file name, not a path. A separator anywhere is refused (which also
+// covers absolute POSIX, UNC and drive shapes), and a template that is only "."
+// or ".." is refused before Parse can render an odd stem.
+func TestValidateRejectsPathTemplates(t *testing.T) {
+	cases := []struct{ name, raw string }{
+		{"posix separator", "{Title}/x"},
+		{"backslash separator", `{Title}\x`},
+		{"traversal", "{Title}/../../etc/x"},
+		{"upwards traversal", "../../../{Title}"},
+		{"absolute posix", "/absolute/{Title}"},
+		{"absolute unc", `\\server\share\{Title}`},
+		{"absolute drive", `C:\{Title}`},
+		{"file name with parent", "{Title}/.."},
+		{"slash only", "/"},
+		{"backslash only", `\`},
+		{"dot only", "."},
+		{"dot dot only", ".."},
+		{"padded dot only", "  .  "},
+		{"padded dot dot only", " .. "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Validate(tc.raw)
+			if err == nil {
+				t.Fatalf("Validate(%q) = nil, want a path refusal", tc.raw)
+			}
+			if !strings.Contains(err.Error(), "file name, not a path") {
+				t.Fatalf("Validate(%q) = %v, want the file-name-not-a-path message", tc.raw, err)
+			}
+		})
+	}
+
+	// An episode-style pattern is refused for the same shapes.
+	for _, raw := range []string{
+		"{Title} - S{Season:00}E{Episode:00}/{Episode Title}",
+		`{Title}\S{Season:00}`,
+		"..",
+	} {
+		if err := Validate(raw); err == nil || !strings.Contains(err.Error(), "file name, not a path") {
+			t.Fatalf("Validate(%q) = %v, want the path refusal", raw, err)
+		}
+	}
+}
+
+// TestParseStillAcceptsLegacyPathTemplate pins validation-on-write only: a
+// template stored before the guard existed must still read and render, and the
+// rendered stem must be cleaned rather than carrying a separator through.
+func TestParseStillAcceptsLegacyPathTemplate(t *testing.T) {
+	const legacy = "{Title}/../../etc/x"
+	tmpl, err := Parse(legacy)
+	if err != nil {
+		t.Fatalf("Parse(%q) = %v, want the read path to stay permissive", legacy, err)
+	}
+	stem, err := tmpl.Render(Track{Title: "Spirited Away"})
+	if err != nil {
+		t.Fatalf("Render(%q) = %v", legacy, err)
+	}
+	if strings.ContainsAny(stem, `/\`) {
+		t.Fatalf("rendered stem %q still carries a path separator", stem)
+	}
+	if stem == "" || stem == "." || stem == ".." {
+		t.Fatalf("rendered stem %q is not a file name", stem)
 	}
 }
 

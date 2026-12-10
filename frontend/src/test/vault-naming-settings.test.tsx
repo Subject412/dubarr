@@ -109,6 +109,38 @@ describe('vault naming settings (#47)', () => {
     expect(within(screen.getByTestId('vault-naming-episode')).queryByRole('alert')).toBeNull()
   })
 
+  it('TestPathTemplateRefused: refuses separators and a bare ".." like the server', async () => {
+    await renderSettings()
+
+    const movie = screen.getByLabelText('Movie file name')
+    const movieField = screen.getByTestId('vault-naming-movie')
+
+    fireEvent.change(movie, { target: { value: '{Title}/../../etc/x' } })
+    expect(within(movieField).getByRole('alert')).toHaveTextContent('file name, not a path')
+    expect(screen.getByTestId('vault-naming-preview-movie')).toHaveTextContent(
+      'Fix the movie pattern below to see an example.',
+    )
+
+    fireEvent.change(movie, { target: { value: 'C:\\{Title}' } })
+    expect(within(movieField).getByRole('alert')).toHaveTextContent('file name, not a path')
+
+    const episode = screen.getByLabelText('Episode file name')
+    const episodeField = screen.getByTestId('vault-naming-episode')
+    fireEvent.change(episode, { target: { value: '..' } })
+    expect(within(episodeField).getByRole('alert')).toHaveTextContent('file name, not a path')
+    expect(screen.getByTestId('vault-naming-preview-episode')).toHaveTextContent(
+      'Fix the episode pattern below to see an example.',
+    )
+
+    // A literal ".." inside a longer name is punctuation, not a path shape.
+    fireEvent.change(episode, { target: { value: '{Title}..{Year}' } })
+    expect(within(episodeField).queryByRole('alert')).toBeNull()
+
+    // Restoring a valid pattern clears the movie alert.
+    fireEvent.change(movie, { target: { value: '{Title} ({Year})' } })
+    expect(within(movieField).queryByRole('alert')).toBeNull()
+  })
+
   it('TestCustomIsNotASelectablePreset: the default patterns offer exactly the three presets', async () => {
     await renderSettings()
 

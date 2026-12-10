@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Subject412/dubarr/backend/internal/settings"
 )
 
 const (
@@ -27,11 +30,11 @@ const (
 	loginLockBase = 30 * time.Second
 	// loginLockMax caps the exponential lock at 15 minutes.
 	loginLockMax = 15 * time.Minute
-	// loginThrottleKeyMax bounds both bucket keys (and logged usernames).
+	// loginThrottleKeyMax bounds the client key (and logged usernames).
 	loginThrottleKeyMax = 64
-	// Throttle scopes, matching the CHECK constraint on login_throttle.
-	throttleScopeClient  = "client"
-	throttleScopeAccount = "account"
+	// throttleScopeClient is the only throttle scope. The frozen CHECK also
+	// permits 'account'; that scope is legacy and no longer written or read.
+	throttleScopeClient = "client"
 	// throttleWriteTimeout bounds a throttle write that has been detached from
 	// the request, so a wedged database cannot leak a goroutine per login.
 	throttleWriteTimeout = 2 * time.Second
@@ -47,32 +50,137 @@ func throttleWriteContext(ctx context.Context) (context.Context, context.CancelF
 	return context.WithTimeout(context.WithoutCancel(ctx), throttleWriteTimeout)
 }
 
-// throttleKey names one bucket: a caller address or a normalised username.
+// Throttle policy: there is no account-wide lock. The client address is the
+// only key, so failures against a username — known or unknown — can never deny
+// a different client. The gate is checked before the user lookup and before
+// password verification: a locked client is refused with 429 and its failure is
+// not recorded, so it cannot extend its own lock. Brute force from one client
+// stays bounded by the 30 s → 15 min schedule; distributed guessing is no longer
+// account-limited, which is the deliberate trade-off #533 chose over an
+// attacker-controlled denial of service.
+
+// throttleKey names one bucket: the caller address.
 type throttleKey struct {
 	scope string
 	key   string
 }
 
-// clientThrottleKey keys on the TCP peer address. Proxy headers are
-// deliberately ignored (out of scope per the plan), so a reverse proxy shows up
-// as one client.
-func clientThrottleKey(r *http.Request) throttleKey {
-	host := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+// clientThrottleKey names the caller's bucket. With no trusted proxies it is
+// the TCP peer address, exactly as in P1; behind a proxy listed in
+// security.options.trusted_proxies the key follows X-Forwarded-For under
+// clientKeyHost's rightmost-untrusted-hop rule.
+func clientThrottleKey(r *http.Request, trusted []*net.IPNet) throttleKey {
+	host := clientKeyHost(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), trusted)
+	return throttleKey{scope: throttleScopeClient, key: truncateUTF8(host, loginThrottleKeyMax)}
+}
+
+// clientKeyHost derives the throttle host from the TCP peer and, when that peer
+// is inside one of the trusted networks, from X-Forwarded-For:
+//
+//   - an untrusted peer ignores the header entirely, so spoofing it cannot
+//     move the caller to another bucket;
+//   - for a trusted peer, walk the header right to left and take the first hop
+//     that is not itself a trusted proxy — a client can prepend junk, so only
+//     the rightmost untrusted hop is the caller;
+//   - absent, empty, malformed, or all-trusted chains fall back to the peer.
+//
+// Only X-Forwarded-For is read; X-Real-IP, Forwarded, and CF-Connecting-IP are
+// deliberately ignored. Multiple header lines are joined on "," before the walk.
+func clientKeyHost(remoteAddr string, xff []string, trusted []*net.IPNet) string {
+	peer := peerHost(remoteAddr)
+	if len(trusted) == 0 || !ipInAny(peer, trusted) {
+		return peer
+	}
+	hops := splitXFF(xff)
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip, ok := parseHop(hops[i])
+		if !ok {
+			return peer
+		}
+		if ipInAny(ip, trusted) {
+			continue
+		}
+		return ip
+	}
+	return peer
+}
+
+// peerHost returns the host part of a RemoteAddr, falling back to the raw
+// string when it has no port. Empty peers become "unknown", as in P1.
+func peerHost(remoteAddr string) string {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		host = h
 	}
 	if host == "" {
 		host = "unknown"
 	}
-	return throttleKey{scope: throttleScopeClient, key: truncateUTF8(host, loginThrottleKeyMax)}
+	return host
 }
 
-// accountThrottleKey normalises case and whitespace so "Admin"/"admin" share a
-// bucket, while the users lookup itself stays case-sensitive. Unknown usernames
-// are tracked exactly like known ones.
-func accountThrottleKey(username string) throttleKey {
-	normalised := strings.ToLower(strings.TrimSpace(username))
-	return throttleKey{scope: throttleScopeAccount, key: truncateUTF8(normalised, loginThrottleKeyMax)}
+// splitXFF flattens X-Forwarded-For header lines into hops, preserving order.
+func splitXFF(values []string) []string {
+	return strings.Split(strings.Join(values, ","), ",")
+}
+
+// parseHop normalises one X-Forwarded-For entry: it trims surrounding space,
+// strips an optional port or brackets, parses the rest and returns the parsed
+// address's canonical form (net.IP.String). Canonicalising here is what makes
+// ::ffff:203.0.113.7, an upper-case or uncompressed IPv6 spelling, and a
+// bracketed or port-bearing hop all key the same bucket as the plain address.
+func parseHop(raw string) (string, bool) {
+	hop := strings.TrimSpace(raw)
+	if hop == "" {
+		return "", false
+	}
+	if h, _, err := net.SplitHostPort(hop); err == nil {
+		hop = h
+	}
+	hop = strings.Trim(hop, "[]")
+	ip := net.ParseIP(hop)
+	if ip == nil {
+		return "", false
+	}
+	return ip.String(), true
+}
+
+// ipInAny reports whether host (a bare IP, optionally bracketed) falls inside
+// one of the trusted networks. Unparseable hosts are never trusted.
+func ipInAny(host string, trusted []*net.IPNet) bool {
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	for _, n := range trusted {
+		if n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedProxies loads the X-Forwarded-For trust anchor for one login attempt.
+// It is read per request (one indexed SELECT), not cached. A read or decode
+// error is logged and treated as the empty list: configuration that cannot be
+// read must never make a forwarded header trusted.
+func (s *Service) trustedProxies(ctx context.Context) []*net.IPNet {
+	if s.settings == nil {
+		return nil
+	}
+	raw, ok, err := s.settings.Get(ctx, settings.KeySecurityOptions)
+	if err != nil {
+		s.eventLogger().Error("trusted_proxy_config_error", "component", "auth", "error", err)
+		return nil
+	}
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var opts settings.SecurityOptions
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		s.eventLogger().Error("trusted_proxy_config_error", "component", "auth", "error", err)
+		return nil
+	}
+	return settings.TrustedProxyNets(opts.TrustedProxies)
 }
 
 // clock is the single time source for throttle decisions.
@@ -91,42 +199,39 @@ func (s *Service) eventLogger() *slog.Logger {
 	return slog.Default()
 }
 
-// loginLocked reports the latest lock expiry across the given buckets. An
-// error is a database failure and must be surfaced as a 500.
-func (s *Service) loginLocked(ctx context.Context, keys ...throttleKey) (time.Time, bool, error) {
+// loginLocked reports the lock expiry for the client bucket, if any. An error is
+// a database failure and must be surfaced as a 500.
+func (s *Service) loginLocked(ctx context.Context, k throttleKey) (time.Time, bool, error) {
 	now := s.clock().UTC()
-	var latest time.Time
-	for _, k := range keys {
-		var locked any
-		err := s.db.QueryRowContext(ctx,
-			`SELECT locked_until FROM login_throttle WHERE scope = ? AND key = ?`,
-			k.scope, k.key,
-		).Scan(&locked)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return time.Time{}, false, fmt.Errorf("auth: read login throttle: %w", err)
-		}
-		if locked == nil {
-			continue
-		}
-		until, err := asTime(locked)
-		if err != nil {
-			return time.Time{}, false, err
-		}
-		if until.After(now) && until.After(latest) {
-			latest = until
-		}
+	var locked any
+	err := s.db.QueryRowContext(ctx,
+		`SELECT locked_until FROM login_throttle WHERE scope = ? AND key = ?`,
+		k.scope, k.key,
+	).Scan(&locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
 	}
-	return latest, !latest.IsZero(), nil
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("auth: read login throttle: %w", err)
+	}
+	if locked == nil {
+		return time.Time{}, false, nil
+	}
+	until, err := asTime(locked)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if until.After(now) {
+		return until, true, nil
+	}
+	return time.Time{}, false, nil
 }
 
-// recordLoginFailure increments every bucket and prunes expired rows. A write
-// failure is logged and never changes the caller's 401. The write runs detached
-// from the caller's context (see throttleWriteContext) so a disconnecting client
-// cannot suppress the count.
-func (s *Service) recordLoginFailure(ctx context.Context, keys ...throttleKey) {
+// recordLoginFailure increments the client bucket and prunes expired rows. A
+// write failure is logged and never changes the caller's 401. The write runs
+// detached from the caller's context (see throttleWriteContext) so a
+// disconnecting client cannot suppress the count.
+func (s *Service) recordLoginFailure(ctx context.Context, k throttleKey) {
 	ctx, cancel := throttleWriteContext(ctx)
 	defer cancel()
 	now := s.clock().UTC()
@@ -137,11 +242,9 @@ func (s *Service) recordLoginFailure(ctx context.Context, keys ...throttleKey) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, k := range keys {
-		if err := recordThrottleFailure(ctx, tx, k, now); err != nil {
-			s.eventLogger().Error("login_throttle_error", "component", "auth", "error", err)
-			return
-		}
+	if err := recordThrottleFailure(ctx, tx, k, now); err != nil {
+		s.eventLogger().Error("login_throttle_error", "component", "auth", "error", err)
+		return
 	}
 	if err := pruneThrottle(ctx, tx, now); err != nil {
 		s.eventLogger().Error("login_throttle_error", "component", "auth", "error", err)
@@ -203,19 +306,17 @@ func recordThrottleFailure(ctx context.Context, tx *sql.Tx, k throttleKey, now t
 	return err
 }
 
-// clearLoginFailures deletes every bucket for a successful sign-in. Like
+// clearLoginFailures deletes the client bucket for a successful sign-in. Like
 // recordLoginFailure it runs detached from the request context, so a client that
-// disconnects mid-request cannot leave stale counters behind.
-func (s *Service) clearLoginFailures(ctx context.Context, keys ...throttleKey) {
+// disconnects mid-request cannot leave stale counters behind. Only the caller's
+// own bucket is cleared; another client's lock is untouched.
+func (s *Service) clearLoginFailures(ctx context.Context, k throttleKey) {
 	ctx, cancel := throttleWriteContext(ctx)
 	defer cancel()
-	for _, k := range keys {
-		if _, err := s.db.ExecContext(ctx,
-			`DELETE FROM login_throttle WHERE scope = ? AND key = ?`, k.scope, k.key,
-		); err != nil {
-			s.eventLogger().Error("login_throttle_error", "component", "auth", "error", err)
-			return
-		}
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM login_throttle WHERE scope = ? AND key = ?`, k.scope, k.key,
+	); err != nil {
+		s.eventLogger().Error("login_throttle_error", "component", "auth", "error", err)
 	}
 }
 

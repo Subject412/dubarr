@@ -67,7 +67,7 @@ Every Compose variable is documented in [docker/README.md](docker/README.md).
 
 Every request that arrives through a TLS-terminating proxy (SWAG, Traefik, Caddy, nginx) reaches Dubarr from the proxy's address, so login throttling would treat all clients as one. Add the proxy's source network under **Settings → Security options → Trusted proxies** — for example the proxy container's `/32` on a Docker bridge, or `192.168.0.0/24` when the proxy is another host.
 
-Only a connection from a listed network may set the client address from `X-Forwarded-For`; the rightmost address that is not itself a trusted proxy is used, and the header is ignored entirely otherwise. Configure the proxy to append the client address (or overwrite the header) and to strip any inbound `X-Forwarded-For` sent by clients.
+Only a connection from a listed network may set the client address from `X-Forwarded-For`; the rightmost hop that is not itself a trusted proxy is used, and the header is ignored entirely otherwise. List every proxy in the chain that appends a hop — the walk skips only hops that are themselves listed, so an unlisted proxy becomes the client and every caller behind it shares one bucket. If you cannot list them all, have the nearest proxy overwrite `X-Forwarded-For` with the address it received the connection from, and strip any inbound header from clients; callers behind an earlier proxy then share one bucket.
 
 Leave the list empty when Dubarr is reached directly: forwarded headers are then never trusted. Never list client networks, and never use `0.0.0.0/0` or `::/0` — either makes the header spoofable and the throttle pointless. The change applies on the next login; no restart.
 

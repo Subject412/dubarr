@@ -153,7 +153,8 @@ export const SETTINGS_SECTIONS = [
   {
     key: 'security.options',
     title: 'Security options',
-    description: 'Safety switches for the tag override.',
+    description:
+      'Safety switches for the tag override, and the proxies trusted to set X-Forwarded-For for the login throttle.',
     group: 'connections',
   },
 ] as const satisfies readonly SettingsSection[]

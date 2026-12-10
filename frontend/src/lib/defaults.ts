@@ -61,6 +61,7 @@ export const DEFAULT_SETTINGS: DubarrSettings = {
   },
   'security.options': {
     allow_force_tag_override: false,
+    trusted_proxies: [],
   },
   // The shipped strategy (#82, D4): the maximum-accuracy preset — one waveform
   // step on every checkpoint, then an MFCC second opinion where that answer

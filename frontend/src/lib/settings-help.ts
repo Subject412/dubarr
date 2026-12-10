@@ -65,6 +65,8 @@ export const SETTINGS_HELP: Record<SettingsSectionKey, Record<string, string>> =
   'security.options': {
     allow_force_tag_override:
       'Offers a "start without waiting" checkbox when an operator approves a Target that fails the tag filter: that one job bypasses the gate, queues at once and is never re-held. Off by default, and an approval that does not tick the box still holds the job until the Target is eligible.',
+    trusted_proxies:
+      'Trusted proxies: the networks whose TCP peer may set X-Forwarded-For, which the login throttle then treats as the client address instead of the peer. List only the proxy itself — the narrowest CIDR that covers it (for example 127.0.0.1/32 for a same-host proxy) — never client networks, and never 0.0.0.0/0 or ::/0. The caller is the rightmost address in the chain that is not itself a trusted proxy. An empty list ignores X-Forwarded-For entirely and keys every attempt by the direct peer, which is the safe default for a direct connection.',
   },
   'sync.defaults': {
     max_offset_sec:

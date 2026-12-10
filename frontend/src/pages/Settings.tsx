@@ -454,6 +454,18 @@ export function SettingsPage() {
     [data],
   )
 
+  // A security row served before #533 carries no trusted_proxies; the shipped
+  // empty list is merged in so an untouched save sends `[]` instead of leaving
+  // the key out of the section. The memo keeps the object identity stable, so
+  // the card only re-seeds on a real server change.
+  const securityOptions = useMemo<SecurityOptions>(
+    () => ({
+      ...DEFAULTS['security.options'],
+      ...(data?.['security.options'] as Partial<SecurityOptions> | undefined),
+    }),
+    [data],
+  )
+
   // Category navigation lives in the URL (`/settings?section=<key>`) so the
   // location is shareable and browser back/forward keeps working. Cards are
   // only scrolled, never remounted, so unsaved drafts survive a switch.
@@ -1143,7 +1155,7 @@ export function SettingsPage() {
         return (
           <Section<SecurityOptions>
             sectionKey="security.options"
-            value={(data['security.options'] as SecurityOptions) ?? DEFAULTS['security.options']}
+            value={securityOptions}
             save={save}
             {...dirtyProps}
           >
@@ -1154,6 +1166,15 @@ export function SettingsPage() {
                   help={settingsHelp('security.options', 'allow_force_tag_override')}
                   checked={draft.allow_force_tag_override}
                   onChange={(allow_force_tag_override) => update({ allow_force_tag_override })}
+                />
+                <StringListEditor
+                  label="Trusted proxies"
+                  inputLabel="Add trusted proxy"
+                  values={draft.trusted_proxies ?? []}
+                  onChange={(trusted_proxies) => update({ trusted_proxies })}
+                  placeholder="192.0.2.0/24 or 2001:db8::1"
+                  emptyText="No trusted proxies — X-Forwarded-For is ignored."
+                  help={settingsHelp('security.options', 'trusted_proxies')}
                 />
               </>
             )}

@@ -235,6 +235,7 @@ export const SETTINGS_LABELS: Readonly<
   },
   'security.options': {
     allow_force_tag_override: 'Allow force tag override',
+    trusted_proxies: 'Trusted proxies',
   },
   'arr.radarr': {
     base_url: 'Base URL',

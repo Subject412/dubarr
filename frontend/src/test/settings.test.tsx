@@ -729,11 +729,13 @@ describe('mux options (retired keep_bak switch)', () => {
 })
 
 describe('security options (vault_read_only and AV1 switches retired)', () => {
-  function mockSecurityFetch(): ReturnType<typeof vi.fn> {
+  function mockSecurityFetch(
+    onPut: () => Response = () => jsonResponse({ settings: {} }),
+  ): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.includes('/api/settings') && isMethod(init, 'PUT')) {
-        return jsonResponse({ settings: {} })
+        return onPut()
       }
       if (url.includes('/api/settings')) {
         return jsonResponse({
@@ -750,13 +752,20 @@ describe('security options (vault_read_only and AV1 switches retired)', () => {
     return fetchMock
   }
 
+  /** The Security card's own subtree, selected by its stable DOM id. */
+  function securityCard(): HTMLElement {
+    const element = document.getElementById(settingsSectionId('security.options'))
+    expect(element).not.toBeNull()
+    return element as HTMLElement
+  }
+
   it('renders the force tag override control and no retired switch', async () => {
     mockSecurityFetch()
     renderWithProviders(<SettingsPage />, { route: '/settings' })
     expect(await screen.findByRole('heading', { name: 'Security options' })).toBeInTheDocument()
 
     expect(
-      screen.getByText('Safety switches for the tag override.'),
+      screen.getByText(/Safety switches for the tag override/),
     ).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: 'Allow force tag override' })).toBeInTheDocument()
     expect(screen.queryByRole('switch', { name: 'Vault read-only' })).toBeNull()
@@ -785,12 +794,94 @@ describe('security options (vault_read_only and AV1 switches retired)', () => {
 
     const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
     const body = JSON.parse(String(put?.[1]?.body)) as {
-      settings: { 'security.options': { allow_force_tag_override: boolean } }
+      settings: {
+        'security.options': { allow_force_tag_override: boolean; trusted_proxies: string[] }
+      }
     }
-    expect(body.settings['security.options']).toEqual({ allow_force_tag_override: true })
+    expect(body.settings['security.options']).toEqual({
+      allow_force_tag_override: true,
+      trusted_proxies: [],
+    })
     // The help text documents the new reach of the switch (#48) without turning
     // every approval into a force run.
     expect(SETTINGS_HELP['security.options'].allow_force_tag_override).toMatch(/one job|one approved job|single item/i)
+  })
+
+  it('TestSecurityOptionsRendersTrustedProxies', async () => {
+    mockSecurityFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Security options' })).toBeInTheDocument()
+
+    const card = securityCard()
+    expect(within(card).getByText('Trusted proxies')).toBeInTheDocument()
+    expect(within(card).getByLabelText('Add trusted proxy')).toHaveAttribute(
+      'placeholder',
+      '192.0.2.0/24 or 2001:db8::1',
+    )
+    expect(
+      within(card).getByText('No trusted proxies — X-Forwarded-For is ignored.'),
+    ).toBeInTheDocument()
+
+    // The list follows the tag override switch, not the other way round.
+    const toggle = within(card).getByRole('switch', { name: 'Allow force tag override' })
+    const input = within(card).getByLabelText('Add trusted proxy')
+    expect(toggle.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // The help names the header and the empty-list behaviour.
+    const help = SETTINGS_HELP['security.options'].trusted_proxies
+    expect(help).toMatch(/X-Forwarded-For/)
+    expect(help).toMatch(/empty list ignores/i)
+    expect(
+      within(card).getByRole('button', { name: 'About Trusted proxies' }),
+    ).toBeInTheDocument()
+  })
+
+  it('TestSecurityOptionsSavesTrustedProxies', async () => {
+    const user = userEvent.setup()
+    const fetchMock = mockSecurityFetch()
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const input = await screen.findByLabelText('Add trusted proxy')
+    await user.type(input, '10.0.0.0/8{Enter}')
+    await user.type(input, '2001:db8::/32{Enter}')
+
+    await user.click(screen.getByLabelText('Save Security options'))
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
+    })
+
+    const put = fetchMock.mock.calls.find(([, init]) => isMethod(init, 'PUT'))
+    const body = JSON.parse(String(put?.[1]?.body)) as {
+      settings: {
+        'security.options': { allow_force_tag_override: boolean; trusted_proxies: string[] }
+      }
+    }
+    // Both entries ride the section, and the untouched toggle keeps its value.
+    expect(body.settings['security.options']).toEqual({
+      allow_force_tag_override: false,
+      trusted_proxies: ['10.0.0.0/8', '2001:db8::/32'],
+    })
+  })
+
+  it('TestSecurityOptionsTrustedProxyServerError', async () => {
+    const user = userEvent.setup()
+    const message =
+      'settings: invalid value: security.options: trusted_proxies: "10.0.0.0/33" is not an IP address or CIDR'
+    const fetchMock = mockSecurityFetch(() => jsonResponse({ error: message }, 400))
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+    expect(await screen.findByRole('heading', { name: 'Security options' })).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('Add trusted proxy'), '10.0.0.0/33{Enter}')
+    await user.click(screen.getByLabelText('Save Security options'))
+
+    // The server is the CIDR gate; its message names the field and the value
+    // and renders on the card through the shared section error path.
+    expect(await screen.findByText(/is not an IP address or CIDR/)).toBeInTheDocument()
+    expect(within(securityCard()).getByRole('alert')).toHaveTextContent(
+      'trusted_proxies: "10.0.0.0/33" is not an IP address or CIDR',
+    )
+    expect(screen.queryByText('saved')).toBeNull()
+    expect(fetchMock.mock.calls.some(([, init]) => isMethod(init, 'PUT'))).toBe(true)
   })
 })
 

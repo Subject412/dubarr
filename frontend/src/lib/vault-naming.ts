@@ -148,6 +148,18 @@ function parseToken(body: string): { part: Part } | { error: string } {
 
 /** Parse the pattern into literals and tokens; the first problem wins. */
 function parsePattern(raw: string): ParseResult {
+  // The pattern text is a file name, not a path (#534). A separator anywhere
+  // also covers absolute POSIX, UNC and drive shapes. The check is on the
+  // template text, not a rendered value: a separator in a token *value* is
+  // cleaned later and stays legal.
+  if (raw.includes('/') || raw.includes('\\')) {
+    return { error: 'The pattern must be a file name, not a path: "/" and "\\" are folder separators.' }
+  }
+  const trimmed = raw.trim()
+  if (trimmed === '.' || trimmed === '..') {
+    return { error: 'The pattern must be a file name, not a path: "." and ".." are not file names.' }
+  }
+
   const parts: Part[] = []
   let literal = ''
   for (let i = 0; i < raw.length; ) {

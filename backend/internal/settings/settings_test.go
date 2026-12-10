@@ -4262,6 +4262,154 @@ func TestVaultNamingRejectsLanguageTemplate(t *testing.T) {
 	}
 }
 
+// TestVaultNamingRejectsPathTemplate pins #534's narrowed rule at the settings
+// write gate: a pattern whose text is a path shape is refused with the section
+// and field named, and the stored row is untouched. A separator is refused
+// anywhere; only a *whole-template* "." / ".." is a path shape, so literal
+// punctuation such as "{Title}..{Year}" still saves.
+func TestVaultNamingRejectsPathTemplate(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	before, _, err := s.Get(ctx, KeyVaultNaming)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	for _, field := range []string{"movie_template", "episode_template"} {
+		for _, shape := range []string{
+			"{Title}/../../etc/x",
+			`{Title}\x`,
+			"/absolute/{Title}",
+			`\\server\share\{Title}`,
+			`C:\{Title}`,
+			"..",
+			".",
+		} {
+			t.Run(field+"/"+shape, func(t *testing.T) {
+				section := VaultNaming{
+					MovieTemplate:   DefaultMovieTemplate,
+					EpisodeTemplate: DefaultEpisodeTemplate,
+				}
+				if field == "movie_template" {
+					section.MovieTemplate = shape
+				} else {
+					section.EpisodeTemplate = shape
+				}
+				raw, err := json.Marshal(section)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				err = s.Set(ctx, KeyVaultNaming, raw)
+				if err == nil {
+					t.Fatalf("Set(%s=%q) = nil, want a refusal", field, shape)
+				}
+				if !errors.Is(err, ErrInvalidValue) {
+					t.Fatalf("error = %v, want ErrInvalidValue", err)
+				}
+				for _, want := range []string{KeyVaultNaming, field, "file name, not a path"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error = %v, want it to contain %q", err, want)
+					}
+				}
+			})
+		}
+	}
+
+	// A refusal leaves the stored section byte-for-byte untouched.
+	after, _, err := s.Get(ctx, KeyVaultNaming)
+	if err != nil {
+		t.Fatalf("Get after refusals: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("stored section changed to %s after a refused write", after)
+	}
+
+	// Literal dot punctuation is not a path component and still saves.
+	for _, field := range []string{"movie_template", "episode_template"} {
+		for _, good := range []string{"{Title}..{Year}", "{Title}..."} {
+			section := VaultNaming{
+				MovieTemplate:   DefaultMovieTemplate,
+				EpisodeTemplate: DefaultEpisodeTemplate,
+			}
+			if field == "movie_template" {
+				section.MovieTemplate = good
+			} else {
+				section.EpisodeTemplate = good
+			}
+			raw, err := json.Marshal(section)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if err := s.Set(ctx, KeyVaultNaming, raw); err != nil {
+				t.Fatalf("Set(%s=%q) = %v, want it accepted", field, good, err)
+			}
+		}
+	}
+}
+
+// TestVaultNamingServesLegacyPathTemplate is the issue's "GET must not fail"
+// criterion: validation is on write, so a stored path-shaped template is still
+// served by Get, All and Export, and it never blocks a later save elsewhere.
+func TestVaultNamingServesLegacyPathTemplate(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	legacyRaw, err := json.Marshal(VaultNaming{
+		MovieTemplate:   "{Title}/../../etc/x",
+		EpisodeTemplate: DefaultEpisodeTemplate,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy: %v", err)
+	}
+	legacy := string(legacyRaw)
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, legacy, KeyVaultNaming); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	served, ok, err := s.Get(ctx, KeyVaultNaming)
+	if err != nil || !ok {
+		t.Fatalf("Get = %v ok=%v, want a legacy row served", err, ok)
+	}
+	if got := decode[VaultNaming](t, served); got.MovieTemplate != "{Title}/../../etc/x" {
+		t.Fatalf("served movie_template = %q, want the stored legacy value", got.MovieTemplate)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if got := decode[VaultNaming](t, all[KeyVaultNaming]); got.MovieTemplate != "{Title}/../../etc/x" {
+		t.Fatalf("All movie_template = %q, want the stored legacy value", got.MovieTemplate)
+	}
+
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if got := decode[VaultNaming](t, exp.Settings[KeyVaultNaming]); got.MovieTemplate != "{Title}/../../etc/x" {
+		t.Fatalf("Export movie_template = %q, want the stored legacy value", got.MovieTemplate)
+	}
+
+	// A later valid write to a different key is not blocked by the legacy row.
+	if err := s.Set(ctx, KeyVaultOptions, json.RawMessage(`{"compress_references":true}`)); err != nil {
+		t.Fatalf("Set(other key) = %v, want the legacy naming row not to block it", err)
+	}
+
+	// Serving the legacy template does not migrate or delete it.
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, KeyVaultNaming).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Fatalf("stored row = %s, want it untouched at %s", stored, legacy)
+	}
+}
+
 func TestVaultNamingRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s := openStore(t)

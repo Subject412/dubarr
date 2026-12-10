@@ -4754,3 +4754,210 @@ func TestDiffSection(t *testing.T) {
 		t.Errorf("equal sections diff = %v, want none", equal)
 	}
 }
+
+// SecurityOptions.trusted_proxies is the only trust anchor for
+// X-Forwarded-For, so the stored form has to be predictable: a seeded install
+// serves [] (not null), bare addresses become single-host networks, CIDRs are
+// canonicalised, and duplicates collapse without reordering what the operator
+// typed.
+func TestSecurityOptionsTrustedProxiesDefaultsAndNormalisation(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+
+	seeded := string(mustGet(t, s, ctx, KeySecurityOptions))
+	if !strings.Contains(seeded, `"trusted_proxies":[]`) {
+		t.Fatalf("seeded security.options = %s, want trusted_proxies:[]", seeded)
+	}
+	if got := decode[SecurityOptions](t, mustGet(t, s, ctx, KeySecurityOptions)); got.TrustedProxies == nil {
+		t.Fatal("seeded trusted_proxies decoded to nil, want an empty slice")
+	}
+
+	t.Run("canonical order and dedupe", func(t *testing.T) {
+		body := `{"trusted_proxies":["192.0.2.5","2001:db8::1","2001:db8::/32","192.0.2.5/24","192.0.2.5"]}`
+		if err := s.Set(ctx, KeySecurityOptions, json.RawMessage(body)); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		got := decode[SecurityOptions](t, mustGet(t, s, ctx, KeySecurityOptions)).TrustedProxies
+		want := []string{"192.0.2.5/32", "2001:db8::1/128", "2001:db8::/32", "192.0.2.0/24"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("trusted_proxies = %v, want %v", got, want)
+		}
+	})
+
+	// An absent field and a JSON null both mean "trust nothing", which must
+	// land as [] so the served JSON never has a null to special-case.
+	t.Run("empty absent and null normalise to the empty list", func(t *testing.T) {
+		for _, body := range []string{
+			`{"trusted_proxies":[]}`,
+			`{"allow_force_tag_override":true}`,
+			`{"trusted_proxies":null}`,
+		} {
+			if err := s.Set(ctx, KeySecurityOptions, json.RawMessage(body)); err != nil {
+				t.Fatalf("Set(%s): %v", body, err)
+			}
+			raw := mustGet(t, s, ctx, KeySecurityOptions)
+			if !strings.Contains(string(raw), `"trusted_proxies":[]`) {
+				t.Errorf("Set(%s) served %s, want trusted_proxies:[]", body, raw)
+			}
+		}
+	})
+
+	// 0.0.0.0/0 and ::/0 are legal CIDRs; rejecting them is an ADR/deployment
+	// decision, not a parser one.
+	t.Run("wildcards are syntactically valid", func(t *testing.T) {
+		body := `{"trusted_proxies":["0.0.0.0/0","::/0"]}`
+		if err := s.Set(ctx, KeySecurityOptions, json.RawMessage(body)); err != nil {
+			t.Fatalf("Set(%s): %v", body, err)
+		}
+		got := decode[SecurityOptions](t, mustGet(t, s, ctx, KeySecurityOptions)).TrustedProxies
+		want := []string{"0.0.0.0/0", "::/0"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("trusted_proxies = %v, want %v", got, want)
+		}
+	})
+}
+
+// A malformed entry must be refused before anything is stored: accepting one
+// silently would either trust nothing (safe but invisible) or trust a wider
+// network than the operator believes.
+func TestSecurityOptionsTrustedProxiesValidationTable(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	before := string(mustGet(t, s, ctx, KeySecurityOptions))
+
+	for _, bad := range []string{
+		"foo",
+		"192.0.2.0/33",
+		"2001:db8::/129",
+		"",
+		"192.0.2.1:8080",
+		"example.com",
+	} {
+		body, err := json.Marshal(SecurityOptions{TrustedProxies: []string{bad}})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", bad, err)
+		}
+		err = s.Set(ctx, KeySecurityOptions, body)
+		if err == nil {
+			t.Errorf("Set(trusted_proxies=[%q]) accepted a malformed entry", bad)
+			continue
+		}
+		if !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("Set(%q) error = %v, want ErrInvalidValue", bad, err)
+		}
+		for _, want := range []string{"security.options", "trusted_proxies", fmt.Sprintf("%q", bad)} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Set(%q) error %q should name %s", bad, err, want)
+			}
+		}
+		if after := string(mustGet(t, s, ctx, KeySecurityOptions)); after != before {
+			t.Errorf("Set(%q) changed the stored row: %s, want %s", bad, after, before)
+		}
+	}
+
+	// The empty list is the shipped default and stays writable.
+	if err := s.Set(ctx, KeySecurityOptions, json.RawMessage(`{"trusted_proxies":[]}`)); err != nil {
+		t.Fatalf("Set(empty trusted_proxies): %v", err)
+	}
+	if got := decode[SecurityOptions](t, mustGet(t, s, ctx, KeySecurityOptions)).TrustedProxies; len(got) != 0 {
+		t.Errorf("trusted_proxies = %v, want empty", got)
+	}
+}
+
+// Export and import need no trusted-proxy code: Export re-serves the section
+// and import is a normal Apply. This pins that the field survives both.
+func TestSecurityOptionsTrustedProxiesRoundTripAndExport(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	body := `{"allow_force_tag_override":true,"trusted_proxies":["10.0.0.0/8","2001:db8::/32"]}`
+	if err := s.Set(ctx, KeySecurityOptions, json.RawMessage(body)); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	want := []string{"10.0.0.0/8", "2001:db8::/32"}
+	if got := decode[SecurityOptions](t, mustGet(t, s, ctx, KeySecurityOptions)); !reflect.DeepEqual(got.TrustedProxies, want) || !got.AllowForceTagOverride {
+		t.Fatalf("served security.options = %+v, want %v with the override on", got, want)
+	}
+
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	exported, ok := exp.Settings[KeySecurityOptions]
+	if !ok {
+		t.Fatal("Export dropped security.options")
+	}
+	if !strings.Contains(string(exported), `"trusted_proxies":["10.0.0.0/8","2001:db8::/32"]`) {
+		t.Errorf("exported security.options = %s, want the normalized array", exported)
+	}
+
+	// Import-shaped write: the exported section goes back in through Apply.
+	if err := s.Apply(ctx, map[string]json.RawMessage{KeySecurityOptions: exported}); err != nil {
+		t.Fatalf("Apply(exported section): %v", err)
+	}
+	if got := decode[SecurityOptions](t, mustGet(t, s, ctx, KeySecurityOptions)); !reflect.DeepEqual(got.TrustedProxies, want) {
+		t.Errorf("after import trusted_proxies = %v, want %v", got.TrustedProxies, want)
+	}
+}
+
+// A row stored before the field existed still serves an explicit empty list on
+// Get/All/Export, and the legacy bytes stay untouched until the operator saves.
+func TestSecurityOptionsLegacyRowServesEmptyTrustedProxies(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	if err := s.Seed(ctx, t.TempDir()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	legacy := `{"allow_force_tag_override":true}`
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, legacy, KeySecurityOptions); err != nil {
+		t.Fatalf("write legacy row: %v", err)
+	}
+
+	served := mustGet(t, s, ctx, KeySecurityOptions)
+	if !strings.Contains(string(served), `"trusted_proxies":[]`) {
+		t.Errorf("served %s, want trusted_proxies:[]", served)
+	}
+	sec := decode[SecurityOptions](t, served)
+	if sec.TrustedProxies == nil || len(sec.TrustedProxies) != 0 || !sec.AllowForceTagOverride {
+		t.Errorf("served security.options = %+v, want an empty non-nil list and the stored override", sec)
+	}
+
+	all, err := s.All(ctx)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if !strings.Contains(string(all[KeySecurityOptions]), `"trusted_proxies":[]`) {
+		t.Errorf("All serves %s, want trusted_proxies:[]", all[KeySecurityOptions])
+	}
+	exp, err := s.Export(ctx)
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if !strings.Contains(string(exp.Settings[KeySecurityOptions]), `"trusted_proxies":[]`) {
+		t.Errorf("Export serves %s, want trusted_proxies:[]", exp.Settings[KeySecurityOptions])
+	}
+
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, KeySecurityOptions).Scan(&stored); err != nil {
+		t.Fatalf("read stored row: %v", err)
+	}
+	if stored != legacy {
+		t.Errorf("stored row = %s, want it untouched at %s", stored, legacy)
+	}
+
+	// A write of the legacy payload is normalised on the way in.
+	if err := s.Set(ctx, KeySecurityOptions, json.RawMessage(legacy)); err != nil {
+		t.Fatalf("Set(legacy payload): %v", err)
+	}
+	if got := string(mustGet(t, s, ctx, KeySecurityOptions)); !strings.Contains(got, `"trusted_proxies":[]`) {
+		t.Errorf("normalised write serves %s, want trusted_proxies:[]", got)
+	}
+}

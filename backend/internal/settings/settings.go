@@ -8,7 +8,7 @@
 //	languages.policy   donor/target/reference language groups, export mode
 //	target.tag_filter  Processing Gate: filename tags + optional arr tags/roots (ADR-0005, ADR-0009)
 //	sync.defaults      max offset, checkpoint/preview sampling positions, parallel checkpoints, low-pass band
-//	security.options   tag override
+//	security.options   tag override, trusted proxy addresses/CIDRs
 //	mux.options        mux output destination mode, replace or separate (ADR-0011)
 //	audio.options      opt-in Transcode Rules: codec/channels/bitrate/sample rate (ADR-0010)
 //	watch.options      watch-folder scan cadence and stability window
@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -438,6 +439,84 @@ func (o StrategyOptions) MarshalJSON() ([]byte, error) {
 // SecurityOptions are appliance-wide safety switches.
 type SecurityOptions struct {
 	AllowForceTagOverride bool `json:"allow_force_tag_override"`
+	// TrustedProxies are the IP addresses and CIDRs whose TCP peer may set
+	// X-Forwarded-For. Empty (the default) means no proxy is trusted and the
+	// header is ignored.
+	TrustedProxies []string `json:"trusted_proxies"`
+}
+
+// ParseTrustedProxies validates the X-Forwarded-For trust anchor. A bare IPv4
+// or IPv6 address is normalised to a single-host network (/32 or /128), a CIDR
+// keeps its network, every entry is canonicalised to net.IPNet.String() form,
+// and exact duplicates are dropped while the operator's order is preserved.
+//
+// The error names the field and the offending value: a typo in the trust list
+// would otherwise silently change whose forwarded header is believed. The list
+// is syntax-checked only, so 0.0.0.0/0 and ::/0 are accepted; refusing those is
+// a deployment rule, not a parser one.
+func ParseTrustedProxies(values []string) ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		n, ok := parseTrustedProxy(raw)
+		if !ok {
+			return nil, fmt.Errorf("trusted_proxies: %q is not an IP address or CIDR", raw)
+		}
+		canonical := n.String()
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		nets = append(nets, n)
+	}
+	return nets, nil
+}
+
+// TrustedProxyNets is the lenient read path for deriving a login throttle key:
+// a legacy or hand-edited row must not break sign-in, so malformed entries are
+// skipped instead of reported. It never errors, and an all-invalid list yields
+// an empty result, which callers treat as "trust no proxy".
+func TrustedProxyNets(values []string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		n, ok := parseTrustedProxy(raw)
+		if !ok {
+			continue
+		}
+		canonical := n.String()
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		nets = append(nets, n)
+	}
+	return nets
+}
+
+// parseTrustedProxy turns one stored entry into a network. It accepts a bare
+// address (normalised to a one-host network) or a CIDR and nothing else:
+// host:port pairs, host names and out-of-range prefixes are refused.
+func parseTrustedProxy(raw string) (*net.IPNet, bool) {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return nil, false
+	}
+	if strings.Contains(entry, "/") {
+		_, network, err := net.ParseCIDR(entry)
+		if err != nil {
+			return nil, false
+		}
+		return network, true
+	}
+	ip := net.ParseIP(entry)
+	if ip == nil {
+		return nil, false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return &net.IPNet{IP: v4, Mask: net.CIDRMask(32, 32)}, true
+	}
+	return &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}, true
 }
 
 // Mux output destination modes (ADR-0011).
@@ -767,6 +846,7 @@ func Defaults(dataDir string) map[string]any {
 		},
 		KeySecurityOptions: SecurityOptions{
 			AllowForceTagOverride: false,
+			TrustedProxies:        []string{},
 		},
 		KeyMuxOptions: MuxOptions{
 			OutputMode:  MuxOutputReplace,
@@ -1248,13 +1328,18 @@ func serveable(key, value string) json.RawMessage {
 		}
 		return blob
 	case KeySecurityOptions:
-		// A row written before vault_read_only was retired still carries it.
-		// Decoding into the current schema and re-marshalling drops it, so the
-		// API never serves a setting that no longer exists. The stored row is
-		// left untouched.
+		// A row written before vault_read_only was retired still carries it,
+		// and one written before trusted_proxies existed has no such field.
+		// Decoding into the current schema and re-marshalling drops the retired
+		// key and materialises the empty proxy list, so the API never serves a
+		// setting that no longer exists and never serves null where clients
+		// expect an array. The stored row is left untouched.
 		var p SecurityOptions
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return raw
+		}
+		if p.TrustedProxies == nil {
+			p.TrustedProxies = []string{}
 		}
 		blob, err := json.Marshal(p)
 		if err != nil {
@@ -1715,6 +1800,9 @@ func normalize(key string, raw json.RawMessage) (string, error) {
 	case KeySecurityOptions:
 		var p SecurityOptions
 		err = strict(raw, &p)
+		if err == nil {
+			err = validateSecurityOptions(&p)
+		}
 		v = p
 	case KeyMuxOptions:
 		var p MuxOptions
@@ -1923,6 +2011,23 @@ func validateStorage(p *StoragePaths) error {
 			return errors.New("storage.paths.work_dir must not be the watch folder or inside it (storage.paths.watch_dir)")
 		}
 	}
+	return nil
+}
+
+// validateSecurityOptions canonicalises the trusted-proxy list and refuses a
+// malformed entry. Storing the canonical form means a bare address saved once is
+// served as /32, a CIDR is served in network form, and the same network cannot
+// appear twice under different spellings.
+func validateSecurityOptions(p *SecurityOptions) error {
+	nets, err := ParseTrustedProxies(p.TrustedProxies)
+	if err != nil {
+		return err
+	}
+	canonical := make([]string, 0, len(nets))
+	for _, n := range nets {
+		canonical = append(canonical, n.String())
+	}
+	p.TrustedProxies = canonical
 	return nil
 }
 

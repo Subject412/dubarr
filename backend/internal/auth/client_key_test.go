@@ -114,6 +114,34 @@ func TestClientKeyHost(t *testing.T) {
 			want:       "203.0.113.9",
 		},
 		{
+			name:       "bare IPv4 hop with port is accepted",
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"203.0.113.9:5555"},
+			trusted:    []string{"10.0.0.0/8"},
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "IPv4-mapped IPv6 hop canonicalises to plain IPv4",
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"::ffff:203.0.113.9"},
+			trusted:    []string{"10.0.0.0/8"},
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "upper-case uncompressed IPv6 hop canonicalises",
+			remoteAddr: "[2001:db8::10]:443",
+			xff:        []string{"2001:DB8:BEEF:0:0:0:0:7"},
+			trusted:    []string{"2001:db8::/64"},
+			want:       "2001:db8:beef::7",
+		},
+		{
+			name:       "zoned IPv6 hop falls back to the peer",
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"fe80::1%eth0"},
+			trusted:    []string{"10.0.0.0/8"},
+			want:       "10.0.0.1",
+		},
+		{
 			name:       "IPv6 trusted peer and IPv6 hop",
 			remoteAddr: "[2001:db8::10]:443",
 			xff:        []string{"2001:db8:beef::7"},
@@ -151,6 +179,28 @@ func TestClientKeyHost(t *testing.T) {
 					tc.remoteAddr, tc.xff, tc.trusted, got, tc.want)
 			}
 		})
+	}
+
+	// Same caller, same key: the plain address, its IPv4-mapped IPv6 spelling,
+	// and a port-bearing or bracketed hop must all land in one bucket rather
+	// than splitting the brute-force budget across spellings.
+	trusted := trustedNets(t, "10.0.0.0/8")
+	plain := clientKeyHost("10.0.0.1:443", []string{"203.0.113.9"}, trusted)
+	for name, hop := range map[string]string{
+		"IPv4-mapped IPv6": "::ffff:203.0.113.9",
+		"bare IPv4 port":   "203.0.113.9:5555",
+		"bracketed":        "[203.0.113.9]",
+	} {
+		if got := clientKeyHost("10.0.0.1:443", []string{hop}, trusted); got != plain {
+			t.Errorf("%s hop %q key = %q, want the plain IPv4 key %q", name, hop, got, plain)
+		}
+	}
+	v6trusted := trustedNets(t, "2001:db8::/64")
+	v6plain := clientKeyHost("[2001:db8::10]:443", []string{"2001:db8:beef::7"}, v6trusted)
+	for _, hop := range []string{"2001:DB8:BEEF:0:0:0:0:7", "[2001:db8:beef::7]:443"} {
+		if got := clientKeyHost("[2001:db8::10]:443", []string{hop}, v6trusted); got != v6plain {
+			t.Errorf("IPv6 hop %q key = %q, want the canonical key %q", hop, got, v6plain)
+		}
 	}
 }
 

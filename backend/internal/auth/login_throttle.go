@@ -124,7 +124,10 @@ func splitXFF(values []string) []string {
 }
 
 // parseHop normalises one X-Forwarded-For entry: it trims surrounding space,
-// strips an optional port or brackets, and reports whether the rest is an IP.
+// strips an optional port or brackets, parses the rest and returns the parsed
+// address's canonical form (net.IP.String). Canonicalising here is what makes
+// ::ffff:203.0.113.7, an upper-case or uncompressed IPv6 spelling, and a
+// bracketed or port-bearing hop all key the same bucket as the plain address.
 func parseHop(raw string) (string, bool) {
 	hop := strings.TrimSpace(raw)
 	if hop == "" {
@@ -134,10 +137,11 @@ func parseHop(raw string) (string, bool) {
 		hop = h
 	}
 	hop = strings.Trim(hop, "[]")
-	if net.ParseIP(hop) == nil {
+	ip := net.ParseIP(hop)
+	if ip == nil {
 		return "", false
 	}
-	return hop, true
+	return ip.String(), true
 }
 
 // ipInAny reports whether host (a bare IP, optionally bracketed) falls inside

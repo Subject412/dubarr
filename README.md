@@ -63,6 +63,14 @@ Every Compose variable is documented in [docker/README.md](docker/README.md).
 
 `/config` holds the database and the keyfile. Back it up, because losing it loses your encrypted secrets. Startup problems show in `docker compose logs -f dubarr`.
 
+### Behind a reverse proxy
+
+Every request that arrives through a TLS-terminating proxy (SWAG, Traefik, Caddy, nginx) reaches Dubarr from the proxy's address, so login throttling would treat all clients as one. Add the proxy's source network under **Settings → Security options → Trusted proxies** — for example the proxy container's `/32` on a Docker bridge, or `192.168.0.0/24` when the proxy is another host.
+
+Only a connection from a listed network may set the client address from `X-Forwarded-For`; the rightmost address that is not itself a trusted proxy is used, and the header is ignored entirely otherwise. Configure the proxy to append the client address (or overwrite the header) and to strip any inbound `X-Forwarded-For` sent by clients.
+
+Leave the list empty when Dubarr is reached directly: forwarded headers are then never trusted. Never list client networks, and never use `0.0.0.0/0` or `::/0` — either makes the header spoofable and the throttle pointless. The change applies on the next login; no restart.
+
 ## Linux binary
 
 Download the archive for your architecture from [the releases page](https://github.com/Subject412/dubarr/releases), verify it, then install:

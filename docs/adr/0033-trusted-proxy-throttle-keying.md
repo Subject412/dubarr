@@ -45,10 +45,14 @@ configured the proxy.
 - Brute force is bounded per source, not per account. An attacker with many
   addresses is no longer account-limited; the trade is deliberate, and the
   alternative was an attacker-controlled lockout of the only account.
-- A proxy deployment must list the proxy's own source network, or every client
-  shares one bucket and the lockout returns. The failure is visible — the whole
-  appliance locks at once — and the README's Docker section says how to set the
-  list.
+- A proxy deployment must list **every** proxy in the chain that appends a hop,
+  not just the nearest one. The walk skips a hop only when that hop is itself
+  listed, so an unlisted proxy deeper in the chain becomes the key and every
+  caller behind it shares one bucket — the same lockout this ADR removes. The
+  fallback is for the nearest proxy to overwrite `X-Forwarded-For` with the
+  address it received the connection from, leaving one hop; anything in front of
+  that proxy then collapses its callers into one bucket. The README's Docker
+  section says both.
 - A wrong entry is a security change, not a nuisance: trusting a range that
   reaches clients lets them forge `X-Forwarded-For` and escape the gate. The
   proxy must append the immediate peer (or overwrite the header) and strip any

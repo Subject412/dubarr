@@ -3,13 +3,17 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Subject412/dubarr/backend/internal/settings"
 )
 
 const (
@@ -61,18 +65,118 @@ type throttleKey struct {
 	key   string
 }
 
-// clientThrottleKey keys on the TCP peer address. Forwarded headers are ignored
-// until the trusted-proxy list lands in P3 of the same plan, so a reverse proxy
-// shows up as one client for now.
-func clientThrottleKey(r *http.Request) throttleKey {
-	host := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+// clientThrottleKey names the caller's bucket. With no trusted proxies it is
+// the TCP peer address, exactly as in P1; behind a proxy listed in
+// security.options.trusted_proxies the key follows X-Forwarded-For under
+// clientKeyHost's rightmost-untrusted-hop rule.
+func clientThrottleKey(r *http.Request, trusted []*net.IPNet) throttleKey {
+	host := clientKeyHost(r.RemoteAddr, r.Header.Values("X-Forwarded-For"), trusted)
+	return throttleKey{scope: throttleScopeClient, key: truncateUTF8(host, loginThrottleKeyMax)}
+}
+
+// clientKeyHost derives the throttle host from the TCP peer and, when that peer
+// is inside one of the trusted networks, from X-Forwarded-For:
+//
+//   - an untrusted peer ignores the header entirely, so spoofing it cannot
+//     move the caller to another bucket;
+//   - for a trusted peer, walk the header right to left and take the first hop
+//     that is not itself a trusted proxy — a client can prepend junk, so only
+//     the rightmost untrusted hop is the caller;
+//   - absent, empty, malformed, or all-trusted chains fall back to the peer.
+//
+// Only X-Forwarded-For is read; X-Real-IP, Forwarded, and CF-Connecting-IP are
+// deliberately ignored. Multiple header lines are joined on "," before the walk.
+func clientKeyHost(remoteAddr string, xff []string, trusted []*net.IPNet) string {
+	peer := peerHost(remoteAddr)
+	if len(trusted) == 0 || !ipInAny(peer, trusted) {
+		return peer
+	}
+	hops := splitXFF(xff)
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip, ok := parseHop(hops[i])
+		if !ok {
+			return peer
+		}
+		if ipInAny(ip, trusted) {
+			continue
+		}
+		return ip
+	}
+	return peer
+}
+
+// peerHost returns the host part of a RemoteAddr, falling back to the raw
+// string when it has no port. Empty peers become "unknown", as in P1.
+func peerHost(remoteAddr string) string {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		host = h
 	}
 	if host == "" {
 		host = "unknown"
 	}
-	return throttleKey{scope: throttleScopeClient, key: truncateUTF8(host, loginThrottleKeyMax)}
+	return host
+}
+
+// splitXFF flattens X-Forwarded-For header lines into hops, preserving order.
+func splitXFF(values []string) []string {
+	return strings.Split(strings.Join(values, ","), ",")
+}
+
+// parseHop normalises one X-Forwarded-For entry: it trims surrounding space,
+// strips an optional port or brackets, and reports whether the rest is an IP.
+func parseHop(raw string) (string, bool) {
+	hop := strings.TrimSpace(raw)
+	if hop == "" {
+		return "", false
+	}
+	if h, _, err := net.SplitHostPort(hop); err == nil {
+		hop = h
+	}
+	hop = strings.Trim(hop, "[]")
+	if net.ParseIP(hop) == nil {
+		return "", false
+	}
+	return hop, true
+}
+
+// ipInAny reports whether host (a bare IP, optionally bracketed) falls inside
+// one of the trusted networks. Unparseable hosts are never trusted.
+func ipInAny(host string, trusted []*net.IPNet) bool {
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	for _, n := range trusted {
+		if n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedProxies loads the X-Forwarded-For trust anchor for one login attempt.
+// It is read per request (one indexed SELECT), not cached. A read or decode
+// error is logged and treated as the empty list: configuration that cannot be
+// read must never make a forwarded header trusted.
+func (s *Service) trustedProxies(ctx context.Context) []*net.IPNet {
+	if s.settings == nil {
+		return nil
+	}
+	raw, ok, err := s.settings.Get(ctx, settings.KeySecurityOptions)
+	if err != nil {
+		s.eventLogger().Error("trusted_proxy_config_error", "component", "auth", "error", err)
+		return nil
+	}
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var opts settings.SecurityOptions
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		s.eventLogger().Error("trusted_proxy_config_error", "component", "auth", "error", err)
+		return nil
+	}
+	return settings.TrustedProxyNets(opts.TrustedProxies)
 }
 
 // clock is the single time source for throttle decisions.

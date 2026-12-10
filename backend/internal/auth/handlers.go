@@ -214,7 +214,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	username := strings.TrimSpace(req.Username)
-	key := clientThrottleKey(r)
+	key := clientThrottleKey(r, s.trustedProxies(ctx))
 
 	until, locked, err := s.loginLocked(ctx, key)
 	if err != nil {

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,6 +39,17 @@ type Dependencies struct {
 	// login_succeeded) and throttle errors. Optional: nil falls back to
 	// slog.Default.
 	Logger *slog.Logger
+	// Settings supplies security.options, whose trusted_proxies list decides
+	// whether X-Forwarded-For may name the login throttle bucket. Optional: nil
+	// means no proxy is trusted and the header is ignored.
+	Settings SettingsReader
+}
+
+// SettingsReader is the slice of the settings store auth needs: it reads one
+// section without auth opening the settings table itself. *settings.Store
+// satisfies it directly; tests pass a fake.
+type SettingsReader interface {
+	Get(ctx context.Context, key string) (json.RawMessage, bool, error)
 }
 
 // User is the authenticated principal exposed in API responses and in the
@@ -59,6 +71,8 @@ type Service struct {
 	keySourceChanged func() bool
 	// logger is nil unless the composition root supplies it.
 	logger *slog.Logger
+	// settings is nil unless the composition root supplies it.
+	settings SettingsReader
 	// now is the clock seam for throttle tests; nil means time.Now.
 	now func() time.Time
 
@@ -72,7 +86,7 @@ func New(deps Dependencies) *Service {
 	if ttl <= 0 {
 		ttl = defaultSessionTTL
 	}
-	return &Service{db: deps.DB, ttl: ttl, keyringAvailable: deps.KeyringAvailable, keySourceChanged: deps.KeySourceChanged, logger: deps.Logger}
+	return &Service{db: deps.DB, ttl: ttl, keyringAvailable: deps.KeyringAvailable, keySourceChanged: deps.KeySourceChanged, logger: deps.Logger, settings: deps.Settings}
 }
 
 // RegisterRoutes mounts every auth endpoint on mux and returns the service so

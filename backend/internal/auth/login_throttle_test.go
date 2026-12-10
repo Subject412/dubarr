@@ -621,7 +621,7 @@ func TestLoginThrottleHoldsWhenClientDisconnects(t *testing.T) {
 	cancel()
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	req.RemoteAddr = "127.0.0.1:54321"
-	client := clientThrottleKey(req)
+	client := clientThrottleKey(req, nil)
 	for i := 0; i < loginFailureThreshold; i++ {
 		svc.recordLoginFailure(ctx, client)
 	}
@@ -709,7 +709,7 @@ func TestLoginThrottleDoesNotThrottleSetup(t *testing.T) {
 func TestClientThrottleKeyTruncated(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	r.RemoteAddr = strings.Repeat("a", 200)
-	key := clientThrottleKey(r)
+	key := clientThrottleKey(r, nil)
 	if len(key.key) != loginThrottleKeyMax {
 		t.Errorf("client key length = %d, want %d", len(key.key), loginThrottleKeyMax)
 	}

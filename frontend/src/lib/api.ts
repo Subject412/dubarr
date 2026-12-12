@@ -1628,6 +1628,13 @@ export type SyncApplication = {
    * the UI says nothing; the value is measured, never the requested cut.
    */
   trimmed_ms?: number
+  /**
+   * The measured milliseconds the published constant-offset track ends before
+   * the film (#536): no dub audio covers that tail and playback falls back to
+   * the target's original language. Absent (or 0) means the dub covers the film
+   * (or its length was unknown), so the UI says nothing.
+   */
+  dub_shortfall_ms?: number
 }
 
 export type SyncReport = {
@@ -1835,6 +1842,13 @@ export type MuxQueueItem = {
    * here. The server always sends it; optional only so older fixtures compile.
    */
   manual?: boolean
+  /**
+   * The measured milliseconds the published dub track ends before the film
+   * (#536), recorded before the mux so a live `muxing` row shows it. Absent
+   * means the dub covers the film (or the length was unknown); the value never
+   * changes the state.
+   */
+  dub_shortfall_ms?: number
   updated_at?: string
 }
 
@@ -2007,6 +2021,11 @@ export type MuxHistoryItem = {
    * so its own id is the publishing job id (#342).
    */
   manual: boolean
+  /**
+   * The measured milliseconds the published dub track ends before the film
+   * (#536). Absent means the dub covered the film (or the length was unknown).
+   */
+  dub_shortfall_ms?: number
   created_at: string
   finished_at: string
 }

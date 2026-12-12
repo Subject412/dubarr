@@ -1593,3 +1593,28 @@ describe('Mux Queue badge column (#331)', () => {
     expect(row.querySelector('.min-w-0.flex-1')).not.toBeNull()
   })
 })
+
+describe('dub shortfall (#536)', () => {
+  it('shows the warning on a live muxing row whose dub ends early', async () => {
+    const { fetchMock } = muxFetch({
+      items: [queueItem({ id: 60, state: 'muxing', dub_shortfall_ms: 241000 })],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-60')
+    expect(within(row).getByTestId('mux-shortfall-60')).toHaveTextContent(
+      'The dub ends 4:01 before the film',
+    )
+  })
+
+  it('says nothing on a covering row', async () => {
+    const { fetchMock } = muxFetch({ items: [queueItem({ id: 61, state: 'muxing' })] })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />)
+
+    const row = await screen.findByTestId('mux-row-61')
+    expect(within(row).queryByTestId('mux-shortfall-61')).toBeNull()
+    expect(within(row).queryByText(/The dub ends/)).toBeNull()
+  })
+})

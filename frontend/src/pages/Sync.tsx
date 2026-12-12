@@ -38,6 +38,7 @@ import { CheckpointChart } from '../components/CheckpointChart'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { MuxBenchDrawer, type BenchFeedback } from '../components/MuxBenchDrawer'
 import { DEFAULT_SETTINGS } from '../lib/defaults'
+import { dubShortfallSentence } from '../lib/dub-shortfall'
 import { helpIdFor } from '../lib/help-id'
 import { formatSettingValue, settingsFieldLabel } from '../lib/settings-diff'
 import {
@@ -823,6 +824,7 @@ function JobRow({
 }) {
   const status = jobStatusBadge(job)
   const verdict = job.report ? verdictBadge(job.report.verdict) : null
+  const shortfallMS = job.report?.application?.dub_shortfall_ms
   const startRequested = job.requested || requested
 
   let primary: ReactNode = null
@@ -878,6 +880,14 @@ function JobRow({
           {job.force_ignore_tag_filter && (
             <span data-testid={`sync-job-forced-${job.id}`}>
               <Badge tone="warning">started without waiting</Badge>
+            </span>
+          )}
+          {shortfallMS !== undefined && (
+            <span
+              data-testid={`sync-job-shortfall-${job.id}`}
+              className="text-[11px] text-amber-300/90"
+            >
+              {dubShortfallSentence(shortfallMS)}
             </span>
           )}
           {verdict && <Badge tone={verdict.tone}>{verdict.label}</Badge>}
@@ -978,6 +988,9 @@ function JobInspector({
   // removed, so a listed value is a finding; absent means the dub fitted.
   const trimmedMS = data.report?.application?.trimmed_ms ?? 0
   const applicationNote = data.report?.application?.note
+  // #536: a recorded shortfall is a finding, never nothing, so the warning is
+  // the report's own number in one sentence.
+  const dubShortfallMS = data.report?.application?.dub_shortfall_ms
   const finished =
     data.status === 'done' ||
     data.status === 'failed' ||
@@ -1176,6 +1189,14 @@ function JobInspector({
               <p data-testid="sync-application" className="text-[11px] text-accent-400">
                 {applicationNote}
               </p>
+            )}
+
+            {dubShortfallMS !== undefined && (
+              <Alert tone="warning">
+                <span data-testid="sync-dub-shortfall">
+                  {dubShortfallSentence(dubShortfallMS)}
+                </span>
+              </Alert>
             )}
 
             {data.report.reason && <Alert tone="warning">{data.report.reason}</Alert>}

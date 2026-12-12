@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import type { ExtractionHistoryItem, MuxHistoryItem } from '../../lib/api'
+import { dubShortfallSentence } from '../../lib/dub-shortfall'
 import { relativeTime } from '../../lib/library'
 import { Badge, Button, Card } from '../ui'
 
@@ -206,6 +207,14 @@ export function MuxHistoryRow({ item }: { item: MuxHistoryItem }) {
             data-testid={`mux-history-reason-${item.id}`}
           >
             {reason}
+          </p>
+        )}
+        {item.dub_shortfall_ms !== undefined && (
+          <p
+            className="mt-1 text-[11px] text-amber-300/90"
+            data-testid={`mux-history-shortfall-${item.id}`}
+          >
+            {dubShortfallSentence(item.dub_shortfall_ms)}
           </p>
         )}
       </td>

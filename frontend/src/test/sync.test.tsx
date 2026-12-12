@@ -2294,6 +2294,24 @@ describe('dub shortfall (#536)', () => {
     expect(screen.queryByTestId('sync-job-shortfall-93')).toBeNull()
     expect(screen.queryByText(/The dub ends/)).toBeNull()
   })
+
+  it('treats a zero field as covering the film, like an absent one', async () => {
+    // The wire contract omits a zero, but a served literal 0 must not read as
+    // "ends 0:01 before the film": only a positive value is a finding.
+    const job = makeJob({
+      id: 94,
+      report: makeReport({
+        application: { mode: 'copy', note: 'copied untouched', dub_shortfall_ms: 0 },
+      }),
+    })
+    stubJob(job)
+    renderWithProviders(<SyncPage />, { route: '/sync' })
+
+    expect(await screen.findByTestId('verdict-badge')).toBeInTheDocument()
+    expect(screen.queryByTestId('sync-dub-shortfall')).toBeNull()
+    expect(screen.queryByTestId('sync-job-shortfall-94')).toBeNull()
+    expect(screen.queryByText(/The dub ends/)).toBeNull()
+  })
 })
 
 describe('Studio session overrides (#340)', () => {

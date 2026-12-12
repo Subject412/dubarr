@@ -593,4 +593,19 @@ describe('dub shortfall (#536)', () => {
     expect(within(row).queryByTestId('mux-history-shortfall-7')).toBeNull()
     expect(within(row).queryByText(/The dub ends/)).toBeNull()
   })
+
+  it('treats a zero field as covering the film, like an absent one', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = historyFetch({
+      muxes: () => ({ body: pageOf([muxItem({ dub_shortfall_ms: 0 })]) }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />)
+
+    await user.click(await screen.findByRole('tab', { name: 'Media muxing' }))
+    const muxes = visiblePanel()
+    const row = await within(muxes).findByTestId('mux-history-row-7')
+    expect(within(row).queryByTestId('mux-history-shortfall-7')).toBeNull()
+    expect(within(row).queryByText(/The dub ends/)).toBeNull()
+  })
 })

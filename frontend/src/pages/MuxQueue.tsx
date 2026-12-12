@@ -308,7 +308,7 @@ function MuxQueueRow({
           {item.state_reason}
         </p>
       )}
-      {item.dub_shortfall_ms !== undefined && (
+      {item.dub_shortfall_ms !== undefined && item.dub_shortfall_ms > 0 && (
         <p
           data-testid={`mux-shortfall-${item.id}`}
           className="mt-1 text-[11px] text-amber-300/90"

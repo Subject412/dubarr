@@ -209,7 +209,7 @@ export function MuxHistoryRow({ item }: { item: MuxHistoryItem }) {
             {reason}
           </p>
         )}
-        {item.dub_shortfall_ms !== undefined && (
+        {item.dub_shortfall_ms !== undefined && item.dub_shortfall_ms > 0 && (
           <p
             className="mt-1 text-[11px] text-amber-300/90"
             data-testid={`mux-history-shortfall-${item.id}`}

@@ -2,6 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { VaultPage } from '../pages/Vault'
+import { queryKeys } from '../lib/hooks'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
 const TRACKS = {
@@ -453,9 +454,95 @@ describe('vault organise preview and apply (#47)', () => {
     expect(within(attention).getByText(/could not be undone/i)).toBeInTheDocument()
   })
 
-  it('names the files to inspect when a run needs attention (#127)', async () => {
-    const FAILED_SOURCE = '/vault/Minions.S01E02.pl.mka'
-    const FAILED_DESTINATION = '/vault/Minions/Season 01/Minions - S01E02 [Dubbing AC3 2.0].pl.mka'
+  it('raises the needs_attention alarm after a failed apply without a refresh', async () => {
+    const user = userEvent.setup()
+    let applied = false
+    mockOrganise({
+      apply: () => {
+        // A needs_attention apply is a 500 even though it wrote the run.
+        applied = true
+        return jsonResponse(
+          {
+            code: 'manual_attention',
+            error: 'the rename partly failed and could not be undone',
+            files: ['/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka'],
+          },
+          500,
+        )
+      },
+      runs: () =>
+        jsonResponse({
+          items: applied
+            ? [
+                {
+                  id: 9,
+                  started_at: '2026-11-27T20:10:00Z',
+                  finished_at: '2026-11-27T20:10:04Z',
+                  status: 'needs_attention',
+                  plan_hash: 'sha256:def456',
+                  file_count: 40,
+                  detail: 'stage=rename: permission denied',
+                  files: [
+                    {
+                      source_path: '/vault/Angry Birds.2016.pl.mka',
+                      destination_path:
+                        '/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka',
+                      result: 'failed',
+                    },
+                  ],
+                },
+              ]
+            : [],
+        }),
+    })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    // The page started with no organise runs, so the alarm only appears if the
+    // failed apply invalidates the runs read.
+    await waitFor(() =>
+      expect(view.client.getQueryState(queryKeys.organiseRuns)?.status).toBe('success'),
+    )
+    expect(screen.queryByTestId('organise-run-alert')).toBeNull()
+
+    await runPreview(user)
+    await confirmApply(user, /^Yes, move/)
+
+    const alert = await screen.findByTestId('organise-run-alert-9')
+    expect(within(alert).getByText(/#9/)).toBeInTheDocument()
+    expect(within(alert).getByText(/needs your attention/i)).toBeInTheDocument()
+    expect(
+      within(alert).getByText('/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka'),
+    ).toBeInTheDocument()
+    expect(within(alert).getByRole('link', { name: 'See the run in History' })).toHaveAttribute(
+      'href',
+      '/history?tab=organise',
+    )
+  })
+})
+
+describe('Library organise history (#539)', () => {
+  const FAILED_SOURCE = '/vault/Minions.S01E02.pl.mka'
+  const FAILED_DESTINATION = '/vault/Minions/Season 01/Minions - S01E02 [Dubbing AC3 2.0].pl.mka'
+
+  /** A page whose vault and organise-run reads have both settled. */
+  async function settled(view: ReturnType<typeof renderWithProviders>) {
+    await screen.findByRole('heading', { name: 'Library' })
+    await waitFor(() =>
+      expect(view.client.getQueryState(queryKeys.organiseRuns)?.status).toBe('success'),
+    )
+  }
+
+  it('renders no Organise history card when the vault has no runs', async () => {
+    mockOrganise({ runs: () => jsonResponse({ items: [] }) })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    await settled(view)
+    expect(screen.queryByText('Organise history')).toBeNull()
+    expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()
+    expect(screen.queryByText('No rename has been applied')).toBeNull()
+  })
+
+  it('raises a danger alert with the run id and paths when a run needs attention', async () => {
     mockOrganise({
       runs: () =>
         jsonResponse({
@@ -469,32 +556,11 @@ describe('vault organise preview and apply (#47)', () => {
               file_count: 40,
               detail: 'stage=rename: permission denied',
               files: [
-                {
-                  source_path: SOURCE,
-                  destination_path: DESTINATION,
-                  result: 'reconciled',
-                },
+                { source_path: SOURCE, destination_path: DESTINATION, result: 'reconciled' },
                 {
                   source_path: FAILED_SOURCE,
                   destination_path: FAILED_DESTINATION,
                   result: 'failed',
-                },
-              ],
-            },
-            {
-              // An applied row is the ordinary case: it must stay one row even
-              // if a file list ever came back with it.
-              id: 1,
-              started_at: '2026-11-27T19:00:00Z',
-              finished_at: '2026-11-27T19:00:02Z',
-              status: 'applied',
-              plan_hash: 'sha256:abc123',
-              file_count: 41,
-              files: [
-                {
-                  source_path: '/vault/Other.2001.pl.mka',
-                  destination_path: '/vault/Other (2001)/Other (2001).pl.mka',
-                  result: 'reconciled',
                 },
               ],
             },
@@ -503,30 +569,30 @@ describe('vault organise preview and apply (#47)', () => {
     })
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    const attention = await screen.findByTestId('organise-run-files-3')
+    const alert = await screen.findByTestId('organise-run-alert-3')
+    expect(within(alert).getByRole('alert').className).toContain('red-950')
+    expect(within(alert).getByText(/#3/)).toBeInTheDocument()
+    expect(within(alert).getByText(/needs your attention/i)).toBeInTheDocument()
+    expect(within(alert).getByText(/stage=rename: permission denied/)).toBeInTheDocument()
     // The reconciled file is at its destination, so that is the path to check.
-    expect(within(attention).getByText(DESTINATION)).toBeInTheDocument()
-    expect(within(attention).getByText('moved, database pointed at the new path')).toBeInTheDocument()
+    expect(within(alert).getByText(DESTINATION)).toBeInTheDocument()
+    expect(within(alert).getByText('moved, database pointed at the new path')).toBeInTheDocument()
     // The failed file never moved, so its source is the path to check — and the
     // destination is named too, because the row may mean the database update
     // alone failed after the file had already moved.
-    expect(within(attention).getByText(FAILED_SOURCE)).toBeInTheDocument()
-    expect(within(attention).getByText('never moved')).toBeInTheDocument()
-    expect(within(attention).getByText(FAILED_DESTINATION)).toBeInTheDocument()
-    expect(within(attention).getByText(/or already at/i)).toBeInTheDocument()
-    expect(within(attention).getByText(/if the move happened/i)).toBeInTheDocument()
-    expect(within(attention).getByText(/check these paths/i)).toBeInTheDocument()
-    // The paths replace the Logs pointer rather than sitting next to it.
-    expect(within(attention).queryByText(/Logs page/i)).toBeNull()
-
-    const clean = screen.getByTestId('organise-run-applied-1')
-    expect(within(clean).getByText('Files moved')).toBeInTheDocument()
-    expect(within(clean).queryByText('/vault/Other (2001)/Other (2001).pl.mka')).toBeNull()
-    expect(within(clean).queryByText(/moved, database pointed/i)).toBeNull()
-    expect(within(clean).queryByText(/check these paths/i)).toBeNull()
+    expect(within(alert).getByText(FAILED_SOURCE)).toBeInTheDocument()
+    expect(within(alert).getByText('never moved')).toBeInTheDocument()
+    expect(within(alert).getByText(FAILED_DESTINATION)).toBeInTheDocument()
+    expect(within(alert).getByText(/check these paths/i)).toBeInTheDocument()
+    expect(within(alert).getByRole('link', { name: 'See the run in History' })).toHaveAttribute(
+      'href',
+      '/history?tab=organise',
+    )
+    // Completed runs never appear on Library: no table in any state.
+    expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()
   })
 
-  it('renders a run that needs attention differently from a clean run', async () => {
+  it('keeps completed and rolled-back runs off Library', async () => {
     mockOrganise({
       runs: () =>
         jsonResponse({
@@ -535,10 +601,9 @@ describe('vault organise preview and apply (#47)', () => {
               id: 2,
               started_at: '2026-11-27T20:10:00Z',
               finished_at: '2026-11-27T20:10:04Z',
-              status: 'needs_attention',
+              status: 'rolled_back',
               plan_hash: 'sha256:def456',
               file_count: 3,
-              detail: 'stage=sql: database is locked',
             },
             {
               id: 1,
@@ -551,108 +616,104 @@ describe('vault organise preview and apply (#47)', () => {
           ],
         }),
     })
-    renderWithProviders(<VaultPage />, { route: '/vault' })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    const attention = await screen.findByTestId('organise-run-needs_attention-2')
-    expect(within(attention).getByText(/Needs your attention/)).toBeInTheDocument()
-    expect(within(attention).getByText(/check the file paths this run logged/i)).toBeInTheDocument()
-
-    const clean = screen.getByTestId('organise-run-applied-1')
-    expect(within(clean).getByText('Files moved')).toBeInTheDocument()
-    expect(within(clean).queryByText(/Needs your attention/)).toBeNull()
-    expect(within(clean).queryByText(/check the file paths/i)).toBeNull()
+    await settled(view)
+    expect(screen.queryByTestId('organise-run-alert')).toBeNull()
+    expect(screen.queryByText('Organise history')).toBeNull()
+    expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()
+    expect(screen.queryByText(/needs your attention/i)).toBeNull()
   })
 
-  it('shows a failed file at its source with a fallback destination', async () => {
-    const FAILED_SOURCE = '/vault/Angry Birds.2016.pl.mka'
-    const FAILED_DESTINATION = '/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka'
+  it('falls back to the Logs page when a needs_attention run has no file list', async () => {
     mockOrganise({
       runs: () =>
         jsonResponse({
           items: [
             {
-              id: 4,
+              id: 7,
               started_at: '2026-11-27T20:10:00Z',
               finished_at: '2026-11-27T20:10:04Z',
               status: 'needs_attention',
-              plan_hash: 'sha256:ghi789',
-              file_count: 2,
-              detail: 'stage=sql: database is locked',
-              files: [
-                {
-                  source_path: FAILED_SOURCE,
-                  destination_path: FAILED_DESTINATION,
-                  result: 'failed',
-                },
-              ],
+              plan_hash: 'sha256:def456',
+              file_count: 5,
             },
           ],
         }),
     })
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    const files = await screen.findByTestId('organise-run-files-4')
-    // Both paths are named: the source is where the file should be, the
-    // destination is where it is if only the database update failed.
-    expect(within(files).getByText(FAILED_SOURCE)).toBeInTheDocument()
-    expect(within(files).getByText('never moved')).toBeInTheDocument()
-    expect(within(files).getByText(FAILED_DESTINATION)).toBeInTheDocument()
-    expect(within(files).getByText(/or already at/i)).toBeInTheDocument()
-    expect(within(files).getByText(/database update failed/i)).toBeInTheDocument()
+    const alert = await screen.findByTestId('organise-run-alert-7')
+    expect(
+      within(alert).getByText(/check the file paths this run logged on the Logs page/i),
+    ).toBeInTheDocument()
+    expect(within(alert).queryByTestId('organise-run-files-7')).toBeNull()
+    expect(within(alert).getByRole('link', { name: 'See the run in History' })).toHaveAttribute(
+      'href',
+      '/history?tab=organise',
+    )
   })
 
-  it('shows only the source for a failed file with no destination', async () => {
-    const FAILED_SOURCE = '/vault/Orphan.2001.pl.mka'
-    mockOrganise({
-      runs: () =>
-        jsonResponse({
-          items: [
-            {
-              id: 5,
-              started_at: '2026-11-27T20:10:00Z',
-              finished_at: '2026-11-27T20:10:04Z',
-              status: 'needs_attention',
-              plan_hash: 'sha256:jkl012',
-              file_count: 1,
-              detail: 'stage=rename: permission denied',
-              files: [{ source_path: FAILED_SOURCE, destination_path: '', result: 'failed' }],
-            },
-          ],
-        }),
-    })
+  it('warns when the organise runs read fails', async () => {
+    mockOrganise({ runs: () => jsonResponse({ error: 'boom' }, 500) })
     renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    const files = await screen.findByTestId('organise-run-files-5')
-    expect(within(files).getByText(FAILED_SOURCE)).toBeInTheDocument()
-    expect(within(files).getByText('never moved')).toBeInTheDocument()
-    // No destination to fall back to: no second line, no repeated path.
-    expect(within(files).queryByText(/or already at/i)).toBeNull()
+    const warning = await screen.findByTestId('organise-runs-error')
+    expect(within(warning).getByRole('alert')).toHaveTextContent(
+      'Could not check organise runs: boom',
+    )
+    // The failure is a warning, not a silent absence of the only alarm.
+    expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()
   })
 
-  it('leaves a reconciled file at its destination alone', async () => {
+  it('keeps the needs_attention alarm when a background refetch fails', async () => {
+    let calls = 0
     mockOrganise({
-      runs: () =>
-        jsonResponse({
-          items: [
-            {
-              id: 6,
-              started_at: '2026-11-27T20:10:00Z',
-              finished_at: '2026-11-27T20:10:04Z',
-              status: 'needs_attention',
-              plan_hash: 'sha256:mno345',
-              file_count: 2,
-              detail: 'stage=sql: database is locked',
-              files: [{ source_path: SOURCE, destination_path: DESTINATION, result: 'reconciled' }],
-            },
-          ],
-        }),
+      runs: () => {
+        calls += 1
+        if (calls === 1) {
+          return jsonResponse({
+            items: [
+              {
+                id: 9,
+                started_at: '2026-11-27T20:10:00Z',
+                finished_at: '2026-11-27T20:10:04Z',
+                status: 'needs_attention',
+                plan_hash: 'sha256:def456',
+                file_count: 40,
+                detail: 'stage=rename: permission denied',
+                files: [
+                  {
+                    source_path: FAILED_SOURCE,
+                    destination_path: FAILED_DESTINATION,
+                    result: 'failed',
+                  },
+                ],
+              },
+            ],
+          })
+        }
+        // The refetch the apply invalidation triggers fails: the cached alarm
+        // must survive it, not be replaced by a generic warning.
+        return jsonResponse({ error: 'boom' }, 500)
+      },
     })
-    renderWithProviders(<VaultPage />, { route: '/vault' })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    const files = await screen.findByTestId('organise-run-files-6')
-    expect(within(files).getByText(DESTINATION)).toBeInTheDocument()
-    expect(within(files).getByText('moved, database pointed at the new path')).toBeInTheDocument()
-    expect(within(files).queryByText(SOURCE)).toBeNull()
-    expect(within(files).queryByText(/or already at/i)).toBeNull()
+    const alert = await screen.findByTestId('organise-run-alert-9')
+    expect(within(alert).getByText(FAILED_SOURCE)).toBeInTheDocument()
+
+    await view.client.refetchQueries({ queryKey: queryKeys.organiseRuns })
+
+    expect(await screen.findByTestId('organise-runs-error')).toHaveTextContent(
+      'Could not check organise runs: boom',
+    )
+    const kept = screen.getByTestId('organise-run-alert-9')
+    expect(within(kept).getByText(/needs your attention/i)).toBeInTheDocument()
+    expect(within(kept).getByText(FAILED_SOURCE)).toBeInTheDocument()
+    expect(within(kept).getByRole('link', { name: 'See the run in History' })).toHaveAttribute(
+      'href',
+      '/history?tab=organise',
+    )
   })
 })

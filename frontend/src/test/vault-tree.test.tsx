@@ -242,4 +242,63 @@ describe('the vault Library tree', () => {
     expect(within(flat).getByRole('heading', { level: 2, name: /Show/ })).toBeInTheDocument()
     expect(within(flat).queryAllByRole('heading', { level: 3 })).toEqual([])
   })
+
+  it('renders a flat series folder beside a series node with the same folder', async () => {
+    const user = userEvent.setup()
+    // `tvseries/Show` holds root-level episodes (flat) while
+    // `tvseries/Show/Season 2` makes a series node for the same folder prefix;
+    // the two siblings must not share a React key.
+    mockVault([
+      episode('tvseries/Show', 'Show.S01E01.pl.mka', { id: 6, title: 'Show' }),
+      episode('tvseries/Show/Season 2', 'Show.S02E01.pl.mka', {
+        id: 7,
+        title: 'Show',
+        season_number: 2,
+      }),
+    ])
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const flat = await screen.findByTestId('vault-group-tvseries/Show')
+    const series = screen.getByTestId('vault-series-tvseries/Show')
+    expect(within(flat).queryAllByRole('heading', { level: 3 })).toEqual([])
+    const flatToggle = within(flat).getByRole('button')
+    const seriesToggle = within(series).getByRole('button')
+    expect(flatToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(seriesToggle).toHaveAttribute('aria-expanded', 'false')
+
+    await user.click(flatToggle)
+    expect(flatToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(seriesToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(within(flat).getByTestId('vault-item-6')).toBeInTheDocument()
+
+    await user.click(seriesToggle)
+    expect(seriesToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(within(series).getByTestId('vault-group-tvseries/Show/Season 2')).toBeInTheDocument()
+    // The flat node keeps its own row and its own open state.
+    expect(within(flat).getByTestId('vault-item-6')).toBeInTheDocument()
+    expect(flatToggle).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('labels a nested season folder with its full remainder, not just the leaf', async () => {
+    const user = userEvent.setup()
+    mockVault([
+      episode('tvseries/Show/Season 1/Extras', 'Show.S01E01.Extras.pl.mka', {
+        id: 8,
+        title: 'Show',
+      }),
+    ])
+    renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const series = await screen.findByTestId('vault-series-tvseries/Show')
+    await user.click(within(series).getByRole('button'))
+
+    const season = within(series).getByTestId('vault-group-tvseries/Show/Season 1/Extras')
+    expect(
+      within(season).getByRole('heading', { level: 3, name: /Season 1\/Extras/ }),
+    ).toBeInTheDocument()
+    // The subtitle still carries the complete folder path.
+    expect(within(season).getByText('tvseries/Show/Season 1/Extras')).toBeInTheDocument()
+    // The leaf alone never becomes the heading.
+    expect(within(season).queryByText('Extras')).toBeNull()
+  })
 })

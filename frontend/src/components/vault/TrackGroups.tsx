@@ -213,6 +213,7 @@ function FolderGroup({
   onHistory,
   headingLevel = 2,
   seriesName,
+  label,
 }: {
   group: VaultGroup
   onHistory: (item: VaultItem) => void
@@ -220,9 +221,15 @@ function FolderGroup({
   headingLevel?: 2 | 3
   /** The series this folder belongs to, when it is a season under one. */
   seriesName?: string
+  /**
+   * The heading text when it is not the leaf name: a nested season keeps the
+   * folder remainder (`Season 1/Extras`), never just `Extras`.
+   */
+  label?: string
 }) {
   const [open, setOpen] = useState(false)
   const bodyID = useId()
+  const name = label ?? group.name
   const Heading = headingLevel === 3 ? 'h3' : 'h2'
   // The attention column exists only for a group that has something to say, so
   // a healthy group's table has no empty trailing cells.
@@ -247,11 +254,12 @@ function FolderGroup({
           <span aria-hidden="true" className="text-zinc-500">
             {open ? '▾' : '▸'}
           </span>
-          {/* Visible text stays the leaf name; the series prefix only names the
-              toggle for keyboard and screen-reader users. */}
+          {/* Visible text stays the leaf name (or the season remainder); the
+              series prefix only names the toggle for keyboard and
+              screen-reader users. */}
           {seriesName && <span className="sr-only">{seriesName} · </span>}
-          <span className="text-sm font-semibold text-zinc-100">{group.name}</span>
-          {group.folder !== group.name && (
+          <span className="text-sm font-semibold text-zinc-100">{name}</span>
+          {group.folder !== name && (
             <span className="font-mono text-xs text-zinc-500">{group.folder}</span>
           )}
           <span className="text-xs text-zinc-500">
@@ -292,8 +300,8 @@ function FolderGroup({
           <table
             aria-label={
               seriesName
-                ? `Archived tracks in ${seriesName} · ${group.name}`
-                : `Archived tracks in ${group.name}`
+                ? `Archived tracks in ${seriesName} · ${name}`
+                : `Archived tracks in ${name}`
             }
             className="w-full min-w-[52rem] border-collapse text-left"
           >
@@ -424,6 +432,7 @@ function SeriesGroup({
               group={season.group}
               headingLevel={3}
               seriesName={node.name}
+              label={season.name}
               onHistory={onHistory}
             />
           ))}
@@ -451,9 +460,13 @@ export function TrackGroups({ items, sets }: { items: VaultItem[]; sets?: VaultS
     <div className="space-y-3">
       {nodes.map((node) =>
         node.kind === 'series' ? (
-          <SeriesGroup key={node.folder} node={node} onHistory={setHistoryTrack} />
+          <SeriesGroup key={`series:${node.folder}`} node={node} onHistory={setHistoryTrack} />
         ) : (
-          <FolderGroup key={node.group.folder} group={node.group} onHistory={setHistoryTrack} />
+          <FolderGroup
+            key={`folder:${node.group.folder}`}
+            group={node.group}
+            onHistory={setHistoryTrack}
+          />
         ),
       )}
       <TrackHistoryModal item={historyTrack} onClose={() => setHistoryTrack(null)} />

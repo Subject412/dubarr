@@ -3,10 +3,11 @@ import type { VaultItem, VaultSetItem } from '../../lib/api'
 import {
   attentionLabel,
   createdLabel,
-  groupVaultTracks,
+  groupVaultTree,
   mediaHeading,
   setStateTone,
   type VaultGroup,
+  type VaultSeriesNode,
   type VaultSetGroup,
 } from '../../lib/vault'
 import { Badge, Button } from '../ui'
@@ -207,15 +208,29 @@ function SetHeaderRow({
   )
 }
 
-function TrackGroup({
+function FolderGroup({
   group,
   onHistory,
+  headingLevel = 2,
+  seriesName,
+  label,
 }: {
   group: VaultGroup
   onHistory: (item: VaultItem) => void
+  /** 2 for a top-level group; 3 for a season nested under a series. */
+  headingLevel?: 2 | 3
+  /** The series this folder belongs to, when it is a season under one. */
+  seriesName?: string
+  /**
+   * The heading text when it is not the leaf name: a nested season keeps the
+   * folder remainder (`Season 1/Extras`), never just `Extras`.
+   */
+  label?: string
 }) {
   const [open, setOpen] = useState(false)
   const bodyID = useId()
+  const name = label ?? group.name
+  const Heading = headingLevel === 3 ? 'h3' : 'h2'
   // The attention column exists only for a group that has something to say, so
   // a healthy group's table has no empty trailing cells.
   const attentionColumn = group.items.some(
@@ -228,7 +243,7 @@ function TrackGroup({
       data-testid={`vault-group-${group.folder === '' ? 'root' : group.folder}`}
       className="overflow-hidden rounded-xl border border-ink-800 bg-ink-900 shadow-sm"
     >
-      <h2>
+      <Heading>
         <button
           type="button"
           aria-expanded={open}
@@ -239,8 +254,12 @@ function TrackGroup({
           <span aria-hidden="true" className="text-zinc-500">
             {open ? '▾' : '▸'}
           </span>
-          <span className="text-sm font-semibold text-zinc-100">{group.name}</span>
-          {group.folder !== group.name && (
+          {/* Visible text stays the leaf name (or the season remainder); the
+              series prefix only names the toggle for keyboard and
+              screen-reader users. */}
+          {seriesName && <span className="sr-only">{seriesName} · </span>}
+          <span className="text-sm font-semibold text-zinc-100">{name}</span>
+          {group.folder !== name && (
             <span className="font-mono text-xs text-zinc-500">{group.folder}</span>
           )}
           <span className="text-xs text-zinc-500">
@@ -259,7 +278,7 @@ function TrackGroup({
             </span>
           )}
         </button>
-      </h2>
+      </Heading>
       {/* Collapsed, the set summary is the only way to see the donor and state. */}
       {!open && group.sets.length > 0 && (
         <div className="flex flex-wrap gap-1.5 border-t border-ink-800 px-4 py-2">
@@ -279,7 +298,11 @@ function TrackGroup({
       {open && (
         <div id={bodyID} className="overflow-x-auto border-t border-ink-800">
           <table
-            aria-label={`Archived tracks in ${group.name}`}
+            aria-label={
+              seriesName
+                ? `Archived tracks in ${seriesName} · ${name}`
+                : `Archived tracks in ${name}`
+            }
             className="w-full min-w-[52rem] border-collapse text-left"
           >
             <thead>
@@ -345,20 +368,107 @@ function SetTableRows({
 }
 
 /**
+ * One arr title folder and the seasons beneath it. The heading is the series
+ * folder's own text, so two series' first seasons are distinguishable without
+ * reading the path. Collapsed by default, like every group; the header still
+ * carries the season/track counts and the attention roll-up.
+ */
+function SeriesGroup({
+  node,
+  onHistory,
+}: {
+  node: VaultSeriesNode
+  onHistory: (item: VaultItem) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const bodyID = useId()
+  const count = node.items.length
+  const seasons = node.seasons.length
+  return (
+    <section
+      data-testid={`vault-series-${node.folder}`}
+      className="overflow-hidden rounded-xl border border-ink-800 bg-ink-900 shadow-sm"
+    >
+      <h2>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={bodyID}
+          onClick={() => setOpen((value) => !value)}
+          className="flex w-full flex-wrap items-center gap-3 px-4 py-3 text-left hover:bg-ink-800/40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent-500"
+        >
+          <span aria-hidden="true" className="text-zinc-500">
+            {open ? '▾' : '▸'}
+          </span>
+          <span className="text-sm font-semibold text-zinc-100">{node.name}</span>
+          <span className="font-mono text-xs text-zinc-500">{node.folder}</span>
+          <span className="text-xs text-zinc-500">
+            {`${seasons} ${seasons === 1 ? 'season' : 'seasons'} · ${count} ${
+              count === 1 ? 'track' : 'tracks'
+            }`}
+          </span>
+          {node.attention.length > 0 && (
+            <span className="ml-auto flex flex-wrap items-center gap-1.5">
+              {node.attention.map((entry) => (
+                <Badge
+                  key={entry.state}
+                  tone={entry.state === 'needs_organise' ? 'warning' : 'neutral'}
+                >
+                  {entry.label} ({entry.count})
+                </Badge>
+              ))}
+            </span>
+          )}
+        </button>
+      </h2>
+      {open && (
+        <div
+          id={bodyID}
+          className="space-y-2 border-t border-ink-800 bg-ink-950/30 p-3"
+        >
+          {node.seasons.map((season) => (
+            <FolderGroup
+              key={season.group.folder}
+              group={season.group}
+              headingLevel={3}
+              seriesName={node.name}
+              label={season.name}
+              onHistory={onHistory}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+/**
  * The audio Library's archive, grouped by the vault folder each file is in and
- * by Vault Set within that folder. Groups start collapsed so a large vault
- * opens as a list of titles; the header carries the folder path, the track
- * count, any attention roll-up and (collapsed) each set with its donor and
- * state. `sets` is the `GET /api/vault/sets` answer when the page has loaded it.
+ * by Vault Set within that folder. A series gets its own heading with its
+ * season folders nested beneath it (display-only: the folders and files are
+ * untouched); movies, the vault root, and folders that do not follow the
+ * projected `root/series/season…` shape keep the flat leaf grouping. Every
+ * group starts collapsed so a large vault opens as a list of titles; a header
+ * carries the folder path, the track count, any attention roll-up and
+ * (collapsed) each set with its donor and state. `sets` is the
+ * `GET /api/vault/sets` answer when the page has loaded it.
  */
 export function TrackGroups({ items, sets }: { items: VaultItem[]; sets?: VaultSetItem[] }) {
-  const groups = groupVaultTracks(items, sets)
+  const nodes = groupVaultTree(items, sets)
   const [historyTrack, setHistoryTrack] = useState<VaultItem | null>(null)
   return (
     <div className="space-y-3">
-      {groups.map((group) => (
-        <TrackGroup key={group.folder} group={group} onHistory={setHistoryTrack} />
-      ))}
+      {nodes.map((node) =>
+        node.kind === 'series' ? (
+          <SeriesGroup key={`series:${node.folder}`} node={node} onHistory={setHistoryTrack} />
+        ) : (
+          <FolderGroup
+            key={`folder:${node.group.folder}`}
+            group={node.group}
+            onHistory={setHistoryTrack}
+          />
+        ),
+      )}
       <TrackHistoryModal item={historyTrack} onClose={() => setHistoryTrack(null)} />
     </div>
   )

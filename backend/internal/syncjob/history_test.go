@@ -404,7 +404,8 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 	if _, err := f.db.DB.Exec(`
 		UPDATE sync_mux_jobs
 		   SET target_video_path = ?, target_lang_iso2 = 'pl', calculated_offset_ms = -1200,
-		       checkpoints_json = '{"verdict":"unambiguous","precision_ms":1.5}',
+		       checkpoints_json = '{"verdict":"unambiguous","precision_ms":1.5,`+
+		`"application":{"mode":"copy","note":"copied untouched","dub_shortfall_ms":853000}}',
 		       output_path = ?, origin_queue_id = ?
 		 WHERE id = ?`,
 		"/media/Shrek (2001).mkv", "/out/Shrek (2001).mkv", donor, completed); err != nil {
@@ -459,6 +460,7 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 		CalculatedOffsetMS:  -1200,
 		Verdict:             "unambiguous",
 		PrecisionMS:         1.5,
+		DubShortfallMS:      853000,
 		OutputPath:          "/out/Shrek (2001).mkv",
 		Reason:              "The mux completed.",
 		OriginDonorFilename: "Shrek.donor.mkv",
@@ -469,6 +471,30 @@ func TestHistoryPayloadCarriesTheRow(t *testing.T) {
 	}
 	if item := byID[manual]; !item.Manual {
 		t.Errorf("mux %d without an origin reads manual=false, want true", manual)
+	}
+	if item := byID[manual]; item.DubShortfallMS != 0 {
+		t.Errorf("covering mux shortfall = %d, want 0", item.DubShortfallMS)
+	}
+
+	// The zero shortfall is omitted from the payload, not serialised as 0
+	// (#536); the completed row carries the measured 853000.
+	rawRec := historyGet(t, f.mux, "/api/history/muxes")
+	var raw struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rawRec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw mux history: %v", err)
+	}
+	rawByID := map[int64]map[string]any{}
+	for _, item := range raw.Items {
+		id, _ := item["id"].(float64)
+		rawByID[int64(id)] = item
+	}
+	if _, ok := rawByID[completed]["dub_shortfall_ms"]; !ok {
+		t.Error("completed mux is missing dub_shortfall_ms")
+	}
+	if value, ok := rawByID[manual]["dub_shortfall_ms"]; ok {
+		t.Errorf("covering mux serialises dub_shortfall_ms = %v, want the key absent at zero", value)
 	}
 
 	if item := byID[rejected]; item.Reason == store.CancelReasonRejection ||

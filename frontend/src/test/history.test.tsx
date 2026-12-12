@@ -562,3 +562,50 @@ describe('History empty and error states', () => {
     expect(within(extraction).queryByText('No extractions yet')).toBeNull()
   })
 })
+
+describe('dub shortfall (#536)', () => {
+  it('shows the warning on a completed mux row forever', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = historyFetch({
+      muxes: () => ({ body: pageOf([muxItem({ dub_shortfall_ms: 241000 })]) }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />)
+
+    await user.click(await screen.findByRole('tab', { name: 'Media muxing' }))
+    const muxes = visiblePanel()
+    const row = await within(muxes).findByTestId('mux-history-row-7')
+    expect(within(row).getByTestId('mux-history-shortfall-7')).toHaveTextContent(
+      'The dub ends 4:01 before the film',
+    )
+    expect(within(row).getByText('Completed')).toBeInTheDocument()
+  })
+
+  it('says nothing on a row with no recorded shortfall', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = historyFetch({ muxes: () => ({ body: pageOf([muxItem()]) }) })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />)
+
+    await user.click(await screen.findByRole('tab', { name: 'Media muxing' }))
+    const muxes = visiblePanel()
+    const row = await within(muxes).findByTestId('mux-history-row-7')
+    expect(within(row).queryByTestId('mux-history-shortfall-7')).toBeNull()
+    expect(within(row).queryByText(/The dub ends/)).toBeNull()
+  })
+
+  it('treats a zero field as covering the film, like an absent one', async () => {
+    const user = userEvent.setup()
+    const { fetchMock } = historyFetch({
+      muxes: () => ({ body: pageOf([muxItem({ dub_shortfall_ms: 0 })]) }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />)
+
+    await user.click(await screen.findByRole('tab', { name: 'Media muxing' }))
+    const muxes = visiblePanel()
+    const row = await within(muxes).findByTestId('mux-history-row-7')
+    expect(within(row).queryByTestId('mux-history-shortfall-7')).toBeNull()
+    expect(within(row).queryByText(/The dub ends/)).toBeNull()
+  })
+})

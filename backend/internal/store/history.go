@@ -112,6 +112,10 @@ type MuxHistoryRow struct {
 	// failed job, whose dismissal bumps updated_at, so the stamp is the
 	// dismissal write rather than the failure.
 	FinishedAt string
+	// DubShortfallMS is the report's application.dub_shortfall_ms: how far the
+	// published constant-offset track ends before the film (#536). 0 when the
+	// report carries none, including every row older than the field.
+	DubShortfallMS int64
 }
 
 // ExtractionHistoryPage and MuxHistoryPage are one keyset page. NextBeforeID is
@@ -368,7 +372,7 @@ func (s *Store) ListMuxHistory(ctx context.Context, q HistoryQuery) (MuxHistoryP
 			row.Episode = &v
 		}
 		row.LanguageName = probe.LanguageName(row.LangISO2)
-		row.Verdict, row.PrecisionMS = queueReportFields(report)
+		row.Verdict, row.PrecisionMS, row.DubShortfallMS = queueReportFields(report)
 		// TargetFilename is stored as a path; the row labels the file.
 		row.TargetFilename = filepath.Base(row.TargetFilename)
 		switch row.Status {

@@ -15,6 +15,7 @@ import { MuxBenchDrawer, mediaLabel, type BenchFeedback } from '../components/Mu
 import { ProcessModeSwitch, type ProcessMode } from '../components/ProcessModeSwitch'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 import { cn } from '../lib/cn'
+import { dubShortfallSentence } from '../lib/dub-shortfall'
 import { elapsedLabel } from '../lib/library'
 import { verdictLabel, type VerdictTone } from '../lib/mux-queue-labels'
 
@@ -305,6 +306,14 @@ function MuxQueueRow({
           )}
         >
           {item.state_reason}
+        </p>
+      )}
+      {item.dub_shortfall_ms !== undefined && item.dub_shortfall_ms > 0 && (
+        <p
+          data-testid={`mux-shortfall-${item.id}`}
+          className="mt-1 text-[11px] text-amber-300/90"
+        >
+          {dubShortfallSentence(item.dub_shortfall_ms)}
         </p>
       )}
       <ConfirmDialog

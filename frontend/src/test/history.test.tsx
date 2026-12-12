@@ -10,6 +10,7 @@ import {
   type VaultOrganiseRun,
 } from '../lib/api'
 import { HistoryPage } from '../pages/History'
+import { queryKeys } from '../lib/hooks'
 import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
 
 const finishedAt = '2026-11-30 10:00:00'
@@ -513,6 +514,32 @@ describe('History organise runs', () => {
       'Could not load organise runs: boom',
     )
     expect(within(organise).queryByText('No organise runs yet')).toBeNull()
+  })
+
+  it('keeps cached run rows when a background refetch fails', async () => {
+    let calls = 0
+    const { fetchMock } = historyFetch({
+      organise: () => {
+        calls += 1
+        return calls === 1
+          ? { body: { items: [organiseRun({ id: 2 })] } }
+          : { status: 500, body: { error: 'boom' } }
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    expect(await screen.findByTestId('organise-run-applied-2')).toBeInTheDocument()
+
+    await view.client.refetchQueries({ queryKey: queryKeys.organiseRuns })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not refresh organise runs: boom',
+    )
+    // The cached ledger survives the failed refresh instead of becoming a blank
+    // error panel.
+    expect(screen.getByRole('table', { name: 'Organise history' })).toBeInTheDocument()
+    expect(screen.getByTestId('organise-run-applied-2')).toBeInTheDocument()
   })
 })
 

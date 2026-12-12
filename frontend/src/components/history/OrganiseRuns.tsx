@@ -86,8 +86,7 @@ export function RunFileList({ runID, files }: { runID: number; files: VaultOrgan
 }
 
 /** The organise-run table's columns, in the order each row renders them. */
-// oxlint-disable-next-line react/only-export-components -- the History panel reads the same columns
-export const ORGANISE_RUN_COLUMNS = ['Started', 'Result', 'Files', 'Details']
+const ORGANISE_RUN_COLUMNS = ['Started', 'Result', 'Files', 'Details']
 
 /** One audited organise run: when it started, how it ended, and what to fix. */
 export function OrganiseRunRow({ run }: { run: VaultOrganiseRun }) {
@@ -136,29 +135,40 @@ export function OrganiseRunRow({ run }: { run: VaultOrganiseRun }) {
  * History's Organise runs panel (#539): the same audited run table Library used
  * to carry, reading the one shared `organiseRuns` query. The endpoint's own
  * 50-row cap is the contract, so there is no keyset "Load more" here.
+ *
+ * An error with no cached answer is the panel's empty failure state. A failed
+ * background refetch keeps the cached rows and adds the warning above them —
+ * the same non-masking rule as the Library alarm (#539 review).
  */
 export function OrganiseRunsPanel() {
   const runs = useOrganiseRuns()
   const rows = runs.data?.items ?? []
 
   if (runs.isLoading) return <Spinner label="Loading organise runs" />
-  if (runs.error) return <Alert>Could not load organise runs: {runs.error.message}</Alert>
+  if (runs.error && !runs.data) {
+    return <Alert>Could not load organise runs: {runs.error.message}</Alert>
+  }
 
   return (
-    <HistoryTable
-      label="Organise history"
-      testId="organise-runs-empty"
-      columns={ORGANISE_RUN_COLUMNS}
-      isEmpty={rows.length === 0}
-      emptyTitle="No organise runs yet"
-      emptyHint="A rename applied from Library appears here. A run that needs attention is also flagged at the top of Library."
-      hasMore={false}
-      onLoadMore={() => {}}
-    >
-      {rows.map((run) => (
-        <OrganiseRunRow key={run.id} run={run} />
-      ))}
-    </HistoryTable>
+    <div className="space-y-3">
+      {runs.error && (
+        <Alert tone="warning">Could not refresh organise runs: {runs.error.message}</Alert>
+      )}
+      <HistoryTable
+        label="Organise history"
+        testId="organise-runs-empty"
+        columns={ORGANISE_RUN_COLUMNS}
+        isEmpty={rows.length === 0}
+        emptyTitle="No organise runs yet"
+        emptyHint="A rename applied from Library appears here. A run that needs attention is also flagged at the top of Library."
+        hasMore={false}
+        onLoadMore={() => {}}
+      >
+        {rows.map((run) => (
+          <OrganiseRunRow key={run.id} run={run} />
+        ))}
+      </HistoryTable>
+    </div>
   )
 }
 

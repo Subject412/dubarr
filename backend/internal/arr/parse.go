@@ -377,7 +377,15 @@ func singularCoordinates(seasons, episodes []int) (int, int) {
 // season: more than one coordinate on either axis, a full-season pack, one of
 // Sonarr's multi release types, or one of the season-shape flags. "singleEpisode"
 // and an unknown type with one episode are not multi.
+//
+// A coordinate-less verdict is never multi, whatever flag it carries: a
+// seasonPack/fullSeason payload with no season and no episode proves no several
+// episodes to name (#541). The flag can outlive the numbers in a stored row, and
+// "multi" without a number parks a donor that one approval could have muxed.
 func multiEpisode(seasons, episodes []int, info *parsedEpisodeInfo) bool {
+	if len(seasons) == 0 && len(episodes) == 0 {
+		return false
+	}
 	if len(episodes) > 1 || len(seasons) > 1 || info.FullSeason {
 		return true
 	}

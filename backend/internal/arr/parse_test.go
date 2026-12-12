@@ -450,6 +450,78 @@ func TestParseSonarrMultiEpisodeFlagsRelease(t *testing.T) {
 	}
 }
 
+// TestParseSeasonPackWithoutCoordinatesIsNotMulti pins #541: a verdict that
+// says seasonPack/fullSeason but reports no season and no episode names nothing
+// multi. The flags can outlive the numbers, and "multi" without a number is
+// what parked a film that one approval could have muxed.
+func TestParseSeasonPackWithoutCoordinatesIsNotMulti(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: arrmock.ParseResponse{
+		SeriesTitle: "The Show",
+		SeriesYear:  2021,
+		ReleaseType: "seasonPack",
+		FullSeason:  true,
+	}})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Ice.Age.1.1080p.WEB-DL")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if res.MultiEpisode {
+		t.Error("MultiEpisode = true for a seasonPack with no season and no episode")
+	}
+	if len(res.SeasonNumbers) != 0 || len(res.EpisodeNumbers) != 0 {
+		t.Errorf("coordinates = %v/%v, want none", res.SeasonNumbers, res.EpisodeNumbers)
+	}
+	if !res.Parsed {
+		t.Error("Parsed = false, want the title the verdict named")
+	}
+}
+
+// TestParseSeasonPackWithASeasonCoordinateIsMulti keeps the season pack's
+// existing meaning: one season with a season number is multi. The singular
+// payload is lifted by the same coordinate normalisation, so both shapes count.
+func TestParseSeasonPackWithASeasonCoordinateIsMulti(t *testing.T) {
+	cases := []struct {
+		name string
+		fx   arrmock.ParseResponse
+	}{
+		{name: "season array", fx: arrmock.ParseResponse{SeasonNumbers: []int{2}}},
+		{name: "singular season", fx: arrmock.ParseResponse{SeasonNumber: 2}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tc.fx.SeriesTitle = "The Show"
+			tc.fx.SeriesYear = 2021
+			tc.fx.ReleaseType = "seasonPack"
+			tc.fx.FullSeason = true
+			srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: tc.fx})
+			defer srv.Close()
+
+			c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("NewSonarrClient: %v", err)
+			}
+			res, err := c.Parse(ctx, "The.Show.S02.1080p.WEB-DL")
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if !res.MultiEpisode {
+				t.Errorf("MultiEpisode = false for a season pack with season %v", res.SeasonNumbers)
+			}
+			if len(res.SeasonNumbers) != 1 || res.SeasonNumbers[0] != 2 {
+				t.Errorf("SeasonNumbers = %v, want [2]", res.SeasonNumbers)
+			}
+		})
+	}
+}
+
 // TestParseSonarrArraysFillSingularCoordinates pins that a live arrays-only
 // payload still feeds the legacy singular pair: a single coordinate fills it,
 // including season 0 for a special, while a multi leaves both 0.

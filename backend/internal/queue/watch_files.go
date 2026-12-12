@@ -110,7 +110,8 @@ type WatchFileCandidate struct {
 	MatchedBy string `json:"matched_by,omitempty"`
 	// ParsedSeasonNumbers/ParsedEpisodeNumbers/MultiEpisode are the persisted
 	// parse coordinates, so a multi-episode donor can show every number
-	// without a second arr call.
+	// without a second arr call. MultiEpisode is only served true together
+	// with at least one number: the flag alone is a legacy row, not a proof.
 	ParsedSeasonNumbers  []int `json:"parsed_season_numbers,omitempty"`
 	ParsedEpisodeNumbers []int `json:"parsed_episode_numbers,omitempty"`
 	MultiEpisode         bool  `json:"multi_episode,omitempty"`
@@ -465,7 +466,7 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		MatchedBy:            row.MatchedBy,
 		ParsedSeasonNumbers:  row.ParsedSeasonNumbers,
 		ParsedEpisodeNumbers: row.ParsedEpisodeNumbers,
-		MultiEpisode:         row.ParsedMultiEpisode,
+		MultiEpisode:         donor.ParksAsMulti(row.ParsedMultiEpisode, row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers),
 		AutoAccepted:         row.AutoAccepted,
 		TargetLanguages:      view.TargetLanguages,
 		TargetLanguagesKnown: view.TargetLanguagesKnown,
@@ -559,12 +560,13 @@ func projectDonor(row store.ImportCandidateSummary, observation donor.Observatio
 // so a test and the listing project the same row the same way.
 func donorObservationFor(row store.ImportCandidateSummary) donor.Observation {
 	return donor.Observation{
-		HasRow:       true,
-		Status:       store.ImportStatus(row.Status),
-		Matched:      row.Matched,
-		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
-		MultiEpisode: row.ParsedMultiEpisode,
-		TargetExists: row.Matched && isRegularFile(row.TargetPath),
+		HasRow:            true,
+		Status:            store.ImportStatus(row.Status),
+		Matched:           row.Matched,
+		Identity:          donor.IdentityOutcome(row.IdentityOutcome),
+		MultiEpisode:      row.ParsedMultiEpisode,
+		ParsedCoordinates: donor.HasCoordinates(row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers),
+		TargetExists:      row.Matched && isRegularFile(row.TargetPath),
 	}
 }
 
@@ -594,7 +596,7 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 	case donor.StateNeedsMatch:
 		return needsMatchReason
 	case donor.StateMultiEpisodeParked:
-		return multiEpisodeDonorRefusal
+		return multiEpisodeRefusal(row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers)
 	case donor.StateTargetMissing:
 		return "The matched target file is missing; refresh the library."
 	case donor.StateDonorUnreadable:

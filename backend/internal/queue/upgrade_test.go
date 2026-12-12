@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/settings"
 	"github.com/Subject412/dubarr/backend/internal/store"
 )
@@ -499,7 +498,7 @@ func TestUpgradePreviewRefusesMultiEpisodeDonor(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("preview multi-episode = %d, want 409, body %s", rec.Code, rec.Body.String())
 	}
-	want := donorReason(donor.StateMultiEpisodeParked, store.ImportCandidateSummary{}, nil, arrAvailability{})
+	want := multiEpisodeRefusal([]int{1}, []int{1, 2})
 	if got := errorMessage(t, rec); got != want {
 		t.Errorf("refusal = %q, want the listed state sentence %q", got, want)
 	}

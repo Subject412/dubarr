@@ -381,7 +381,7 @@ func rankParse(parsed arr.ParseResult, mediaType string, idPresent bool) identit
 		}
 		// A multi release is usable when it has at least one coordinate to show;
 		// its own rungs stay skipped, but the verdict is not "unusable".
-		if parsed.MultiEpisode && (len(parsed.SeasonNumbers) > 0 || len(parsed.EpisodeNumbers) > 0) {
+		if donor.ParksAsMulti(parsed.MultiEpisode, parsed.SeasonNumbers, parsed.EpisodeNumbers) {
 			return rankUsable
 		}
 	}
@@ -855,7 +855,8 @@ func perfectMatch(row store.ImportCandidateSummary, identity donor.IdentityOutco
 	}
 	// Auto-accept is scoped to movies (ADR-0026): an exact episode match is the
 	// operator's decision, and a multi-episode release never has one mux target.
-	if row.MediaType != "movie" || row.ParsedMultiEpisode {
+	if row.MediaType != "movie" ||
+		donor.ParksAsMulti(row.ParsedMultiEpisode, row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers) {
 		return false
 	}
 	// The target must be a real file: an approval for a gone target can only be
@@ -921,7 +922,8 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		summary.ParseConfidence != "exact" ||
 		donor.IdentityOutcome(summary.IdentityOutcome) != donor.IdentityExact ||
 		strings.TrimSpace(summary.MatchedBy) == "" ||
-		summary.MediaType != "movie" || summary.ParsedMultiEpisode ||
+		summary.MediaType != "movie" ||
+		donor.ParksAsMulti(summary.ParsedMultiEpisode, summary.ParsedSeasonNumbers, summary.ParsedEpisodeNumbers) ||
 		!isRegularFile(summary.TargetPath) || len(decodeLanguageList(summary.AudioLanguages)) == 0 {
 		return
 	}

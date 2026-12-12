@@ -491,11 +491,30 @@ const multiEpisodeFile = {
     matched: false,
     state: 'multi_episode_parked',
     state_reason:
-      'This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it.',
+      'This donor names S01E01E02; it cannot be muxed into one target. Reject it to clear it.',
     parsed_season_numbers: [1],
     parsed_episode_numbers: [1, 2],
     multi_episode: true,
     tracks: [],
+  },
+}
+
+/**
+ * #541: a legacy row whose multi flag outlived its numbers. The server projects
+ * it as "Needs a match" (not parked) and serves the flag without coordinates;
+ * the card must not advertise it as multi.
+ */
+const legacyMultiFlagFile = {
+  path: '/watch/Ice Age 1.mkv',
+  filename: 'Ice Age 1.mkv',
+  file_size: 400,
+  modified_at: '2026-11-29T10:16:30Z',
+  candidate: {
+    ...needsMatchFile.candidate,
+    id: 37,
+    multi_episode: true,
+    parsed_season_numbers: [],
+    parsed_episode_numbers: [],
   },
 }
 
@@ -2137,7 +2156,7 @@ describe('donor match evidence and multi-episode', () => {
     )
   })
 
-  it('shows a multi-episode donor parked with every parsed number and Reject only', async () => {
+  it('shows the claimed numbers in the multi reason and offers Reject only', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
@@ -2145,7 +2164,7 @@ describe('donor match evidence and multi-episode', () => {
     const row = await screen.findByTestId('donor-item-34')
     expect(within(row).getByTestId('donor-state')).toHaveTextContent('Multi-episode')
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
-      /names more than one episode/,
+      'This donor names S01E01E02; it cannot be muxed into one target. Reject it to clear it.',
     )
     expect(within(row).getByText('S01E01E02')).toBeInTheDocument()
     expect(within(row).getByTestId('donor-multi-episode-hint')).toHaveTextContent(
@@ -2157,6 +2176,22 @@ describe('donor match evidence and multi-episode', () => {
     expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
   })
 
+  it('does not park a pending row whose multi flag has no numbers', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [legacyMultiFlagFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-37')
+    // The state comes from the server projection; the flag alone never parks.
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Needs a match')
+    expect(within(row).getByTestId('donor-state')).not.toHaveTextContent('Multi-episode')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /The filename could not be read as a title/,
+    )
+    expect(within(row).getByTestId('donor-state-reason')).not.toHaveTextContent('Reject it to clear it')
+    // No numbers, no multi claim: the hint is not advertised either.
+    expect(within(row).queryByTestId('donor-multi-episode-hint')).not.toBeInTheDocument()
+  })
+
   it('separates seasons for a multi-season donor', async () => {
     const multiSeasonFile = {
       ...multiEpisodeFile,
@@ -2165,6 +2200,8 @@ describe('donor match evidence and multi-episode', () => {
         id: 35,
         parsed_season_numbers: [1, 2],
         parsed_episode_numbers: [1, 2],
+        state_reason:
+          'This donor names S01 S02 E01E02; it cannot be muxed into one target. Reject it to clear it.',
       },
     }
     vi.stubGlobal('fetch', donorsFetch({ files: [multiSeasonFile] }))
@@ -2173,6 +2210,9 @@ describe('donor match evidence and multi-episode', () => {
     const row = await screen.findByTestId('donor-item-35')
     expect(within(row).getByText('S01 S02 E01E02')).toBeInTheDocument()
     expect(within(row).queryByText('S01S02E01E02')).not.toBeInTheDocument()
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'This donor names S01 S02 E01E02;',
+    )
   })
 
   it('automatic notice names the 3× yes rule', async () => {

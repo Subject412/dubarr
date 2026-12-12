@@ -1446,6 +1446,91 @@ func TestAutoMatchMultiEpisodeNeverLooksUpASingleCoordinate(t *testing.T) {
 	}
 }
 
+// useSonarrParse points the harness's stored Sonarr instance at a fake that
+// answers a payload the shared fixture cannot express (release-type and
+// season-shape flags). The instance row is what the ladder dials, so the base
+// URL and the decryptable key change together.
+func (h *identifyHarness) useSonarrParse(t *testing.T, fx arrmock.ParseResponse) {
+	t.Helper()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: fx})
+	t.Cleanup(srv.Close)
+	if _, err := h.db.Exec(`UPDATE arr_instances SET base_url = ? WHERE id = ?`, srv.URL, h.sonarrID); err != nil {
+		t.Fatalf("point the sonarr instance at the replacement fixture: %v", err)
+	}
+	h.svc.secrets = fakeDecrypter{"blob-1": h.srv.APIKey(), "blob-2": srv.APIKey()}
+}
+
+// TestAutoMatchMovieIdentityOutranksAnEpisodeSeasonPack pins #541's interaction
+// with the identity ranking: a coordinate-less Sonarr seasonPack is not proof of
+// a multi-episode release, so the Radarr verdict's usable movie identity wins,
+// records the film, and never parks the row.
+func TestAutoMatchMovieIdentityOutranksAnEpisodeSeasonPack(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Shrek", Year: 2001},
+	}, time.Second)
+	h.useSonarrParse(t, arrmock.ParseResponse{
+		SeriesTitle: "Shrek", SeriesYear: 2001,
+		ReleaseType: "seasonPack", FullSeason: true,
+	})
+	h.enableKind(t, "radarr", "sonarr")
+	h.seedCacheRow(t, "movie", "Shrek", 2001, 1)
+	queueID := h.seedUnmatchedCandidate(t, "Shrek.2001.PL.DUB.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact movie match", got.Matched, got.ParseConfidence)
+	}
+	if got.ParsedMediaType != "movie" || got.ParsedTitle != "Shrek" {
+		t.Errorf("identity = %q/%q, want the film the Radarr verdict proved",
+			got.ParsedMediaType, got.ParsedTitle)
+	}
+	if got.ParsedMultiEpisode {
+		t.Error("parsed multi_episode = true, want false for a coordinate-less seasonPack")
+	}
+	obs := donorObservationFor(got)
+	if state := donor.Derive(obs); state == donor.StateMultiEpisodeParked {
+		t.Errorf("Derive = %q, want the matched film not parked", state)
+	}
+}
+
+// TestAutoMatchCoordinateLessVerdictNeverRecordsMulti pins the other half: an
+// episode verdict with no coordinate is unusable, records no multi flag, and is
+// never parked, so the card offers the manual match instead of a Reject.
+func TestAutoMatchCoordinateLessVerdictNeverRecordsMulti(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "The Show", Year: 2021},
+	}, time.Second)
+	h.useSonarrParse(t, arrmock.ParseResponse{
+		SeriesTitle: "The Show", SeriesYear: 2021,
+		ReleaseType: "seasonPack", FullSeason: true,
+	})
+	h.enableKind(t, "sonarr")
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.S01E01.1080p.WEB-DL.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("AutoMatch: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a coordinate-less verdict was matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityUnusable) {
+		t.Errorf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityUnusable)
+	}
+	if got.ParsedMultiEpisode {
+		t.Error("parsed multi_episode = true, want false without a coordinate")
+	}
+	if len(got.ParsedSeasonNumbers) != 0 || len(got.ParsedEpisodeNumbers) != 0 {
+		t.Errorf("coordinates = %v/%v, want none", got.ParsedSeasonNumbers, got.ParsedEpisodeNumbers)
+	}
+	if state := donor.Derive(donorObservationFor(got)); state == donor.StateMultiEpisodeParked {
+		t.Errorf("Derive = %q, want the unusable verdict not parked", state)
+	}
+}
+
 // polishOnlyProbeJSON is a donor whose only audio track is the Polish dub: the
 // happy-path shape the gate may take without the operator.
 const polishOnlyProbeJSON = `{"format":{"format_name":"matroska","duration":"10.0"},"streams":[
@@ -1659,6 +1744,8 @@ func TestPerfectMatchPredicate(t *testing.T) {
 			name: "multi-episode never auto-accepts",
 			mutate: func(r *store.ImportCandidateSummary, _ *donorView) {
 				r.ParsedMultiEpisode = true
+				r.ParsedSeasonNumbers = []int{1}
+				r.ParsedEpisodeNumbers = []int{1, 2}
 			},
 		},
 		{

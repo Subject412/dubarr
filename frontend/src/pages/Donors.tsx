@@ -673,19 +673,30 @@ function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
   return filename
 }
 
+/**
+ * A multi-episode claim needs at least one number. The flag alone is a legacy
+ * row whose parse named nothing (#541): it is not parked server-side and it is
+ * not advertised as multi here.
+ */
+function claimsMultipleEpisodes(candidate: WatchFileCandidate): boolean {
+  return Boolean(
+    candidate.multi_episode &&
+      ((candidate.parsed_season_numbers?.length ?? 0) > 0 ||
+        (candidate.parsed_episode_numbers?.length ?? 0) > 0),
+  )
+}
+
 function episodeLabel(candidate: WatchFileCandidate): string | null {
   const pad = (n: number) => String(n).padStart(2, '0')
-  if (candidate.multi_episode) {
+  if (claimsMultipleEpisodes(candidate)) {
     const seasons = candidate.parsed_season_numbers ?? []
     const episodes = candidate.parsed_episode_numbers ?? []
-    if (seasons.length > 0 || episodes.length > 0) {
-      const episodeText = episodes.map((episode) => `E${pad(episode)}`).join('')
-      // A single season reads as the usual run (S01E01E02); several seasons
-      // stay visibly separate so they are not mistaken for one season.
-      return seasons.length > 1
-        ? `${seasons.map((season) => `S${pad(season)}`).join(' ')} ${episodeText}`.trim()
-        : `${seasons.map((season) => `S${pad(season)}`).join('')}${episodeText}`
-    }
+    const episodeText = episodes.map((episode) => `E${pad(episode)}`).join('')
+    // A single season reads as the usual run (S01E01E02); several seasons
+    // stay visibly separate so they are not mistaken for one season.
+    return seasons.length > 1
+      ? `${seasons.map((season) => `S${pad(season)}`).join(' ')} ${episodeText}`.trim()
+      : `${seasons.map((season) => `S${pad(season)}`).join('')}${episodeText}`
   }
   if (candidate.season_number == null || candidate.episode_number == null) return null
   return `S${pad(candidate.season_number)}E${pad(candidate.episode_number)}`
@@ -1563,7 +1574,7 @@ function DonorRow({
           </p>
         )}
 
-        {candidate?.multi_episode && (
+        {candidate && claimsMultipleEpisodes(candidate) && (
           <p className="mt-1 text-[11px] text-amber-300/90" data-testid="donor-multi-episode-hint">
             Multi-episode files are never auto-matched.
           </p>

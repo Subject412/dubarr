@@ -740,3 +740,137 @@ func TestParseErrorModel(t *testing.T) {
 		}
 	})
 }
+
+// TestParseDropsAYearSplitIntoEpisodeCoordinates is #540: Sonarr's
+// absolute-number handling turns the year 2021 into season 20, episode 21. The
+// release name carries 2021 as its own token, so the pair is the year, not a
+// coordinate; the parse keeps the title and says its coordinates are unusable.
+func TestParseDropsAYearSplitIntoEpisodeCoordinates(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "psig-encanto",
+			SeasonNumbers:  []int{20},
+			EpisodeNumbers: []int{21},
+			ReleaseType:    "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "psig-encanto.2021.multi.1080p.br.x264")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got := res.SeasonNumbers; got != nil {
+		t.Errorf("SeasonNumbers = %v, want none (the year was split into coordinates)", got)
+	}
+	if got := res.EpisodeNumbers; got != nil {
+		t.Errorf("EpisodeNumbers = %v, want none (the year was split into coordinates)", got)
+	}
+	if res.SeasonNumber != 0 || res.EpisodeNumber != 0 {
+		t.Errorf("singular coordinates = S%dE%d, want 0/0", res.SeasonNumber, res.EpisodeNumber)
+	}
+	if res.MultiEpisode {
+		t.Error("MultiEpisode = true, want false once the coordinates are dropped")
+	}
+	if !res.UnusableCoordinates {
+		t.Error("UnusableCoordinates = false, want true")
+	}
+	if res.Title != "encanto" {
+		t.Errorf("Title = %q, want encanto (the group prefix is stripped)", res.Title)
+	}
+	if !res.Parsed {
+		t.Error("Parsed = false, want true: the title was still named")
+	}
+}
+
+// TestParseKeepsAnExplicitS20E21 pins the other side of the guard: an explicit
+// S20E21 names a real coordinate and does not contain the bare token 2021, so
+// it keeps its numbers.
+func TestParseKeepsAnExplicitS20E21(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Show",
+			SeasonNumbers:  []int{20},
+			EpisodeNumbers: []int{21},
+			ReleaseType:    "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Show.S20E21.1080p")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !slices.Equal(res.SeasonNumbers, []int{20}) || !slices.Equal(res.EpisodeNumbers, []int{21}) {
+		t.Errorf("coordinates = %v/%v, want [20]/[21]", res.SeasonNumbers, res.EpisodeNumbers)
+	}
+	if res.UnusableCoordinates {
+		t.Error("UnusableCoordinates = true, want false: an explicit S20E21 is not a year")
+	}
+}
+
+// TestParseStripsKnownReleaseGroupPrefixes pins the closed prefix list and its
+// two guards: a name is stripped once, case-insensitively, only when something
+// remains, and an unknown prefix or a real hyphenated title is untouched.
+func TestParseStripsKnownReleaseGroupPrefixes(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		kind arrmock.Kind
+		// title is the media title the fixture reports; want is what the parse
+		// must normalise it to.
+		title string
+		want  string
+	}{
+		{name: "psig radarr", kind: arrmock.Radarr, title: "psig-encanto", want: "encanto"},
+		{name: "psig sonarr", kind: arrmock.Sonarr, title: "psig-encanto", want: "encanto"},
+		{name: "yts", kind: arrmock.Radarr, title: "YTS-encanto", want: "encanto"},
+		{name: "ntb", kind: arrmock.Radarr, title: "ntb-encanto", want: "encanto"},
+		{name: "framestor", kind: arrmock.Radarr, title: "Framestor-encanto", want: "encanto"},
+		{name: "an unknown prefix stays", kind: arrmock.Radarr, title: "rarbg-encanto", want: "rarbg-encanto"},
+		{name: "a hyphenated title stays", kind: arrmock.Radarr, title: "Spider-Man", want: "Spider-Man"},
+		{name: "a bare prefix stays", kind: arrmock.Radarr, title: "psig-", want: "psig-"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := arrmock.ParseResponse{Title: tc.title, Year: 2021}
+			var res arr.ParseResult
+			var err error
+			if tc.kind == arrmock.Sonarr {
+				fx.SeriesTitle = tc.title
+				fx.SeriesYear = 2021
+				srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{Parse: fx})
+				defer srv.Close()
+				c, clientErr := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+				if clientErr != nil {
+					t.Fatalf("NewSonarrClient: %v", clientErr)
+				}
+				res, err = c.Parse(ctx, tc.title+".2021.1080p")
+			} else {
+				srv := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{Parse: fx})
+				defer srv.Close()
+				c, clientErr := arr.NewRadarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+				if clientErr != nil {
+					t.Fatalf("NewRadarrClient: %v", clientErr)
+				}
+				res, err = c.Parse(ctx, tc.title+".2021.1080p")
+			}
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if res.Title != tc.want {
+				t.Errorf("Title = %q, want %q", res.Title, tc.want)
+			}
+		})
+	}
+}

@@ -22,6 +22,13 @@ const (
 	// for. Dubarr never adds anything to arr; the operator adds it there and
 	// refreshes the library.
 	StateNotInLibrary State = "not_in_library"
+	// StateNeedsMatch is an arr verdict that named a title but nothing the
+	// matcher can use as an identity (a coordinate-less episode, a movie with
+	// no year, a year split into coordinates). The filename could not be read,
+	// so the card offers the library search and a manual pick — never "add it
+	// in Radarr/Sonarr", because the release may well be in the mirror under a
+	// title the parse could not produce.
+	StateNeedsMatch State = "needs_match"
 	// StateMultiEpisodeParked is a donor whose persisted parse named more than
 	// one episode. It is parked, not hidden: one approval muxes into one target
 	// file, so the row stays visible with a plain reason and can be rejected.
@@ -57,6 +64,7 @@ var allStates = []State{
 	StateNotPickedUp,
 	StateNotIdentified,
 	StateNotInLibrary,
+	StateNeedsMatch,
 	StateMultiEpisodeParked,
 	StateTargetMissing,
 	StateDonorUnreadable,
@@ -93,7 +101,7 @@ func (s State) Restorable() bool { return s == StateRejected }
 // not pending because there is no row yet to transition.
 func (s State) Pending() bool {
 	switch s {
-	case StateNotIdentified, StateNotInLibrary, StateMultiEpisodeParked,
+	case StateNotIdentified, StateNotInLibrary, StateNeedsMatch, StateMultiEpisodeParked,
 		StateTargetMissing, StateDonorUnreadable, StateNothingWanted, StateReady:
 		return true
 	default:
@@ -124,6 +132,12 @@ const (
 	IdentityAmbiguous IdentityOutcome = "ambiguous"
 	// IdentityUnparsed is arr reporting parsed=false.
 	IdentityUnparsed IdentityOutcome = "unparsed"
+	// IdentityUnusable is an arr verdict that named a title but nothing the
+	// matching rungs can use: a coordinate-less episode, a movie with no year,
+	// or coordinates dropped because they were a year. It is not "absent from
+	// the library" — the parse is what failed, so the card asks for a manual
+	// match instead of advising the operator to add the title.
+	IdentityUnusable IdentityOutcome = "unusable"
 )
 
 // Observation is everything Derive needs. It carries no error and no I/O: the
@@ -194,8 +208,11 @@ func Derive(o Observation) State {
 		// is. An exact parse is not proof of a match: the auto-match writes the
 		// identity before it records the match, so Matched decides, not
 		// IdentityExact.
-		if o.Identity == IdentityNotInLibrary {
+		switch o.Identity {
+		case IdentityNotInLibrary:
 			return StateNotInLibrary
+		case IdentityUnusable:
+			return StateNeedsMatch
 		}
 		return StateNotIdentified
 	}

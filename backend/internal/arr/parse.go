@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -22,8 +23,11 @@ const parsePath = "/parse"
 // ParseResult is an instance's parse verdict, normalised across Radarr and
 // Sonarr. Title is the media title the parser recognised (the movie title for
 // Radarr, the series title for Sonarr); it is empty when the parser matched
-// nothing. Year is 0 when the release name carried none. Quality is arr's
-// quality name ("Bluray-1080p"), also 0-value when unparsed.
+// nothing. A known release-group prefix an instance leaves glued to the title
+// (`psig-encanto`) is stripped (see stripReleaseGroupPrefix), because no
+// mirrored row is spelled like it. Year is 0 when the release name carried
+// none. Quality is arr's quality name ("Bluray-1080p"), also 0-value when
+// unparsed.
 //
 // SeasonNumbers and EpisodeNumbers are the coordinate arrays Sonarr reports
 // for every episode parse (S01E01 → seasons [1], episodes [1]; S01E01E02 →
@@ -77,6 +81,12 @@ type ParseResult struct {
 	ImdbID     string
 	Confidence float64
 	Parsed     bool
+	// UnusableCoordinates reports that the instance's coordinate pair was a
+	// year split into a season and an episode (Sonarr's absolute-number
+	// handling: 2021 → S20E21), so the parser dropped it. The title is still
+	// the parse's answer, but the verdict names no episode; the matcher must
+	// treat it as an unusable identity rather than one more episode.
+	UnusableCoordinates bool
 	// Raw is the untouched response body, so a diagnostic can show exactly
 	// what arr thought without a second request.
 	Raw json.RawMessage
@@ -137,6 +147,12 @@ type parsedEpisodeInfo struct {
 // choice. The title is escaped as one query value, so a name carrying "&", "#"
 // or "+" reaches arr intact.
 //
+// A Sonarr verdict has one extra defence the product cannot give us: its
+// absolute-number handling splits a four-digit year into a season and an
+// episode (2021 → S20E21), so a release named by its year would arrive as a
+// real coordinate pair. dropYearCoordinates checks the release name we sent
+// against the verdict and drops a pair that is only the year (see its comment).
+//
 // Errors go through the shared error model, so an operator diagnostic can
 // classify them: ErrAuth, ErrNetwork or a *StatusError. The API key is sent as
 // X-Api-Key and never appears in an error.
@@ -157,7 +173,11 @@ func (c *core) Parse(ctx context.Context, title string) (ParseResult, error) {
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return ParseResult{}, fmt.Errorf("arr: decode GET %s response: %w", errorPath(path), err)
 	}
-	return normaliseParse(c.kind, wire, raw), nil
+	res := normaliseParse(c.kind, wire, raw)
+	if c.kind == KindSonarr {
+		dropYearCoordinates(&res, trimmed)
+	}
+	return res, nil
 }
 
 // normaliseParse maps either product's payload onto ParseResult.
@@ -212,7 +232,114 @@ func normaliseParse(kind Kind, wire parseWire, raw json.RawMessage) ParseResult 
 	}
 	out.Confidence = parseConfidence(out)
 	out.Parsed = out.Title != ""
+	out.Title = stripReleaseGroupPrefix(out.Title)
 	return out
+}
+
+// releaseGroupPrefixes is the closed list of release-group prefixes a parsed
+// title may carry. A name like `psig-encanto.2021.1080p` makes arr answer the
+// series/movie title as `psig-encanto`, which no mirrored row is spelled like.
+//
+// The list is deliberately closed and short: a heuristic ("any leading
+// `abc-` token") would strip real hyphenated titles such as `Spider-Man`, so
+// only names the owner confirmed are stripped. Extending it is a deliberate
+// edit here, never a guess at runtime.
+var releaseGroupPrefixes = []string{"psig", "yts", "ntb", "framestor"}
+
+// stripReleaseGroupPrefix removes one known release-group prefix and its hyphen
+// from a parsed title: `psig-encanto` → `encanto`. Case-insensitive, and only
+// when at least one character remains: a bare `psig-` is not stripped, because
+// emptying the title would turn a parse that named something into one that named
+// nothing. Unknown prefixes and hyphenated titles (`Spider-Man`) are untouched.
+func stripReleaseGroupPrefix(title string) string {
+	for _, prefix := range releaseGroupPrefixes {
+		if len(title) <= len(prefix) || title[len(prefix)] != '-' {
+			continue
+		}
+		if !strings.EqualFold(title[:len(prefix)], prefix) {
+			continue
+		}
+		if rest := strings.TrimSpace(title[len(prefix)+1:]); rest != "" {
+			return rest
+		}
+	}
+	return title
+}
+
+// dropYearCoordinates discards a Sonarr coordinate pair that is a year the
+// product's absolute-number handling split into a season and an episode:
+// `2021` arrives as S20E21, so a release named "…2021…" would otherwise persist
+// a coordinate that names no episode. The parser keeps the title and quality;
+// the identity is what failed, and UnusableCoordinates says so.
+//
+// Every clause is required, so a real episode is never dropped:
+//   - exactly one season and one episode (a multi release is not a year);
+//   - season*100+episode is a plausible year, 1900..2099;
+//   - the release name Dubarr sent contains that number as a bare
+//     non-alphanumeric-bounded token. `S20E21` does not contain `2021`, so an
+//     explicit coordinate keeps its numbers; `.2021.` and `(2021)` do;
+//   - the verdict's own year is absent or is that same number, so a release
+//     that states a different year is not silently re-read.
+//
+// On a match the coordinate arrays, the singular projection and MultiEpisode
+// are cleared: the verdict cannot name an episode. Year is never set from the
+// token — with Radarr configured the year comes from its own verdict, and with
+// Sonarr alone the identity is unusable, which the owner permits.
+func dropYearCoordinates(res *ParseResult, releaseName string) {
+	if len(res.SeasonNumbers) != 1 || len(res.EpisodeNumbers) != 1 {
+		return
+	}
+	n := res.SeasonNumbers[0]*100 + res.EpisodeNumbers[0]
+	if n < 1900 || n > 2099 {
+		return
+	}
+	if res.Year != 0 && res.Year != n {
+		return
+	}
+	if !hasBareToken(releaseName, n) {
+		return
+	}
+	res.SeasonNumbers = nil
+	res.EpisodeNumbers = nil
+	res.SeasonNumber = 0
+	res.EpisodeNumber = 0
+	res.MultiEpisode = false
+	res.UnusableCoordinates = true
+}
+
+// hasBareToken reports whether name carries n as its own 4-digit token: a
+// separator (not a letter or digit) on both sides. `Show.2021.1080p` and
+// `Show (2021)` do; `Show.S20E21` does not, and neither does `12021`.
+func hasBareToken(name string, n int) bool {
+	needle := strconv.Itoa(n)
+	for offset := 0; offset <= len(name)-len(needle); {
+		i := strings.Index(name[offset:], needle)
+		if i < 0 {
+			return false
+		}
+		start := offset + i
+		end := start + len(needle)
+		if isTokenSeparator(name, start-1) && isTokenSeparator(name, end) {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+// isTokenSeparator reports whether the byte position bounds a token. A position
+// outside the string is a boundary; an ASCII letter or digit is not; any
+// multi-byte lead byte is treated as part of a word, so a non-ASCII name is
+// never split into a bare token by accident.
+func isTokenSeparator(name string, i int) bool {
+	if i < 0 || i >= len(name) {
+		return true
+	}
+	switch b := name[i]; {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b >= 0x80:
+		return false
+	}
+	return true
 }
 
 // numbersOrSingular is the coordinate normalisation: the reported array is the

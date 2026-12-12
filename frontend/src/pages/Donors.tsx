@@ -50,6 +50,7 @@ const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | '
   not_picked_up: { tone: 'neutral', label: 'Not picked up' },
   not_identified: { tone: 'warning', label: 'Not identified' },
   not_in_library: { tone: 'warning', label: 'Not in library' },
+  needs_match: { tone: 'warning', label: 'Needs a match' },
   multi_episode_parked: { tone: 'warning', label: 'Multi-episode' },
   target_missing: { tone: 'warning', label: 'Target missing' },
   donor_unreadable: { tone: 'danger', label: 'Donor unreadable' },
@@ -117,6 +118,7 @@ function stateHint(state: DonorState): string | null {
 const pendingStates: DonorState[] = [
   'not_identified',
   'not_in_library',
+  'needs_match',
   'multi_episode_parked',
   'target_missing',
   'donor_unreadable',
@@ -128,9 +130,9 @@ function canReject(state: DonorState): boolean {
   return pendingStates.includes(state)
 }
 
-/** Identify and the manual library search are the way out of these two states. */
+/** Identify and the manual library search are the way out of these states. */
 function canIdentify(state: DonorState): boolean {
-  return state === 'not_identified' || state === 'not_in_library'
+  return state === 'not_identified' || state === 'not_in_library' || state === 'needs_match'
 }
 
 /**
@@ -1376,17 +1378,25 @@ function DonorRow({
     // be asked; when it cannot, the cache-only manual match stays reachable.
     const primaryOwnsIdentify = state === 'not_identified' && arrCanAnswer(candidate)
     if (!primaryOwnsIdentify) {
-      const manualOnly = state === 'not_identified'
+      // needs_match never offers "Identify with arr": the parse is the thing
+      // that failed, so the way in is the library search and a manual pick.
+      const label = identifyOpen
+        ? 'Hide library search'
+        : state === 'needs_match'
+          ? 'Search library'
+          : state === 'not_identified'
+            ? 'Match manually'
+            : 'Identify / search library'
+      const title =
+        state === 'needs_match'
+          ? 'Search the synced library and pick the item by hand.'
+          : state === 'not_identified'
+            ? 'Pick the library item by hand from the synced mirror.'
+            : 'Look the release up in the arr, or pick the library item by hand.'
       menuItems.push({
         id: 'identify',
-        label: identifyOpen
-          ? 'Hide library search'
-          : manualOnly
-            ? 'Match manually'
-            : 'Identify / search library',
-        title: manualOnly
-          ? 'Pick the library item by hand from the synced mirror.'
-          : 'Look the release up in the arr, or pick the library item by hand.',
+        label,
+        title,
         onSelect: () => setIdentifyOpen((open) => !open),
       })
     }
@@ -1817,7 +1827,7 @@ function DonorRow({
 
         {candidate && identifyOpen && canIdentify(state) && (
           <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-            {(state !== 'not_identified' || arrCanAnswer(candidate)) && (
+            {(state === 'not_in_library' || (state === 'not_identified' && arrCanAnswer(candidate))) && (
               <>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
@@ -1844,7 +1854,11 @@ function DonorRow({
                 )}
               </>
             )}
-            <p className="mt-3 text-xs text-zinc-500">Or pick the library item by hand.</p>
+            <p className="mt-3 text-xs text-zinc-500">
+              {state === 'needs_match'
+                ? 'Pick the library item by hand.'
+                : 'Or pick the library item by hand.'}
+            </p>
             <LibrarySearchBox onSelect={pickLibraryEntry} />
             {pickError && !identified && (
               <p className="mt-1 text-xs text-red-400">Could not match: {pickError.message}</p>

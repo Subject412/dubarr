@@ -285,6 +285,27 @@ const notIdentifiedFile = {
   },
 }
 
+/**
+ * #540: arr named a title but no usable identity (a year split into
+ * coordinates, or a coordinate-less episode), so the row asks for a manual
+ * match instead of advising the operator to add the title.
+ */
+const needsMatchFile = {
+  path: '/watch/psig-encanto.2021.multi.1080p.br.x264.mkv',
+  filename: 'psig-encanto.2021.multi.1080p.br.x264.mkv',
+  file_size: 400,
+  modified_at: '2026-11-29T10:15:30Z',
+  candidate: {
+    ...notInLibraryFile.candidate,
+    id: 9,
+    state: 'needs_match',
+    state_reason: 'The filename could not be read as a title. Search the library and pick the item by hand.',
+    parsed_title: 'encanto',
+    parsed_year: 0,
+    media_type: 'episode',
+  },
+}
+
 /** A matched single-episode donor: the same path as a movie, one target file. */
 const episodeReadyFile = {
   path: '/watch/Show S01E02 1080p.mkv',
@@ -983,7 +1004,11 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         ? jsonResponse(answer.body, answer.status ?? 200)
         : jsonResponse(identifiedRelease)
     }
-    if (url.includes('/api/queue/3/match') || url.includes('/api/queue/4/match')) {
+    if (
+      url.includes('/api/queue/3/match') ||
+      url.includes('/api/queue/4/match') ||
+      url.includes('/api/queue/9/match')
+    ) {
       if (options.matchStatus && options.matchStatus !== 200) {
         return jsonResponse({ error: 'the pick was refused' }, options.matchStatus)
       }
@@ -1310,6 +1335,57 @@ describe('donor page states, tracks and explicit approval', () => {
     ).toBeInTheDocument()
     const menu = await openRowMenu(user, row)
     expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('shows Needs a match with the library search and no Identify with arr', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [needsMatchFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-9')
+    expect(within(row).getByText('Needs a match')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /The filename could not be read as a title/,
+    )
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+
+    await chooseRowAction(user, row, 'Search library')
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+    // The parse is what failed, so the arr is not asked to identify it again.
+    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('picking a library row leaves Needs a match', async () => {
+    const fetchMock = donorsFetch({
+      files: [needsMatchFile],
+      librarySearch: {
+        default: [
+          { id: 21, title: 'Encanto', year: 2021, media_type: 'movie', original_language_iso2: 'en' },
+        ],
+        specials: [],
+      },
+      filesAfterMatch: [readyFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-9')
+    await chooseRowAction(user, row, 'Search library')
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'encanto')
+    const hit = await within(row).findByRole(
+      'button',
+      { name: /Encanto \(2021\)/i },
+      { timeout: 2000 },
+    )
+    await user.click(hit)
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/9/match', 'POST')).toHaveLength(1))
+    // The manual pick is the whole way out: the refreshed listing is the match.
+    await waitFor(() => expect(screen.getByTestId('donor-item-7')).toBeInTheDocument())
+    expect(screen.queryByText('Needs a match')).not.toBeInTheDocument()
   })
 
   it('keeps identify and manual match for a not-identified row and offers no Approve', async () => {

@@ -1365,7 +1365,7 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			identity: store.ImportIdentity{
 				Outcome: string(donor.IdentityNotInLibrary), Title: "Kraina Lodu", Year: 2013, MediaType: "movie",
 			},
-			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches this release",
+			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches \"Kraina Lodu\" (2013)",
 			wantReject: true,
 		},
 		{
@@ -1377,7 +1377,28 @@ func TestWatchFilesDonorStates(t *testing.T) {
 				Outcome: string(donor.IdentityNotInLibrary), Title: "Nowe Przygody Kubusia Puchatka",
 				Year: 1988, MediaType: "episode", SeasonNumbers: []int{1}, EpisodeNumbers: []int{1},
 			},
-			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches this release",
+			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches \"Nowe Przygody Kubusia Puchatka\" (1988)",
+			wantReject: true,
+		},
+		{
+			name: "pending not in the synced library names the nearest held title", status: "pending_approval",
+			identity: store.ImportIdentity{
+				Outcome: string(donor.IdentityNotInLibrary), Title: "Kraina Lodu", Year: 2000, MediaType: "movie",
+				NearestTitle: "Kraina Lodu", NearestYear: 2013,
+			},
+			wantState:  donor.StateNotInLibrary,
+			wantReason: "The library holds \"Kraina Lodu\" (2013), but not at this release's 2000.",
+			wantReject: true,
+		},
+		{
+			name: "pending unmatched with an unusable identity needs a match", status: "pending_approval",
+			// arr named a title but nothing the rungs can use: the parse is what
+			// failed, so the card offers the search and never "add it".
+			identity: store.ImportIdentity{
+				Outcome: string(donor.IdentityUnusable), Title: "encanto", MediaType: "episode",
+			},
+			wantState:  donor.StateNeedsMatch,
+			wantReason: "The filename could not be read as a title",
 			wantReject: true,
 		},
 		{
@@ -2025,5 +2046,26 @@ func TestWatchFilesPolicyErrorFallsBack(t *testing.T) {
 	candidate := oneCandidate(t, body)
 	if candidate.State != string(donor.StateReady) {
 		t.Errorf("state = %q, want ready on the shipped defaults (%s)", candidate.State, candidate.StateReason)
+	}
+}
+
+// TestNeedsMatchReasonOffersPickNeverAdd pins the one sentence for needs_match:
+// it names the failed read, offers the library search and a manual pick, and
+// never advises adding the title in Radarr/Sonarr.
+func TestNeedsMatchReasonOffersPickNeverAdd(t *testing.T) {
+	row := store.ImportCandidateSummary{
+		IdentityOutcome: string(donor.IdentityUnusable),
+		ParsedTitle:     "encanto",
+		ParsedMediaType: "episode",
+	}
+	sentence := donorReason(donor.StateNeedsMatch, row, nil, arrAvailability{})
+	if sentence != needsMatchReason {
+		t.Errorf("state_reason = %q, want %q", sentence, needsMatchReason)
+	}
+	if strings.Contains(sentence, "Add it") {
+		t.Errorf("needs_match advises adding the title: %q", sentence)
+	}
+	if !strings.Contains(sentence, "Search the library") {
+		t.Errorf("needs_match does not offer the library search: %q", sentence)
 	}
 }

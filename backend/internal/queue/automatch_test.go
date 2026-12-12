@@ -1319,8 +1319,10 @@ func TestAutoMatchEpisodeOnlyArrIDIsNotLookedUp(t *testing.T) {
 	if got.Matched {
 		t.Fatalf("an episode-only arr id matched (confidence %q, by %q)", got.ParseConfidence, got.MatchedBy)
 	}
-	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
-		t.Errorf("identity outcome = %q, want %q (no title+coordinate row exists)", got.IdentityOutcome, donor.IdentityNotInLibrary)
+	// A title with no coordinate names no episode: the outcome is unusable,
+	// never not_in_library (which would advise adding a title the mirror holds).
+	if got.IdentityOutcome != string(donor.IdentityUnusable) {
+		t.Errorf("identity outcome = %q, want %q (no title+coordinate row exists)", got.IdentityOutcome, donor.IdentityUnusable)
 	}
 }
 
@@ -1353,8 +1355,8 @@ func TestAutoMatchEpisodeOnlyTitleIsNotLookedUp(t *testing.T) {
 	if got.Matched {
 		t.Fatalf("an episode-only title matched S00E105 (confidence %q, by %q)", got.ParseConfidence, got.MatchedBy)
 	}
-	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
-		t.Errorf("identity outcome = %q, want %q (no coordinate was parsed)", got.IdentityOutcome, donor.IdentityNotInLibrary)
+	if got.IdentityOutcome != string(donor.IdentityUnusable) {
+		t.Errorf("identity outcome = %q, want %q (no coordinate was parsed)", got.IdentityOutcome, donor.IdentityUnusable)
 	}
 }
 
@@ -2361,5 +2363,125 @@ func TestAutoMatchMissRecordsUnmatchedParseConfidence(t *testing.T) {
 	}
 	if got.MatchedBy != "" {
 		t.Errorf("matched_by = %q, want empty on a miss", got.MatchedBy)
+	}
+}
+
+// TestAutoMatchYearSplitEpisodeVerdictKeepsTheMovieYear is #540's acceptance
+// case. Sonarr splits the year 2021 into S20E21, so its verdict names no
+// episode; Radarr names the movie Encanto (2021). The ranking keeps the movie,
+// and the stored identity carries its year and no coordinates.
+func TestAutoMatchYearSplitEpisodeVerdictKeepsTheMovieYear(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			Title:          "psig-encanto",
+			Year:           2021,
+			SeriesTitle:    "psig-encanto",
+			SeasonNumbers:  []int{20},
+			EpisodeNumbers: []int{21},
+		},
+	}, time.Second)
+	h.enableKind(t, "radarr", "sonarr")
+	h.seedCacheRow(t, "movie", "Encanto", 2021, 1)
+	queueID := h.seedUnmatchedCandidate(t, "psig-encanto.2021.multi.1080p.br.x264")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("row = matched:%v confidence:%q, want an exact movie match", got.Matched, got.ParseConfidence)
+	}
+	if got.MatchedBy != MatchByTitleYear {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTitleYear)
+	}
+	if got.ParsedMediaType != "movie" || got.ParsedYear != 2021 {
+		t.Errorf("identity = %q/%d, want the movie parse with year 2021 (outcome %q)",
+			got.ParsedMediaType, got.ParsedYear, got.IdentityOutcome)
+	}
+	if len(got.ParsedSeasonNumbers) != 0 || len(got.ParsedEpisodeNumbers) != 0 {
+		t.Errorf("parsed coordinates = %v/%v, want none: 2021 is a year, not S20E21",
+			got.ParsedSeasonNumbers, got.ParsedEpisodeNumbers)
+	}
+}
+
+// TestAutoMatchGroupPrefixTitleMatchesTheMovie pins the prefix strip on the
+// matching path: arr reports the movie title as psig-encanto, and the exact
+// rung must still find Encanto.
+func TestAutoMatchGroupPrefixTitleMatchesTheMovie(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "psig-encanto", Year: 2021},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Encanto", 2021, 1)
+	queueID := h.seedUnmatchedCandidate(t, "psig-encanto.2021.multi.1080p.br.x264")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if !got.Matched || got.ParseConfidence != "exact" {
+		t.Fatalf("a group-prefixed title did not match (outcome %q, confidence %q)",
+			got.IdentityOutcome, got.ParseConfidence)
+	}
+	if got.ParsedTitle != "encanto" {
+		t.Errorf("parsed_title = %q, want encanto", got.ParsedTitle)
+	}
+	if got.MatchedBy != MatchByTitleYear {
+		t.Errorf("matched_by = %q, want %q", got.MatchedBy, MatchByTitleYear)
+	}
+}
+
+// TestAutoMatchRecordsUnusableForACoordinateLessEpisode is #540's other half: a
+// title with no coordinate names no episode, so the outcome is unusable — never
+// not_in_library, which would advise adding a title the mirror may hold.
+func TestAutoMatchRecordsUnusableForACoordinateLessEpisode(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{SeriesTitle: "The Show"},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	queueID := h.seedUnmatchedCandidate(t, "The.Show.PL.DUB.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a coordinate-less episode matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityUnusable) {
+		t.Errorf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityUnusable)
+	}
+}
+
+// TestAutoMatchNotInLibraryNamesTheNearestTitle pins the advice: the mirror
+// holds the cleaned title at another year, so the card names it and never says
+// "add it".
+func TestAutoMatchNotInLibraryNamesTheNearestTitle(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Encanto", Year: 2019},
+	}, time.Second)
+	h.enableKind(t, "radarr")
+	h.seedCacheRow(t, "movie", "Encanto", 2021, 1)
+	queueID := h.seedUnmatchedCandidate(t, "Encanto.2019.PL.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a different year matched (confidence %q)", got.ParseConfidence)
+	}
+	if got.IdentityOutcome != string(donor.IdentityNotInLibrary) {
+		t.Fatalf("identity outcome = %q, want %q", got.IdentityOutcome, donor.IdentityNotInLibrary)
+	}
+	if got.ParsedNearestTitle != "Encanto" || got.ParsedNearestYear != 2021 {
+		t.Errorf("nearest = %q/%d, want Encanto/2021", got.ParsedNearestTitle, got.ParsedNearestYear)
+	}
+	sentence := donorReason(donor.StateNotInLibrary, got, nil, arrAvailability{})
+	if !strings.Contains(sentence, `The library holds "Encanto" (2021), but not at this release's 2019.`) {
+		t.Errorf("state_reason = %q, want the nearest-title sentence", sentence)
+	}
+	if strings.Contains(sentence, "Add it") {
+		t.Errorf("state_reason = %q, must not advise adding a title the mirror holds", sentence)
 	}
 }

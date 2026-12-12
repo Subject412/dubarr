@@ -465,6 +465,12 @@ type ImportIdentity struct {
 	SeasonNumbers  []int `json:"season_numbers,omitempty"`
 	EpisodeNumbers []int `json:"episode_numbers,omitempty"`
 	MultiEpisode   bool  `json:"multi_episode,omitempty"`
+	// NearestTitle and NearestYear are the not-in-library advice: the mirrored
+	// row with the same title closest in year, when the mirror holds the title
+	// but not at this release's coordinate. They only word the card's sentence;
+	// they are never a match and never served as a library candidate.
+	NearestTitle string `json:"nearest_title,omitempty"`
+	NearestYear  int    `json:"nearest_year,omitempty"`
 }
 
 // RecordImportIdentity persists what arr made of the dropped filename in the
@@ -640,6 +646,11 @@ type ImportCandidateSummary struct {
 	ParsedSeasonNumbers  []int
 	ParsedEpisodeNumbers []int
 	ParsedMultiEpisode   bool
+	// ParsedNearestTitle and ParsedNearestYear are the persisted nearest-match
+	// advice for a not_in_library row: the mirrored title closest to the parse,
+	// held server-side to word the sentence and never served as a candidate.
+	ParsedNearestTitle string
+	ParsedNearestYear  int
 	// AutoAccepted reports that the gate approved this row without the
 	// operator; it is cleared by a requeue.
 	AutoAccepted bool
@@ -762,6 +773,8 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 			c.ParsedSeasonNumbers = identity.SeasonNumbers
 			c.ParsedEpisodeNumbers = identity.EpisodeNumbers
 			c.ParsedMultiEpisode = identity.MultiEpisode
+			c.ParsedNearestTitle = identity.NearestTitle
+			c.ParsedNearestYear = identity.NearestYear
 		}
 		if blob, ok := doc[autoAcceptedJSONKey]; ok {
 			if err := json.Unmarshal(blob, &c.AutoAccepted); err != nil {

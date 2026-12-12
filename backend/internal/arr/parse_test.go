@@ -991,10 +991,11 @@ func TestParseKeepsExplicitS20E21BesideABareYear(t *testing.T) {
 	}
 }
 
-// TestParseDropsAYearBesideAnUnrelatedCoordinateToken pins the two clauses of
-// the explicit-token guard. A token for a different pair (`S20E22`) and an
-// embedded token (`XS20E21`) are not evidence for S20E21, so the 2021 pair is
-// still the year the instance split, and the identity stays unusable.
+// TestParseDropsAYearBesideAnUnrelatedCoordinateToken pins the clauses of the
+// explicit-token guard. A token for a different pair (`S20E22`), an embedded
+// token (`XS20E21`) and a token that runs on into a letter (`S20E21X`) are not
+// evidence for S20E21, so the 2021 pair is still the year the instance split,
+// and the identity stays unusable.
 func TestParseDropsAYearBesideAnUnrelatedCoordinateToken(t *testing.T) {
 	ctx := context.Background()
 	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
@@ -1011,7 +1012,11 @@ func TestParseDropsAYearBesideAnUnrelatedCoordinateToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSonarrClient: %v", err)
 	}
-	for _, title := range []string{"Show.S20E22.2021.1080p", "Show.XS20E21.2021.1080p"} {
+	for _, title := range []string{
+		"Show.S20E22.2021.1080p",
+		"Show.XS20E21.2021.1080p",
+		"Show.S20E21X.2021.1080p",
+	} {
 		t.Run(title, func(t *testing.T) {
 			res, err := c.Parse(ctx, title)
 			if err != nil {

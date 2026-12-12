@@ -1023,11 +1023,7 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         ? jsonResponse(answer.body, answer.status ?? 200)
         : jsonResponse(identifiedRelease)
     }
-    if (
-      url.includes('/api/queue/3/match') ||
-      url.includes('/api/queue/4/match') ||
-      url.includes('/api/queue/9/match')
-    ) {
+    if (/\/api\/queue\/\d+\/match/.test(url)) {
       if (options.matchStatus && options.matchStatus !== 200) {
         return jsonResponse({ error: 'the pick was refused' }, options.matchStatus)
       }
@@ -2156,7 +2152,7 @@ describe('donor match evidence and multi-episode', () => {
     )
   })
 
-  it('shows the claimed numbers in the multi reason and offers Reject only', async () => {
+  it('shows the claimed numbers in the multi reason and offers the match path and Reject', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
@@ -2172,7 +2168,12 @@ describe('donor match evidence and multi-episode', () => {
     )
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     const menu = await openRowMenu(user, row)
-    expect(within(menu).getAllByRole('menuitem')).toHaveLength(1)
+    // Every pending row offers the match path, a parked one included: the
+    // numbers are the reason it is parked, not a reason it cannot be corrected.
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Identify / search library',
+      'Reject',
+    ])
     expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
   })
 
@@ -3246,6 +3247,7 @@ describe('compact donor row (#344)', () => {
     const menu = await openRowMenu(user, row)
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
       'Choose tracks',
+      'Change match',
       'Reject',
     ])
   })
@@ -4187,3 +4189,77 @@ describe('donor track preview (#467)', () => {
   })
 })
 
+
+describe('match correction (#542)', () => {
+  it('offers Change match on a matched pending row and shows the current match', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-5')
+    // The old state gate refused a ready row; every pending row can correct.
+    const menu = await openRowMenu(user, row)
+    await user.click(within(menu).getByRole('menuitem', { name: 'Change match' }))
+
+    const current = within(row).getByTestId('current-match')
+    expect(current).toHaveTextContent('Show S01E02')
+    expect(current).toHaveTextContent('Matched automatically by TMDB id.')
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+    // A matched row is not re-identified: the correction is the manual pick.
+    expect(
+      within(row).queryByRole('button', { name: /Identify with arr/ }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('replaces the automatic match from the menu', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      librarySearch: {
+        default: [
+          {
+            id: 88,
+            title: 'Minions and Monsters: Rise of Gru',
+            year: 2022,
+            media_type: 'movie',
+            original_language_iso2: 'en',
+          },
+        ],
+        specials: [],
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await chooseRowAction(user, row, 'Change match')
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'rise')
+    const hit = await within(row).findByRole(
+      'button',
+      { name: /Rise of Gru/i },
+      { timeout: 2000 },
+    )
+    await user.click(hit)
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/7/match', 'POST')).toHaveLength(1))
+    const [call] = calls(fetchMock, '/api/queue/7/match', 'POST')
+    expect(JSON.parse(String((call[1] as RequestInit).body))).toMatchObject({
+      library_cache_id: 88,
+    })
+  })
+
+  it('hides Change match once the row is extracting', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [approvedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-13')
+    const menu = await openRowMenu(user, row)
+    expect(
+      within(menu).queryByRole('menuitem', { name: 'Change match' }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(menu).queryByRole('menuitem', { name: /search library/i }),
+    ).not.toBeInTheDocument()
+  })
+})

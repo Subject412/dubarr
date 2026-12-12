@@ -130,9 +130,25 @@ function canReject(state: DonorState): boolean {
   return pendingStates.includes(state)
 }
 
-/** Identify and the manual library search are the way out of these states. */
+/**
+ * The states whose primary Identify button arr can serve. It is not the match
+ * gate: every pending row offers the match path through `canMatch`.
+ */
 function canIdentify(state: DonorState): boolean {
   return state === 'not_identified' || state === 'not_in_library' || state === 'needs_match'
+}
+
+/**
+ * Whether the row's match can be set or changed by hand (#542). The server
+ * allows a pick on any `pending_approval` row, including one the matcher already
+ * matched exactly: a wrong automatic match is correctable without rejecting the
+ * row. The state gate cannot express that — `ready`, `nothing_wanted` and
+ * `multi_episode_parked` are all pending — so the persisted status decides.
+ * `not_picked_up` has no candidate, and an extracting or terminal row is refused
+ * with a 422, so neither offers the path.
+ */
+function canMatch(candidate: WatchFileCandidate | null): candidate is WatchFileCandidate {
+  return candidate !== null && candidate.status === 'pending_approval'
 }
 
 /**
@@ -985,6 +1001,24 @@ function matchEvidence(candidate: WatchFileCandidate): string | null {
   }
 }
 
+/**
+ * The matched library row as one line: its title with the year (a movie) or
+ * SxxExx (an episode) the row is matched at. It is the target a replacement
+ * pick replaces, so the picker never shows the raw filename here.
+ */
+function currentMatchTarget(candidate: WatchFileCandidate): string {
+  const title = candidate.library_title || candidate.parsed_title
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (
+    candidate.media_type === 'episode' &&
+    candidate.season_number !== null &&
+    candidate.episode_number !== null
+  ) {
+    return `${title} S${pad(candidate.season_number)}E${pad(candidate.episode_number)}`
+  }
+  return candidate.year ? `${title} (${candidate.year})` : title
+}
+
 /** The text tint for the state sentence, matching the badge family. */
 function stateTextClass(state: DonorState): string {
   switch (state) {
@@ -1237,6 +1271,9 @@ function DonorRow({
     setPickingId(entry.id)
     setMatchingLabel(libraryLabel(entry))
     onMatch(candidate.id, entry.id)
+      // A successful pick replaces what the row showed; the stale identify
+      // result would otherwise sit above the new match (#542).
+      .then(() => setIdentified(null))
       .catch((error: Error) => setPickError(error))
       .finally(() => {
         setPickingId(null)
@@ -1384,22 +1421,32 @@ function DonorRow({
       onSelect: () => setDetailOpen((open) => !open),
     })
   }
-  if (candidate && canIdentify(state)) {
+  if (canMatch(candidate)) {
     // A not-identified row promotes Identify to the primary slot when arr can
     // be asked; when it cannot, the cache-only manual match stays reachable.
     const primaryOwnsIdentify = state === 'not_identified' && arrCanAnswer(candidate)
     if (!primaryOwnsIdentify) {
-      // needs_match never offers "Identify with arr": the parse is the thing
-      // that failed, so the way in is the library search and a manual pick.
+      // Every pending row can set or correct its match (#542): a wrong
+      // automatic match is fixed from here, not by rejecting the row. A
+      // needs_match row never offers "Identify with arr" — the parse is the
+      // thing that failed — so its way in is the library search. A matched row
+      // reads as a correction, and a manual pick is not replaceable, which the
+      // item's title says before the operator tries.
+      const manualPick = candidate.matched && candidate.parse_confidence === 'manual'
       const label = identifyOpen
         ? 'Hide library search'
+        : candidate.matched
+          ? 'Change match'
+          : state === 'needs_match'
+            ? 'Search library'
+            : state === 'not_identified'
+              ? 'Match manually'
+              : 'Identify / search library'
+      const title = candidate.matched
+        ? manualPick
+          ? 'Pick the library item again; a match picked by hand cannot be replaced with a different one.'
+          : 'Replace this automatic match by picking another library item.'
         : state === 'needs_match'
-          ? 'Search library'
-          : state === 'not_identified'
-            ? 'Match manually'
-            : 'Identify / search library'
-      const title =
-        state === 'needs_match'
           ? 'Search the synced library and pick the item by hand.'
           : state === 'not_identified'
             ? 'Pick the library item by hand from the synced mirror.'
@@ -1836,7 +1883,7 @@ function DonorRow({
           </div>
         )}
 
-        {candidate && identifyOpen && canIdentify(state) && (
+        {canMatch(candidate) && identifyOpen && (
           <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
             {(state === 'not_in_library' || (state === 'not_identified' && arrCanAnswer(candidate))) && (
               <>
@@ -1864,6 +1911,13 @@ function DonorRow({
                   />
                 )}
               </>
+            )}
+            {candidate.matched && (
+              <p data-testid="current-match" className="mt-3 text-xs text-zinc-400">
+                Current match:{' '}
+                <span className="text-zinc-200">{currentMatchTarget(candidate)}</span>
+                {provenance ? ` · ${provenance}` : ''}
+              </p>
             )}
             <p className="mt-3 text-xs text-zinc-500">
               {state === 'needs_match'

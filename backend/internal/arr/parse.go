@@ -176,6 +176,7 @@ func (c *core) Parse(ctx context.Context, title string) (ParseResult, error) {
 	res := normaliseParse(c.kind, wire, raw)
 	if c.kind == KindSonarr {
 		dropYearCoordinates(&res, trimmed)
+		stripSeriesYear(&res, trimmed)
 	}
 	return res, nil
 }
@@ -305,6 +306,62 @@ func dropYearCoordinates(res *ParseResult, releaseName string) {
 	res.EpisodeNumber = 0
 	res.MultiEpisode = false
 	res.UnusableCoordinates = true
+}
+
+// stripSeriesYear removes one trailing bare year from a Sonarr series title:
+// `Gumisie 1986` → `Gumisie`. arr's series lookup spells the year into the
+// title it echoes into parsedEpisodeInfo.seriesTitle, and the title is the
+// lookup term and the exact-title rung's key, so the year would make both read
+// a title no mirrored row is spelled like (#542).
+//
+// Year is never set from the token. An episode year is the SERIES year, and
+// ExactLibraryMatches reads the parsed year as the release's own: filling it in
+// would make `year == 0 || series year == year` compare a series year against
+// itself and admit any season of that series.
+//
+// Every clause is required, so a real title ending in a number is never split:
+//   - the verdict states no year of its own (a year-bearing verdict is left
+//     exactly as arr reported it);
+//   - the title's last space-separated token is exactly four digits;
+//   - that number is a plausible year, 1900..2099;
+//   - the release name Dubarr sent carries the same number as a bare token,
+//     which ties the title's number to this release rather than to the title.
+//
+// A movie is untouched by construction: only Sonarr calls this, and a movie
+// title such as `Blade Runner 2049` is Radarr's verdict.
+func stripSeriesYear(res *ParseResult, releaseName string) {
+	if res.Year != 0 || res.Title == "" {
+		return
+	}
+	title := res.Title
+	cut := strings.LastIndexByte(title, ' ')
+	if cut <= 0 {
+		return
+	}
+	token := title[cut+1:]
+	if len(token) != 4 || !isDigits(token) {
+		return
+	}
+	year, err := strconv.Atoi(token)
+	if err != nil || year < 1900 || year > 2099 {
+		return
+	}
+	if !hasBareToken(releaseName, year) {
+		return
+	}
+	res.Title = strings.TrimSpace(title[:cut])
+}
+
+// isDigits reports whether every byte of s is an ASCII digit. It is used on a
+// token already bounded by a space and a length check, so an empty s is not
+// reachable.
+func isDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // hasBareToken reports whether name carries n as its own 4-digit token: a

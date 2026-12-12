@@ -26,9 +26,21 @@ func lookupEpisodeParse() arrmock.ParseResponse {
 	}
 }
 
-// lookupMirrorSeries is the arr title lookup's answer for that parse: the
-// series arr holds, first, with its own id.
+// lookupMirrorSeries is the arr title lookup's answer for a series arr spells
+// differently from the parse but recognisably: `Kubusia Puchatka` shares the
+// two title tokens (kubusia, puchatka) with the Polish parse title, so the
+// evidence rule admits it and the arr id joins it to the mirrored row.
 func lookupMirrorSeries() []arrmock.Series {
+	return []arrmock.Series{{
+		ID: 220, Title: "Kubusia Puchatka", Year: 2021, TvdbID: 76773,
+	}}
+}
+
+// lookupLocalizedSeries is the live arrangement the evidence rule deliberately
+// refuses (#542): arr reports the Polish title, the mirror holds the English
+// one, and no title token is shared. It stays here to pin that trade — the row
+// is a manual pick, never an automatic match.
+func lookupLocalizedSeries() []arrmock.Series {
 	return []arrmock.Series{{
 		ID: 220, Title: "The New Adventures of Winnie the Pooh", Year: 1988, TvdbID: 76773,
 	}}
@@ -67,7 +79,7 @@ func TestAutoMatchLookupMatchesSingleEpisode(t *testing.T) {
 		SeriesLookup: lookupMirrorSeries(),
 	}, time.Second)
 	h.enableKind(t, "sonarr")
-	cacheID := h.seedLookupEpisodeRow(t, h.sonarrID, "The New Adventures of Winnie the Pooh", 1988, 220, 1, 1)
+	cacheID := h.seedLookupEpisodeRow(t, h.sonarrID, "Kubusia Puchatka", 2021, 220, 1, 1)
 	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
 
 	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
@@ -108,7 +120,7 @@ func TestAutoMatchLookupSeriesWaitsForManualApproval(t *testing.T) {
 	h.enableKind(t, "sonarr")
 	h.setProcessMode(t, settings.WatchProcessAutomatic)
 	h.useProbe(t, polishOnlyProbeJSON)
-	h.seedLookupEpisodeRow(t, h.sonarrID, "The New Adventures of Winnie the Pooh", 1988, 220, 1, 1)
+	h.seedLookupEpisodeRow(t, h.sonarrID, "Kubusia Puchatka", 2021, 220, 1, 1)
 	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
 
 	if err := h.svc.AutoMatch(context.Background(), queueID); err != nil {
@@ -180,13 +192,13 @@ func TestAutoMatchLookupTwoMirroredResultsStaysUnmatched(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse: lookupEpisodeParse(),
 		SeriesLookup: []arrmock.Series{
-			{ID: 220, Title: "The New Adventures of Winnie the Pooh", Year: 1988},
-			{ID: 221, Title: "A Same-Named Series", Year: 1989},
+			{ID: 220, Title: "Kubusia Puchatka", Year: 2021},
+			{ID: 221, Title: "Kubusia Puchatka 2", Year: 2022},
 		},
 	}, time.Second)
 	h.enableKind(t, "sonarr")
-	h.seedLookupEpisodeRow(t, h.sonarrID, "The New Adventures of Winnie the Pooh", 1988, 220, 1, 1)
-	h.seedLookupEpisodeRow(t, h.sonarrID, "A Same-Named Series", 1989, 221, 1, 1)
+	h.seedLookupEpisodeRow(t, h.sonarrID, "Kubusia Puchatka", 2021, 220, 1, 1)
+	h.seedLookupEpisodeRow(t, h.sonarrID, "Kubusia Puchatka 2", 2022, 221, 1, 1)
 	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
 
 	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
@@ -206,10 +218,10 @@ func TestAutoMatchLookupTwoMirroredResultsStaysUnmatched(t *testing.T) {
 func TestAutoMatchLookupResultNotInMirrorIsRejected(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse:        lookupEpisodeParse(),
-		SeriesLookup: []arrmock.Series{{ID: 999, Title: "Not Synced", Year: 1990}},
+		SeriesLookup: []arrmock.Series{{ID: 999, Title: "Kubusia Puchatka", Year: 2021}},
 	}, time.Second)
 	h.enableKind(t, "sonarr")
-	h.seedLookupEpisodeRow(t, h.sonarrID, "The New Adventures of Winnie the Pooh", 1988, 220, 1, 1)
+	h.seedLookupEpisodeRow(t, h.sonarrID, "Kubusia Puchatka", 2021, 220, 1, 1)
 	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
 
 	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
@@ -225,7 +237,7 @@ func TestAutoMatchLookupResultNotInMirrorIsRejected(t *testing.T) {
 func TestAutoMatchLookupZeroIDIsIgnored(t *testing.T) {
 	h := newIdentifyHarness(t, arrmock.Fixtures{
 		Parse:        lookupEpisodeParse(),
-		SeriesLookup: []arrmock.Series{{ID: 0, Title: "Known But Not Held", Year: 1991}},
+		SeriesLookup: []arrmock.Series{{ID: 0, Title: "Kubusia Puchatka", Year: 2021}},
 	}, time.Second)
 	h.enableKind(t, "sonarr")
 	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
@@ -367,7 +379,7 @@ func TestAutoMatchLookupUsesTheRowsInstance(t *testing.T) {
 	secondID := insertArrInstance(t, h.db, "tv2", "sonarr", second.URL, []byte("blob-3"))
 	h.svc.secrets = fakeDecrypter{"blob-2": h.sonarr.APIKey(), "blob-3": second.APIKey()}
 
-	cacheID := h.seedLookupEpisodeRow(t, secondID, "The New Adventures of Winnie the Pooh", 1988, 220, 1, 1)
+	cacheID := h.seedLookupEpisodeRow(t, secondID, "Kubusia Puchatka", 2021, 220, 1, 1)
 	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
 	if _, err := h.db.Exec(`UPDATE import_queue SET matched_arr_instance_id = ? WHERE id = ?`, secondID, queueID); err != nil {
 		t.Fatalf("link the row to the second sonarr: %v", err)
@@ -386,5 +398,105 @@ func TestAutoMatchLookupUsesTheRowsInstance(t *testing.T) {
 	wantTerms := []string{"Nowe Przygody Kubusia Puchatka"}
 	if terms := second.Lookups(); !slices.Equal(terms, wantTerms) {
 		t.Errorf("second sonarr lookups = %v, want %v", terms, wantTerms)
+	}
+}
+
+// TestAutoMatchLookupRejectsResultsSharingNoTitleToken is #542: arr's lookup for
+// `Gumisie` answers its nearest neighbours — a 1986 series called Dragon Ball is
+// one — and the mirror holds that id at the very coordinate. The titles share no
+// token, so the result is not evidence: the row stays unmatched and records
+// ambiguous, never not_in_library, because the card must not advise adding a
+// title when the arr merely answered with something else.
+func TestAutoMatchLookupRejectsResultsSharingNoTitleToken(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Gumisie",
+			SeasonNumbers:  []int{2},
+			EpisodeNumbers: []int{2},
+		},
+		SeriesLookup: []arrmock.Series{{ID: 400, Title: "Dragon Ball", Year: 1986}},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	h.seedLookupEpisodeRow(t, h.sonarrID, "Dragon Ball", 1986, 400, 2, 2)
+	queueID := h.seedUnmatchedCandidate(t, "Gumisie.S02E02.1080p.PL.DUB.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a lookup result sharing no title token matched (cache %d)", got.MatchedLibraryCacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityAmbiguous) {
+		t.Errorf("identity outcome = %q, want ambiguous: arr knows titles, the evidence is not ours", got.IdentityOutcome)
+	}
+	if got.ParsedTitle != "Gumisie" {
+		t.Errorf("parsed_title = %q, want Gumisie", got.ParsedTitle)
+	}
+	if terms := h.sonarr.Lookups(); !slices.Equal(terms, []string{"Gumisie"}) {
+		t.Errorf("lookup terms = %v, want [Gumisie]", terms)
+	}
+}
+
+// TestAutoMatchLookupYearTokenIsNotEvidence pins the number exclusion: `Gumisie
+// 1986` and a same-year series share the number 1986 and nothing else. A year is
+// not a title token, so the result is filtered and the row stays ambiguous even
+// though the mirror holds that id at the coordinate.
+func TestAutoMatchLookupYearTokenIsNotEvidence(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Gumisie 1986",
+			SeasonNumbers:  []int{2},
+			EpisodeNumbers: []int{2},
+		},
+		SeriesLookup: []arrmock.Series{{ID: 400, Title: "Dragon Ball 1986", Year: 1986}},
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	h.seedLookupEpisodeRow(t, h.sonarrID, "Dragon Ball 1986", 1986, 400, 2, 2)
+	// The release name carries no bare 1986 token, so the parse keeps the title
+	// arr reported and the shared year is the only overlap between the titles.
+	queueID := h.seedUnmatchedCandidate(t, "Gumisie.S02E02.1080p.PL.DUB.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a shared year matched (cache %d)", got.MatchedLibraryCacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityAmbiguous) {
+		t.Errorf("identity outcome = %q, want ambiguous", got.IdentityOutcome)
+	}
+	if got.ParsedTitle != "Gumisie 1986" {
+		t.Errorf("parsed_title = %q, want the reported title untouched", got.ParsedTitle)
+	}
+	if terms := h.sonarr.Lookups(); !slices.Equal(terms, []string{"Gumisie 1986"}) {
+		t.Errorf("lookup terms = %v, want [Gumisie 1986]", terms)
+	}
+}
+
+// TestAutoMatchLookupLocalizedTitleIsNotEvidence pins the trade the owner chose
+// (#542): the correct localised match shares no title token with the parsed
+// title, so it is a miss by design and the row waits for a manual pick. The
+// alternative — trusting any result arr returned — is what resolved Gumisie
+// 1986 to Dragon Ball.
+func TestAutoMatchLookupLocalizedTitleIsNotEvidence(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse:        lookupEpisodeParse(),
+		SeriesLookup: lookupLocalizedSeries(),
+	}, time.Second)
+	h.enableKind(t, "sonarr")
+	h.seedLookupEpisodeRow(t, h.sonarrID, "The New Adventures of Winnie the Pooh", 1988, 220, 1, 1)
+	queueID := h.seedUnmatchedCandidate(t, "Nowe.Przygody.Kubusia.Puchatka.S01E01.PL.DUB.mkv")
+
+	if _, err := h.svc.matchCandidate(context.Background(), queueID); err != nil {
+		t.Fatalf("matchCandidate: %v", err)
+	}
+	got := h.queueSummary(t, queueID)
+	if got.Matched {
+		t.Fatalf("a localised title with no shared token matched (cache %d)", got.MatchedLibraryCacheID)
+	}
+	if got.IdentityOutcome != string(donor.IdentityAmbiguous) {
+		t.Errorf("identity outcome = %q, want ambiguous", got.IdentityOutcome)
 	}
 }

@@ -18,7 +18,10 @@
 // absent or the series year) for an episode. Only when all three rungs miss
 // does the arr's own title lookup run once (ADR-0026 as amended): it may supply
 // an identity only when exactly one of its results is present in the mirror at
-// the parsed coordinate. Neither path uses the capped identify pool, so a
+// the parsed coordinate. A result must also share an evidence token with the
+// parsed title — arr answers nearest neighbours for a term it cannot spell — so
+// a response whose results share no title token is ambiguous, never "absent from
+// the library" (titleEvidence). Neither path uses the capped identify pool, so a
 // competing exact row cannot be truncated away and read as uniqueness.
 //
 // Whatever arr proved is persisted as the row's identity outcome, whether or not
@@ -40,6 +43,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/donor"
@@ -563,13 +568,88 @@ func lookupMissFor(p parser, instanceID int64, kind, mediaType string, parsed ar
 	return miss, true
 }
 
+// lookupEvidenceStopwords are the words that appear in too many titles to
+// distinguish one: a result sharing only `the` or `of` with the parsed title is
+// not evidence for it.
+var lookupEvidenceStopwords = map[string]struct{}{
+	"the": {},
+	"of":  {},
+	"and": {},
+	"a":   {},
+	"an":  {},
+}
+
+// titleEvidence returns the tokens of title that can prove a match: its
+// case-folded alphanumeric words of at least two characters, excluding pure
+// numbers (a shared year is not a shared title: `Gumisie 1986` and a 1986 series
+// are not the same release) and the stopwords above.
+func titleEvidence(title string) map[string]struct{} {
+	words := strings.FieldsFunc(strings.ToLower(title), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	tokens := make(map[string]struct{}, len(words))
+	for _, word := range words {
+		if utf8.RuneCountInString(word) < 2 {
+			continue
+		}
+		if isAllDigits(word) {
+			continue
+		}
+		if _, stop := lookupEvidenceStopwords[word]; stop {
+			continue
+		}
+		tokens[word] = struct{}{}
+	}
+	return tokens
+}
+
+// isAllDigits reports whether every rune of word is a digit. A pure number is a
+// year, a season or an episode, never a title token.
+func isAllDigits(word string) bool {
+	if word == "" {
+		return false
+	}
+	for _, r := range word {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// sharesTitleEvidence reports whether resultTitle and parsedTitle have an
+// evidence token in common. A parsed title with no evidence token admits no
+// result at all: nothing in arr's answer could prove it, so the lookup must
+// leave the row to the operator rather than guess.
+func sharesTitleEvidence(parsedTitle, resultTitle string) bool {
+	parsed := titleEvidence(parsedTitle)
+	if len(parsed) == 0 {
+		return false
+	}
+	for token := range titleEvidence(resultTitle) {
+		if _, ok := parsed[token]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // lookupMatch is the match half of the fourth rung: one arr title search, then
 // exactly one mirrored row at the parsed coordinate. It accepts only a single
 // result, counted over mirror rows (a result absent from the cache contributes
 // nothing) and bounded by store.LibraryLookupIDCap so an oversized response is
-// refused rather than truncated into a false "exactly one". Zero rows and a tie
-// are both not_in_library, per the owner's rule; a lookup failure writes
-// nothing at all.
+// refused rather than truncated into a false "exactly one".
+//
+// A result is evidence only when its title shares an evidence token with the
+// parsed title (see titleEvidence): arr's lookup is a fuzzy search, so a term it
+// cannot spell still returns its nearest neighbours. Lovers Under the Rain and
+// Equinox answer `Gumisie 1986` because both are 1986 series; neither names this
+// release. When every returned result is filtered out by that rule the outcome
+// is ambiguous, never not_in_library: arr knows titles, the evidence is not
+// ours, and the card must not advise adding a title the operator may already
+// have under a localised name. The count is logged. Zero results and a tie of
+// admissible rows are not_in_library, per the owner's rule; a lookup failure
+// writes nothing at all.
 func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookupMiss) (bool, error) {
 	identity := &parsedIdentity{result: miss.parsed, mediaType: miss.mediaType}
 	lookupCtx, cancel := context.WithTimeout(ctx, s.identifyDeadline())
@@ -582,8 +662,23 @@ func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookup
 		return false, nil
 	}
 
-	ids := make([]int64, 0, len(results))
+	// Filter first: an inadmissible result is not a candidate the mirror may
+	// resolve, so it must never reach the id cap, the coordinate read or a tie.
+	admissible := make([]arr.LookupResult, 0, len(results))
 	for _, result := range results {
+		if sharesTitleEvidence(miss.parsed.Title, result.Title) {
+			admissible = append(admissible, result)
+		}
+	}
+	if len(results) > 0 && len(admissible) == 0 {
+		slog.Default().Info("queue auto-match: arr title lookup results share no title evidence, leaving the row to the operator",
+			"component", "queue", "queue_id", queueRowID, "kind", miss.kind,
+			"results", len(results), "term", miss.parsed.Title)
+		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, identity, "")
+	}
+
+	ids := make([]int64, 0, len(admissible))
+	for _, result := range admissible {
 		ids = append(ids, result.ID)
 	}
 	ids, ok := store.LookupIDs(ids)

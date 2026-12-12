@@ -860,7 +860,71 @@ func TestParseDropsAYearSplitIntoEpisodeCoordinates(t *testing.T) {
 	}
 }
 
+// TestParseSplitsATrailingYearOutOfAnEpisodeTitle is #542: arr reports the
+// series as `Gumisie 1986`, with no year of its own, for a release whose name
+// carries 1986 as a bare token. The year belongs to the release, not the title,
+// so the parsed title is the lookup term and the exact-title key without it —
+// and Year stays 0, because an episode's year is the series year and would
+// poison the exact-title predicate.
+func TestParseSplitsATrailingYearOutOfAnEpisodeTitle(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Gumisie 1986",
+			SeasonNumbers:  []int{2},
+			EpisodeNumbers: []int{2},
+			ReleaseType:    "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Gumisie.1986.S02E02.1080p.PL.DUB.mkv")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if res.Title != "Gumisie" {
+		t.Errorf("Title = %q, want Gumisie (the trailing year is the release's)", res.Title)
+	}
+	if res.Year != 0 {
+		t.Errorf("Year = %d, want 0: an episode year is the series year", res.Year)
+	}
+	if !slices.Equal(res.SeasonNumbers, []int{2}) || !slices.Equal(res.EpisodeNumbers, []int{2}) {
+		t.Errorf("coordinates = %v/%v, want [2]/[2] untouched", res.SeasonNumbers, res.EpisodeNumbers)
+	}
+}
+
+// TestParseLeavesAMovieTitleYearAlone pins the other side: a movie title that
+// ends in a number is the film's own title, not a release year glued on. Only a
+// Sonarr series title is split.
+func TestParseLeavesAMovieTitleYearAlone(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Radarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Blade Runner 2049", Year: 2017},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewRadarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRadarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Blade.Runner.2049.2017.1080p.BluRay.x264")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if res.Title != "Blade Runner 2049" {
+		t.Errorf("Title = %q, want the film's own title untouched", res.Title)
+	}
+	if res.Year != 2017 {
+		t.Errorf("Year = %d, want 2017", res.Year)
+	}
+}
+
 // TestParseKeepsAnExplicitS20E21 pins the other side of the guard: an explicit
+
 // S20E21 names a real coordinate and does not contain the bare token 2021, so
 // it keeps its numbers.
 func TestParseKeepsAnExplicitS20E21(t *testing.T) {

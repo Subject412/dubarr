@@ -1285,6 +1285,64 @@ func TestIdentifyConflictingPick(t *testing.T) {
 	}
 }
 
+// TestMatchReplacesAnExactMatchFromTheRoute is #542's correction path at the
+// route boundary: a wrong automatic match on a pending row is replaceable by a
+// person without rejecting the row. The store guard already allows it (the row
+// is pending and the stored confidence is exact); this test proves the route
+// reaches that guard, the returned state is recomputed from the new match, and
+// the automatic evidence is gone — a human pick is not a parse.
+func TestMatchReplacesAnExactMatchFromTheRoute(t *testing.T) {
+	h := newIdentifyHarness(t, arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{Title: "Kraina Lodu", Year: 2013, Quality: "Bluray-1080p"},
+	}, 2*time.Second)
+	automatic := h.seedCacheRow(t, "movie", "Kraina Lodu", 2013, 1)
+	replacement := h.seedCacheRow(t, "movie", "Kraina Lodu 2", 2019, 2)
+	id := h.seedCandidateWithTarget(t, "Kraina.Lodu.2013.PL.mkv")
+
+	// Seed the automatic match the way the matcher leaves it: the identity
+	// document carries the evidence, the row carries the exact confidence. The
+	// identity write only accepts an unmatched row, so it goes first.
+	st := &store.Store{DB: h.db}
+	if applied, err := st.RecordImportIdentity(context.Background(), id, store.ImportIdentity{
+		Outcome: string(donor.IdentityExact), Title: "Kraina Lodu", Year: 2013,
+		MediaType: "movie", MatchedBy: MatchByLookup,
+	}); err != nil || !applied {
+		t.Fatalf("seed identity: applied=%v err=%v", applied, err)
+	}
+	if applied, err := st.SetImportCandidateExactMatch(context.Background(), id, automatic); err != nil || !applied {
+		t.Fatalf("seed exact match: applied=%v err=%v", applied, err)
+	}
+
+	rec := h.post("/api/queue/"+itoa(id)+"/match", `{"library_cache_id":`+itoa(replacement)+`}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("match over an exact match = %d, body %s", rec.Code, rec.Body.String())
+	}
+	var matched struct {
+		State       string `json:"state"`
+		StateReason string `json:"state_reason"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &matched); err != nil {
+		t.Fatalf("decode match body: %v", err)
+	}
+	if matched.State != string(donor.StateReady) {
+		t.Errorf("state = %q, want %q (%s)", matched.State, donor.StateReady, matched.StateReason)
+	}
+
+	got := h.queueSummary(t, id)
+	if !got.Matched || got.MatchedLibraryCacheID != replacement {
+		t.Errorf("stored match = %v/%d, want the replacement %d", got.Matched, got.MatchedLibraryCacheID, replacement)
+	}
+	if got.ParseConfidence != "manual" {
+		t.Errorf("parse_confidence = %q, want manual", got.ParseConfidence)
+	}
+	if got.MatchedBy != "" {
+		t.Errorf("matched_by = %q, want empty: the automatic evidence is cleared", got.MatchedBy)
+	}
+	if got.Status != string(store.ImportPendingApproval) {
+		t.Errorf("status = %q, want pending_approval (a correction does not approve)", got.Status)
+	}
+}
+
 // TestIdentifyRequiresAdmin pins the shared admin contract: with no
 // RequireAdmin wired every route, identify included, answers 503.
 func TestIdentifyRequiresAdmin(t *testing.T) {

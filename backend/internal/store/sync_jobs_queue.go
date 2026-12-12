@@ -62,6 +62,10 @@ type MuxQueueJob struct {
 	CalculatedOffsetMS int64
 	Verdict            string
 	PrecisionMS        float64
+	// DubShortfallMS is the parsed report's application.dub_shortfall_ms: how
+	// far the published constant-offset track ends before the film (#536).
+	// Zero when the report carries none.
+	DubShortfallMS int64
 	// ReviewReason is the report's own review_reason: why a job needs a hand
 	// even though its verdict alone does not demand one. Empty when absent.
 	ReviewReason string
@@ -162,6 +166,7 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		job.LanguageName = probe.LanguageName(job.LangISO2)
 		parsed := parseQueueReport(report)
 		job.Verdict, job.PrecisionMS = parsed.Verdict, parsed.PrecisionMS
+		job.DubShortfallMS = parsed.Application.DubShortfallMS
 		job.ReviewReason = parsed.ReviewReason
 		job.AnchorFilmTimeMS = parsed.anchorFilmTimeMS()
 		out = append(out, job)
@@ -179,7 +184,13 @@ type queueReport struct {
 	Verdict      string  `json:"verdict"`
 	PrecisionMS  float64 `json:"precision_ms"`
 	ReviewReason string  `json:"review_reason"`
-	Checkpoints  []struct {
+	// Application is the slice of the publish outcome the read models carry:
+	// DubShortfallMS is how far the published track ends before the film
+	// (#536), absent when the dub covered it.
+	Application struct {
+		DubShortfallMS int64 `json:"dub_shortfall_ms"`
+	} `json:"application"`
+	Checkpoints []struct {
 		SliceStartSec float64 `json:"slice_start_sec"`
 		SliceLenSec   float64 `json:"slice_len_sec"`
 		Quality       float64 `json:"correlation_quality"`
@@ -202,10 +213,10 @@ func parseQueueReport(raw string) queueReport {
 	return report
 }
 
-// queueReportFields reads the two report fields the history ledger needs.
-func queueReportFields(raw string) (verdict string, precisionMS float64) {
+// queueReportFields reads the report fields the history ledger needs.
+func queueReportFields(raw string) (verdict string, precisionMS float64, dubShortfallMS int64) {
 	report := parseQueueReport(raw)
-	return report.Verdict, report.PrecisionMS
+	return report.Verdict, report.PrecisionMS, report.Application.DubShortfallMS
 }
 
 // anchorFilmTimeMS picks the checkpoint the bench should open at: the highest

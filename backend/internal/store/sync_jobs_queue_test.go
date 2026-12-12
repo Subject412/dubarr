@@ -136,6 +136,48 @@ func TestAnchorFilmTimePicksBestCheckpoint(t *testing.T) {
 	}
 }
 
+// TestListMuxQueueCarriesDubShortfall pins #536's queue projection: a live
+// muxing row whose report recorded application.dub_shortfall_ms reads it, and a
+// report without the key reads 0.
+func TestListMuxQueueCarriesDubShortfall(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	short := seedQueueJob(t, st, dir, "short", "Shrek", nil, nil, "pl", SyncJobMuxing)
+	covering := seedQueueJob(t, st, dir, "covering", "Shrek", nil, nil, "pl", SyncJobMuxing)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET checkpoints_json = ?, calculated_offset_ms = -176256 WHERE id = ?`,
+		`{"verdict":"ok","application":{"mode":"copy","note":"copied untouched",`+
+			`"dub_shortfall_ms":853000}}`, short); err != nil {
+		t.Fatalf("record short report: %v", err)
+	}
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET checkpoints_json = ? WHERE id = ?`,
+		`{"verdict":"ok","application":{"mode":"copy","note":"copied untouched"}}`, covering); err != nil {
+		t.Fatalf("record covering report: %v", err)
+	}
+
+	jobs, err := st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs: %v", err)
+	}
+	byID := map[int64]MuxQueueJob{}
+	for _, job := range jobs {
+		byID[job.ID] = job
+	}
+	if got := byID[short].DubShortfallMS; got != 853000 {
+		t.Errorf("short row DubShortfallMS = %d, want 853000", got)
+	}
+	if got := byID[covering].DubShortfallMS; got != 0 {
+		t.Errorf("covering row DubShortfallMS = %d, want 0", got)
+	}
+}
+
 // TestListMuxQueueJobs covers the joined read: only the live states plus an
 // undismissed failed row, oldest first, with the media identity, the resolved
 // language name and the parsed report fields.

@@ -622,6 +622,10 @@ type MuxQueueItem struct {
 	CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
 	Verdict            string  `json:"verdict"`
 	PrecisionMS        float64 `json:"precision_ms"`
+	// DubShortfallMS is how far the published constant-offset track ends
+	// before the film (#536): the row shows a warning rather than a plain
+	// success. Absent when the dub covered the film or the report is older.
+	DubShortfallMS int64 `json:"dub_shortfall_ms,omitempty"`
 	// StateReason is the server-owned sentence for this row: the held reason,
 	// the recorded error, or what the state means. It is never a raw code.
 	StateReason  string `json:"state_reason"`
@@ -772,6 +776,7 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		CalculatedOffsetMS: job.CalculatedOffsetMS,
 		Verdict:            job.Verdict,
 		PrecisionMS:        job.PrecisionMS,
+		DubShortfallMS:     job.DubShortfallMS,
 		StateReason:        queueStateReason(job, manual),
 		ErrorMessage:       job.ErrorMessage,
 		CanStart:           canStart(job, manual),

@@ -1331,6 +1331,7 @@ type queuePayloadItem struct {
 	CalculatedOffsetMS int64   `json:"calculated_offset_ms"`
 	Verdict            string  `json:"verdict"`
 	PrecisionMS        float64 `json:"precision_ms"`
+	DubShortfallMS     int64   `json:"dub_shortfall_ms"`
 	StateReason        string  `json:"state_reason"`
 	ErrorMessage       string  `json:"error_message"`
 	CanStart           bool    `json:"can_start"`
@@ -1440,7 +1441,9 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 	if _, err := q.db.DB.Exec(
 		`UPDATE sync_mux_jobs SET calculated_offset_ms = -1250,
 		        checkpoints_json = ? WHERE id = ?`,
-		`{"verdict":"drifting","precision_ms":0.5,"checkpoints":[]}`, ready); err != nil {
+		`{"verdict":"drifting","precision_ms":0.5,`+
+			`"application":{"mode":"copy","note":"copied untouched","dub_shortfall_ms":853000},`+
+			`"checkpoints":[]}`, ready); err != nil {
 		t.Fatalf("record report: %v", err)
 	}
 
@@ -1456,6 +1459,7 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 		CalculatedOffsetMS int64
 		Verdict            string
 		PrecisionMS        float64
+		DubShortfallMS     int64
 	}{}
 	for _, item := range getQueue(t, q.mux).Items {
 		byID[item.ID] = struct {
@@ -1470,9 +1474,10 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 			CalculatedOffsetMS int64
 			Verdict            string
 			PrecisionMS        float64
+			DubShortfallMS     int64
 		}{item.State, item.MediaTitle, item.MediaYear, item.MediaType,
 			item.TargetFilename, item.TargetPath, item.Language, item.LanguageName,
-			item.CalculatedOffsetMS, item.Verdict, item.PrecisionMS}
+			item.CalculatedOffsetMS, item.Verdict, item.PrecisionMS, item.DubShortfallMS}
 	}
 
 	readyItem := byID[ready]
@@ -1496,11 +1501,39 @@ func TestMuxQueueItemCarriesIdentityAndReport(t *testing.T) {
 	if readyItem.Verdict != "drifting" || readyItem.PrecisionMS != 0.5 {
 		t.Errorf("report = %q/%.2f, want drifting/0.5", readyItem.Verdict, readyItem.PrecisionMS)
 	}
+	if readyItem.DubShortfallMS != 853000 {
+		t.Errorf("dub shortfall = %d, want the report's 853000", readyItem.DubShortfallMS)
+	}
 
 	preItem := byID[pre]
 	if preItem.Verdict != "" || preItem.PrecisionMS != 0 {
 		t.Errorf("pre-analysis report = %q/%.2f, want empty/0",
 			preItem.Verdict, preItem.PrecisionMS)
+	}
+	if preItem.DubShortfallMS != 0 {
+		t.Errorf("pre-analysis dub shortfall = %d, want 0", preItem.DubShortfallMS)
+	}
+
+	// The zero shortfall is omitted, not serialised as 0: only the ready row
+	// carries the key (#536).
+	rec := httptest.NewRecorder()
+	q.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/sync/queue", nil))
+	var raw struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw queue: %v", err)
+	}
+	rawByID := map[int64]map[string]any{}
+	for _, item := range raw.Items {
+		id, _ := item["id"].(float64)
+		rawByID[int64(id)] = item
+	}
+	if _, ok := rawByID[ready]["dub_shortfall_ms"]; !ok {
+		t.Error("ready row is missing dub_shortfall_ms")
+	}
+	if value, ok := rawByID[pre]["dub_shortfall_ms"]; ok {
+		t.Errorf("pre-analysis row serialises dub_shortfall_ms = %v, want the key absent at zero", value)
 	}
 }
 

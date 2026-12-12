@@ -67,6 +67,10 @@ type MuxHistoryItem struct {
 	// FinishedAt is the row's updated_at, on the same terms as the extraction
 	// row: a dismissed failed job stamps the dismissal write.
 	FinishedAt string `json:"finished_at"`
+	// DubShortfallMS is how far the published constant-offset track ended
+	// before the film (#536). Absent when the dub covered the film, so a plain
+	// success carries no warning and no key.
+	DubShortfallMS int64 `json:"dub_shortfall_ms,omitempty"`
 }
 
 // HistoryPage is one keyset page. NextBeforeID is omitted when the page is the
@@ -251,6 +255,7 @@ func muxHistoryItem(row store.MuxHistoryRow) MuxHistoryItem {
 		CalculatedOffsetMS:  row.CalculatedOffsetMS,
 		Verdict:             row.Verdict,
 		PrecisionMS:         row.PrecisionMS,
+		DubShortfallMS:      row.DubShortfallMS,
 		OutputPath:          row.OutputPath,
 		ErrorMessage:        row.ErrorMessage,
 		Reason:              historyReason(row),

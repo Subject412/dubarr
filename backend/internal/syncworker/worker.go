@@ -1074,10 +1074,10 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool, published
 	if err != nil {
 		return atStage("staging", err)
 	}
-	var trimmedMS int64
+	var trimmedMS, dubMS int64
 	if plan.Encode() {
 		// The cut rides in the rule's existing single encode (no second pass).
-		if audio, trimmedMS, err = w.transcodeStaged(ctx, id, audio, plan, segments, track, trimMS); err != nil {
+		if audio, trimmedMS, dubMS, err = w.transcodeStaged(ctx, id, audio, plan, segments, track, trimMS); err != nil {
 			return atStage("transcode", err)
 		}
 	} else if trimMS > 0 {
@@ -1098,11 +1098,40 @@ func (w *Worker) muxJob(ctx context.Context, id int64, requested bool, published
 			audio = res.Path
 			trimmedMS = res.BeforeMS - res.AfterMS
 		}
+		// The copy's own measured length, cut or not: the trim already probed
+		// it, so the shortfall needs no second subprocess (#536).
+		dubMS = res.AfterMS
 	}
 	if trimmedMS > 0 {
 		w.logf("syncworker: job %d trimmed %d ms past the film (film %d ms, offset %d ms, cut %d ms)",
 			id, trimmedMS, filmMS, offset, trimMS)
 		applyTrim(&report, trimmedMS, plan.Encode())
+	}
+	// #536: the copy just measured also says where its own end lands on the
+	// film's clock. A shortfall is a publish outcome, not a refusal: the owner
+	// decision is publish + warn, so this records and logs only. A rendered
+	// piecewise job already tiles the film, and #129 owns its tail, so it is
+	// skipped exactly like the trim.
+	if len(segments) == 0 && filmMS > 0 {
+		shortfallMS := transcode.DubShortfallMS(filmMS, dubMS, offset)
+		switch {
+		case shortfallMS > 0:
+			w.logf("syncworker: job %d dub ends %d ms before the film (film %d ms, dub %d ms, offset %d ms)",
+				id, shortfallMS, filmMS, dubMS, offset)
+			applyDubShortfall(&report, shortfallMS, plan.Encode())
+			// Record before the mux so the live row can show the warning in the
+			// Mux Queue, which never lists a completed row. This is an UPDATE,
+			// not a status move: a failure is logged and never blocks the
+			// publish, and finish remains the authoritative write.
+			if err := w.store.RecordSyncJobReport(ctx, id, string(report.SyncMethod), offset,
+				report.ConfidenceScore(), report, "", rec.AnalysisSource, rec.AnalysisFallback); err != nil {
+				w.logf("syncworker: job %d shortfall report not recorded before the mux: %v", id, err)
+			}
+		case dubMS <= 0 && (plan.Encode() || trimMS > 0):
+			// A pass ran but stated no length. The warning is disabled only:
+			// the publish continues (ADR-0027's trim-probe policy).
+			w.logf("syncworker: job %d dub length unavailable; leaving the report without a shortfall", id)
+		}
 	}
 	rule, err := w.gateRule(ctx)
 	if err != nil {
@@ -1270,6 +1299,29 @@ func applyTrim(report *analyze.Report, trimmedMS int64, encoded bool) {
 	} else {
 		report.Application.Note = note + ", " + cut
 	}
+}
+
+// applyDubShortfall records how far the published constant-offset track ends
+// before the film (#536). Unlike a trim it is not an action applied to the
+// copy, so the note is not rewritten: the number is the finding, and the UI
+// owns the sentence. A report with no Application block is materialised with
+// the same defaults applyTrim uses — including its encoded correction — so a
+// rule encode cannot leave the report claiming `copy`. A dub that covers the
+// film never reaches this, so its report is unchanged.
+func applyDubShortfall(report *analyze.Report, shortfallMS int64, encoded bool) {
+	if report.Application == nil {
+		report.Application = &analyze.Application{}
+	}
+	if report.Application.Mode == "" || (encoded && report.Application.Mode == "copy") {
+		if encoded {
+			report.Application.Mode = "re-encoded"
+			report.Application.Note = "re-encoded"
+		} else {
+			report.Application.Mode = "copy"
+			report.Application.Note = "copied untouched"
+		}
+	}
+	report.Application.DubShortfallMS = shortfallMS
 }
 
 // stageForMux copies the job's vault track into {WORK_DIR}/jobs/{id}/ again.
@@ -1881,8 +1933,11 @@ func (w *Worker) transcodePlan(ctx context.Context, rec store.SyncJobRecord) (tr
 //
 // trimMS, when > 0, is ADR-0027's cut on the output timeline. It rides in this
 // one request so the rule's encode and the cut stay a single ffmpeg pass; the
-// measured amount removed comes back as the second return value.
-func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string, plan transcode.Plan, segs []transcode.Segment, track store.VaultTrackRecord, trimMS int64) (string, int64, error) {
+// measured amount removed comes back as the second return value, and the
+// measured length of the final copy (Result.DurationMS, on the output/target
+// timeline after any tempo) as the third, so the caller can compare the dub's
+// end to the film's without a second probe (#536).
+func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string, plan transcode.Plan, segs []transcode.Segment, track store.VaultTrackRecord, trimMS int64) (string, int64, int64, error) {
 	out := filepath.Join(w.workDir, "jobs", strconv.FormatInt(jobID, 10), "audio.transcoded.mka")
 	label := encodeLabel(plan)
 	if len(segs) > 0 {
@@ -1899,7 +1954,7 @@ func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string,
 		TrimMS:           trimMS,
 	})
 	if err != nil {
-		return "", 0, fmt.Errorf("syncworker: job %d transcode (%s): %w", jobID, label, err)
+		return "", 0, 0, fmt.Errorf("syncworker: job %d transcode (%s): %w", jobID, label, err)
 	}
 	w.logf("syncworker: job %d transcoded %s to %s (%d ch, %d bps)", jobID, label, res.Codec, res.Channels, res.BitrateBPS)
 	// libopus cannot encode layouts outside its mapping family 1, so the
@@ -1917,7 +1972,7 @@ func (w *Worker) transcodeStaged(ctx context.Context, jobID int64, audio string,
 		w.logf("syncworker: job %d transcode: channel layout %s normalised to %s for %s",
 			jobID, track.Channels, res.ChannelLayout, res.Codec)
 	}
-	return res.Path, res.TrimmedMS, nil
+	return res.Path, res.TrimmedMS, res.DurationMS, nil
 }
 
 // encodeLabel names the encode a plan asks for, in job logs and errors: "rule N"

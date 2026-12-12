@@ -306,6 +306,47 @@ func TestMuxHistoryOnlyTerminalStatuses(t *testing.T) {
 	}
 }
 
+// TestMuxHistoryCarriesDubShortfall pins #536's durable surface: a completed
+// mux whose report recorded application.dub_shortfall_ms reads it forever, and a
+// row without the key reads 0 (old rows are never backfilled).
+func TestMuxHistoryCarriesDubShortfall(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	short := seedQueueJob(t, st, dir, "short", "Shrek", nil, nil, "pl", SyncJobCompleted)
+	covering := seedQueueJob(t, st, dir, "covering", "Shrek", nil, nil, "pl", SyncJobCompleted)
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET checkpoints_json = ? WHERE id = ?`,
+		`{"verdict":"ok","application":{"mode":"copy","dub_shortfall_ms":853000}}`, short); err != nil {
+		t.Fatalf("record short report: %v", err)
+	}
+	if _, err := st.DB.Exec(
+		`UPDATE sync_mux_jobs SET checkpoints_json = ? WHERE id = ?`,
+		`{"verdict":"ok","application":{"mode":"copy","note":"copied untouched"}}`, covering); err != nil {
+		t.Fatalf("record covering report: %v", err)
+	}
+
+	page, err := st.ListMuxHistory(ctx, HistoryQuery{})
+	if err != nil {
+		t.Fatalf("ListMuxHistory: %v", err)
+	}
+	byID := map[int64]MuxHistoryRow{}
+	for _, row := range page.Items {
+		byID[row.ID] = row
+	}
+	if got := byID[short].DubShortfallMS; got != 853000 {
+		t.Errorf("short row DubShortfallMS = %d, want 853000", got)
+	}
+	if got := byID[covering].DubShortfallMS; got != 0 {
+		t.Errorf("covering row DubShortfallMS = %d, want 0", got)
+	}
+}
+
 // TestMuxHistoryPerFileFilters is the same matrix on the mux side.
 func TestMuxHistoryPerFileFilters(t *testing.T) {
 	st, err := Open(t.TempDir())

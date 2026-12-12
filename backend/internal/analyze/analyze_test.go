@@ -855,6 +855,43 @@ func TestApplicationTrimmedMSRoundTrip(t *testing.T) {
 	}
 }
 
+// TestApplicationDubShortfallRoundTrip is #536: a constant-offset mux whose
+// published track ends before the film records how far in
+// application.dub_shortfall_ms, and a covering dub carries no key at all, so
+// absence stays the SPA's "covers the film" signal.
+func TestApplicationDubShortfallRoundTrip(t *testing.T) {
+	raw, err := json.Marshal(Application{
+		Mode:           "copy",
+		Note:           "copied untouched",
+		DubShortfallMS: 853000,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := string(fields["dub_shortfall_ms"]); got != "853000" {
+		t.Fatalf("dub_shortfall_ms = %s, want 853000 in %s", got, raw)
+	}
+	var back Application
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	if back.DubShortfallMS != 853000 {
+		t.Fatalf("round-tripped dub_shortfall_ms = %d, want 853000", back.DubShortfallMS)
+	}
+
+	covering, err := json.Marshal(Application{Mode: "copy", Note: "copied untouched"})
+	if err != nil {
+		t.Fatalf("marshal covering: %v", err)
+	}
+	if strings.Contains(string(covering), "dub_shortfall_ms") {
+		t.Fatalf("application JSON carries a shortfall for a dub that covers the film: %s", covering)
+	}
+}
+
 // TestReportCarriesFit: the report publishes the trend next to the spread.
 //
 // The fixture is the drifting one above, and it is a *step*: the offsets jump

@@ -114,7 +114,11 @@ export function setStateTone(
   }
 }
 
-/** The name a group is titled with: the folder's last segment, or "Vault root". */
+/**
+ * The name a flat group is titled with: the folder's last segment, or "Vault
+ * root". This is the leaf label (the season under a series, or the movie
+ * folder); the series heading comes from `seriesParts`, not from here.
+ */
 export function groupName(folder: string): string {
   if (folder === '') return 'Vault root'
   const segments = folder.split('/').filter((segment) => segment !== '')
@@ -226,6 +230,106 @@ function rollUp(items: VaultItem[]): VaultGroupAttention[] {
     label: ATTENTION_LABEL[state],
     count: counts.get(state) ?? 0,
   }))
+}
+
+/** One season folder under a series: the existing folder group, nested. */
+export type VaultSeasonNode = {
+  /** The season/sub-folder label, e.g. "Season 1" or "Season 1/Extras". */
+  name: string
+  /** The unchanged folder group: sets, rows, and attention for this folder. */
+  group: VaultGroup
+}
+
+/** One arr title folder and the season folders beneath it. */
+export type VaultSeriesNode = {
+  kind: 'series'
+  /** The series folder, e.g. "tvseries/The Smurfs 1981". */
+  folder: string
+  /** Its last segment, e.g. "The Smurfs 1981". */
+  name: string
+  /** Every row in every season, for the total count and roll-up. */
+  items: VaultItem[]
+  /** Distinct attention reasons across the seasons, in vocabulary order. */
+  attention: VaultGroupAttention[]
+  /** Season folders, in the folder order `groupVaultTracks` produced. */
+  seasons: VaultSeasonNode[]
+}
+
+/** A single collapsible leaf group: the vault root, a movie, or a fallback. */
+export type VaultFolderNode = {
+  kind: 'folder'
+  group: VaultGroup
+}
+
+export type VaultTreeNode = VaultSeriesNode | VaultFolderNode
+
+/** The series/season split of a projected folder, or null when it has no season level. */
+export type VaultSeriesParts = {
+  folder: string
+  name: string
+  season: string
+}
+
+/**
+ * Split a projected vault folder (`root/series/season…`, the shape the arr
+ * projection produces) into its series heading and season label. A legacy
+ * absolute path, a malformed path, or a folder with no season level returns
+ * `null`: the caller leaves that group flat rather than guessing a series.
+ */
+export function seriesParts(folder: string): VaultSeriesParts | null {
+  if (folder === '' || folder.startsWith('/')) return null
+  const segments = folder.split('/')
+  if (segments.some((segment) => segment === '')) return null
+  if (segments.length < 3) return null
+  return {
+    folder: segments.slice(0, 2).join('/'),
+    name: segments[1],
+    season: segments.slice(2).join('/'),
+  }
+}
+
+/**
+ * Fold the flat folder groups into the Library's display tree. A group whose
+ * every row is a series episode in a `root/series/season…` folder becomes a
+ * series node with its seasons beneath it; everything else — movies, the vault
+ * root, legacy paths, and series folders with no season level — stays one flat
+ * folder node. Series nodes keep the position of their first season, so the top
+ * level stays sorted by folder path. Inputs are not mutated.
+ */
+export function groupVaultTree(items: VaultItem[], sets: VaultSetItem[] = []): VaultTreeNode[] {
+  const nodes: VaultTreeNode[] = []
+  const bySeries = new Map<string, VaultSeriesNode>()
+
+  for (const group of groupVaultTracks(items, sets)) {
+    const parts = group.items.every((item) => item.media_type === 'series')
+      ? seriesParts(group.folder)
+      : null
+    if (parts === null) {
+      nodes.push({ kind: 'folder', group })
+      continue
+    }
+
+    const existing = bySeries.get(parts.folder)
+    if (existing) {
+      existing.seasons.push({ name: parts.season, group })
+      existing.items.push(...group.items)
+      continue
+    }
+
+    const node: VaultSeriesNode = {
+      kind: 'series',
+      folder: parts.folder,
+      name: parts.name,
+      items: [...group.items],
+      attention: [],
+      seasons: [{ name: parts.season, group }],
+    }
+    bySeries.set(parts.folder, node)
+    nodes.push(node)
+  }
+
+  for (const node of bySeries.values()) node.attention = rollUp(node.items)
+  return nodes
 }
 
 /** Timeline text: the server's ISO timestamp without the `T` or the fraction. */

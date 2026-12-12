@@ -60,6 +60,9 @@ function vaultFetch(itemsBody: unknown = { items }) {
     if (url.endsWith('/api/vault') && isMethod(init, 'GET')) {
       return jsonResponse(itemsBody)
     }
+    if (url.includes('/api/vault/organise/runs') && isMethod(init, 'GET')) {
+      return jsonResponse({ items: [] })
+    }
     return jsonResponse({ error: 'unexpected' }, 404)
   })
 }

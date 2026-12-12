@@ -9,16 +9,18 @@ import {
   EXTRACTION_HISTORY_COLUMNS,
   MUX_HISTORY_COLUMNS,
 } from '../components/history/historyColumns'
+import { OrganiseRunsPanel } from '../components/history/OrganiseRuns'
 import { Alert, PageHeader, Spinner, badgeTones, type Tone } from '../components/ui'
 import { cn } from '../lib/cn'
 import type { HistorySource } from '../lib/api'
 import { useExtractionHistory, useMuxHistory } from '../lib/hooks'
 
-type HistoryTab = 'extractions' | 'muxes'
+type HistoryTab = 'extractions' | 'muxes' | 'organise'
 
 const tabs: { key: HistoryTab; label: string }[] = [
   { key: 'extractions', label: 'Audio extraction' },
   { key: 'muxes', label: 'Media muxing' },
+  { key: 'organise', label: 'Organise runs' },
 ]
 
 type SourceFilter = 'all' | HistorySource
@@ -43,25 +45,34 @@ function parseSource(value: string | null): HistorySource | undefined {
 }
 
 /**
- * History (#199): what Dubarr itself did, as a read-only ledger in two tabs.
+ * History (#199): what Dubarr itself did, as a read-only ledger in three tabs.
  *
  * Audio extraction lists finished or failed donor files; Media muxing lists
- * terminal sync jobs. Renames and file moves are not Dubarr history — they live
- * in Radarr/Sonarr's own History, and #343 removed the base-URL link cards
- * that used to point there.
+ * terminal sync jobs; Organise runs lists every audited vault rename, including
+ * a run that could not be put back (#539). Renames and moves *outside* the
+ * Audio Vault stay in Radarr/Sonarr's own History, and #343 removed the
+ * base-URL link cards that used to point there.
  *
- * The view is linkable (#342): `?tab=` selects the panel and `?source=manual`
- * or `?source=automatic` narrows Media muxing to one origin, which is the URL
- * the Sync Studio links to. A `source` implies the mux tab, and leaving that
- * tab clears it, so the URL never names a filter the visible panel cannot show.
+ * The view is linkable (#342): `?tab=` selects the panel — `extractions`,
+ * `muxes` or `organise` — and `?source=manual` or `?source=automatic` narrows
+ * Media muxing to one origin, which is the URL the Sync Studio links to. A
+ * `source` implies the mux tab, and leaving that tab clears it, so the URL
+ * never names a filter the visible panel cannot show.
  *
- * Both tab queries stay mounted (the inactive panel is `hidden`) so switching
+ * All tab queries stay mounted (the inactive panel is `hidden`) so switching
  * tabs keeps each keyset page instead of refetching it from the first page.
+ * The organise tab shares Library's `organiseRuns` query key, so visiting
+ * Library first means it renders without a second request.
  */
 export function HistoryPage() {
   const [params, setParams] = useSearchParams()
   const source = parseSource(params.get('source'))
-  const tab: HistoryTab = source || params.get('tab') === 'muxes' ? 'muxes' : 'extractions'
+  const requested = params.get('tab')
+  const tab: HistoryTab = source
+    ? 'muxes'
+    : requested === 'muxes' || requested === 'organise'
+      ? requested
+      : 'extractions'
 
   const filters = useMemo(() => (source ? { source } : {}), [source])
   const extraction = useExtractionHistory()
@@ -74,7 +85,7 @@ export function HistoryPage() {
     const draft = new URLSearchParams(params)
     draft.set('tab', next)
     // A retained `source` would derive the mux tab, so leaving it clears it.
-    if (next === 'extractions') draft.delete('source')
+    if (next !== 'muxes') draft.delete('source')
     setParams(draft)
   }
 
@@ -90,7 +101,7 @@ export function HistoryPage() {
     <div className="space-y-4">
       <PageHeader
         title="History"
-        description="What Dubarr did: finished audio extractions and media muxings. Renames and file moves are recorded in Radarr's and Sonarr's own History."
+        description="What Dubarr did: finished audio extractions, media muxings, and renames inside the Audio Vault. Renames and moves outside the vault are recorded in Radarr's and Sonarr's own History."
       />
 
       <div role="tablist" aria-label="History views" className="flex gap-1 border-b border-ink-800">
@@ -193,6 +204,15 @@ export function HistoryPage() {
             ))}
           </HistoryTable>
         )}
+      </div>
+
+      <div
+        id="history-panel-organise"
+        role="tabpanel"
+        aria-labelledby="history-tab-organise"
+        hidden={tab !== 'organise'}
+      >
+        <OrganiseRunsPanel />
       </div>
     </div>
   )

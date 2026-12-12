@@ -1032,8 +1032,10 @@ type fakeTranscoder struct {
 	segments [][]transcode.Segment
 	err      error
 	// trimmedMS is what Transcode reports as Result.TrimmedMS (the cut its
-	// single pass folded in).
-	trimmedMS int64
+	// single pass folded in); durationMS is the measured length of the final
+	// copy (#536).
+	trimmedMS  int64
+	durationMS int64
 	// trimRequests records TrimCopy calls; trimResult (when set) is their
 	// answer, otherwise TrimCopy returns the input untouched — today's path for
 	// a dub that already fits.
@@ -1063,7 +1065,7 @@ func (f *fakeTranscoder) Transcode(_ context.Context, req transcode.Request) (tr
 	return transcode.Result{
 		Path: req.Output, Codec: req.Plan.Codec,
 		Channels: req.Plan.Channels, BitrateBPS: req.Plan.BitrateBPS,
-		TrimmedMS: f.trimmedMS,
+		DurationMS: f.durationMS, TrimmedMS: f.trimmedMS,
 	}, nil
 }
 
@@ -2537,6 +2539,10 @@ func TestProcessOnceTrimsOverlongDubAndReportsIt(t *testing.T) {
 	if !strings.Contains(stored.Application.Note, "copied untouched, trimmed 62.500 s past the film") {
 		t.Fatalf("application note = %q, want the copy note plus the measured trim", stored.Application.Note)
 	}
+	// The trim lands the copy on the film's end, so there is no shortfall.
+	if stored.Application.DubShortfallMS != 0 || strings.Contains(rec.CheckpointsJSON, "dub_shortfall_ms") {
+		t.Fatalf("trimmed copy records a shortfall: %s", rec.CheckpointsJSON)
+	}
 
 	trimLines := 0
 	for _, line := range logs {
@@ -2685,6 +2691,210 @@ func TestProcessOnceLeavesAFittingDubAlone(t *testing.T) {
 	}
 	if strings.Contains(rec.CheckpointsJSON, "trimmed_ms") {
 		t.Fatalf("stored report carries trimmed_ms for a fitting dub: %s", rec.CheckpointsJSON)
+	}
+}
+
+// shortDubReport is #536's lab fixture: a 1,425,000 ms film, a 748,256 ms dub
+// and a -176,256 ms offset, so the published track's end lands at 572,000 ms —
+// 853,000 ms before the film.
+func shortDubReport() analyze.Report {
+	r := offsetReport(-176256)
+	r.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}
+	return r
+}
+
+// TestProcessOnceConstantOffsetRecordsDubShortfall is #536's core case: the
+// constant-offset path measures the staged copy, records how far its end falls
+// short of the film in application.dub_shortfall_ms, and publishes anyway
+// (owner decision: publish + warn, never refuse).
+func TestProcessOnceConstantOffsetRecordsDubShortfall(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{filmMS: 1425000}
+	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{BeforeMS: 748256, AfterMS: 748256}}
+	w := newWorker(t, r, &fakeExecutor{report: shortDubReport()}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want the publish", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.DubShortfallMS != 853000 {
+		t.Fatalf("stored application = %+v, want dub_shortfall_ms 853000", stored.Application)
+	}
+	if strings.Contains(rec.CheckpointsJSON, "tail_silence_ms") {
+		t.Fatalf("constant-offset report carries tail_silence_ms: %s", rec.CheckpointsJSON)
+	}
+}
+
+// TestProcessOnceRecordsDubShortfallBeforePublish is the Queue contract: the
+// Mux Queue never lists a completed row, so the shortfall must already be on
+// the row (status still muxing) when the muxer is called.
+func TestProcessOnceRecordsDubShortfallBeforePublish(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	var liveStatus string
+	var liveReport string
+	mx := &fakeMuxer{filmMS: 1425000}
+	mx.check = func(mux.Job) {
+		rec := jobRec(t, r, jobID)
+		liveStatus = string(rec.Status)
+		liveReport = rec.CheckpointsJSON
+	}
+	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{BeforeMS: 748256, AfterMS: 748256}}
+	w := newWorker(t, r, &fakeExecutor{report: shortDubReport()}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if liveStatus != string(store.SyncJobMuxing) {
+		t.Fatalf("status during Mux = %q, want muxing", liveStatus)
+	}
+	if !strings.Contains(liveReport, `"dub_shortfall_ms":853000`) {
+		t.Fatalf("report during Mux = %s, want the shortfall already recorded", liveReport)
+	}
+}
+
+// TestProcessOnceCoveringDubHasNoShortfall: a dub that reaches the film changes
+// nothing — no key and the note untouched.
+func TestProcessOnceCoveringDubHasNoShortfall(t *testing.T) {
+	r := newRig(t)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{filmMS: 600000}
+	tr := &fakeTranscoder{trimResult: &transcode.TrimResult{BeforeMS: 600000, AfterMS: 600000}}
+	report := offsetReport(0)
+	report.Application = &analyze.Application{Mode: "copy", Note: "copied untouched"}
+	w := newWorker(t, r, &fakeExecutor{report: report}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
+		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if strings.Contains(rec.CheckpointsJSON, "dub_shortfall_ms") {
+		t.Fatalf("covering dub carries a shortfall: %s", rec.CheckpointsJSON)
+	}
+	var stored analyze.Report
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.Note != "copied untouched" {
+		t.Fatalf("stored application = %+v, want the note unchanged", stored.Application)
+	}
+}
+
+// TestProcessOnceDubShortfallBothOutputModes: the finding is computed before
+// the output-mode branch, so replace and separate record the same field.
+func TestProcessOnceDubShortfallBothOutputModes(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{"replace", settings.MuxOutputReplace},
+		{"separate", settings.MuxOutputSeparate},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			if tc.mode == settings.MuxOutputSeparate {
+				outDir := filepath.Join(t.TempDir(), "output")
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					t.Fatalf("mkdir output: %v", err)
+				}
+				setStoragePaths(t, r.settings, settings.StoragePaths{
+					WorkDir:   r.workDir,
+					VaultDir:  filepath.Join(t.TempDir(), "vault"),
+					OutputDir: outDir,
+				})
+				setMuxOptions(t, r.settings, settings.MuxOptions{
+					OutputMode:  tc.mode,
+					ProcessMode: settings.MuxProcessAutomatic,
+				})
+			}
+
+			jobID := r.newJob(t)
+			r.stage(t, jobID)
+			mx := &fakeMuxer{filmMS: 1425000}
+			tr := &fakeTranscoder{trimResult: &transcode.TrimResult{BeforeMS: 748256, AfterMS: 748256}}
+			w := newWorker(t, r, &fakeExecutor{report: shortDubReport()}, mx, &fakeRescanner{})
+			w.transcoder = tr
+
+			processPass(t, w)
+
+			if len(mx.jobs) != 1 {
+				t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+			}
+			if got := mx.jobs[0].OutputMode; got != tc.mode {
+				t.Fatalf("mux output mode = %q, want %q", got, tc.mode)
+			}
+			var stored analyze.Report
+			rec := jobRec(t, r, jobID)
+			if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+				t.Fatalf("unmarshal stored report: %v", err)
+			}
+			if stored.Application == nil || stored.Application.DubShortfallMS != 853000 {
+				t.Fatalf("stored application = %+v, want dub_shortfall_ms 853000", stored.Application)
+			}
+		})
+	}
+}
+
+// TestProcessOnceRuleEncodeRecordsDubShortfall: the rule/tempo path compares
+// Transcode's measured final copy (Result.DurationMS), in the same single
+// encode, with no TrimCopy.
+func TestProcessOnceRuleEncodeRecordsDubShortfall(t *testing.T) {
+	r := newRig(t)
+	setAudioRules(t, r, `{"rules":[{"enabled":true,"when":{"source_codecs":["pcm_s16le"],"lang_iso2":"pl"},
+		"then":{"codec":"opus","bitrate_bps":96000,"channels":2}}]}`)
+	jobID := r.newJob(t)
+	r.stage(t, jobID)
+
+	mx := &fakeMuxer{filmMS: 1425000}
+	tr := &fakeTranscoder{durationMS: 748256}
+	w := newWorker(t, r, &fakeExecutor{report: shortDubReport()}, mx, &fakeRescanner{})
+	w.transcoder = tr
+
+	processPass(t, w)
+
+	if len(tr.requests) != 1 {
+		t.Fatalf("Transcode calls = %d, want the one rule encode", len(tr.requests))
+	}
+	if len(tr.trimRequests) != 0 {
+		t.Fatalf("TrimCopy ran beside the rule encode: %+v", tr.trimRequests)
+	}
+	if len(mx.jobs) != 1 {
+		t.Fatalf("Mux calls = %d, want 1", len(mx.jobs))
+	}
+	var stored analyze.Report
+	rec := jobRec(t, r, jobID)
+	if err := json.Unmarshal([]byte(rec.CheckpointsJSON), &stored); err != nil {
+		t.Fatalf("unmarshal stored report: %v", err)
+	}
+	if stored.Application == nil || stored.Application.DubShortfallMS != 853000 {
+		t.Fatalf("stored application = %+v, want dub_shortfall_ms 853000", stored.Application)
+	}
+	if stored.Application.Mode != "re-encoded" {
+		t.Fatalf("application mode = %q, want re-encoded for a rule encode", stored.Application.Mode)
 	}
 }
 
@@ -2881,8 +3091,12 @@ func TestProcessOnceSkipsTrimForPiecewise(t *testing.T) {
 	if len(mx.jobs) != 1 || mx.jobs[0].FilmDurationMS != 0 {
 		t.Fatalf("mux job = %+v, want no film length", mx.jobs)
 	}
-	if rec := jobRec(t, r, jobID); rec.Status != store.SyncJobCompleted {
+	rec := jobRec(t, r, jobID)
+	if rec.Status != store.SyncJobCompleted {
 		t.Fatalf("status = %q (%s), want completed", rec.Status, rec.ErrorMessage)
+	}
+	if strings.Contains(rec.CheckpointsJSON, "dub_shortfall_ms") {
+		t.Fatalf("piecewise job carries a shortfall: %s", rec.CheckpointsJSON)
 	}
 }
 
@@ -2932,6 +3146,9 @@ func TestProcessOnceSkipsTrimWhenTheFilmLengthIsUnknown(t *testing.T) {
 			}
 			if strings.Contains(rec.CheckpointsJSON, "trimmed_ms") {
 				t.Fatalf("stored report carries trimmed_ms: %s", rec.CheckpointsJSON)
+			}
+			if strings.Contains(rec.CheckpointsJSON, "dub_shortfall_ms") {
+				t.Fatalf("stored report carries a shortfall without a film length: %s", rec.CheckpointsJSON)
 			}
 			skipped := 0
 			for _, line := range logs {

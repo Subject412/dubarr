@@ -4205,10 +4205,11 @@ describe('match correction (#542)', () => {
     expect(current).toHaveTextContent('Show S01E02')
     expect(current).toHaveTextContent('Matched automatically by TMDB id.')
     expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
-    // A matched row is not re-identified: the correction is the manual pick.
+    // The arr re-parse stays reachable in the same panel, alongside the manual
+    // pick: either route can replace a stale identity.
     expect(
-      within(row).queryByRole('button', { name: /Identify with arr/ }),
-    ).not.toBeInTheDocument()
+      within(row).getByRole('button', { name: /Identify with arr/ }),
+    ).toBeInTheDocument()
   })
 
   it('replaces the automatic match from the menu', async () => {
@@ -4246,6 +4247,19 @@ describe('match correction (#542)', () => {
     expect(JSON.parse(String((call[1] as RequestInit).body))).toMatchObject({
       library_cache_id: 88,
     })
+  })
+
+  it('keeps the arr identify path on a parked multi row', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-34')
+    await chooseRowAction(user, row, 'Identify / search library')
+    // A legacy flag-only multi row is cleared by a re-parse, so the arr path
+    // stays reachable; the manual search is offered alongside it.
+    expect(within(row).getByRole('button', { name: /Identify with arr/ })).toBeInTheDocument()
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
   })
 
   it('hides Change match once the row is extracting', async () => {

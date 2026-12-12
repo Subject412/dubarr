@@ -1885,7 +1885,8 @@ function DonorRow({
 
         {canMatch(candidate) && identifyOpen && (
           <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-            {(state === 'not_in_library' || (state === 'not_identified' && arrCanAnswer(candidate))) && (
+            {state !== 'needs_match' &&
+              (state !== 'not_identified' || arrCanAnswer(candidate)) && (
               <>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>

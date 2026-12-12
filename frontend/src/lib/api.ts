@@ -430,6 +430,14 @@ export type WatchFileCandidate = {
   media_type: string
   season_number: number | null
   episode_number: number | null
+  /**
+   * The matched target's arr instance and root folder (#543). They are
+   * `0`/empty on an unmatched row, which is what the queue filters' explicit
+   * "no arr match" / "no root folder" options select.
+   */
+  arr_instance_id: number
+  arr_instance_name: string
+  root_folder: string
   /** The matched target file's basename; the mirror has no separate target title. */
   target_filename: string
   target_path: string
@@ -1789,6 +1797,18 @@ export type MuxQueueItem = {
   target_filename: string
   /** The full target file the mux writes; the row's menu copies this. */
   target_path: string
+  /**
+   * The origin import_queue row's filename (the dropped donor file); empty for
+   * a Studio job, which has no queue origin (#543).
+   */
+  donor_filename: string
+  /**
+   * The origin queue row's matched arr instance and root folder (#543); `0`
+   * and empty for a Studio or unmatched row.
+   */
+  arr_instance_id: number
+  arr_instance_name: string
+  root_folder: string
   /** `audio_tracks.lang_iso2`; `language_name` is the name the mux writes. */
   language: string
   language_name: string

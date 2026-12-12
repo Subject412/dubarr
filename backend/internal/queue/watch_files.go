@@ -92,6 +92,12 @@ type WatchFileCandidate struct {
 	MediaType     string `json:"media_type"`
 	SeasonNumber  *int   `json:"season_number"`
 	EpisodeNumber *int   `json:"episode_number"`
+	// ArrInstanceID, ArrInstanceName and RootFolder are the matched target's
+	// arr context (#543). They are 0/"" for an unmatched row, which is what the
+	// queue's explicit "no arr match" filters select.
+	ArrInstanceID   int64  `json:"arr_instance_id"`
+	ArrInstanceName string `json:"arr_instance_name"`
+	RootFolder      string `json:"root_folder"`
 	// TargetFilename is the basename of the matched target file. The mirror has
 	// no separate target title, so this is the truthful display label.
 	TargetFilename  string `json:"target_filename"`
@@ -458,6 +464,9 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		MediaType:            row.MediaType,
 		SeasonNumber:         row.SeasonNumber,
 		EpisodeNumber:        row.EpisodeNumber,
+		ArrInstanceID:        row.MatchedArrInstanceID,
+		ArrInstanceName:      row.MatchedArrInstanceName,
+		RootFolder:           row.RootFolder,
 		TargetPath:           row.TargetPath,
 		ParseConfidence:      row.ParseConfidence,
 		ParsedTitle:          row.ParsedTitle,

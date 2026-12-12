@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useDeferredValue } from 'react'
 import type { ReactNode, RefObject } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import type { HintLocal, MuxQueueItem } from '../lib/api'
@@ -14,6 +14,16 @@ import { Menu, type MenuItem } from '../components/Menu'
 import { MuxBenchDrawer, mediaLabel, type BenchFeedback } from '../components/MuxBenchDrawer'
 import { ProcessModeSwitch, type ProcessMode } from '../components/ProcessModeSwitch'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
+import { QueueFilterBar, type QueueFilterField, type QueueSortOption } from '../components/queue/QueueFilterBar'
+import {
+  MUX_FILTER_KEYS,
+  matchesQueueFilters,
+  muxFilterRow,
+  muxSortKey,
+  queueFilterChips,
+  sortQueueItems,
+  useQueueFilterState,
+} from '../lib/queue-filters'
 import { cn } from '../lib/cn'
 import { dubShortfallSentence } from '../lib/dub-shortfall'
 import { elapsedLabel } from '../lib/library'
@@ -44,6 +54,22 @@ const verdictOutline: Record<VerdictTone, string> = {
 function stateBadge(state: string) {
   return stateView[state] ?? { tone: 'neutral' as Tone, label: state }
 }
+
+/** The state filter/sort order: the declared lifecycle order, not the alphabet. */
+const muxStateOrder: string[] = Object.keys(stateView)
+
+const muxMediaOptions = [
+  { value: 'movie', label: 'Movies' },
+  { value: 'series', label: 'Series' },
+]
+
+const muxSortOptions: QueueSortOption[] = [
+  { value: '', label: 'Server order' },
+  { value: 'title', label: 'Title' },
+  { value: 'season', label: 'Season' },
+  { value: 'episode', label: 'Episode' },
+  { value: 'state', label: 'State' },
+]
 
 /**
  * The verdict as its own outlined pill (#334): the label comes from the table,
@@ -407,7 +433,85 @@ export function MuxQueuePage() {
     [],
   )
 
-  const items = queue.data?.items ?? []
+  const items = useMemo(() => queue.data?.items ?? [], [queue.data?.items])
+  // The filter state lives in the URL only (#543): refresh survives, a fresh
+  // visit resets. The list is filtered through a deferred copy so typing a
+  // title never blocks on the rows behind it.
+  const { filters, sort, setFilter, removeFilter, setSort, clearAll } =
+    useQueueFilterState(MUX_FILTER_KEYS)
+  const deferredFilters = useDeferredValue(filters)
+  const filteredItems = useMemo(
+    () => items.filter((item) => matchesQueueFilters(muxFilterRow(item), deferredFilters)),
+    [items, deferredFilters],
+  )
+  const sortedItems = useMemo(
+    () => sortQueueItems(filteredItems, sort, muxStateOrder, muxSortKey),
+    [filteredItems, sort],
+  )
+  const arrOptions = useMemo(() => {
+    const seen = new Map<string, string>()
+    for (const item of items) {
+      if (item.arr_instance_id <= 0) continue
+      const value = String(item.arr_instance_id)
+      if (!seen.has(value)) {
+        seen.set(value, item.arr_instance_name || `Arr instance ${value}`)
+      }
+    }
+    const options = [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }))
+    return [...options, { value: 'none', label: 'No arr match' }]
+  }, [items])
+  const rootOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const item of items) {
+      if (item.root_folder.trim() !== '') seen.add(item.root_folder)
+    }
+    const options = [...seen].sort().map((path) => ({ value: path, label: path }))
+    return [...options, { value: 'none', label: 'No root folder' }]
+  }, [items])
+  const langOptions = useMemo(() => {
+    const seen = new Map<string, string>()
+    for (const item of items) {
+      if (item.language.trim() === '') continue
+      if (!seen.has(item.language)) seen.set(item.language, item.language_name || item.language)
+    }
+    const options = [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }))
+    return [...options, { value: 'untagged', label: 'Untagged' }]
+  }, [items])
+  const stateOptions = Object.entries(stateView).map(([value, view]) => ({
+    value,
+    label: view.label,
+  }))
+  // Two title dimensions (#543): the film/show the job muxes into, and the
+  // dropped donor file. A Studio job has no donor filename, so a non-empty
+  // donor filter deliberately excludes it.
+  const filterFields: QueueFilterField[] = [
+    { key: 'media', kind: 'select', options: muxMediaOptions },
+    { key: 'target', kind: 'text', placeholder: 'Film or show title' },
+    {
+      key: 'donor',
+      kind: 'text',
+      placeholder: 'Donor filename',
+      hint: 'A Studio job has no donor filename.',
+    },
+    { key: 'state', kind: 'select', options: stateOptions },
+    { key: 'arr', kind: 'select', options: arrOptions },
+    { key: 'root', kind: 'select', options: rootOptions },
+    { key: 'lang', kind: 'select', options: langOptions },
+  ]
+  const filterChips = queueFilterChips(filters, MUX_FILTER_KEYS, {
+    media: (value) => muxMediaOptions.find((option) => option.value === value)?.label ?? value,
+    state: (value) => stateBadge(value).label,
+    arr: (value) => arrOptions.find((option) => option.value === value)?.label ?? value,
+    root: (value) => (value === 'none' ? 'No root folder' : value),
+    lang: (value) =>
+      value === 'untagged'
+        ? 'Untagged'
+        : (langOptions.find((option) => option.value === value)?.label ?? value),
+  })
   const actionError = start.error ?? dismiss.error ?? cancel.error
   const benchItem = benchId === null ? null : (items.find((item) => item.id === benchId) ?? null)
   const benchOpen = benchItem?.state === 'needs_review'
@@ -579,6 +683,22 @@ export function MuxQueuePage() {
         </Alert>
       ))}
 
+      {(items.length > 0 || filterChips.length > 0) && (
+        <QueueFilterBar
+          fields={filterFields}
+          values={filters}
+          sort={sort}
+          sortOptions={muxSortOptions}
+          chips={filterChips}
+          shown={filteredItems.length}
+          total={items.length}
+          onChange={setFilter}
+          onSort={setSort}
+          onRemoveChip={removeFilter}
+          onClearAll={clearAll}
+        />
+      )}
+
       {/* The bench's focus-return target: present even when the list empties. */}
       <div
         ref={benchReturnRef}
@@ -588,10 +708,16 @@ export function MuxQueuePage() {
       >
         {!queue.isLoading && !queue.error && items.length === 0 && <EmptyQueue />}
 
-        {items.length > 0 && (
+        {!queue.isLoading && !queue.error && items.length > 0 && filteredItems.length === 0 && (
+          <p data-testid="mux-queue-no-matches" className="text-sm text-zinc-400">
+            No jobs match these filters.
+          </p>
+        )}
+
+        {filteredItems.length > 0 && (
           <Card>
             <ul className="divide-y divide-ink-800" data-testid="mux-queue-list">
-              {items.map((item) => (
+              {sortedItems.map((item) => (
                 <MuxQueueRow
                   key={item.id}
                   item={item}

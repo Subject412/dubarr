@@ -50,6 +50,9 @@ const readyCandidate = {
   episode_number: null,
   target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
   target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+  arr_instance_id: 1,
+  arr_instance_name: 'Radarr',
+  root_folder: '/media/Movies',
   parse_confidence: 'exact',
   matched_by: 'tmdb',
   parsed_title: 'Minions and Monsters',
@@ -260,6 +263,9 @@ const notInLibraryFile = {
     episode_number: null,
     target_filename: '',
     target_path: '',
+    arr_instance_id: 0,
+    arr_instance_name: '',
+    root_folder: '',
     parsed_title: 'Kraina Lodu',
     parsed_year: 2013,
     target_languages: [],
@@ -322,6 +328,9 @@ const episodeReadyFile = {
     year: 2020,
     target_filename: 'Show S01E02.mkv',
     target_path: '/media/Shows/Show/S01/Show S01E02.mkv',
+    arr_instance_id: 2,
+    arr_instance_name: 'Sonarr',
+    root_folder: '/media/tv',
     parsed_title: 'Show',
     parsed_year: 2020,
   },
@@ -1400,7 +1409,9 @@ describe('donor page states, tracks and explicit approval', () => {
     await waitFor(() => expect(calls(fetchMock, '/api/queue/9/match', 'POST')).toHaveLength(1))
     // The manual pick is the whole way out: the refreshed listing is the match.
     await waitFor(() => expect(screen.getByTestId('donor-item-7')).toBeInTheDocument())
-    expect(screen.queryByText('Needs a match')).not.toBeInTheDocument()
+    // The parked row is gone and the refreshed row reads its new state.
+    expect(screen.queryByTestId('donor-item-9')).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('donor-item-7')).getByText('Ready')).toBeInTheDocument()
   })
 
   it('keeps identify and manual match for a not-identified row and offers no Approve', async () => {
@@ -4275,5 +4286,38 @@ describe('match correction (#542)', () => {
     expect(
       within(menu).queryByRole('menuitem', { name: /search library/i }),
     ).not.toBeInTheDocument()
+  })
+})
+
+describe('Donor Queue filters (#543)', () => {
+  it('filters by series and title from the URL and shows the count', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors?media=series&title=Show' })
+
+    await screen.findByTestId('donor-item-5')
+    // The movie row does not answer the series+title composition.
+    await waitFor(() => expect(screen.queryByTestId('donor-item-7')).not.toBeInTheDocument())
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 2')
+  })
+
+  it('removes a filter chip and restores the rows', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors?media=series' })
+
+    await screen.findByTestId('donor-item-5')
+    await waitFor(() => expect(screen.queryByTestId('donor-item-7')).not.toBeInTheDocument())
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 2')
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove filter Media: Series (Sonarr target)' }),
+    )
+
+    await screen.findByTestId('donor-item-7')
+    expect(screen.getByTestId('donor-item-5')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Remove filter Media/ })).toBeNull()
+    await waitFor(() =>
+      expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 2 of 2'),
+    )
   })
 })

@@ -1,4 +1,13 @@
-import { useEffect, useId, useMemo, useRef, useState, Fragment } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -34,6 +43,16 @@ import {
   useWatchFiles,
 } from '../lib/hooks'
 import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
+import { QueueFilterBar, type QueueFilterField, type QueueSortOption } from '../components/queue/QueueFilterBar'
+import {
+  DONOR_FILTER_KEYS,
+  donorFilterRow,
+  donorSortKey,
+  matchesQueueFilters,
+  queueFilterChips,
+  sortQueueItems,
+  useQueueFilterState,
+} from '../lib/queue-filters'
 import { LanguageCombobox } from '../components/LanguageCombobox'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
 import { Menu, type MenuItem } from '../components/Menu'
@@ -66,6 +85,28 @@ const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | '
 function viewOf(state: string): (typeof stateView)[DonorState] {
   return stateView[state as DonorState] ?? { tone: 'neutral', label: state }
 }
+
+/** The state filter/sort order: the declared lifecycle order, not the alphabet. */
+const donorStateOrder: string[] = Object.keys(stateView)
+
+/**
+ * The media filter's options (#543). "series" is a real Sonarr target and
+ * "unmatched" is the parked row with no arr target at all, so no row is
+ * reachable only by clearing a filter.
+ */
+const donorMediaOptions = [
+  { value: 'movie', label: 'Movies (Radarr target)' },
+  { value: 'series', label: 'Series (Sonarr target)' },
+  { value: 'unmatched', label: 'Unmatched / no arr target' },
+]
+
+const donorSortOptions: QueueSortOption[] = [
+  { value: '', label: 'Server order' },
+  { value: 'title', label: 'Title' },
+  { value: 'season', label: 'Season' },
+  { value: 'episode', label: 'Episode' },
+  { value: 'state', label: 'State' },
+]
 
 /** The extraction stage as the row reads it; an unrecorded stage is just the start. */
 const stageLabel: Record<string, string> = {
@@ -2077,23 +2118,107 @@ function DonorsPageContent() {
   const dismiss = useDismissQueueItem()
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
-  const items = files.data?.items ?? []
+  const items = useMemo(() => files.data?.items ?? [], [files.data?.items])
+  // The filter state lives in the URL only (#543): refresh survives, a fresh
+  // visit resets. The listing is filtered through a deferred copy so typing a
+  // title never blocks on the cards behind it.
+  const { filters, sort, setFilter, removeFilter, setSort, clearAll } =
+    useQueueFilterState(DONOR_FILTER_KEYS)
+  const deferredFilters = useDeferredValue(filters)
+  const languages = useLanguages()
+  const languageLabel = useCallback(
+    (code: string) =>
+      languages.data?.languages.find((option) => option.code === code)?.name ?? code.toUpperCase(),
+    [languages.data],
+  )
+
+  const filteredItems = useMemo(
+    () => items.filter((file) => matchesQueueFilters(donorFilterRow(file), deferredFilters)),
+    [items, deferredFilters],
+  )
+  const sortedItems = useMemo(
+    () => sortQueueItems(filteredItems, sort, donorStateOrder, donorSortKey),
+    [filteredItems, sort],
+  )
+  // The filter controls' options come from the rows themselves, so a value the
+  // current data does not contain is only reachable through a stale link.
+  const arrOptions = useMemo(() => {
+    const seen = new Map<string, string>()
+    for (const file of items) {
+      const candidate = file.candidate
+      if (!candidate?.matched || candidate.arr_instance_id <= 0) continue
+      const value = String(candidate.arr_instance_id)
+      if (!seen.has(value)) {
+        seen.set(value, candidate.arr_instance_name || `Arr instance ${value}`)
+      }
+    }
+    const options = [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }))
+    return [...options, { value: 'none', label: 'No arr match' }]
+  }, [items])
+  const rootOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const file of items) {
+      const root = file.candidate?.root_folder ?? ''
+      if (root.trim() !== '') seen.add(root)
+    }
+    const options = [...seen].sort().map((path) => ({ value: path, label: path }))
+    return [...options, { value: 'none', label: 'No root folder' }]
+  }, [items])
+  const langOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const file of items) {
+      for (const track of file.candidate?.tracks ?? []) {
+        if (track.language.trim() !== '') seen.add(track.language)
+      }
+    }
+    const options = [...seen]
+      .sort()
+      .map((code) => ({ value: code, label: languageLabel(code) }))
+    return [...options, { value: 'untagged', label: 'Untagged' }]
+  }, [items, languageLabel])
+  const stateOptions = Object.entries(stateView).map(([value, view]) => ({
+    value,
+    label: view.label,
+  }))
+  const filterFields: QueueFilterField[] = [
+    { key: 'media', kind: 'select', options: donorMediaOptions },
+    { key: 'title', kind: 'text', placeholder: 'Title or filename' },
+    { key: 'state', kind: 'select', options: stateOptions },
+    { key: 'arr', kind: 'select', options: arrOptions },
+    { key: 'root', kind: 'select', options: rootOptions },
+    { key: 'lang', kind: 'select', options: langOptions },
+  ]
+  const filterChips = queueFilterChips(filters, DONOR_FILTER_KEYS, {
+    media: (value) => donorMediaOptions.find((option) => option.value === value)?.label ?? value,
+    state: (value) => viewOf(value).label,
+    arr: (value) => arrOptions.find((option) => option.value === value)?.label ?? value,
+    root: (value) => (value === 'none' ? 'No root folder' : value),
+    lang: (value) => (value === 'untagged' ? 'Untagged' : languageLabel(value)),
+  })
   // Four sections in the order the operator can act on them (#335): the queue's
   // own work first, then the decisions waiting for a person, then failures that
   // stay until acknowledged, and last the rejected rows that can be restored.
-  const processingFiles = items.filter((file) => groupOf(file) === 'processing')
-  const waitingFiles = items.filter((file) => groupOf(file) === 'waiting')
-  const failedFiles = items.filter((file) => groupOf(file) === 'failed')
-  const rejectedFiles = items.filter((file) => groupOf(file) === 'rejected')
+  const processingFiles = sortedItems.filter((file) => groupOf(file) === 'processing')
+  const waitingFiles = sortedItems.filter((file) => groupOf(file) === 'waiting')
+  const failedFiles = sortedItems.filter((file) => groupOf(file) === 'failed')
+  const rejectedFiles = sortedItems.filter((file) => groupOf(file) === 'rejected')
   const groups: Array<{ key: DonorGroup; heading: string; files: WatchFile[] }> = [
     { key: 'processing', heading: 'Processing', files: processingFiles },
     { key: 'waiting', heading: 'Waiting', files: waitingFiles },
     { key: 'failed', heading: 'Failed', files: failedFiles },
     { key: 'rejected', heading: 'Rejected', files: rejectedFiles },
   ]
-  const statusLabel = `${waitingFiles.length} waiting · ${processingFiles.length} processing${
-    failedFiles.length > 0 ? ` · ${failedFiles.length} failed` : ''
-  }${rejectedFiles.length > 0 ? ` · ${rejectedFiles.length} rejected` : ''}`
+  // The header status is the page's total, never the filtered list, so a filter
+  // never changes what the queue says it holds.
+  const allWaiting = items.filter((file) => groupOf(file) === 'waiting').length
+  const allProcessing = items.filter((file) => groupOf(file) === 'processing').length
+  const allFailed = items.filter((file) => groupOf(file) === 'failed').length
+  const allRejected = items.filter((file) => groupOf(file) === 'rejected').length
+  const queueStatusLabel = `${allWaiting} waiting · ${allProcessing} processing${
+    allFailed > 0 ? ` · ${allFailed} failed` : ''
+  }${allRejected > 0 ? ` · ${allRejected} rejected` : ''}`
   // The Refresh button is the operator's: a background invalidation refetches
   // the listing behind it, but only a click owns its disabled state and label.
   const [refreshing, setRefreshing] = useState(false)
@@ -2181,8 +2306,8 @@ function DonorsPageContent() {
         title="Donor Queue"
         description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
         status={{
-          label: statusLabel,
-          tone: processingFiles.length > 0 || waitingFiles.length > 0 ? 'accent' : 'neutral',
+          label: queueStatusLabel,
+          tone: allProcessing > 0 || allWaiting > 0 ? 'accent' : 'neutral',
         }}
         mode={
           <ProcessModeSwitch
@@ -2217,8 +2342,30 @@ function DonorsPageContent() {
         </div>
       )}
 
+      {(items.length > 0 || filterChips.length > 0) && (
+        <QueueFilterBar
+          fields={filterFields}
+          values={filters}
+          sort={sort}
+          sortOptions={donorSortOptions}
+          chips={filterChips}
+          shown={filteredItems.length}
+          total={items.length}
+          onChange={setFilter}
+          onSort={setSort}
+          onRemoveChip={removeFilter}
+          onClearAll={clearAll}
+        />
+      )}
+
       {!files.isLoading && !files.error && items.length === 0 && (
         <EmptyDonors configured={files.data?.configured === true} />
+      )}
+
+      {!files.isLoading && !files.error && items.length > 0 && filteredItems.length === 0 && (
+        <p data-testid="donors-no-matches" className="text-sm text-zinc-400">
+          No donors match these filters.
+        </p>
       )}
 
       <div className="space-y-4">

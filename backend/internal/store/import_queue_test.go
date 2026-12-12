@@ -1095,3 +1095,79 @@ func TestApproveImportCandidateRequiresConfirmationForAChangedLanguage(t *testin
 		})
 	}
 }
+
+// TestImportCandidateSummaryCarriesArrContext pins the queue filters' arr
+// context (#543): a matched row carries its target's instance and root folder,
+// and an unmatched row carries none, so the "no arr match" bucket reaches it.
+func TestImportCandidateSummaryCarriesArrContext(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	matchedSource := "/watch/Smerfy.S01E01.avi"
+	if created, err := s.RecordImportCandidate(ctx, matchedSource, "Smerfy.S01E01.avi", 10); err != nil || !created {
+		t.Fatalf("RecordImportCandidate: created=%v err=%v", created, err)
+	}
+	cacheID := libraryFixture(t, s, ctx, "Smerfy")[0]
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_instances SET name = 'Sonarr', type = 'sonarr'`); err != nil {
+		t.Fatalf("name the arr instance: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache
+		    SET media_type = 'episode', season_number = 1, episode_number = 1,
+		        root_folder_path = '/media/tv'
+		  WHERE id = ?`, cacheID); err != nil {
+		t.Fatalf("seed the cache root folder: %v", err)
+	}
+	var instanceID int64
+	if err := s.DB.QueryRowContext(ctx, `SELECT id FROM arr_instances`).Scan(&instanceID); err != nil {
+		t.Fatalf("read instance id: %v", err)
+	}
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = ?, matched_arr_instance_id = ?
+		  WHERE source_file_path = ?`, cacheID, instanceID, matchedSource); err != nil {
+		t.Fatalf("link the matched candidate: %v", err)
+	}
+
+	unmatchedSource := "/watch/Unknown.Release.2024.mkv"
+	if created, err := s.RecordImportCandidate(ctx, unmatchedSource, "Unknown.Release.2024.mkv", 10); err != nil || !created {
+		t.Fatalf("RecordImportCandidate: created=%v err=%v", created, err)
+	}
+
+	var matchedID, unmatchedID int64
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM import_queue WHERE source_file_path = ?`, matchedSource).Scan(&matchedID); err != nil {
+		t.Fatalf("read matched id: %v", err)
+	}
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT id FROM import_queue WHERE source_file_path = ?`, unmatchedSource).Scan(&unmatchedID); err != nil {
+		t.Fatalf("read unmatched id: %v", err)
+	}
+
+	matched, ok, err := s.ImportCandidateSummaryByID(ctx, matchedID)
+	if err != nil || !ok {
+		t.Fatalf("ImportCandidateSummaryByID matched = (ok=%v, err=%v)", ok, err)
+	}
+	if matched.MatchedArrInstanceID != instanceID {
+		t.Errorf("matched arr instance id = %d, want %d", matched.MatchedArrInstanceID, instanceID)
+	}
+	if matched.MatchedArrInstanceName != "Sonarr" {
+		t.Errorf("matched arr instance name = %q, want Sonarr", matched.MatchedArrInstanceName)
+	}
+	if matched.RootFolder != "/media/tv" {
+		t.Errorf("matched root folder = %q, want /media/tv", matched.RootFolder)
+	}
+
+	unmatched, ok, err := s.ImportCandidateSummaryByID(ctx, unmatchedID)
+	if err != nil || !ok {
+		t.Fatalf("ImportCandidateSummaryByID unmatched = (ok=%v, err=%v)", ok, err)
+	}
+	if unmatched.MatchedArrInstanceID != 0 || unmatched.MatchedArrInstanceName != "" || unmatched.RootFolder != "" {
+		t.Errorf("unmatched arr context = %d/%q/%q, want 0/\"\"/\"\"",
+			unmatched.MatchedArrInstanceID, unmatched.MatchedArrInstanceName, unmatched.RootFolder)
+	}
+}

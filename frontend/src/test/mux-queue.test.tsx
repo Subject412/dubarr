@@ -16,6 +16,10 @@ function queueItem(overrides: Partial<MuxQueueItem> = {}): MuxQueueItem {
     media_type: 'movie',
     target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
     target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+    donor_filename: '',
+    arr_instance_id: 0,
+    arr_instance_name: '',
+    root_folder: '',
     language: 'pl',
     language_name: 'Polish',
     calculated_offset_ms: 120,
@@ -1628,5 +1632,72 @@ describe('dub shortfall (#536)', () => {
     const row = await screen.findByTestId('mux-row-62')
     expect(within(row).queryByTestId('mux-shortfall-62')).toBeNull()
     expect(within(row).queryByText(/The dub ends/)).toBeNull()
+  })
+})
+
+describe('Mux Queue filters (#543)', () => {
+  const dubbed = queueItem({
+    id: 40,
+    media_title: 'Smurfs',
+    donor_filename: 'Smurfs.PLDUB.avi',
+  })
+  const studio = queueItem({
+    id: 41,
+    media_title: 'Smurfs',
+    donor_filename: '',
+    manual: true,
+  })
+  const other = queueItem({
+    id: 42,
+    media_title: 'The Office',
+    media_type: 'series',
+    donor_filename: 'The.Office.PLDUB.mkv',
+  })
+
+  it('filters target title separately from donor filename', async () => {
+    // The target field keeps both Smurfs rows, Studio included, and drops the
+    // other film.
+    const first = muxFetch({ items: [dubbed, studio, other] })
+    vi.stubGlobal('fetch', first.fetchMock)
+    const target = renderWithProviders(<MuxQueuePage />, { route: '/mux?target=smurfs' })
+
+    await screen.findByTestId('mux-row-40')
+    expect(screen.getByTestId('mux-row-41')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByTestId('mux-row-42')).not.toBeInTheDocument())
+    target.unmount()
+
+    // The donor filename field drops the Studio row, which has no donor file,
+    // while keeping both rows that carry the token.
+    const second = muxFetch({ items: [dubbed, studio, other] })
+    vi.stubGlobal('fetch', second.fetchMock)
+    renderWithProviders(<MuxQueuePage />, { route: '/mux?donor=PLDUB' })
+
+    await screen.findByTestId('mux-row-40')
+    expect(screen.getByTestId('mux-row-42')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByTestId('mux-row-41')).not.toBeInTheDocument())
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 2 of 3')
+  })
+
+  it('sorts by state in the declared order', async () => {
+    const { fetchMock } = muxFetch({
+      items: [
+        queueItem({ id: 50, state: 'failed', can_start: false, can_dismiss: true }),
+        queueItem({ id: 51, state: 'ready_for_review' }),
+        queueItem({ id: 52, state: 'queued', can_start: false, can_cancel: true }),
+        queueItem({ id: 53, state: 'held', can_start: false, can_cancel: true }),
+      ],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />, { route: '/mux?sort=state' })
+
+    await screen.findByTestId('mux-row-50')
+    const list = screen.getByTestId('mux-queue-list')
+    await waitFor(() =>
+      expect(
+        within(list)
+          .getAllByTestId(/^mux-row-/)
+          .map((row) => row.getAttribute('data-testid')),
+      ).toEqual(['mux-row-52', 'mux-row-53', 'mux-row-51', 'mux-row-50']),
+    )
   })
 })

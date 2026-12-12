@@ -615,6 +615,14 @@ type MuxQueueItem struct {
 	// no filename; the menu's Copy target path hands over this value, and
 	// TargetFilename is its base name.
 	TargetPath string `json:"target_path"`
+	// DonorFilename is the origin import_queue row's filename (#543): the
+	// dropped donor file. Empty for a Studio job, which has no queue origin.
+	DonorFilename string `json:"donor_filename"`
+	// ArrInstanceID/ArrInstanceName and RootFolder are the origin row's matched
+	// arr context (#543); 0/"" for a Studio or unmatched row.
+	ArrInstanceID   int64  `json:"arr_instance_id"`
+	ArrInstanceName string `json:"arr_instance_name"`
+	RootFolder      string `json:"root_folder"`
 	// Language is audio_tracks.lang_iso2; LanguageName is the name the mux
 	// writes ("Polish"), empty when the tag has none.
 	Language           string  `json:"language"`
@@ -771,6 +779,10 @@ func (s *Service) muxQueueItem(job store.MuxQueueJob, manual bool) MuxQueueItem 
 		EpisodeNumber:      job.Episode,
 		TargetFilename:     job.TargetFilename,
 		TargetPath:         job.TargetVideoPath,
+		DonorFilename:      job.DonorFilename,
+		ArrInstanceID:      job.ArrInstanceID,
+		ArrInstanceName:    job.ArrInstanceName,
+		RootFolder:         job.RootFolder,
 		Language:           job.LangISO2,
 		LanguageName:       job.LanguageName,
 		CalculatedOffsetMS: job.CalculatedOffsetMS,

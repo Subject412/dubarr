@@ -619,6 +619,14 @@ type ImportCandidateSummary struct {
 	// before approve can hand media identity to extraction.
 	Matched      bool
 	LibraryTitle string
+	// MatchedArrInstanceID/MatchedArrInstanceName and RootFolder are the
+	// matched target's arr context (its instance and the instance's root folder
+	// the snapshot was taken from). They are read-only presentation data for the
+	// queue filters: 0/"" when the row has no arr match, so the queue's "no arr
+	// match" bucket can reach an unmatched row deliberately (#543).
+	MatchedArrInstanceID   int64
+	MatchedArrInstanceName string
+	RootFolder             string
 	// ParseConfidence is how the current match was made: "exact" when the
 	// automatic matcher proved a single exact candidate, "manual" when an
 	// operator picked it, "unmatched" when the ladder's non-exact outcome was
@@ -693,9 +701,12 @@ const importCandidateSummarySelect = `
 		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, ''),
 		       COALESCE(iq.dismissed_at, ''), COALESCE(iq.stage, ''),
 		       COALESCE(iq.started_at, ''), COALESCE(iq.updated_at, ''),
-		       COALESCE(iq.created_at, '')
+		       COALESCE(iq.created_at, ''),
+		       COALESCE(alc.arr_instance_id, 0), COALESCE(ai.name, ''),
+		       COALESCE(alc.root_folder_path, '')
 		FROM import_queue iq
-		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
+		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
+		LEFT JOIN arr_instances ai ON ai.id = alc.arr_instance_id`
 
 // scanImportCandidateSummary decodes one summary row. Target and eligibility
 // are read from the arr_library_cache join; from parsed_raw_json this reader
@@ -717,11 +728,15 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		startedAt          string
 		updatedAt          string
 		createdAt          string
+		arrInstanceID      sql.NullInt64
+		arrInstanceName    sql.NullString
+		rootFolder         sql.NullString
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
 		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage,
-		&dismissedAt, &stage, &startedAt, &updatedAt, &createdAt); err != nil {
+		&dismissedAt, &stage, &startedAt, &updatedAt, &createdAt,
+		&arrInstanceID, &arrInstanceName, &rootFolder); err != nil {
 		return ImportCandidateSummary{}, err
 	}
 	c.ParseConfidence = parseConfidence
@@ -736,6 +751,9 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 	c.LibraryTitle = title.String
 	c.Title = title.String
 	c.MediaType = mediaType.String
+	c.MatchedArrInstanceID = arrInstanceID.Int64
+	c.MatchedArrInstanceName = arrInstanceName.String
+	c.RootFolder = rootFolder.String
 	c.Year = int(year.Int64)
 	if season.Valid {
 		v := int(season.Int64)

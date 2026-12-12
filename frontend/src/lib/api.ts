@@ -1845,8 +1845,8 @@ export type MuxQueueItem = {
   /**
    * The measured milliseconds the published dub track ends before the film
    * (#536), recorded before the mux so a live `muxing` row shows it. Absent
-   * means the dub covers the film (or the length was unknown); the value never
-   * changes the state.
+   * (or 0) means the dub covers the film (or the length was unknown); the value
+   * never changes the state.
    */
   dub_shortfall_ms?: number
   updated_at?: string
@@ -2023,7 +2023,8 @@ export type MuxHistoryItem = {
   manual: boolean
   /**
    * The measured milliseconds the published dub track ends before the film
-   * (#536). Absent means the dub covered the film (or the length was unknown).
+   * (#536). Absent (or 0) means the dub covered the film (or the length was
+   * unknown).
    */
   dub_shortfall_ms?: number
   created_at: string

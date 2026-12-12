@@ -8,12 +8,11 @@ import {
 import {
   useOrganiseApply,
   useOrganisePreview,
-  useOrganiseRuns,
   useVault,
   useVaultSetAnomalies,
   useVaultSets,
 } from '../lib/hooks'
-import { ORGANISE_RUN_COLUMNS, OrganiseRunRow } from '../components/history/OrganiseRuns'
+import { OrganiseAttentionAlert } from '../components/history/OrganiseRuns'
 import { Alert, Badge, Button, Card, PageHeader, Spinner } from '../components/ui'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { TrackGroups } from '../components/vault/TrackGroups'
@@ -295,7 +294,6 @@ function SetConflictRow({ conflict }: { conflict: VaultSetConflictItem }) {
 
 export function VaultPage() {
   const vault = useVault()
-  const runs = useOrganiseRuns()
   const preview = useOrganisePreview()
   const apply = useOrganiseApply()
   // The set listing and its conflict report are read-only annotations: the
@@ -329,7 +327,6 @@ export function VaultPage() {
   const setsDetailLost = vaultSets.isError && !vaultSets.data
   const conflictsLost = anomalies.isError && !anomalies.data
   const detailReadLost = setsDetailLost || conflictsLost
-  const runRows = runs.data?.items ?? []
   const missing = vault.data?.missing ?? 0
   const missingMembers = anomalies.data?.missing ?? []
   const needsOrganise = vault.data?.needs_organise ?? 0
@@ -462,6 +459,8 @@ export function VaultPage() {
         }
         menu={{ label: 'More vault actions', items: menuItems }}
       />
+
+      <OrganiseAttentionAlert />
 
       {(plan || previewFailure || applyFailure || done || preview.isPending) && (
         <Card
@@ -816,41 +815,6 @@ export function VaultPage() {
             </Card>
           </div>
         )}
-
-      <div className="mt-5">
-        <Card
-          title="Organise history"
-          description="Every applied rename, and any run that had to be put back. A run that needs attention is listed in red — the library then shows whatever is actually on disk."
-        >
-          {runs.isLoading && <Spinner label="Loading organise history" />}
-          {runs.error && (
-            <p className="text-sm text-zinc-500">
-              Could not load the organise history: {runs.error.message}
-            </p>
-          )}
-          {!runs.isLoading && !runs.error && runRows.length === 0 && (
-            <p className="text-sm text-zinc-500">No rename has been applied yet.</p>
-          )}
-          {runRows.length > 0 && (
-            <div className="overflow-x-auto">
-              <table aria-label="Organise history" className="w-full min-w-[44rem] border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-ink-800 bg-ink-900/60 text-[11px] uppercase tracking-wider text-zinc-500">
-                    {ORGANISE_RUN_COLUMNS.map((column) => (
-                      <th key={column} scope="col" className="px-4 py-3 font-medium">{column}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {runRows.map((run) => (
-                    <OrganiseRunRow key={run.id} run={run} />
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Card>
-      </div>
     </div>
   )
 }

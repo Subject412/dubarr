@@ -1,6 +1,9 @@
+import { Link } from 'react-router-dom'
 import type { VaultOrganiseRun, VaultOrganiseRunFile } from '../../lib/api'
+import { useOrganiseRuns } from '../../lib/hooks'
 import { createdLabel } from '../../lib/vault'
-import { Badge } from '../ui'
+import { Alert, Badge, Spinner } from '../ui'
+import { HistoryTable } from './HistoryTables'
 
 const RUN_STATUS: Record<string, { label: string; tone: 'success' | 'warning' | 'danger' }> = {
   applied: { label: 'Files moved', tone: 'success' },
@@ -94,11 +97,7 @@ export function OrganiseRunRow({ run }: { run: VaultOrganiseRun }) {
   return (
     <tr
       data-testid={`organise-run-${run.status}-${run.id}`}
-      className={
-        needsAttention
-          ? 'border-b border-red-800/60 bg-red-950/20 last:border-0'
-          : 'border-b border-ink-800/70 last:border-0'
-      }
+      className={needsAttention ? 'bg-red-950/20' : undefined}
     >
       <td className="whitespace-nowrap px-4 py-3 align-top text-xs text-zinc-400">
         {createdLabel(run.started_at)}
@@ -130,5 +129,94 @@ export function OrganiseRunRow({ run }: { run: VaultOrganiseRun }) {
         </span>
       </td>
     </tr>
+  )
+}
+
+/**
+ * History's Organise runs panel (#539): the same audited run table Library used
+ * to carry, reading the one shared `organiseRuns` query. The endpoint's own
+ * 50-row cap is the contract, so there is no keyset "Load more" here.
+ */
+export function OrganiseRunsPanel() {
+  const runs = useOrganiseRuns()
+  const rows = runs.data?.items ?? []
+
+  if (runs.isLoading) return <Spinner label="Loading organise runs" />
+  if (runs.error) return <Alert>Could not load organise runs: {runs.error.message}</Alert>
+
+  return (
+    <HistoryTable
+      label="Organise history"
+      testId="organise-runs-empty"
+      columns={ORGANISE_RUN_COLUMNS}
+      isEmpty={rows.length === 0}
+      emptyTitle="No organise runs yet"
+      emptyHint="A rename applied from Library appears here. A run that needs attention is also flagged at the top of Library."
+      hasMore={false}
+      onLoadMore={() => {}}
+    >
+      {rows.map((run) => (
+        <OrganiseRunRow key={run.id} run={run} />
+      ))}
+    </HistoryTable>
+  )
+}
+
+/**
+ * Library's only organise-run surface (#539): nothing for loading, zero runs or
+ * completed runs, and one danger alert per needs_attention run — the state means
+ * the database may not match disk, so it is raised above the page, never hidden
+ * behind a section. A failed check keeps its own warning rather than looking
+ * like "no alarm".
+ */
+export function OrganiseAttentionAlert() {
+  const runs = useOrganiseRuns()
+
+  if (runs.isLoading) return null
+  if (runs.error) {
+    return (
+      <div data-testid="organise-runs-error" className="mt-5">
+        <Alert tone="warning">Could not check organise runs: {runs.error.message}</Alert>
+      </div>
+    )
+  }
+
+  const attention = (runs.data?.items ?? []).filter((run) => run.status === 'needs_attention')
+  if (attention.length === 0) return null
+
+  return (
+    <div data-testid="organise-run-alert" className="mt-5 space-y-2">
+      {attention.map((run) => {
+        const files = run.files ?? []
+        return (
+          <div key={run.id} data-testid={`organise-run-alert-${run.id}`}>
+            <Alert>
+              <p className="font-medium">
+                Organise run #{run.id} · {createdLabel(run.started_at)} needs your attention.
+              </p>
+              {run.detail != null && run.detail !== '' && (
+                <p className="mt-1 break-all font-mono text-[11px] text-red-400/80">
+                  {run.detail}
+                </p>
+              )}
+              {files.length > 0 ? (
+                <RunFileList runID={run.id} files={files} />
+              ) : (
+                <p className="mt-1 max-w-md text-xs text-red-300">
+                  The rename stopped part-way and could not be put back. The library now lists
+                  whatever is on disk — check the file paths this run logged on the Logs page before
+                  the next preview.
+                </p>
+              )}
+              <p className="mt-2 text-xs">
+                <Link to="/history?tab=organise" className="underline">
+                  See the run in History
+                </Link>
+              </p>
+            </Alert>
+          </div>
+        )
+      })}
+    </div>
   )
 }

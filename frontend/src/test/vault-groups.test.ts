@@ -58,6 +58,9 @@ function mockVault(items: VaultItem[]) {
       if (url.endsWith('/api/vault') && isMethod(init, 'GET')) {
         return jsonResponse({ items, needs_organise: 1, no_arr_target: 0, outside_media_roots: 0 })
       }
+      if (url.includes('/api/vault/organise/runs') && isMethod(init, 'GET')) {
+        return jsonResponse({ items: [] })
+      }
       return jsonResponse({ error: 'unexpected' }, 404)
     }),
   )

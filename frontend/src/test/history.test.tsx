@@ -3,7 +3,12 @@ import userEvent from '@testing-library/user-event'
 import { useLocation } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import { api, type ExtractionHistoryItem, type MuxHistoryItem } from '../lib/api'
+import {
+  api,
+  type ExtractionHistoryItem,
+  type MuxHistoryItem,
+  type VaultOrganiseRun,
+} from '../lib/api'
 import { HistoryPage } from '../pages/History'
 import { jsonResponse, libraryRootsResponse, renderWithProviders } from './helpers'
 
@@ -53,6 +58,19 @@ function muxItem(overrides: Partial<MuxHistoryItem> = {}): MuxHistoryItem {
   }
 }
 
+/** One audited organise run; `files` only rides on a needs_attention run. */
+function organiseRun(overrides: Partial<VaultOrganiseRun> = {}): VaultOrganiseRun {
+  return {
+    id: 3,
+    started_at: '2026-11-27T20:10:00Z',
+    finished_at: '2026-11-27T20:10:04Z',
+    status: 'applied',
+    plan_hash: 'sha256:abc123',
+    file_count: 41,
+    ...overrides,
+  }
+}
+
 function pageOf<T>(items: T[], nextBeforeId?: number) {
   return nextBeforeId === undefined ? { items } : { items, next_before_id: nextBeforeId }
 }
@@ -61,13 +79,14 @@ type HandlerResult = { body: unknown; status?: number }
 type Handler = (url: URL) => HandlerResult | undefined
 
 /**
- * The History page's own requests: the two keyset reads. Each handler sees the
- * parsed URL, so a test can page on `before_id` and assert the cursor it was
- * sent.
+ * The History page's own requests: the two keyset reads plus the organise-run
+ * ledger. Each handler sees the parsed URL, so a test can page on `before_id`
+ * and assert the cursor it was sent.
  */
 function historyFetch(options: {
   extractions?: Handler
   muxes?: Handler
+  organise?: Handler
 } = {}) {
   const calls: string[] = []
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -79,6 +98,10 @@ function historyFetch(options: {
     }
     if (url.pathname === '/api/history/muxes') {
       const result = options.muxes?.(url) ?? { body: pageOf<MuxHistoryItem>([]) }
+      return jsonResponse(result.body, result.status ?? 200)
+    }
+    if (url.pathname === '/api/vault/organise/runs') {
+      const result = options.organise?.(url) ?? { body: { items: [] as VaultOrganiseRun[] } }
       return jsonResponse(result.body, result.status ?? 200)
     }
     return jsonResponse({ error: 'not found' }, 404)
@@ -110,6 +133,7 @@ function appFetch() {
     }
     if (path === '/api/history/extractions') return jsonResponse({ items: [] })
     if (path === '/api/history/muxes') return jsonResponse({ items: [] })
+    if (path === '/api/vault/organise/runs') return jsonResponse({ items: [] })
     return jsonResponse({ error: 'not found' }, 404)
   })
 }
@@ -161,18 +185,23 @@ describe('History navigation and route', () => {
 })
 
 describe('History tabs', () => {
-  it('defaults to Audio extraction and keeps both pages while switching tabs', async () => {
+  it('renders the three history tabs and keeps each panel mounted', async () => {
     const user = userEvent.setup()
     const { fetchMock, calls } = historyFetch({
       extractions: () => ({ body: pageOf([extractionItem()]) }),
       muxes: () => ({ body: pageOf([muxItem()]) }),
+      organise: () => ({ body: { items: [organiseRun()] } }),
     })
     vi.stubGlobal('fetch', fetchMock)
     renderWithProviders(<HistoryPage />)
 
     const tablist = await screen.findByRole('tablist', { name: 'History views' })
     const tabs = within(tablist).getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['Audio extraction', 'Media muxing'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      'Audio extraction',
+      'Media muxing',
+      'Organise runs',
+    ])
     expect(within(tablist).getByRole('tab', { name: 'Audio extraction' })).toHaveAttribute(
       'aria-selected',
       'true',
@@ -187,6 +216,11 @@ describe('History tabs', () => {
     expect(within(muxes).getByTestId('mux-history-row-7')).toBeInTheDocument()
     expect(screen.queryByRole('tabpanel', { name: 'Audio extraction' })).toBeNull()
 
+    await user.click(within(tablist).getByRole('tab', { name: 'Organise runs' }))
+    const organise = screen.getByRole('tabpanel', { name: 'Organise runs' })
+    expect(within(organise).getByTestId('organise-run-applied-3')).toBeInTheDocument()
+    expect(screen.queryByRole('tabpanel', { name: 'Media muxing' })).toBeNull()
+
     await user.click(within(tablist).getByRole('tab', { name: 'Audio extraction' }))
     expect(
       within(screen.getByRole('tabpanel', { name: 'Audio extraction' })).getByTestId(
@@ -195,6 +229,256 @@ describe('History tabs', () => {
     ).toBeInTheDocument()
     // Switching back did not refetch: the first page was retained, not lost.
     expect(calls.filter((call) => call.startsWith('/api/history/extractions'))).toHaveLength(1)
+    expect(calls.filter((call) => call.startsWith('/api/vault/organise/runs'))).toHaveLength(1)
+  })
+
+  it('opens ?tab=organise directly', async () => {
+    const { fetchMock } = historyFetch({
+      organise: () => ({ body: { items: [organiseRun({ id: 4, status: 'rolled_back' })] } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const organise = await screen.findByRole('tabpanel', { name: 'Organise runs' })
+    expect(screen.getByRole('tab', { name: 'Organise runs' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(await within(organise).findByTestId('organise-run-rolled_back-4')).toBeInTheDocument()
+    expect(screen.queryByRole('tabpanel', { name: 'Audio extraction' })).toBeNull()
+  })
+
+  it('does not refetch organise runs when switching tabs', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = historyFetch({
+      organise: () => ({ body: { items: [organiseRun()] } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    await screen.findByTestId('organise-run-applied-3')
+    await user.click(screen.getByRole('tab', { name: 'Audio extraction' }))
+    await user.click(screen.getByRole('tab', { name: 'Organise runs' }))
+
+    expect(calls.filter((call) => call.startsWith('/api/vault/organise/runs'))).toHaveLength(1)
+    expect(screen.getByTestId('organise-run-applied-3')).toBeInTheDocument()
+  })
+})
+
+describe('History organise runs', () => {
+  it('names the files to inspect when a run needs attention (#127)', async () => {
+    const FAILED_SOURCE = '/vault/Minions.S01E02.pl.mka'
+    const FAILED_DESTINATION = '/vault/Minions/Season 01/Minions - S01E02 [Dubbing AC3 2.0].pl.mka'
+    const { fetchMock } = historyFetch({
+      organise: () => ({
+        body: {
+          items: [
+            organiseRun({
+              id: 3,
+              status: 'needs_attention',
+              detail: 'stage=rename: permission denied',
+              file_count: 40,
+              files: [
+                {
+                  source_path: '/vault/Shrek.2001.pl.mka',
+                  destination_path:
+                    '/vault/Shrek (2001)/Shrek (2001) [Dubbing EAC3 5.1].pl.mka',
+                  result: 'reconciled',
+                },
+                {
+                  source_path: FAILED_SOURCE,
+                  destination_path: FAILED_DESTINATION,
+                  result: 'failed',
+                },
+              ],
+            }),
+            {
+              // An applied row is the ordinary case: it must stay one row even
+              // if a file list ever came back with it.
+              ...organiseRun({ id: 1 }),
+              files: [
+                {
+                  source_path: '/vault/Other.2001.pl.mka',
+                  destination_path: '/vault/Other (2001)/Other (2001).pl.mka',
+                  result: 'reconciled',
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const attention = await screen.findByTestId('organise-run-files-3')
+    // The reconciled file is at its destination, so that is the path to check.
+    expect(
+      within(attention).getByText('/vault/Shrek (2001)/Shrek (2001) [Dubbing EAC3 5.1].pl.mka'),
+    ).toBeInTheDocument()
+    expect(within(attention).getByText('moved, database pointed at the new path')).toBeInTheDocument()
+    // The failed file never moved, so its source is the path to check — and the
+    // destination is named too, because the row may mean the database update
+    // alone failed after the file had already moved.
+    expect(within(attention).getByText(FAILED_SOURCE)).toBeInTheDocument()
+    expect(within(attention).getByText('never moved')).toBeInTheDocument()
+    expect(within(attention).getByText(FAILED_DESTINATION)).toBeInTheDocument()
+    expect(within(attention).getByText(/or already at/i)).toBeInTheDocument()
+    expect(within(attention).getByText(/if the move happened/i)).toBeInTheDocument()
+    expect(within(attention).getByText(/check these paths/i)).toBeInTheDocument()
+    // The paths replace the Logs pointer rather than sitting next to it.
+    expect(within(attention).queryByText(/Logs page/i)).toBeNull()
+
+    const clean = screen.getByTestId('organise-run-applied-1')
+    expect(within(clean).getByText('Files moved')).toBeInTheDocument()
+    expect(within(clean).queryByText('/vault/Other (2001)/Other (2001).pl.mka')).toBeNull()
+    expect(within(clean).queryByText(/moved, database pointed/i)).toBeNull()
+    expect(within(clean).queryByText(/check these paths/i)).toBeNull()
+  })
+
+  it('renders a run that needs attention differently from a clean run', async () => {
+    const { fetchMock } = historyFetch({
+      organise: () => ({
+        body: {
+          items: [
+            organiseRun({
+              id: 2,
+              status: 'needs_attention',
+              detail: 'stage=sql: database is locked',
+              file_count: 3,
+            }),
+            organiseRun({ id: 1 }),
+          ],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const attention = await screen.findByTestId('organise-run-needs_attention-2')
+    expect(within(attention).getByText(/Needs your attention/)).toBeInTheDocument()
+    expect(within(attention).getByText(/check the file paths this run logged/i)).toBeInTheDocument()
+
+    const clean = screen.getByTestId('organise-run-applied-1')
+    expect(within(clean).getByText('Files moved')).toBeInTheDocument()
+    expect(within(clean).queryByText(/Needs your attention/)).toBeNull()
+    expect(within(clean).queryByText(/check the file paths/i)).toBeNull()
+  })
+
+  it('shows a failed file at its source with a fallback destination', async () => {
+    const FAILED_SOURCE = '/vault/Angry Birds.2016.pl.mka'
+    const FAILED_DESTINATION = '/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka'
+    const { fetchMock } = historyFetch({
+      organise: () => ({
+        body: {
+          items: [
+            organiseRun({
+              id: 4,
+              status: 'needs_attention',
+              detail: 'stage=sql: database is locked',
+              file_count: 2,
+              files: [
+                {
+                  source_path: FAILED_SOURCE,
+                  destination_path: FAILED_DESTINATION,
+                  result: 'failed',
+                },
+              ],
+            }),
+          ],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const files = await screen.findByTestId('organise-run-files-4')
+    // Both paths are named: the source is where the file should be, the
+    // destination is where it is if only the database update failed.
+    expect(within(files).getByText(FAILED_SOURCE)).toBeInTheDocument()
+    expect(within(files).getByText('never moved')).toBeInTheDocument()
+    expect(within(files).getByText(FAILED_DESTINATION)).toBeInTheDocument()
+    expect(within(files).getByText(/or already at/i)).toBeInTheDocument()
+    expect(within(files).getByText(/database update failed/i)).toBeInTheDocument()
+  })
+
+  it('shows only the source for a failed file with no destination', async () => {
+    const FAILED_SOURCE = '/vault/Orphan.2001.pl.mka'
+    const { fetchMock } = historyFetch({
+      organise: () => ({
+        body: {
+          items: [
+            organiseRun({
+              id: 5,
+              status: 'needs_attention',
+              detail: 'stage=rename: permission denied',
+              file_count: 1,
+              files: [{ source_path: FAILED_SOURCE, destination_path: '', result: 'failed' }],
+            }),
+          ],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const files = await screen.findByTestId('organise-run-files-5')
+    expect(within(files).getByText(FAILED_SOURCE)).toBeInTheDocument()
+    expect(within(files).getByText('never moved')).toBeInTheDocument()
+    // No destination to fall back to: no second line, no repeated path.
+    expect(within(files).queryByText(/or already at/i)).toBeNull()
+  })
+
+  it('leaves a reconciled file at its destination alone', async () => {
+    const SOURCE = '/vault/Shrek.2001.pl.mka'
+    const DESTINATION = '/vault/Shrek (2001)/Shrek (2001) [Dubbing EAC3 5.1].pl.mka'
+    const { fetchMock } = historyFetch({
+      organise: () => ({
+        body: {
+          items: [
+            organiseRun({
+              id: 6,
+              status: 'needs_attention',
+              detail: 'stage=sql: database is locked',
+              file_count: 2,
+              files: [{ source_path: SOURCE, destination_path: DESTINATION, result: 'reconciled' }],
+            }),
+          ],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const files = await screen.findByTestId('organise-run-files-6')
+    expect(within(files).getByText(DESTINATION)).toBeInTheDocument()
+    expect(within(files).getByText('moved, database pointed at the new path')).toBeInTheDocument()
+    expect(within(files).queryByText(SOURCE)).toBeNull()
+    expect(within(files).queryByText(/or already at/i)).toBeNull()
+  })
+
+  it('says No organise runs yet instead of a blank table', async () => {
+    const { fetchMock } = historyFetch({ organise: () => ({ body: { items: [] } }) })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const organise = await screen.findByRole('tabpanel', { name: 'Organise runs' })
+    expect(await within(organise).findByText('No organise runs yet')).toBeInTheDocument()
+    expect(within(organise).queryByRole('table')).toBeNull()
+  })
+
+  it('renders an organise request error as an Alert', async () => {
+    const { fetchMock } = historyFetch({
+      organise: () => ({ status: 500, body: { error: 'boom' } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<HistoryPage />, { route: '/history?tab=organise' })
+
+    const organise = await screen.findByRole('tabpanel', { name: 'Organise runs' })
+    expect(await within(organise).findByRole('alert')).toHaveTextContent(
+      'Could not load organise runs: boom',
+    )
+    expect(within(organise).queryByText('No organise runs yet')).toBeNull()
   })
 })
 

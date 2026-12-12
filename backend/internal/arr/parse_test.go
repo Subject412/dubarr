@@ -955,6 +955,42 @@ func TestParseKeepsAnExplicitS20E21(t *testing.T) {
 	}
 }
 
+// TestParseKeepsExplicitS20E21BesideABareYear pins the combined case: the
+// release name names the episode and its year (`Show.S20E21.2021.1080p`). The
+// bare-2021 clause alone would drop the pair and send a real episode to
+// needs_match; the explicit coordinate token proves the numbers are the
+// episode, so they are kept.
+func TestParseKeepsExplicitS20E21BesideABareYear(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Show",
+			SeasonNumbers:  []int{20},
+			EpisodeNumbers: []int{21},
+			ReleaseType:    "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Show.S20E21.2021.1080p")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !slices.Equal(res.SeasonNumbers, []int{20}) || !slices.Equal(res.EpisodeNumbers, []int{21}) {
+		t.Errorf("coordinates = %v/%v, want [20]/[21]: the explicit coordinate keeps them", res.SeasonNumbers, res.EpisodeNumbers)
+	}
+	if res.SeasonNumber != 20 || res.EpisodeNumber != 21 {
+		t.Errorf("singular coordinates = S%dE%d, want S20E21", res.SeasonNumber, res.EpisodeNumber)
+	}
+	if res.UnusableCoordinates {
+		t.Error("UnusableCoordinates = true, want false: the release names a real episode")
+	}
+}
+
 // TestParseStripsKnownReleaseGroupPrefixes pins the closed prefix list and its
 // two guards: a name is stripped once, case-insensitively, only when something
 // remains, and an unknown prefix or a real hyphenated title is untouched.

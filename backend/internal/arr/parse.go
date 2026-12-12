@@ -276,9 +276,13 @@ func stripReleaseGroupPrefix(title string) string {
 // Every clause is required, so a real episode is never dropped:
 //   - exactly one season and one episode (a multi release is not a year);
 //   - season*100+episode is a plausible year, 1900..2099;
-//   - the release name Dubarr sent contains that number as a bare
-//     non-alphanumeric-bounded token. `S20E21` does not contain `2021`, so an
-//     explicit coordinate keeps its numbers; `.2021.` and `(2021)` do;
+//   - the release name Dubarr sent does not carry the explicit
+//     `S{season}E{episode}` coordinate for the pair. `Show.S20E21.2021.1080p`
+//     names a real episode and a release year, so the pair is kept even though
+//     a bare `2021` is present; only the absence of that token makes the
+//     number a year;
+//   - the release name contains the number as a bare non-alphanumeric-bounded
+//     token. `S20E21` alone does not contain `2021`; `.2021.` and `(2021)` do;
 //   - the verdict's own year is absent or is that same number, so a release
 //     that states a different year is not silently re-read.
 //
@@ -297,6 +301,9 @@ func dropYearCoordinates(res *ParseResult, releaseName string) {
 	if res.Year != 0 && res.Year != n {
 		return
 	}
+	if hasEpisodeCoordinateToken(releaseName, res.SeasonNumbers[0], res.EpisodeNumbers[0]) {
+		return
+	}
 	if !hasBareToken(releaseName, n) {
 		return
 	}
@@ -306,6 +313,34 @@ func dropYearCoordinates(res *ParseResult, releaseName string) {
 	res.EpisodeNumber = 0
 	res.MultiEpisode = false
 	res.UnusableCoordinates = true
+}
+
+// hasEpisodeCoordinateToken reports whether name carries the explicit
+// `S{season}E{episode}` coordinate for the pair: case-insensitive, in the usual
+// zero-padded or plain spelling (`S20E21`, `s20e21`, `S20E5`), bounded by a
+// non-alphanumeric byte or the string's end. It is the evidence that a
+// four-digit number beside those coordinates is the release's own year rather
+// than a year the instance split into them.
+func hasEpisodeCoordinateToken(name string, season, episode int) bool {
+	lower := strings.ToLower(name)
+	for _, needle := range []string{
+		fmt.Sprintf("s%02de%02d", season, episode),
+		fmt.Sprintf("s%de%d", season, episode),
+	} {
+		for offset := 0; offset <= len(lower)-len(needle); {
+			i := strings.Index(lower[offset:], needle)
+			if i < 0 {
+				break
+			}
+			start := offset + i
+			end := start + len(needle)
+			if isTokenSeparator(lower, start-1) && isTokenSeparator(lower, end) {
+				return true
+			}
+			offset = start + 1
+		}
+	}
+	return false
 }
 
 // stripSeriesYear removes one trailing bare year from a Sonarr series title:

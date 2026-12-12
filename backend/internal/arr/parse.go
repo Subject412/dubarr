@@ -322,25 +322,8 @@ func dropYearCoordinates(res *ParseResult, releaseName string) {
 // four-digit number beside those coordinates is the release's own year rather
 // than a year the instance split into them.
 func hasEpisodeCoordinateToken(name string, season, episode int) bool {
-	lower := strings.ToLower(name)
-	for _, needle := range []string{
-		fmt.Sprintf("s%02de%02d", season, episode),
-		fmt.Sprintf("s%de%d", season, episode),
-	} {
-		for offset := 0; offset <= len(lower)-len(needle); {
-			i := strings.Index(lower[offset:], needle)
-			if i < 0 {
-				break
-			}
-			start := offset + i
-			end := start + len(needle)
-			if isTokenSeparator(lower, start-1) && isTokenSeparator(lower, end) {
-				return true
-			}
-			offset = start + 1
-		}
-	}
-	return false
+	return hasBoundedToken(name, fmt.Sprintf("s%02de%02d", season, episode)) ||
+		hasBoundedToken(name, fmt.Sprintf("s%de%d", season, episode))
 }
 
 // stripSeriesYear removes one trailing bare year from a Sonarr series title:
@@ -403,15 +386,27 @@ func isDigits(s string) bool {
 // separator (not a letter or digit) on both sides. `Show.2021.1080p` and
 // `Show (2021)` do; `Show.S20E21` does not, and neither does `12021`.
 func hasBareToken(name string, n int) bool {
-	needle := strconv.Itoa(n)
-	for offset := 0; offset <= len(name)-len(needle); {
-		i := strings.Index(name[offset:], needle)
+	return hasBoundedToken(name, strconv.Itoa(n))
+}
+
+// hasBoundedToken reports whether name contains needle as its own token: a
+// separator (not a letter or digit) on both sides, compared case-insensitively.
+// It is the one place the boundary rule lives, so a bare year and an explicit
+// `S{season}E{episode}` are bounded the same way.
+func hasBoundedToken(name, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	needle = strings.ToLower(needle)
+	for offset := 0; offset <= len(lower)-len(needle); {
+		i := strings.Index(lower[offset:], needle)
 		if i < 0 {
 			return false
 		}
 		start := offset + i
 		end := start + len(needle)
-		if isTokenSeparator(name, start-1) && isTokenSeparator(name, end) {
+		if isTokenSeparator(lower, start-1) && isTokenSeparator(lower, end) {
 			return true
 		}
 		offset = start + 1

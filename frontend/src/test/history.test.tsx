@@ -263,6 +263,40 @@ describe('History tabs', () => {
     expect(calls.filter((call) => call.startsWith('/api/vault/organise/runs'))).toHaveLength(1)
     expect(screen.getByTestId('organise-run-applied-3')).toBeInTheDocument()
   })
+
+  it('derives muxes from ?source=manual&tab=organise and clears source on Organise runs', async () => {
+    const user = userEvent.setup()
+    const { fetchMock, calls } = historyFetch({
+      muxes: () => ({ body: pageOf([muxItem({ manual: true })]) }),
+      organise: () => ({ body: { items: [organiseRun()] } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(
+      <>
+        <HistoryPage />
+        <LocationProbe />
+      </>,
+      { route: '/history?source=manual&tab=organise' },
+    )
+
+    // A source always implies the mux tab, even when the URL names organise.
+    const muxes = await screen.findByRole('tabpanel', { name: 'Media muxing' })
+    expect(screen.getByRole('tab', { name: 'Media muxing' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(await within(muxes).findByTestId('mux-history-row-7')).toBeInTheDocument()
+    const muxCalls = historyCalls(calls, '/api/history/muxes')
+    expect(muxCalls).toHaveLength(1)
+    expect(muxCalls[0].searchParams.get('source')).toBe('manual')
+
+    // Choosing Organise runs clears the mux-only filter instead of retaining it.
+    await user.click(screen.getByRole('tab', { name: 'Organise runs' }))
+    expect(currentParams().get('tab')).toBe('organise')
+    expect(currentParams().get('source')).toBeNull()
+    expect(await screen.findByRole('tabpanel', { name: 'Organise runs' })).toBeInTheDocument()
+    expect(screen.queryByRole('tabpanel', { name: 'Media muxing' })).toBeNull()
+  })
 })
 
 describe('History organise runs', () => {

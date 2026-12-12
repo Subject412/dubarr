@@ -166,57 +166,63 @@ export function OrganiseRunsPanel() {
  * Library's only organise-run surface (#539): nothing for loading, zero runs or
  * completed runs, and one danger alert per needs_attention run — the state means
  * the database may not match disk, so it is raised above the page, never hidden
- * behind a section. A failed check keeps its own warning rather than looking
- * like "no alarm".
+ * behind a section.
+ *
+ * A failed check with no cached answer keeps its own warning rather than looking
+ * like "no alarm". A failed *background* refetch keeps the cached alarm and adds
+ * the warning above it: the known run must not be traded for a generic message
+ * (#539 review).
  */
 export function OrganiseAttentionAlert() {
   const runs = useOrganiseRuns()
 
   if (runs.isLoading) return null
-  if (runs.error) {
-    return (
-      <div data-testid="organise-runs-error" className="mt-5">
-        <Alert tone="warning">Could not check organise runs: {runs.error.message}</Alert>
-      </div>
-    )
-  }
 
   const attention = (runs.data?.items ?? []).filter((run) => run.status === 'needs_attention')
-  if (attention.length === 0) return null
+  if (!runs.error && attention.length === 0) return null
 
   return (
-    <div data-testid="organise-run-alert" className="mt-5 space-y-2">
-      {attention.map((run) => {
-        const files = run.files ?? []
-        return (
-          <div key={run.id} data-testid={`organise-run-alert-${run.id}`}>
-            <Alert>
-              <p className="font-medium">
-                Organise run #{run.id} · {createdLabel(run.started_at)} needs your attention.
-              </p>
-              {run.detail != null && run.detail !== '' && (
-                <p className="mt-1 break-all font-mono text-[11px] text-red-400/80">
-                  {run.detail}
-                </p>
-              )}
-              {files.length > 0 ? (
-                <RunFileList runID={run.id} files={files} />
-              ) : (
-                <p className="mt-1 max-w-md text-xs text-red-300">
-                  The rename stopped part-way and could not be put back. The library now lists
-                  whatever is on disk — check the file paths this run logged on the Logs page before
-                  the next preview.
-                </p>
-              )}
-              <p className="mt-2 text-xs">
-                <Link to="/history?tab=organise" className="underline">
-                  See the run in History
-                </Link>
-              </p>
-            </Alert>
-          </div>
-        )
-      })}
+    <div className="mt-5 space-y-2">
+      {runs.error && (
+        <div data-testid="organise-runs-error">
+          <Alert tone="warning">Could not check organise runs: {runs.error.message}</Alert>
+        </div>
+      )}
+      {attention.length > 0 && (
+        <div data-testid="organise-run-alert" className="space-y-2">
+          {attention.map((run) => {
+            const files = run.files ?? []
+            return (
+              <div key={run.id} data-testid={`organise-run-alert-${run.id}`}>
+                <Alert>
+                  <p className="font-medium">
+                    Organise run #{run.id} · {createdLabel(run.started_at)} needs your attention.
+                  </p>
+                  {run.detail != null && run.detail !== '' && (
+                    <p className="mt-1 break-all font-mono text-[11px] text-red-400/80">
+                      {run.detail}
+                    </p>
+                  )}
+                  {files.length > 0 ? (
+                    <RunFileList runID={run.id} files={files} />
+                  ) : (
+                    <p className="mt-1 max-w-md text-xs text-red-300">
+                      The rename stopped part-way and could not be put back. The library now lists
+                      whatever is on disk — check the file paths this run logged on the Logs page
+                      before the next preview.
+                    </p>
+                  )}
+                  <p className="mt-2 text-xs">
+                    <Link to="/history?tab=organise" className="underline">
+                      See the run in History
+                    </Link>
+                  </p>
+                </Alert>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }

@@ -665,4 +665,55 @@ describe('Library organise history (#539)', () => {
     // The failure is a warning, not a silent absence of the only alarm.
     expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()
   })
+
+  it('keeps the needs_attention alarm when a background refetch fails', async () => {
+    let calls = 0
+    mockOrganise({
+      runs: () => {
+        calls += 1
+        if (calls === 1) {
+          return jsonResponse({
+            items: [
+              {
+                id: 9,
+                started_at: '2026-11-27T20:10:00Z',
+                finished_at: '2026-11-27T20:10:04Z',
+                status: 'needs_attention',
+                plan_hash: 'sha256:def456',
+                file_count: 40,
+                detail: 'stage=rename: permission denied',
+                files: [
+                  {
+                    source_path: FAILED_SOURCE,
+                    destination_path: FAILED_DESTINATION,
+                    result: 'failed',
+                  },
+                ],
+              },
+            ],
+          })
+        }
+        // The refetch the apply invalidation triggers fails: the cached alarm
+        // must survive it, not be replaced by a generic warning.
+        return jsonResponse({ error: 'boom' }, 500)
+      },
+    })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    const alert = await screen.findByTestId('organise-run-alert-9')
+    expect(within(alert).getByText(FAILED_SOURCE)).toBeInTheDocument()
+
+    await view.client.refetchQueries({ queryKey: queryKeys.organiseRuns })
+
+    expect(await screen.findByTestId('organise-runs-error')).toHaveTextContent(
+      'Could not check organise runs: boom',
+    )
+    const kept = screen.getByTestId('organise-run-alert-9')
+    expect(within(kept).getByText(/needs your attention/i)).toBeInTheDocument()
+    expect(within(kept).getByText(FAILED_SOURCE)).toBeInTheDocument()
+    expect(within(kept).getByRole('link', { name: 'See the run in History' })).toHaveAttribute(
+      'href',
+      '/history?tab=organise',
+    )
+  })
 })

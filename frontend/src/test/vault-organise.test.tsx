@@ -2,6 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { VaultPage } from '../pages/Vault'
+import { queryKeys } from '../lib/hooks'
 import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
 
 const TRACKS = {
@@ -453,27 +454,89 @@ describe('vault organise preview and apply (#47)', () => {
     expect(within(attention).getByText(/could not be undone/i)).toBeInTheDocument()
   })
 
+  it('raises the needs_attention alarm after a failed apply without a refresh', async () => {
+    const user = userEvent.setup()
+    let applied = false
+    mockOrganise({
+      apply: () => {
+        // A needs_attention apply is a 500 even though it wrote the run.
+        applied = true
+        return jsonResponse(
+          {
+            code: 'manual_attention',
+            error: 'the rename partly failed and could not be undone',
+            files: ['/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka'],
+          },
+          500,
+        )
+      },
+      runs: () =>
+        jsonResponse({
+          items: applied
+            ? [
+                {
+                  id: 9,
+                  started_at: '2026-11-27T20:10:00Z',
+                  finished_at: '2026-11-27T20:10:04Z',
+                  status: 'needs_attention',
+                  plan_hash: 'sha256:def456',
+                  file_count: 40,
+                  detail: 'stage=rename: permission denied',
+                  files: [
+                    {
+                      source_path: '/vault/Angry Birds.2016.pl.mka',
+                      destination_path:
+                        '/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka',
+                      result: 'failed',
+                    },
+                  ],
+                },
+              ]
+            : [],
+        }),
+    })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
+
+    // The page started with no organise runs, so the alarm only appears if the
+    // failed apply invalidates the runs read.
+    await waitFor(() =>
+      expect(view.client.getQueryState(queryKeys.organiseRuns)?.status).toBe('success'),
+    )
+    expect(screen.queryByTestId('organise-run-alert')).toBeNull()
+
+    await runPreview(user)
+    await confirmApply(user, /^Yes, move/)
+
+    const alert = await screen.findByTestId('organise-run-alert-9')
+    expect(within(alert).getByText(/#9/)).toBeInTheDocument()
+    expect(within(alert).getByText(/needs your attention/i)).toBeInTheDocument()
+    expect(
+      within(alert).getByText('/vault/Angry Birds (2016)/Angry Birds (2016) [Lektor AC3 5.1].pl.mka'),
+    ).toBeInTheDocument()
+    expect(within(alert).getByRole('link', { name: 'See the run in History' })).toHaveAttribute(
+      'href',
+      '/history?tab=organise',
+    )
+  })
 })
 
 describe('Library organise history (#539)', () => {
   const FAILED_SOURCE = '/vault/Minions.S01E02.pl.mka'
   const FAILED_DESTINATION = '/vault/Minions/Season 01/Minions - S01E02 [Dubbing AC3 2.0].pl.mka'
 
-  /** A page that has finished its vault and organise-run reads. */
-  async function settled(fetchMock: ReturnType<typeof mockOrganise>) {
+  /** A page whose vault and organise-run reads have both settled. */
+  async function settled(view: ReturnType<typeof renderWithProviders>) {
     await screen.findByRole('heading', { name: 'Library' })
     await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(([url]) => String(url).includes('/api/vault/organise/runs')),
-      ).toBe(true),
+      expect(view.client.getQueryState(queryKeys.organiseRuns)?.status).toBe('success'),
     )
   }
 
   it('renders no Organise history card when the vault has no runs', async () => {
-    const fetchMock = mockOrganise({ runs: () => jsonResponse({ items: [] }) })
-    renderWithProviders(<VaultPage />, { route: '/vault' })
+    mockOrganise({ runs: () => jsonResponse({ items: [] }) })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    await settled(fetchMock)
+    await settled(view)
     expect(screen.queryByText('Organise history')).toBeNull()
     expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()
     expect(screen.queryByText('No rename has been applied')).toBeNull()
@@ -530,7 +593,7 @@ describe('Library organise history (#539)', () => {
   })
 
   it('keeps completed and rolled-back runs off Library', async () => {
-    const fetchMock = mockOrganise({
+    mockOrganise({
       runs: () =>
         jsonResponse({
           items: [
@@ -553,9 +616,9 @@ describe('Library organise history (#539)', () => {
           ],
         }),
     })
-    renderWithProviders(<VaultPage />, { route: '/vault' })
+    const view = renderWithProviders(<VaultPage />, { route: '/vault' })
 
-    await settled(fetchMock)
+    await settled(view)
     expect(screen.queryByTestId('organise-run-alert')).toBeNull()
     expect(screen.queryByText('Organise history')).toBeNull()
     expect(screen.queryByRole('table', { name: 'Organise history' })).toBeNull()

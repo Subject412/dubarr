@@ -409,13 +409,22 @@ export function useOrganisePreview(): UseMutationResult<
 
 /**
  * Applies a previewed plan. A success makes both the vault listing and the
- * history stale: the paths changed and a new audit run exists.
+ * history stale: the paths changed and a new audit run exists. A failure can
+ * still have written a run (a `needs_attention` apply answers 500 after the
+ * moves), so it invalidates the same keys instead of leaving Library showing
+ * the pre-apply, alarm-free list (#539).
  */
 export function useOrganiseApply(): UseMutationResult<VaultApplyResponse, Error, string> {
   const client = useQueryClient()
   return useMutation({
     mutationFn: (planId) => api.vaultOrganiseApply(planId),
     onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.vault })
+      void client.invalidateQueries({ queryKey: queryKeys.organiseRuns })
+    },
+    onError: () => {
+      // A partly-failed apply may have left the database and disk disagreeing,
+      // which is exactly what the needs_attention alarm reports.
       void client.invalidateQueries({ queryKey: queryKeys.vault })
       void client.invalidateQueries({ queryKey: queryKeys.organiseRuns })
     },

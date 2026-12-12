@@ -758,6 +758,12 @@ type Application struct {
 	// before publishing (ADR-0027). Zero (and absent) when the dub fitted, so
 	// a near-fit job says nothing.
 	TrimmedMS int64 `json:"trimmed_ms,omitempty"`
+	// DubShortfallMS is how many milliseconds the published constant-offset
+	// track ends before the film: no dub audio covers that tail, and playback
+	// falls back to the target's original language. Zero (and absent) when the
+	// dub covers the film or either length is unknown (#536). This is not
+	// TailSilenceMS: that is padding added by a piecewise render.
+	DubShortfallMS int64 `json:"dub_shortfall_ms,omitempty"`
 }
 
 // Segment, and the rest of the piecewise shape, live in segment.go with the

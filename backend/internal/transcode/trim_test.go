@@ -36,6 +36,36 @@ func TestTrimCutMSSignWithOffset(t *testing.T) {
 	}
 }
 
+// TestDubShortfallMS pins #536's maths: the published track's end is
+// dubMS + offset on the film's clock, and only a shortfall strictly past
+// TrimFloorMS (1 s) is worth reporting. Exactly 1000 ms stays silent.
+func TestDubShortfallMS(t *testing.T) {
+	cases := []struct {
+		name                    string
+		filmMS, dubMS, offsetMS int64
+		want                    int64
+	}{
+		{"short dub 853 s early", 1425000, 748256, -176256, 853000},
+		{"zero offset", 1425000, 572000, 0, 853000},
+		{"exactly one second", 100000, 99000, 0, 0},
+		{"just over one second", 100001, 99000, 0, 1001},
+		{"covering dub", 100000, 100000, 0, 0},
+		{"longer dub", 100000, 101000, 0, 0},
+		{"positive offset moves the end later", 100000, 90000, 20000, 0},
+		{"negative offset moves the end earlier", 100000, 90000, -20000, 30000},
+		{"unknown film", 0, 90000, 0, 0},
+		{"unknown dub", 100000, 0, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DubShortfallMS(tc.filmMS, tc.dubMS, tc.offsetMS); got != tc.want {
+				t.Fatalf("DubShortfallMS(%d, %d, %d) = %d, want %d",
+					tc.filmMS, tc.dubMS, tc.offsetMS, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTrimOverhangFloor(t *testing.T) {
 	cases := []struct {
 		name     string

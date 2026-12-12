@@ -51,6 +51,30 @@ func TrimCutMS(filmMS, offsetMS int64) int64 {
 	return cut
 }
 
+// DubShortfallMS reports how far the published track's end falls short of the
+// film's end on a constant-offset mux timeline, in milliseconds. The mux
+// corrects the head with `--sync 0:<offset_ms>` where offset_ms = t_target −
+// t_donor, so content at dub time t lands at film time t + offset and the
+// track's end is dubMS + offset. A negative offset advances the whole track, so
+// it ends earlier; a positive one delays it, so it ends later and can turn a
+// short dub into a covering one.
+//
+// It returns 0 when either length is unknown (<= 0), when the track reaches or
+// passes the film, or when the shortfall is not strictly more than
+// [TrimFloorMS]. Exactly 1000 ms short stays silent: the issue's rule is "more
+// than 1 s", which is the one deliberate off-by-one against [TrimOverhangMS]'s
+// overhang-below-the-floor test (#536).
+func DubShortfallMS(filmMS, dubMS, offsetMS int64) int64 {
+	if filmMS <= 0 || dubMS <= 0 {
+		return 0
+	}
+	short := filmMS - (dubMS + offsetMS)
+	if short <= TrimFloorMS {
+		return 0
+	}
+	return short
+}
+
 // TrimOverhangMS reports how much of a dub of dubMS runs past cutMS, in
 // milliseconds, subject to [TrimFloorMS]. It returns 0 when the dub fits, when
 // either length is unknown (<= 0), or when the overhang is below the floor —

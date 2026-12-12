@@ -156,3 +156,40 @@ operator's. A missing or unreadable setting timestamp is treated as backlog
 (fail-safe). A same-second row is treated as post-switch so a one-off race
 cannot strand it permanently; the one-second ambiguity is the accepted cost. A
 skip is logged with both timestamps.
+
+## Amendment — lookup evidence needs a shared title token (issue #542)
+
+The #305 amendment accepted a lookup when exactly one returned result carried a
+mirrored arr id at the parsed coordinate. That rule proves only that a result
+exists at the coordinate, not that it is this release: Sonarr's lookup for
+`Gumisie 1986` returns twenty same-year titles, none of them the parsed title,
+while a result accepted at the parsed coordinate was `Dragon Ball`.
+
+The match path now keeps only lookup results whose title shares a **title
+token** with the parsed title: case-folded alphanumeric words of at least two
+characters, excluding pure numbers and the stopwords `the`, `of`, `and`, `a`,
+`an`. A year, a group tag, or a stopword is never evidence. The rest of #305's
+acceptance is unchanged: exactly one admissible, mirrored result at the parsed
+coordinate, recorded as `matched_by = lookup` and `parse_confidence = exact`.
+
+Outcomes:
+
+- results returned but none admissible → `ambiguous`, never `not_in_library`:
+  the arr knows titles, Dubarr cannot map this one, so the card must not advise
+  adding a title that may already exist;
+- admissible results but none mirrored at the coordinate → `not_in_library`,
+  with the nearest-title sentence;
+- exactly one admissible, mirrored result → the match.
+
+A trailing bare year in an episode series title (`Gumisie 1986`) is stripped
+from the parsed title before the lookup; it is not stored as the episode year.
+
+Consequence, accepted: a localised title whose mirror title shares no token
+(`Gumisie` against `Adventures of the Gummi Bears`) is a manual pick by design.
+That includes #305's motivating case where the arr and the mirror spell the
+title in different languages. An operator pick is preferred over an automatic
+match with no textual evidence; no alias table or fuzzy ranking is introduced.
+
+The auto-accept gate is unchanged and still makes no lookup call of its own.
+
+Status: accepted. Issue #542.

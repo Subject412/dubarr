@@ -98,6 +98,29 @@ const persistedFile = file(
     language_assignments: [{ stream_index: 1, language: 'pl' }],
   }),
 )
+/**
+ * The same row answered for `?assign=21:1:fr`: the server merges the request
+ * into `language_assignments`, so the operator's own pick comes back looking
+ * persisted even though the stored assignment is still Polish.
+ */
+const echoedFile = file(
+  candidate(21, {
+    state: 'ready',
+    state_reason: '1 of 1 donor track is wanted.',
+    tracks: [
+      track({
+        language: 'fr',
+        language_raw: 'fre',
+        wanted: true,
+        mux: true,
+        reason: 'wanted_vault_only',
+      }),
+    ],
+    language_assignments: [{ stream_index: 1, language: 'fr' }],
+  }),
+)
+/** A third untagged row, so the Track union is pinned across three donors. */
+const untaggedSecondFile = file(candidate(22))
 /** A track that already carries its tag: the plan must never write it. */
 const taggedFile = file(
   candidate(7, {
@@ -128,6 +151,8 @@ function languageFetch(options: {
   files: unknown[]
   /** The listing served after a successful apply, so the new persisted value shows. */
   filesAfterApply?: unknown[]
+  /** The listing served for a `?assign=` read, so the query echo is modelled. */
+  filesAfterAssign?: unknown[]
   preview: (body: { ids: number[]; stream_index: number; language: string }) => PreviewAnswer
   apply?: (body: { plan_id: string; plan_hash: string; confirm: boolean }) => PreviewAnswer
 }) {
@@ -137,12 +162,19 @@ function languageFetch(options: {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/watch/files') && isMethod(init, 'GET')) {
+      // `?assign=` is answered with the same code merged into the row, the way
+      // the server reports a request it has just been given.
+      const items = url.includes('assign=')
+        ? (options.filesAfterAssign ?? options.files)
+        : applied && options.filesAfterApply
+          ? options.filesAfterApply
+          : options.files
       return jsonResponse({
         watch_dir: '/watch',
         configured: true,
         scan_error: '',
         policy_error: '',
-        items: applied && options.filesAfterApply ? options.filesAfterApply : options.files,
+        items,
       })
     }
     if (url.includes('/api/languages')) return jsonResponse(LANGUAGE_VOCABULARY)
@@ -199,7 +231,7 @@ async function openPlan(
 describe('bulk language dialog', () => {
   it('previews track 1 as Polish and skips an already tagged row', async () => {
     const fetchMock = languageFetch({
-      files: [taggedFile, untaggedFile],
+      files: [taggedFile, untaggedFile, untaggedSecondFile],
       preview: (body) => ({
         body: {
           rows: [
@@ -237,8 +269,16 @@ describe('bulk language dialog', () => {
 
     await openPlan(user, fetchMock)
 
+    // The Track control is the union of the selection's audio tracks: stream 1
+    // is present on every selected row, so it is the default and says so.
+    const trackSelect = screen.getByRole('combobox', { name: 'Track' })
+    expect(trackSelect).toHaveValue('1')
+    expect(
+      within(trackSelect).getByRole('option', { name: 'Track 1 — 3 of 3 rows' }),
+    ).toBeInTheDocument()
+
     expect(JSON.parse(String(calls(fetchMock, '/api/queue/bulk/language/preview', 'POST')[0][1]?.body))).toEqual({
-      ids: [7, 21],
+      ids: [7, 21, 22],
       stream_index: 1,
       language: 'pl',
     })
@@ -388,6 +428,40 @@ describe('bulk language dialog', () => {
         tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: true }],
       })
     })
+  })
+
+  it('keeps Clear when the server echoes the local pick back as an assignment', async () => {
+    const fetchMock = languageFetch({
+      files: [persistedFile],
+      filesAfterAssign: [echoedFile],
+      preview: () => ({ body: {} }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'French (fra)' }))
+    await waitFor(() => expect(input).toHaveValue('French (fra)'))
+    // The debounced read answers with the same code in `language_assignments`
+    // (#537): the local pick is still the only thing Clear can undo.
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/watch/files?assign=21:1:fr', 'GET')).toHaveLength(1),
+    )
+    const echoedInput = within(row).getByLabelText('Language for track 1')
+    await waitFor(() => expect(echoedInput).toHaveValue('French (fra)'))
+    await user.click(echoedInput)
+    expect(await screen.findByRole('option', { name: 'Any language' })).toBeInTheDocument()
+    await user.click(screen.getByRole('option', { name: 'Any language' }))
+
+    // Clearing drops the request, so the next read serves the stored Polish.
+    await waitFor(() =>
+      expect(within(row).getByLabelText('Language for track 1')).toHaveValue('Polish (pol)'),
+    )
   })
 
   it('lets a bulk apply replace an older local pick for the applied row', async () => {

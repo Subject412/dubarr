@@ -482,7 +482,7 @@ function EmptyPolicyHint({
 function TrackLanguageCell({
   track,
   assignment,
-  persistedAssignment,
+  locallyPicked,
   onAssign,
   allowedCodes,
   policyConfigured,
@@ -490,8 +490,12 @@ function TrackLanguageCell({
 }: {
   track: WatchFileTrack
   assignment?: string
-  /** The server's persisted assignment for this stream, when it has one. */
-  persistedAssignment?: string
+  /**
+   * Whether the operator picked this stream on the page. Clear only undoes that
+   * pick; a value that arrived in the server's map is not evidence of a stored
+   * choice, because `?assign` is echoed back into `language_assignments`.
+   */
+  locallyPicked: boolean
   onAssign: (streamIndex: number, language: string) => void
   /** The codes the donor policy admits; undefined leaves the vocabulary whole. */
   allowedCodes?: string[]
@@ -506,14 +510,12 @@ function TrackLanguageCell({
   const editable = !fileTagged(track) || assignment !== undefined || invalidLanguage !== undefined
   const rawValue = assignment ?? track.language
   const value = canonicalLanguage(rawValue, vocabulary) || rawValue
-  // The listing already merges a persisted assignment into `track.language`,
-  // so clearing a value that only comes from the server changes nothing. Only
-  // offer Clear when there is no persisted assignment to fall back to, or the
-  // current pick differs from it.
-  const persistedValue = persistedAssignment
-    ? canonicalLanguage(persistedAssignment, vocabulary) || persistedAssignment
-    : ''
-  const clearable = persistedAssignment === undefined || value !== persistedValue
+  // The listing merges the request's `?assign` into `language_assignments`, so
+  // the operator's own pick comes back looking persisted and cannot be told
+  // apart there. Gating on the local map keeps Clear for the pick it can undo
+  // and hides it for a value the next read will still serve. An empty field
+  // keeps the empty row: there is nothing to fall back to.
+  const clearable = locallyPicked || value === ''
   const errorId = `track-language-error-${track.stream_index}`
   const invalidCode = invalidLanguage
     ? canonicalLanguage(invalidLanguage, vocabulary) || invalidLanguage
@@ -623,7 +625,7 @@ function TrackTable({
   tracks,
   selected,
   assignments,
-  persistedAssignments,
+  localAssignments,
   onToggle,
   onAssign,
   onUpgrade,
@@ -636,8 +638,8 @@ function TrackTable({
   tracks: WatchFileTrack[]
   selected: number[]
   assignments: Record<number, string>
-  /** The server's own assignments, so Clear never claims to undo one. */
-  persistedAssignments: Record<number, string>
+  /** The operator's own picks on this row, so Clear never claims to undo one. */
+  localAssignments: Record<number, string>
   onToggle: (track: WatchFileTrack) => void
   onAssign: (streamIndex: number, language: string) => void
   /** Offered only for a vault-held track on a row that can still be replaced. */
@@ -688,7 +690,7 @@ function TrackTable({
                     <TrackLanguageCell
                       track={track}
                       assignment={assignments[track.stream_index]}
-                      persistedAssignment={persistedAssignments[track.stream_index]}
+                      locallyPicked={localAssignments[track.stream_index] !== undefined}
                       onAssign={onAssign}
                       allowedCodes={allowedCodes}
                       policyConfigured={policyConfigured}
@@ -932,6 +934,7 @@ function stateTextClass(state: DonorState): string {
 function DonorRow({
   file,
   assignments,
+  localAssignments,
   approveError,
   forceAllowed,
   bulkSelected,
@@ -954,6 +957,8 @@ function DonorRow({
   file: WatchFile
   /** The operator's language choices for this row, by stream index. */
   assignments: Record<number, string>
+  /** The page's own picks for this row, before the server's map is merged in. */
+  localAssignments: Record<number, string>
   /** `languages.policy.donor_languages`; undefined while settings are unresolved. */
   donorLanguages?: string[]
   /** The refusal the server sent back for this row's approval, verbatim. */
@@ -982,7 +987,6 @@ function DonorRow({
   const candidate = file.candidate
   const episode = candidate ? episodeLabel(candidate) : null
   const tracks = candidate?.tracks ?? []
-  const persistedAssignments = mapFromAssignments(candidate?.language_assignments)
   const vocabulary = useLanguages().data?.languages ?? []
   const currentWantedKey = wantedKey(tracks)
   // The selection starts from the server's wanted tracks and is re-seeded from
@@ -1586,7 +1590,7 @@ function DonorRow({
             tracks={tracks}
             selected={selected}
             assignments={assignments}
-            persistedAssignments={persistedAssignments}
+            localAssignments={localAssignments}
             onToggle={toggleTrack}
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}
@@ -1886,7 +1890,7 @@ function DonorRow({
                     key={track.stream_index}
                     track={track}
                     assignment={assignments[track.stream_index]}
-                    persistedAssignment={persistedAssignments[track.stream_index]}
+                    locallyPicked={localAssignments[track.stream_index] !== undefined}
                     onAssign={onAssign}
                     allowedCodes={allowedCodes}
                     policyConfigured={policyConfigured}
@@ -2459,6 +2463,7 @@ function DonorsPageContent() {
         key={candidate ? `candidate-${candidate.id}` : file.path}
         file={file}
         assignments={candidate ? effectiveAssignments(candidate, assignments[candidate.id]) : {}}
+        localAssignments={candidate ? (assignments[candidate.id] ?? {}) : {}}
         donorLanguages={donorLanguages}
         approveError={
           approve.isError && approve.variables?.id === candidate?.id ? approve.error : null

@@ -1,5 +1,5 @@
 import { useId, useState } from 'react'
-import { Input, Select } from '../ui'
+import { Checkbox, Input, Select } from '../ui'
 import {
   QUEUE_FILTER_LABELS,
   type QueueFilterChip,
@@ -26,6 +26,16 @@ export type QueueFilterField =
 /** One sort option; `title`, `season`, `episode` and `state` are the contract. */
 export type QueueSortOption = { value: QueueSort | ''; label: string }
 
+/** The header select-all (#537): the filtered selectable set, never the page. */
+export type QueueSelectAll = {
+  /** The accessible name including the count, e.g. "Select all 41 …". */
+  label: string
+  checked: boolean
+  indeterminate: boolean
+  disabled: boolean
+  onChange: (checked: boolean) => void
+}
+
 export type QueueFilterBarProps = {
   /** The page's own dimensions, in display order. */
   fields: readonly QueueFilterField[]
@@ -37,6 +47,8 @@ export type QueueFilterBarProps = {
   shown: number
   /** Every row the page holds, filtered or not. */
   total: number
+  /** Present when the page has a row selection; absent on a page without one. */
+  selection?: QueueSelectAll
   onChange: (key: QueueFilterKey, value: string) => void
   onSort: (sort: QueueSort | '') => void
   onRemoveChip: (key: QueueFilterKey) => void
@@ -56,6 +68,7 @@ export function QueueFilterBar({
   chips,
   shown,
   total,
+  selection,
   onChange,
   onSort,
   onRemoveChip,
@@ -152,6 +165,21 @@ export function QueueFilterBar({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
+        {selection && (
+          <Checkbox
+            label={selection.label}
+            checked={selection.checked}
+            indeterminate={selection.indeterminate}
+            disabled={selection.disabled}
+            title={
+              selection.disabled
+                ? 'No selectable rows match the current filters.'
+                : 'Select every selectable row matching the current filters.'
+            }
+            onChange={(event) => selection.onChange(event.target.checked)}
+            data-testid="queue-select-all"
+          />
+        )}
         <p
           role="status"
           data-testid="queue-filter-count"

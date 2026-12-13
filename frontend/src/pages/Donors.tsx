@@ -14,6 +14,8 @@ import {
   ApiError,
   api,
   type ApproveQueueTrack,
+  type BulkApproveRow,
+  type BulkRowResult,
   type DonorState,
   type LanguageOption,
   type LibrarySearchItem,
@@ -32,6 +34,10 @@ import { setStateLabel } from '../lib/vault'
 import {
   queryKeys,
   useApproveQueueItem,
+  useBulkApproveQueueItems,
+  useBulkDismissQueueItems,
+  useBulkRejectQueueItems,
+  useBulkRequeueQueueItems,
   useDebouncedValue,
   useDismissQueueItem,
   useIdentifyQueueItem,
@@ -42,8 +48,21 @@ import {
   useSettings,
   useWatchFiles,
 } from '../lib/hooks'
-import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
-import { QueueFilterBar, type QueueFilterField, type QueueSortOption } from '../components/queue/QueueFilterBar'
+import { Alert, Badge, Button, Card, Checkbox, Input, PageHeader, Spinner } from '../components/ui'
+import {
+  QueueFilterBar,
+  type QueueSelectAll,
+  type QueueFilterField,
+  type QueueSortOption,
+} from '../components/queue/QueueFilterBar'
+import {
+  BulkActionBar,
+  type BulkActionDescriptor,
+} from '../components/queue/BulkActionBar'
+import {
+  BulkResultPanel,
+} from '../components/queue/BulkResultPanel'
+import { useRowSelection } from '../lib/use-row-selection'
 import {
   DONOR_FILTER_KEYS,
   donorFilterRow,
@@ -1081,6 +1100,8 @@ function DonorRow({
   assignments,
   approveError,
   forceAllowed,
+  bulkSelected,
+  onToggleSelected,
   onApprove,
   onReject,
   onDismiss,
@@ -1105,6 +1126,9 @@ function DonorRow({
   approveError: Error | null
   /** `security.options.allow_force_tag_override`: offer "start without waiting". */
   forceAllowed: boolean
+  /** The page's bulk selection holds this row's candidate id. */
+  bulkSelected: boolean
+  onToggleSelected: () => void
   onApprove: (id: number, tracks: ApproveQueueTrack[], forceIgnoreTagFilter: boolean) => void
   onReject: (id: number) => void
   onDismiss: (id: number) => void
@@ -1542,21 +1566,38 @@ function DonorRow({
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
       <Card className="overflow-hidden [&>div]:p-3">
         <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium text-zinc-200" title={heading}>
-              {heading}
-            </p>
-            <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
-              <span className="min-w-0 truncate font-mono text-zinc-400" title={file.filename}>
-                {file.filename}
-              </span>
-              {selectableTracks.length > 0 && (
-                <span className="shrink-0" data-testid="donor-selected-count">
-                  {selectedTracks.length} of {selectableTracks.length}{' '}
-                  {selectableTracks.length === 1 ? 'track' : 'tracks'}
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <div className="pt-0.5">
+              <Checkbox
+                label={`Select ${heading}`}
+                checked={bulkSelected}
+                onChange={onToggleSelected}
+                disabled={candidate === null}
+                title={
+                  candidate === null
+                    ? 'This file has not been picked up yet.'
+                    : bulkSelected
+                      ? 'Remove this donor from the selection.'
+                      : 'Add this donor to the selection.'
+                }
+              />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-medium text-zinc-200" title={heading}>
+                {heading}
+              </p>
+              <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
+                <span className="min-w-0 truncate font-mono text-zinc-400" title={file.filename}>
+                  {file.filename}
                 </span>
-              )}
-              {episode && <span className="shrink-0 text-zinc-400">{episode}</span>}
+                {selectableTracks.length > 0 && (
+                  <span className="shrink-0" data-testid="donor-selected-count">
+                    {selectedTracks.length} of {selectableTracks.length}{' '}
+                    {selectableTracks.length === 1 ? 'track' : 'tracks'}
+                  </span>
+                )}
+                {episode && <span className="shrink-0 text-zinc-400">{episode}</span>}
+              </div>
             </div>
           </div>
           <div className="flex shrink-0 items-center justify-end gap-1.5">
@@ -2118,6 +2159,12 @@ function DonorsPageContent() {
   const dismiss = useDismissQueueItem()
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
+  // Bulk actions (#537): each row reports its own outcome, and the listing is
+  // re-read once the envelope lands.
+  const bulkApprove = useBulkApproveQueueItems()
+  const bulkReject = useBulkRejectQueueItems()
+  const bulkRequeue = useBulkRequeueQueueItems()
+  const bulkDismiss = useBulkDismissQueueItems()
   const items = useMemo(() => files.data?.items ?? [], [files.data?.items])
   // The filter state lives in the URL only (#543): refresh survives, a fresh
   // visit resets. The listing is filtered through a deferred copy so typing a
@@ -2140,6 +2187,258 @@ function DonorsPageContent() {
     () => sortQueueItems(filteredItems, sort, donorStateOrder, donorSortKey),
     [filteredItems, sort],
   )
+  // The selection is page state (#537): it survives a filter change and a
+  // refetch, and a successful read prunes the ids that left. Only a row with a
+  // candidate has an id, so a file the scanner has not recorded is never in it.
+  const selection = useRowSelection()
+  const filteredSelectableIds = useMemo(
+    () => filteredItems.flatMap((file) => (file.candidate ? [file.candidate.id] : [])),
+    [filteredItems],
+  )
+  const filteredSelectableSet = useMemo(
+    () => new Set(filteredSelectableIds),
+    [filteredSelectableIds],
+  )
+  const selectedIds = useMemo(() => [...selection.selected], [selection.selected])
+  const selectedFiles = useMemo(() => {
+    const byID = new Map<number, WatchFile>()
+    for (const file of items) {
+      if (file.candidate) byID.set(file.candidate.id, file)
+    }
+    return selectedIds.flatMap((id) => {
+      const file = byID.get(id)
+      return file ? [file] : []
+    })
+  }, [items, selectedIds])
+  // "Filtered" only when the selection is exactly the selectable rows the
+  // filters show; otherwise the bar says "selected" because the set is wider.
+  const filteredExact =
+    selectedIds.length === filteredSelectableIds.length &&
+    selectedIds.every((id) => filteredSelectableSet.has(id))
+  const provenance = filteredExact ? 'filtered' : 'selected'
+  const hiddenSelected = selectedIds.filter((id) => !filteredSelectableSet.has(id)).length
+  const selectAllChecked =
+    filteredSelectableIds.length > 0 &&
+    filteredSelectableIds.every((id) => selection.has(id))
+  const selectAllPartial = !selectAllChecked && filteredSelectableIds.some((id) => selection.has(id))
+  const selectAll: QueueSelectAll = {
+    label: `Select all ${filteredSelectableIds.length} selectable filtered ${
+      filteredSelectableIds.length === 1 ? 'row' : 'rows'
+    }`,
+    checked: selectAllChecked,
+    indeterminate: selectAllPartial,
+    disabled: filteredSelectableIds.length === 0,
+    onChange: (checked) => {
+      if (checked) selection.selectFiltered(filteredSelectableIds)
+      else selection.clearFiltered(filteredSelectableIds)
+    },
+  }
+  // The eligible ids per action. An action with none is disabled and names why;
+  // the server still answers per row, so a race is a skip in the result panel.
+  const approveRows = useMemo<BulkApproveRow[]>(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        if (!candidate || candidate.status !== 'pending_approval' || candidate.state !== 'ready') {
+          return []
+        }
+        const rowAssignments = assignments[candidate.id] ?? {}
+        return [
+          {
+            id: candidate.id,
+            // The same payload the row's own Approve sends, built from the
+            // server's wanted set. A per-track untick inside a row is the
+            // row's own approval, not this page-level set.
+            tracks: candidate.tracks
+              .filter((track) => track.wanted)
+              .map((track) => {
+                const assigned = rowAssignments[track.stream_index]
+                return {
+                  stream_index: track.stream_index,
+                  lang_iso2: (assigned ?? track.language).trim(),
+                  language_confirmed: assigned !== undefined || track.language === '',
+                }
+              }),
+          },
+        ]
+      }),
+    [selectedFiles, assignments],
+  )
+  const rejectIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        return candidate && candidate.status === 'pending_approval' && canReject(candidate.state)
+          ? [candidate.id]
+          : []
+      }),
+    [selectedFiles],
+  )
+  const requeueIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        return candidate && (showsRequeue(candidate.status) || showsRestore(candidate.status))
+          ? [candidate.id]
+          : []
+      }),
+    [selectedFiles],
+  )
+  const dismissIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        return candidate && showsDismiss(candidate.state) ? [candidate.id] : []
+      }),
+    [selectedFiles],
+  )
+  // The result panel is page state, not query state: a poll or a refetch must
+  // not erase it, and only a dismissal or the next action replaces it. Titles
+  // are snapshotted at action start because an applied row leaves the listing.
+  const [bulkResult, setBulkResult] = useState<{
+    action: string
+    titles: Record<number, string>
+    results: BulkRowResult[]
+    error?: string
+    retry?: () => void
+  } | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [confirmBulkReject, setConfirmBulkReject] = useState(false)
+  const bulkChunk = 50
+  const snapshotTitles = (files: WatchFile[]): Record<number, string> => {
+    const titles: Record<number, string> = {}
+    for (const file of files) {
+      if (file.candidate) titles[file.candidate.id] = mediaHeading(file.candidate, file.filename)
+    }
+    return titles
+  }
+  const appliedIds = (results: BulkRowResult[]) =>
+    results.filter((row) => row.outcome === 'applied').map((row) => row.id)
+  const panelEntries = (results: BulkRowResult[], titles: Record<number, string>) =>
+    results.map((row) => ({ ...row, title: titles[row.id] ?? `Queue row #${row.id}` }))
+
+  /**
+   * Approve captured rows in chunks of 50, sequentially (#537): each row does
+   * real per-row work, so a large selection reports progress. A transport
+   * failure stops the run, keeps the unprocessed rows selected and offers a
+   * retry of exactly those rows.
+   */
+  const runBulkApprove = async (rows: BulkApproveRow[], titles: Record<number, string>) => {
+    setBulkBusy(true)
+    const collected: BulkRowResult[] = []
+    let index = 0
+    try {
+      for (; index < rows.length; index += bulkChunk) {
+        const response = await bulkApprove.mutateAsync({
+          rows: rows.slice(index, index + bulkChunk),
+        })
+        collected.push(...response.results)
+        selection.clearFiltered(appliedIds(response.results))
+      }
+      setBulkResult({ action: 'Approve', titles, results: collected })
+    } catch (error) {
+      const remaining = rows.slice(index)
+      setBulkResult({
+        action: 'Approve',
+        titles,
+        results: collected,
+        error: error instanceof Error ? error.message : 'The approval request failed.',
+        retry:
+          remaining.length > 0 ? () => void runBulkApprove(remaining, titles) : undefined,
+      })
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  /** Reject, return to review and dismiss are one request for the whole set. */
+  const runBulkIds = async (
+    action: string,
+    ids: number[],
+    titles: Record<number, string>,
+    send: (ids: number[]) => Promise<{ results: BulkRowResult[] }>,
+  ) => {
+    if (ids.length === 0) return
+    setBulkBusy(true)
+    try {
+      const response = await send(ids)
+      setBulkResult({ action, titles, results: response.results })
+      selection.clearFiltered(appliedIds(response.results))
+    } catch {
+      // The mutation's own error feeds the page Alert; no row was applied, so
+      // the selection stays exactly as it was.
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  const bulkActions: BulkActionDescriptor[] = [
+    {
+      id: 'approve',
+      label: `Approve ${approveRows.length} ${provenance} ${
+        approveRows.length === 1 ? 'row' : 'rows'
+      }`,
+      variant: 'primary',
+      disabled: approveRows.length === 0,
+      title:
+        approveRows.length === 0
+          ? 'No selected donor is ready to approve. A donor must be matched, ready and waiting for approval.'
+          : 'Approve every eligible selected donor; each row reports its own outcome.',
+      onSelect: () => void runBulkApprove(approveRows, snapshotTitles(selectedFiles)),
+    },
+    {
+      id: 'reject',
+      label: `Reject ${rejectIds.length} ${provenance} ${rejectIds.length === 1 ? 'row' : 'rows'}`,
+      variant: 'danger',
+      disabled: rejectIds.length === 0,
+      title:
+        rejectIds.length === 0
+          ? 'No selected donor is waiting for approval, so none can be rejected.'
+          : 'Reject the selected donors; the files stay in the Watch Folder.',
+      onSelect: () => setConfirmBulkReject(true),
+    },
+    {
+      id: 'requeue',
+      label: `Return ${requeueIds.length} ${provenance} ${
+        requeueIds.length === 1 ? 'row' : 'rows'
+      } to review`,
+      disabled: requeueIds.length === 0,
+      title:
+        requeueIds.length === 0
+          ? 'No selected donor is extracting or rejected, so none can be returned to review.'
+          : 'Withdraw an extraction or restore a rejected row to review.',
+      onSelect: () =>
+        void runBulkIds('Return to review', requeueIds, snapshotTitles(selectedFiles), (ids) =>
+          bulkRequeue.mutateAsync(ids),
+        ),
+    },
+    {
+      id: 'dismiss',
+      label: `Dismiss ${dismissIds.length} ${provenance} ${
+        dismissIds.length === 1 ? 'row' : 'rows'
+      }`,
+      disabled: dismissIds.length === 0,
+      title:
+        dismissIds.length === 0
+          ? 'No selected failed donor can be dismissed.'
+          : 'Acknowledge the selected failures; their status and error stay for history.',
+      onSelect: () =>
+        void runBulkIds('Dismiss', dismissIds, snapshotTitles(selectedFiles), (ids) =>
+          bulkDismiss.mutateAsync(ids),
+        ),
+    },
+  ]
+  // A successful read is the authority on which ids still exist: an approved
+  // row leaves the list and the selection with it. Never prune while loading,
+  // while an error stands, or while placeholder data shows the previous list.
+  // oxlint-disable react/set-state-in-effect -- the prune is the point
+  useEffect(() => {
+    if (!files.isSuccess || files.isPlaceholderData) return
+    const live = new Set(items.flatMap((file) => (file.candidate ? [file.candidate.id] : [])))
+    const stale = selectedIds.filter((id) => !live.has(id))
+    if (stale.length > 0) selection.clearFiltered(stale)
+  }, [files.isSuccess, files.isPlaceholderData, items, selectedIds, selection])
+  // oxlint-enable react/set-state-in-effect
   // The filter controls' options come from the rows themselves, so a value the
   // current data does not contain is only reachable through a stale link.
   const arrOptions = useMemo(() => {
@@ -2227,7 +2526,14 @@ function DonorsPageContent() {
   const approveRefusal =
     approve.error instanceof ApiError && approve.error.status === 409 ? approve.error : null
   const actionError =
-    (approve.error && !approveRefusal ? approve.error : null) ?? reject.error ?? dismiss.error
+    (approve.error && !approveRefusal ? approve.error : null) ??
+    reject.error ??
+    dismiss.error ??
+    // Bulk envelope errors (bad body, empty ids, worker absent) are page-level:
+    // a processed envelope reports per row in the result panel instead.
+    bulkReject.error ??
+    bulkRequeue.error ??
+    bulkDismiss.error
 
   const assignLanguage = (queueId: number, streamIndex: number, language: string) => {
     // Naming or clearing a language ends the preview before the debounced
@@ -2267,6 +2573,10 @@ function DonorsPageContent() {
           approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
         }
         forceAllowed={forceAllowed}
+        bulkSelected={candidate ? selection.has(candidate.id) : false}
+        onToggleSelected={() => {
+          if (candidate) selection.toggle(candidate.id)
+        }}
         onApprove={(id, tracks, forceIgnoreTagFilter) =>
           approve.mutate({ id, tracks, forceIgnoreTagFilter })
         }
@@ -2351,12 +2661,53 @@ function DonorsPageContent() {
           chips={filterChips}
           shown={filteredItems.length}
           total={items.length}
+          selection={selectAll}
           onChange={setFilter}
           onSort={setSort}
           onRemoveChip={removeFilter}
           onClearAll={clearAll}
         />
       )}
+
+      {selection.selected.size > 0 && (
+        <BulkActionBar
+          label="Bulk actions for the donor queue"
+          summary={`${selection.selected.size} selected ${
+            selection.selected.size === 1 ? 'row' : 'rows'
+          }`}
+          actions={bulkActions}
+          hidden={hiddenSelected}
+          onClearFilters={clearAll}
+          onClearSelection={selection.clear}
+          busy={bulkBusy}
+        />
+      )}
+
+      {bulkResult && (
+        <BulkResultPanel
+          action={bulkResult.action}
+          results={panelEntries(bulkResult.results, bulkResult.titles)}
+          error={bulkResult.error}
+          onRetry={bulkResult.retry}
+          onDismiss={() => setBulkResult(null)}
+          busy={bulkBusy}
+        />
+      )}
+
+      <ConfirmDialog
+        open={confirmBulkReject}
+        title={`Reject ${rejectIds.length} ${rejectIds.length === 1 ? 'donor' : 'donors'}?`}
+        description="Each row leaves the queue as rejected; the files stay in the Watch Folder and can be restored from the Rejected section. Rows that are no longer waiting for approval are reported as skipped."
+        confirmLabel={`Reject ${rejectIds.length} ${rejectIds.length === 1 ? 'donor' : 'donors'}`}
+        busy={bulkBusy}
+        onCancel={() => setConfirmBulkReject(false)}
+        onConfirm={() => {
+          setConfirmBulkReject(false)
+          void runBulkIds('Reject', rejectIds, snapshotTitles(selectedFiles), (ids) =>
+            bulkReject.mutateAsync(ids),
+          )
+        }}
+      />
 
       {!files.isLoading && !files.error && items.length === 0 && (
         <EmptyDonors configured={files.data?.configured === true} />

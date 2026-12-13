@@ -999,6 +999,36 @@ export type ApproveQueueTrack = {
 }
 
 /**
+ * One row's outcome in a bulk action envelope (#537). `applied` means the write
+ * happened; `skipped` means the row refused the action and `reason` is the
+ * single route's sentence, verbatim; `failed` is an unexpected fault. The UI
+ * reports each row, never one toast.
+ */
+export type BulkOutcome = 'applied' | 'skipped' | 'failed'
+
+export type BulkRowResult = {
+  id: number
+  outcome: BulkOutcome
+  /** The row's current or new lifecycle status, when the route knows it. */
+  status?: string
+  /** The operator sentence the single row would have answered, verbatim. */
+  reason?: string
+  /** The machine reason (language skips use it; the immediate actions do not). */
+  code?: string
+}
+
+/** The shared envelope every bulk route answers with, in request order. */
+export type BulkResponse = {
+  results: BulkRowResult[]
+}
+
+/** One approval in a bulk request: the row id and the tracks it approves. */
+export type BulkApproveRow = {
+  id: number
+  tracks: ApproveQueueTrack[]
+}
+
+/**
  * One operator language assignment for a donor row (#197), previewed as
  * `?assign=<queue>:<stream>:<language>`. The listing recomputes the same tracks
  * approve will, so the page's wanted/not-wanted rendering cannot disagree with
@@ -2506,6 +2536,29 @@ export const api = {
     request<{ id: number; state: string }>(`/api/sync/jobs/${jobId}/cancel`, {
       method: 'POST',
     }),
+  /**
+   * POST /api/sync/jobs/bulk/mux (#537): one durable start request per row, one
+   * outcome each. The worker check is the envelope's (503 before any row); a
+   * started row keeps its startable status and reports `requested` on the next
+   * queue read.
+   */
+  startMuxJobs: (ids: number[]) =>
+    request<BulkResponse>('/api/sync/jobs/bulk/mux', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Acknowledge an id set of failed jobs; no status change. */
+  dismissSyncJobs: (ids: number[]) =>
+    request<BulkResponse>('/api/sync/jobs/bulk/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Cancel an id set of queued, held or review jobs. */
+  cancelSyncJobs: (ids: number[]) =>
+    request<BulkResponse>('/api/sync/jobs/bulk/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   /** A job's hint history, newest first; empty for a job never hinted. */
   syncHints: (jobId: number) =>
     request<{ items: SyncHint[] }>(`/api/sync/jobs/${jobId}/hints`),
@@ -2578,6 +2631,38 @@ export const api = {
     })
   },
   rejectQueueItem: (id: number) => request<QueueTransition>(`/api/queue/${id}/reject`, { method: 'POST' }),
+  /**
+   * POST /api/queue/bulk/approve (#537): one envelope for many approvals and
+   * one outcome per row. The server processes rows in request order, dedupes
+   * them, and never aborts the rest on a refusal. Force override is not a bulk
+   * decision, so the flag is only sent when the caller asked for it.
+   */
+  approveQueueItems: (rows: BulkApproveRow[], forceIgnoreTagFilter = false) => {
+    const body: { rows: BulkApproveRow[]; force_ignore_tag_filter?: boolean } = { rows }
+    if (forceIgnoreTagFilter) body.force_ignore_tag_filter = true
+    return request<BulkResponse>('/api/queue/bulk/approve', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+  /** Reject an id set: each pending row goes to ignored, one outcome per row. */
+  rejectQueueItems: (ids: number[]) =>
+    request<BulkResponse>('/api/queue/bulk/reject', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Requeue or restore an id set: the row menu's one action, for many rows. */
+  requeueQueueItems: (ids: number[]) =>
+    request<BulkResponse>('/api/queue/bulk/requeue', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Acknowledge an id set of failed donor rows; the status is unchanged. */
+  dismissQueueItems: (ids: number[]) =>
+    request<BulkResponse>('/api/queue/bulk/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   /**
    * Acknowledges a failed queue row. It records the dismissal and leaves the
    * failed status and its error untouched, so the row leaves the Donor Queue

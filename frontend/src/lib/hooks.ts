@@ -23,6 +23,8 @@ import {
   type ArrConnectionTestResult,
   type AuthStatus,
   type BrowseResponse,
+  type BulkApproveRow,
+  type BulkResponse,
   type CreateSyncJobBody,
   type ExtractionHistoryItem,
   type Health,
@@ -877,6 +879,46 @@ export function useCancelSyncJob(): UseMutationResult<
   })
 }
 
+/**
+ * Starts many jobs in one envelope (#537). Each row reports its own outcome;
+ * the queue is re-read once the envelope lands. The row itself is not guessed
+ * forward — the page records the applied ids optimistically until the read
+ * reports `requested`.
+ */
+export function useBulkStartMuxJobs(): UseMutationResult<BulkResponse, Error, number[]> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (ids) => api.startMuxJobs(ids),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+    },
+  })
+}
+
+/** Acknowledges an id set of failed jobs; the refetched queue omits them. */
+export function useBulkDismissSyncJobs(): UseMutationResult<BulkResponse, Error, number[]> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (ids) => api.dismissSyncJobs(ids),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+    },
+  })
+}
+
+/** Cancels an id set of live jobs (not the failed-row acknowledgement). */
+export function useBulkCancelSyncJobs(): UseMutationResult<BulkResponse, Error, number[]> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (ids) => api.cancelSyncJobs(ids),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.muxQueue })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+    },
+  })
+}
+
 export type ApproveQueueVariables = {
   id: number
   /** The explicit donor track selection; the server re-validates every entry. */
@@ -910,6 +952,69 @@ export function useRejectQueueItem(): UseMutationResult<QueueTransition, Error, 
   const client = useQueryClient()
   return useMutation({
     mutationFn: (id) => api.rejectQueueItem(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    },
+  })
+}
+
+export type BulkApproveQueueVariables = {
+  /** The captured rows; the page chunks a large set itself. */
+  rows: BulkApproveRow[]
+  forceIgnoreTagFilter?: boolean
+}
+
+/**
+ * Approves many donors in one envelope (#537). Each row reports its own
+ * outcome; the listing is re-read once the envelope lands so applied rows move
+ * on and refused rows keep their state. A transport failure is the mutation's
+ * error — the page keeps the unprocessed rows selected.
+ */
+export function useBulkApproveQueueItems(): UseMutationResult<
+  BulkResponse,
+  Error,
+  BulkApproveQueueVariables
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ rows, forceIgnoreTagFilter }) =>
+      api.approveQueueItems(rows, forceIgnoreTagFilter),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+    },
+  })
+}
+
+/** Rejects an id set; a rejection also cancels any job the approval bred. */
+export function useBulkRejectQueueItems(): UseMutationResult<BulkResponse, Error, number[]> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (ids) => api.rejectQueueItems(ids),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+    },
+  })
+}
+
+/** Returns an id set to review: extracting rows requeue, rejected rows restore. */
+export function useBulkRequeueQueueItems(): UseMutationResult<BulkResponse, Error, number[]> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (ids) => api.requeueQueueItems(ids),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+      void client.invalidateQueries({ queryKey: queryKeys.syncJobs })
+    },
+  })
+}
+
+/** Acknowledges an id set of failed donor rows; the next listing omits them. */
+export function useBulkDismissQueueItems(): UseMutationResult<BulkResponse, Error, number[]> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (ids) => api.dismissQueueItems(ids),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
     },

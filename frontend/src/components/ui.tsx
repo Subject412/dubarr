@@ -68,6 +68,39 @@ export function Select({ className, children, ...props }: SelectHTMLAttributes<H
   )
 }
 
+export type CheckboxProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> & {
+  /**
+   * The accessible name. A row checkbox names the row it selects
+   * ("Select Smerfy S01E01"), so the visible card needs no extra label text.
+   */
+  label: string
+  /**
+   * The partial-selection state. `indeterminate` is not an HTML attribute: it
+   * is a live DOM property assistive tech exposes as "mixed", so it is set on
+   * the element in an effect rather than faked in markup (#537).
+   */
+  indeterminate?: boolean
+}
+
+/** A labelled checkbox with the native indeterminate state. */
+export function Checkbox({ label, indeterminate = false, className, ...props }: CheckboxProps) {
+  const ref = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate
+  }, [indeterminate])
+  return (
+    <label className={cn('inline-flex items-center', className)}>
+      <input
+        {...props}
+        ref={ref}
+        type="checkbox"
+        aria-label={label}
+        className="h-4 w-4 shrink-0 accent-accent-500"
+      />
+    </label>
+  )
+}
+
 /**
  * Small "i" button with a hover/focus popover. Fixed positioning keeps the
  * tooltip out of the document flow (no layout shift) and clamped inside the

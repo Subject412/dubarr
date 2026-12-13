@@ -212,6 +212,11 @@ type MuxFetchOptions = {
   onHint?: (body: HintRequestBody) => { status?: number; body: unknown }
   /** The cancel answer; a 409 is how a competing tab's move surfaces here. */
   onCancel?: () => { status?: number; body: unknown }
+  /**
+   * The bulk answer; the function sees the path and ids so a test can pin
+   * per-row outcomes. Absent, every id is applied.
+   */
+  onBulk?: (path: string, ids: number[]) => { status?: number; body: unknown }
   /** The preview answer; absent means the bench route was not reached. */
   onPreview?: () => { status?: number; body: unknown }
   /** Rejects the queue read, so the page never learns the waiting rows. */
@@ -272,6 +277,18 @@ function muxFetch(options: MuxFetchOptions = {}) {
       putBodies.push(body.settings)
       calls.push(`PUT ${url}`)
       return jsonResponse({ settings: body.settings })
+    }
+    if (url.includes('/api/sync/jobs/bulk/') && isMethod(init, 'POST')) {
+      calls.push(`POST ${url}`)
+      const body = init?.body ? (JSON.parse(String(init.body)) as { ids: number[] }) : { ids: [] }
+      postBodies.push({ url, body })
+      if (options.onBulk) {
+        const answer = options.onBulk(new URL(url, 'http://localhost').pathname, body.ids)
+        return jsonResponse(answer.body, answer.status ?? 200)
+      }
+      return jsonResponse({
+        results: body.ids.map((id) => ({ id, outcome: 'applied' })),
+      })
     }
     if (url.includes('/api/sync/jobs/') && isMethod(init, 'POST')) {
       calls.push(`POST ${url}`)
@@ -1718,6 +1735,70 @@ describe('Mux Queue filters (#543)', () => {
           .getAllByTestId(/^mux-row-/)
           .map((row) => row.getAttribute('data-testid')),
       ).toEqual(['mux-row-52', 'mux-row-53', 'mux-row-51', 'mux-row-50']),
+    )
+  })
+})
+
+describe('Mux Queue selection and bulk actions', () => {
+  it('mux bulk start skips a manual row and marks the rest requested', async () => {
+    // A manual ready row the server still reports as startable: the page sends
+    // it and reports the server's skip rather than silently dropping it.
+    const manualStartable = queueItem({
+      id: 15,
+      state: 'ready_for_review',
+      manual: true,
+      can_start: true,
+    })
+    const { fetchMock, postBodies } = muxFetch({
+      items: [readyItem, manualStartable],
+      onBulk: (_path, ids) => ({
+        body: {
+          results: ids.map((id) =>
+            id === 15
+              ? {
+                  id,
+                  outcome: 'skipped',
+                  reason: 'this is a manual job: Publish it from the Studio instead',
+                }
+              : { id, outcome: 'applied', status: 'ready_for_review' },
+          ),
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<MuxQueuePage />, { route: '/mux' })
+
+    await screen.findByTestId('mux-row-7')
+    await user.click(screen.getByTestId('queue-select-all'))
+    await user.click(screen.getByTestId('bulk-action-start'))
+
+    const posts = postBodies.filter((entry) => entry.url.includes('/api/sync/jobs/bulk/mux'))
+    expect(posts).toHaveLength(1)
+    expect(posts[0].body).toEqual({ ids: [7, 15] })
+
+    // One outcome per row, the manual refusal carrying the server's sentence.
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
+        'Start: 1 applied, 1 skipped, 0 failed.',
+      ),
+    )
+    expect(screen.getByTestId('bulk-result-15')).toHaveTextContent(
+      'this is a manual job: Publish it from the Studio instead',
+    )
+
+    // The applied row reads Requested at once (optimistic), and its id left the
+    // selection; the skipped manual row stayed selected.
+    expect(
+      within(screen.getByTestId('mux-row-7')).getByRole('button', { name: 'Requested' }),
+    ).toBeDisabled()
+    expect(
+      within(screen.getByTestId('mux-row-15')).getByRole('link', {
+        name: 'Publish in Sync Studio',
+      }),
+    ).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('1 selected job'),
     )
   })
 })

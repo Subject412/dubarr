@@ -955,6 +955,84 @@ func TestParseKeepsAnExplicitS20E21(t *testing.T) {
 	}
 }
 
+// TestParseKeepsExplicitS20E21BesideABareYear pins the combined case: the
+// release name names the episode and its year (`Show.S20E21.2021.1080p`). The
+// bare-2021 clause alone would drop the pair and send a real episode to
+// needs_match; the explicit coordinate token proves the numbers are the
+// episode, so they are kept.
+func TestParseKeepsExplicitS20E21BesideABareYear(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Show",
+			SeasonNumbers:  []int{20},
+			EpisodeNumbers: []int{21},
+			ReleaseType:    "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	res, err := c.Parse(ctx, "Show.S20E21.2021.1080p")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !slices.Equal(res.SeasonNumbers, []int{20}) || !slices.Equal(res.EpisodeNumbers, []int{21}) {
+		t.Errorf("coordinates = %v/%v, want [20]/[21]: the explicit coordinate keeps them", res.SeasonNumbers, res.EpisodeNumbers)
+	}
+	if res.SeasonNumber != 20 || res.EpisodeNumber != 21 {
+		t.Errorf("singular coordinates = S%dE%d, want S20E21", res.SeasonNumber, res.EpisodeNumber)
+	}
+	if res.UnusableCoordinates {
+		t.Error("UnusableCoordinates = true, want false: the release names a real episode")
+	}
+}
+
+// TestParseDropsAYearBesideAnUnrelatedCoordinateToken pins the clauses of the
+// explicit-token guard. A token for a different pair (`S20E22`), an embedded
+// token (`XS20E21`) and a token that runs on into a letter (`S20E21X`) are not
+// evidence for S20E21, so the 2021 pair is still the year the instance split,
+// and the identity stays unusable.
+func TestParseDropsAYearBesideAnUnrelatedCoordinateToken(t *testing.T) {
+	ctx := context.Background()
+	srv := arrmock.New(arrmock.Sonarr, "", arrmock.Fixtures{
+		Parse: arrmock.ParseResponse{
+			SeriesTitle:    "Show",
+			SeasonNumbers:  []int{20},
+			EpisodeNumbers: []int{21},
+			ReleaseType:    "singleEpisode",
+		},
+	})
+	defer srv.Close()
+
+	c, err := arr.NewSonarrClient(srv.URL, srv.APIKey(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewSonarrClient: %v", err)
+	}
+	for _, title := range []string{
+		"Show.S20E22.2021.1080p",
+		"Show.XS20E21.2021.1080p",
+		"Show.S20E21X.2021.1080p",
+	} {
+		t.Run(title, func(t *testing.T) {
+			res, err := c.Parse(ctx, title)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if res.SeasonNumbers != nil || res.EpisodeNumbers != nil {
+				t.Errorf("coordinates = %v/%v, want none: the token is not evidence for S20E21",
+					res.SeasonNumbers, res.EpisodeNumbers)
+			}
+			if !res.UnusableCoordinates {
+				t.Error("UnusableCoordinates = false, want true: the year was split into S20E21")
+			}
+		})
+	}
+}
+
 // TestParseStripsKnownReleaseGroupPrefixes pins the closed prefix list and its
 // two guards: a name is stripped once, case-insensitively, only when something
 // remains, and an unknown prefix or a real hyphenated title is untouched.

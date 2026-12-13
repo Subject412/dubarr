@@ -183,8 +183,11 @@ type Service struct {
 //	GET  /api/sync/queue             the Mux Queue: live jobs plus undismissed failed
 //	POST /api/sync/queue/start-gate  stamp the waiting rows' approval posture (200)
 //	POST /api/sync/jobs/{id}/mux     request the mux of a parked job (202)
+//	POST /api/sync/jobs/bulk/mux     start an id set, one outcome per row
 //	POST /api/sync/jobs/{id}/publish request the mux of a manual parked job (202)
 //	POST /api/sync/jobs/{id}/dismiss acknowledge a failed job (200)
+//	POST /api/sync/jobs/bulk/dismiss acknowledge an id set of failed jobs
+//	POST /api/sync/jobs/bulk/cancel  cancel an id set of cancellable jobs
 //	POST /api/sync/jobs/{id}/hint    record a hint and queue the review job (202)
 //	GET  /api/sync/jobs/{id}/hints   a job's hint history, newest first
 //	POST /api/sync/jobs/{id}/cancel  cancel a queued, held or needs-review job (200)
@@ -220,6 +223,11 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("GET /api/sync/queue", admin(svc.handleQueue))
 	mux.Handle("POST /api/sync/queue/start-gate", admin(svc.handleSetStartGate))
 	mux.Handle("POST /api/sync/jobs/{id}/mux", admin(svc.handleRequestMux))
+	// The literal /bulk/... segment takes precedence over {id}: ServeMux
+	// prefers the more specific pattern, so "bulk" is never read as an id.
+	mux.Handle("POST /api/sync/jobs/bulk/mux", admin(svc.handleBulkRequestMux))
+	mux.Handle("POST /api/sync/jobs/bulk/dismiss", admin(svc.handleBulkDismiss))
+	mux.Handle("POST /api/sync/jobs/bulk/cancel", admin(svc.handleBulkCancel))
 	mux.Handle("POST /api/sync/jobs/{id}/publish", admin(svc.handlePublish))
 	mux.Handle("POST /api/sync/jobs/{id}/dismiss", admin(svc.handleDismiss))
 	mux.Handle("POST /api/sync/jobs/{id}/hint", admin(svc.handleHint))
@@ -877,34 +885,43 @@ func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rec, found, err := s.store.SyncJobByID(r.Context(), id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the sync job")
+	if _, err := s.requestMuxOne(r.Context(), id); err != nil {
+		writeSyncJobRefusal(w, err, "could not request the mux")
 		return
 	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "requested": true})
+}
+
+// requestMuxOne records one job's durable start request. It is the body of
+// handleRequestMux after the store and worker checks, so the single route and
+// the bulk loop report the same refusal sentence. A manual (Studio) ready row
+// muxes only through Publish; a non-startable status is a 409. It returns the
+// row's status (the marker does not move it) for the bulk result.
+func (s *Service) requestMuxOne(ctx context.Context, id int64) (store.SyncJobStatus, error) {
+	rec, found, err := s.store.SyncJobByID(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("syncjob: read job %d: %w", id, err)
+	}
 	if !found {
-		writeError(w, http.StatusNotFound, "sync job not found")
-		return
+		return "", syncJobRefusedf(http.StatusNotFound, "sync job not found")
 	}
 	if rec.Status == store.SyncJobReadyForReview && rec.OriginQueueID == 0 {
 		// A manual (Studio) row muxes only through Publish (the queue's
 		// can_start is false for it). Say so instead of setting a marker the
 		// mux gate would refuse.
-		writeError(w, http.StatusConflict, "this is a manual job: Publish it from the Studio instead")
-		return
+		return rec.Status, syncJobRefusedf(http.StatusConflict, "this is a manual job: Publish it from the Studio instead")
 	}
-	if err := s.store.RequestSyncJobMux(r.Context(), id); err != nil {
+	if err := s.store.RequestSyncJobMux(ctx, id); err != nil {
 		switch {
 		case errors.Is(err, store.ErrSyncJobState):
-			writeError(w, http.StatusConflict, "only a queued or ready job can be started")
+			return rec.Status, syncJobRefusedf(http.StatusConflict, "only a queued or ready job can be started")
 		case errors.Is(err, store.ErrSyncJobNotFound):
-			writeError(w, http.StatusNotFound, "sync job not found")
+			return "", syncJobRefusedf(http.StatusNotFound, "sync job not found")
 		default:
-			writeError(w, http.StatusInternalServerError, "could not request the mux")
+			return rec.Status, fmt.Errorf("syncjob: request mux %d: %w", id, err)
 		}
-		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "requested": true})
+	return rec.Status, nil
 }
 
 // handlePublish records the operator's durable Publish request on a manual

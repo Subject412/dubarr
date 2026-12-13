@@ -2321,6 +2321,8 @@ export type IdentifyQueueOptions = {
   title?: string
   /** The arr library the operator picked after a 409 ambiguous_kind. */
   kind?: string
+  /** Aborts the lookup when the caller closes its surface (#537). */
+  signal?: AbortSignal
 }
 
 export const api = {
@@ -2748,6 +2750,7 @@ export const api = {
     return request<QueueIdentifyResponse>(`/api/queue/${id}/identify`, {
       method: 'POST',
       body: Object.keys(body).length === 0 ? undefined : JSON.stringify(body),
+      signal: opts.signal,
     })
   },
   /** Persists the operator's pick; the server reports the resulting match state. */

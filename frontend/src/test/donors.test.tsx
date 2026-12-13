@@ -896,21 +896,6 @@ type DonorsFetchOptions = {
   }
   /** The bulk reject/requeue/dismiss answer; absent, every id is applied. */
   bulkIds?: (path: string, ids: number[]) => { body: unknown; status?: number }
-  /**
-   * The bulk language preview answer; a function sees the request body so a
-   * test can pin each row's verdict and the plan id/hash.
-   */
-  bulkLanguagePreview?: (body: {
-    ids: number[]
-    stream_index: number
-    language: string
-  }) => { body: unknown; status?: number }
-  /** The bulk language apply answer; a 409 models the spent stale plan. */
-  bulkLanguageApply?: (body: {
-    plan_id: string
-    plan_hash: string
-    confirm: boolean
-  }) => { body: unknown; status?: number }
   /** The language vocabulary `GET /api/languages` serves; a status models a failed read. */
   languages?: { body?: unknown; status?: number }
   settings?: Record<string, unknown>
@@ -1091,10 +1076,6 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         stream_index: number
         language: string
       }
-      if (options.bulkLanguagePreview) {
-        const answer = options.bulkLanguagePreview(body)
-        return jsonResponse(answer.body, answer.status ?? 200)
-      }
       return jsonResponse({
         rows: body.ids.map((id) => ({
           id,
@@ -1112,15 +1093,6 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
       })
     }
     if (/\/api\/queue\/bulk\/language\/apply/.test(url)) {
-      const body = JSON.parse(String(init?.body)) as {
-        plan_id: string
-        plan_hash: string
-        confirm: boolean
-      }
-      if (options.bulkLanguageApply) {
-        const answer = options.bulkLanguageApply(body)
-        return jsonResponse(answer.body, answer.status ?? 200)
-      }
       return jsonResponse({
         results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }],
       })
@@ -4622,174 +4594,5 @@ describe('Donor Queue selection and bulk actions', () => {
     )
     // Every applied row left the selection, so the bar is gone.
     await waitFor(() => expect(screen.queryByTestId('bulk-action-bar')).not.toBeInTheDocument())
-  })
-
-  it('previews track 1 as Polish, skips tagged rows and applies the plan', async () => {
-    const frenchFile = {
-      ...readyFile,
-      path: '/watch/French 2026.mkv',
-      filename: 'French 2026.mkv',
-      candidate: {
-        ...readyCandidate,
-        id: 41,
-        library_title: 'French Film',
-        tracks: [{ ...readyCandidate.tracks[0], language: 'fr', language_raw: 'fra' }],
-      },
-    }
-    const fetchMock = donorsFetch({
-      files: [readyFile, untaggedFile, frenchFile],
-      bulkLanguagePreview: (body) => ({
-        body: {
-          rows: [
-            {
-              id: 7,
-              title: 'Minions and Monsters',
-              filename: readyFile.filename,
-              stream_index: 1,
-              current_language: 'pl',
-              language: body.language,
-              apply: false,
-              code: 'already_tagged',
-              detail: 'track 1 is already tagged pl',
-            },
-            {
-              id: 21,
-              title: 'Untagged',
-              filename: untaggedFile.filename,
-              stream_index: 1,
-              current_language: '',
-              language: body.language,
-              apply: true,
-            },
-            {
-              id: 41,
-              title: 'French Film',
-              filename: frenchFile.filename,
-              stream_index: 1,
-              current_language: 'fr',
-              language: body.language,
-              apply: false,
-              code: 'tagged_differently',
-              detail: 'track 1 is tagged fr; a bulk set never overwrites a tag',
-            },
-          ],
-          apply: 1,
-          skip: 2,
-          plan_id: 'bl-1',
-          plan_hash: 'sha256:1',
-        },
-      }),
-      bulkLanguageApply: () => ({
-        body: { results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }] },
-      }),
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
-    renderWithProviders(<DonorsPage />, { route: '/donors' })
-
-    await screen.findByTestId('donor-item-7')
-    await user.click(screen.getByTestId('queue-select-all'))
-    await user.click(screen.getByTestId('bulk-action-language'))
-
-    // The track select is the union of the captured rows, not the page's
-    // current selection.
-    expect(screen.getByLabelText('Track')).toHaveValue('1')
-    expect(screen.getByRole('option', { name: 'Track 1 — 3 of 3 rows' })).toBeInTheDocument()
-
-    await user.click(screen.getByRole('combobox', { name: 'Language for the bulk set' }))
-    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
-    await user.click(screen.getByRole('button', { name: 'Preview' }))
-
-    const previews = calls(fetchMock, '/api/queue/bulk/language/preview', 'POST')
-    expect(previews).toHaveLength(1)
-    expect(JSON.parse(String(previews[0][1]?.body))).toEqual({
-      ids: [7, 21, 41],
-      stream_index: 1,
-      language: 'pl',
-    })
-
-    // One row per captured donor, with the server's own skip sentence.
-    expect(screen.getByTestId('bulk-language-row-7')).toHaveTextContent(
-      'Skipped — track 1 is already tagged pl',
-    )
-    expect(screen.getByTestId('bulk-language-row-41')).toHaveTextContent(
-      'Skipped — track 1 is tagged fr; a bulk set never overwrites a tag',
-    )
-    expect(screen.getByTestId('bulk-language-row-21')).toHaveTextContent('Will apply')
-    expect(screen.getByTestId('bulk-language-summary')).toHaveTextContent('1 will apply, 2 skipped')
-
-    await user.click(screen.getByRole('button', { name: 'Apply plan' }))
-    expect(
-      screen.getByRole('heading', { name: 'Set track 1 to Polish on 1 donor?' }),
-    ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Set language' }))
-
-    const applies = calls(fetchMock, '/api/queue/bulk/language/apply', 'POST')
-    expect(applies).toHaveLength(1)
-    expect(JSON.parse(String(applies[0][1]?.body))).toEqual({
-      plan_id: 'bl-1',
-      plan_hash: 'sha256:1',
-      confirm: true,
-    })
-
-    // The dialog closes; the page's result panel keeps the per-row outcome.
-    await waitFor(() =>
-      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
-        'Set language: 1 applied, 0 skipped, 0 failed.',
-      ),
-    )
-    expect(screen.queryByRole('heading', { name: /Set track 1 to Polish/ })).not.toBeInTheDocument()
-  })
-
-  it('a stale language plan re-previews instead of writing', async () => {
-    const fetchMock = donorsFetch({
-      files: [untaggedFile],
-      bulkLanguagePreview: (body) => ({
-        body: {
-          rows: [
-            {
-              id: 21,
-              title: 'Untagged',
-              filename: untaggedFile.filename,
-              stream_index: 1,
-              current_language: '',
-              language: body.language,
-              apply: true,
-            },
-          ],
-          apply: 1,
-          skip: 0,
-          plan_id: 'bl-stale',
-          plan_hash: 'sha256:stale',
-        },
-      }),
-      bulkLanguageApply: () => ({
-        body: { error: 'the queue changed since the preview; preview again', code: 'stale_plan' },
-        status: 409,
-      }),
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
-    renderWithProviders(<DonorsPage />, { route: '/donors' })
-
-    await screen.findByTestId('donor-item-21')
-    await user.click(screen.getByTestId('queue-select-all'))
-    await user.click(screen.getByTestId('bulk-action-language'))
-    await user.click(screen.getByRole('combobox', { name: 'Language for the bulk set' }))
-    await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
-    await user.click(screen.getByRole('button', { name: 'Preview' }))
-    await screen.findByTestId('bulk-language-row-21')
-
-    await user.click(screen.getByRole('button', { name: 'Apply plan' }))
-    await user.click(screen.getByRole('button', { name: 'Set language' }))
-
-    // The server's sentence is shown and the plan is probed again; no result
-    // panel appears because nothing was written.
-    await waitFor(() =>
-      expect(calls(fetchMock, '/api/queue/bulk/language/preview', 'POST')).toHaveLength(2),
-    )
-    expect(screen.getByText(/the queue changed since the preview; preview again/)).toBeInTheDocument()
-    expect(screen.queryByTestId('bulk-result-panel')).not.toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: /Set track 1 to Polish/ })).not.toBeInTheDocument()
   })
 })

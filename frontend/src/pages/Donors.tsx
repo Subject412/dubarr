@@ -416,16 +416,16 @@ function mapFromAssignments(
 }
 
 /**
- * The effective language map for one row (#537): the operator's local picks
- * shadow the persisted bulk intent for the whole row, so clearing one persisted
- * track does not resurrect it on the next render, and a persisted assignment is
- * explicit (it confirms an untagged track on approval).
+ * The effective language map for one row (#537): the persisted bulk intent is
+ * the base and the operator's local picks override it stream by stream. A
+ * cleared local pick falls back to the persisted assignment, so an assignment
+ * the server recorded stays explicit (and confirmed) until it is replaced.
  */
 function effectiveAssignments(
   candidate: WatchFileCandidate,
   local: Record<number, string> | undefined,
 ): Record<number, string> {
-  return local ?? mapFromAssignments(candidate.language_assignments)
+  return { ...mapFromAssignments(candidate.language_assignments), ...local }
 }
 
 /**
@@ -482,6 +482,7 @@ function EmptyPolicyHint({
 function TrackLanguageCell({
   track,
   assignment,
+  persistedAssignment,
   onAssign,
   allowedCodes,
   policyConfigured,
@@ -489,6 +490,8 @@ function TrackLanguageCell({
 }: {
   track: WatchFileTrack
   assignment?: string
+  /** The server's persisted assignment for this stream, when it has one. */
+  persistedAssignment?: string
   onAssign: (streamIndex: number, language: string) => void
   /** The codes the donor policy admits; undefined leaves the vocabulary whole. */
   allowedCodes?: string[]
@@ -503,6 +506,14 @@ function TrackLanguageCell({
   const editable = !fileTagged(track) || assignment !== undefined || invalidLanguage !== undefined
   const rawValue = assignment ?? track.language
   const value = canonicalLanguage(rawValue, vocabulary) || rawValue
+  // The listing already merges a persisted assignment into `track.language`,
+  // so clearing a value that only comes from the server changes nothing. Only
+  // offer Clear when there is no persisted assignment to fall back to, or the
+  // current pick differs from it.
+  const persistedValue = persistedAssignment
+    ? canonicalLanguage(persistedAssignment, vocabulary) || persistedAssignment
+    : ''
+  const clearable = persistedAssignment === undefined || value !== persistedValue
   const errorId = `track-language-error-${track.stream_index}`
   const invalidCode = invalidLanguage
     ? canonicalLanguage(invalidLanguage, vocabulary) || invalidLanguage
@@ -570,7 +581,7 @@ function TrackLanguageCell({
         onChange={(language) => onAssign(track.stream_index, language)}
         ariaLabel={`Language for track ${track.stream_index}`}
         placeholder="Search languages"
-        allowClear
+        allowClear={clearable}
         allowedCodes={allowedCodes}
         invalid={invalidLanguage !== undefined}
         aria-describedby={invalidLanguage ? errorId : undefined}
@@ -612,6 +623,7 @@ function TrackTable({
   tracks,
   selected,
   assignments,
+  persistedAssignments,
   onToggle,
   onAssign,
   onUpgrade,
@@ -624,6 +636,8 @@ function TrackTable({
   tracks: WatchFileTrack[]
   selected: number[]
   assignments: Record<number, string>
+  /** The server's own assignments, so Clear never claims to undo one. */
+  persistedAssignments: Record<number, string>
   onToggle: (track: WatchFileTrack) => void
   onAssign: (streamIndex: number, language: string) => void
   /** Offered only for a vault-held track on a row that can still be replaced. */
@@ -674,6 +688,7 @@ function TrackTable({
                     <TrackLanguageCell
                       track={track}
                       assignment={assignments[track.stream_index]}
+                      persistedAssignment={persistedAssignments[track.stream_index]}
                       onAssign={onAssign}
                       allowedCodes={allowedCodes}
                       policyConfigured={policyConfigured}
@@ -967,6 +982,7 @@ function DonorRow({
   const candidate = file.candidate
   const episode = candidate ? episodeLabel(candidate) : null
   const tracks = candidate?.tracks ?? []
+  const persistedAssignments = mapFromAssignments(candidate?.language_assignments)
   const vocabulary = useLanguages().data?.languages ?? []
   const currentWantedKey = wantedKey(tracks)
   // The selection starts from the server's wanted tracks and is re-seeded from
@@ -1570,6 +1586,7 @@ function DonorRow({
             tracks={tracks}
             selected={selected}
             assignments={assignments}
+            persistedAssignments={persistedAssignments}
             onToggle={toggleTrack}
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}
@@ -1869,6 +1886,7 @@ function DonorRow({
                     key={track.stream_index}
                     track={track}
                     assignment={assignments[track.stream_index]}
+                    persistedAssignment={persistedAssignments[track.stream_index]}
                     onAssign={onAssign}
                     allowedCodes={allowedCodes}
                     policyConfigured={policyConfigured}
@@ -2404,21 +2422,21 @@ function DonorsPageContent() {
     // Naming or clearing a language ends the preview before the debounced
     // refetch can re-render the row; a refetch never resumes playback.
     preview.stop()
-    // The persisted bulk intent is the base of the first local edit: copying it
-    // into the local map makes the local picks the whole row's answer, so
-    // clearing one persisted track shadows it instead of resurrecting it. The
-    // listing read is the authority; a row that left has no base.
-    const persistedBase = (() => {
-      const row = items.find((item) => item.candidate?.id === queueId)?.candidate
-      return row ? mapFromAssignments(row.language_assignments) : {}
-    })()
+    // Only the operator's override lives here: the persisted assignment is
+    // merged in at render time, so clearing a local pick falls back to it.
     setAssignments((current) => {
-      const row = { ...(current[queueId] ?? persistedBase) }
-      // Clearing is the way back to the track's own tag: deleting the key makes
-      // the payload omit `?assign` for the stream instead of sending an empty
-      // language the server would read as an unresolvable pick.
+      const row = { ...(current[queueId] ?? {}) }
+      // Clearing is the way back to the track's own tag or persisted value:
+      // deleting the key makes the payload omit `?assign` for the stream
+      // instead of sending an empty language the server would read as an
+      // unresolvable pick.
       if (language === '') delete row[streamIndex]
       else row[streamIndex] = language
+      if (Object.keys(row).length === 0) {
+        const next = { ...current }
+        delete next[queueId]
+        return next
+      }
       return { ...current, [queueId]: row }
     })
   }
@@ -2587,8 +2605,24 @@ function DonorsPageContent() {
           open
           files={bulkLanguage.files}
           onClose={() => setBulkLanguage(null)}
-          onApplied={(results, titles) => {
-            selection.clearFiltered(appliedIds(results))
+          onApplied={(results, titles, streamIndex) => {
+            const applied = appliedIds(results)
+            selection.clearFiltered(applied)
+            // The new persisted assignment replaces any older local pick for
+            // that stream; without this the local override would keep winning
+            // over the listing's fresh value.
+            setAssignments((current) => {
+              const next = { ...current }
+              for (const id of applied) {
+                const row = current[id]
+                if (!row || !(streamIndex in row)) continue
+                const rest = { ...row }
+                delete rest[streamIndex]
+                if (Object.keys(rest).length === 0) delete next[id]
+                else next[id] = rest
+              }
+              return next
+            })
             setBulkResult({ action: 'Set language', titles, results })
           }}
         />

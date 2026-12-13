@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { DonorsPage } from '../pages/Donors'
@@ -78,6 +78,26 @@ const file = (candidateValue: ReturnType<typeof candidate>) => ({
 })
 
 const untaggedFile = file(candidate(21))
+/**
+ * The same row after the server recorded the bulk assignment: the persisted
+ * code is explicit, so the listing merges it into the track as well.
+ */
+const persistedFile = file(
+  candidate(21, {
+    state: 'ready',
+    state_reason: '1 of 1 donor track is wanted.',
+    tracks: [
+      track({
+        language: 'pl',
+        language_raw: 'pol',
+        wanted: true,
+        mux: true,
+        reason: 'wanted_vault_only',
+      }),
+    ],
+    language_assignments: [{ stream_index: 1, language: 'pl' }],
+  }),
+)
 /** A track that already carries its tag: the plan must never write it. */
 const taggedFile = file(
   candidate(7, {
@@ -106,9 +126,14 @@ type PreviewAnswer = { body: unknown; status?: number }
  */
 function languageFetch(options: {
   files: unknown[]
+  /** The listing served after a successful apply, so the new persisted value shows. */
+  filesAfterApply?: unknown[]
   preview: (body: { ids: number[]; stream_index: number; language: string }) => PreviewAnswer
   apply?: (body: { plan_id: string; plan_hash: string; confirm: boolean }) => PreviewAnswer
 }) {
+  // A successful apply changes the row, exactly as the server recording the
+  // assignment does; a stale-plan refusal does not.
+  let applied = false
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.includes('/api/watch/files') && isMethod(init, 'GET')) {
@@ -117,7 +142,7 @@ function languageFetch(options: {
         configured: true,
         scan_error: '',
         policy_error: '',
-        items: options.files,
+        items: applied && options.filesAfterApply ? options.filesAfterApply : options.files,
       })
     }
     if (url.includes('/api/languages')) return jsonResponse(LANGUAGE_VOCABULARY)
@@ -140,6 +165,7 @@ function languageFetch(options: {
       const answer = options.apply?.(body) ?? {
         body: { results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }] },
       }
+      if ((answer.status ?? 200) < 300) applied = true
       return jsonResponse(answer.body, answer.status ?? 200)
     }
     return jsonResponse({ error: 'unexpected' }, 404)
@@ -325,5 +351,103 @@ describe('bulk language dialog', () => {
       screen.queryByRole('heading', { name: /Set track 1 to Polish/ }),
     ).not.toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Set a donor language' })).toBeInTheDocument()
+  })
+
+  it('offers Clear only when a local pick differs from the persisted assignment', async () => {
+    const fetchMock = languageFetch({
+      files: [persistedFile],
+      preview: () => ({ body: {} }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+
+    // The value comes from the server's own assignment: Clear would change
+    // nothing and the next approval would lose its confirmation.
+    await user.click(input)
+    expect(screen.queryByRole('option', { name: 'Any language' })).not.toBeInTheDocument()
+    await user.keyboard('{Escape}')
+
+    // A local override is clearable, and clearing returns to the persisted one.
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'French (fra)' }))
+    await waitFor(() => expect(input).toHaveValue('French (fra)'))
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'Any language' }))
+    await waitFor(() => expect(input).toHaveValue('Polish (pol)'))
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/21/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: true }],
+      })
+    })
+  })
+
+  it('lets a bulk apply replace an older local pick for the applied row', async () => {
+    const fetchMock = languageFetch({
+      files: [untaggedFile],
+      filesAfterApply: [persistedFile],
+      preview: (body) => ({
+        body: {
+          rows: [
+            {
+              id: 21,
+              title: 'Donor 21',
+              filename: untaggedFile.filename,
+              stream_index: body.stream_index,
+              current_language: '',
+              language: body.language,
+              apply: true,
+            },
+          ],
+          apply: 1,
+          skip: 0,
+          plan_id: 'bl-local',
+          plan_hash: 'sha256:local',
+        },
+      }),
+      apply: () => ({
+        body: { results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }] },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    const input = within(row).getByLabelText('Language for track 1')
+    await user.click(input)
+    await user.click(await screen.findByRole('option', { name: 'French (fra)' }))
+    await waitFor(() => expect(input).toHaveValue('French (fra)'))
+
+    await openPlan(user, fetchMock, 21)
+    await user.click(screen.getByRole('button', { name: 'Apply plan' }))
+    await user.click(screen.getByRole('button', { name: 'Set language' }))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
+        'Set language: 1 applied, 0 skipped, 0 failed.',
+      ),
+    )
+    // The local French pick must not outlive the persisted Polish assignment.
+    await waitFor(() =>
+      expect(within(row).getByLabelText('Language for track 1')).toHaveValue('Polish (pol)'),
+    )
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/21/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: true }],
+      })
+    })
   })
 })

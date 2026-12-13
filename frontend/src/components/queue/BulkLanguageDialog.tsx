@@ -23,9 +23,14 @@ export type BulkLanguageDialogProps = {
   /**
    * Hands the apply envelope to the page's result panel. The titles are
    * snapshotted from the preview, because the next listing may have moved the
-   * rows on.
+   * rows on. `streamIndex` names the written track so the page can retire the
+   * local picks the new persisted assignment replaces.
    */
-  onApplied: (results: BulkRowResult[], titles: Record<number, string>) => void
+  onApplied: (
+    results: BulkRowResult[],
+    titles: Record<number, string>,
+    streamIndex: number,
+  ) => void
   returnFocusRef?: RefObject<HTMLElement | null>
 }
 
@@ -158,11 +163,12 @@ export function BulkLanguageDialog({
   const submitApply = () => {
     if (!applicable || streamIndex === null || language === '') return
     setConfirming(false)
+    const appliedStream = streamIndex
     apply.mutate(
       { planId: planId as string, planHash: planHash as string },
       {
         onSuccess: (data) => {
-          onApplied(data.results, titles)
+          onApplied(data.results, titles, appliedStream)
           onClose()
         },
         onError: (error) => {

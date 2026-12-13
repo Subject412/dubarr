@@ -633,6 +633,12 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// errReadSyncJob marks a failed job read before any write. The cancel route
+// answers it with the read sentence rather than its write fallback, and it is
+// deliberately not a skip type: a read fault is an unexpected error, so the
+// bulk loop still reports the row as failed rather than skipped.
+var errReadSyncJob = errors.New("could not read the sync job")
+
 // cancelOne withdraws one job: the precheck asks CanTransitionSyncJob and the
 // store's guarded write stays the authority, so a row that moves underneath us
 // is refused too. A successful cancel drops the job's disposable preview
@@ -642,7 +648,7 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 func (s *Service) cancelOne(ctx context.Context, id int64) (store.SyncJobStatus, error) {
 	rec, found, err := s.store.SyncJobByID(ctx, id)
 	if err != nil {
-		return "", fmt.Errorf("syncjob: read job %d: %w", id, err)
+		return "", fmt.Errorf("%w: syncjob: read job %d: %w", errReadSyncJob, id, err)
 	}
 	if !found {
 		return "", syncJobRefusedf(http.StatusNotFound, "sync job not found")

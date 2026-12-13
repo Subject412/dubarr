@@ -275,6 +275,12 @@ var (
 	errApproveNotFound = errors.New("approval target not found")
 )
 
+// errReadQueueItem marks a failed row read before any write. The single-row
+// routes answer it with the read sentence rather than their write fallback,
+// and it is deliberately not a skip type: a read fault is an unexpected error,
+// so the bulk loop still reports the row as failed rather than skipped.
+var errReadQueueItem = errors.New("could not read the queue item")
+
 // approveRefusal pairs a typed sentinel with the operator-facing sentence. Using
 // one error instead of a bare fmt.Errorf keeps the message out of the HTTP
 // status decision and out of the log: callers classify with errors.Is.
@@ -375,7 +381,7 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 func (s *Service) approveOne(ctx context.Context, id int64, req approveRequest) (store.ImportStatus, error) {
 	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
-		return "", fmt.Errorf("queue: read import candidate %d: %w", id, err)
+		return "", fmt.Errorf("%w: queue: read import candidate %d: %w", errReadQueueItem, id, err)
 	}
 	if !found {
 		return "", store.ErrImportCandidateNotFound
@@ -783,6 +789,10 @@ func writeApproveError(w http.ResponseWriter, err error) {
 		writeError(w, status, message)
 		return
 	}
+	if errors.Is(err, errReadQueueItem) {
+		writeError(w, http.StatusInternalServerError, errReadQueueItem.Error())
+		return
+	}
 	writeQueueMutationError(w, err, "could not update the queue item")
 }
 
@@ -1011,7 +1021,7 @@ func importRefusedf(status int, format string, args ...any) error {
 func (s *Service) requeueOne(ctx context.Context, id int64) (store.ImportStatus, error) {
 	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
 	if err != nil {
-		return "", fmt.Errorf("queue: read import candidate %d: %w", id, err)
+		return "", fmt.Errorf("%w: queue: read import candidate %d: %w", errReadQueueItem, id, err)
 	}
 	if !found {
 		return "", store.ErrImportCandidateNotFound
@@ -1066,6 +1076,10 @@ func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 	}
 	status, err := s.requeueOne(r.Context(), id)
 	if err != nil {
+		if errors.Is(err, errReadQueueItem) {
+			writeError(w, http.StatusInternalServerError, errReadQueueItem.Error())
+			return
+		}
 		var refusal *importRefusal
 		if errors.As(err, &refusal) {
 			writeError(w, refusal.status, refusal.message)

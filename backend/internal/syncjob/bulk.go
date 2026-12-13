@@ -59,6 +59,10 @@ func syncJobRefusedf(status int, format string, args ...any) error {
 // writeSyncJobRefusal answers a typed refusal with its own status and sentence;
 // every other error is the action's generic 500.
 func writeSyncJobRefusal(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, errReadSyncJob) {
+		writeError(w, http.StatusInternalServerError, errReadSyncJob.Error())
+		return
+	}
 	var refusal *syncJobRefusal
 	if errors.As(err, &refusal) {
 		writeError(w, refusal.status, refusal.message)

@@ -829,6 +829,28 @@ func TestCancelRouteDismissesReview(t *testing.T) {
 	}
 }
 
+// TestCancelRouteKeepsReadSentence: extracting cancelOne must answer a failed
+// job read with the read sentence, not the cancel write fallback.
+func TestCancelRouteKeepsReadSentence(t *testing.T) {
+	h := newHintHarness(t)
+	id := h.newJob(store.SyncJobQueued)
+	if _, err := h.f.db.DB.Exec(`ALTER TABLE sync_mux_jobs RENAME TO sync_mux_jobs_unreadable`); err != nil {
+		t.Fatalf("hide sync_mux_jobs: %v", err)
+	}
+
+	rec := h.cancel(id)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("cancel read failure = %d %s, want 500", rec.Code, rec.Body)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode cancel error: %v", err)
+	}
+	if body["error"] != "could not read the sync job" {
+		t.Errorf("cancel read failure message = %q, want the read sentence", body["error"])
+	}
+}
+
 // TestCancelRouteWithdrawsCancellableJobs is the route's status matrix: the
 // three sources the transition table declares for cancelled are withdrawn with
 // a 200 and the row read back, every other status is a 409 that names the

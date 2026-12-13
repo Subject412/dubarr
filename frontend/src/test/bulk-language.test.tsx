@@ -255,8 +255,17 @@ describe('bulk language dialog', () => {
               language: body.language,
               apply: true,
             },
+            {
+              id: 22,
+              title: 'Donor 22',
+              filename: untaggedSecondFile.filename,
+              stream_index: body.stream_index,
+              current_language: '',
+              language: body.language,
+              apply: true,
+            },
           ],
-          apply: 1,
+          apply: 2,
           skip: 1,
           plan_id: 'bl-preview',
           plan_hash: 'sha256:preview',
@@ -286,7 +295,8 @@ describe('bulk language dialog', () => {
       'Skipped — track 1 is already tagged en',
     )
     expect(screen.getByTestId('bulk-language-row-21')).toHaveTextContent('Will apply')
-    expect(screen.getByTestId('bulk-language-summary')).toHaveTextContent('1 will apply, 1 skipped')
+    expect(screen.getByTestId('bulk-language-row-22')).toHaveTextContent('Will apply')
+    expect(screen.getByTestId('bulk-language-summary')).toHaveTextContent('2 will apply, 1 skipped')
   })
 
   it('applies the plan and reports per-row outcomes', async () => {

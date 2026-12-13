@@ -955,7 +955,7 @@ function DonorRow({
   donorLanguages,
 }: {
   file: WatchFile
-  /** The operator's language choices for this row, by stream index. */
+  /** The persisted assignment merged with the operator's local picks, by stream index. */
   assignments: Record<number, string>
   /** The page's own picks for this row, before the server's map is merged in. */
   localAssignments: Record<number, string>

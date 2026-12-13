@@ -957,8 +957,12 @@ func TestWatchFilesReportsMultiEpisodeParked(t *testing.T) {
 	if candidate.State != string(donor.StateMultiEpisodeParked) {
 		t.Fatalf("state = %q, want multi_episode_parked (%s)", candidate.State, candidate.StateReason)
 	}
-	if !strings.Contains(candidate.StateReason, "more than one episode") {
-		t.Errorf("state_reason = %q, want the parked sentence", candidate.StateReason)
+	wantReason := multiEpisodeRefusal([]int{1}, []int{2, 3})
+	if candidate.StateReason != wantReason {
+		t.Errorf("state_reason = %q, want the parked sentence %q", candidate.StateReason, wantReason)
+	}
+	if !strings.Contains(candidate.StateReason, "S01E02E03") {
+		t.Errorf("state_reason = %q, want the claimed numbers", candidate.StateReason)
 	}
 	if donor.State(candidate.State).CanApprove() {
 		t.Error("multi_episode_parked is approvable")
@@ -1325,16 +1329,19 @@ func TestWatchFilesDonorStates(t *testing.T) {
 		// targetAndVaultHaveIt puts both donor languages in the target and the
 		// vault, so no track is wanted.
 		targetAndVaultHaveIt bool
-		// multiEpisode persists multi_episode:true in the identity document, the
-		// way the parse records a season pack or a multi-episode release.
-		multiEpisode  bool
-		wantState     donor.State
-		wantReason    string
-		wantArrStatus string
-		wantApprove   bool
-		wantReject    bool
-		wantProbe     int
-		wantTracks    int
+		// multiEpisode persists multi_episode:true with coordinates in the
+		// identity document, the way the parse records a season pack or a
+		// multi-episode release. multiEpisodeFlagOnly persists the legacy shape
+		// the flag can outlive to: no season and no episode.
+		multiEpisode         bool
+		multiEpisodeFlagOnly bool
+		wantState            donor.State
+		wantReason           string
+		wantArrStatus        string
+		wantApprove          bool
+		wantReject           bool
+		wantProbe            int
+		wantTracks           int
 	}{
 		{
 			name:      "no row",
@@ -1365,7 +1372,7 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			identity: store.ImportIdentity{
 				Outcome: string(donor.IdentityNotInLibrary), Title: "Kraina Lodu", Year: 2013, MediaType: "movie",
 			},
-			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches this release",
+			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches \"Kraina Lodu\" (2013)",
 			wantReject: true,
 		},
 		{
@@ -1377,7 +1384,28 @@ func TestWatchFilesDonorStates(t *testing.T) {
 				Outcome: string(donor.IdentityNotInLibrary), Title: "Nowe Przygody Kubusia Puchatka",
 				Year: 1988, MediaType: "episode", SeasonNumbers: []int{1}, EpisodeNumbers: []int{1},
 			},
-			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches this release",
+			wantState: donor.StateNotInLibrary, wantReason: "No mirrored title matches \"Nowe Przygody Kubusia Puchatka\" (1988)",
+			wantReject: true,
+		},
+		{
+			name: "pending not in the synced library names the nearest held title", status: "pending_approval",
+			identity: store.ImportIdentity{
+				Outcome: string(donor.IdentityNotInLibrary), Title: "Kraina Lodu", Year: 2000, MediaType: "movie",
+				NearestTitle: "Kraina Lodu", NearestYear: 2013,
+			},
+			wantState:  donor.StateNotInLibrary,
+			wantReason: "The library holds \"Kraina Lodu\" (2013), but not at this release's 2000.",
+			wantReject: true,
+		},
+		{
+			name: "pending unmatched with an unusable identity needs a match", status: "pending_approval",
+			// arr named a title but nothing the rungs can use: the parse is what
+			// failed, so the card offers the search and never "add it".
+			identity: store.ImportIdentity{
+				Outcome: string(donor.IdentityUnusable), Title: "encanto", MediaType: "episode",
+			},
+			wantState:  donor.StateNeedsMatch,
+			wantReason: "The filename could not be read as a title",
 			wantReject: true,
 		},
 		{
@@ -1419,8 +1447,14 @@ func TestWatchFilesDonorStates(t *testing.T) {
 		{
 			name: "matched multi-episode donor parks", status: "pending_approval",
 			matched: true, libraryType: "episode", multiEpisode: true,
-			wantState: donor.StateMultiEpisodeParked, wantReason: "more than one episode",
+			wantState: donor.StateMultiEpisodeParked, wantReason: "S01E01E02",
 			wantReject: true,
+		},
+		{
+			name: "multi flag without coordinates does not park", status: "pending_approval",
+			matched: true, libraryType: "episode", multiEpisodeFlagOnly: true,
+			wantState: donor.StateReady, wantReason: "donor tracks",
+			wantApprove: true, wantReject: true, wantProbe: 1, wantTracks: 2,
 		},
 		{
 			name: "rejected is restorable and spends no probe", status: "ignored", matched: true,
@@ -1499,8 +1533,16 @@ func TestWatchFilesDonorStates(t *testing.T) {
 			if tt.multiEpisode {
 				if _, err := h.db.Exec(
 					`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
-					`{"identity":{"outcome":"exact","media_type":"episode","multi_episode":true}}`, id); err != nil {
+					`{"identity":{"outcome":"exact","media_type":"episode",`+
+						`"season_numbers":[1],"episode_numbers":[1,2],"multi_episode":true}}`, id); err != nil {
 					t.Fatalf("seed multi-episode identity: %v", err)
+				}
+			}
+			if tt.multiEpisodeFlagOnly {
+				if _, err := h.db.Exec(
+					`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
+					`{"identity":{"outcome":"exact","media_type":"episode","multi_episode":true}}`, id); err != nil {
+					t.Fatalf("seed legacy multi flag identity: %v", err)
 				}
 			}
 			if tt.unreadableDonor {
@@ -2025,5 +2067,26 @@ func TestWatchFilesPolicyErrorFallsBack(t *testing.T) {
 	candidate := oneCandidate(t, body)
 	if candidate.State != string(donor.StateReady) {
 		t.Errorf("state = %q, want ready on the shipped defaults (%s)", candidate.State, candidate.StateReason)
+	}
+}
+
+// TestNeedsMatchReasonOffersPickNeverAdd pins the one sentence for needs_match:
+// it names the failed read, offers the library search and a manual pick, and
+// never advises adding the title in Radarr/Sonarr.
+func TestNeedsMatchReasonOffersPickNeverAdd(t *testing.T) {
+	row := store.ImportCandidateSummary{
+		IdentityOutcome: string(donor.IdentityUnusable),
+		ParsedTitle:     "encanto",
+		ParsedMediaType: "episode",
+	}
+	sentence := donorReason(donor.StateNeedsMatch, row, nil, arrAvailability{})
+	if sentence != needsMatchReason {
+		t.Errorf("state_reason = %q, want %q", sentence, needsMatchReason)
+	}
+	if strings.Contains(sentence, "Add it") {
+		t.Errorf("needs_match advises adding the title: %q", sentence)
+	}
+	if !strings.Contains(sentence, "Search the library") {
+		t.Errorf("needs_match does not offer the library search: %q", sentence)
 	}
 }

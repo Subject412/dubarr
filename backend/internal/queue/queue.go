@@ -405,11 +405,49 @@ func (s *Service) probeDonor(ctx context.Context, summary store.ImportCandidateS
 	return media, nil
 }
 
-// multiEpisodeDonorRefusal is the listing's sentence for a multi-episode donor
-// (watch_files.go, donorReason for StateMultiEpisodeParked). Approve and upgrade
-// refuse the same row with the same words, so an operator who matched it by hand
-// reads one rule rather than two.
-const multiEpisodeDonorRefusal = "This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it."
+// multiEpisodeRefusal is the one sentence for a multi-episode donor: the
+// listing's reason (watch_files.go, donorReason for StateMultiEpisodeParked),
+// approve's 409 and the upgrade preview's 409 all call it, so an operator who
+// matched the row by hand reads one rule rather than three. It names the
+// numbers the parse claims — only a parse that carries them can be parked, so
+// the empty-coordinate fallback is unreachable and only keeps the sentence
+// well-formed.
+func multiEpisodeRefusal(seasons, episodes []int) string {
+	named := claimedCoordinates(seasons, episodes)
+	if named == "" {
+		named = "more than one episode"
+	}
+	return fmt.Sprintf("This donor names %s; it cannot be muxed into one target. Reject it to clear it.", named)
+}
+
+// claimedCoordinates renders the numbers a multi-episode parse claims:
+// S01E01E02 for one season, S01 S02 E01E02 for several (so they are not
+// mistaken for one season), and S02 alone for a season pack. It mirrors the
+// frontend's episodeLabel so the card and the refusal agree.
+func claimedCoordinates(seasons, episodes []int) string {
+	pad := func(n int) string { return fmt.Sprintf("%02d", n) }
+	var episodeText string
+	for _, episode := range episodes {
+		episodeText += "E" + pad(episode)
+	}
+	var seasonText string
+	for i, season := range seasons {
+		if i > 0 {
+			seasonText += " "
+		}
+		seasonText += "S" + pad(season)
+	}
+	switch {
+	case seasonText == "":
+		return episodeText
+	case episodeText == "":
+		return seasonText
+	case len(seasons) == 1:
+		return seasonText + episodeText
+	default:
+		return seasonText + " " + episodeText
+	}
+}
 
 // targetNoAudioRefusal is the one sentence approve, auto-accept and the upgrade
 // preview use for a matched target whose file has no audio track (#516). Such a
@@ -451,9 +489,11 @@ const referenceDubSourceRefusal = "vault track %d is reference-only and cannot b
 func (s *Service) approveTarget(ctx context.Context, summary store.ImportCandidateSummary, req approveRequest, targetTimeout time.Duration) (int64, store.LibraryTarget, error) {
 	// One approval names one target file, so a parse that named several
 	// episodes is refused before any read. This holds even for a row the
-	// operator matched by hand.
-	if summary.ParsedMultiEpisode {
-		return 0, store.LibraryTarget{}, approveConflictf(multiEpisodeDonorRefusal)
+	// operator matched by hand. The flag alone is not enough: a legacy row can
+	// carry it with no numbers, and such a row is not provably multi.
+	if donor.ParksAsMulti(summary.ParsedMultiEpisode, summary.ParsedSeasonNumbers, summary.ParsedEpisodeNumbers) {
+		return 0, store.LibraryTarget{}, approveConflictf("%s", multiEpisodeRefusal(
+			summary.ParsedSeasonNumbers, summary.ParsedEpisodeNumbers))
 	}
 	cacheID := summary.MatchedLibraryCacheID
 	if req.LibraryCacheID != 0 {

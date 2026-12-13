@@ -516,6 +516,55 @@ func (s *Store) ExactLibraryMatches(ctx context.Context, instanceID int64, media
 	return out, nil
 }
 
+// ExactTitleRows is the not-in-library advice read: every cache row whose title
+// normalises to the same title, whatever its year or coordinates. The exact
+// predicate above demands a year (movie) or a coordinate (episode), so it cannot
+// answer "does the mirror hold this title at another year?" — which is exactly
+// what the card must know before it advises adding the title.
+//
+// It is title-only and uncapped: the caller picks the nearest row, and a cap
+// could hide the closest year behind a long tail of same-titled releases. The
+// SQL prefilter and the NormaliseTitle re-check are the same two steps
+// ExactLibraryMatches uses, so the two reads agree about title equality.
+//
+// instanceID narrows to one arr instance when nonzero; mediaType narrows to
+// "movie" or "episode" (both when empty).
+func (s *Store) ExactTitleRows(ctx context.Context, instanceID int64, mediaType, title string) ([]LibraryCandidate, error) {
+	term := strings.TrimSpace(title)
+	if term == "" {
+		return []LibraryCandidate{}, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT `+libraryCandidateColumns+`
+		FROM arr_library_cache
+		WHERE title = ? COLLATE NOCASE
+		  AND (? = '' OR media_type = ?)
+		  AND (? = 0 OR arr_instance_id = ?)
+		  AND `+libraryInstanceEnabledSQL+`
+		ORDER BY id`, term, mediaType, mediaType, instanceID, instanceID)
+	if err != nil {
+		return nil, fmt.Errorf("store: exact title rows: %w", err)
+	}
+	defer rows.Close()
+
+	want := NormaliseTitle(term)
+	out := []LibraryCandidate{}
+	for rows.Next() {
+		item, err := scanLibraryCandidate(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan exact title row: %w", err)
+		}
+		if NormaliseTitle(item.Title) != want {
+			continue
+		}
+		out = append(out, item.LibraryCandidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate exact title rows: %w", err)
+	}
+	return out, nil
+}
+
 // exactIdentity applies the extended exactness predicate to one cache row.
 func exactIdentity(itemType string, itemYear int, seasonNum, episodeNum sql.NullInt64, year, season, episode int) bool {
 	switch itemType {

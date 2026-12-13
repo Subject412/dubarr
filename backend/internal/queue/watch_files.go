@@ -110,7 +110,8 @@ type WatchFileCandidate struct {
 	MatchedBy string `json:"matched_by,omitempty"`
 	// ParsedSeasonNumbers/ParsedEpisodeNumbers/MultiEpisode are the persisted
 	// parse coordinates, so a multi-episode donor can show every number
-	// without a second arr call.
+	// without a second arr call. MultiEpisode is only served true together
+	// with at least one number: the flag alone is a legacy row, not a proof.
 	ParsedSeasonNumbers  []int `json:"parsed_season_numbers,omitempty"`
 	ParsedEpisodeNumbers []int `json:"parsed_episode_numbers,omitempty"`
 	MultiEpisode         bool  `json:"multi_episode,omitempty"`
@@ -465,7 +466,7 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		MatchedBy:            row.MatchedBy,
 		ParsedSeasonNumbers:  row.ParsedSeasonNumbers,
 		ParsedEpisodeNumbers: row.ParsedEpisodeNumbers,
-		MultiEpisode:         row.ParsedMultiEpisode,
+		MultiEpisode:         donor.ParksAsMulti(row.ParsedMultiEpisode, row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers),
 		AutoAccepted:         row.AutoAccepted,
 		TargetLanguages:      view.TargetLanguages,
 		TargetLanguagesKnown: view.TargetLanguagesKnown,
@@ -559,12 +560,13 @@ func projectDonor(row store.ImportCandidateSummary, observation donor.Observatio
 // so a test and the listing project the same row the same way.
 func donorObservationFor(row store.ImportCandidateSummary) donor.Observation {
 	return donor.Observation{
-		HasRow:       true,
-		Status:       store.ImportStatus(row.Status),
-		Matched:      row.Matched,
-		Identity:     donor.IdentityOutcome(row.IdentityOutcome),
-		MultiEpisode: row.ParsedMultiEpisode,
-		TargetExists: row.Matched && isRegularFile(row.TargetPath),
+		HasRow:            true,
+		Status:            store.ImportStatus(row.Status),
+		Matched:           row.Matched,
+		Identity:          donor.IdentityOutcome(row.IdentityOutcome),
+		MultiEpisode:      row.ParsedMultiEpisode,
+		ParsedCoordinates: donor.HasCoordinates(row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers),
+		TargetExists:      row.Matched && isRegularFile(row.TargetPath),
 	}
 }
 
@@ -590,9 +592,11 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 	case donor.StateNothingWanted:
 		return "Nothing to take: " + nothingWantedDetail(decisions) + "."
 	case donor.StateNotInLibrary:
-		return "No mirrored title matches this release. Add it in Radarr/Sonarr and refresh the library, or pick the library item by hand."
+		return notInLibraryReason(row)
+	case donor.StateNeedsMatch:
+		return needsMatchReason
 	case donor.StateMultiEpisodeParked:
-		return multiEpisodeDonorRefusal
+		return multiEpisodeRefusal(row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers)
 	case donor.StateTargetMissing:
 		return "The matched target file is missing; refresh the library."
 	case donor.StateDonorUnreadable:
@@ -612,6 +616,55 @@ func donorReason(state donor.State, row store.ImportCandidateSummary, decisions 
 		// not_identified, and the UI-only not_picked_up a row never reaches.
 		return arr.notIdentifiedReason()
 	}
+}
+
+// needsMatchReason is the one sentence for a row arr named a title for but no
+// usable identity. It never advises adding the title: the parse is what failed,
+// and the release may well be in the mirror under a title this parse could not
+// produce. The way out is the library search and a manual pick.
+const needsMatchReason = "The filename could not be read as a title. Search the library and pick the item by hand."
+
+// notInLibraryReason words the not-in-library state from the persisted parse,
+// never from the raw filename. When the identity carries a nearest mirrored row
+// the sentence names it and never says "add it": the mirror already holds the
+// title (at another year or coordinate), so adding it again is not the fix.
+func notInLibraryReason(row store.ImportCandidateSummary) string {
+	title := strings.TrimSpace(row.ParsedTitle)
+	at := releaseCoordinateLabel(row)
+	if nearest := strings.TrimSpace(row.ParsedNearestTitle); nearest != "" {
+		held := `"` + nearest + `"`
+		if row.ParsedNearestYear > 0 {
+			held += fmt.Sprintf(" (%d)", row.ParsedNearestYear)
+		}
+		return fmt.Sprintf("The library holds %s, but not at this release's %s. Pick the library item by hand.", held, at)
+	}
+	matches := "this release"
+	if title != "" {
+		matches = `"` + title + `"`
+		if row.ParsedYear > 0 {
+			matches += fmt.Sprintf(" (%d)", row.ParsedYear)
+		} else if at != "" {
+			matches += " " + at
+		}
+	}
+	return fmt.Sprintf("No mirrored title matches %s. Add it in Radarr/Sonarr and refresh the library, or pick the library item by hand.", matches)
+}
+
+// releaseCoordinateLabel is how a release's own coordinate reads in a sentence:
+// the year for a movie, SxxExx for an episode. "release" is the fallback for a
+// parse that named neither (a row that only reaches this sentence as an
+// id-only miss).
+func releaseCoordinateLabel(row store.ImportCandidateSummary) string {
+	if row.ParsedMediaType == "episode" {
+		if len(row.ParsedSeasonNumbers) > 0 && len(row.ParsedEpisodeNumbers) > 0 {
+			return fmt.Sprintf("S%02dE%02d", row.ParsedSeasonNumbers[0], row.ParsedEpisodeNumbers[0])
+		}
+		return "release"
+	}
+	if row.ParsedYear > 0 {
+		return fmt.Sprintf("%d", row.ParsedYear)
+	}
+	return "release"
 }
 
 // nothingWantedDetail is the human half of the nothing-wanted sentence: one

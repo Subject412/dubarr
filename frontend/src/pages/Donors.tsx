@@ -50,6 +50,7 @@ const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | '
   not_picked_up: { tone: 'neutral', label: 'Not picked up' },
   not_identified: { tone: 'warning', label: 'Not identified' },
   not_in_library: { tone: 'warning', label: 'Not in library' },
+  needs_match: { tone: 'warning', label: 'Needs a match' },
   multi_episode_parked: { tone: 'warning', label: 'Multi-episode' },
   target_missing: { tone: 'warning', label: 'Target missing' },
   donor_unreadable: { tone: 'danger', label: 'Donor unreadable' },
@@ -117,6 +118,7 @@ function stateHint(state: DonorState): string | null {
 const pendingStates: DonorState[] = [
   'not_identified',
   'not_in_library',
+  'needs_match',
   'multi_episode_parked',
   'target_missing',
   'donor_unreadable',
@@ -128,9 +130,25 @@ function canReject(state: DonorState): boolean {
   return pendingStates.includes(state)
 }
 
-/** Identify and the manual library search are the way out of these two states. */
+/**
+ * The states whose primary Identify button arr can serve. It is not the match
+ * gate: every pending row offers the match path through `canMatch`.
+ */
 function canIdentify(state: DonorState): boolean {
-  return state === 'not_identified' || state === 'not_in_library'
+  return state === 'not_identified' || state === 'not_in_library' || state === 'needs_match'
+}
+
+/**
+ * Whether the row's match can be set or changed by hand (#542). The server
+ * allows a pick on any `pending_approval` row, including one the matcher already
+ * matched exactly: a wrong automatic match is correctable without rejecting the
+ * row. The state gate cannot express that — `ready`, `nothing_wanted` and
+ * `multi_episode_parked` are all pending — so the persisted status decides.
+ * `not_picked_up` has no candidate, and an extracting or terminal row is refused
+ * with a 422, so neither offers the path.
+ */
+function canMatch(candidate: WatchFileCandidate | null): candidate is WatchFileCandidate {
+  return candidate !== null && candidate.status === 'pending_approval'
 }
 
 /**
@@ -671,19 +689,30 @@ function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
   return filename
 }
 
+/**
+ * A multi-episode claim needs at least one number. The flag alone is a legacy
+ * row whose parse named nothing (#541): it is not parked server-side and it is
+ * not advertised as multi here.
+ */
+function claimsMultipleEpisodes(candidate: WatchFileCandidate): boolean {
+  return Boolean(
+    candidate.multi_episode &&
+      ((candidate.parsed_season_numbers?.length ?? 0) > 0 ||
+        (candidate.parsed_episode_numbers?.length ?? 0) > 0),
+  )
+}
+
 function episodeLabel(candidate: WatchFileCandidate): string | null {
   const pad = (n: number) => String(n).padStart(2, '0')
-  if (candidate.multi_episode) {
+  if (claimsMultipleEpisodes(candidate)) {
     const seasons = candidate.parsed_season_numbers ?? []
     const episodes = candidate.parsed_episode_numbers ?? []
-    if (seasons.length > 0 || episodes.length > 0) {
-      const episodeText = episodes.map((episode) => `E${pad(episode)}`).join('')
-      // A single season reads as the usual run (S01E01E02); several seasons
-      // stay visibly separate so they are not mistaken for one season.
-      return seasons.length > 1
-        ? `${seasons.map((season) => `S${pad(season)}`).join(' ')} ${episodeText}`.trim()
-        : `${seasons.map((season) => `S${pad(season)}`).join('')}${episodeText}`
-    }
+    const episodeText = episodes.map((episode) => `E${pad(episode)}`).join('')
+    // A single season reads as the usual run (S01E01E02); several seasons
+    // stay visibly separate so they are not mistaken for one season.
+    return seasons.length > 1
+      ? `${seasons.map((season) => `S${pad(season)}`).join(' ')} ${episodeText}`.trim()
+      : `${seasons.map((season) => `S${pad(season)}`).join('')}${episodeText}`
   }
   if (candidate.season_number == null || candidate.episode_number == null) return null
   return `S${pad(candidate.season_number)}E${pad(candidate.episode_number)}`
@@ -972,6 +1001,24 @@ function matchEvidence(candidate: WatchFileCandidate): string | null {
   }
 }
 
+/**
+ * The matched library row as one line: its title with the year (a movie) or
+ * SxxExx (an episode) the row is matched at. It is the target a replacement
+ * pick replaces, so the picker never shows the raw filename here.
+ */
+function currentMatchTarget(candidate: WatchFileCandidate): string {
+  const title = candidate.library_title || candidate.parsed_title
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (
+    candidate.media_type === 'episode' &&
+    candidate.season_number !== null &&
+    candidate.episode_number !== null
+  ) {
+    return `${title} S${pad(candidate.season_number)}E${pad(candidate.episode_number)}`
+  }
+  return candidate.year ? `${title} (${candidate.year})` : title
+}
+
 /** The text tint for the state sentence, matching the badge family. */
 function stateTextClass(state: DonorState): string {
   switch (state) {
@@ -1224,6 +1271,9 @@ function DonorRow({
     setPickingId(entry.id)
     setMatchingLabel(libraryLabel(entry))
     onMatch(candidate.id, entry.id)
+      // A successful pick replaces what the row showed; the stale identify
+      // result would otherwise sit above the new match (#542).
+      .then(() => setIdentified(null))
       .catch((error: Error) => setPickError(error))
       .finally(() => {
         setPickingId(null)
@@ -1371,22 +1421,40 @@ function DonorRow({
       onSelect: () => setDetailOpen((open) => !open),
     })
   }
-  if (candidate && canIdentify(state)) {
+  if (canMatch(candidate)) {
     // A not-identified row promotes Identify to the primary slot when arr can
     // be asked; when it cannot, the cache-only manual match stays reachable.
     const primaryOwnsIdentify = state === 'not_identified' && arrCanAnswer(candidate)
     if (!primaryOwnsIdentify) {
-      const manualOnly = state === 'not_identified'
+      // Every pending row can set or correct its match (#542): a wrong
+      // automatic match is fixed from here, not by rejecting the row. A
+      // needs_match row never offers "Identify with arr" — the parse is the
+      // thing that failed — so its way in is the library search. A matched row
+      // reads as a correction, and a manual pick is not replaceable, which the
+      // item's title says before the operator tries.
+      const manualPick = candidate.matched && candidate.parse_confidence === 'manual'
+      const label = identifyOpen
+        ? 'Hide library search'
+        : candidate.matched
+          ? 'Change match'
+          : state === 'needs_match'
+            ? 'Search library'
+            : state === 'not_identified'
+              ? 'Match manually'
+              : 'Identify / search library'
+      const title = candidate.matched
+        ? manualPick
+          ? 'Pick the library item again; a match picked by hand cannot be replaced with a different one.'
+          : 'Replace this automatic match by picking another library item.'
+        : state === 'needs_match'
+          ? 'Search the synced library and pick the item by hand.'
+          : state === 'not_identified'
+            ? 'Pick the library item by hand from the synced mirror.'
+            : 'Look the release up in the arr, or pick the library item by hand.'
       menuItems.push({
         id: 'identify',
-        label: identifyOpen
-          ? 'Hide library search'
-          : manualOnly
-            ? 'Match manually'
-            : 'Identify / search library',
-        title: manualOnly
-          ? 'Pick the library item by hand from the synced mirror.'
-          : 'Look the release up in the arr, or pick the library item by hand.',
+        label,
+        title,
         onSelect: () => setIdentifyOpen((open) => !open),
       })
     }
@@ -1553,7 +1621,7 @@ function DonorRow({
           </p>
         )}
 
-        {candidate?.multi_episode && (
+        {candidate && claimsMultipleEpisodes(candidate) && (
           <p className="mt-1 text-[11px] text-amber-300/90" data-testid="donor-multi-episode-hint">
             Multi-episode files are never auto-matched.
           </p>
@@ -1815,9 +1883,10 @@ function DonorRow({
           </div>
         )}
 
-        {candidate && identifyOpen && canIdentify(state) && (
+        {canMatch(candidate) && identifyOpen && (
           <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-            {(state !== 'not_identified' || arrCanAnswer(candidate)) && (
+            {state !== 'needs_match' &&
+              (state !== 'not_identified' || arrCanAnswer(candidate)) && (
               <>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button variant="secondary" size="sm" disabled={identifying} onClick={runIdentify}>
@@ -1844,7 +1913,18 @@ function DonorRow({
                 )}
               </>
             )}
-            <p className="mt-3 text-xs text-zinc-500">Or pick the library item by hand.</p>
+            {candidate.matched && (
+              <p data-testid="current-match" className="mt-3 text-xs text-zinc-400">
+                Current match:{' '}
+                <span className="text-zinc-200">{currentMatchTarget(candidate)}</span>
+                {provenance ? ` · ${provenance}` : ''}
+              </p>
+            )}
+            <p className="mt-3 text-xs text-zinc-500">
+              {state === 'needs_match'
+                ? 'Pick the library item by hand.'
+                : 'Or pick the library item by hand.'}
+            </p>
             <LibrarySearchBox onSelect={pickLibraryEntry} />
             {pickError && !identified && (
               <p className="mt-1 text-xs text-red-400">Could not match: {pickError.message}</p>

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Subject412/dubarr/backend/internal/donor"
 	"github.com/Subject412/dubarr/backend/internal/probe"
 
 	"github.com/Subject412/dubarr/backend/internal/settings"
@@ -991,6 +990,20 @@ func (h *harness) seedMultiEpisodeIdentity(t *testing.T, queueID int64) {
 	}
 }
 
+// seedLegacyMultiFlagIdentity persists the shape a pre-#541 row can hold: the
+// multi-episode flag with no coordinate arrays. The flag alone is not a proof,
+// so the write boundaries must not park or refuse it.
+func (h *harness) seedLegacyMultiFlagIdentity(t *testing.T, queueID int64) {
+	t.Helper()
+	if _, err := h.db.Exec(
+		`UPDATE import_queue SET parsed_raw_json = ? WHERE id = ?`,
+		`{"identity":{"outcome":"exact","title":"The Show","year":2020,"media_type":"episode",`+
+			`"matched_by":"tvdb","multi_episode":true}}`,
+		queueID); err != nil {
+		t.Fatalf("seed legacy multi flag identity: %v", err)
+	}
+}
+
 // startGated reads the approval posture the store recorded: the value and
 // whether the member is present at all.
 func (h *harness) startGated(t *testing.T, id int64) (gated, present bool) {
@@ -1314,7 +1327,7 @@ func TestApproveRefusesMultiEpisodeDonor(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("approve multi-episode = %d, want 409, body %s", rec.Code, rec.Body.String())
 	}
-	want := donorReason(donor.StateMultiEpisodeParked, store.ImportCandidateSummary{}, nil, arrAvailability{})
+	want := multiEpisodeRefusal([]int{1}, []int{1, 2})
 	if got := errorMessage(t, rec); got != want {
 		t.Errorf("refusal = %q, want the listed state sentence %q", got, want)
 	}
@@ -1323,6 +1336,62 @@ func TestApproveRefusesMultiEpisodeDonor(t *testing.T) {
 	}
 	if h.probeCalls != 0 {
 		t.Errorf("probe calls = %d, want the refusal before any probe", h.probeCalls)
+	}
+}
+
+// TestApproveDoesNotRefuseALegacyMultiFlagWithoutCoordinates pins #541's write
+// boundary guard: a legacy row whose multi flag has no numbers is not provably
+// multi, so approve proceeds instead of refusing it with the multi sentence.
+func TestApproveDoesNotRefuseALegacyMultiFlagWithoutCoordinates(t *testing.T) {
+	h := newHarness(t)
+	id := h.seedCandidate(t, "The Show S01E01 [ArcA310].mkv", "eligible", `["en"]`)
+	h.makeMatchedEpisode(t, id, 1, 1)
+	h.seedLegacyMultiFlagIdentity(t, id)
+
+	rec := h.postJSON(t, "/api/queue/"+itoa(id)+"/approve",
+		`{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve legacy multi flag = %d, want 200, body %s", rec.Code, rec.Body.String())
+	}
+	if status := h.queueStatus(t, id); status != "extracting" {
+		t.Errorf("status = %q, want extracting", status)
+	}
+}
+
+// TestMultiEpisodeRefusalNamesTheClaimedNumbers pins the one refusal sentence
+// for a genuinely multi donor: it shows the numbers the parse claims, seasons
+// visibly separated so two seasons are not read as one run.
+func TestMultiEpisodeRefusalNamesTheClaimedNumbers(t *testing.T) {
+	cases := []struct {
+		name     string
+		seasons  []int
+		episodes []int
+		want     string
+	}{
+		{
+			name:     "one season, two episodes",
+			seasons:  []int{1},
+			episodes: []int{1, 2},
+			want:     "This donor names S01E01E02; it cannot be muxed into one target. Reject it to clear it.",
+		},
+		{
+			name:     "two seasons",
+			seasons:  []int{1, 2},
+			episodes: []int{1, 2},
+			want:     "This donor names S01 S02 E01E02; it cannot be muxed into one target. Reject it to clear it.",
+		},
+		{
+			name:    "season pack",
+			seasons: []int{2},
+			want:    "This donor names S02; it cannot be muxed into one target. Reject it to clear it.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := multiEpisodeRefusal(tc.seasons, tc.episodes); got != tc.want {
+				t.Errorf("multiEpisodeRefusal() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -22,6 +22,13 @@ const (
 	// for. Dubarr never adds anything to arr; the operator adds it there and
 	// refreshes the library.
 	StateNotInLibrary State = "not_in_library"
+	// StateNeedsMatch is an arr verdict that named a title but nothing the
+	// matcher can use as an identity (a coordinate-less episode, a movie with
+	// no year, a year split into coordinates). The filename could not be read,
+	// so the card offers the library search and a manual pick — never "add it
+	// in Radarr/Sonarr", because the release may well be in the mirror under a
+	// title the parse could not produce.
+	StateNeedsMatch State = "needs_match"
 	// StateMultiEpisodeParked is a donor whose persisted parse named more than
 	// one episode. It is parked, not hidden: one approval muxes into one target
 	// file, so the row stays visible with a plain reason and can be rejected.
@@ -57,6 +64,7 @@ var allStates = []State{
 	StateNotPickedUp,
 	StateNotIdentified,
 	StateNotInLibrary,
+	StateNeedsMatch,
 	StateMultiEpisodeParked,
 	StateTargetMissing,
 	StateDonorUnreadable,
@@ -93,7 +101,7 @@ func (s State) Restorable() bool { return s == StateRejected }
 // not pending because there is no row yet to transition.
 func (s State) Pending() bool {
 	switch s {
-	case StateNotIdentified, StateNotInLibrary, StateMultiEpisodeParked,
+	case StateNotIdentified, StateNotInLibrary, StateNeedsMatch, StateMultiEpisodeParked,
 		StateTargetMissing, StateDonorUnreadable, StateNothingWanted, StateReady:
 		return true
 	default:
@@ -124,6 +132,12 @@ const (
 	IdentityAmbiguous IdentityOutcome = "ambiguous"
 	// IdentityUnparsed is arr reporting parsed=false.
 	IdentityUnparsed IdentityOutcome = "unparsed"
+	// IdentityUnusable is an arr verdict that named a title but nothing the
+	// matching rungs can use: a coordinate-less episode, a movie with no year,
+	// or coordinates dropped because they were a year. It is not "absent from
+	// the library" — the parse is what failed, so the card asks for a manual
+	// match instead of advising the operator to add the title.
+	IdentityUnusable IdentityOutcome = "unusable"
 )
 
 // Observation is everything Derive needs. It carries no error and no I/O: the
@@ -144,8 +158,13 @@ type Observation struct {
 	Identity IdentityOutcome
 	// MultiEpisode reports that the persisted parse named more than one episode
 	// (a season pack or a multi-episode release). One approval muxes into one
-	// target, so it parks the row before the match is consulted.
+	// target, so it parks the row before the match is consulted. It is only
+	// evidence together with ParsedCoordinates: a legacy row can carry the flag
+	// with no numbers, and "multi" with nothing to name is not a proof.
 	MultiEpisode bool
+	// ParsedCoordinates reports that the persisted parse carries at least one
+	// season or episode number. See [ParksAsMulti].
+	ParsedCoordinates bool
 	// TargetExists reports whether the matched target path is a regular file.
 	TargetExists bool
 	// DonorUnreadable reports that ffprobe could not read the donor.
@@ -185,8 +204,8 @@ func Derive(o Observation) State {
 	}
 	// One approval, one target: a donor the parse found more than one episode
 	// in has nowhere single to land, so it is parked before the match is
-	// consulted.
-	if o.MultiEpisode {
+	// consulted. A flag with no coordinate names nothing and does not park.
+	if o.parksAsMulti() {
 		return StateMultiEpisodeParked
 	}
 	if !o.Matched {
@@ -194,8 +213,11 @@ func Derive(o Observation) State {
 		// is. An exact parse is not proof of a match: the auto-match writes the
 		// identity before it records the match, so Matched decides, not
 		// IdentityExact.
-		if o.Identity == IdentityNotInLibrary {
+		switch o.Identity {
+		case IdentityNotInLibrary:
 			return StateNotInLibrary
+		case IdentityUnusable:
+			return StateNeedsMatch
 		}
 		return StateNotIdentified
 	}
@@ -220,11 +242,30 @@ func Derive(o Observation) State {
 // target stat alone. Callers use it to decide whether to do I/O; Derive is still
 // called exactly once, after the probe.
 func NeedsProbe(o Observation) bool {
-	if !o.HasRow || o.Status != store.ImportPendingApproval || !o.Matched || o.MultiEpisode {
+	if !o.HasRow || o.Status != store.ImportPendingApproval || !o.Matched || o.parksAsMulti() {
 		return false
 	}
 	return o.TargetExists && !o.DonorUnreadable
 }
+
+// ParksAsMulti reports whether a persisted parse proves more than one episode.
+// The flag alone is not evidence: only a parse that also carries at least one
+// season or episode number can name the several episodes it claims, and one
+// approval muxes into one target. A legacy row can hold multi_episode:true with
+// empty arrays; such a row is not parked, approved or previewed as multi.
+func ParksAsMulti(multiEpisode bool, seasons, episodes []int) bool {
+	return multiEpisode && HasCoordinates(seasons, episodes)
+}
+
+// HasCoordinates reports whether a parsed coordinate set names at least one
+// season or episode.
+func HasCoordinates(seasons, episodes []int) bool {
+	return len(seasons) > 0 || len(episodes) > 0
+}
+
+// parksAsMulti is [ParksAsMulti] over the observation's two fields: the one
+// predicate Derive and NeedsProbe must agree on.
+func (o Observation) parksAsMulti() bool { return o.MultiEpisode && o.ParsedCoordinates }
 
 func wantedTracks(tracks []TrackDecision) int {
 	n := 0

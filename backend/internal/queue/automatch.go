@@ -18,7 +18,10 @@
 // absent or the series year) for an episode. Only when all three rungs miss
 // does the arr's own title lookup run once (ADR-0026 as amended): it may supply
 // an identity only when exactly one of its results is present in the mirror at
-// the parsed coordinate. Neither path uses the capped identify pool, so a
+// the parsed coordinate. A result must also share an evidence token with the
+// parsed title — arr answers nearest neighbours for a term it cannot spell — so
+// a response whose results share no title token is ambiguous, never "absent from
+// the library" (titleEvidence). Neither path uses the capped identify pool, so a
 // competing exact row cannot be truncated away and read as uniqueness.
 //
 // Whatever arr proved is persisted as the row's identity outcome, whether or not
@@ -40,6 +43,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Subject412/dubarr/backend/internal/arr"
 	"github.com/Subject412/dubarr/backend/internal/donor"
@@ -154,11 +159,14 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 	// happened to parse first: with both arrs configured, a movie parse that
 	// found nothing must not describe an episode match.
 	hitParse := make(map[int64]*parsedIdentity, 2)
-	// firstParsed is the first kind that proved anything — a title or an id.
-	// Its verdict is what the persisted identity records when the match is not
-	// unique; a tie or a title absent from the mirror still has an identity to
-	// show, and an id-only verdict records an empty title with its media type.
-	var firstParsed *parsedIdentity
+	// bestParsed is the highest-ranked kind's verdict. Its verdict is what the
+	// persisted identity records when the match is not unique; a tie or a title
+	// absent from the mirror still has an identity to show, and an id-only
+	// verdict records an empty title with its media type. Ties keep
+	// identifyKindOrder (Radarr first), so the ranking never reorders equal
+	// evidence.
+	var bestParsed *parsedIdentity
+	bestRank := rankNone
 	// lookupMissCandidate is the one kind whose exact ladder missed and whose
 	// parse may be handed to the arr's own title search. At most one per row:
 	// an episode parse outranks a movie parse because coordinates are stronger
@@ -192,8 +200,9 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 		// episode and the title rung must not match a single row for the set.
 		// The parse is still persisted so the card can show every number.
 		if parsed.MultiEpisode {
-			if firstParsed == nil && parsed.Parsed {
-				firstParsed = &parsedIdentity{result: parsed, mediaType: mediaType}
+			ranked := &parsedIdentity{result: parsed, mediaType: mediaType}
+			if rank := rankParse(parsed, mediaType, false); rank > bestRank {
+				bestParsed, bestRank = ranked, rank
 			}
 			continue
 		}
@@ -215,8 +224,12 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 		if !parsed.Parsed && !arrIDProved && !tokenProved {
 			continue
 		}
-		if firstParsed == nil {
-			firstParsed = &parsedIdentity{result: parsed, mediaType: mediaType}
+		// The verdict's rank is decided by what the rungs can use, not by the
+		// order the kinds were asked: a coordinate-less episode must not
+		// describe a movie identity the same row proves.
+		ranked := &parsedIdentity{result: parsed, mediaType: mediaType}
+		if rank := rankParse(parsed, mediaType, arrIDProved || tokenProved); rank > bestRank {
+			bestParsed, bestRank = ranked, rank
 		}
 
 		var matches []store.LibraryCandidate
@@ -278,11 +291,11 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 	case 1:
 		// Record the winning hit's own parse before the match is written: the
 		// identity guard only accepts an unmatched row, and a manual match or
-		// approval that races this pass must win. firstParsed is only the
+		// approval that races this pass must win. bestParsed is only the
 		// fallback for a hit the loop already saw under another kind.
 		winner := hitParse[hits[0].ID]
 		if winner == nil {
-			winner = firstParsed
+			winner = bestParsed
 		}
 		if err := s.recordIdentity(ctx, queueRowID, donor.IdentityExact, winner, evidence[hits[0].ID]); err != nil {
 			return false, err
@@ -298,23 +311,132 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 		}
 		return applied, nil
 	case 0:
-		// A successful parse that proves no exact row is a not-in-library
-		// rest; no parser proving anything is unparsed. Both are recorded so a
-		// later library pass can heal the row, and neither flaps a transient
-		// arr failure (handled above by leaving the row untouched).
+		// A successful parse the rungs can use that proves no exact row is a
+		// not-in-library rest; an id-only verdict is the same rest (its id never
+		// matched); a parse that names no usable identity is unusable, not
+		// "absent from the library"; no parse at all is unparsed. All are
+		// recorded so a later library pass can heal the row, and none flaps a
+		// transient arr failure (handled above by leaving the row untouched).
 		outcome := donor.IdentityUnparsed
-		if firstParsed != nil {
+		switch bestRank {
+		case rankUsable, rankIDOnly:
 			outcome = donor.IdentityNotInLibrary
+		case rankUnusable:
+			outcome = donor.IdentityUnusable
 		}
-		return false, s.recordIdentity(ctx, queueRowID, outcome, firstParsed, "")
+		if outcome == donor.IdentityNotInLibrary && bestParsed != nil {
+			// The advice read: before telling the operator to add the title,
+			// check whether the mirror already holds it at another coordinate.
+			if err := s.attachNearest(ctx, bestParsed, row.InstanceID); err != nil {
+				return false, err
+			}
+		}
+		return false, s.recordIdentity(ctx, queueRowID, outcome, bestParsed, "")
 	default:
 		// A tie is a decision the operator owns: two exact rows, or one exact
 		// row in each configured kind. Nothing is matched, but the tie is
 		// recorded so identify is the offered next step.
 		slog.Default().Info("queue auto-match: tie, leaving the row unmatched",
 			"component", "queue", "queue_id", queueRowID, "candidates", len(hits))
-		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, firstParsed, "")
+		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, bestParsed, "")
 	}
+}
+
+// identityRank orders one kind's parse verdict for persistence. The persisted
+// identity must be the most informative verdict the configured kinds produced,
+// not the first kind that parsed anything: with both products configured, a
+// Sonarr verdict that named no usable coordinate must not describe the movie a
+// Radarr verdict proved.
+type identityRank int
+
+const (
+	// rankNone is a verdict that proved nothing at all: no title, no usable id.
+	rankNone identityRank = iota
+	// rankIDOnly is a verdict with no title but an arr id (or a filename token)
+	// the ladder can still look up.
+	rankIDOnly
+	// rankUnusable is a parsed title the rungs cannot use: an episode with no
+	// coordinate, a bare season with no episode and no multi classification, a
+	// movie with no year, or coordinates dropped because they were a year.
+	rankUnusable
+	// rankUsable is a verdict the rungs can name one row from: a movie with a
+	// year, or an episode with exactly one season+episode or a provable
+	// multi-episode coordinate.
+	rankUsable
+)
+
+// rankParse scores one kind's verdict. idPresent reports that the ladder has an
+// id (an arr-returned one or a filename token) even when the parse named no
+// title; it only matters for a verdict with no title.
+func rankParse(parsed arr.ParseResult, mediaType string, idPresent bool) identityRank {
+	if !parsed.Parsed {
+		if idPresent {
+			return rankIDOnly
+		}
+		return rankNone
+	}
+	switch mediaType {
+	case "movie":
+		if parsed.Year > 0 {
+			return rankUsable
+		}
+	case "episode":
+		if _, _, ok := episodeCoordinate(parsed); ok {
+			return rankUsable
+		}
+		// A multi release is usable when it has at least one coordinate to show;
+		// its own rungs stay skipped, but the verdict is not "unusable".
+		if donor.ParksAsMulti(parsed.MultiEpisode, parsed.SeasonNumbers, parsed.EpisodeNumbers) {
+			return rankUsable
+		}
+	}
+	return rankUnusable
+}
+
+// nearestTitle is the not-in-library advice: the mirrored row with the same
+// title whose year is closest to the parse's. It is a read, not a match — the
+// exact predicate already missed, so the row exists only to word the card's
+// "the library holds X, but not at this release's year" sentence.
+func (s *Service) nearestTitle(ctx context.Context, instanceID int64, mediaType, title string, year int) (store.LibraryCandidate, bool, error) {
+	rows, err := s.store.ExactTitleRows(ctx, instanceID, mediaType, title)
+	if err != nil || len(rows) == 0 {
+		return store.LibraryCandidate{}, false, err
+	}
+	best := rows[0]
+	for _, candidate := range rows[1:] {
+		if yearDistance(candidate.Year, year) < yearDistance(best.Year, year) {
+			best = candidate
+		}
+	}
+	return best, true, nil
+}
+
+// yearDistance is |candidate − year|, the tie-break the nearest row is ordered
+// by. The store returns same-titled rows by id, so an exact distance tie keeps
+// the lowest id.
+func yearDistance(candidate, year int) int {
+	if candidate > year {
+		return candidate - year
+	}
+	return year - candidate
+}
+
+// attachNearest fills a not-in-library identity's advice fields with the nearest
+// mirrored row, when one exists. It never changes the outcome: a row the exact
+// predicate could not name is still absent at the parse's coordinate.
+func (s *Service) attachNearest(ctx context.Context, identity *parsedIdentity, instanceID int64) error {
+	if identity == nil || !identity.result.Parsed {
+		return nil
+	}
+	nearest, ok, err := s.nearestTitle(ctx, instanceID, identity.mediaType, identity.result.Title, identity.result.Year)
+	if err != nil {
+		return err
+	}
+	if ok {
+		identity.nearestTitle = nearest.Title
+		identity.nearestYear = nearest.Year
+	}
+	return nil
 }
 
 // parsedIdentity is one kind's successful parse verdict, kept until the loop
@@ -322,6 +444,10 @@ func (s *Service) matchCandidate(ctx context.Context, queueRowID int64) (matched
 type parsedIdentity struct {
 	result    arr.ParseResult
 	mediaType string
+	// nearestTitle and nearestYear are the not-in-library advice the outcome
+	// read filled in. Empty for every other outcome.
+	nearestTitle string
+	nearestYear  int
 }
 
 // recordIdentity persists one parse outcome and, when the pass matched, the
@@ -340,6 +466,8 @@ func (s *Service) recordIdentity(ctx context.Context, queueRowID int64, outcome 
 		identity.SeasonNumbers = parsed.result.SeasonNumbers
 		identity.EpisodeNumbers = parsed.result.EpisodeNumbers
 		identity.MultiEpisode = parsed.result.MultiEpisode
+		identity.NearestTitle = parsed.nearestTitle
+		identity.NearestYear = parsed.nearestYear
 	}
 	if _, err := s.store.RecordImportIdentity(ctx, queueRowID, identity); err != nil {
 		return err
@@ -440,13 +568,88 @@ func lookupMissFor(p parser, instanceID int64, kind, mediaType string, parsed ar
 	return miss, true
 }
 
+// lookupEvidenceStopwords are the words that appear in too many titles to
+// distinguish one: a result sharing only `the` or `of` with the parsed title is
+// not evidence for it.
+var lookupEvidenceStopwords = map[string]struct{}{
+	"the": {},
+	"of":  {},
+	"and": {},
+	"a":   {},
+	"an":  {},
+}
+
+// titleEvidence returns the tokens of title that can prove a match: its
+// case-folded alphanumeric words of at least two characters, excluding pure
+// numbers (a shared year is not a shared title: `Gumisie 1986` and a 1986 series
+// are not the same release) and the stopwords above.
+func titleEvidence(title string) map[string]struct{} {
+	words := strings.FieldsFunc(strings.ToLower(title), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	tokens := make(map[string]struct{}, len(words))
+	for _, word := range words {
+		if utf8.RuneCountInString(word) < 2 {
+			continue
+		}
+		if isAllDigits(word) {
+			continue
+		}
+		if _, stop := lookupEvidenceStopwords[word]; stop {
+			continue
+		}
+		tokens[word] = struct{}{}
+	}
+	return tokens
+}
+
+// isAllDigits reports whether every rune of word is a digit. A pure number is a
+// year, a season or an episode, never a title token.
+func isAllDigits(word string) bool {
+	if word == "" {
+		return false
+	}
+	for _, r := range word {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// sharesTitleEvidence reports whether resultTitle and parsedTitle have an
+// evidence token in common. A parsed title with no evidence token admits no
+// result at all: nothing in arr's answer could prove it, so the lookup must
+// leave the row to the operator rather than guess.
+func sharesTitleEvidence(parsedTitle, resultTitle string) bool {
+	parsed := titleEvidence(parsedTitle)
+	if len(parsed) == 0 {
+		return false
+	}
+	for token := range titleEvidence(resultTitle) {
+		if _, ok := parsed[token]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // lookupMatch is the match half of the fourth rung: one arr title search, then
 // exactly one mirrored row at the parsed coordinate. It accepts only a single
 // result, counted over mirror rows (a result absent from the cache contributes
 // nothing) and bounded by store.LibraryLookupIDCap so an oversized response is
-// refused rather than truncated into a false "exactly one". Zero rows and a tie
-// are both not_in_library, per the owner's rule; a lookup failure writes
-// nothing at all.
+// refused rather than truncated into a false "exactly one".
+//
+// A result is evidence only when its title shares an evidence token with the
+// parsed title (see titleEvidence): arr's lookup is a fuzzy search, so a term it
+// cannot spell still returns its nearest neighbours. Lovers Under the Rain and
+// Equinox answer `Gumisie 1986` because both are 1986 series; neither names this
+// release. When every returned result is filtered out by that rule the outcome
+// is ambiguous, never not_in_library: arr knows titles, the evidence is not
+// ours, and the card must not advise adding a title the operator may already
+// have under a localised name. The count is logged. Zero results and a tie of
+// admissible rows are not_in_library, per the owner's rule; a lookup failure
+// writes nothing at all.
 func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookupMiss) (bool, error) {
 	identity := &parsedIdentity{result: miss.parsed, mediaType: miss.mediaType}
 	lookupCtx, cancel := context.WithTimeout(ctx, s.identifyDeadline())
@@ -459,8 +662,23 @@ func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookup
 		return false, nil
 	}
 
-	ids := make([]int64, 0, len(results))
+	// Filter first: an inadmissible result is not a candidate the mirror may
+	// resolve, so it must never reach the id cap, the coordinate read or a tie.
+	admissible := make([]arr.LookupResult, 0, len(results))
 	for _, result := range results {
+		if sharesTitleEvidence(miss.parsed.Title, result.Title) {
+			admissible = append(admissible, result)
+		}
+	}
+	if len(results) > 0 && len(admissible) == 0 {
+		slog.Default().Info("queue auto-match: arr title lookup results share no title evidence, leaving the row to the operator",
+			"component", "queue", "queue_id", queueRowID, "kind", miss.kind,
+			"results", len(results), "term", miss.parsed.Title)
+		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityAmbiguous, identity, "")
+	}
+
+	ids := make([]int64, 0, len(admissible))
+	for _, result := range admissible {
 		ids = append(ids, result.ID)
 	}
 	ids, ok := store.LookupIDs(ids)
@@ -473,6 +691,9 @@ func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookup
 				"component", "queue", "queue_id", queueRowID, "kind", miss.kind,
 				"results", len(results), "cap", store.LibraryLookupIDCap)
 		}
+		if err := s.attachNearest(ctx, identity, miss.instanceID); err != nil {
+			return false, err
+		}
 		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityNotInLibrary, identity, "")
 	}
 
@@ -484,6 +705,9 @@ func (s *Service) lookupMatch(ctx context.Context, queueRowID int64, miss lookup
 		if len(rows) > 1 {
 			slog.Default().Info("queue auto-match: arr title lookup tie, leaving the row unmatched",
 				"component", "queue", "queue_id", queueRowID, "kind", miss.kind, "candidates", len(rows))
+		}
+		if err := s.attachNearest(ctx, identity, miss.instanceID); err != nil {
+			return false, err
 		}
 		return false, s.recordIdentity(ctx, queueRowID, donor.IdentityNotInLibrary, identity, "")
 	}
@@ -726,7 +950,8 @@ func perfectMatch(row store.ImportCandidateSummary, identity donor.IdentityOutco
 	}
 	// Auto-accept is scoped to movies (ADR-0026): an exact episode match is the
 	// operator's decision, and a multi-episode release never has one mux target.
-	if row.MediaType != "movie" || row.ParsedMultiEpisode {
+	if row.MediaType != "movie" ||
+		donor.ParksAsMulti(row.ParsedMultiEpisode, row.ParsedSeasonNumbers, row.ParsedEpisodeNumbers) {
 		return false
 	}
 	// The target must be a real file: an approval for a gone target can only be
@@ -792,7 +1017,8 @@ func (s *Service) autoAccept(ctx context.Context, queueRowID int64) {
 		summary.ParseConfidence != "exact" ||
 		donor.IdentityOutcome(summary.IdentityOutcome) != donor.IdentityExact ||
 		strings.TrimSpace(summary.MatchedBy) == "" ||
-		summary.MediaType != "movie" || summary.ParsedMultiEpisode ||
+		summary.MediaType != "movie" ||
+		donor.ParksAsMulti(summary.ParsedMultiEpisode, summary.ParsedSeasonNumbers, summary.ParsedEpisodeNumbers) ||
 		!isRegularFile(summary.TargetPath) || len(decodeLanguageList(summary.AudioLanguages)) == 0 {
 		return
 	}

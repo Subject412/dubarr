@@ -285,6 +285,27 @@ const notIdentifiedFile = {
   },
 }
 
+/**
+ * #540: arr named a title but no usable identity (a year split into
+ * coordinates, or a coordinate-less episode), so the row asks for a manual
+ * match instead of advising the operator to add the title.
+ */
+const needsMatchFile = {
+  path: '/watch/psig-encanto.2021.multi.1080p.br.x264.mkv',
+  filename: 'psig-encanto.2021.multi.1080p.br.x264.mkv',
+  file_size: 400,
+  modified_at: '2026-11-29T10:15:30Z',
+  candidate: {
+    ...notInLibraryFile.candidate,
+    id: 9,
+    state: 'needs_match',
+    state_reason: 'The filename could not be read as a title. Search the library and pick the item by hand.',
+    parsed_title: 'encanto',
+    parsed_year: 0,
+    media_type: 'episode',
+  },
+}
+
 /** A matched single-episode donor: the same path as a movie, one target file. */
 const episodeReadyFile = {
   path: '/watch/Show S01E02 1080p.mkv',
@@ -470,11 +491,30 @@ const multiEpisodeFile = {
     matched: false,
     state: 'multi_episode_parked',
     state_reason:
-      'This donor names more than one episode; it cannot be muxed into one target. Reject it to clear it.',
+      'This donor names S01E01E02; it cannot be muxed into one target. Reject it to clear it.',
     parsed_season_numbers: [1],
     parsed_episode_numbers: [1, 2],
     multi_episode: true,
     tracks: [],
+  },
+}
+
+/**
+ * #541: a legacy row whose multi flag outlived its numbers. The server projects
+ * it as "Needs a match" (not parked) and serves the flag without coordinates;
+ * the card must not advertise it as multi.
+ */
+const legacyMultiFlagFile = {
+  path: '/watch/Ice Age 1.mkv',
+  filename: 'Ice Age 1.mkv',
+  file_size: 400,
+  modified_at: '2026-11-29T10:16:30Z',
+  candidate: {
+    ...needsMatchFile.candidate,
+    id: 37,
+    multi_episode: true,
+    parsed_season_numbers: [],
+    parsed_episode_numbers: [],
   },
 }
 
@@ -983,7 +1023,7 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         ? jsonResponse(answer.body, answer.status ?? 200)
         : jsonResponse(identifiedRelease)
     }
-    if (url.includes('/api/queue/3/match') || url.includes('/api/queue/4/match')) {
+    if (/\/api\/queue\/\d+\/match/.test(url)) {
       if (options.matchStatus && options.matchStatus !== 200) {
         return jsonResponse({ error: 'the pick was refused' }, options.matchStatus)
       }
@@ -1310,6 +1350,57 @@ describe('donor page states, tracks and explicit approval', () => {
     ).toBeInTheDocument()
     const menu = await openRowMenu(user, row)
     expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('shows Needs a match with the library search and no Identify with arr', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [needsMatchFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-9')
+    expect(within(row).getByText('Needs a match')).toBeInTheDocument()
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /The filename could not be read as a title/,
+    )
+    expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+
+    await chooseRowAction(user, row, 'Search library')
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+    // The parse is what failed, so the arr is not asked to identify it again.
+    expect(within(row).queryByRole('button', { name: /Identify with arr/ })).not.toBeInTheDocument()
+    const menu = await openRowMenu(user, row)
+    expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('picking a library row leaves Needs a match', async () => {
+    const fetchMock = donorsFetch({
+      files: [needsMatchFile],
+      librarySearch: {
+        default: [
+          { id: 21, title: 'Encanto', year: 2021, media_type: 'movie', original_language_iso2: 'en' },
+        ],
+        specials: [],
+      },
+      filesAfterMatch: [readyFile],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-9')
+    await chooseRowAction(user, row, 'Search library')
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'encanto')
+    const hit = await within(row).findByRole(
+      'button',
+      { name: /Encanto \(2021\)/i },
+      { timeout: 2000 },
+    )
+    await user.click(hit)
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/9/match', 'POST')).toHaveLength(1))
+    // The manual pick is the whole way out: the refreshed listing is the match.
+    await waitFor(() => expect(screen.getByTestId('donor-item-7')).toBeInTheDocument())
+    expect(screen.queryByText('Needs a match')).not.toBeInTheDocument()
   })
 
   it('keeps identify and manual match for a not-identified row and offers no Approve', async () => {
@@ -2061,7 +2152,7 @@ describe('donor match evidence and multi-episode', () => {
     )
   })
 
-  it('shows a multi-episode donor parked with every parsed number and Reject only', async () => {
+  it('shows the claimed numbers in the multi reason and offers the match path and Reject', async () => {
     vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
     const user = userEvent.setup()
     renderWithProviders(<DonorsPage />, { route: '/donors' })
@@ -2069,7 +2160,7 @@ describe('donor match evidence and multi-episode', () => {
     const row = await screen.findByTestId('donor-item-34')
     expect(within(row).getByTestId('donor-state')).toHaveTextContent('Multi-episode')
     expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
-      /names more than one episode/,
+      'This donor names S01E01E02; it cannot be muxed into one target. Reject it to clear it.',
     )
     expect(within(row).getByText('S01E01E02')).toBeInTheDocument()
     expect(within(row).getByTestId('donor-multi-episode-hint')).toHaveTextContent(
@@ -2077,8 +2168,29 @@ describe('donor match evidence and multi-episode', () => {
     )
     expect(within(row).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     const menu = await openRowMenu(user, row)
-    expect(within(menu).getAllByRole('menuitem')).toHaveLength(1)
+    // Every pending row offers the match path, a parked one included: the
+    // numbers are the reason it is parked, not a reason it cannot be corrected.
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      'Identify / search library',
+      'Reject',
+    ])
     expect(within(menu).getByRole('menuitem', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('does not park a pending row whose multi flag has no numbers', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [legacyMultiFlagFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-37')
+    // The state comes from the server projection; the flag alone never parks.
+    expect(within(row).getByTestId('donor-state')).toHaveTextContent('Needs a match')
+    expect(within(row).getByTestId('donor-state')).not.toHaveTextContent('Multi-episode')
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      /The filename could not be read as a title/,
+    )
+    expect(within(row).getByTestId('donor-state-reason')).not.toHaveTextContent('Reject it to clear it')
+    // No numbers, no multi claim: the hint is not advertised either.
+    expect(within(row).queryByTestId('donor-multi-episode-hint')).not.toBeInTheDocument()
   })
 
   it('separates seasons for a multi-season donor', async () => {
@@ -2089,6 +2201,8 @@ describe('donor match evidence and multi-episode', () => {
         id: 35,
         parsed_season_numbers: [1, 2],
         parsed_episode_numbers: [1, 2],
+        state_reason:
+          'This donor names S01 S02 E01E02; it cannot be muxed into one target. Reject it to clear it.',
       },
     }
     vi.stubGlobal('fetch', donorsFetch({ files: [multiSeasonFile] }))
@@ -2097,6 +2211,9 @@ describe('donor match evidence and multi-episode', () => {
     const row = await screen.findByTestId('donor-item-35')
     expect(within(row).getByText('S01 S02 E01E02')).toBeInTheDocument()
     expect(within(row).queryByText('S01S02E01E02')).not.toBeInTheDocument()
+    expect(within(row).getByTestId('donor-state-reason')).toHaveTextContent(
+      'This donor names S01 S02 E01E02;',
+    )
   })
 
   it('automatic notice names the 3× yes rule', async () => {
@@ -3130,6 +3247,7 @@ describe('compact donor row (#344)', () => {
     const menu = await openRowMenu(user, row)
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
       'Choose tracks',
+      'Change match',
       'Reject',
     ])
   })
@@ -4071,3 +4189,91 @@ describe('donor track preview (#467)', () => {
   })
 })
 
+
+describe('match correction (#542)', () => {
+  it('offers Change match on a matched pending row and shows the current match', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-5')
+    // The old state gate refused a ready row; every pending row can correct.
+    const menu = await openRowMenu(user, row)
+    await user.click(within(menu).getByRole('menuitem', { name: 'Change match' }))
+
+    const current = within(row).getByTestId('current-match')
+    expect(current).toHaveTextContent('Show S01E02')
+    expect(current).toHaveTextContent('Matched automatically by TMDB id.')
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+    // The arr re-parse stays reachable in the same panel, alongside the manual
+    // pick: either route can replace a stale identity.
+    expect(
+      within(row).getByRole('button', { name: /Identify with arr/ }),
+    ).toBeInTheDocument()
+  })
+
+  it('replaces the automatic match from the menu', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile],
+      librarySearch: {
+        default: [
+          {
+            id: 88,
+            title: 'Minions and Monsters: Rise of Gru',
+            year: 2022,
+            media_type: 'movie',
+            original_language_iso2: 'en',
+          },
+        ],
+        specials: [],
+      },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-7')
+    await chooseRowAction(user, row, 'Change match')
+    await user.type(within(row).getByPlaceholderText(/Search the arr library/), 'rise')
+    const hit = await within(row).findByRole(
+      'button',
+      { name: /Rise of Gru/i },
+      { timeout: 2000 },
+    )
+    await user.click(hit)
+
+    await waitFor(() => expect(calls(fetchMock, '/api/queue/7/match', 'POST')).toHaveLength(1))
+    const [call] = calls(fetchMock, '/api/queue/7/match', 'POST')
+    expect(JSON.parse(String((call[1] as RequestInit).body))).toMatchObject({
+      library_cache_id: 88,
+    })
+  })
+
+  it('keeps the arr identify path on a parked multi row', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [multiEpisodeFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-34')
+    await chooseRowAction(user, row, 'Identify / search library')
+    // A legacy flag-only multi row is cleared by a re-parse, so the arr path
+    // stays reachable; the manual search is offered alongside it.
+    expect(within(row).getByRole('button', { name: /Identify with arr/ })).toBeInTheDocument()
+    expect(within(row).getByPlaceholderText(/Search the arr library/)).toBeInTheDocument()
+  })
+
+  it('hides Change match once the row is extracting', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [approvedFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-13')
+    const menu = await openRowMenu(user, row)
+    expect(
+      within(menu).queryByRole('menuitem', { name: 'Change match' }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(menu).queryByRole('menuitem', { name: /search library/i }),
+    ).not.toBeInTheDocument()
+  })
+})

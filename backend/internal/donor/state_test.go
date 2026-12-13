@@ -114,7 +114,7 @@ func TestDeriveStates(t *testing.T) {
 			name: "matched multi-episode donor parks",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
-				MultiEpisode: true, TargetExists: true, Tracks: wanted(1),
+				MultiEpisode: true, ParsedCoordinates: true, TargetExists: true, Tracks: wanted(1),
 			},
 			want: StateMultiEpisodeParked,
 		},
@@ -122,7 +122,7 @@ func TestDeriveStates(t *testing.T) {
 			name: "unmatched multi-episode donor parks before the identity",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
-				MultiEpisode: true,
+				MultiEpisode: true, ParsedCoordinates: true,
 			},
 			want: StateMultiEpisodeParked,
 		},
@@ -130,7 +130,7 @@ func TestDeriveStates(t *testing.T) {
 			name: "multi-episode precedes a missing target",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityExact,
-				MultiEpisode: true, TargetExists: false,
+				MultiEpisode: true, ParsedCoordinates: true, TargetExists: false,
 			},
 			want: StateMultiEpisodeParked,
 		},
@@ -270,7 +270,7 @@ func TestNeedsProbe(t *testing.T) {
 			name: "matched multi-episode donor needs no probe",
 			obs: Observation{
 				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
-				MultiEpisode: true, TargetExists: true,
+				MultiEpisode: true, ParsedCoordinates: true, TargetExists: true,
 			},
 			want: false,
 		},
@@ -329,5 +329,146 @@ func TestStateActions(t *testing.T) {
 	}
 	if len(AllStates()) != len(allStates) {
 		t.Errorf("AllStates() = %d states, want %d", len(AllStates()), len(allStates))
+	}
+}
+
+// TestDeriveNeedsMatch pins the #540 projection: an arr verdict that named a
+// title but no usable identity is "Needs a match", not "Not in library"; a
+// match outranks it (the outcome needs no rewrite), and every other unmatched
+// outcome keeps its own state.
+func TestDeriveNeedsMatch(t *testing.T) {
+	tests := []struct {
+		name string
+		obs  Observation
+		want State
+	}{
+		{
+			name: "unusable identity needs a match",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityUnusable,
+			},
+			want: StateNeedsMatch,
+		},
+		{
+			name: "a manual match outranks the unusable outcome",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				Identity: IdentityUnusable, TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateReady,
+		},
+		{
+			name: "an unusable identity with a missing target is the target's problem",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true, Identity: IdentityUnusable,
+			},
+			want: StateTargetMissing,
+		},
+		{
+			name: "multi-episode still parks before the unusable outcome",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityUnusable,
+				MultiEpisode: true, ParsedCoordinates: true,
+			},
+			want: StateMultiEpisodeParked,
+		},
+		{
+			name: "not in library keeps its own state",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Identity: IdentityNotInLibrary,
+			},
+			want: StateNotInLibrary,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Derive(tt.obs); got != tt.want {
+				t.Fatalf("Derive() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	// The projection is pending (rejectable, never approvable): the card offers
+	// the library search, and a Reject is always legal.
+	if !StateNeedsMatch.Pending() || StateNeedsMatch.CanApprove() || !StateNeedsMatch.CanReject() {
+		t.Errorf("needs_match actions = pending:%v approve:%v reject:%v, want pending/rejectable only",
+			StateNeedsMatch.Pending(), StateNeedsMatch.CanApprove(), StateNeedsMatch.CanReject())
+	}
+
+	states := AllStates()
+	if len(states) != 13 {
+		t.Fatalf("AllStates() = %d states, want 13 with needs_match", len(states))
+	}
+	seen := make(map[State]bool, len(states))
+	for _, s := range states {
+		if seen[s] {
+			t.Errorf("AllStates() repeats %q", s)
+		}
+		seen[s] = true
+	}
+	if !seen[StateNeedsMatch] {
+		t.Error("AllStates() does not include needs_match")
+	}
+}
+
+// TestDeriveDoesNotParkWithoutCoordinates pins #541's projection guard: the
+// multi-episode flag is only evidence together with a number. A legacy row that
+// holds multi_episode:true with empty arrays parks nothing and still reaches the
+// state its match and target decide.
+func TestDeriveDoesNotParkWithoutCoordinates(t *testing.T) {
+	tests := []struct {
+		name string
+		obs  Observation
+		want State
+	}{
+		{
+			name: "flag without coordinates does not park a ready row",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				Identity: IdentityExact, MultiEpisode: true, TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateReady,
+		},
+		{
+			name: "flag without coordinates does not outrank the identity",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval,
+				Identity: IdentityNotInLibrary, MultiEpisode: true,
+			},
+			want: StateNotInLibrary,
+		},
+		{
+			name: "flag without coordinates does not outrank a missing target",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				Identity: IdentityExact, MultiEpisode: true,
+			},
+			want: StateTargetMissing,
+		},
+		{
+			name: "a flag with a coordinate still parks",
+			obs: Observation{
+				HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+				Identity: IdentityExact, MultiEpisode: true, ParsedCoordinates: true,
+				TargetExists: true, Tracks: wanted(1),
+			},
+			want: StateMultiEpisodeParked,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Derive(tt.obs); got != tt.want {
+				t.Fatalf("Derive() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	// The same guard decides the probe: a flag-only row is probed like any
+	// other matched single-episode row, because it is not parked.
+	if !NeedsProbe(Observation{
+		HasRow: true, Status: store.ImportPendingApproval, Matched: true,
+		MultiEpisode: true, TargetExists: true,
+	}) {
+		t.Error("NeedsProbe() = false for a flag-only row, want the probe a single episode gets")
 	}
 }

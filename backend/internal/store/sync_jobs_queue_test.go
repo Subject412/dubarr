@@ -431,4 +431,32 @@ func TestListMuxQueueJobsCarriesDonorAndArrContext(t *testing.T) {
 		t.Errorf("studio context = %q/%d/%q/%q, want empty",
 			manual.DonorFilename, manual.ArrInstanceID, manual.ArrInstanceName, manual.RootFolder)
 	}
+
+	// The target's cache row vanished: the queue row keeps its own instance id,
+	// so the job still reports the arr instance and its name; the root folder
+	// was the cache row's snapshot and is now unknown.
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = NULL WHERE id = ?`, queueID); err != nil {
+		t.Fatalf("drop the cache link: %v", err)
+	}
+	jobs, err = st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs after the cache vanished: %v", err)
+	}
+	orphaned := MuxQueueJob{}
+	for _, job := range jobs {
+		if job.ID == fromQueue {
+			orphaned = job
+		}
+	}
+	if orphaned.ArrInstanceID != instanceID || orphaned.ArrInstanceName != "Sonarr" {
+		t.Errorf("orphaned arr context = %d/%q, want %d/Sonarr",
+			orphaned.ArrInstanceID, orphaned.ArrInstanceName, instanceID)
+	}
+	if orphaned.RootFolder != "" {
+		t.Errorf("orphaned root folder = %q, want empty (the cache row is gone)", orphaned.RootFolder)
+	}
+	if orphaned.DonorFilename != "Smerfy.S01E01.avi" {
+		t.Errorf("orphaned donor filename = %q, want Smerfy.S01E01.avi", orphaned.DonorFilename)
+	}
 }

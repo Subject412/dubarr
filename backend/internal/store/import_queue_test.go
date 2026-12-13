@@ -1170,4 +1170,26 @@ func TestImportCandidateSummaryCarriesArrContext(t *testing.T) {
 		t.Errorf("unmatched arr context = %d/%q/%q, want 0/\"\"/\"\"",
 			unmatched.MatchedArrInstanceID, unmatched.MatchedArrInstanceName, unmatched.RootFolder)
 	}
+
+	// The cache row vanished: its FK nulls the queue's cache link, but the
+	// queue row's own matched_arr_instance_id still names the arr instance and
+	// the join through the same expression still resolves its name. The root
+	// folder was the cache row's snapshot, so it goes with the cache.
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = NULL WHERE id = ?`, matchedID); err != nil {
+		t.Fatalf("drop the cache link: %v", err)
+	}
+	orphaned, ok, err := s.ImportCandidateSummaryByID(ctx, matchedID)
+	if err != nil || !ok {
+		t.Fatalf("ImportCandidateSummaryByID orphaned = (ok=%v, err=%v)", ok, err)
+	}
+	if orphaned.MatchedArrInstanceID != instanceID {
+		t.Errorf("orphaned arr instance id = %d, want %d", orphaned.MatchedArrInstanceID, instanceID)
+	}
+	if orphaned.MatchedArrInstanceName != "Sonarr" {
+		t.Errorf("orphaned arr instance name = %q, want Sonarr", orphaned.MatchedArrInstanceName)
+	}
+	if orphaned.RootFolder != "" {
+		t.Errorf("orphaned root folder = %q, want empty (the cache row is gone)", orphaned.RootFolder)
+	}
 }

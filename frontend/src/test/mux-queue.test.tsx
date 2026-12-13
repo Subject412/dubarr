@@ -1678,6 +1678,26 @@ describe('Mux Queue filters (#543)', () => {
     expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 2 of 3')
   })
 
+  it('keeps a space typed into the target title field', async () => {
+    const { fetchMock } = muxFetch({ items: [dubbed, studio, other] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<MuxQueuePage />, { route: '/mux' })
+
+    await screen.findByTestId('mux-row-42')
+    const field = screen.getByLabelText('Target title')
+    await user.type(field, 'The Office')
+
+    // The space survives the URL round trip, so the field is not reset to
+    // "TheOffice"...
+    expect(field).toHaveValue('The Office')
+    // ...and only the two-word title matches.
+    await waitFor(() => expect(screen.queryByTestId('mux-row-40')).not.toBeInTheDocument())
+    expect(screen.queryByTestId('mux-row-41')).not.toBeInTheDocument()
+    expect(screen.getByTestId('mux-row-42')).toBeInTheDocument()
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 3')
+  })
+
   it('sorts by state in the declared order', async () => {
     const { fetchMock } = muxFetch({
       items: [

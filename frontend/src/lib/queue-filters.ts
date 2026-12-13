@@ -195,14 +195,20 @@ export function muxSortKey(item: MuxFilterItem): QueueSortable {
   }
 }
 
-/** Reads the filter keys a page owns from the URL; blank values are absent. */
+/**
+ * Reads the filter keys a page owns from the URL; an empty value is absent. The
+ * text is kept verbatim — a controlled field is rendered from this state, so
+ * trimming here would eat the space an operator just typed and reset the field
+ * ("The Office" would become "TheOffice"). Whitespace-only values are ignored
+ * by the predicate and the chips, where "blank" actually means "no filter".
+ */
 export function parseQueueFilters(
   params: URLSearchParams,
   keys: readonly QueueFilterKey[],
 ): QueueFilters {
   const filters: QueueFilters = {}
   for (const key of keys) {
-    const value = params.get(key)?.trim() ?? ''
+    const value = params.get(key) ?? ''
     if (value !== '') filters[key] = value
   }
   return filters
@@ -213,16 +219,19 @@ export function parseQueueSort(raw: string | null): QueueSort | '' {
   return raw === 'title' || raw === 'season' || raw === 'episode' || raw === 'state' ? raw : ''
 }
 
-/** Returns a clone with one filter set; an empty value removes the key. */
+/**
+ * Returns a clone with one filter set; only a truly empty value removes the
+ * key. Words keep their interior and trailing spaces while typing, because the
+ * field's value comes back from the URL on the next render.
+ */
 export function withQueueFilter(
   params: URLSearchParams,
   key: QueueFilterKey,
   value: string,
 ): URLSearchParams {
   const next = new URLSearchParams(params)
-  const trimmed = value.trim()
-  if (trimmed === '') next.delete(key)
-  else next.set(key, trimmed)
+  if (value === '') next.delete(key)
+  else next.set(key, value)
   return next
 }
 
@@ -248,40 +257,58 @@ export function withoutQueueFilters(
 }
 
 /**
+ * A filter value that actually filters something. A field whose whole value is
+ * whitespace is what the operator sees mid-typing, never a filter, so it reads
+ * as absent here rather than in the URL.
+ */
+function activeFilter(value: string | undefined): string | undefined {
+  return value === undefined || value.trim() === '' ? undefined : value
+}
+
+/**
  * The composable predicate: every present dimension must match. Text is a
  * plain case-insensitive substring; the select dimensions are exact, with the
- * explicit `none` / `untagged` values matching the empty case.
+ * explicit `none` / `untagged` values matching the empty case. A filter whose
+ * value is whitespace only is not a filter at all.
  */
 export function matchesQueueFilters(row: QueueFilterRow, filters: QueueFilters): boolean {
-  if (filters.media !== undefined) {
-    if (filters.media === 'unmatched') {
+  const media = activeFilter(filters.media)
+  if (media !== undefined) {
+    if (media === 'unmatched') {
       if (row.media !== '') return false
-    } else if (row.media !== filters.media) {
+    } else if (row.media !== media) {
       return false
     }
   }
-  if (filters.title !== undefined) {
-    const needle = filters.title.toLowerCase()
-    if (!row.titles.some((title) => title.toLowerCase().includes(needle))) return false
+  const title = activeFilter(filters.title)
+  if (title !== undefined) {
+    const needle = title.trim().toLowerCase()
+    if (!row.titles.some((text) => text.toLowerCase().includes(needle))) return false
   }
-  if (filters.target !== undefined) {
-    const needle = filters.target.toLowerCase()
-    if (!row.titles.some((title) => title.toLowerCase().includes(needle))) return false
+  const target = activeFilter(filters.target)
+  if (target !== undefined) {
+    const needle = target.trim().toLowerCase()
+    if (!row.titles.some((text) => text.toLowerCase().includes(needle))) return false
   }
-  if (filters.donor !== undefined) {
-    if (!row.donorFilename.toLowerCase().includes(filters.donor.toLowerCase())) return false
+  const donor = activeFilter(filters.donor)
+  if (donor !== undefined) {
+    if (!row.donorFilename.toLowerCase().includes(donor.trim().toLowerCase())) return false
   }
-  if (filters.state !== undefined && row.state !== filters.state) return false
-  if (filters.arr !== undefined) {
-    const wanted = filters.arr === NONE_VALUE ? '' : filters.arr
+  const state = activeFilter(filters.state)
+  if (state !== undefined && row.state !== state) return false
+  const arr = activeFilter(filters.arr)
+  if (arr !== undefined) {
+    const wanted = arr === NONE_VALUE ? '' : arr
     if (row.arrInstanceID !== wanted) return false
   }
-  if (filters.root !== undefined) {
-    const wanted = filters.root === NONE_VALUE ? '' : filters.root
+  const root = activeFilter(filters.root)
+  if (root !== undefined) {
+    const wanted = root === NONE_VALUE ? '' : root
     if (row.rootFolder !== wanted) return false
   }
-  if (filters.lang !== undefined) {
-    const wanted = filters.lang === UNTAGGED_VALUE ? '' : filters.lang
+  const lang = activeFilter(filters.lang)
+  if (lang !== undefined) {
+    const wanted = lang === UNTAGGED_VALUE ? '' : lang
     if (!row.languages.includes(wanted)) return false
   }
   return true
@@ -348,14 +375,14 @@ export function queueFilterChips(
 ): QueueFilterChip[] {
   const chips: QueueFilterChip[] = []
   for (const key of keys) {
-    const value = filters[key]
+    const value = activeFilter(filters[key])
     if (value === undefined) continue
     const label = QUEUE_FILTER_LABELS[key]
     const chip: QueueFilterChip = {
       key,
       label,
       value,
-      display: display[key]?.(value) ?? value,
+      display: (display[key]?.(value) ?? value).trim(),
     }
     if (key === 'root' && value !== NONE_VALUE) chip.title = value
     chips.push(chip)

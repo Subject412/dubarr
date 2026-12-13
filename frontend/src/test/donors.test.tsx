@@ -4320,4 +4320,22 @@ describe('Donor Queue filters (#543)', () => {
       expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 2 of 2'),
     )
   })
+
+  it('keeps a space typed into the title field', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    const field = screen.getByLabelText('Title')
+    await user.type(field, 'Minions and')
+
+    // The space survives the round trip through the URL, so the controlled
+    // field is not reset mid-word...
+    expect(field).toHaveValue('Minions and')
+    // ...and the row matches the phrase, not the space-less "Minionsand".
+    await waitFor(() => expect(screen.queryByTestId('donor-item-5')).not.toBeInTheDocument())
+    expect(screen.getByTestId('donor-item-7')).toBeInTheDocument()
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 2')
+  })
 })

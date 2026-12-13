@@ -105,10 +105,12 @@ describe('queue filters', () => {
     params = withQueueFilter(params, 'title', '  Gumisie ')
 
     expect(params.get('media')).toBe('series')
-    expect(params.get('title')).toBe('Gumisie')
+    // The URL keeps the field's text verbatim, spaces included: the controlled
+    // input is rendered from this state, so trimming would reset it.
+    expect(params.get('title')).toBe('  Gumisie ')
     expect(parseQueueFilters(params, DONOR_FILTER_KEYS)).toEqual({
       media: 'series',
-      title: 'Gumisie',
+      title: '  Gumisie ',
     })
     expect(parseQueueSort(params.get('sort'))).toBe('title')
     // The mux page's own dimension set does not invent a `title` it never wrote.
@@ -122,6 +124,25 @@ describe('queue filters', () => {
     // An empty value is the same as removing the key.
     expect(withQueueFilter(params, 'media', '').get('media')).toBeNull()
     expect(parseQueueSort('nonsense')).toBe('')
+  })
+
+  it('keeps typed spaces in the URL and treats a blank value as no filter', () => {
+    // A two-word value survives a round trip, trailing space included, so the
+    // field never sees React reset it to the trimmed text.
+    const params = withQueueFilter(new URLSearchParams(), 'title', 'The Office ')
+    expect(params.get('title')).toBe('The Office ')
+    expect(parseQueueFilters(params, DONOR_FILTER_KEYS)).toEqual({ title: 'The Office ' })
+
+    const row = donorFilterRow(donor('office.mkv', { library_title: 'The Office' }))
+    expect(matchesQueueFilters(row, { title: 'The Office ' })).toBe(true)
+    expect(matchesQueueFilters(row, { title: 'The Office' })).toBe(true)
+    // Whitespace only is not a filter: the predicate matches everything and no
+    // chip is drawn for it.
+    expect(matchesQueueFilters(row, { title: '   ' })).toBe(true)
+    expect(queueFilterChips({ title: '   ' }, DONOR_FILTER_KEYS)).toEqual([])
+    expect(queueFilterChips({ title: 'The Office ' }, DONOR_FILTER_KEYS)[0].display).toBe(
+      'The Office',
+    )
   })
 
   it('sorts titles with missing seasons last', () => {

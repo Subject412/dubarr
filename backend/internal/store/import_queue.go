@@ -691,7 +691,10 @@ type ImportCandidateSummary struct {
 
 // importCandidateSummarySelect is the column list and joins both summary reads
 // use, so a single row and the pending list can never disagree about what a
-// summary contains.
+// summary contains. The arr instance comes from the cache row, falling back to
+// the queue row's own matched_arr_instance_id: that copy survives the cache row
+// being deleted (the FK nulls only the cache link), and the instance name is
+// joined through the same expression so a vanished cache still names its arr.
 const importCandidateSummarySelect = `
 		SELECT iq.id, iq.source_file_path, iq.filename, iq.file_size, iq.status,
 		       iq.parsed_raw_json, iq.matched_library_cache_id,
@@ -702,11 +705,13 @@ const importCandidateSummarySelect = `
 		       COALESCE(iq.dismissed_at, ''), COALESCE(iq.stage, ''),
 		       COALESCE(iq.started_at, ''), COALESCE(iq.updated_at, ''),
 		       COALESCE(iq.created_at, ''),
-		       COALESCE(alc.arr_instance_id, 0), COALESCE(ai.name, ''),
+		       COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id, 0),
+		       COALESCE(ai.name, ''),
 		       COALESCE(alc.root_folder_path, '')
 		FROM import_queue iq
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
-		LEFT JOIN arr_instances ai ON ai.id = alc.arr_instance_id`
+		LEFT JOIN arr_instances ai
+		       ON ai.id = COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id)`
 
 // scanImportCandidateSummary decodes one summary row. Target and eligibility
 // are read from the arr_library_cache join; from parsed_raw_json this reader

@@ -128,13 +128,15 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		         WHERE h.sync_job_id = j.id ORDER BY h.id DESC LIMIT 1),
 		       COALESCE(j.start_gated, 0), COALESCE(j.origin_queue_id, 0),
 		       COALESCE(iq.filename, ''), COALESCE(alc.root_folder_path, ''),
-		       COALESCE(alc.arr_instance_id, 0), COALESCE(ai.name, '')
+		       COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id, 0),
+		       COALESCE(ai.name, '')
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
 		JOIN vault_media m ON m.id = a.vault_media_id
 		LEFT JOIN import_queue iq ON iq.id = j.origin_queue_id
 		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
-		LEFT JOIN arr_instances ai ON ai.id = alc.arr_instance_id
+		LEFT JOIN arr_instances ai
+		       ON ai.id = COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id)
 		WHERE j.status IN (`+strings.Join(placeholders, ", ")+`)
 		  AND NOT (j.status = ? AND j.dismissed_at IS NOT NULL)
 		ORDER BY j.id`,

@@ -1029,6 +1029,40 @@ export type BulkApproveRow = {
 }
 
 /**
+ * One row of a bulk language preview (#537): the server's fresh-probe verdict
+ * for the chosen track. `apply` rows are written; every other row carries the
+ * closed machine `code` and the operator sentence `detail` the dialog shows
+ * verbatim. A row is never written when it already carries a tag.
+ */
+export type BulkLanguagePreviewRow = {
+  id: number
+  title: string
+  filename: string
+  stream_index: number
+  /** The track's fresh-probe tag, normalised to ISO 639-1; empty when untagged. */
+  current_language: string
+  /** The desired ISO 639-1 code the operator chose. */
+  language: string
+  apply: boolean
+  code?: string
+  detail?: string
+}
+
+/**
+ * A previewed bulk language plan. `plan_id`/`plan_hash` exist only when at
+ * least one row would apply; apply echoes both back and a missing or mismatched
+ * pair is refused with 409 `stale_plan`.
+ */
+export type BulkLanguagePreviewResponse = {
+  rows: BulkLanguagePreviewRow[]
+  apply: number
+  skip: number
+  plan_id?: string
+  plan_hash?: string
+  expires_at?: string
+}
+
+/**
  * One operator language assignment for a donor row (#197), previewed as
  * `?assign=<queue>:<stream>:<language>`. The listing recomputes the same tracks
  * approve will, so the page's wanted/not-wanted rendering cannot disagree with
@@ -2662,6 +2696,27 @@ export const api = {
     request<BulkResponse>('/api/queue/bulk/dismiss', {
       method: 'POST',
       body: JSON.stringify({ ids }),
+    }),
+  /**
+   * POST /api/queue/bulk/language/preview (#537): probes each selected donor as
+   * it is now and returns one verdict per row. It writes nothing; the cached
+   * plan id/hash is what apply must echo back.
+   */
+  previewQueueLanguage: (ids: number[], streamIndex: number, language: string) =>
+    request<BulkLanguagePreviewResponse>('/api/queue/bulk/language/preview', {
+      method: 'POST',
+      body: JSON.stringify({ ids, stream_index: streamIndex, language }),
+    }),
+  /**
+   * Applies the preview the operator saw (#537). The row's pending language
+   * assignment is a durable, status-preserving write; the server re-probes
+   * every planned row and refuses a stale plan with 409 `stale_plan`. A row
+   * that changed since the preview skips while the rest still apply.
+   */
+  applyQueueLanguage: (planId: string, planHash: string) =>
+    request<BulkResponse>('/api/queue/bulk/language/apply', {
+      method: 'POST',
+      body: JSON.stringify({ plan_id: planId, plan_hash: planHash, confirm: true }),
     }),
   /**
    * Acknowledges a failed queue row. It records the dismissal and leaves the

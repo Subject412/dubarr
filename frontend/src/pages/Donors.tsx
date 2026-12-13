@@ -62,6 +62,7 @@ import {
 import {
   BulkResultPanel,
 } from '../components/queue/BulkResultPanel'
+import { BulkLanguageDialog } from '../components/queue/BulkLanguageDialog'
 import { useRowSelection } from '../lib/use-row-selection'
 import {
   DONOR_FILTER_KEYS,
@@ -2292,6 +2293,16 @@ function DonorsPageContent() {
       }),
     [selectedFiles],
   )
+  // Set language is legal only while a row is waiting for approval; the
+  // preview still reports every captured id, so a row that leaves meanwhile is
+  // a sentence in the plan rather than a silently smaller request.
+  const languageIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) =>
+        file.candidate?.status === 'pending_approval' ? [file.candidate.id] : [],
+      ),
+    [selectedFiles],
+  )
   // The result panel is page state, not query state: a poll or a refetch must
   // not erase it, and only a dismissal or the next action replaces it. Titles
   // are snapshotted at action start because an applied row leaves the listing.
@@ -2304,6 +2315,9 @@ function DonorsPageContent() {
   } | null>(null)
   const [bulkBusy, setBulkBusy] = useState(false)
   const [confirmBulkReject, setConfirmBulkReject] = useState(false)
+  // The dialog's captured row snapshot: opening freezes the ids so a selection
+  // change while it is open never re-scopes the preview or the apply.
+  const [bulkLanguage, setBulkLanguage] = useState<{ files: WatchFile[] } | null>(null)
   const bulkChunk = 50
   const snapshotTitles = (files: WatchFile[]): Record<number, string> => {
     const titles: Record<number, string> = {}
@@ -2373,6 +2387,18 @@ function DonorsPageContent() {
   }
 
   const bulkActions: BulkActionDescriptor[] = [
+    {
+      id: 'language',
+      label: `Set language on ${languageIds.length} ${provenance} ${
+        languageIds.length === 1 ? 'row' : 'rows'
+      }`,
+      disabled: languageIds.length === 0,
+      title:
+        languageIds.length === 0
+          ? 'No selected donor is waiting for approval, so no language can be set.'
+          : 'Preview one track’s language across the selected donors; an existing tag is never overwritten.',
+      onSelect: () => setBulkLanguage({ files: selectedFiles }),
+    },
     {
       id: 'approve',
       label: `Approve ${approveRows.length} ${provenance} ${
@@ -2708,6 +2734,18 @@ function DonorsPageContent() {
           )
         }}
       />
+
+      {bulkLanguage && (
+        <BulkLanguageDialog
+          open
+          files={bulkLanguage.files}
+          onClose={() => setBulkLanguage(null)}
+          onApplied={(results, titles) => {
+            selection.clearFiltered(appliedIds(results))
+            setBulkResult({ action: 'Set language', titles, results })
+          }}
+        />
+      )}
 
       {!files.isLoading && !files.error && items.length === 0 && (
         <EmptyDonors configured={files.data?.configured === true} />

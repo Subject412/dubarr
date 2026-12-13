@@ -24,6 +24,7 @@ import {
   type AuthStatus,
   type BrowseResponse,
   type BulkApproveRow,
+  type BulkLanguagePreviewResponse,
   type BulkResponse,
   type CreateSyncJobBody,
   type ExtractionHistoryItem,
@@ -1015,6 +1016,49 @@ export function useBulkDismissQueueItems(): UseMutationResult<BulkResponse, Erro
   const client = useQueryClient()
   return useMutation({
     mutationFn: (ids) => api.dismissQueueItems(ids),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
+    },
+  })
+}
+
+/** The preview inputs: the captured ids, the track and the desired language. */
+export type BulkLanguagePreviewVariables = {
+  ids: number[]
+  streamIndex: number
+  language: string
+}
+
+/**
+ * Previews setting one track's language across a captured selection (#537).
+ * It writes nothing, so a press is safe to repeat; the caller keeps the plan
+ * id/hash for the apply.
+ */
+export function useBulkLanguagePreview(): UseMutationResult<
+  BulkLanguagePreviewResponse,
+  Error,
+  BulkLanguagePreviewVariables
+> {
+  return useMutation({
+    mutationFn: ({ ids, streamIndex, language }) =>
+      api.previewQueueLanguage(ids, streamIndex, language),
+  })
+}
+
+/**
+ * Applies the previewed bulk language set (#537). Every applied row gains a
+ * durable pending assignment, so the listing is re-read and a former
+ * nothing-wanted row becomes ready. A stale plan is refused with 409; the
+ * caller re-previews rather than writing.
+ */
+export function useBulkLanguageApply(): UseMutationResult<
+  BulkResponse,
+  Error,
+  { planId: string; planHash: string }
+> {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ planId, planHash }) => api.applyQueueLanguage(planId, planHash),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.watchFiles })
     },

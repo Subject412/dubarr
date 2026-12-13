@@ -7,9 +7,10 @@ import {
   type WatchFile,
 } from '../../lib/api'
 import { queryKeys } from '../../lib/hooks'
+import { canMatch, mediaHeading } from '../../lib/queue-identify'
 import { Drawer } from '../Drawer'
 import { Button, Select, Spinner } from '../ui'
-import { IdentifyFailure, IdentifyResult, canMatch, mediaHeading } from './IdentifyResult'
+import { IdentifyFailure, IdentifyResult } from './IdentifyResult'
 
 /** The one sentence a row outside the match gate says, named by the plan. */
 const SKIPPED_SENTENCE = 'This row is not waiting for a match.'

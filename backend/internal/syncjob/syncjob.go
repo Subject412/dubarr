@@ -900,7 +900,7 @@ func (s *Service) handleRequestMux(w http.ResponseWriter, r *http.Request) {
 func (s *Service) requestMuxOne(ctx context.Context, id int64) (store.SyncJobStatus, error) {
 	rec, found, err := s.store.SyncJobByID(ctx, id)
 	if err != nil {
-		return "", fmt.Errorf("syncjob: read job %d: %w", id, err)
+		return "", fmt.Errorf("%w: syncjob: read job %d: %w", errReadSyncJob, id, err)
 	}
 	if !found {
 		return "", syncJobRefusedf(http.StatusNotFound, "sync job not found")

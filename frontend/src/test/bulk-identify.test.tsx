@@ -305,6 +305,31 @@ describe('bulk Identify', () => {
     expect(calls(fetchMock, '/api/queue/7/identify', 'POST')).toHaveLength(1)
   })
 
+  it('ambiguous kind offers the kind buttons for that row', async () => {
+    const { fetchMock } = identifyFetch({
+      files: [notIdentifiedFile],
+      identify: () => ({
+        body: {
+          error: 'Two arr libraries are configured; choose one.',
+          code: 'ambiguous_kind',
+          kinds: ['radarr', 'sonarr'],
+        },
+        status: 409,
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-4')
+    await openIdentifyDrawer(user)
+
+    const row = screen.getByTestId('bulk-identify-row-4')
+    expect(await within(row).findByTestId('identify-ambiguous')).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Radarr' })).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Sonarr' })).toBeInTheDocument()
+  })
+
   it('picking a candidate matches that row only', async () => {
     const { fetchMock } = identifyFetch({
       files: [readyFile, notIdentifiedFile],

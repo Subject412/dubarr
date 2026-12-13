@@ -471,8 +471,22 @@ export type WatchFileCandidate = {
   vault_languages: string[]
   /** Per-track set difference; empty for a row that was not probed. */
   tracks: WatchFileTrack[]
+  /**
+   * The effective pending language choices (#537): the durable bulk intent the
+   * server merged with this request's `?assign=` preview, query winning. A
+   * persisted assignment is what makes an untagged row `ready` on a plain read
+   * and marks its approval `language_confirmed`.
+   */
+  language_assignments: WatchFileLanguageAssignment[]
   /** The recorded extraction error a failed row shows verbatim. */
   error_message?: string
+}
+
+/** One effective language choice on a donor candidate, by ffprobe stream index. */
+export type WatchFileLanguageAssignment = {
+  stream_index: number
+  /** The normalised ISO 639-1 code; never empty in the server's answer. */
+  language: string
 }
 
 /** One media file currently in the Watch Folder; `candidate` is null until the scanner records it. */

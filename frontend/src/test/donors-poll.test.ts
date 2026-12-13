@@ -33,6 +33,7 @@ function file(status: string | null): WatchFile {
             target_languages_known: true,
             vault_languages: [],
             tracks: [],
+            language_assignments: [],
           },
   }
 }

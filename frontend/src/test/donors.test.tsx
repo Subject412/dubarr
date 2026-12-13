@@ -1291,6 +1291,39 @@ describe('donor page states, tracks and explicit approval', () => {
     })
   })
 
+  it('a persisted language survives a refresh', async () => {
+    // A bulk-set language is a durable assignment: the server merges it into
+    // the plain read, so a fresh page shows the picker value without a local
+    // pick and approves the persisted code as confirmed.
+    const persistedFile = {
+      ...assignedFile,
+      candidate: {
+        ...assignedCandidate,
+        language_assignments: [{ stream_index: 1, language: 'pl' }],
+      },
+    }
+    const fetchMock = donorsFetch({ files: [persistedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await openTracks(user, row)
+    expect(
+      within(row).getByRole('combobox', { name: 'Language for track 1' }),
+    ).toHaveValue('Polish (pol)')
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/21/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: true }],
+      })
+    })
+  })
+
   it('sends the force override end-to-end when Start without waiting is ticked', async () => {
     const fetchMock = donorsFetch({
       files: [readyFile],

@@ -66,9 +66,8 @@ import { BulkIdentifyDrawer } from '../components/queue/BulkIdentifyDrawer'
 import {
   IdentifyFailure,
   IdentifyResult,
-  canMatch,
-  mediaHeading,
 } from '../components/queue/IdentifyResult'
+import { canMatch, mediaHeading } from '../lib/queue-identify'
 import { useRowSelection } from '../lib/use-row-selection'
 import {
   DONOR_FILTER_KEYS,
@@ -406,6 +405,28 @@ function languageList(codes: string[]): string {
  * server's `?assign=` answer, so the page cannot out-vote the policy.
  */
 type AssignmentMap = Record<number, Record<number, string>>
+
+/** The persisted bulk language intent (#537), keyed by ffprobe stream index. */
+function mapFromAssignments(
+  assignments: WatchFileCandidate['language_assignments'] | undefined,
+): Record<number, string> {
+  const map: Record<number, string> = {}
+  for (const assignment of assignments ?? []) map[assignment.stream_index] = assignment.language
+  return map
+}
+
+/**
+ * The effective language map for one row (#537): the operator's local picks
+ * shadow the persisted bulk intent for the whole row, so clearing one persisted
+ * track does not resurrect it on the next render, and a persisted assignment is
+ * explicit (it confirms an untagged track on approval).
+ */
+function effectiveAssignments(
+  candidate: WatchFileCandidate,
+  local: Record<number, string> | undefined,
+): Record<number, string> {
+  return local ?? mapFromAssignments(candidate.language_assignments)
+}
 
 /**
  * Whether the donor file itself carries a usable tag. `und` (and an empty tag)
@@ -2040,7 +2061,7 @@ function DonorsPageContent() {
         if (!candidate || candidate.status !== 'pending_approval' || candidate.state !== 'ready') {
           return []
         }
-        const rowAssignments = assignments[candidate.id] ?? {}
+        const rowAssignments = effectiveAssignments(candidate, assignments[candidate.id])
         return [
           {
             id: candidate.id,
@@ -2383,8 +2404,16 @@ function DonorsPageContent() {
     // Naming or clearing a language ends the preview before the debounced
     // refetch can re-render the row; a refetch never resumes playback.
     preview.stop()
+    // The persisted bulk intent is the base of the first local edit: copying it
+    // into the local map makes the local picks the whole row's answer, so
+    // clearing one persisted track shadows it instead of resurrecting it. The
+    // listing read is the authority; a row that left has no base.
+    const persistedBase = (() => {
+      const row = items.find((item) => item.candidate?.id === queueId)?.candidate
+      return row ? mapFromAssignments(row.language_assignments) : {}
+    })()
     setAssignments((current) => {
-      const row = { ...(current[queueId] ?? {}) }
+      const row = { ...(current[queueId] ?? persistedBase) }
       // Clearing is the way back to the track's own tag: deleting the key makes
       // the payload omit `?assign` for the stream instead of sending an empty
       // language the server would read as an unresolvable pick.
@@ -2411,7 +2440,7 @@ function DonorsPageContent() {
       <DonorRow
         key={candidate ? `candidate-${candidate.id}` : file.path}
         file={file}
-        assignments={assignments[candidate?.id ?? -1] ?? {}}
+        assignments={candidate ? effectiveAssignments(candidate, assignments[candidate.id]) : {}}
         donorLanguages={donorLanguages}
         approveError={
           approve.isError && approve.variables?.id === candidate?.id ? approve.error : null

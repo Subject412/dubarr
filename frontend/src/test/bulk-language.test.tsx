@@ -1,0 +1,329 @@
+import { screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { DonorsPage } from '../pages/Donors'
+import { isMethod, jsonResponse, renderWithProviders } from '../test/helpers'
+
+/** The language vocabulary these tests choose from. */
+const LANGUAGE_VOCABULARY = {
+  languages: [
+    { code: 'en', iso3: 'eng', iso2b: 'eng', name: 'English' },
+    { code: 'fr', iso3: 'fra', iso2b: 'fre', name: 'French' },
+    { code: 'pl', iso3: 'pol', iso2b: 'pol', name: 'Polish' },
+  ],
+}
+
+const SETTINGS = {
+  settings: {
+    'watch.options': {
+      scan_interval_sec: 10,
+      stability_check_interval_sec: 5,
+      process_mode: 'manual',
+    },
+    'security.options': { allow_force_tag_override: false },
+  },
+}
+
+const track = (overrides: Record<string, unknown> = {}) => ({
+  stream_index: 1,
+  language: '',
+  language_raw: 'und',
+  title: 'Surround',
+  codec: 'eac3',
+  channels: 6,
+  channel_layout: '5.1',
+  wanted: false,
+  mux: false,
+  reuse_vault_track_id: 0,
+  target_has: false,
+  vault_has: false,
+  reason: 'untagged',
+  ...overrides,
+})
+
+const candidate = (id: number, overrides: Record<string, unknown> = {}) => ({
+  id,
+  status: 'pending_approval',
+  matched: true,
+  state: 'nothing_wanted',
+  state_reason: 'Nothing to take: the donor track has no language tag.',
+  library_title: `Donor ${id}`,
+  year: 2026,
+  media_type: 'movie',
+  season_number: null,
+  episode_number: null,
+  target_filename: `Donor ${id} (2026).mkv`,
+  target_path: `/media/Movies/Donor ${id} (2026).mkv`,
+  arr_instance_id: 1,
+  arr_instance_name: 'Radarr',
+  root_folder: '/media/Movies',
+  parse_confidence: 'exact',
+  matched_by: 'tmdb',
+  parsed_title: `Donor ${id}`,
+  parsed_year: 2026,
+  target_languages: ['en'],
+  target_languages_known: true,
+  vault_languages: [],
+  tracks: [track()],
+  language_assignments: [],
+  ...overrides,
+})
+
+const file = (candidateValue: ReturnType<typeof candidate>) => ({
+  path: `/watch/${candidateValue.library_title}.mkv`,
+  filename: `${candidateValue.library_title}.mkv`,
+  file_size: 1024,
+  modified_at: '2026-12-01T10:00:00Z',
+  candidate: candidateValue,
+})
+
+const untaggedFile = file(candidate(21))
+/** A track that already carries its tag: the plan must never write it. */
+const taggedFile = file(
+  candidate(7, {
+    state: 'ready',
+    state_reason: '1 of 1 donor track is wanted.',
+    tracks: [
+      track({
+        language: 'en',
+        language_raw: 'eng',
+        wanted: true,
+        mux: true,
+        target_has: true,
+        vault_has: true,
+        reason: 'wanted_target_and_vault',
+      }),
+    ],
+  }),
+)
+
+type PreviewAnswer = { body: unknown; status?: number }
+
+/**
+ * One mock for the bulk language dialog: the listing, the settings/language
+ * reads and the preview/apply pair. A test supplies the server's per-row plan
+ * and the apply refusal it wants to observe.
+ */
+function languageFetch(options: {
+  files: unknown[]
+  preview: (body: { ids: number[]; stream_index: number; language: string }) => PreviewAnswer
+  apply?: (body: { plan_id: string; plan_hash: string; confirm: boolean }) => PreviewAnswer
+}) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/api/watch/files') && isMethod(init, 'GET')) {
+      return jsonResponse({
+        watch_dir: '/watch',
+        configured: true,
+        scan_error: '',
+        policy_error: '',
+        items: options.files,
+      })
+    }
+    if (url.includes('/api/languages')) return jsonResponse(LANGUAGE_VOCABULARY)
+    if (url.includes('/api/settings') && isMethod(init, 'GET')) return jsonResponse(SETTINGS)
+    if (/\/api\/queue\/bulk\/language\/preview/.test(url)) {
+      const body = JSON.parse(String(init?.body)) as {
+        ids: number[]
+        stream_index: number
+        language: string
+      }
+      const answer = options.preview(body)
+      return jsonResponse(answer.body, answer.status ?? 200)
+    }
+    if (/\/api\/queue\/bulk\/language\/apply/.test(url)) {
+      const body = JSON.parse(String(init?.body)) as {
+        plan_id: string
+        plan_hash: string
+        confirm: boolean
+      }
+      const answer = options.apply?.(body) ?? {
+        body: { results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }] },
+      }
+      return jsonResponse(answer.body, answer.status ?? 200)
+    }
+    return jsonResponse({ error: 'unexpected' }, 404)
+  })
+}
+
+function calls(fetchMock: ReturnType<typeof vi.fn>, fragment: string, method: string) {
+  return fetchMock.mock.calls.filter(
+    ([url, init]) =>
+      String(url).includes(fragment) && isMethod(init as RequestInit | undefined, method),
+  )
+}
+
+/** Opens the dialog over the whole listing and picks Polish for track 1. */
+async function openPlan(
+  user: ReturnType<typeof userEvent.setup>,
+  fetchMock: ReturnType<typeof vi.fn>,
+  firstId = 7,
+) {
+  await screen.findByTestId(`donor-item-${firstId}`)
+  await user.click(screen.getByTestId('queue-select-all'))
+  await user.click(screen.getByTestId('bulk-action-language'))
+  await user.click(screen.getByRole('combobox', { name: 'Language for the bulk set' }))
+  await user.click(await screen.findByRole('option', { name: 'Polish (pol)' }))
+  await user.click(screen.getByRole('button', { name: 'Preview' }))
+  await waitFor(() =>
+    expect(calls(fetchMock, '/api/queue/bulk/language/preview', 'POST')).toHaveLength(1),
+  )
+}
+
+describe('bulk language dialog', () => {
+  it('previews track 1 as Polish and skips an already tagged row', async () => {
+    const fetchMock = languageFetch({
+      files: [taggedFile, untaggedFile],
+      preview: (body) => ({
+        body: {
+          rows: [
+            {
+              id: 7,
+              title: 'Donor 7',
+              filename: taggedFile.filename,
+              stream_index: body.stream_index,
+              current_language: 'en',
+              language: body.language,
+              apply: false,
+              code: 'already_tagged',
+              detail: 'track 1 is already tagged en',
+            },
+            {
+              id: 21,
+              title: 'Donor 21',
+              filename: untaggedFile.filename,
+              stream_index: body.stream_index,
+              current_language: '',
+              language: body.language,
+              apply: true,
+            },
+          ],
+          apply: 1,
+          skip: 1,
+          plan_id: 'bl-preview',
+          plan_hash: 'sha256:preview',
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await openPlan(user, fetchMock)
+
+    expect(JSON.parse(String(calls(fetchMock, '/api/queue/bulk/language/preview', 'POST')[0][1]?.body))).toEqual({
+      ids: [7, 21],
+      stream_index: 1,
+      language: 'pl',
+    })
+    expect(screen.getByTestId('bulk-language-row-7')).toHaveTextContent(
+      'Skipped — track 1 is already tagged en',
+    )
+    expect(screen.getByTestId('bulk-language-row-21')).toHaveTextContent('Will apply')
+    expect(screen.getByTestId('bulk-language-summary')).toHaveTextContent('1 will apply, 1 skipped')
+  })
+
+  it('applies the plan and reports per-row outcomes', async () => {
+    const fetchMock = languageFetch({
+      files: [untaggedFile],
+      preview: (body) => ({
+        body: {
+          rows: [
+            {
+              id: 21,
+              title: 'Donor 21',
+              filename: untaggedFile.filename,
+              stream_index: body.stream_index,
+              current_language: '',
+              language: body.language,
+              apply: true,
+            },
+          ],
+          apply: 1,
+          skip: 0,
+          plan_id: 'bl-apply',
+          plan_hash: 'sha256:apply',
+        },
+      }),
+      apply: () => ({
+        body: { results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }] },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await openPlan(user, fetchMock, 21)
+    await user.click(screen.getByRole('button', { name: 'Apply plan' }))
+    expect(
+      screen.getByRole('heading', { name: 'Set track 1 to Polish on 1 donor?' }),
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Set language' }))
+
+    const applies = calls(fetchMock, '/api/queue/bulk/language/apply', 'POST')
+    expect(applies).toHaveLength(1)
+    expect(JSON.parse(String(applies[0][1]?.body))).toEqual({
+      plan_id: 'bl-apply',
+      plan_hash: 'sha256:apply',
+      confirm: true,
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
+        'Set language: 1 applied, 0 skipped, 0 failed.',
+      ),
+    )
+    // The dialog closes; the result panel keeps the outcome.
+    expect(screen.queryByRole('heading', { name: 'Set a donor language' })).not.toBeInTheDocument()
+  })
+
+  it('a stale plan re-previews instead of writing', async () => {
+    const fetchMock = languageFetch({
+      files: [untaggedFile],
+      preview: (body) => ({
+        body: {
+          rows: [
+            {
+              id: 21,
+              title: 'Donor 21',
+              filename: untaggedFile.filename,
+              stream_index: body.stream_index,
+              current_language: '',
+              language: body.language,
+              apply: true,
+            },
+          ],
+          apply: 1,
+          skip: 0,
+          plan_id: 'bl-stale',
+          plan_hash: 'sha256:stale',
+        },
+      }),
+      apply: () => ({
+        body: {
+          error: 'the queue changed since the preview; preview again',
+          code: 'stale_plan',
+        },
+        status: 409,
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await openPlan(user, fetchMock, 21)
+    await user.click(screen.getByRole('button', { name: 'Apply plan' }))
+    await user.click(screen.getByRole('button', { name: 'Set language' }))
+
+    await waitFor(() =>
+      expect(calls(fetchMock, '/api/queue/bulk/language/preview', 'POST')).toHaveLength(2),
+    )
+    expect(
+      screen.getByText(/the queue changed since the preview; preview again/),
+    ).toBeInTheDocument()
+    expect(screen.queryByTestId('bulk-result-panel')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('heading', { name: /Set track 1 to Polish/ }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Set a donor language' })).toBeInTheDocument()
+  })
+})

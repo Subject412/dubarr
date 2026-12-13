@@ -210,6 +210,14 @@ func (h *hintHarness) cancel(id int64) *httptest.ResponseRecorder {
 	return rec
 }
 
+func (h *hintHarness) requestMux(id int64) *httptest.ResponseRecorder {
+	h.t.Helper()
+	rec := httptest.NewRecorder()
+	h.f.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost,
+		fmt.Sprintf("/api/sync/jobs/%d/mux", id), nil))
+	return rec
+}
+
 type hintPayload struct {
 	HintID int64     `json:"hint_id"`
 	State  string    `json:"state"`
@@ -826,6 +834,51 @@ func TestCancelRouteDismissesReview(t *testing.T) {
 	hints, err := h.f.db.ListSyncHints(context.Background(), review)
 	if err != nil || len(hints) != 1 {
 		t.Errorf("hints after cancel = %d/%v, want the history kept", len(hints), err)
+	}
+}
+
+// TestCancelRouteKeepsReadSentence: extracting cancelOne must answer a failed
+// job read with the read sentence, not the cancel write fallback.
+func TestCancelRouteKeepsReadSentence(t *testing.T) {
+	h := newHintHarness(t)
+	id := h.newJob(store.SyncJobQueued)
+	if _, err := h.f.db.DB.Exec(`ALTER TABLE sync_mux_jobs RENAME TO sync_mux_jobs_unreadable`); err != nil {
+		t.Fatalf("hide sync_mux_jobs: %v", err)
+	}
+
+	rec := h.cancel(id)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("cancel read failure = %d %s, want 500", rec.Code, rec.Body)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode cancel error: %v", err)
+	}
+	if body["error"] != "could not read the sync job" {
+		t.Errorf("cancel read failure message = %q, want the read sentence", body["error"])
+	}
+}
+
+// TestRequestMuxRouteKeepsReadSentence: requestMuxOne must answer a failed job
+// read with the read sentence, not the mux write fallback.
+func TestRequestMuxRouteKeepsReadSentence(t *testing.T) {
+	h := newHintHarness(t)
+	h.f.presence.running.Store(true)
+	id := h.newJob(store.SyncJobQueued)
+	if _, err := h.f.db.DB.Exec(`ALTER TABLE sync_mux_jobs RENAME TO sync_mux_jobs_unreadable`); err != nil {
+		t.Fatalf("hide sync_mux_jobs: %v", err)
+	}
+
+	rec := h.requestMux(id)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("mux read failure = %d %s, want 500", rec.Code, rec.Body)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode mux error: %v", err)
+	}
+	if body["error"] != "could not read the sync job" {
+		t.Errorf("mux read failure message = %q, want the read sentence", body["error"])
 	}
 }
 

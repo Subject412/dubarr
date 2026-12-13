@@ -623,31 +623,46 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rec, found, err := s.store.SyncJobByID(r.Context(), id)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the sync job")
+	if _, err := s.cancelOne(r.Context(), id); err != nil {
+		writeSyncJobRefusal(w, err, "could not cancel the sync job")
 		return
 	}
-	if !found {
-		writeError(w, http.StatusNotFound, "sync job not found")
-		return
-	}
-	if !store.CanTransitionSyncJob(rec.Status, store.SyncJobCancelled) {
-		writeError(w, http.StatusConflict, "only a queued, held or needs-review job can be cancelled")
-		return
-	}
-	cancelled, err := s.store.CancelSyncJob(r.Context(), id, store.CancelReasonOperator)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not cancel the sync job")
-		return
-	}
-	if !cancelled {
-		writeError(w, http.StatusConflict, "the job changed state before it could be cancelled")
-		return
-	}
-	s.dropPreview(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":    id,
 		"state": string(store.SyncJobCancelled),
 	})
+}
+
+// errReadSyncJob marks a failed job read before any write. The cancel route
+// answers it with the read sentence rather than its write fallback, and it is
+// deliberately not a skip type: a read fault is an unexpected error, so the
+// bulk loop still reports the row as failed rather than skipped.
+var errReadSyncJob = errors.New("could not read the sync job")
+
+// cancelOne withdraws one job: the precheck asks CanTransitionSyncJob and the
+// store's guarded write stays the authority, so a row that moves underneath us
+// is refused too. A successful cancel drops the job's disposable preview
+// samples, exactly as the single route always did. It returns cancelled on
+// success and the refused row's status otherwise, so the bulk loop can report
+// the same outcome without retyping the sentences.
+func (s *Service) cancelOne(ctx context.Context, id int64) (store.SyncJobStatus, error) {
+	rec, found, err := s.store.SyncJobByID(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("%w: syncjob: read job %d: %w", errReadSyncJob, id, err)
+	}
+	if !found {
+		return "", syncJobRefusedf(http.StatusNotFound, "sync job not found")
+	}
+	if !store.CanTransitionSyncJob(rec.Status, store.SyncJobCancelled) {
+		return rec.Status, syncJobRefusedf(http.StatusConflict, "only a queued, held or needs-review job can be cancelled")
+	}
+	cancelled, err := s.store.CancelSyncJob(ctx, id, store.CancelReasonOperator)
+	if err != nil {
+		return rec.Status, fmt.Errorf("syncjob: cancel job %d: %w", id, err)
+	}
+	if !cancelled {
+		return rec.Status, syncJobRefusedf(http.StatusConflict, "the job changed state before it could be cancelled")
+	}
+	s.dropPreview(id)
+	return store.SyncJobCancelled, nil
 }

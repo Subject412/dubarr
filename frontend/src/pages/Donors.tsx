@@ -1,15 +1,25 @@
-import { useEffect, useId, useMemo, useRef, useState, Fragment } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   ApiError,
   api,
   type ApproveQueueTrack,
+  type BulkApproveRow,
+  type BulkRowResult,
   type DonorState,
   type LanguageOption,
   type LibrarySearchItem,
   type QueueIdentifyCandidate,
-  type QueueIdentifyParse,
   type QueueIdentifyResponse,
   type QueueUpgradePreview,
   type WatchFile,
@@ -23,6 +33,10 @@ import { setStateLabel } from '../lib/vault'
 import {
   queryKeys,
   useApproveQueueItem,
+  useBulkApproveQueueItems,
+  useBulkDismissQueueItems,
+  useBulkRejectQueueItems,
+  useBulkRequeueQueueItems,
   useDebouncedValue,
   useDismissQueueItem,
   useIdentifyQueueItem,
@@ -33,7 +47,37 @@ import {
   useSettings,
   useWatchFiles,
 } from '../lib/hooks'
-import { Alert, Badge, Button, Card, Input, PageHeader, Spinner } from '../components/ui'
+import { Alert, Badge, Button, Card, Checkbox, Input, PageHeader, Spinner } from '../components/ui'
+import {
+  QueueFilterBar,
+  type QueueSelectAll,
+  type QueueFilterField,
+  type QueueSortOption,
+} from '../components/queue/QueueFilterBar'
+import {
+  BulkActionBar,
+  type BulkActionDescriptor,
+} from '../components/queue/BulkActionBar'
+import {
+  BulkResultPanel,
+} from '../components/queue/BulkResultPanel'
+import { BulkLanguageDialog } from '../components/queue/BulkLanguageDialog'
+import { BulkIdentifyDrawer } from '../components/queue/BulkIdentifyDrawer'
+import {
+  IdentifyFailure,
+  IdentifyResult,
+} from '../components/queue/IdentifyResult'
+import { canMatch, mediaHeading } from '../lib/queue-identify'
+import { useRowSelection } from '../lib/use-row-selection'
+import {
+  DONOR_FILTER_KEYS,
+  donorFilterRow,
+  donorSortKey,
+  matchesQueueFilters,
+  queueFilterChips,
+  sortQueueItems,
+  useQueueFilterState,
+} from '../lib/queue-filters'
 import { LanguageCombobox } from '../components/LanguageCombobox'
 import { ProcessModeSwitch } from '../components/ProcessModeSwitch'
 import { Menu, type MenuItem } from '../components/Menu'
@@ -66,6 +110,28 @@ const stateView: Record<DonorState, { tone: 'success' | 'warning' | 'danger' | '
 function viewOf(state: string): (typeof stateView)[DonorState] {
   return stateView[state as DonorState] ?? { tone: 'neutral', label: state }
 }
+
+/** The state filter/sort order: the declared lifecycle order, not the alphabet. */
+const donorStateOrder: string[] = Object.keys(stateView)
+
+/**
+ * The media filter's options (#543). "series" is a real Sonarr target and
+ * "unmatched" is the parked row with no arr target at all, so no row is
+ * reachable only by clearing a filter.
+ */
+const donorMediaOptions = [
+  { value: 'movie', label: 'Movies (Radarr target)' },
+  { value: 'series', label: 'Series (Sonarr target)' },
+  { value: 'unmatched', label: 'Unmatched / no arr target' },
+]
+
+const donorSortOptions: QueueSortOption[] = [
+  { value: '', label: 'Server order' },
+  { value: 'title', label: 'Title' },
+  { value: 'season', label: 'Season' },
+  { value: 'episode', label: 'Episode' },
+  { value: 'state', label: 'State' },
+]
 
 /** The extraction stage as the row reads it; an unrecorded stage is just the start. */
 const stageLabel: Record<string, string> = {
@@ -136,19 +202,6 @@ function canReject(state: DonorState): boolean {
  */
 function canIdentify(state: DonorState): boolean {
   return state === 'not_identified' || state === 'not_in_library' || state === 'needs_match'
-}
-
-/**
- * Whether the row's match can be set or changed by hand (#542). The server
- * allows a pick on any `pending_approval` row, including one the matcher already
- * matched exactly: a wrong automatic match is correctable without rejecting the
- * row. The state gate cannot express that — `ready`, `nothing_wanted` and
- * `multi_episode_parked` are all pending — so the persisted status decides.
- * `not_picked_up` has no candidate, and an extracting or terminal row is refused
- * with a 422, so neither offers the path.
- */
-function canMatch(candidate: WatchFileCandidate | null): candidate is WatchFileCandidate {
-  return candidate !== null && candidate.status === 'pending_approval'
 }
 
 /**
@@ -353,6 +406,28 @@ function languageList(codes: string[]): string {
  */
 type AssignmentMap = Record<number, Record<number, string>>
 
+/** The persisted bulk language intent (#537), keyed by ffprobe stream index. */
+function mapFromAssignments(
+  assignments: WatchFileCandidate['language_assignments'] | undefined,
+): Record<number, string> {
+  const map: Record<number, string> = {}
+  for (const assignment of assignments ?? []) map[assignment.stream_index] = assignment.language
+  return map
+}
+
+/**
+ * The effective language map for one row (#537): the persisted bulk intent is
+ * the base and the operator's local picks override it stream by stream. A
+ * cleared local pick falls back to the persisted assignment, so an assignment
+ * the server recorded stays explicit (and confirmed) until it is replaced.
+ */
+function effectiveAssignments(
+  candidate: WatchFileCandidate,
+  local: Record<number, string> | undefined,
+): Record<number, string> {
+  return { ...mapFromAssignments(candidate.language_assignments), ...local }
+}
+
 /**
  * Whether the donor file itself carries a usable tag. `und` (and an empty tag)
  * is not one: the operator names it and the server archives what they chose.
@@ -407,6 +482,7 @@ function EmptyPolicyHint({
 function TrackLanguageCell({
   track,
   assignment,
+  locallyPicked,
   onAssign,
   allowedCodes,
   policyConfigured,
@@ -414,6 +490,12 @@ function TrackLanguageCell({
 }: {
   track: WatchFileTrack
   assignment?: string
+  /**
+   * Whether the operator picked this stream on the page. Clear only undoes that
+   * pick; a value that arrived in the server's map is not evidence of a stored
+   * choice, because `?assign` is echoed back into `language_assignments`.
+   */
+  locallyPicked: boolean
   onAssign: (streamIndex: number, language: string) => void
   /** The codes the donor policy admits; undefined leaves the vocabulary whole. */
   allowedCodes?: string[]
@@ -428,6 +510,12 @@ function TrackLanguageCell({
   const editable = !fileTagged(track) || assignment !== undefined || invalidLanguage !== undefined
   const rawValue = assignment ?? track.language
   const value = canonicalLanguage(rawValue, vocabulary) || rawValue
+  // The listing merges the request's `?assign` into `language_assignments`, so
+  // the operator's own pick comes back looking persisted and cannot be told
+  // apart there. Gating on the local map keeps Clear for the pick it can undo
+  // and hides it for a value the next read will still serve. An empty field
+  // keeps the empty row: there is nothing to fall back to.
+  const clearable = locallyPicked || value === ''
   const errorId = `track-language-error-${track.stream_index}`
   const invalidCode = invalidLanguage
     ? canonicalLanguage(invalidLanguage, vocabulary) || invalidLanguage
@@ -495,7 +583,7 @@ function TrackLanguageCell({
         onChange={(language) => onAssign(track.stream_index, language)}
         ariaLabel={`Language for track ${track.stream_index}`}
         placeholder="Search languages"
-        allowClear
+        allowClear={clearable}
         allowedCodes={allowedCodes}
         invalid={invalidLanguage !== undefined}
         aria-describedby={invalidLanguage ? errorId : undefined}
@@ -537,6 +625,7 @@ function TrackTable({
   tracks,
   selected,
   assignments,
+  localAssignments,
   onToggle,
   onAssign,
   onUpgrade,
@@ -549,6 +638,8 @@ function TrackTable({
   tracks: WatchFileTrack[]
   selected: number[]
   assignments: Record<number, string>
+  /** The operator's own picks on this row, so Clear never claims to undo one. */
+  localAssignments: Record<number, string>
   onToggle: (track: WatchFileTrack) => void
   onAssign: (streamIndex: number, language: string) => void
   /** Offered only for a vault-held track on a row that can still be replaced. */
@@ -599,6 +690,7 @@ function TrackTable({
                     <TrackLanguageCell
                       track={track}
                       assignment={assignments[track.stream_index]}
+                      locallyPicked={localAssignments[track.stream_index] !== undefined}
                       onAssign={onAssign}
                       allowedCodes={allowedCodes}
                       policyConfigured={policyConfigured}
@@ -674,19 +766,6 @@ function audioSummary(track: {
 }): string {
   const layout = track.channels || `${track.channel_count}ch`
   return `${track.codec || '—'} · ${layout} · ${bitrateLabel(track.bitrate_bps)}`
-}
-
-/** The row heading: the library title, the parsed title, or the watch filename. */
-function mediaHeading(candidate: WatchFileCandidate, filename: string): string {
-  if (candidate.library_title) {
-    return candidate.year ? `${candidate.library_title} (${candidate.year})` : candidate.library_title
-  }
-  if (candidate.parsed_title) {
-    return candidate.parsed_year
-      ? `${candidate.parsed_title} (${candidate.parsed_year})`
-      : candidate.parsed_title
-  }
-  return filename
 }
 
 /**
@@ -786,189 +865,6 @@ function LibrarySearchBox({ onSelect }: { onSelect: (entry: LibrarySearchItem) =
   )
 }
 
-/** Capitalises a server-named arr kind for its button: radarr → Radarr. */
-function kindLabel(kind: string): string {
-  return kind.charAt(0).toUpperCase() + kind.slice(1)
-}
-
-/**
- * Explains an identify failure in the operator's terms, not arr's. An ambiguous
- * appliance is a choice, not a dead end: the server names the libraries and the
- * panel offers exactly those, so the UI can never invent one.
- */
-function IdentifyFailure({
-  error,
-  identifyingKind,
-  onChooseKind,
-}: {
-  error: Error
-  identifyingKind?: string
-  onChooseKind: (kind: string) => void
-}) {
-  const notConfigured = error instanceof ApiError && error.code === 'not_configured'
-  if (notConfigured) {
-    return (
-      <p className="mt-2 text-xs text-amber-300/90">
-        arr is not configured for this release — add the instance under Settings → Connections.{' '}
-        <span className="text-zinc-500">({error.message})</span>
-      </p>
-    )
-  }
-  if (error instanceof ApiError && error.code === 'ambiguous_kind') {
-    const kinds = error.kinds ?? []
-    return (
-      <div
-        className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3"
-        data-testid="identify-ambiguous"
-      >
-        <p className="text-xs text-amber-300/90">{error.message}</p>
-        {kinds.length > 0 && (
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            {kinds.map((kind) => (
-              <Button
-                key={kind}
-                variant="secondary"
-                size="sm"
-                disabled={identifyingKind !== undefined}
-                onClick={() => onChooseKind(kind)}
-              >
-                {kindLabel(kind)}
-              </Button>
-            ))}
-          </div>
-        )}
-        {identifyingKind && (
-          <p className="mt-2 text-xs text-zinc-400" data-testid="identify-kind-in-flight">
-            Identifying against {kindLabel(identifyingKind)}…
-          </p>
-        )}
-      </div>
-    )
-  }
-  const refusal =
-    error instanceof ApiError && (error.code === 'kind_conflict' || error.code === 'invalid_kind')
-  if (refusal) {
-    return <p className="mt-2 text-xs text-amber-300/90">{error.message}</p>
-  }
-  return <p className="mt-2 text-xs text-red-400">Identify failed: {error.message}</p>
-}
-
-/**
- * The ids arr resolved, in the order the identify sentence names them. An
- * absent id is not "id 0", so only what arr actually reported is listed.
- */
-function parseIdEvidence(parse: QueueIdentifyParse): string[] {
-  const ids: string[] = []
-  if (parse.tmdb_id) ids.push(`tmdb ${parse.tmdb_id}`)
-  if (parse.tvdb_id) ids.push(`tvdb ${parse.tvdb_id}`)
-  if (parse.imdb_id) ids.push(`imdb ${parse.imdb_id}`)
-  return ids
-}
-
-/** How a candidate was found, in the operator's words; unknown values stay raw. */
-const matchedByLabel: Record<string, string> = {
-  parse_id: 'arr id',
-  parse: 'arr title',
-  mirror: 'library search',
-}
-
-function evidenceLabel(matchedBy: string): string {
-  return matchedByLabel[matchedBy] ?? (matchedBy.trim() === '' ? 'unknown' : matchedBy)
-}
-
-/** The identify result: what arr thought of the release name and the library rows it matched. */
-function IdentifyResult({
-  result,
-  pickingId,
-  onPick,
-  pickError,
-}: {
-  result: QueueIdentifyResponse
-  pickingId: number | null
-  onPick: (candidate: QueueIdentifyCandidate) => void
-  pickError: Error | null
-}) {
-  const idEvidence = parseIdEvidence(result.parse)
-  const idLookup = result.id_lookup === true
-  return (
-    <div className="mt-2" data-testid="identify-result">
-      {result.parse.parsed && (
-        <p className="text-xs text-zinc-400">
-          arr parsed{' '}
-          <span className="font-medium text-zinc-200">
-            {result.parse.title}
-            {result.parse.year ? ` (${result.parse.year})` : ''}
-          </span>
-          {result.parse.quality ? ` · ${result.parse.quality}` : ''}
-          {result.parse.confidence ? ` · ${Math.round(result.parse.confidence * 100)}%` : ''}
-          {idEvidence.length > 0 ? ` · ${idEvidence.join(', ')}` : ''}
-        </p>
-      )}
-      {!result.parse.parsed && !result.parse.error && idEvidence.length > 0 && (
-        <p className="text-xs text-zinc-400" data-testid="identify-id-only">
-          arr could not read a title from this release name, but resolved{' '}
-          <span className="font-medium text-zinc-200">{idEvidence.join(', ')}</span>.
-        </p>
-      )}
-      {!result.parse.parsed && !result.parse.error && idEvidence.length === 0 && (
-        <p className="text-xs text-amber-300/90" data-testid="identify-unparsable">
-          arr could not parse this release name. Enter a title and try again.
-        </p>
-      )}
-      {result.parse.error ? (
-        <p className="mt-1 text-xs text-red-400" data-testid="identify-parse-error">
-          {result.parse.error}
-        </p>
-      ) : null}
-      {!result.parse.parsed && result.candidates.length > 0 && (
-        <p className="mt-2 text-xs text-zinc-400">From your synced library</p>
-      )}
-      {result.candidates.length === 0 ? (
-        idLookup && idEvidence.length > 0 ? (
-          <p className="mt-1 text-xs text-zinc-500" data-testid="identify-id-not-in-library">
-            arr resolved <span className="font-medium text-zinc-300">{idEvidence.join(', ')}</span>,
-            an id that is not in the synced library. Refresh the Library so the row is mirrored,
-            then identify again.
-          </p>
-        ) : idEvidence.length > 0 ? (
-          <p className="mt-1 text-xs text-zinc-500" data-testid="identify-id-unusable">
-            arr resolved <span className="font-medium text-zinc-300">{idEvidence.join(', ')}</span>,
-            but that id alone does not identify one library item (an episode needs its season and
-            episode). Match the row by hand below.
-          </p>
-        ) : result.parse.parsed ? (
-          <p className="mt-1 text-xs text-zinc-500">
-            No library candidates — sync the arr library, or search it manually below.
-          </p>
-        ) : null
-      ) : (
-        <ul className="mt-2 space-y-1">
-          {result.candidates.map((candidate) => (
-            <li key={candidate.library_cache_id}>
-              <button
-                type="button"
-                onClick={() => onPick(candidate)}
-                disabled={pickingId !== null}
-                className="flex w-full items-center justify-between gap-2 rounded-md border border-ink-700 bg-ink-950/60 px-3 py-1.5 text-left text-sm text-zinc-200 hover:border-accent-500 hover:bg-ink-800 disabled:opacity-60"
-              >
-                <span className="truncate">
-                  {candidate.year ? `${candidate.title} (${candidate.year})` : candidate.title}
-                </span>
-                <span className="shrink-0 text-xs text-zinc-500" data-testid="candidate-evidence">
-                  {pickingId === candidate.library_cache_id
-                    ? 'matching…'
-                    : `${Math.round(candidate.confidence * 100)}% · ${candidate.media_type} · ${evidenceLabel(candidate.matched_by)}`}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {pickError && <p className="mt-1 text-xs text-red-400">Could not match: {pickError.message}</p>}
-    </div>
-  )
-}
-
 /**
  * The sources an automatic match can name, in the operator's words. The server
  * owns the four values; an unknown one stays raw rather than being guessed.
@@ -1038,8 +934,11 @@ function stateTextClass(state: DonorState): string {
 function DonorRow({
   file,
   assignments,
+  localAssignments,
   approveError,
   forceAllowed,
+  bulkSelected,
+  onToggleSelected,
   onApprove,
   onReject,
   onDismiss,
@@ -1056,14 +955,19 @@ function DonorRow({
   donorLanguages,
 }: {
   file: WatchFile
-  /** The operator's language choices for this row, by stream index. */
+  /** The persisted assignment merged with the operator's local picks, by stream index. */
   assignments: Record<number, string>
+  /** The page's own picks for this row, before the server's map is merged in. */
+  localAssignments: Record<number, string>
   /** `languages.policy.donor_languages`; undefined while settings are unresolved. */
   donorLanguages?: string[]
   /** The refusal the server sent back for this row's approval, verbatim. */
   approveError: Error | null
   /** `security.options.allow_force_tag_override`: offer "start without waiting". */
   forceAllowed: boolean
+  /** The page's bulk selection holds this row's candidate id. */
+  bulkSelected: boolean
+  onToggleSelected: () => void
   onApprove: (id: number, tracks: ApproveQueueTrack[], forceIgnoreTagFilter: boolean) => void
   onReject: (id: number) => void
   onDismiss: (id: number) => void
@@ -1501,21 +1405,38 @@ function DonorRow({
     <div data-testid={candidate ? `donor-item-${candidate.id}` : `donor-item-${file.path}`}>
       <Card className="overflow-hidden [&>div]:p-3">
         <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium text-zinc-200" title={heading}>
-              {heading}
-            </p>
-            <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
-              <span className="min-w-0 truncate font-mono text-zinc-400" title={file.filename}>
-                {file.filename}
-              </span>
-              {selectableTracks.length > 0 && (
-                <span className="shrink-0" data-testid="donor-selected-count">
-                  {selectedTracks.length} of {selectableTracks.length}{' '}
-                  {selectableTracks.length === 1 ? 'track' : 'tracks'}
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <div className="pt-0.5">
+              <Checkbox
+                label={`Select ${heading}`}
+                checked={bulkSelected}
+                onChange={onToggleSelected}
+                disabled={candidate === null}
+                title={
+                  candidate === null
+                    ? 'This file has not been picked up yet.'
+                    : bulkSelected
+                      ? 'Remove this donor from the selection.'
+                      : 'Add this donor to the selection.'
+                }
+              />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-medium text-zinc-200" title={heading}>
+                {heading}
+              </p>
+              <div className="mt-1 flex min-w-0 items-center gap-x-3 text-[11px] text-zinc-500">
+                <span className="min-w-0 truncate font-mono text-zinc-400" title={file.filename}>
+                  {file.filename}
                 </span>
-              )}
-              {episode && <span className="shrink-0 text-zinc-400">{episode}</span>}
+                {selectableTracks.length > 0 && (
+                  <span className="shrink-0" data-testid="donor-selected-count">
+                    {selectedTracks.length} of {selectableTracks.length}{' '}
+                    {selectableTracks.length === 1 ? 'track' : 'tracks'}
+                  </span>
+                )}
+                {episode && <span className="shrink-0 text-zinc-400">{episode}</span>}
+              </div>
             </div>
           </div>
           <div className="flex shrink-0 items-center justify-end gap-1.5">
@@ -1669,6 +1590,7 @@ function DonorRow({
             tracks={tracks}
             selected={selected}
             assignments={assignments}
+            localAssignments={localAssignments}
             onToggle={toggleTrack}
             onAssign={onAssign}
             onUpgrade={upgradeable ? openUpgrade : undefined}
@@ -1968,6 +1890,7 @@ function DonorRow({
                     key={track.stream_index}
                     track={track}
                     assignment={assignments[track.stream_index]}
+                    locallyPicked={localAssignments[track.stream_index] !== undefined}
                     onAssign={onAssign}
                     allowedCodes={allowedCodes}
                     policyConfigured={policyConfigured}
@@ -2077,23 +2000,411 @@ function DonorsPageContent() {
   const dismiss = useDismissQueueItem()
   const identify = useIdentifyQueueItem()
   const match = useMatchQueueItem()
-  const items = files.data?.items ?? []
+  // Bulk actions (#537): each row reports its own outcome, and the listing is
+  // re-read once the envelope lands.
+  const bulkApprove = useBulkApproveQueueItems()
+  const bulkReject = useBulkRejectQueueItems()
+  const bulkRequeue = useBulkRequeueQueueItems()
+  const bulkDismiss = useBulkDismissQueueItems()
+  const items = useMemo(() => files.data?.items ?? [], [files.data?.items])
+  // The filter state lives in the URL only (#543): refresh survives, a fresh
+  // visit resets. The listing is filtered through a deferred copy so typing a
+  // title never blocks on the cards behind it.
+  const { filters, sort, setFilter, removeFilter, setSort, clearAll } =
+    useQueueFilterState(DONOR_FILTER_KEYS)
+  const deferredFilters = useDeferredValue(filters)
+  const languages = useLanguages()
+  const languageLabel = useCallback(
+    (code: string) =>
+      languages.data?.languages.find((option) => option.code === code)?.name ?? code.toUpperCase(),
+    [languages.data],
+  )
+
+  const filteredItems = useMemo(
+    () => items.filter((file) => matchesQueueFilters(donorFilterRow(file), deferredFilters)),
+    [items, deferredFilters],
+  )
+  const sortedItems = useMemo(
+    () => sortQueueItems(filteredItems, sort, donorStateOrder, donorSortKey),
+    [filteredItems, sort],
+  )
+  // The selection is page state (#537): it survives a filter change and a
+  // refetch, and a successful read prunes the ids that left. Only a row with a
+  // candidate has an id, so a file the scanner has not recorded is never in it.
+  const selection = useRowSelection()
+  const filteredSelectableIds = useMemo(
+    () => filteredItems.flatMap((file) => (file.candidate ? [file.candidate.id] : [])),
+    [filteredItems],
+  )
+  const filteredSelectableSet = useMemo(
+    () => new Set(filteredSelectableIds),
+    [filteredSelectableIds],
+  )
+  const selectedIds = useMemo(() => [...selection.selected], [selection.selected])
+  const selectedFiles = useMemo(() => {
+    const byID = new Map<number, WatchFile>()
+    for (const file of items) {
+      if (file.candidate) byID.set(file.candidate.id, file)
+    }
+    return selectedIds.flatMap((id) => {
+      const file = byID.get(id)
+      return file ? [file] : []
+    })
+  }, [items, selectedIds])
+  // "Filtered" only when the selection is exactly the selectable rows the
+  // filters show; otherwise the bar says "selected" because the set is wider.
+  const filteredExact =
+    selectedIds.length === filteredSelectableIds.length &&
+    selectedIds.every((id) => filteredSelectableSet.has(id))
+  const provenance = filteredExact ? 'filtered' : 'selected'
+  const hiddenSelected = selectedIds.filter((id) => !filteredSelectableSet.has(id)).length
+  const selectAllChecked =
+    filteredSelectableIds.length > 0 &&
+    filteredSelectableIds.every((id) => selection.has(id))
+  const selectAllPartial = !selectAllChecked && filteredSelectableIds.some((id) => selection.has(id))
+  const selectAll: QueueSelectAll = {
+    label: `Select all ${filteredSelectableIds.length} selectable filtered ${
+      filteredSelectableIds.length === 1 ? 'row' : 'rows'
+    }`,
+    checked: selectAllChecked,
+    indeterminate: selectAllPartial,
+    disabled: filteredSelectableIds.length === 0,
+    onChange: (checked) => {
+      if (checked) selection.selectFiltered(filteredSelectableIds)
+      else selection.clearFiltered(filteredSelectableIds)
+    },
+  }
+  // The eligible ids per action. An action with none is disabled and names why;
+  // the server still answers per row, so a race is a skip in the result panel.
+  const approveRows = useMemo<BulkApproveRow[]>(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        if (!candidate || candidate.status !== 'pending_approval' || candidate.state !== 'ready') {
+          return []
+        }
+        const rowAssignments = effectiveAssignments(candidate, assignments[candidate.id])
+        return [
+          {
+            id: candidate.id,
+            // The same payload the row's own Approve sends, built from the
+            // server's wanted set. A per-track untick inside a row is the
+            // row's own approval, not this page-level set.
+            tracks: candidate.tracks
+              .filter((track) => track.wanted)
+              .map((track) => {
+                const assigned = rowAssignments[track.stream_index]
+                return {
+                  stream_index: track.stream_index,
+                  lang_iso2: (assigned ?? track.language).trim(),
+                  language_confirmed: assigned !== undefined || track.language === '',
+                }
+              }),
+          },
+        ]
+      }),
+    [selectedFiles, assignments],
+  )
+  const rejectIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        return candidate && candidate.status === 'pending_approval' && canReject(candidate.state)
+          ? [candidate.id]
+          : []
+      }),
+    [selectedFiles],
+  )
+  const requeueIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        return candidate && (showsRequeue(candidate.status) || showsRestore(candidate.status))
+          ? [candidate.id]
+          : []
+      }),
+    [selectedFiles],
+  )
+  const dismissIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) => {
+        const candidate = file.candidate
+        return candidate && showsDismiss(candidate.state) ? [candidate.id] : []
+      }),
+    [selectedFiles],
+  )
+  // Set language is legal only while a row is waiting for approval; the
+  // preview still reports every captured id, so a row that leaves meanwhile is
+  // a sentence in the plan rather than a silently smaller request.
+  const languageIds = useMemo(
+    () =>
+      selectedFiles.flatMap((file) =>
+        file.candidate?.status === 'pending_approval' ? [file.candidate.id] : [],
+      ),
+    [selectedFiles],
+  )
+  // Identify is read-only and stays legal on every pending row: the drawer
+  // reports the rest as skipped rather than hiding them from the run.
+  const identifyIds = useMemo(
+    () => selectedFiles.flatMap((file) => (canMatch(file.candidate) ? [file.candidate.id] : [])),
+    [selectedFiles],
+  )
+  // The result panel is page state, not query state: a poll or a refetch must
+  // not erase it, and only a dismissal or the next action replaces it. Titles
+  // are snapshotted at action start because an applied row leaves the listing.
+  const [bulkResult, setBulkResult] = useState<{
+    action: string
+    titles: Record<number, string>
+    results: BulkRowResult[]
+    error?: string
+    retry?: () => void
+  } | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [confirmBulkReject, setConfirmBulkReject] = useState(false)
+  // The dialog's captured row snapshot: opening freezes the ids so a selection
+  // change while it is open never re-scopes the preview or the apply.
+  const [bulkLanguage, setBulkLanguage] = useState<{ files: WatchFile[] } | null>(null)
+  // The Identify drawer's captured rows: opening freezes them, so a selection
+  // change while it is open never re-scopes the lookups or the picks (#537).
+  const [bulkIdentify, setBulkIdentify] = useState<{ files: WatchFile[] } | null>(null)
+  const bulkChunk = 50
+  const snapshotTitles = (files: WatchFile[]): Record<number, string> => {
+    const titles: Record<number, string> = {}
+    for (const file of files) {
+      if (file.candidate) titles[file.candidate.id] = mediaHeading(file.candidate, file.filename)
+    }
+    return titles
+  }
+  const appliedIds = (results: BulkRowResult[]) =>
+    results.filter((row) => row.outcome === 'applied').map((row) => row.id)
+  const panelEntries = (results: BulkRowResult[], titles: Record<number, string>) =>
+    results.map((row) => ({ ...row, title: titles[row.id] ?? `Queue row #${row.id}` }))
+
+  /**
+   * Approve captured rows in chunks of 50, sequentially (#537): each row does
+   * real per-row work, so a large selection reports progress. A transport
+   * failure stops the run, keeps the unprocessed rows selected and offers a
+   * retry of exactly those rows.
+   */
+  const runBulkApprove = async (rows: BulkApproveRow[], titles: Record<number, string>) => {
+    setBulkBusy(true)
+    const collected: BulkRowResult[] = []
+    let index = 0
+    try {
+      for (; index < rows.length; index += bulkChunk) {
+        const response = await bulkApprove.mutateAsync({
+          rows: rows.slice(index, index + bulkChunk),
+        })
+        collected.push(...response.results)
+        selection.clearFiltered(appliedIds(response.results))
+      }
+      setBulkResult({ action: 'Approve', titles, results: collected })
+    } catch (error) {
+      const remaining = rows.slice(index)
+      setBulkResult({
+        action: 'Approve',
+        titles,
+        results: collected,
+        error: error instanceof Error ? error.message : 'The approval request failed.',
+        retry:
+          remaining.length > 0 ? () => void runBulkApprove(remaining, titles) : undefined,
+      })
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  /** Reject, return to review and dismiss are one request for the whole set. */
+  const runBulkIds = async (
+    action: string,
+    ids: number[],
+    titles: Record<number, string>,
+    send: (ids: number[]) => Promise<{ results: BulkRowResult[] }>,
+  ) => {
+    if (ids.length === 0) return
+    setBulkBusy(true)
+    try {
+      const response = await send(ids)
+      setBulkResult({ action, titles, results: response.results })
+      selection.clearFiltered(appliedIds(response.results))
+    } catch {
+      // The mutation's own error feeds the page Alert; no row was applied, so
+      // the selection stays exactly as it was.
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  const bulkActions: BulkActionDescriptor[] = [
+    {
+      id: 'language',
+      label: `Set language on ${languageIds.length} ${provenance} ${
+        languageIds.length === 1 ? 'row' : 'rows'
+      }`,
+      disabled: languageIds.length === 0,
+      title:
+        languageIds.length === 0
+          ? 'No selected donor is waiting for approval, so no language can be set.'
+          : 'Preview one track’s language across the selected donors; an existing tag is never overwritten.',
+      onSelect: () => setBulkLanguage({ files: selectedFiles }),
+    },
+    {
+      id: 'approve',
+      label: `Approve ${approveRows.length} ${provenance} ${
+        approveRows.length === 1 ? 'row' : 'rows'
+      }`,
+      variant: 'primary',
+      disabled: approveRows.length === 0,
+      title:
+        approveRows.length === 0
+          ? 'No selected donor is ready to approve. A donor must be matched, ready and waiting for approval.'
+          : 'Approve every eligible selected donor; each row reports its own outcome.',
+      onSelect: () => void runBulkApprove(approveRows, snapshotTitles(selectedFiles)),
+    },
+    {
+      id: 'reject',
+      label: `Reject ${rejectIds.length} ${provenance} ${rejectIds.length === 1 ? 'row' : 'rows'}`,
+      variant: 'danger',
+      disabled: rejectIds.length === 0,
+      title:
+        rejectIds.length === 0
+          ? 'No selected donor is waiting for approval, so none can be rejected.'
+          : 'Reject the selected donors; the files stay in the Watch Folder.',
+      onSelect: () => setConfirmBulkReject(true),
+    },
+    {
+      id: 'requeue',
+      label: `Return ${requeueIds.length} ${provenance} ${
+        requeueIds.length === 1 ? 'row' : 'rows'
+      } to review`,
+      disabled: requeueIds.length === 0,
+      title:
+        requeueIds.length === 0
+          ? 'No selected donor is extracting or rejected, so none can be returned to review.'
+          : 'Withdraw an extraction or restore a rejected row to review.',
+      onSelect: () =>
+        void runBulkIds('Return to review', requeueIds, snapshotTitles(selectedFiles), (ids) =>
+          bulkRequeue.mutateAsync(ids),
+        ),
+    },
+    {
+      id: 'dismiss',
+      label: `Dismiss ${dismissIds.length} ${provenance} ${
+        dismissIds.length === 1 ? 'row' : 'rows'
+      }`,
+      disabled: dismissIds.length === 0,
+      title:
+        dismissIds.length === 0
+          ? 'No selected failed donor can be dismissed.'
+          : 'Acknowledge the selected failures; their status and error stay for history.',
+      onSelect: () =>
+        void runBulkIds('Dismiss', dismissIds, snapshotTitles(selectedFiles), (ids) =>
+          bulkDismiss.mutateAsync(ids),
+        ),
+    },
+    {
+      id: 'identify',
+      label: `Identify ${identifyIds.length} ${provenance} ${
+        identifyIds.length === 1 ? 'row' : 'rows'
+      }`,
+      disabled: identifyIds.length === 0,
+      title:
+        identifyIds.length === 0
+          ? 'No selected donor is waiting for a match, so none can be looked up.'
+          : 'Look each selected donor up in the arr; you pick the match per row, and nothing is matched until you do.',
+      onSelect: () => setBulkIdentify({ files: selectedFiles }),
+    },
+  ]
+  // A successful read is the authority on which ids still exist: an approved
+  // row leaves the list and the selection with it. Never prune while loading,
+  // while an error stands, or while placeholder data shows the previous list.
+  // oxlint-disable react/set-state-in-effect -- the prune is the point
+  useEffect(() => {
+    if (!files.isSuccess || files.isPlaceholderData) return
+    const live = new Set(items.flatMap((file) => (file.candidate ? [file.candidate.id] : [])))
+    const stale = selectedIds.filter((id) => !live.has(id))
+    if (stale.length > 0) selection.clearFiltered(stale)
+  }, [files.isSuccess, files.isPlaceholderData, items, selectedIds, selection])
+  // oxlint-enable react/set-state-in-effect
+  // The filter controls' options come from the rows themselves, so a value the
+  // current data does not contain is only reachable through a stale link.
+  const arrOptions = useMemo(() => {
+    const seen = new Map<string, string>()
+    for (const file of items) {
+      const candidate = file.candidate
+      if (!candidate?.matched || candidate.arr_instance_id <= 0) continue
+      const value = String(candidate.arr_instance_id)
+      if (!seen.has(value)) {
+        seen.set(value, candidate.arr_instance_name || `Arr instance ${value}`)
+      }
+    }
+    const options = [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }))
+    return [...options, { value: 'none', label: 'No arr match' }]
+  }, [items])
+  const rootOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const file of items) {
+      const root = file.candidate?.root_folder ?? ''
+      if (root.trim() !== '') seen.add(root)
+    }
+    const options = [...seen].sort().map((path) => ({ value: path, label: path }))
+    return [...options, { value: 'none', label: 'No root folder' }]
+  }, [items])
+  const langOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const file of items) {
+      for (const track of file.candidate?.tracks ?? []) {
+        if (track.language.trim() !== '') seen.add(track.language)
+      }
+    }
+    const options = [...seen]
+      .sort()
+      .map((code) => ({ value: code, label: languageLabel(code) }))
+    return [...options, { value: 'untagged', label: 'Untagged' }]
+  }, [items, languageLabel])
+  const stateOptions = Object.entries(stateView).map(([value, view]) => ({
+    value,
+    label: view.label,
+  }))
+  const filterFields: QueueFilterField[] = [
+    { key: 'media', kind: 'select', options: donorMediaOptions },
+    { key: 'title', kind: 'text', placeholder: 'Title or filename' },
+    { key: 'state', kind: 'select', options: stateOptions },
+    { key: 'arr', kind: 'select', options: arrOptions },
+    { key: 'root', kind: 'select', options: rootOptions },
+    { key: 'lang', kind: 'select', options: langOptions },
+  ]
+  const filterChips = queueFilterChips(filters, DONOR_FILTER_KEYS, {
+    media: (value) => donorMediaOptions.find((option) => option.value === value)?.label ?? value,
+    state: (value) => viewOf(value).label,
+    arr: (value) => arrOptions.find((option) => option.value === value)?.label ?? value,
+    root: (value) => (value === 'none' ? 'No root folder' : value),
+    lang: (value) => (value === 'untagged' ? 'Untagged' : languageLabel(value)),
+  })
   // Four sections in the order the operator can act on them (#335): the queue's
   // own work first, then the decisions waiting for a person, then failures that
   // stay until acknowledged, and last the rejected rows that can be restored.
-  const processingFiles = items.filter((file) => groupOf(file) === 'processing')
-  const waitingFiles = items.filter((file) => groupOf(file) === 'waiting')
-  const failedFiles = items.filter((file) => groupOf(file) === 'failed')
-  const rejectedFiles = items.filter((file) => groupOf(file) === 'rejected')
+  const processingFiles = sortedItems.filter((file) => groupOf(file) === 'processing')
+  const waitingFiles = sortedItems.filter((file) => groupOf(file) === 'waiting')
+  const failedFiles = sortedItems.filter((file) => groupOf(file) === 'failed')
+  const rejectedFiles = sortedItems.filter((file) => groupOf(file) === 'rejected')
   const groups: Array<{ key: DonorGroup; heading: string; files: WatchFile[] }> = [
     { key: 'processing', heading: 'Processing', files: processingFiles },
     { key: 'waiting', heading: 'Waiting', files: waitingFiles },
     { key: 'failed', heading: 'Failed', files: failedFiles },
     { key: 'rejected', heading: 'Rejected', files: rejectedFiles },
   ]
-  const statusLabel = `${waitingFiles.length} waiting · ${processingFiles.length} processing${
-    failedFiles.length > 0 ? ` · ${failedFiles.length} failed` : ''
-  }${rejectedFiles.length > 0 ? ` · ${rejectedFiles.length} rejected` : ''}`
+  // The header status is the page's total, never the filtered list, so a filter
+  // never changes what the queue says it holds.
+  const allWaiting = items.filter((file) => groupOf(file) === 'waiting').length
+  const allProcessing = items.filter((file) => groupOf(file) === 'processing').length
+  const allFailed = items.filter((file) => groupOf(file) === 'failed').length
+  const allRejected = items.filter((file) => groupOf(file) === 'rejected').length
+  const queueStatusLabel = `${allWaiting} waiting · ${allProcessing} processing${
+    allFailed > 0 ? ` · ${allFailed} failed` : ''
+  }${allRejected > 0 ? ` · ${allRejected} rejected` : ''}`
   // The Refresh button is the operator's: a background invalidation refetches
   // the listing behind it, but only a click owns its disabled state and label.
   const [refreshing, setRefreshing] = useState(false)
@@ -2102,19 +2413,34 @@ function DonorsPageContent() {
   const approveRefusal =
     approve.error instanceof ApiError && approve.error.status === 409 ? approve.error : null
   const actionError =
-    (approve.error && !approveRefusal ? approve.error : null) ?? reject.error ?? dismiss.error
+    (approve.error && !approveRefusal ? approve.error : null) ??
+    reject.error ??
+    dismiss.error ??
+    // Bulk envelope errors (bad body, empty ids, worker absent) are page-level:
+    // a processed envelope reports per row in the result panel instead.
+    bulkReject.error ??
+    bulkRequeue.error ??
+    bulkDismiss.error
 
   const assignLanguage = (queueId: number, streamIndex: number, language: string) => {
     // Naming or clearing a language ends the preview before the debounced
     // refetch can re-render the row; a refetch never resumes playback.
     preview.stop()
+    // Only the operator's override lives here: the persisted assignment is
+    // merged in at render time, so clearing a local pick falls back to it.
     setAssignments((current) => {
       const row = { ...(current[queueId] ?? {}) }
-      // Clearing is the way back to the track's own tag: deleting the key makes
-      // the payload omit `?assign` for the stream instead of sending an empty
-      // language the server would read as an unresolvable pick.
+      // Clearing is the way back to the track's own tag or persisted value:
+      // deleting the key makes the payload omit `?assign` for the stream
+      // instead of sending an empty language the server would read as an
+      // unresolvable pick.
       if (language === '') delete row[streamIndex]
       else row[streamIndex] = language
+      if (Object.keys(row).length === 0) {
+        const next = { ...current }
+        delete next[queueId]
+        return next
+      }
       return { ...current, [queueId]: row }
     })
   }
@@ -2136,12 +2462,17 @@ function DonorsPageContent() {
       <DonorRow
         key={candidate ? `candidate-${candidate.id}` : file.path}
         file={file}
-        assignments={assignments[candidate?.id ?? -1] ?? {}}
+        assignments={candidate ? effectiveAssignments(candidate, assignments[candidate.id]) : {}}
+        localAssignments={candidate ? (assignments[candidate.id] ?? {}) : {}}
         donorLanguages={donorLanguages}
         approveError={
           approve.isError && approve.variables?.id === candidate?.id ? approve.error : null
         }
         forceAllowed={forceAllowed}
+        bulkSelected={candidate ? selection.has(candidate.id) : false}
+        onToggleSelected={() => {
+          if (candidate) selection.toggle(candidate.id)
+        }}
         onApprove={(id, tracks, forceIgnoreTagFilter) =>
           approve.mutate({ id, tracks, forceIgnoreTagFilter })
         }
@@ -2181,8 +2512,8 @@ function DonorsPageContent() {
         title="Donor Queue"
         description="Every media file currently in the Watch Folder, including files the scanner has not recorded yet. The donor is the dropped file: approve its wanted tracks to extract them into the Audio Vault, and one target-needing language becomes the sync job."
         status={{
-          label: statusLabel,
-          tone: processingFiles.length > 0 || waitingFiles.length > 0 ? 'accent' : 'neutral',
+          label: queueStatusLabel,
+          tone: allProcessing > 0 || allWaiting > 0 ? 'accent' : 'neutral',
         }}
         mode={
           <ProcessModeSwitch
@@ -2217,8 +2548,107 @@ function DonorsPageContent() {
         </div>
       )}
 
+      {(items.length > 0 || filterChips.length > 0) && (
+        <QueueFilterBar
+          fields={filterFields}
+          values={filters}
+          sort={sort}
+          sortOptions={donorSortOptions}
+          chips={filterChips}
+          shown={filteredItems.length}
+          total={items.length}
+          selection={selectAll}
+          onChange={setFilter}
+          onSort={setSort}
+          onRemoveChip={removeFilter}
+          onClearAll={clearAll}
+        />
+      )}
+
+      {selection.selected.size > 0 && (
+        <BulkActionBar
+          label="Bulk actions for the donor queue"
+          summary={`${selection.selected.size} selected ${
+            selection.selected.size === 1 ? 'row' : 'rows'
+          }`}
+          actions={bulkActions}
+          hidden={hiddenSelected}
+          onClearFilters={clearAll}
+          onClearSelection={selection.clear}
+          busy={bulkBusy}
+        />
+      )}
+
+      {bulkResult && (
+        <BulkResultPanel
+          action={bulkResult.action}
+          results={panelEntries(bulkResult.results, bulkResult.titles)}
+          error={bulkResult.error}
+          onRetry={bulkResult.retry}
+          onDismiss={() => setBulkResult(null)}
+          busy={bulkBusy}
+        />
+      )}
+
+      <ConfirmDialog
+        open={confirmBulkReject}
+        title={`Reject ${rejectIds.length} ${rejectIds.length === 1 ? 'donor' : 'donors'}?`}
+        description="Each row leaves the queue as rejected; the files stay in the Watch Folder and can be restored from the Rejected section. Rows that are no longer waiting for approval are reported as skipped."
+        confirmLabel={`Reject ${rejectIds.length} ${rejectIds.length === 1 ? 'donor' : 'donors'}`}
+        busy={bulkBusy}
+        onCancel={() => setConfirmBulkReject(false)}
+        onConfirm={() => {
+          setConfirmBulkReject(false)
+          void runBulkIds('Reject', rejectIds, snapshotTitles(selectedFiles), (ids) =>
+            bulkReject.mutateAsync(ids),
+          )
+        }}
+      />
+
+      {bulkLanguage && (
+        <BulkLanguageDialog
+          open
+          files={bulkLanguage.files}
+          onClose={() => setBulkLanguage(null)}
+          onApplied={(results, titles, streamIndex) => {
+            const applied = appliedIds(results)
+            selection.clearFiltered(applied)
+            // The new persisted assignment replaces any older local pick for
+            // that stream; without this the local override would keep winning
+            // over the listing's fresh value.
+            setAssignments((current) => {
+              const next = { ...current }
+              for (const id of applied) {
+                const row = current[id]
+                if (!row || !(streamIndex in row)) continue
+                const rest = { ...row }
+                delete rest[streamIndex]
+                if (Object.keys(rest).length === 0) delete next[id]
+                else next[id] = rest
+              }
+              return next
+            })
+            setBulkResult({ action: 'Set language', titles, results })
+          }}
+        />
+      )}
+
+      {bulkIdentify && (
+        <BulkIdentifyDrawer
+          open
+          files={bulkIdentify.files}
+          onClose={() => setBulkIdentify(null)}
+        />
+      )}
+
       {!files.isLoading && !files.error && items.length === 0 && (
         <EmptyDonors configured={files.data?.configured === true} />
+      )}
+
+      {!files.isLoading && !files.error && items.length > 0 && filteredItems.length === 0 && (
+        <p data-testid="donors-no-matches" className="text-sm text-zinc-400">
+          No donors match these filters.
+        </p>
       )}
 
       <div className="space-y-4">

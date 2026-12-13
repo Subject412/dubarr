@@ -50,6 +50,9 @@ const readyCandidate = {
   episode_number: null,
   target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
   target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+  arr_instance_id: 1,
+  arr_instance_name: 'Radarr',
+  root_folder: '/media/Movies',
   parse_confidence: 'exact',
   matched_by: 'tmdb',
   parsed_title: 'Minions and Monsters',
@@ -260,6 +263,9 @@ const notInLibraryFile = {
     episode_number: null,
     target_filename: '',
     target_path: '',
+    arr_instance_id: 0,
+    arr_instance_name: '',
+    root_folder: '',
     parsed_title: 'Kraina Lodu',
     parsed_year: 2013,
     target_languages: [],
@@ -322,6 +328,9 @@ const episodeReadyFile = {
     year: 2020,
     target_filename: 'Show S01E02.mkv',
     target_path: '/media/Shows/Show/S01/Show S01E02.mkv',
+    arr_instance_id: 2,
+    arr_instance_name: 'Sonarr',
+    root_folder: '/media/tv',
     parsed_title: 'Show',
     parsed_year: 2020,
   },
@@ -877,6 +886,16 @@ type DonorsFetchOptions = {
   filesRefreshStatus?: number
   /** The approve route's answer; a 409 is the server's language refusal. */
   approve?: { body: unknown; status?: number }
+  /**
+   * The bulk approve answer; a function sees the request's rows so a test can
+   * pin per-row outcomes. Absent, every row is applied.
+   */
+  bulkApprove?: (rows: Array<{ id: number; tracks: unknown[] }>) => {
+    body: unknown
+    status?: number
+  }
+  /** The bulk reject/requeue/dismiss answer; absent, every id is applied. */
+  bulkIds?: (path: string, ids: number[]) => { body: unknown; status?: number }
   /** The language vocabulary `GET /api/languages` serves; a status models a failed read. */
   languages?: { body?: unknown; status?: number }
   settings?: Record<string, unknown>
@@ -1051,6 +1070,62 @@ function donorsFetch(options: DonorsFetchOptions = {}) {
         ? jsonResponse(answer.body, answer.status ?? 200)
         : jsonResponse({ approved: true, replacing: true })
     }
+    if (/\/api\/queue\/bulk\/language\/preview/.test(url)) {
+      const body = JSON.parse(String(init?.body)) as {
+        ids: number[]
+        stream_index: number
+        language: string
+      }
+      return jsonResponse({
+        rows: body.ids.map((id) => ({
+          id,
+          title: `Donor ${id}`,
+          filename: `${id}.mkv`,
+          stream_index: body.stream_index,
+          current_language: '',
+          language: body.language,
+          apply: true,
+        })),
+        apply: body.ids.length,
+        skip: 0,
+        plan_id: 'bl-test',
+        plan_hash: 'sha256:test',
+      })
+    }
+    if (/\/api\/queue\/bulk\/language\/apply/.test(url)) {
+      return jsonResponse({
+        results: [{ id: 21, outcome: 'applied', status: 'pending_approval' }],
+      })
+    }
+    if (/\/api\/queue\/bulk\/approve/.test(url)) {
+      const body = JSON.parse(String(init?.body)) as {
+        rows: Array<{ id: number; tracks: unknown[] }>
+      }
+      // A bulk approval moves the rows on exactly as the single route does.
+      approved = true
+      if (options.bulkApprove) {
+        const answer = options.bulkApprove(body.rows)
+        return jsonResponse(answer.body, answer.status ?? 200)
+      }
+      return jsonResponse({
+        results: body.rows.map((row) => ({
+          id: row.id,
+          outcome: 'applied',
+          status: 'extracting',
+        })),
+      })
+    }
+    if (/\/api\/queue\/bulk\/(reject|requeue|dismiss)/.test(url)) {
+      const path = new URL(url, 'http://localhost').pathname
+      const body = JSON.parse(String(init?.body)) as { ids: number[] }
+      if (options.bulkIds) {
+        const answer = options.bulkIds(path, body.ids)
+        return jsonResponse(answer.body, answer.status ?? 200)
+      }
+      return jsonResponse({
+        results: body.ids.map((id) => ({ id, outcome: 'applied', status: 'pending_approval' })),
+      })
+    }
     if (/\/api\/queue\/\d+\/approve/.test(url)) {
       approved = true
       return options.approve
@@ -1184,6 +1259,39 @@ describe('donor page states, tracks and explicit approval', () => {
       expect(call).toBeTruthy()
       expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
         tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: false }],
+      })
+    })
+  })
+
+  it('a persisted language survives a refresh', async () => {
+    // A bulk-set language is a durable assignment: the server merges it into
+    // the plain read, so a fresh page shows the picker value without a local
+    // pick and approves the persisted code as confirmed.
+    const persistedFile = {
+      ...assignedFile,
+      candidate: {
+        ...assignedCandidate,
+        language_assignments: [{ stream_index: 1, language: 'pl' }],
+      },
+    }
+    const fetchMock = donorsFetch({ files: [persistedFile] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    const row = await screen.findByTestId('donor-item-21')
+    await openTracks(user, row)
+    expect(
+      within(row).getByRole('combobox', { name: 'Language for track 1' }),
+    ).toHaveValue('Polish (pol)')
+
+    await user.click(within(row).getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      const [call] = calls(fetchMock, '/api/queue/21/approve', 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String((call?.[1] as RequestInit | undefined)?.body))).toEqual({
+        tracks: [{ stream_index: 1, lang_iso2: 'pl', language_confirmed: true }],
       })
     })
   })
@@ -1400,7 +1508,9 @@ describe('donor page states, tracks and explicit approval', () => {
     await waitFor(() => expect(calls(fetchMock, '/api/queue/9/match', 'POST')).toHaveLength(1))
     // The manual pick is the whole way out: the refreshed listing is the match.
     await waitFor(() => expect(screen.getByTestId('donor-item-7')).toBeInTheDocument())
-    expect(screen.queryByText('Needs a match')).not.toBeInTheDocument()
+    // The parked row is gone and the refreshed row reads its new state.
+    expect(screen.queryByTestId('donor-item-9')).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('donor-item-7')).getByText('Ready')).toBeInTheDocument()
   })
 
   it('keeps identify and manual match for a not-identified row and offers no Approve', async () => {
@@ -4275,5 +4385,214 @@ describe('match correction (#542)', () => {
     expect(
       within(menu).queryByRole('menuitem', { name: /search library/i }),
     ).not.toBeInTheDocument()
+  })
+})
+
+describe('Donor Queue filters (#543)', () => {
+  it('filters by series and title from the URL and shows the count', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    renderWithProviders(<DonorsPage />, { route: '/donors?media=series&title=Show' })
+
+    await screen.findByTestId('donor-item-5')
+    // The movie row does not answer the series+title composition.
+    await waitFor(() => expect(screen.queryByTestId('donor-item-7')).not.toBeInTheDocument())
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 2')
+  })
+
+  it('removes a filter chip and restores the rows', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors?media=series' })
+
+    await screen.findByTestId('donor-item-5')
+    await waitFor(() => expect(screen.queryByTestId('donor-item-7')).not.toBeInTheDocument())
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 2')
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove filter Media: Series (Sonarr target)' }),
+    )
+
+    await screen.findByTestId('donor-item-7')
+    expect(screen.getByTestId('donor-item-5')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Remove filter Media/ })).toBeNull()
+    await waitFor(() =>
+      expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 2 of 2'),
+    )
+  })
+
+  it('keeps a space typed into the title field', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    const field = screen.getByLabelText('Title')
+    await user.type(field, 'Minions and')
+
+    // The space survives the round trip through the URL, so the controlled
+    // field is not reset mid-word...
+    expect(field).toHaveValue('Minions and')
+    // ...and the row matches the phrase, not the space-less "Minionsand".
+    await waitFor(() => expect(screen.queryByTestId('donor-item-5')).not.toBeInTheDocument())
+    expect(screen.getByTestId('donor-item-7')).toBeInTheDocument()
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 2')
+  })
+})
+
+describe('Donor Queue selection and bulk actions', () => {
+  it('select-all covers the filtered rows and names the count', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    const selectAll = screen.getByTestId('queue-select-all')
+    expect(selectAll).toHaveAttribute('aria-label', 'Select all 2 selectable filtered rows')
+
+    await user.click(selectAll)
+
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('2 selected rows'),
+    )
+    expect(screen.getByTestId('bulk-action-approve')).toHaveTextContent('Approve 2 filtered rows')
+  })
+
+  it('the header checkbox is indeterminate for a partial selection', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByRole('checkbox', { name: 'Select Minions and Monsters (2026)' }))
+
+    const selectAll = screen.getByTestId('queue-select-all') as HTMLInputElement
+    expect(selectAll.indeterminate).toBe(true)
+    expect(selectAll).not.toBeChecked()
+    expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('1 selected row')
+  })
+
+  it('clearing a filter keeps the selected ids and reports hidden ones', async () => {
+    vi.stubGlobal('fetch', donorsFetch({ files: [readyFile, episodeReadyFile] }))
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByTestId('queue-select-all'))
+    await screen.findByTestId('bulk-selection-count')
+
+    // Narrow the list to the series row: the selected movie id is now hidden
+    // but must stay selected, and the bar must say so.
+    await user.selectOptions(screen.getByLabelText('Media'), 'series')
+
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-hidden-selected')).toHaveTextContent(
+        '1 selected row is hidden by the current filters.',
+      ),
+    )
+    expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('2 selected rows')
+    // The action still covers the hidden movie: the selection, not the filter,
+    // is what a bulk action acts on.
+    expect(screen.getByTestId('bulk-action-approve')).toHaveTextContent('Approve 2 selected rows')
+
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }))
+
+    await waitFor(() =>
+      expect(screen.queryByTestId('bulk-hidden-selected')).not.toBeInTheDocument(),
+    )
+    expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('2 selected rows')
+  })
+
+  it('bulk approve sends one row per selected donor and reports each outcome', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile, episodeReadyFile],
+      // The approved row leaves the pending listing the refetch reads.
+      filesAfterApprove: [episodeReadyFile],
+      bulkApprove: () => ({
+        body: {
+          results: [
+            { id: 7, outcome: 'applied', status: 'extracting' },
+            {
+              id: 5,
+              outcome: 'skipped',
+              reason: 'donor track 1 has no language tag; choose one',
+            },
+          ],
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByTestId('queue-select-all'))
+    await user.click(screen.getByTestId('bulk-action-approve'))
+
+    const posts = calls(fetchMock, '/api/queue/bulk/approve', 'POST')
+    expect(posts).toHaveLength(1)
+    const body = JSON.parse(String(posts[0][1]?.body)) as {
+      rows: Array<{
+        id: number
+        tracks: Array<{ stream_index: number; lang_iso2: string; language_confirmed: boolean }>
+      }>
+    }
+    expect(body.rows.map((row) => row.id)).toEqual([7, 5])
+    expect(body.rows[0].tracks).toEqual([
+      { stream_index: 1, lang_iso2: 'pl', language_confirmed: false },
+    ])
+
+    // One entry per row, the skip carrying the server's own sentence, and no
+    // toast: the panel is the report.
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
+        'Approve: 1 applied, 1 skipped, 0 failed.',
+      ),
+    )
+    expect(screen.getByTestId('bulk-result-5')).toHaveTextContent(
+      'donor track 1 has no language tag; choose one',
+    )
+
+    // The applied row left the pending list and the selection; the skipped one
+    // stayed selected and the panel stayed up.
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('1 selected row'),
+    )
+    expect(screen.queryByTestId('donor-item-7')).not.toBeInTheDocument()
+    expect(screen.getByTestId('bulk-result-panel')).toBeInTheDocument()
+
+    await user.click(within(screen.getByTestId('bulk-result-panel')).getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByTestId('bulk-result-panel')).not.toBeInTheDocument()
+  })
+
+  it('bulk reject confirms once and reports per row', async () => {
+    const fetchMock = donorsFetch({
+      files: [readyFile, episodeReadyFile],
+      bulkIds: (_path, ids) => ({
+        body: {
+          results: ids.map((id) => ({ id, outcome: 'applied', status: 'ignored' })),
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<DonorsPage />, { route: '/donors' })
+
+    await screen.findByTestId('donor-item-7')
+    await user.click(screen.getByTestId('queue-select-all'))
+    await user.click(screen.getByTestId('bulk-action-reject'))
+
+    expect(screen.getByRole('heading', { name: 'Reject 2 donors?' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Reject 2 donors' }))
+
+    const posts = calls(fetchMock, '/api/queue/bulk/reject', 'POST')
+    expect(posts).toHaveLength(1)
+    expect(JSON.parse(String(posts[0][1]?.body))).toEqual({ ids: [7, 5] })
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
+        'Reject: 2 applied, 0 skipped, 0 failed.',
+      ),
+    )
+    // Every applied row left the selection, so the bar is gone.
+    await waitFor(() => expect(screen.queryByTestId('bulk-action-bar')).not.toBeInTheDocument())
   })
 })

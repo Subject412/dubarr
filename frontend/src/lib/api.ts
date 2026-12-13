@@ -430,6 +430,14 @@ export type WatchFileCandidate = {
   media_type: string
   season_number: number | null
   episode_number: number | null
+  /**
+   * The matched target's arr instance and root folder (#543). They are
+   * `0`/empty on an unmatched row, which is what the queue filters' explicit
+   * "no arr match" / "no root folder" options select.
+   */
+  arr_instance_id: number
+  arr_instance_name: string
+  root_folder: string
   /** The matched target file's basename; the mirror has no separate target title. */
   target_filename: string
   target_path: string
@@ -463,8 +471,22 @@ export type WatchFileCandidate = {
   vault_languages: string[]
   /** Per-track set difference; empty for a row that was not probed. */
   tracks: WatchFileTrack[]
+  /**
+   * The effective pending language choices (#537): the durable bulk intent the
+   * server merged with this request's `?assign=` preview, query winning. A
+   * persisted assignment is what makes an untagged row `ready` on a plain read
+   * and marks its approval `language_confirmed`.
+   */
+  language_assignments: WatchFileLanguageAssignment[]
   /** The recorded extraction error a failed row shows verbatim. */
   error_message?: string
+}
+
+/** One effective language choice on a donor candidate, by ffprobe stream index. */
+export type WatchFileLanguageAssignment = {
+  stream_index: number
+  /** The normalised ISO 639-1 code; never empty in the server's answer. */
+  language: string
 }
 
 /** One media file currently in the Watch Folder; `candidate` is null until the scanner records it. */
@@ -988,6 +1010,70 @@ export type ApproveQueueTrack = {
    * is refused without this, so it is always sent.
    */
   language_confirmed: boolean
+}
+
+/**
+ * One row's outcome in a bulk action envelope (#537). `applied` means the write
+ * happened; `skipped` means the row refused the action and `reason` is the
+ * single route's sentence, verbatim; `failed` is an unexpected fault. The UI
+ * reports each row, never one toast.
+ */
+export type BulkOutcome = 'applied' | 'skipped' | 'failed'
+
+export type BulkRowResult = {
+  id: number
+  outcome: BulkOutcome
+  /** The row's current or new lifecycle status, when the route knows it. */
+  status?: string
+  /** The operator sentence the single row would have answered, verbatim. */
+  reason?: string
+  /** The machine reason (language skips use it; the immediate actions do not). */
+  code?: string
+}
+
+/** The shared envelope every bulk route answers with, in request order. */
+export type BulkResponse = {
+  results: BulkRowResult[]
+}
+
+/** One approval in a bulk request: the row id and the tracks it approves. */
+export type BulkApproveRow = {
+  id: number
+  tracks: ApproveQueueTrack[]
+}
+
+/**
+ * One row of a bulk language preview (#537): the server's fresh-probe verdict
+ * for the chosen track. `apply` rows are written; every other row carries the
+ * closed machine `code` and the operator sentence `detail` the dialog shows
+ * verbatim. A row is never written when it already carries a tag.
+ */
+export type BulkLanguagePreviewRow = {
+  id: number
+  title: string
+  filename: string
+  stream_index: number
+  /** The track's fresh-probe tag, normalised to ISO 639-1; empty when untagged. */
+  current_language: string
+  /** The desired ISO 639-1 code the operator chose. */
+  language: string
+  apply: boolean
+  code?: string
+  detail?: string
+}
+
+/**
+ * A previewed bulk language plan. `plan_id`/`plan_hash` exist only when at
+ * least one row would apply; apply echoes both back and a missing or mismatched
+ * pair is refused with 409 `stale_plan`.
+ */
+export type BulkLanguagePreviewResponse = {
+  rows: BulkLanguagePreviewRow[]
+  apply: number
+  skip: number
+  plan_id?: string
+  plan_hash?: string
+  expires_at?: string
 }
 
 /**
@@ -1789,6 +1875,18 @@ export type MuxQueueItem = {
   target_filename: string
   /** The full target file the mux writes; the row's menu copies this. */
   target_path: string
+  /**
+   * The origin import_queue row's filename (the dropped donor file); empty for
+   * a Studio job, which has no queue origin (#543).
+   */
+  donor_filename: string
+  /**
+   * The origin queue row's matched arr instance and root folder (#543); `0`
+   * and empty for a Studio or unmatched row.
+   */
+  arr_instance_id: number
+  arr_instance_name: string
+  root_folder: string
   /** `audio_tracks.lang_iso2`; `language_name` is the name the mux writes. */
   language: string
   language_name: string
@@ -2237,6 +2335,8 @@ export type IdentifyQueueOptions = {
   title?: string
   /** The arr library the operator picked after a 409 ambiguous_kind. */
   kind?: string
+  /** Aborts the lookup when the caller closes its surface (#537). */
+  signal?: AbortSignal
 }
 
 export const api = {
@@ -2486,6 +2586,29 @@ export const api = {
     request<{ id: number; state: string }>(`/api/sync/jobs/${jobId}/cancel`, {
       method: 'POST',
     }),
+  /**
+   * POST /api/sync/jobs/bulk/mux (#537): one durable start request per row, one
+   * outcome each. The worker check is the envelope's (503 before any row); a
+   * started row keeps its startable status and reports `requested` on the next
+   * queue read.
+   */
+  startMuxJobs: (ids: number[]) =>
+    request<BulkResponse>('/api/sync/jobs/bulk/mux', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Acknowledge an id set of failed jobs; no status change. */
+  dismissSyncJobs: (ids: number[]) =>
+    request<BulkResponse>('/api/sync/jobs/bulk/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Cancel an id set of queued, held or review jobs. */
+  cancelSyncJobs: (ids: number[]) =>
+    request<BulkResponse>('/api/sync/jobs/bulk/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   /** A job's hint history, newest first; empty for a job never hinted. */
   syncHints: (jobId: number) =>
     request<{ items: SyncHint[] }>(`/api/sync/jobs/${jobId}/hints`),
@@ -2559,6 +2682,59 @@ export const api = {
   },
   rejectQueueItem: (id: number) => request<QueueTransition>(`/api/queue/${id}/reject`, { method: 'POST' }),
   /**
+   * POST /api/queue/bulk/approve (#537): one envelope for many approvals and
+   * one outcome per row. The server processes rows in request order, dedupes
+   * them, and never aborts the rest on a refusal. Force override is not a bulk
+   * decision, so the flag is only sent when the caller asked for it.
+   */
+  approveQueueItems: (rows: BulkApproveRow[], forceIgnoreTagFilter = false) => {
+    const body: { rows: BulkApproveRow[]; force_ignore_tag_filter?: boolean } = { rows }
+    if (forceIgnoreTagFilter) body.force_ignore_tag_filter = true
+    return request<BulkResponse>('/api/queue/bulk/approve', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+  /** Reject an id set: each pending row goes to ignored, one outcome per row. */
+  rejectQueueItems: (ids: number[]) =>
+    request<BulkResponse>('/api/queue/bulk/reject', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Requeue or restore an id set: the row menu's one action, for many rows. */
+  requeueQueueItems: (ids: number[]) =>
+    request<BulkResponse>('/api/queue/bulk/requeue', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /** Acknowledge an id set of failed donor rows; the status is unchanged. */
+  dismissQueueItems: (ids: number[]) =>
+    request<BulkResponse>('/api/queue/bulk/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  /**
+   * POST /api/queue/bulk/language/preview (#537): probes each selected donor as
+   * it is now and returns one verdict per row. It writes nothing; the cached
+   * plan id/hash is what apply must echo back.
+   */
+  previewQueueLanguage: (ids: number[], streamIndex: number, language: string) =>
+    request<BulkLanguagePreviewResponse>('/api/queue/bulk/language/preview', {
+      method: 'POST',
+      body: JSON.stringify({ ids, stream_index: streamIndex, language }),
+    }),
+  /**
+   * Applies the preview the operator saw (#537). The row's pending language
+   * assignment is a durable, status-preserving write; the server re-probes
+   * every planned row and refuses a stale plan with 409 `stale_plan`. A row
+   * that changed since the preview skips while the rest still apply.
+   */
+  applyQueueLanguage: (planId: string, planHash: string) =>
+    request<BulkResponse>('/api/queue/bulk/language/apply', {
+      method: 'POST',
+      body: JSON.stringify({ plan_id: planId, plan_hash: planHash, confirm: true }),
+    }),
+  /**
    * Acknowledges a failed queue row. It records the dismissal and leaves the
    * failed status and its error untouched, so the row leaves the Donor Queue
    * without hiding what went wrong and without deleting anything.
@@ -2588,6 +2764,7 @@ export const api = {
     return request<QueueIdentifyResponse>(`/api/queue/${id}/identify`, {
       method: 'POST',
       body: Object.keys(body).length === 0 ? undefined : JSON.stringify(body),
+      signal: opts.signal,
     })
   },
   /** Persists the operator's pick; the server reports the resulting match state. */

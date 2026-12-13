@@ -361,3 +361,102 @@ func TestListMuxQueueJobs(t *testing.T) {
 		t.Errorf("movie season/episode = %v/%v, want nil", preAnalysis.Season, preAnalysis.Episode)
 	}
 }
+
+// TestListMuxQueueJobsCarriesDonorAndArrContext pins the mux queue filters'
+// fields (#543): an origin-queue job carries the donor filename and its
+// matched target's arr context, while a Studio job carries none.
+func TestListMuxQueueJobsCarriesDonorAndArrContext(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	studio := seedQueueJob(t, st, dir, "studio", "Shrek", nil, nil, "pl", SyncJobReadyForReview)
+	fromQueue := seedQueueJob(t, st, dir, "from-queue", "Smerfy", nil, nil, "pl", SyncJobReadyForReview)
+
+	queueID := insertApprovalQueueRow(t, st, dir, "Smerfy.S01E01.avi")
+	cacheID := libraryFixture(t, st, ctx, "Smerfy")[0]
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE arr_instances SET name = 'Sonarr', type = 'sonarr'`); err != nil {
+		t.Fatalf("name the arr instance: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE arr_library_cache
+		    SET media_type = 'episode', season_number = 1, episode_number = 1,
+		        root_folder_path = '/media/tv'
+		  WHERE id = ?`, cacheID); err != nil {
+		t.Fatalf("seed the cache root folder: %v", err)
+	}
+	var instanceID int64
+	if err := st.DB.QueryRowContext(ctx, `SELECT id FROM arr_instances`).Scan(&instanceID); err != nil {
+		t.Fatalf("read instance id: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = ?, matched_arr_instance_id = ?
+		  WHERE id = ?`, cacheID, instanceID, queueID); err != nil {
+		t.Fatalf("link the queue row: %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE sync_mux_jobs SET origin_queue_id = ? WHERE id = ?`, queueID, fromQueue); err != nil {
+		t.Fatalf("set queue origin: %v", err)
+	}
+
+	jobs, err := st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs: %v", err)
+	}
+	byID := map[int64]MuxQueueJob{}
+	for _, job := range jobs {
+		byID[job.ID] = job
+	}
+
+	origin := byID[fromQueue]
+	if origin.DonorFilename != "Smerfy.S01E01.avi" {
+		t.Errorf("origin donor filename = %q, want Smerfy.S01E01.avi", origin.DonorFilename)
+	}
+	if origin.ArrInstanceID != instanceID || origin.ArrInstanceName != "Sonarr" {
+		t.Errorf("origin arr context = %d/%q, want %d/Sonarr",
+			origin.ArrInstanceID, origin.ArrInstanceName, instanceID)
+	}
+	if origin.RootFolder != "/media/tv" {
+		t.Errorf("origin root folder = %q, want /media/tv", origin.RootFolder)
+	}
+
+	manual := byID[studio]
+	if manual.DonorFilename != "" || manual.ArrInstanceID != 0 ||
+		manual.ArrInstanceName != "" || manual.RootFolder != "" {
+		t.Errorf("studio context = %q/%d/%q/%q, want empty",
+			manual.DonorFilename, manual.ArrInstanceID, manual.ArrInstanceName, manual.RootFolder)
+	}
+
+	// The target's cache row vanished: the queue row keeps its own instance id,
+	// so the job still reports the arr instance and its name; the root folder
+	// was the cache row's snapshot and is now unknown.
+	if _, err := st.DB.ExecContext(ctx,
+		`UPDATE import_queue SET matched_library_cache_id = NULL WHERE id = ?`, queueID); err != nil {
+		t.Fatalf("drop the cache link: %v", err)
+	}
+	jobs, err = st.ListMuxQueueJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListMuxQueueJobs after the cache vanished: %v", err)
+	}
+	orphaned := MuxQueueJob{}
+	for _, job := range jobs {
+		if job.ID == fromQueue {
+			orphaned = job
+		}
+	}
+	if orphaned.ArrInstanceID != instanceID || orphaned.ArrInstanceName != "Sonarr" {
+		t.Errorf("orphaned arr context = %d/%q, want %d/Sonarr",
+			orphaned.ArrInstanceID, orphaned.ArrInstanceName, instanceID)
+	}
+	if orphaned.RootFolder != "" {
+		t.Errorf("orphaned root folder = %q, want empty (the cache row is gone)", orphaned.RootFolder)
+	}
+	if orphaned.DonorFilename != "Smerfy.S01E01.avi" {
+		t.Errorf("orphaned donor filename = %q, want Smerfy.S01E01.avi", orphaned.DonorFilename)
+	}
+}

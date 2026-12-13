@@ -16,6 +16,10 @@ function queueItem(overrides: Partial<MuxQueueItem> = {}): MuxQueueItem {
     media_type: 'movie',
     target_filename: 'Minions and Monsters (2026) [ArcA310].mkv',
     target_path: '/media/Movies/Minions and Monsters (2026) [ArcA310].mkv',
+    donor_filename: '',
+    arr_instance_id: 0,
+    arr_instance_name: '',
+    root_folder: '',
     language: 'pl',
     language_name: 'Polish',
     calculated_offset_ms: 120,
@@ -208,6 +212,11 @@ type MuxFetchOptions = {
   onHint?: (body: HintRequestBody) => { status?: number; body: unknown }
   /** The cancel answer; a 409 is how a competing tab's move surfaces here. */
   onCancel?: () => { status?: number; body: unknown }
+  /**
+   * The bulk answer; the function sees the path and ids so a test can pin
+   * per-row outcomes. Absent, every id is applied.
+   */
+  onBulk?: (path: string, ids: number[]) => { status?: number; body: unknown }
   /** The preview answer; absent means the bench route was not reached. */
   onPreview?: () => { status?: number; body: unknown }
   /** Rejects the queue read, so the page never learns the waiting rows. */
@@ -268,6 +277,18 @@ function muxFetch(options: MuxFetchOptions = {}) {
       putBodies.push(body.settings)
       calls.push(`PUT ${url}`)
       return jsonResponse({ settings: body.settings })
+    }
+    if (url.includes('/api/sync/jobs/bulk/') && isMethod(init, 'POST')) {
+      calls.push(`POST ${url}`)
+      const body = init?.body ? (JSON.parse(String(init.body)) as { ids: number[] }) : { ids: [] }
+      postBodies.push({ url, body })
+      if (options.onBulk) {
+        const answer = options.onBulk(new URL(url, 'http://localhost').pathname, body.ids)
+        return jsonResponse(answer.body, answer.status ?? 200)
+      }
+      return jsonResponse({
+        results: body.ids.map((id) => ({ id, outcome: 'applied' })),
+      })
     }
     if (url.includes('/api/sync/jobs/') && isMethod(init, 'POST')) {
       calls.push(`POST ${url}`)
@@ -1628,5 +1649,156 @@ describe('dub shortfall (#536)', () => {
     const row = await screen.findByTestId('mux-row-62')
     expect(within(row).queryByTestId('mux-shortfall-62')).toBeNull()
     expect(within(row).queryByText(/The dub ends/)).toBeNull()
+  })
+})
+
+describe('Mux Queue filters (#543)', () => {
+  const dubbed = queueItem({
+    id: 40,
+    media_title: 'Smurfs',
+    donor_filename: 'Smurfs.PLDUB.avi',
+  })
+  const studio = queueItem({
+    id: 41,
+    media_title: 'Smurfs',
+    donor_filename: '',
+    manual: true,
+  })
+  const other = queueItem({
+    id: 42,
+    media_title: 'The Office',
+    media_type: 'series',
+    donor_filename: 'The.Office.PLDUB.mkv',
+  })
+
+  it('filters target title separately from donor filename', async () => {
+    // The target field keeps both Smurfs rows, Studio included, and drops the
+    // other film.
+    const first = muxFetch({ items: [dubbed, studio, other] })
+    vi.stubGlobal('fetch', first.fetchMock)
+    const target = renderWithProviders(<MuxQueuePage />, { route: '/mux?target=smurfs' })
+
+    await screen.findByTestId('mux-row-40')
+    expect(screen.getByTestId('mux-row-41')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByTestId('mux-row-42')).not.toBeInTheDocument())
+    target.unmount()
+
+    // The donor filename field drops the Studio row, which has no donor file,
+    // while keeping both rows that carry the token.
+    const second = muxFetch({ items: [dubbed, studio, other] })
+    vi.stubGlobal('fetch', second.fetchMock)
+    renderWithProviders(<MuxQueuePage />, { route: '/mux?donor=PLDUB' })
+
+    await screen.findByTestId('mux-row-40')
+    expect(screen.getByTestId('mux-row-42')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByTestId('mux-row-41')).not.toBeInTheDocument())
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 2 of 3')
+  })
+
+  it('keeps a space typed into the target title field', async () => {
+    const { fetchMock } = muxFetch({ items: [dubbed, studio, other] })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<MuxQueuePage />, { route: '/mux' })
+
+    await screen.findByTestId('mux-row-42')
+    const field = screen.getByLabelText('Target title')
+    await user.type(field, 'The Office')
+
+    // The space survives the URL round trip, so the field is not reset to
+    // "TheOffice"...
+    expect(field).toHaveValue('The Office')
+    // ...and only the two-word title matches.
+    await waitFor(() => expect(screen.queryByTestId('mux-row-40')).not.toBeInTheDocument())
+    expect(screen.queryByTestId('mux-row-41')).not.toBeInTheDocument()
+    expect(screen.getByTestId('mux-row-42')).toBeInTheDocument()
+    expect(screen.getByTestId('queue-filter-count')).toHaveTextContent('Showing 1 of 3')
+  })
+
+  it('sorts by state in the declared order', async () => {
+    const { fetchMock } = muxFetch({
+      items: [
+        queueItem({ id: 50, state: 'failed', can_start: false, can_dismiss: true }),
+        queueItem({ id: 51, state: 'ready_for_review' }),
+        queueItem({ id: 52, state: 'queued', can_start: false, can_cancel: true }),
+        queueItem({ id: 53, state: 'held', can_start: false, can_cancel: true }),
+      ],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderWithProviders(<MuxQueuePage />, { route: '/mux?sort=state' })
+
+    await screen.findByTestId('mux-row-50')
+    const list = screen.getByTestId('mux-queue-list')
+    await waitFor(() =>
+      expect(
+        within(list)
+          .getAllByTestId(/^mux-row-/)
+          .map((row) => row.getAttribute('data-testid')),
+      ).toEqual(['mux-row-52', 'mux-row-53', 'mux-row-51', 'mux-row-50']),
+    )
+  })
+})
+
+describe('Mux Queue selection and bulk actions', () => {
+  it('mux bulk start skips a manual row and marks the rest requested', async () => {
+    // A manual ready row the server still reports as startable: the page sends
+    // it and reports the server's skip rather than silently dropping it.
+    const manualStartable = queueItem({
+      id: 15,
+      state: 'ready_for_review',
+      manual: true,
+      can_start: true,
+    })
+    const { fetchMock, postBodies } = muxFetch({
+      items: [readyItem, manualStartable],
+      onBulk: (_path, ids) => ({
+        body: {
+          results: ids.map((id) =>
+            id === 15
+              ? {
+                  id,
+                  outcome: 'skipped',
+                  reason: 'this is a manual job: Publish it from the Studio instead',
+                }
+              : { id, outcome: 'applied', status: 'ready_for_review' },
+          ),
+        },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderWithProviders(<MuxQueuePage />, { route: '/mux' })
+
+    await screen.findByTestId('mux-row-7')
+    await user.click(screen.getByTestId('queue-select-all'))
+    await user.click(screen.getByTestId('bulk-action-start'))
+
+    const posts = postBodies.filter((entry) => entry.url.includes('/api/sync/jobs/bulk/mux'))
+    expect(posts).toHaveLength(1)
+    expect(posts[0].body).toEqual({ ids: [7, 15] })
+
+    // One outcome per row, the manual refusal carrying the server's sentence.
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-result-summary')).toHaveTextContent(
+        'Start: 1 applied, 1 skipped, 0 failed.',
+      ),
+    )
+    expect(screen.getByTestId('bulk-result-15')).toHaveTextContent(
+      'this is a manual job: Publish it from the Studio instead',
+    )
+
+    // The applied row reads Requested at once (optimistic), and its id left the
+    // selection; the skipped manual row stayed selected.
+    expect(
+      within(screen.getByTestId('mux-row-7')).getByRole('button', { name: 'Requested' }),
+    ).toBeDisabled()
+    expect(
+      within(screen.getByTestId('mux-row-15')).getByRole('link', {
+        name: 'Publish in Sync Studio',
+      }),
+    ).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByTestId('bulk-selection-count')).toHaveTextContent('1 selected job'),
+    )
   })
 })

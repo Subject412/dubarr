@@ -817,6 +817,36 @@ func TestRequeueQueueItem(t *testing.T) {
 	}
 }
 
+// TestSingleRowReadFailureKeepsReadSentence: extracting approveOne and
+// requeueOne into the bulk loop must not cost the single-row routes their read
+// sentence. The row read fails (the table is renamed out from under it), while
+// the write fallback stays reserved for a failed write.
+func TestSingleRowReadFailureKeepsReadSentence(t *testing.T) {
+	h := newHarness(t)
+	id := h.insertCandidate(t, "/watch/read-failure.mkv", "pending_approval", 1)
+	if _, err := h.db.Exec(`ALTER TABLE import_queue RENAME TO import_queue_unreadable`); err != nil {
+		t.Fatalf("hide import_queue: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"approve", "/approve", `{"tracks":[{"stream_index":1,"lang_iso2":"pl"}]}`},
+		{"requeue", "/requeue", ""},
+	} {
+		rec := h.postJSON(t, "/api/queue/"+itoa(id)+tc.path, tc.body)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s read failure = %d %s, want 500", tc.name, rec.Code, rec.Body)
+			continue
+		}
+		if got := errorMessage(t, rec); got != "could not read the queue item" {
+			t.Errorf("%s read failure message = %q, want the read sentence", tc.name, got)
+		}
+	}
+}
+
 // TestRequeueRestoresRejectedRow is #503: requeue on a rejected row is not a
 // conflict. Restore returns it to pending_approval, and the operator can then
 // approve the candidate again.

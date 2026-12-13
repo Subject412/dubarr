@@ -40,6 +40,16 @@ type MuxQueueJob struct {
 	// OriginQueueID is the import_queue row whose approval created the job; 0
 	// for a manual (Studio) job. The queue row is manual when it is 0.
 	OriginQueueID int64
+	// DonorFilename is the import_queue row's own filename: the dropped donor
+	// file the operator recognises. Empty for a Studio job, which has no
+	// queue origin, so a donor-filename filter excludes those rows (#543).
+	DonorFilename string
+	// ArrInstanceID/ArrInstanceName and RootFolder are the origin queue row's
+	// matched arr context. Empty for a Studio job and for an unmatched queue
+	// row, so the queue's "none" buckets reach both deliberately (#543).
+	ArrInstanceID   int64
+	ArrInstanceName string
+	RootFolder      string
 	// Status is the persisted state, not the public GET /api/sync/jobs
 	// vocabulary: the queue names the six live states plus failed.
 	Status       SyncJobStatus
@@ -116,10 +126,17 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 		       (SELECT count(*) FROM sync_hints h WHERE h.sync_job_id = j.id),
 		       (SELECT h.donor_shift_ms FROM sync_hints h
 		         WHERE h.sync_job_id = j.id ORDER BY h.id DESC LIMIT 1),
-		       COALESCE(j.start_gated, 0), COALESCE(j.origin_queue_id, 0)
+		       COALESCE(j.start_gated, 0), COALESCE(j.origin_queue_id, 0),
+		       COALESCE(iq.filename, ''), COALESCE(alc.root_folder_path, ''),
+		       COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id, 0),
+		       COALESCE(ai.name, '')
 		FROM sync_mux_jobs j
 		JOIN audio_tracks a ON a.id = j.target_track_id
 		JOIN vault_media m ON m.id = a.vault_media_id
+		LEFT JOIN import_queue iq ON iq.id = j.origin_queue_id
+		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
+		LEFT JOIN arr_instances ai
+		       ON ai.id = COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id)
 		WHERE j.status IN (`+strings.Join(placeholders, ", ")+`)
 		  AND NOT (j.status = ? AND j.dismissed_at IS NOT NULL)
 		ORDER BY j.id`,
@@ -146,7 +163,8 @@ func (s *Store) ListMuxQueueJobs(ctx context.Context) ([]MuxQueueJob, error) {
 			&job.CalculatedOffsetMS, &report,
 			&job.MuxRequestedAt, &job.DismissedAt, &job.UpdatedAt,
 			&job.Requested, &job.HintCount, &lastHint, &job.StartGated,
-			&job.OriginQueueID); err != nil {
+			&job.OriginQueueID, &job.DonorFilename, &job.RootFolder,
+			&job.ArrInstanceID, &job.ArrInstanceName); err != nil {
 			return nil, fmt.Errorf("store: scan mux queue job: %w", err)
 		}
 		job.TargetFilename = filepath.Base(job.TargetVideoPath)

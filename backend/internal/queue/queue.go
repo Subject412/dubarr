@@ -104,6 +104,12 @@ type Service struct {
 	// worker's status moves are guarded transitions and need no lock. Process-
 	// local by design: SQLite is one appliance, so one process is the writer.
 	approveMu sync.Mutex
+	// bulkApplyMu serialises bulk language applies: each re-probes and then
+	// writes the same document, and one run at a time keeps the tuples it
+	// proved from racing each other. Process-local, like the plan cache.
+	bulkApplyMu sync.Mutex
+	// bulkPlans caches previewed bulk language sets for bulkLanguagePlanTTL.
+	bulkPlans *bulkLanguagePlanCache
 }
 
 // RegisterRoutes mounts:
@@ -119,6 +125,12 @@ type Service struct {
 //	POST /api/queue/{id}/requeue    extracting -> pending_approval, or
 //	                                ignored -> pending_approval (restore),
 //	                                so the donor can be approved again
+//	POST /api/queue/bulk/approve    approve an id set, one outcome per row
+//	POST /api/queue/bulk/reject     reject an id set, one outcome per row
+//	POST /api/queue/bulk/requeue    requeue or restore an id set
+//	POST /api/queue/bulk/dismiss    dismiss an id set of failed rows
+//	POST /api/queue/bulk/language/preview  plan a track language across an id set
+//	POST /api/queue/bulk/language/apply    apply the previewed language set
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
@@ -150,6 +162,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		previewFirstByte: previewFirstByte,
 		previewDrain:     previewDrainTimeout,
 		previewRows:      make(map[int64]int),
+		bulkPlans:        newBulkLanguagePlanCache(),
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -165,6 +178,14 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/{id}/reject", admin(svc.handleReject))
 	mux.Handle("POST /api/queue/{id}/dismiss", admin(svc.handleDismiss))
 	mux.Handle("POST /api/queue/{id}/requeue", admin(svc.handleRequeue))
+	// The literal /bulk/... segment takes precedence over {id}: ServeMux
+	// prefers the more specific pattern, so "bulk" is never read as an id.
+	mux.Handle("POST /api/queue/bulk/approve", admin(svc.handleBulkApprove))
+	mux.Handle("POST /api/queue/bulk/reject", admin(svc.handleBulkReject))
+	mux.Handle("POST /api/queue/bulk/requeue", admin(svc.handleBulkRequeue))
+	mux.Handle("POST /api/queue/bulk/dismiss", admin(svc.handleBulkDismiss))
+	mux.Handle("POST /api/queue/bulk/language/preview", admin(svc.handleBulkLanguagePreview))
+	mux.Handle("POST /api/queue/bulk/language/apply", admin(svc.handleBulkLanguageApply))
 	mux.Handle("POST /api/queue/{id}/identify", admin(svc.handleIdentify))
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))
@@ -265,6 +286,12 @@ var (
 	errApproveNotFound = errors.New("approval target not found")
 )
 
+// errReadQueueItem marks a failed row read before any write. The single-row
+// routes answer it with the read sentence rather than their write fallback,
+// and it is deliberately not a skip type: a read fault is an unexpected error,
+// so the bulk loop still reports the row as failed rather than skipped.
+var errReadQueueItem = errors.New("could not read the queue item")
+
 // approveRefusal pairs a typed sentinel with the operator-facing sentence. Using
 // one error instead of a bare fmt.Errorf keeps the message out of the HTTP
 // status decision and out of the log: callers classify with errors.Is.
@@ -349,36 +376,42 @@ func (s *Service) handleApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
-	if err != nil {
-		writeQueueMutationError(w, err, "could not read the queue item")
-		return
-	}
-	if !found {
-		writeError(w, http.StatusNotFound, "queue item not found")
-		return
-	}
-	if summary.Status != string(store.ImportPendingApproval) {
-		writeError(w, http.StatusConflict, "queue item is no longer pending approval")
-		return
-	}
-
-	cacheID, target, err := s.approveTarget(ctx, summary, req, approveProbeTimeout)
-	if err != nil {
-		writeApproveError(w, err)
-		return
-	}
-	media, err := s.probeDonor(ctx, summary, approveProbeTimeout)
-	if err != nil {
-		writeApproveError(w, err)
-		return
-	}
-	if err := s.approveCandidate(ctx, summary, target, cacheID, media, req, approveOptions{}); err != nil {
+	if _, err := s.approveOne(r.Context(), id, req); err != nil {
 		writeApproveError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, approvedResponse{Approved: true})
+}
+
+// approveOne performs one approval: the row read and pending check, then the
+// target, donor and selection checks approveCandidate owns. handleApprove calls
+// it after decoding and its envelope checks; the bulk loop calls it once per
+// row. It returns the row's status: extracting on success, the status it
+// refused from otherwise. Every refusal is typed (approveRefusal or a store
+// sentinel), so the single route and the bulk loop answer the same sentence.
+func (s *Service) approveOne(ctx context.Context, id int64, req approveRequest) (store.ImportStatus, error) {
+	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("%w: queue: read import candidate %d: %w", errReadQueueItem, id, err)
+	}
+	if !found {
+		return "", store.ErrImportCandidateNotFound
+	}
+	if summary.Status != string(store.ImportPendingApproval) {
+		return store.ImportStatus(summary.Status), approveConflictf("queue item is no longer pending approval")
+	}
+	cacheID, target, err := s.approveTarget(ctx, summary, req, approveProbeTimeout)
+	if err != nil {
+		return store.ImportPendingApproval, err
+	}
+	media, err := s.probeDonor(ctx, summary, approveProbeTimeout)
+	if err != nil {
+		return store.ImportPendingApproval, err
+	}
+	if err := s.approveCandidate(ctx, summary, target, cacheID, media, req, approveOptions{}); err != nil {
+		return store.ImportPendingApproval, err
+	}
+	return store.ImportExtracting, nil
 }
 
 // probeDonor performs the one fresh ffprobe read an approval needs: the donor
@@ -763,18 +796,31 @@ func (s *Service) approveCandidate(ctx context.Context, summary store.ImportCand
 // 404/409 and leaves every other error to the shared store-sentinel mapper
 // (whose default is a 500).
 func writeApproveError(w http.ResponseWriter, err error) {
+	if status, message, ok := approveRefusalHTTP(err); ok {
+		writeError(w, status, message)
+		return
+	}
+	if errors.Is(err, errReadQueueItem) {
+		writeError(w, http.StatusInternalServerError, errReadQueueItem.Error())
+		return
+	}
+	writeQueueMutationError(w, err, "could not update the queue item")
+}
+
+// approveRefusalHTTP maps approveCandidate's typed refusals onto their HTTP
+// status and operator sentence. The bulk loop uses the sentence alone, so a
+// skipped row reads exactly what the single route answers.
+func approveRefusalHTTP(err error) (int, string, bool) {
 	var refusal *approveRefusal
 	if errors.As(err, &refusal) {
 		switch {
 		case errors.Is(refusal.kind, errApproveNotFound):
-			writeError(w, http.StatusNotFound, refusal.message)
-			return
+			return http.StatusNotFound, refusal.message, true
 		case errors.Is(refusal.kind, errApproveConflict):
-			writeError(w, http.StatusConflict, refusal.message)
-			return
+			return http.StatusConflict, refusal.message, true
 		}
 	}
-	writeQueueMutationError(w, err, "could not update the queue item")
+	return 0, "", false
 }
 
 // decisionFor finds the donor decision with the requested stream index.
@@ -860,26 +906,38 @@ func (s *Service) manualProcessMode(ctx context.Context) bool {
 	return !strings.EqualFold(strings.TrimSpace(opts.ProcessMode), settings.MuxProcessAutomatic)
 }
 
-// writeQueueMutationError maps store sentinels shared by approve and the status
-// transitions onto HTTP statuses.
-func writeQueueMutationError(w http.ResponseWriter, err error, message string) {
+// queueMutationRefusal maps store sentinels shared by approve and the status
+// transitions onto the HTTP status and operator sentence the single-row routes
+// answer. ok is false for an unexpected error, which every caller reports as a
+// 500 with its action's own sentence. The bulk loop uses the sentence alone, so
+// a skipped row reads exactly what the single route would have said.
+func queueMutationRefusal(err error) (int, string, bool) {
 	switch {
 	case errors.Is(err, store.ErrImportCandidateNotFound), errors.Is(err, store.ErrLibraryCacheNotFound):
-		writeError(w, http.StatusNotFound, "queue item not found")
+		return http.StatusNotFound, "queue item not found", true
 	case errors.Is(err, store.ErrImportCandidateNoTracks):
-		writeError(w, http.StatusConflict, "select at least one donor track")
+		return http.StatusConflict, "select at least one donor track", true
 	case errors.Is(err, store.ErrImportCandidateState):
-		writeError(w, http.StatusConflict, "queue item is no longer pending approval")
+		return http.StatusConflict, "queue item is no longer pending approval", true
 	case errors.Is(err, store.ErrImportExtractionState):
 		// Requeue asks to withdraw a running extraction. A completed or failed
 		// row is one whose extraction has already ended, so the request cannot
 		// apply; this is a conflict, not a server fault.
-		writeError(w, http.StatusConflict, "queue item has already finished extracting")
+		return http.StatusConflict, "queue item has already finished extracting", true
 	case errors.Is(err, store.ErrImportCandidateMatchMismatch):
-		writeError(w, http.StatusConflict, "library target does not match the queue item's matched library")
-	default:
-		writeError(w, http.StatusInternalServerError, message)
+		return http.StatusConflict, "library target does not match the queue item's matched library", true
 	}
+	return 0, "", false
+}
+
+// writeQueueMutationError maps store sentinels shared by approve and the status
+// transitions onto HTTP statuses.
+func writeQueueMutationError(w http.ResponseWriter, err error, message string) {
+	if status, sentence, ok := queueMutationRefusal(err); ok {
+		writeError(w, status, sentence)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, message)
 }
 
 // handleReject withdraws an approval: the queue row goes pending_approval ->
@@ -950,6 +1008,61 @@ func (s *Service) handleDismiss(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportFailed)})
 }
 
+// importRefusal is one refused import move: the operator sentence plus the HTTP
+// status the single-row route answers. requeueOne uses it for the two moves
+// whose sentence cannot be derived from a store sentinel, and the bulk loop
+// reports the same sentence as a per-row skip.
+type importRefusal struct {
+	status  int
+	message string
+}
+
+func (e *importRefusal) Error() string { return e.message }
+
+func importRefusedf(status int, format string, args ...any) error {
+	return &importRefusal{status: status, message: fmt.Sprintf(format, args...)}
+}
+
+// requeueOne performs one requeue or restore: the status switch both routes
+// share. A pending row is already where the move would put it (200, no write);
+// ignored restores; extracting requeues; completed and failed are terminal.
+// Every refusal is typed, so handleRequeue and the bulk loop answer the same
+// sentence. It returns the row's status: pending_approval after a move, the
+// status it refused from otherwise.
+func (s *Service) requeueOne(ctx context.Context, id int64) (store.ImportStatus, error) {
+	summary, found, err := s.store.ImportCandidateSummaryByID(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("%w: queue: read import candidate %d: %w", errReadQueueItem, id, err)
+	}
+	if !found {
+		return "", store.ErrImportCandidateNotFound
+	}
+	switch store.ImportStatus(summary.Status) {
+	case store.ImportPendingApproval:
+		// The transition table has no pending -> pending move; answering the
+		// status is the idempotent success the single route always gave.
+		return store.ImportPendingApproval, nil
+	case store.ImportIgnored:
+		if err := s.store.RestoreImportCandidate(ctx, id); err != nil {
+			if errors.Is(err, store.ErrImportCandidateState) {
+				// The row left ignored between the read and the guarded
+				// restore: the rejection it asked to recover is gone.
+				return "", importRefusedf(http.StatusConflict, "queue item is no longer rejected")
+			}
+			return "", err
+		}
+		return store.ImportPendingApproval, nil
+	case store.ImportExtracting:
+		if err := s.store.RequeueImportCandidate(ctx, id); err != nil {
+			return "", err
+		}
+		return store.ImportPendingApproval, nil
+	default:
+		// completed and failed have already left the queue for good.
+		return store.ImportStatus(summary.Status), importRefusedf(http.StatusConflict, "queue item has already finished extracting")
+	}
+}
+
 // handleRequeue returns a row to the approval queue. Two events share the
 // route: Requeue withdraws an approved extraction before it finishes
 // (extracting -> pending_approval), and Restore recovers a rejected candidate
@@ -972,44 +1085,21 @@ func (s *Service) handleRequeue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid queue id")
 		return
 	}
-	summary, found, err := s.store.ImportCandidateSummaryByID(r.Context(), id)
+	status, err := s.requeueOne(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the queue item")
-		return
-	}
-	if !found {
-		writeError(w, http.StatusNotFound, "queue item not found")
-		return
-	}
-	switch store.ImportStatus(summary.Status) {
-	case store.ImportPendingApproval:
-		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: summary.Status})
-		return
-	case store.ImportIgnored:
-		if err := s.store.RestoreImportCandidate(r.Context(), id); err != nil {
-			if errors.Is(err, store.ErrImportCandidateState) {
-				// The row left ignored between the read and the guarded
-				// restore: the rejection it asked to recover is gone.
-				writeError(w, http.StatusConflict, "queue item is no longer rejected")
-				return
-			}
-			writeQueueMutationError(w, err, "could not update the queue item")
+		if errors.Is(err, errReadQueueItem) {
+			writeError(w, http.StatusInternalServerError, errReadQueueItem.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
-		return
-	case store.ImportExtracting:
-		if err := s.store.RequeueImportCandidate(r.Context(), id); err != nil {
-			writeQueueMutationError(w, err, "could not update the queue item")
+		var refusal *importRefusal
+		if errors.As(err, &refusal) {
+			writeError(w, refusal.status, refusal.message)
 			return
 		}
-		writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(store.ImportPendingApproval)})
-		return
-	default:
-		// completed and failed have already left the queue for good.
-		writeError(w, http.StatusConflict, "queue item has already finished extracting")
+		writeQueueMutationError(w, err, "could not update the queue item")
 		return
 	}
+	writeJSON(w, http.StatusOK, transitionResponse{ID: id, Status: string(status)})
 }
 
 // upgradeOldTrack is the archived audio an upgrade would replace: the

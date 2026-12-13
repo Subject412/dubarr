@@ -80,6 +80,15 @@ const forceJSONKey = "force_ignore_tag_filter"
 // as a silent automatic approval.
 const startGatedJSONKey = "start_gated"
 
+// languageAssignmentsJSONKey is the parsed_raw_json member holding the
+// operator's bulk language choices: a JSON object mapping the ffprobe
+// container-wide stream index to a normalised ISO 639-1 code. It is pending
+// intent, not an approval: Approve and the two moves back into the queue clear
+// it, so a reopened row cannot inherit a language the operator did not just
+// choose. import_queue has no per-track column and the document is schemaless,
+// so the assignment lives here.
+const languageAssignmentsJSONKey = "language_assignments"
+
 // ErrImportCandidateNoTracks reports an approval that selected no donor
 // tracks. An approval is an explicit selection: there is no export-policy
 // fallback, so an empty selection is refused and the row stays pending.
@@ -274,6 +283,9 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	// The donor is the row's source_file_path now; drop a legacy member so no
 	// second donor path can survive an approval.
 	delete(doc, "donor")
+	// A pending bulk language intent belongs to the row before approval, not
+	// to the approval it produced: the selection records the chosen language.
+	delete(doc, languageAssignmentsJSONKey)
 	if approval.ForceIgnoreTagFilter {
 		doc[forceJSONKey] = json.RawMessage("true")
 	}
@@ -619,6 +631,14 @@ type ImportCandidateSummary struct {
 	// before approve can hand media identity to extraction.
 	Matched      bool
 	LibraryTitle string
+	// MatchedArrInstanceID/MatchedArrInstanceName and RootFolder are the
+	// matched target's arr context (its instance and the instance's root folder
+	// the snapshot was taken from). They are read-only presentation data for the
+	// queue filters: 0/"" when the row has no arr match, so the queue's "no arr
+	// match" bucket can reach an unmatched row deliberately (#543).
+	MatchedArrInstanceID   int64
+	MatchedArrInstanceName string
+	RootFolder             string
 	// ParseConfidence is how the current match was made: "exact" when the
 	// automatic matcher proved a single exact candidate, "manual" when an
 	// operator picked it, "unmatched" when the ladder's non-exact outcome was
@@ -654,6 +674,11 @@ type ImportCandidateSummary struct {
 	// AutoAccepted reports that the gate approved this row without the
 	// operator; it is cleared by a requeue.
 	AutoAccepted bool
+	// LanguageAssignments is the pending bulk language intent: stream index ->
+	// normalised ISO 639-1 code. It is read from parsed_raw_json and cleared
+	// when the row leaves pending_approval. The listing merges it with the
+	// request's `assign=` preview, query winning, before deriving the verdict.
+	LanguageAssignments map[int]string
 	// ErrorMessage is the recorded extraction error for a failed row; empty
 	// otherwise.
 	ErrorMessage string
@@ -683,7 +708,10 @@ type ImportCandidateSummary struct {
 
 // importCandidateSummarySelect is the column list and joins both summary reads
 // use, so a single row and the pending list can never disagree about what a
-// summary contains.
+// summary contains. The arr instance comes from the cache row, falling back to
+// the queue row's own matched_arr_instance_id: that copy survives the cache row
+// being deleted (the FK nulls only the cache link), and the instance name is
+// joined through the same expression so a vanished cache still names its arr.
 const importCandidateSummarySelect = `
 		SELECT iq.id, iq.source_file_path, iq.filename, iq.file_size, iq.status,
 		       iq.parsed_raw_json, iq.matched_library_cache_id,
@@ -693,9 +721,14 @@ const importCandidateSummarySelect = `
 		       COALESCE(iq.parse_confidence, ''), COALESCE(iq.error_message, ''),
 		       COALESCE(iq.dismissed_at, ''), COALESCE(iq.stage, ''),
 		       COALESCE(iq.started_at, ''), COALESCE(iq.updated_at, ''),
-		       COALESCE(iq.created_at, '')
+		       COALESCE(iq.created_at, ''),
+		       COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id, 0),
+		       COALESCE(ai.name, ''),
+		       COALESCE(alc.root_folder_path, '')
 		FROM import_queue iq
-		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id`
+		LEFT JOIN arr_library_cache alc ON alc.id = iq.matched_library_cache_id
+		LEFT JOIN arr_instances ai
+		       ON ai.id = COALESCE(alc.arr_instance_id, iq.matched_arr_instance_id)`
 
 // scanImportCandidateSummary decodes one summary row. Target and eligibility
 // are read from the arr_library_cache join; from parsed_raw_json this reader
@@ -717,11 +750,15 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 		startedAt          string
 		updatedAt          string
 		createdAt          string
+		arrInstanceID      sql.NullInt64
+		arrInstanceName    sql.NullString
+		rootFolder         sql.NullString
 	)
 	if err := row.Scan(&c.ID, &c.SourceFilePath, &c.Filename, &c.FileSize, &c.Status,
 		&raw, &matchedID, &title, &mediaType, &year, &season, &episode,
 		&target, &origLang, &audioLangs, &eligib, &parseConfidence, &errorMessage,
-		&dismissedAt, &stage, &startedAt, &updatedAt, &createdAt); err != nil {
+		&dismissedAt, &stage, &startedAt, &updatedAt, &createdAt,
+		&arrInstanceID, &arrInstanceName, &rootFolder); err != nil {
 		return ImportCandidateSummary{}, err
 	}
 	c.ParseConfidence = parseConfidence
@@ -736,6 +773,9 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 	c.LibraryTitle = title.String
 	c.Title = title.String
 	c.MediaType = mediaType.String
+	c.MatchedArrInstanceID = arrInstanceID.Int64
+	c.MatchedArrInstanceName = arrInstanceName.String
+	c.RootFolder = rootFolder.String
 	c.Year = int(year.Int64)
 	if season.Valid {
 		v := int(season.Int64)
@@ -780,6 +820,13 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 			if err := json.Unmarshal(blob, &c.AutoAccepted); err != nil {
 				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d auto_accepted: %w", c.ID, err)
 			}
+		}
+		if blob, ok := doc[languageAssignmentsJSONKey]; ok {
+			assignments, err := decodeLanguageAssignments(c.ID, blob)
+			if err != nil {
+				return ImportCandidateSummary{}, err
+			}
+			c.LanguageAssignments = assignments
 		}
 	}
 	if c.Eligibility == "" {
@@ -897,10 +944,13 @@ func (s *Store) RestoreImportCandidate(ctx context.Context, id int64) error {
 // approval queue. from names the one status the event may move, so the guarded
 // UPDATE admits that source alone even though pending_approval has two sources
 // in the transition table. The withdrawn approval's durable columns (replace
-// set, retire choice and attempt progress) are cleared, and both JSON members
-// that record an approval — the auto_accepted badge and the force override —
-// are dropped from the document. The force intent is per approval (#506): a
-// reopened row has none, so a later unforced Approve cannot birth a forced job.
+// set, retire choice and attempt progress) are cleared, and every JSON member
+// that records one approval — the auto_accepted badge, the force override and
+// the pending bulk language assignments — is dropped from the document. The
+// force intent is per approval (#506): a reopened row has none, so a later
+// unforced Approve cannot birth a forced job. The language assignments are the
+// same kind of per-approval intent: a restored row must not inherit a language
+// the operator did not just choose.
 func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from ImportStatus, miss importStateMiss) error {
 	if err := assertImportMove(from, ImportPendingApproval); err != nil {
 		return fmt.Errorf("store: reopen import candidate %d from %s: %w", id, from, err)
@@ -929,7 +979,7 @@ func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from Import
 	// served with an in-flight stage.
 	set := "replace_set_id = NULL, retire_unsupplied = 0, stage = NULL, started_at = NULL"
 	setArgs := []any(nil)
-	docSet, docArgs, err := encodeWithoutJSONMembers(id, raw, autoAcceptedJSONKey, forceJSONKey)
+	docSet, docArgs, err := encodeWithoutJSONMembers(id, raw, autoAcceptedJSONKey, forceJSONKey, languageAssignmentsJSONKey)
 	if err != nil {
 		// A corrupt document must not wedge the queue: withdrawing the
 		// approval is the operator's recovery, so the status move still runs

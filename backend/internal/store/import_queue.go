@@ -80,6 +80,15 @@ const forceJSONKey = "force_ignore_tag_filter"
 // as a silent automatic approval.
 const startGatedJSONKey = "start_gated"
 
+// languageAssignmentsJSONKey is the parsed_raw_json member holding the
+// operator's bulk language choices: a JSON object mapping the ffprobe
+// container-wide stream index to a normalised ISO 639-1 code. It is pending
+// intent, not an approval: Approve and the two moves back into the queue clear
+// it, so a reopened row cannot inherit a language the operator did not just
+// choose. import_queue has no per-track column and the document is schemaless,
+// so the assignment lives here.
+const languageAssignmentsJSONKey = "language_assignments"
+
 // ErrImportCandidateNoTracks reports an approval that selected no donor
 // tracks. An approval is an explicit selection: there is no export-policy
 // fallback, so an empty selection is refused and the row stays pending.
@@ -274,6 +283,9 @@ func (s *Store) ApproveImportCandidate(ctx context.Context, id int64, approval I
 	// The donor is the row's source_file_path now; drop a legacy member so no
 	// second donor path can survive an approval.
 	delete(doc, "donor")
+	// A pending bulk language intent belongs to the row before approval, not
+	// to the approval it produced: the selection records the chosen language.
+	delete(doc, languageAssignmentsJSONKey)
 	if approval.ForceIgnoreTagFilter {
 		doc[forceJSONKey] = json.RawMessage("true")
 	}
@@ -662,6 +674,11 @@ type ImportCandidateSummary struct {
 	// AutoAccepted reports that the gate approved this row without the
 	// operator; it is cleared by a requeue.
 	AutoAccepted bool
+	// LanguageAssignments is the pending bulk language intent: stream index ->
+	// normalised ISO 639-1 code. It is read from parsed_raw_json and cleared
+	// when the row leaves pending_approval. The listing merges it with the
+	// request's `assign=` preview, query winning, before deriving the verdict.
+	LanguageAssignments map[int]string
 	// ErrorMessage is the recorded extraction error for a failed row; empty
 	// otherwise.
 	ErrorMessage string
@@ -804,6 +821,13 @@ func scanImportCandidateSummary(row rowScanner) (ImportCandidateSummary, error) 
 				return ImportCandidateSummary{}, fmt.Errorf("decode import candidate %d auto_accepted: %w", c.ID, err)
 			}
 		}
+		if blob, ok := doc[languageAssignmentsJSONKey]; ok {
+			assignments, err := decodeLanguageAssignments(c.ID, blob)
+			if err != nil {
+				return ImportCandidateSummary{}, err
+			}
+			c.LanguageAssignments = assignments
+		}
 	}
 	if c.Eligibility == "" {
 		c.Eligibility = "missing_target"
@@ -920,10 +944,13 @@ func (s *Store) RestoreImportCandidate(ctx context.Context, id int64) error {
 // approval queue. from names the one status the event may move, so the guarded
 // UPDATE admits that source alone even though pending_approval has two sources
 // in the transition table. The withdrawn approval's durable columns (replace
-// set, retire choice and attempt progress) are cleared, and both JSON members
-// that record an approval — the auto_accepted badge and the force override —
-// are dropped from the document. The force intent is per approval (#506): a
-// reopened row has none, so a later unforced Approve cannot birth a forced job.
+// set, retire choice and attempt progress) are cleared, and every JSON member
+// that records one approval — the auto_accepted badge, the force override and
+// the pending bulk language assignments — is dropped from the document. The
+// force intent is per approval (#506): a reopened row has none, so a later
+// unforced Approve cannot birth a forced job. The language assignments are the
+// same kind of per-approval intent: a restored row must not inherit a language
+// the operator did not just choose.
 func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from ImportStatus, miss importStateMiss) error {
 	if err := assertImportMove(from, ImportPendingApproval); err != nil {
 		return fmt.Errorf("store: reopen import candidate %d from %s: %w", id, from, err)
@@ -952,7 +979,7 @@ func (s *Store) reopenImportCandidate(ctx context.Context, id int64, from Import
 	// served with an in-flight stage.
 	set := "replace_set_id = NULL, retire_unsupplied = 0, stage = NULL, started_at = NULL"
 	setArgs := []any(nil)
-	docSet, docArgs, err := encodeWithoutJSONMembers(id, raw, autoAcceptedJSONKey, forceJSONKey)
+	docSet, docArgs, err := encodeWithoutJSONMembers(id, raw, autoAcceptedJSONKey, forceJSONKey, languageAssignmentsJSONKey)
 	if err != nil {
 		// A corrupt document must not wedge the queue: withdrawing the
 		// approval is the operator's recovery, so the status move still runs

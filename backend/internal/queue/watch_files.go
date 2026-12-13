@@ -56,6 +56,14 @@ type WatchFileTrack struct {
 	Reason string `json:"reason"`
 }
 
+// WatchFileLanguageAssignment is one effective language choice on a candidate:
+// ffprobe's container-wide stream index and the normalised ISO 639-1 code the
+// listing used. It is read-only presentation data.
+type WatchFileLanguageAssignment struct {
+	StreamIndex int    `json:"stream_index"`
+	Language    string `json:"language"`
+}
+
 // WatchFileCandidate is the import_queue row attached to one watch-folder file.
 // Its ID is the candidate the existing approve/reject/match routes act on.
 type WatchFileCandidate struct {
@@ -134,6 +142,11 @@ type WatchFileCandidate struct {
 	// Tracks is the per-track set difference. It is [] for a non-identified,
 	// multi-episode, target-missing, unreadable or post-approval row.
 	Tracks []WatchFileTrack `json:"tracks"`
+	// LanguageAssignments is the effective pending assignment map (persisted
+	// bulk language intent plus the request's `assign=` preview, query winning),
+	// sorted by stream index. It is what the verdict above was derived from, so
+	// the page can seed its picker without a second refetch.
+	LanguageAssignments []WatchFileLanguageAssignment `json:"language_assignments"`
 	// ErrorMessage is the recorded extraction error a failed row shows
 	// verbatim; empty otherwise.
 	ErrorMessage string `json:"error_message,omitempty"`
@@ -424,6 +437,41 @@ func watchAssignments(values []string) map[int64]map[int]string {
 	return out
 }
 
+// mergeAssignments combines the row's persisted bulk language intent with the
+// request's `assign=` preview. The query wins per stream index: it is the
+// single-row preview the operator is looking at right now, while the stored map
+// is the durable bulk choice. A nil result means neither source named a track.
+func mergeAssignments(stored map[int]string, query map[int]string) map[int]string {
+	if len(stored) == 0 && len(query) == 0 {
+		return nil
+	}
+	out := make(map[int]string, len(stored)+len(query))
+	for streamIndex, lang := range stored {
+		out[streamIndex] = lang
+	}
+	for streamIndex, lang := range query {
+		out[streamIndex] = lang
+	}
+	return out
+}
+
+// languageAssignmentList renders the effective map in stream-index order, so
+// the response is deterministic and the page can seed its picker directly. A
+// parseable value is exposed as its canonical ISO 639-1 code; an unrecognised
+// one is kept verbatim, exactly as donor.DecideWithAssignment reads it.
+func languageAssignmentList(assignments map[int]string) []WatchFileLanguageAssignment {
+	out := make([]WatchFileLanguageAssignment, 0, len(assignments))
+	for streamIndex, raw := range assignments {
+		lang := raw
+		if parsed, ok := probe.ParseLanguage(raw); ok {
+			lang = parsed.Code
+		}
+		out = append(out, WatchFileLanguageAssignment{StreamIndex: streamIndex, Language: lang})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StreamIndex < out[j].StreamIndex })
+	return out
+}
+
 // donorView is the shared projection of one queue row: the donor state, its
 // sentence, the per-track set difference and the languages it was derived from.
 // It is a value, not a second status: nothing here is written anywhere.
@@ -449,7 +497,11 @@ type donorView struct {
 // listing took once for the whole page. reuseMissing is the page's one batched
 // stat of the vault tracks a donor could reuse, keyed by track id.
 func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandidateSummary, policy settings.LanguagesPolicy, vault map[string]int64, reuseMissing map[int64]bool, assigned map[int]string, arr arrAvailability) *WatchFileCandidate {
-	view := s.donorStateForAssigned(ctx, row, policy, vault, assigned, arr)
+	// A persisted bulk assignment is pending intent like the request's preview:
+	// merge them once, query winning, so the verdict below and the exposed map
+	// are the same answer (#537).
+	effective := mergeAssignments(row.LanguageAssignments, assigned)
+	view := s.donorStateForAssigned(ctx, row, policy, vault, effective, arr)
 	candidate := &WatchFileCandidate{
 		ID:                   row.ID,
 		Status:               row.Status,
@@ -481,6 +533,7 @@ func (s *Service) watchFileCandidate(ctx context.Context, row store.ImportCandid
 		TargetLanguagesKnown: view.TargetLanguagesKnown,
 		VaultLanguages:       view.VaultLanguages,
 		Tracks:               view.Tracks,
+		LanguageAssignments:  languageAssignmentList(effective),
 		ErrorMessage:         row.ErrorMessage,
 	}
 	if strings.TrimSpace(row.TargetPath) != "" {

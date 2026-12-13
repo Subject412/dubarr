@@ -104,6 +104,12 @@ type Service struct {
 	// worker's status moves are guarded transitions and need no lock. Process-
 	// local by design: SQLite is one appliance, so one process is the writer.
 	approveMu sync.Mutex
+	// bulkApplyMu serialises bulk language applies: each re-probes and then
+	// writes the same document, and one run at a time keeps the tuples it
+	// proved from racing each other. Process-local, like the plan cache.
+	bulkApplyMu sync.Mutex
+	// bulkPlans caches previewed bulk language sets for bulkLanguagePlanTTL.
+	bulkPlans *bulkLanguagePlanCache
 }
 
 // RegisterRoutes mounts:
@@ -123,6 +129,8 @@ type Service struct {
 //	POST /api/queue/bulk/reject     reject an id set, one outcome per row
 //	POST /api/queue/bulk/requeue    requeue or restore an id set
 //	POST /api/queue/bulk/dismiss    dismiss an id set of failed rows
+//	POST /api/queue/bulk/language/preview  plan a track language across an id set
+//	POST /api/queue/bulk/language/apply    apply the previewed language set
 //	POST /api/queue/{id}/identify   parse the release with arr, list candidates
 //	                                (body kind picks the library when the
 //	                                release proves none)
@@ -154,6 +162,7 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 		previewFirstByte: previewFirstByte,
 		previewDrain:     previewDrainTimeout,
 		previewRows:      make(map[int64]int),
+		bulkPlans:        newBulkLanguagePlanCache(),
 	}
 	admin := func(h http.HandlerFunc) http.Handler {
 		if svc.requireAdmin == nil {
@@ -175,6 +184,8 @@ func RegisterRoutes(mux *http.ServeMux, deps Dependencies) *Service {
 	mux.Handle("POST /api/queue/bulk/reject", admin(svc.handleBulkReject))
 	mux.Handle("POST /api/queue/bulk/requeue", admin(svc.handleBulkRequeue))
 	mux.Handle("POST /api/queue/bulk/dismiss", admin(svc.handleBulkDismiss))
+	mux.Handle("POST /api/queue/bulk/language/preview", admin(svc.handleBulkLanguagePreview))
+	mux.Handle("POST /api/queue/bulk/language/apply", admin(svc.handleBulkLanguageApply))
 	mux.Handle("POST /api/queue/{id}/identify", admin(svc.handleIdentify))
 	mux.Handle("POST /api/queue/{id}/match", admin(svc.handleMatch))
 	mux.Handle("GET /api/queue/{id}/upgrade", admin(svc.handleUpgradePreview))

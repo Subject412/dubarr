@@ -329,4 +329,11 @@ func TestBulkRoutesDoNotShadowQueueIDs(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "select at least one queue item") {
 		t.Errorf("bulk approve empty rows = %d %s, want the bulk sentence", rec.Code, rec.Body.String())
 	}
+
+	// The literal language route is a bulk envelope too: an empty id set gets
+	// the bulk sentence, not "invalid queue id" from {id}.
+	rec = h.postJSON(t, "/api/queue/bulk/language/preview", `{"ids":[],"stream_index":1,"language":"pl"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "select at least one queue item") {
+		t.Errorf("bulk language preview empty ids = %d %s, want the bulk sentence", rec.Code, rec.Body.String())
+	}
 }
